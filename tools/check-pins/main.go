@@ -7,10 +7,12 @@
 //
 // The inventory is the README "Defaults and pins" table plus the CO
 // proof's tooling pins. Every pin is read from the code that enforces
-// it — imported package constants, or go.mod for the kind library —
-// never duplicated here, so the report cannot drift from the pins it
-// reports on. Entries with no reviewed source policy appear as
-// excluded with the recorded reason; nothing is silently absent.
+// it — imported package constants, go.mod for the kind library, or
+// the consumer actions' YAML for their input defaults and SHA-pinned
+// actions — never duplicated here, so the report cannot drift from
+// the pins it reports on. Entries with no reviewed source policy
+// appear as excluded with the recorded reason; nothing is silently
+// absent.
 //
 // Every checkable source reports exactly one of current, drifted, or
 // unknown. An outage — an unreachable host, rate-limit exhaustion, a
@@ -22,17 +24,17 @@
 // Exit status: 0 whenever the tool produced a complete report,
 // whatever the classifications — the report is advisory, and drift
 // persists until a human merges a bump anyway. Non-zero only on
-// structural failure: an unreadable inventory (go.mod), a report that
-// cannot be produced. The tool performs no writes outside its own
-// output: no edits, no commits, no pull requests, no issue writes.
-// The recorded future policy for issue writes — one fixed serialized
-// issue, edited only on material change, never closed on partial
-// results, promoted only once the signal proves useful — is a design
-// record in docs/PLAN.md, not code.
+// structural failure: an unreadable inventory (go.mod, the consumer
+// actions' YAML), a report that cannot be produced. The tool performs
+// no writes outside its own output: no edits, no commits, no pull
+// requests, no issue writes. The recorded future policy for issue
+// writes — one fixed serialized issue, edited only on material
+// change, never closed on partial results, promoted only once the
+// signal proves useful — is a design record in docs/PLAN.md, not
+// code.
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
@@ -40,23 +42,40 @@ import (
 )
 
 func main() {
-	if err := run(os.Stdout, "go.mod"); err != nil {
+	if err := run(os.Stdout, repoFiles{
+		gomod:    "go.mod",
+		create:   ".github/actions/create/action.yml",
+		delete:   ".github/actions/delete/action.yml",
+		selfTest: ".github/workflows/action-self-test.yaml",
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "check-pins: %v\n", err)
 		os.Exit(1)
 	}
 }
 
+// repoFiles names the files the inventory reads its pins from, in
+// addition to the imported constants: the module file behind the kind
+// library pin and the three consumer GitHub Actions files behind the
+// excluded entries' pins. Paths resolve from the working directory —
+// run from the repository root, or via make check-pins.
+type repoFiles struct {
+	gomod, create, delete, selfTest string
+}
+
 // run produces one complete report on w. It fails only on structural
 // problems — see the package doc for the exit semantics.
-func run(w io.Writer, gomodPath string) error {
-	gomod, err := os.ReadFile(gomodPath)
+func run(w io.Writer, files repoFiles) error {
+	gomod, err := os.ReadFile(files.gomod)
 	if err != nil {
-		return fmt.Errorf("reading %s (run from the repository root, or via make check-pins): %w", gomodPath, err)
+		return fmt.Errorf("reading %s (run from the repository root, or via make check-pins): %w", files.gomod, err)
 	}
 	kindLibrary, err := kindLibraryVersion(string(gomod))
 	if err != nil {
 		return err
 	}
-	results := evaluate(context.Background(), inventory(kindLibrary))
-	return render(w, time.Now().UTC(), results)
+	actions, err := readConsumerActionPins(files.create, files.delete, files.selfTest)
+	if err != nil {
+		return err
+	}
+	return render(w, time.Now().UTC(), inventory(kindLibrary, actions))
 }

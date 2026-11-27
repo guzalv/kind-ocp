@@ -662,11 +662,21 @@ func TestVerifyReviewedDigest(t *testing.T) {
 	t.Run("reviewed digests are sha256 hex", func(t *testing.T) {
 		// A mistyped constant must fail here, not at the first real
 		// fetch on some cluster.
-		for file, digest := range ReviewedReleaseDigests {
+		for file, digest := range ReviewedReleaseDigests() {
 			raw, err := hex.DecodeString(digest)
 			if err != nil || len(raw) != sha256.Size {
 				t.Errorf("digest of %s is not 64 hex characters: %q", file, digest)
 			}
+		}
+	})
+
+	t.Run("the digest table is not writable through the accessor", func(t *testing.T) {
+		// tools/check-pins reads the table; a mutation through that
+		// read would change what the layer verifies against.
+		digests := ReviewedReleaseDigests()
+		digests[crdsManifest] = "mutated"
+		if ReviewedReleaseDigests()[crdsManifest] == "mutated" {
+			t.Fatal("ReviewedReleaseDigests handed out the table itself, want a copy")
 		}
 	})
 }

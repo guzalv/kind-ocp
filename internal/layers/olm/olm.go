@@ -52,6 +52,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"strings"
@@ -306,7 +307,7 @@ func fetchRelease(ctx context.Context, transport http.RoundTripper, version stri
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyReviewedDigest(ReviewedReleaseDigests, version, file, body); err != nil {
+		if err := verifyReviewedDigest(reviewedReleaseDigests, version, file, body); err != nil {
 			return nil, err
 		}
 		fileObjs, err := kube.DecodeManifests(bytes.NewReader(body))
@@ -318,19 +319,26 @@ func fetchRelease(ctx context.Context, transport http.RoundTripper, version stri
 	return objs, nil
 }
 
-// ReviewedReleaseDigests maps the default release's manifest files to
+// reviewedReleaseDigests maps the default release's manifest files to
 // their reviewed SHA-256 digests. GitHub release assets are mutable —
 // a maintainer can replace an asset without touching its tag — so the
 // version pin alone does not bind the bytes, and these are the bytes
 // that get applied with cluster-admin credentials. Only the default
 // release is reviewed; an overridden version is trusted as pinned (see
 // DefaultVersion). Bump these together with DefaultVersion. The table
-// is fixed package data: nothing writes it, at runtime or in tests;
-// tools/check-pins reads it to compare the live assets against the
-// review.
-var ReviewedReleaseDigests = map[string]string{
+// is fixed package data: nothing writes it, at runtime or in tests.
+var reviewedReleaseDigests = map[string]string{
 	crdsManifest: "2ecd51a33dfa00a5abcae7bf47bcc4eea6c6d6b4212bb36d6b887aa6ef6d63c5",
 	olmManifest:  "3a6cd5caea67bedc11464ad443fa0826d3777d7f1b4f2dfa00766a739f2ab44c",
+}
+
+// ReviewedReleaseDigests returns a copy of the default release's
+// reviewed manifest digests — the table the default release's fetched
+// bytes are verified against, and the table tools/check-pins reads to
+// compare the live assets against the review. A copy, so an advisory
+// reader cannot modify the verification table.
+func ReviewedReleaseDigests() map[string]string {
+	return maps.Clone(reviewedReleaseDigests)
 }
 
 // verifyReviewedDigest refuses manifest bytes that are not the reviewed

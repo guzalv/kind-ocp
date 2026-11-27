@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,25 +10,24 @@ import (
 // TestReportRendering pins the report format against fixed input:
 // every state, multi-line pins, drift detail bullets with their
 // kinds, and the standing advisory note (AC-1.4, AC-2.1, AC-2.3).
+// The current and drifted states have no inventory entry yet — no
+// checker has landed — but the format they will render in is pinned
+// here ahead of the checkers.
 func TestReportRendering(t *testing.T) {
-	results := []entryResult{
+	entries := []entry{
 		{
-			entry: entry{
-				name:      "current entry",
-				pins:      []string{"pin one", "pin two"},
-				enforcing: "somewhere.go (SomeConst)",
-				bump:      "edit it, then make test",
-			},
-			result: result{state: stateCurrent},
+			name:      "current entry",
+			pins:      []string{"pin one", "pin two"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome:   result{state: stateCurrent},
 		},
 		{
-			entry: entry{
-				name:      "drifted entry",
-				pins:      []string{"pin"},
-				enforcing: "somewhere.go (SomeConst)",
-				bump:      "edit it, then make test",
-			},
-			result: result{
+			name:      "drifted entry",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome: result{
 				state: stateDrifted,
 				details: []driftDetail{
 					{kind: driftSameTagDigest, text: "the pinned tag now resolves to sha256:aa…"},
@@ -38,40 +36,34 @@ func TestReportRendering(t *testing.T) {
 			},
 		},
 		{
-			entry: entry{
-				name:      "content-drifted entry",
-				pins:      []string{"pin"},
-				enforcing: "somewhere.go (SomeConst)",
-				bump:      "edit it, then make test",
-			},
-			result: result{
+			name:      "content-drifted entry",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome: result{
 				state:   stateDrifted,
 				details: []driftDetail{{kind: driftContent, text: "3 of the 18 consumed manifests changed"}},
 			},
 		},
 		{
-			entry: entry{
-				name:      "unknown entry",
-				pins:      []string{"pin"},
-				enforcing: "somewhere.go (SomeConst)",
-				bump:      "edit it, then make test",
-			},
-			result: result{state: stateUnknown, reason: "upstream unreachable after bounded retries"},
+			name:      "unknown entry",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome:   result{state: stateUnknown, reason: "upstream unreachable after bounded retries"},
 		},
 		{
-			entry: entry{
-				name:      "excluded entry",
-				pins:      []string{"pin"},
-				enforcing: "somewhere.go (SomeConst)",
-				bump:      "edit it, then make test",
-			},
-			result: result{state: stateExcluded, reason: "no reviewed source policy"},
+			name:      "excluded entry",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome:   result{state: stateExcluded, reason: "no reviewed source policy"},
 		},
 	}
 
 	var b strings.Builder
 	generated := time.Date(2026, 11, 27, 17, 0, 0, 0, time.UTC)
-	if err := render(&b, generated, results); err != nil {
+	if err := render(&b, generated, entries); err != nil {
 		t.Fatalf("render: %v", err)
 	}
 	want := `kind-ocp pins staleness report — 2026-11-27T17:00:00Z
@@ -121,36 +113,36 @@ excluded entry
 	}
 }
 
-// TestReportCoversEveryInventoryEntry runs the real inventory through
-// evaluate and render and checks the report names every entry, every
-// recorded exclusion reason, and every pending-checker note, with a
-// summary computed from the inventory itself (AC-1.1, AC-1.3).
+// TestReportCoversEveryInventoryEntry runs the real inventory (over
+// the fixtures) through render and checks the report names every
+// entry, every recorded exclusion reason, and every pending-checker
+// note, with a summary computed from the inventory itself (AC-1.1,
+// AC-1.3).
 func TestReportCoversEveryInventoryEntry(t *testing.T) {
-	entries := inventory("v0.33.0")
-	results := evaluate(context.Background(), entries)
+	entries := fixtureInventory(t)
 
 	var b strings.Builder
 	generated := time.Date(2026, 11, 27, 17, 0, 0, 0, time.UTC)
-	if err := render(&b, generated, results); err != nil {
+	if err := render(&b, generated, entries); err != nil {
 		t.Fatalf("render: %v", err)
 	}
 	got := b.String()
 
 	counts := make(map[state]int)
-	for _, r := range results {
-		counts[r.state]++
-		if !strings.Contains(got, r.name) {
-			t.Errorf("the report is missing the entry %q", r.name)
+	for _, e := range entries {
+		counts[e.outcome.state]++
+		if !strings.Contains(got, e.name) {
+			t.Errorf("the report is missing the entry %q", e.name)
 		}
-		if r.state == stateExcluded && !strings.Contains(got, r.excluded) {
-			t.Errorf("the report is missing the recorded exclusion reason for %q", r.name)
+		if e.outcome.state == stateExcluded && !strings.Contains(got, e.outcome.reason) {
+			t.Errorf("the report is missing the recorded exclusion reason for %q", e.name)
 		}
-		if r.state == stateUnknown && r.pending != "" && !strings.Contains(got, r.pending) {
-			t.Errorf("the report is missing the pending-checker note for %q", r.name)
+		if e.outcome.state == stateUnknown && !strings.Contains(got, e.outcome.reason) {
+			t.Errorf("the report is missing the pending-checker note for %q", e.name)
 		}
 	}
 	wantSummary := fmt.Sprintf("%d entries: %d current, %d drifted, %d unknown, %d excluded",
-		len(results), counts[stateCurrent], counts[stateDrifted], counts[stateUnknown], counts[stateExcluded])
+		len(entries), counts[stateCurrent], counts[stateDrifted], counts[stateUnknown], counts[stateExcluded])
 	if !strings.Contains(got, wantSummary) {
 		t.Errorf("the report summary is missing %q", wantSummary)
 	}

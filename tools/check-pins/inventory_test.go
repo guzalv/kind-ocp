@@ -15,6 +15,13 @@ import (
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
+// fixtureInventory builds the inventory over the testdata fixtures,
+// whose pin values deliberately differ from the checked-in ones.
+func fixtureInventory(t *testing.T) []entry {
+	t.Helper()
+	return inventory("v0.33.0", fixturePins(t))
+}
+
 // TestInventoryEntrySet pins the inventory: every entry the report
 // must carry, in order, each well-formed. Removing or renaming an
 // entry fails here (AC-1.1, AC-1.4).
@@ -33,7 +40,7 @@ func TestInventoryEntrySet(t *testing.T) {
 		"kind-ocp release (consumer actions)",
 		"consumer-action toolchain pins (setup-go, checkout, go_version)",
 	}
-	entries := inventory("v0.33.0")
+	entries := fixtureInventory(t)
 	var got []string
 	for _, e := range entries {
 		got = append(got, e.name)
@@ -43,14 +50,19 @@ func TestInventoryEntrySet(t *testing.T) {
 		if e.enforcing == "" || e.bump == "" {
 			t.Errorf("%s: enforcing location and bump instructions must both be set", e.name)
 		}
-		set := 0
-		for _, field := range []bool{e.check != nil, e.excluded != "", e.pending != ""} {
-			if field {
-				set++
+		// No checker has landed yet (increments 2-4): every entry is
+		// unknown with the note naming its increment, or excluded
+		// with the recorded reason.
+		switch e.outcome.state {
+		case stateUnknown, stateExcluded:
+			if e.outcome.reason == "" {
+				t.Errorf("%s: outcome %d carries no reason", e.name, e.outcome.state)
 			}
+		default:
+			t.Errorf("%s: outcome is %v; without a checker it must be unknown or excluded", e.name, e.outcome.state)
 		}
-		if set != 1 {
-			t.Errorf("%s: exactly one of check, excluded, or pending must be set (got %d)", e.name, set)
+		if len(e.outcome.details) != 0 {
+			t.Errorf("%s: outcome carries drift details with no checker landed", e.name)
 		}
 	}
 	if !slices.Equal(got, want) {
@@ -58,13 +70,48 @@ func TestInventoryEntrySet(t *testing.T) {
 	}
 }
 
+// TestInventoryNamesExactEnforcingFiles pins the bump-path precision
+// (AC-4.1): the enforcing lines name the exact file each moved pin
+// lives in, not the package directory around it.
+func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
+	cases := []struct{ entry, file string }{
+		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
+		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
+		{"CO proof workload image pins (Quay :master feed)", "internal/verify/compliance/pins.go"},
+		{"CO proof catalog server image", "internal/verify/compliance/compliance.go"},
+		{"CO proof crane (registry reader)", "internal/verify/compliance/pins.go"},
+		{"CO proof bundle image (GHCR :latest feed)", "internal/verify/compliance/pins.go"},
+		{"scc-admission builder image", "internal/layers/sccadmission/render.go"},
+		{"kind-ocp release (consumer actions)", ".github/actions/create/action.yml"},
+		{"consumer-action toolchain pins (setup-go, checkout, go_version)", ".github/workflows/action-self-test.yaml"},
+	}
+	for _, tc := range cases {
+		var enforcing string
+		for _, e := range fixtureInventory(t) {
+			if e.name == tc.entry {
+				enforcing = e.enforcing
+				break
+			}
+		}
+		if enforcing == "" {
+			t.Fatalf("no inventory entry named %q", tc.entry)
+		}
+		if !strings.Contains(enforcing, tc.file) {
+			t.Errorf("%s: enforcing %q does not name the exact file %q", tc.entry, enforcing, tc.file)
+		}
+	}
+}
+
 // TestInventoryReadsEnforcingCode pins the single-source rule
 // (AC-1.2): every entry's pin lines are built from the enforcing
 // constants, so a duplicated literal here drifts from its constant at
-// the next bump and fails this test first.
+// the next bump and fails this test first. The consumer-action
+// entries assert the fixture values — different from the checked-in
+// ones — proving those lines come from the files, not from here.
 func TestInventoryReadsEnforcingCode(t *testing.T) {
+	entries := fixtureInventory(t)
 	pinsFor := func(name string) string {
-		for _, e := range inventory("v0.33.0") {
+		for _, e := range entries {
 			if e.name == name {
 				return strings.Join(e.pins, "\n")
 			}
@@ -87,7 +134,7 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 	assertContains("kind node image and kind library", "sigs.k8s.io/kind v0.33.0")
 	assertContains("OLM release and its configmap registry image", olm.DefaultVersion)
 	assertContains("OLM release and its configmap registry image", olm.DefaultConfigmapRegistryImage)
-	for file, digest := range olm.ReviewedReleaseDigests {
+	for file, digest := range olm.ReviewedReleaseDigests() {
 		assertContains("OLM release and its configmap registry image", file+" "+digest[:8]+"…")
 	}
 	assertContains("platform-objects managed content", platformobjects.KubeAPIServerOperatorCommit)
@@ -103,4 +150,14 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 	assertContains("CO proof crane (registry reader)", compliance.CraneModule+" "+compliance.CraneVersion)
 	assertContains("CO proof bundle image (GHCR :latest feed)", compliance.BundleImage)
 	assertContains("scc-admission builder image", sccadmission.DefaultBuilderImage)
+
+	// The consumer-action pins come from the fixture files, whose
+	// values differ from the checked-in ones.
+	assertContains("kind-ocp release (consumer actions)", "kind_ocp_version default v9.9.9-fixture (testdata/create.action.yml)")
+	assertContains("kind-ocp release (consumer actions)", "kind_ocp_version default v9.9.9-fixture (testdata/delete.action.yml)")
+	assertContains("consumer-action toolchain pins (setup-go, checkout, go_version)", "go_version default 1.99.0 (testdata/delete.action.yml)")
+	assertContains("consumer-action toolchain pins (setup-go, checkout, go_version)",
+		"actions/setup-go@ffffffffffffffffffffffffffffffffffffffff (testdata/create.action.yml, testdata/delete.action.yml)")
+	assertContains("consumer-action toolchain pins (setup-go, checkout, go_version)",
+		"actions/checkout@eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee (testdata/self-test.yaml)")
 }

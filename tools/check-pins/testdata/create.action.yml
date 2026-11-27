@@ -1,0 +1,34 @@
+# Fixture for tools/check-pins tests: the same schema shape as
+# .github/actions/create/action.yml with deliberately different pin
+# values, so a test that sees them proves the tool reads the file
+# instead of hardcoding the checked-in pins.
+name: 'fixture create'
+description: Fixture composite action for the pin reader.
+
+inputs:
+  count:
+    description: Ignored by the fixture.
+    default: ''
+  kind_ocp_version:
+    description: Fixture release pin.
+    default: 'v9.9.9-fixture'
+  go_version:
+    description: Fixture Go toolchain pin.
+    default: '1.99.0'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@ffffffffffffffffffffffffffffffffffffffff # v9.9.9
+      with:
+        go-version: '1.99.0'
+        cache: false
+
+    - name: Install kind-ocp
+      shell: bash
+      run: echo fixture
+
+    - name: Emit outputs
+      shell: bash
+      run: echo fixture

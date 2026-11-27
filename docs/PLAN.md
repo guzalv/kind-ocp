@@ -1082,9 +1082,11 @@ Contract decisions:
     consumer; the example's chart pins (also package main — the same
     necessity the other two moves answer) to `examples/stackrox/chartpins`;
     olm's reviewed release digests exported. `tools/check-pins` reads
-    every pin from its enforcing code (go.mod for the kind library),
-    renders the full inventory — eight checkable entries, four recorded
-    exclusions — with enforcing locations and bump instructions,
+    every pin from its enforcing code (go.mod for the kind library,
+    the consumer actions' YAML for their input defaults and
+    SHA-pinned actions), renders the full inventory — eight checkable
+    entries, four recorded exclusions — with enforcing locations and
+    bump instructions,
     classifies current/drifted/unknown (an outage is unknown, never
     drift; same-tag digest changes stay a distinct drift kind from
     newer releases in the result shape), and exits 0 on any complete

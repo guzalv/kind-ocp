@@ -34,6 +34,19 @@ func TestKindLibraryVersion(t *testing.T) {
 				")\n",
 			want: "v0.33.0",
 		},
+		{
+			name: "replace before the require block does not shadow it",
+			gomod: "replace sigs.k8s.io/kind => sigs.k8s.io/kind v0.99.0\n\n" +
+				"require (\n\tsigs.k8s.io/kind v0.33.0\n)\n",
+			want: "v0.33.0",
+		},
+		{
+			name: "exclude naming the module is not a requirement",
+			gomod: "require (\n\tgithub.com/openshift/api v0.0.0-20260317165824-54a3998d81eb\n)\n" +
+				"exclude sigs.k8s.io/kind v0.99.0\n" +
+				"require (\n\tsigs.k8s.io/kind v0.33.0\n)\n",
+			want: "v0.33.0",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -43,6 +56,38 @@ func TestKindLibraryVersion(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("kindLibraryVersion = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestKindLibraryVersionRefusesNonRequirements pins the refusal side:
+// only a require directive is a requirement. exclude and replace
+// lines naming the module must not fabricate a pin — an earlier
+// version of the parser returned the excluded version as if required
+// (the tester's increment-1 probe).
+func TestKindLibraryVersionRefusesNonRequirements(t *testing.T) {
+	cases := []struct {
+		name  string
+		gomod string
+	}{
+		{
+			name:  "exclude only",
+			gomod: "module example\n\nexclude sigs.k8s.io/kind v0.99.0\n",
+		},
+		{
+			name:  "replace only",
+			gomod: "module example\n\nreplace sigs.k8s.io/kind => sigs.k8s.io/kind v0.99.0\n",
+		},
+		{
+			name:  "replace only, no version",
+			gomod: "module example\n\nreplace sigs.k8s.io/kind => ../kind\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := kindLibraryVersion(tc.gomod); err == nil {
+				t.Fatalf("kindLibraryVersion(%s) = %q, want the refusal: an exclude or replace line is not a requirement", tc.name, got)
 			}
 		})
 	}

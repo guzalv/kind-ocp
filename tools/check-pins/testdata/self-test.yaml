@@ -1,0 +1,31 @@
+# Fixture for tools/check-pins tests: the same schema shape as
+# .github/workflows/action-self-test.yaml with deliberately different
+# pin values, so a test that sees them proves the tool reads the file
+# instead of hardcoding the checked-in pins. The local `uses:` paths
+# must be skipped: they are this repository's own actions, not pinned
+# external inputs.
+name: fixture self-test
+on:
+  schedule:
+    - cron: '0 0 0 0 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 42
+    steps:
+      - name: Check out
+        uses: actions/checkout@eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee # v9.9.9
+
+      - name: Create the clusters
+        uses: ./.github/actions/create
+        with:
+          count: '2'
+
+      - name: Delete the clusters
+        if: always()
+        uses: ./.github/actions/delete
