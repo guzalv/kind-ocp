@@ -113,6 +113,74 @@ excluded entry
 	}
 }
 
+// TestReportEscapesControlCharacters pins the renderer's chokepoint:
+// upstream-derived reason and detail text carrying control characters
+// — a forged line break, a carriage return, a terminal escape — or a
+// runner workflow-command introducer renders with every control
+// character escaped and every # doubled, so no line of the report is
+// forged and no command sequence survives whole (the security
+// precondition for wiring the network checkers; the runner parses
+// ::name:: at a line start and ##[name] anywhere on a line).
+func TestReportEscapesControlCharacters(t *testing.T) {
+	entries := []entry{
+		{
+			name:      "drifted entry",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome: result{
+				state: stateDrifted,
+				details: []driftDetail{{
+					kind: driftContent,
+					text: "upstream says:\r\n::error::forged\n\x1b[31mred\x1b[0m",
+				}},
+			},
+		},
+		{
+			name:      "unknown entry",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome: result{
+				state:  stateUnknown,
+				reason: "5xx after retries (body: ##[error]injected\x00)",
+			},
+		},
+	}
+	var b strings.Builder
+	generated := time.Date(2026, 11, 27, 17, 0, 0, 0, time.UTC)
+	if err := render(&b, generated, entries); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	got := b.String()
+	// No control character survives raw, and no workflow-command
+	// introducer stays whole: every # is doubled, so ##[ cannot
+	// re-form, and every newline is escaped, so :: can never start a
+	// line the renderer did not write.
+	for _, raw := range []string{"\r", "\n\n\n,", "\x1b", "\x00"} {
+		if strings.Contains(got, raw) {
+			t.Errorf("the report carries the raw control character %q:\n%s", raw, got)
+		}
+	}
+	if strings.Contains(got, "##[") {
+		t.Errorf("the report carries an unescaped legacy command introducer:\n%s", got)
+	}
+	// The escapes are visible, not silent.
+	for _, escaped := range []string{`\u000a`, `\u000d`, `\u001b`, `\u0000`, `\#\#`} {
+		if !strings.Contains(got, escaped) {
+			t.Errorf("the report does not show the escape %q:\n%s", escaped, got)
+		}
+	}
+	// Every line still starts where the renderer put it: no forged
+	// report lines, no command-shaped line starts.
+	for _, line := range strings.Split(got, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, "::") || strings.HasPrefix(trimmed, "##[") {
+			t.Errorf("a forged workflow-command line survived: %q", line)
+		}
+	}
+}
+
 // TestReportCoversEveryInventoryEntry runs the real inventory (over
 // the fixtures) through render and checks the report names every
 // entry, every recorded exclusion reason, and every pending-checker

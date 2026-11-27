@@ -12,6 +12,10 @@ The pin table itself lives in the root README ("Defaults and pins").
 - **openshift/api**: bump the go.mod requirement, then `make generate`
   (regenerates the build-time pin file: commit digests and the expected
   manifest digests). The pin file and go.mod are kept in sync by test.
+  When a bump moves the module to a newer release cycle, also move
+  `trackedStableChannel` in `tools/check-pins/cincinnati.go` to that
+  cycle's stable minor — the weekly staleness check compares the pin
+  against that channel's newest payload.
 - **platform-objects**: `make regenerate` refetches the pinned upstream
   commits, splices between the managed markers, and records fixtures;
   review the diff like any vendored content.

@@ -19,17 +19,22 @@
 // 5xx after bounded retries, an unparseable upstream payload — is
 // unknown with the reason, never drift, and never fails the run.
 // Same-tag digest changes are reported as a drift kind separate from
-// newer releases wherever both can occur.
+// newer releases wherever both can occur. The source checks speak
+// upstream only through the bounded HTTP client (see httpclient.go):
+// reviewed https destinations, per-request timeouts, bounded retries
+// honoring the rate-limit conventions, size-capped bodies.
 //
 // Exit status: 0 whenever the tool produced a complete report,
 // whatever the classifications — the report is advisory, and drift
 // persists until a human merges a bump anyway. Non-zero only on
 // structural failure: an unexpected argument (the tool defines no
 // arguments and no flags), an unreadable inventory (go.mod, the
-// consumer actions' YAML), a report that cannot be produced. The
-// tool performs no writes outside its own output: no edits, no
-// commits, no pull requests, no issue writes. The recorded future
-// policy for issue
+// consumer actions' YAML, a reshaped committed asset the checker
+// cannot read), a report that cannot be produced, or a broken tool
+// constant (a source policy refusal, such as a Cincinnati channel
+// that is not stable-<minor>). The tool performs no writes outside
+// its own output: no edits, no commits, no pull requests, no issue
+// writes. The recorded future policy for issue
 // writes — one fixed serialized issue, edited only on material
 // change, never closed on partial results, promoted only once the
 // signal proves useful — is a design record in docs/PLAN.md, not
@@ -37,19 +42,30 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"time"
 )
 
+// runBudget bounds the whole run: every request is individually
+// bounded (per-request timeout, retry cap), and the request count is
+// fixed by the inventory, but a pathologically slow source could still
+// stretch the sum; the budget cuts that off, and the checkers report
+// the cutoff as unknown results — the report still completes.
+const runBudget = 15 * time.Minute
+
 func main() {
-	if err := run(os.Stdout, os.Args[1:], repoFiles{
+	ctx, cancel := context.WithTimeout(context.Background(), runBudget)
+	defer cancel()
+	if err := run(ctx, os.Stdout, os.Args[1:], repoFiles{
 		gomod:    "go.mod",
 		create:   ".github/actions/create/action.yml",
 		delete:   ".github/actions/delete/action.yml",
 		selfTest: ".github/workflows/action-self-test.yaml",
-	}); err != nil {
+	}, http.DefaultTransport); err != nil {
 		fmt.Fprintf(os.Stderr, "check-pins: %v\n", err)
 		os.Exit(1)
 	}
@@ -67,9 +83,12 @@ type repoFiles struct {
 // run produces one complete report on w. It takes the program's
 // arguments (main passes os.Args[1:]) and fails on any of them —
 // check-pins defines no arguments and no flags — before anything is
-// read or rendered. Otherwise it fails only on structural problems —
-// see the package doc for the exit semantics.
-func run(w io.Writer, args []string, files repoFiles) error {
+// read or rendered. It takes the HTTP transport the source checks run
+// over (main passes the default one; tests replay canned responses
+// through a fake, keeping them network-free). Otherwise it fails only
+// on structural problems — see the package doc for the exit
+// semantics; upstream failures are unknown results inside the report.
+func run(ctx context.Context, w io.Writer, args []string, files repoFiles, transport http.RoundTripper) error {
 	if len(args) > 0 {
 		return fmt.Errorf("unexpected argument %q: check-pins takes no arguments or flags", args[0])
 	}
@@ -85,5 +104,25 @@ func run(w io.Writer, args []string, files repoFiles) error {
 	if err != nil {
 		return err
 	}
-	return render(w, time.Now().UTC(), inventory(kindLibrary, actions))
+	apiClient := newOpenShiftAPIClient(transport)
+	platformClient := newPlatformObjectsClient(transport)
+	entries := inventory(kindLibrary, actions, checkers{
+		openshiftAPI: func(ctx context.Context) (result, error) {
+			return checkOpenShiftAPI(ctx, apiClient)
+		},
+		platformObjects: func(ctx context.Context) (result, error) {
+			return checkPlatformObjects(ctx, platformClient)
+		},
+	})
+	for i := range entries {
+		if entries[i].check == nil {
+			continue
+		}
+		res, err := entries[i].check(ctx)
+		if err != nil {
+			return err
+		}
+		entries[i].outcome = res
+	}
+	return render(w, time.Now().UTC(), entries)
 }

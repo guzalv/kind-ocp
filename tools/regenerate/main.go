@@ -85,7 +85,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -358,11 +357,11 @@ type spliceSpec struct {
 // spliced argument maps. The current file is read from assetsDir; nothing
 // is written here.
 func updateObjects(fetched map[string][]byte, assetsDir string) ([]byte, error) {
-	kasArgs, err := upstreamArguments(fetched["kas-defaultconfig.yaml"], kasRepo, kasCommit, defaultConfigPath, "apiServerArguments")
+	kasArgs, err := platformobjects.UpstreamArguments(fetched["kas-defaultconfig.yaml"], kasRepo, kasCommit, defaultConfigPath, "apiServerArguments")
 	if err != nil {
 		return nil, err
 	}
-	kcmArgs, err := upstreamArguments(fetched["kcm-defaultconfig.yaml"], kcmRepo, kcmCommit, defaultConfigPath, "extendedArguments")
+	kcmArgs, err := platformobjects.UpstreamArguments(fetched["kcm-defaultconfig.yaml"], kcmRepo, kcmCommit, defaultConfigPath, "extendedArguments")
 	if err != nil {
 		return nil, err
 	}
@@ -398,65 +397,6 @@ func updateObjects(fetched map[string][]byte, assetsDir string) ([]byte, error) 
 		return nil, fmt.Errorf("validating the spliced %s: %w", objectsFile, err)
 	}
 	return updated, nil
-}
-
-// upstreamArguments reads one argument field (apiServerArguments,
-// extendedArguments) from an upstream default config and returns it as
-// the map of argument name to its values that the ConfigMap blobs embed.
-// The values are coerced to the strings the real types use — "true" for
-// booleans, decimals for numbers — and anything else (a null, a nested
-// object) is refused: it is not the shape the ConfigMap carries, and
-// guessing a rendering for it would silently change what the layer
-// applies.
-func upstreamArguments(config []byte, repo, commit, sourcePath, field string) (map[string][]string, error) {
-	var doc map[string]any
-	if err := yaml.Unmarshal(config, &doc); err != nil {
-		return nil, fmt.Errorf("parsing %s@%s %s: %w", repo, commit, sourcePath, err)
-	}
-	raw, ok := doc[field]
-	if !ok {
-		return nil, fmt.Errorf("%s@%s %s carries no %q field (has the upstream schema changed?)", repo, commit, sourcePath, field)
-	}
-	arguments, ok := raw.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("%s@%s %s: %q is a %T, want a map of argument names to value lists", repo, commit, sourcePath, field, raw)
-	}
-	out := make(map[string][]string, len(arguments))
-	for name, values := range arguments {
-		list, ok := values.([]any)
-		if !ok {
-			return nil, fmt.Errorf("%s@%s %s: argument %q is a %T, want a list of values", repo, commit, sourcePath, name, values)
-		}
-		strs := make([]string, 0, len(list))
-		for _, v := range list {
-			s, err := coerceArgumentValue(v)
-			if err != nil {
-				return nil, fmt.Errorf("%s@%s %s: argument %q: %w", repo, commit, sourcePath, name, err)
-			}
-			strs = append(strs, s)
-		}
-		out[name] = strs
-	}
-	return out, nil
-}
-
-// coerceArgumentValue renders one upstream argument value as the string
-// the ConfigMap's map[string][]string shape carries.
-func coerceArgumentValue(v any) (string, error) {
-	switch x := v.(type) {
-	case string:
-		return x, nil
-	case bool:
-		return strconv.FormatBool(x), nil
-	case int:
-		return strconv.Itoa(x), nil
-	case int64:
-		return strconv.FormatInt(x, 10), nil
-	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64), nil
-	default:
-		return "", fmt.Errorf("value %v is a %T, not a scalar with a string rendering", v, v)
-	}
 }
 
 // The UPSTREAM marker lines the splice recognizes.

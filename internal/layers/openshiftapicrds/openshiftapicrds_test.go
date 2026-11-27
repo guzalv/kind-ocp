@@ -22,7 +22,7 @@ import (
 
 func TestCRDURL(t *testing.T) {
 	t.Run("pinned commit and module path build the fetch URL", func(t *testing.T) {
-		got, err := crdURL(ModuleCommit, "config/v1/zz_generated.crd-manifests/0000_10_config-operator_01_apiservers-Default.crd.yaml")
+		got, err := ManifestURL(ModuleCommit, "config/v1/zz_generated.crd-manifests/0000_10_config-operator_01_apiservers-Default.crd.yaml")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -34,9 +34,9 @@ func TestCRDURL(t *testing.T) {
 
 	for _, commit := range []string{"", "54a3998d81eb", "54a3998d81eb911e1abb2ffab8b57bfd0571a7350", "main", "HEAD"} {
 		t.Run("rejects commit "+commit, func(t *testing.T) {
-			_, err := crdURL(commit, "config/v1/zz_generated.crd-manifests/x.crd.yaml")
+			_, err := ManifestURL(commit, "config/v1/zz_generated.crd-manifests/x.crd.yaml")
 			if err == nil || !strings.Contains(err.Error(), "invalid openshift/api commit") {
-				t.Fatalf("crdURL(%q) = %v, want a commit rejection", commit, err)
+				t.Fatalf("ManifestURL(%q) = %v, want a commit rejection", commit, err)
 			}
 		})
 	}
@@ -52,9 +52,9 @@ func TestCRDURL(t *testing.T) {
 		"config/v1/../x.crd.yaml",
 	} {
 		t.Run("rejects path "+path, func(t *testing.T) {
-			_, err := crdURL(ModuleCommit, path)
+			_, err := ManifestURL(ModuleCommit, path)
 			if err == nil || !strings.Contains(err.Error(), "invalid openshift/api manifest path") {
-				t.Fatalf("crdURL(path %q) = %v, want a path rejection", path, err)
+				t.Fatalf("ManifestURL(path %q) = %v, want a path rejection", path, err)
 			}
 		})
 	}
@@ -150,7 +150,7 @@ func moduleTransport(t *testing.T) *urlTransport {
 	t.Helper()
 	bodies := map[string][]byte{}
 	for _, src := range CRDSources {
-		url, err := crdURL(ModuleCommit, src.Path)
+		url, err := ManifestURL(ModuleCommit, src.Path)
 		if err != nil {
 			panic(err) // the table's paths are pinned by test; a bad one is a bug
 		}
@@ -274,7 +274,7 @@ func TestLoadCRDs(t *testing.T) {
 		}
 		// Exactly the corrupt entry was refetched — never the whole
 		// cache.
-		wantURL, err := crdURL(ModuleCommit, victim.Path)
+		wantURL, err := ManifestURL(ModuleCommit, victim.Path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -322,7 +322,7 @@ func TestLoadCRDs(t *testing.T) {
 		}
 		// Exactly the oversized entry was refetched — one replacement,
 		// never the whole cache.
-		wantURL, err := crdURL(ModuleCommit, victim.Path)
+		wantURL, err := ManifestURL(ModuleCommit, victim.Path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -353,7 +353,7 @@ func TestLoadCRDs(t *testing.T) {
 		} else if cached {
 			t.Error("cached = true after fetching a missing entry")
 		}
-		wantURL, err := crdURL(ModuleCommit, victim.Path)
+		wantURL, err := ManifestURL(ModuleCommit, victim.Path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -365,7 +365,7 @@ func TestLoadCRDs(t *testing.T) {
 	t.Run("a download that does not match the pin is refused and nothing is written", func(t *testing.T) {
 		env := cacheEnv(t)
 		victim := CRDSources[0]
-		wantURL, err := crdURL(ModuleCommit, victim.Path)
+		wantURL, err := ManifestURL(ModuleCommit, victim.Path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -389,7 +389,7 @@ func TestLoadCRDs(t *testing.T) {
 	t.Run("a download that is another CRD is refused", func(t *testing.T) {
 		env := cacheEnv(t)
 		victim := CRDSources[0]
-		wantURL, err := crdURL(ModuleCommit, victim.Path)
+		wantURL, err := ManifestURL(ModuleCommit, victim.Path)
 		if err != nil {
 			t.Fatal(err)
 		}

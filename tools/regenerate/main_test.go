@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 )
 
 // committedAssetsDir locates the committed assets relative to this test
@@ -1126,7 +1128,7 @@ func TestUpstreamArgumentsCoercion(t *testing.T) {
   an-int:
   - 10
 `)
-	args, err := upstreamArguments(config, "repo", "commit", "path", "apiServerArguments")
+	args, err := platformobjects.UpstreamArguments(config, "repo", "commit", "path", "apiServerArguments")
 	if err != nil {
 		t.Fatalf("upstreamArguments: %v", err)
 	}

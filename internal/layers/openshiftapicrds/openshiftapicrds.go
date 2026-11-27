@@ -150,16 +150,21 @@ var CRDSources = []CRDSource{
 	{Name: "securitycontextconstraints.security.openshift.io", Path: "security/v1/zz_generated.crd-manifests/0000_03_config-operator_01_securitycontextconstraints.crd.yaml"},
 }
 
-// crdURL builds the fetch URL for one CRD manifest at the given commit.
-// The commit must be a full 40-hex SHA and the path a plain relative
-// module path — both are generated or pinned constants here, and
-// anything else is a generation bug to refuse, not a URL to try: a
+// ManifestURL builds the fetch URL for one CRD manifest at the given
+// commit. The commit must be a full 40-hex SHA and the path a plain
+// relative module path — both are generated or pinned constants here,
+// and anything else is a generation bug to refuse, not a URL to try: a
 // shortened ref would hand the choice of commit to GitHub's resolver,
 // and a path with separators or URL metacharacters could address
 // something other than the pinned manifest. path.Clean — not
 // filepath.Clean — because this is a slash-separated module path, not
 // an operating-system path.
-func crdURL(commit, modulePath string) (string, error) {
+//
+// Exported for tools/check-pins, which fetches the same manifests from
+// the stable payload's openshift/api commit over the same addressing:
+// one builder means the checker and the layer can never disagree about
+// where a pinned manifest lives.
+func ManifestURL(commit, modulePath string) (string, error) {
 	if !commitPattern.MatchString(commit) {
 		return "", fmt.Errorf("invalid openshift/api commit %q: must be a full 40-hex SHA — regenerate the pin file (go generate ./internal/layers/openshiftapicrds)", commit)
 	}

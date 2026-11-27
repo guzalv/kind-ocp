@@ -163,7 +163,7 @@ func (c crdCache) fetch(ctx context.Context, transport http.RoundTripper, indice
 	objs := make([]*unstructured.Unstructured, 0, len(indices))
 	for _, idx := range indices {
 		src := CRDSources[idx]
-		url, err := crdURL(ModuleCommit, src.Path)
+		url, err := ManifestURL(ModuleCommit, src.Path)
 		if err != nil {
 			return nil, err
 		}

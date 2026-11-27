@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,10 +17,12 @@ import (
 )
 
 // fixtureInventory builds the inventory over the testdata fixtures,
-// whose pin values deliberately differ from the checked-in ones.
+// whose pin values deliberately differ from the checked-in ones. No
+// source checker is wired: the entries carry their placeholder
+// outcomes, the shape the driver sees before it runs the checks.
 func fixtureInventory(t *testing.T) []entry {
 	t.Helper()
-	return inventory("v0.33.0", fixturePins(t))
+	return inventory("v0.33.0", fixturePins(t), checkers{})
 }
 
 // TestInventoryEntrySet pins the inventory: every entry the report
@@ -50,23 +53,66 @@ func TestInventoryEntrySet(t *testing.T) {
 		if e.enforcing == "" || e.bump == "" {
 			t.Errorf("%s: enforcing location and bump instructions must both be set", e.name)
 		}
-		// No checker has landed yet (increments 2-4): every entry is
+		// Checkers not yet landed (increments 3-4): every entry is
 		// unknown with the note naming its increment, or excluded
-		// with the recorded reason.
+		// with the recorded reason; a wired entry carries the
+		// not-run placeholder its driver overwrites.
 		switch e.outcome.state {
 		case stateUnknown, stateExcluded:
 			if e.outcome.reason == "" {
 				t.Errorf("%s: outcome %d carries no reason", e.name, e.outcome.state)
 			}
 		default:
-			t.Errorf("%s: outcome is %v; without a checker it must be unknown or excluded", e.name, e.outcome.state)
+			t.Errorf("%s: outcome is %v; without running a checker it must be unknown or excluded", e.name, e.outcome.state)
 		}
 		if len(e.outcome.details) != 0 {
-			t.Errorf("%s: outcome carries drift details with no checker landed", e.name)
+			t.Errorf("%s: outcome carries drift details with no checker run", e.name)
 		}
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("inventory entries:\n got  %v\n want %v", got, want)
+	}
+}
+
+// TestInventoryWiresTheLandedCheckers pins the checker wiring: the two
+// landed source checks are attached to their entries, and only those
+// (an excluded or pending entry wires no checker).
+func TestInventoryWiresTheLandedCheckers(t *testing.T) {
+	var ranOpenshiftAPI, ranPlatformObjects bool
+	entries := inventory("v0.33.0", fixturePins(t), checkers{
+		openshiftAPI: func(context.Context) (result, error) {
+			ranOpenshiftAPI = true
+			return result{state: stateCurrent}, nil
+		},
+		platformObjects: func(context.Context) (result, error) {
+			ranPlatformObjects = true
+			return result{state: stateCurrent}, nil
+		},
+	})
+	for _, e := range entries {
+		if e.check == nil {
+			continue
+		}
+		res, err := e.check(context.Background())
+		if err != nil {
+			t.Fatalf("%s: its wired checker failed: %v", e.name, err)
+		}
+		if res.state != stateCurrent || e.outcome.state != stateUnknown {
+			t.Errorf("%s: the driver has not run its checker yet, but the outcomes are %v then %v", e.name, res.state, e.outcome.state)
+		}
+	}
+	if !ranOpenshiftAPI || !ranPlatformObjects {
+		t.Errorf("the wired checkers did not both run through the inventory entries (api=%v platform=%v)", ranOpenshiftAPI, ranPlatformObjects)
+	}
+	// Exactly the two landed entries carry checkers.
+	wired := 0
+	for _, e := range entries {
+		if e.check != nil {
+			wired++
+		}
+	}
+	if wired != 2 {
+		t.Errorf("%d inventory entries carry a wired checker, want the two landed ones", wired)
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -17,12 +18,15 @@ func realRepoFiles() repoFiles {
 }
 
 // TestRunProducesACompleteReport is the run-level contract: the real
-// inventory, rendered end to end against the real go.mod and the real
-// consumer-action YAML, produces the report header and exits nil —
-// whatever the classifications (AC-5.3's exit-0 side).
+// inventory, rendered end to end against the real go.mod, the real
+// consumer-action YAML, and canned upstream responses for the two
+// landed source checks, produces the report header and exits nil —
+// whatever the classifications (AC-5.3's exit-0 side). The canned
+// responses serve the pinned bytes at both refs, so both checks
+// report current against the real committed assets.
 func TestRunProducesACompleteReport(t *testing.T) {
 	var b strings.Builder
-	if err := run(&b, nil, realRepoFiles()); err != nil {
+	if err := run(context.Background(), &b, nil, realRepoFiles(), currentSourcesTransport(t)); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	got := b.String()
@@ -42,6 +46,16 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the report is missing the consumer-action pin line prefix %q", want)
+		}
+	}
+	// The two landed checks ran and classified against the canned
+	// current sources: not the not-run placeholder, not unknown.
+	for _, name := range []string{
+		"openshift/api CRDs (18 consumed manifests)",
+		"platform-objects managed content",
+	} {
+		if !strings.Contains(got, name+"\n  pinned:") {
+			t.Errorf("the report is missing the entry %q", name)
 		}
 	}
 }
@@ -90,8 +104,11 @@ func TestRunFailsOnAnUnreadableInventory(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var b strings.Builder
-			if err := run(&b, nil, tc.files); err == nil {
+			if err := run(context.Background(), &b, nil, tc.files, nil); err == nil {
 				t.Fatalf("run succeeded against %s, want a structural failure", tc.name)
+			}
+			if b.Len() != 0 {
+				t.Errorf("run wrote a report despite the structural failure: %q", firstLine(b.String()))
 			}
 		})
 	}
@@ -108,7 +125,7 @@ func TestRunReadsTheFixtureFiles(t *testing.T) {
 		delete:   "testdata/delete.action.yml",
 		selfTest: "testdata/self-test.yaml",
 	}
-	if err := run(&b, nil, files); err != nil {
+	if err := run(context.Background(), &b, nil, files, currentSourcesTransport(t)); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	got := b.String()
@@ -131,7 +148,7 @@ func TestRunReadsTheFixtureFiles(t *testing.T) {
 // printed a full report and exited 0).
 func TestRunRefusesArguments(t *testing.T) {
 	var b strings.Builder
-	err := run(&b, []string{"--bad-flag"}, realRepoFiles())
+	err := run(context.Background(), &b, []string{"--bad-flag"}, realRepoFiles(), nil)
 	if err == nil {
 		t.Fatal("run accepted --bad-flag, want the refusal")
 	}
@@ -148,7 +165,7 @@ func TestRunRefusesArguments(t *testing.T) {
 	// must not shadow it (the run-from-subdir remedy stays reachable
 	// for the no-argument case).
 	var b2 strings.Builder
-	err = run(&b2, []string{"--bad-flag"}, repoFiles{gomod: "testdata/no-such-go.mod"})
+	err = run(context.Background(), &b2, []string{"--bad-flag"}, repoFiles{gomod: "testdata/no-such-go.mod"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "--bad-flag") {
 		t.Errorf("the argument refusal must fire before the inventory read, got %v", err)
 	}

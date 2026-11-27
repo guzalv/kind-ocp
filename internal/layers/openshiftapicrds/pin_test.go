@@ -112,7 +112,7 @@ func TestCRDSourcesAgainstModule(t *testing.T) {
 		// The entry must also build the exact URL the runtime fetch
 		// uses: an unbuildable path is a per-entry error, not a
 		// create-run surprise.
-		if _, err := crdURL(ModuleCommit, src.Path); err != nil {
+		if _, err := ManifestURL(ModuleCommit, src.Path); err != nil {
 			t.Errorf("CRD %s: %v", src.Name, err)
 		}
 

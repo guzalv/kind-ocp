@@ -1,0 +1,507 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// insecureTransport trusts the https test servers' self-signed
+// certificates, so the client's https-only rule is exercised over real
+// TLS instead of being bypassed.
+var insecureTransport = &http.Transport{
+	TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+}
+
+// fakeTransport serves canned responses two ways: exact-URL files
+// (content fetches — CRD manifests, upstream files) and prefix queues
+// (protocol flows, where each request consumes the head of the
+// matching queue and an exhausted queue fails). It never dials, so
+// tests stay network-free; the client's URL and redirect validation
+// still runs in full, because that happens before the transport is
+// consulted.
+type fakeTransport struct {
+	mu       sync.Mutex
+	queues   map[string][]fakeResponse
+	files    map[string]fakeResponse
+	requests []string
+}
+
+// fakeResponse is one canned transport result: a response, or a
+// transport error.
+type fakeResponse struct {
+	status int
+	header http.Header
+	body   string
+	err    error
+}
+
+func (f *fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, req.URL.String())
+	// A cancelled request never reaches a real server; the fake honors
+	// the same contract so the client's cancellation path is exercised
+	// as it would be over a real connection.
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if resp, ok := f.files[req.URL.String()]; ok {
+		return resp.respond(req), nil
+	}
+	for prefix, queue := range f.queues {
+		if !strings.HasPrefix(req.URL.String(), prefix) {
+			continue
+		}
+		if len(queue) == 0 {
+			return nil, fmt.Errorf("fakeTransport: queue for %s is exhausted", prefix)
+		}
+		resp := queue[0]
+		f.queues[prefix] = queue[1:]
+		if resp.err != nil {
+			return nil, resp.err
+		}
+		return resp.respond(req), nil
+	}
+	return nil, fmt.Errorf("fakeTransport: no canned response for %s", req.URL)
+}
+
+// respond renders one canned result as an http.Response.
+func (r fakeResponse) respond(req *http.Request) *http.Response {
+	header := r.header
+	if header == nil {
+		header = http.Header{}
+	}
+	return &http.Response{
+		StatusCode: r.status,
+		Status:     fmt.Sprintf("%d %s", r.status, http.StatusText(r.status)),
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(r.body)),
+		Request:    req,
+	}
+}
+
+func (f *fakeTransport) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
+}
+
+// requested reports whether one exact URL was consulted.
+func (f *fakeTransport) requested(url string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, got := range f.requests {
+		if got == url {
+			return true
+		}
+	}
+	return false
+}
+
+// recordedSleeper replaces the production sleeper: it records every
+// wait it was asked for and returns immediately, so backoff behavior
+// is asserted without real sleeps.
+type recordedSleeper struct {
+	mu    sync.Mutex
+	waits []time.Duration
+}
+
+func (s *recordedSleeper) sleep(ctx context.Context, d time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.waits = append(s.waits, d)
+	return ctx.Err()
+}
+
+func (s *recordedSleeper) recorded() []time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]time.Duration(nil), s.waits...)
+}
+
+// pinnedClock is a fixed clock; tests move it explicitly.
+type pinnedClock struct{ t time.Time }
+
+func (p *pinnedClock) now() time.Time { return p.t }
+
+// testClient builds a client over the fake transport with the recorded
+// sleeper and a pinned clock, returning all three.
+func testClient(queues map[string][]fakeResponse, allowedHosts ...string) (*boundedClient, *fakeTransport, *recordedSleeper, *pinnedClock) {
+	tr := &fakeTransport{queues: queues}
+	sleeper := &recordedSleeper{}
+	clock := &pinnedClock{t: time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)}
+	c := &boundedClient{
+		transport:    tr,
+		allowedHosts: allowedHosts,
+		timeout:      5 * time.Second,
+		retries:      3,
+		maxBody:      1024,
+		sleep:        sleeper.sleep,
+		now:          clock.now,
+	}
+	return c, tr, sleeper, clock
+}
+
+// TestGetRefusesNonHttpsAndUnreviewedDestinations pins the destination
+// rule: the request URL must be absolute https on an allowed host, and
+// nothing is consulted when it is not — no request leaves the client
+// for a refused URL.
+func TestGetRefusesNonHttpsAndUnreviewedDestinations(t *testing.T) {
+	c, tr, _, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
+	for name, url := range map[string]string{
+		"plain http":      "http://api.example.test/graph",
+		"no scheme":       "api.example.test/graph",
+		"unreviewed host": "https://evil.test/graph",
+		// An exact allowlist entry does not open its subdomains; only
+		// wildcard entries do.
+		"subdomain of exactly-allowed host": "https://sub.api.example.test/graph",
+	} {
+		if _, err := c.get(context.Background(), url); err == nil {
+			t.Errorf("%s: get(%q) succeeded, want a refusal", name, url)
+		}
+	}
+	if tr.requestCount() != 0 {
+		t.Errorf("a refused URL still reached the transport: %v", tr.requests)
+	}
+}
+
+// TestGetAcceptsWildcardHosts pins the wildcard rule the registry
+// checker needs: quay.io's blob endpoint redirects to CDN subdomains
+// under *.quay.io.
+func TestGetAcceptsWildcardHosts(t *testing.T) {
+	hosts := []string{"quay.io", "*.quay.io"}
+	for _, host := range []string{"quay.io", "cdn01.quay.io", "cdn-us-5.quay.io"} {
+		u := "https://" + host + "/v2/"
+		if _, err := parseAllowedURL(u, hosts); err != nil {
+			t.Errorf("parseAllowedURL(%q) = %v, want allowed", u, err)
+		}
+	}
+	// The wildcard does not open lookalike registrable domains.
+	if _, err := parseAllowedURL("https://notquay.io/v2/", hosts); err == nil {
+		t.Error("parseAllowedURL(notquay.io) allowed under *.quay.io, want a refusal")
+	}
+}
+
+// TestGetRefusesUnreviewedRedirects pins the redirect half of the
+// destination rule: a redirect to a non-https URL or an unreviewed host
+// is refused before the redirected request is ever issued.
+func TestGetRefusesUnreviewedRedirects(t *testing.T) {
+	c, _, _, _ := testClient(map[string][]fakeResponse{
+		"https://api.example.test/redirect-http": {
+			{status: 302, header: http.Header{"Location": {"http://api.example.test/target"}}},
+		},
+		"https://api.example.test/redirect-away": {
+			{status: 302, header: http.Header{"Location": {"https://evil.test/target"}}},
+		},
+		"https://api.example.test/redirect-home": {
+			{status: 302, header: http.Header{"Location": {"https://api.example.test/target"}}},
+		},
+		"https://api.example.test/target": {
+			{status: 200, body: "ok"},
+		},
+	}, "api.example.test")
+
+	if _, err := c.get(context.Background(), "https://api.example.test/redirect-http"); err == nil {
+		t.Error("an http redirect was followed, want a refusal")
+	}
+	if _, err := c.get(context.Background(), "https://api.example.test/redirect-away"); err == nil {
+		t.Error("a redirect to an unreviewed host was followed, want a refusal")
+	}
+	// The same-host redirect stays allowed, and the target is fetched.
+	body, err := c.get(context.Background(), "https://api.example.test/redirect-home")
+	if err != nil {
+		t.Fatalf("the reviewed redirect was refused: %v", err)
+	}
+	if string(body) != "ok" {
+		t.Errorf("redirected body = %q, want %q", body, "ok")
+	}
+}
+
+// TestGetTimesOutAgainstAStalledServer pins the per-request timeout
+// against a real server that accepts the connection and never answers.
+func TestGetTimesOutAgainstAStalledServer(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release // stall until the test releases the handler
+	}))
+	// LIFO: release the stalled handler first, then let Server.Close
+	// (which waits for outstanding requests) proceed.
+	defer srv.Close()
+	defer close(release)
+	c := &boundedClient{
+		transport:    insecureTransport,
+		allowedHosts: []string{strings.TrimPrefix(srv.URL, "https://")},
+		timeout:      50 * time.Millisecond,
+		retries:      0, // one attempt: the timeout itself is under test
+		maxBody:      1024,
+		sleep:        sleepContext,
+		now:          time.Now,
+	}
+	start := time.Now()
+	_, err := c.get(context.Background(), srv.URL+"/graph")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("a stalled server produced a result, want a timeout error")
+	}
+	if !strings.Contains(err.Error(), "Client.Timeout") && !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Errorf("the error does not name a timeout: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("the stalled fetch took %s, want a fast timeout failure", elapsed)
+	}
+}
+
+// TestGetRetriesWithinItsBoundAndThenFails pins the retry bound: a
+// dead source is attempted exactly once per retry (four attempts for
+// three retries), each preceded by a backoff wait.
+func TestGetRetriesWithinItsBoundAndThenFails(t *testing.T) {
+	c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
+		"https://api.example.test/graph": {
+			{status: 503, body: "down"},
+			{status: 503, body: "down"},
+			{status: 503, body: "down"},
+			{status: 503, body: "down"},
+			{status: 503, body: "down"}, // must never be served
+		},
+	}, "api.example.test")
+	_, err := c.get(context.Background(), "https://api.example.test/graph")
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("a permanently failing source returned %v, want the status error", err)
+	}
+	if got := tr.requestCount(); got != 4 {
+		t.Errorf("a dead source was attempted %d times, want 4 (one per retry)", got)
+	}
+	waits := sleeper.recorded()
+	if len(waits) != 3 {
+		t.Errorf("recorded %d backoff waits, want 3", len(waits))
+	}
+}
+
+// TestGetRecoversAfterTransientFailures pins the recovery path: a
+// source that fails twice then answers is fetched whole, with the
+// exponential fallback waits between attempts.
+func TestGetRecoversAfterTransientFailures(t *testing.T) {
+	c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
+		"https://api.example.test/graph": {
+			{status: 500, body: "boom"},
+			{err: fmt.Errorf("connection reset by peer")},
+			{status: 200, body: `{"nodes":[]}`},
+		},
+	}, "api.example.test")
+	body, err := c.get(context.Background(), "https://api.example.test/graph")
+	if err != nil {
+		t.Fatalf("a transiently failing source did not recover: %v", err)
+	}
+	if string(body) != `{"nodes":[]}` {
+		t.Errorf("body = %q, want the served JSON", body)
+	}
+	if got := tr.requestCount(); got != 3 {
+		t.Errorf("the source was attempted %d times, want 3", got)
+	}
+	waits := sleeper.recorded()
+	if len(waits) != 2 {
+		t.Fatalf("recorded %d backoff waits, want 2", len(waits))
+	}
+	// No rate-limit signal: exponential backoff, base then double.
+	if waits[0] != backoffBase || waits[1] != 2*backoffBase {
+		t.Errorf("exponential backoff waits = %v, want [%s %s]", waits, backoffBase, 2*backoffBase)
+	}
+}
+
+// TestGetDoesNotRetryClientErrors pins the other half of the retry
+// rule: a 4xx other than 429 is terminal — retrying a 404 cannot
+// produce a different file.
+func TestGetDoesNotRetryClientErrors(t *testing.T) {
+	c, tr, _, _ := testClient(map[string][]fakeResponse{
+		"https://api.example.test/graph": {
+			{status: 404, body: "no such channel"},
+			{status: 200, body: "must not be served"},
+		},
+	}, "api.example.test")
+	_, err := c.get(context.Background(), "https://api.example.test/graph")
+	if err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("a 404 returned %v, want the status error", err)
+	}
+	if got := tr.requestCount(); got != 1 {
+		t.Errorf("a 404 was retried: %d attempts, want 1", got)
+	}
+}
+
+// TestGetHonorsRetryAfter pins the Retry-After half of the rate-limit
+// policy: delay-seconds and HTTP-date both replace the exponential
+// fallback, and the wait is clamped to the maximum.
+func TestGetHonorsRetryAfter(t *testing.T) {
+	t.Run("delay-seconds", func(t *testing.T) {
+		c, _, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/graph": {
+				{status: 429, header: http.Header{"Retry-After": {"7"}}, body: "slow down"},
+				{status: 200, body: "ok"},
+			},
+		}, "api.example.test")
+		if _, err := c.get(context.Background(), "https://api.example.test/graph"); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if waits := sleeper.recorded(); len(waits) != 1 || waits[0] != 7*time.Second {
+			t.Errorf("Retry-After: 7 produced waits %v, want [7s]", waits)
+		}
+	})
+	t.Run("http-date", func(t *testing.T) {
+		c, _, sleeper, clock := testClient(map[string][]fakeResponse{
+			"https://api.example.test/graph": {
+				{status: 503, header: http.Header{"Retry-After": {"Fri, 27 Nov 2026 12:00:45 GMT"}}, body: "down"},
+				{status: 200, body: "ok"},
+			},
+		}, "api.example.test")
+		if _, err := c.get(context.Background(), "https://api.example.test/graph"); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		// The pinned clock reads 12:00:00; the date names 12:00:45.
+		if waits := sleeper.recorded(); len(waits) != 1 || waits[0] != 45*time.Second {
+			t.Errorf("a 45-second Retry-After date produced waits %v, want [45s] (clock %s)", waits, clock.now())
+		}
+	})
+}
+
+// TestGetHonorsRateLimitHeaders pins the GitHub-style X-RateLimit pair:
+// a remaining count of zero with a future reset epoch replaces the
+// exponential fallback; other remaining counts do not.
+func TestGetHonorsRateLimitHeaders(t *testing.T) {
+	t.Run("exhausted with a future reset", func(t *testing.T) {
+		c, _, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/graph": {
+				{status: 429, header: header(
+					"X-RateLimit-Remaining", "0",
+					"X-RateLimit-Reset", "1795780830"), body: "rate limited"}, // reset 2026-11-27 12:00:30 UTC, 30s past the pinned clock
+				{status: 200, body: "ok"},
+			},
+		}, "api.example.test")
+		if _, err := c.get(context.Background(), "https://api.example.test/graph"); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if waits := sleeper.recorded(); len(waits) != 1 || waits[0] != 30*time.Second {
+			t.Errorf("a reset 30s out produced waits %v, want [30s]", waits)
+		}
+	})
+	t.Run("remaining quota is not a rate-limit signal", func(t *testing.T) {
+		c, _, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/graph": {
+				{status: 429, header: header(
+					"X-RateLimit-Remaining", "12",
+					"X-RateLimit-Reset", "1795780830"), body: "odd"},
+				{status: 200, body: "ok"},
+			},
+		}, "api.example.test")
+		if _, err := c.get(context.Background(), "https://api.example.test/graph"); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if waits := sleeper.recorded(); len(waits) != 1 || waits[0] != backoffBase {
+			t.Errorf("remaining quota produced waits %v, want the exponential fallback [%s]", waits, backoffBase)
+		}
+	})
+}
+
+// header builds an http.Header with canonicalized keys (Set), the way
+// a real response's headers arrive; a map literal would carry the raw
+// key spelling and Header.Get would miss it.
+func header(pairs ...string) http.Header {
+	h := http.Header{}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		h.Set(pairs[i], pairs[i+1])
+	}
+	return h
+}
+
+// TestRetryWaitClamping pins the clamp directly: hostile or ancient
+// header values can only shrink or saturate a wait, never grow it past
+// the bound, and negative results clamp to zero (retry immediately).
+func TestRetryWaitClamping(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		header http.Header
+		want   time.Duration
+	}{
+		{"retry-after seconds", header("Retry-After", "7"), 7 * time.Second},
+		{"retry-after past date", header("Retry-After", "Thu, 26 Nov 2026 12:00:00 GMT"), 0},
+		{"retry-after unparseable falls through to backoff", header("Retry-After", "soon"), 2 * time.Second},
+		{"reset past", header("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1795777200"), 0}, // an hour before the pinned clock
+		{"reset far future is clamped", header("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "4102444800"), 60 * time.Second},
+		{"retry-after huge is clamped", header("Retry-After", "99999"), 60 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{Header: tc.header}
+			if got := retryWait(resp, 0, func() time.Time { return now }); got != tc.want {
+				t.Errorf("retryWait = %s, want %s", got, tc.want)
+			}
+		})
+	}
+	// Exponential growth saturates at the clamp rather than overflowing.
+	resp := &http.Response{Header: http.Header{}}
+	if got := retryWait(resp, 30, func() time.Time { return now }); got != maxRetryWait {
+		t.Errorf("retryWait at attempt 30 = %s, want the %s clamp", got, maxRetryWait)
+	}
+	// A transport error (no response) falls back to exponential backoff.
+	if got := retryWait(nil, 1, func() time.Time { return now }); got != 2*backoffBase {
+		t.Errorf("retryWait(nil, 1) = %s, want %s", got, 2*backoffBase)
+	}
+}
+
+// TestGetCapsBodies pins the size cap: a body over the bound is an
+// error naming it, and a body at the bound passes whole.
+func TestGetCapsBodies(t *testing.T) {
+	t.Run("over the cap", func(t *testing.T) {
+		c, _, _, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/blob": {
+				{status: 200, body: strings.Repeat("a", 1025)},
+			},
+		}, "api.example.test")
+		_, err := c.get(context.Background(), "https://api.example.test/blob")
+		if err == nil || !strings.Contains(err.Error(), "body exceeds") {
+			t.Fatalf("an oversized body returned %v, want the size-cap error", err)
+		}
+	})
+	t.Run("exactly at the cap", func(t *testing.T) {
+		c, _, _, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/blob": {
+				{status: 200, body: strings.Repeat("a", 1024)},
+			},
+		}, "api.example.test")
+		body, err := c.get(context.Background(), "https://api.example.test/blob")
+		if err != nil {
+			t.Fatalf("a body at the cap failed: %v", err)
+		}
+		if len(body) != 1024 {
+			t.Errorf("body length = %d, want 1024", len(body))
+		}
+	})
+}
+
+// TestGetAbortsOnCancelledContext pins that a cancelled context ends
+// the retry loop immediately with the caller's error, not after
+// exhausting the budget.
+func TestGetAbortsOnCancelledContext(t *testing.T) {
+	c, tr, _, _ := testClient(map[string][]fakeResponse{
+		"https://api.example.test/graph": {
+			{status: 503, body: "down"},
+			{status: 503, body: "down"},
+		},
+	}, "api.example.test")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.get(ctx, "https://api.example.test/graph")
+	if err == nil {
+		t.Fatal("a cancelled context produced a result, want the context error")
+	}
+	if got := tr.requestCount(); got > 1 {
+		t.Errorf("a cancelled context still made %d attempts, want at most 1", got)
+	}
+}

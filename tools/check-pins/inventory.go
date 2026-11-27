@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -61,19 +62,34 @@ type result struct {
 	details []driftDetail // drifted: what moved, per drift kind
 }
 
-// entry is one pinned external input with its outcome. No source
-// checker has landed yet (increments 2–4 of this roadmap item):
-// checkable entries report unknown, their reason naming the increment
-// that lands their checker; excluded entries carry the recorded
-// reason. When the first real source check lands, the entry gains
-// its checker and evaluation dispatches on it.
+// checkFunc runs one entry's source check. It returns an error only
+// for a broken tool constant — a refusal that must fail the run
+// before any request is issued; every upstream problem is an unknown
+// result, never an error.
+type checkFunc func(ctx context.Context) (result, error)
+
+// checkers carries the source checkers the inventory wires to its
+// entries. A checker that has not landed yet is nil, and its entry
+// reports unknown naming the increment that lands it.
+type checkers struct {
+	openshiftAPI    checkFunc
+	platformObjects checkFunc
+}
+
+// entry is one pinned external input with its outcome. An entry whose
+// source checker has landed carries it in check, and the driver's
+// result replaces the placeholder outcome; entries whose checker has
+// not landed (increments 3–4 of this roadmap item) carry the
+// pending-checker note instead, and excluded entries carry the
+// recorded reason.
 type entry struct {
 	name      string   // report heading
 	pins      []string // the pinned values, read from the enforcing code
 	enforcing string   // the file(s) and constant(s) that hold the pin
 	bump      string   // the exact edits a bump needs, per docs/maintenance.md
 
-	outcome result
+	check   checkFunc // nil: no checker landed yet
+	outcome result    // placeholder until the driver runs check
 }
 
 // inventory is the full pin inventory, in report order. Every pin
@@ -81,8 +97,9 @@ type entry struct {
 // so a bump lands here without this tool noticing anything but the
 // report text. kindLibrary is the sigs.k8s.io/kind requirement read
 // from go.mod; actions holds the consumer actions' pins read from
-// their YAML.
-func inventory(kindLibrary string, actions consumerActionPins) []entry {
+// their YAML; checks holds the source checkers wired to their entries
+// (nil where the checker has not landed yet).
+func inventory(kindLibrary string, actions consumerActionPins, checks checkers) []entry {
 	olmReviewed := make([]string, 0, len(olm.ReviewedReleaseDigests()))
 	for file, digest := range olm.ReviewedReleaseDigests() {
 		olmReviewed = append(olmReviewed, fmt.Sprintf("%s %s", file, abbrev(digest)))
@@ -101,11 +118,12 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				fmt.Sprintf("module github.com/openshift/api %s (commit %s)", openshiftapicrds.ModuleVersion, openshiftapicrds.ModuleCommit),
 				fmt.Sprintf("%d CRD manifest digests, verified at fetch", len(openshiftapicrds.ModuleDigests)),
 			},
-			enforcing: "go.mod (github.com/openshift/api) and internal/layers/openshiftapicrds/pin_gen.go (ModuleVersion, ModuleCommit, ModuleDigests)",
-			bump:      "bump the go.mod github.com/openshift/api requirement, then make generate (re-derives the pin file); make test keeps the pin file and go.mod in sync",
+			enforcing: "go.mod (github.com/openshift/api), internal/layers/openshiftapicrds/pin_gen.go (ModuleVersion, ModuleCommit, ModuleDigests), and tools/check-pins/cincinnati.go (trackedStableChannel, the stable minor compared against)",
+			bump:      "bump the go.mod github.com/openshift/api requirement, then make generate (re-derives the pin file); make test keeps the pin file and go.mod in sync; when the bump moves to a newer release cycle, move trackedStableChannel in tools/check-pins/cincinnati.go to that cycle's stable minor",
+			check:     checks.openshiftAPI,
 			outcome: result{
 				state:  stateUnknown,
-				reason: "the Cincinnati stable-channel source checker lands with increment 2 of this roadmap item",
+				reason: "the source check has not run",
 			},
 		},
 		{
@@ -142,9 +160,10 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			},
 			enforcing: "internal/layers/platformobjects/pins.go (KubeAPIServerOperatorCommit, KubeControllerManagerOperatorCommit)",
 			bump:      "edit the two commit pins in internal/layers/platformobjects/pins.go, then make regenerate; review the diff like vendored content",
+			check:     checks.platformObjects,
 			outcome: result{
 				state:  stateUnknown,
-				reason: "the managed-content source checker lands with increment 2 of this roadmap item",
+				reason: "the source check has not run",
 			},
 		},
 		{

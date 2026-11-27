@@ -1096,7 +1096,7 @@ Contract decisions:
     rendering, and the go.mod read — no network. The moved tools'
     outputs stay byte-identical (existing fixture tests); docs naming
     the moved constants are updated.
-  - [ ] 2. **Content-comparison sources.** The bounded HTTP client
+  - [x] 2. **Content-comparison sources.** The bounded HTTP client
     (per-request timeout, bounded retries with backoff honoring
     Retry-After and X-RateLimit-*, size-capped bodies) tested against
     fakes. openshift/api via the Cincinnati stable-4.X graph: resolve
