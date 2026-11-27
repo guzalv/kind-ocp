@@ -75,6 +75,7 @@ func TestInventoryEntrySet(t *testing.T) {
 // lives in, not the package directory around it.
 func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 	cases := []struct{ entry, file string }{
+		{"OLM release and its configmap registry image", "internal/layers/olm/olm.go"},
 		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
 		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
 		{"CO proof workload image pins (Quay :master feed)", "internal/verify/compliance/pins.go"},
@@ -99,6 +100,49 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 		if !strings.Contains(enforcing, tc.file) {
 			t.Errorf("%s: enforcing %q does not name the exact file %q", tc.entry, enforcing, tc.file)
 		}
+	}
+}
+
+// TestInventoryOLMBumpNamesTheDigestTable pins the OLM bump path
+// (AC-4.1): the reviewed digests live in the reviewedReleaseDigests
+// table — the read path for this tool is the ReviewedReleaseDigests
+// accessor, but the maintainer's edit path is the table — and a
+// release bump is three edits kept together: DefaultVersion, both
+// manifest digests, and DefaultConfigmapRegistryImage tied to that
+// release.
+func TestInventoryOLMBumpNamesTheDigestTable(t *testing.T) {
+	var olmEntry entry
+	for _, e := range fixtureInventory(t) {
+		if e.name == "OLM release and its configmap registry image" {
+			olmEntry = e
+		}
+	}
+	if olmEntry.name == "" {
+		t.Fatal("no inventory entry named \"OLM release and its configmap registry image\"")
+	}
+	for _, want := range []string{"DefaultVersion", "reviewedReleaseDigests", "DefaultConfigmapRegistryImage"} {
+		if !strings.Contains(olmEntry.enforcing, want) {
+			t.Errorf("OLM enforcing %q does not name %q", olmEntry.enforcing, want)
+		}
+	}
+	for _, want := range []string{
+		"DefaultVersion",
+		"reviewedReleaseDigests",
+		"crds.yaml",
+		"olm.yaml",
+		"DefaultConfigmapRegistryImage",
+		"quay.io",
+	} {
+		if !strings.Contains(olmEntry.bump, want) {
+			t.Errorf("OLM bump %q does not name %q", olmEntry.bump, want)
+		}
+	}
+	// The accessor is this tool's read path, not the maintainer's
+	// edit path: pointing the bump at ReviewedReleaseDigests sends the
+	// maintainer to a read-only function while the digests stay stale
+	// in the table (the review round's finding).
+	if strings.Contains(olmEntry.enforcing+olmEntry.bump, "ReviewedReleaseDigests") {
+		t.Errorf("the OLM row names the read-only accessor ReviewedReleaseDigests; the digests live in the reviewedReleaseDigests table: enforcing %q, bump %q", olmEntry.enforcing, olmEntry.bump)
 	}
 }
 

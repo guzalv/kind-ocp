@@ -127,8 +127,8 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				fmt.Sprintf("release %s (reviewed digests: %s)", olm.DefaultVersion, strings.Join(olmReviewed, ", ")),
 				"configmap registry image " + olm.DefaultConfigmapRegistryImage,
 			},
-			enforcing: "internal/layers/olm/olm.go (DefaultVersion, ReviewedReleaseDigests, DefaultConfigmapRegistryImage)",
-			bump:      "edit the constants in internal/layers/olm/olm.go, then make test and the integration suite (an overridden version has no reviewed digest)",
+			enforcing: "internal/layers/olm/olm.go (DefaultVersion, reviewedReleaseDigests, DefaultConfigmapRegistryImage)",
+			bump:      "bump DefaultVersion, then review the new release's crds.yaml and olm.yaml assets and record their digests in the reviewedReleaseDigests table — the table verifies the fetched bytes, so leaving the old digests fails the bump; keep DefaultConfigmapRegistryImage tied to that release (the release's go.mod names the operator-registry version; the digest is that tag's manifest on quay.io), then make test and the integration suite (an overridden version has no reviewed digest)",
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the OLM release source checker lands with increment 3 of this roadmap item",
