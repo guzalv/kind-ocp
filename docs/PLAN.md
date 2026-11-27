@@ -1068,3 +1068,73 @@ Contract decisions:
   closed on partial results); bump instructions name the exact pin
   edits — the Make targets regenerate from existing pins, they do
   not discover new ones.
+
+  Increment checklist (one gated increment per pass; this roadmap item
+  is checked off only when every increment below has landed):
+
+  - [x] 1. **Skeleton: inventory, single-source pins, report.**
+    Behavior-preserving moves make every main-package pin importable —
+    regenerate's kas/kcm commit pins (with the upstream addressing they
+    name) to `internal/layers/platformobjects`; pin-compliance-catalog's
+    crane, bundle, and image pins (with the imagePin type and its
+    digest-ref method) to `internal/verify/compliance`, whose
+    import-boundary test gains `tools/check-pins` as a third read-only
+    consumer; the example's chart pins (also package main — the same
+    necessity the other two moves answer) to `examples/stackrox/chartpins`;
+    olm's reviewed release digests exported. `tools/check-pins` reads
+    every pin from its enforcing code (go.mod for the kind library),
+    renders the full inventory — eight checkable entries, four recorded
+    exclusions — with enforcing locations and bump instructions,
+    classifies current/drifted/unknown (an outage is unknown, never
+    drift; same-tag digest changes stay a distinct drift kind from
+    newer releases in the result shape), and exits 0 on any complete
+    report, non-zero only on structural failure. Checkable entries
+    report unknown with the increment that lands their checker.
+    `make check-pins` runs it. Unit tests pin the entry set, the report
+    rendering, and the go.mod read — no network. The moved tools'
+    outputs stay byte-identical (existing fixture tests); docs naming
+    the moved constants are updated.
+  - [ ] 2. **Content-comparison sources.** The bounded HTTP client
+    (per-request timeout, bounded retries with backoff honoring
+    Retry-After and X-RateLimit-*, size-capped bodies) tested against
+    fakes. openshift/api via the Cincinnati stable-4.X graph: resolve
+    the newest stable payload's openshift/api component commit (never
+    `release-4.X` branch heads, never candidate/fast channels); on a
+    commit difference, compare the 18 consumed CRD manifests' content
+    and report which changed — bare commit movement is noise.
+    platform-objects by managed-content comparison against both pinned
+    operator commits: committed asset bytes vs the pinned commits'
+    upstream bytes (integrity), and the pinned commits' bytes vs
+    upstream HEAD (staleness); drift only when managed content
+    actually differs.
+  - [ ] 3. **Release-metadata sources.** The kind node image from the
+    compatible kubernetes-sigs/kind release's notes (never Docker
+    Hub's newest tag), the kind library tracked alongside; two drift
+    kinds: the pinned tag resolving to a different digest, and a newer
+    kind release. OLM: the pinned release's two manifest assets vs the
+    reviewed digests (same-release digest change — release assets are
+    mutable) and the newest OLM release; the configmap registry image
+    tracked with its release (version signal from the release's go.mod
+    at the tag, never quay.io tag listings; the pinned tag's current
+    digest per the same-tag rule).
+  - [ ] 4. **Registry-index and CO-proof sources.** StackRox charts
+    from charts.stackrox.io/index.yaml: pinned versions still present
+    with the recorded SHA-256 (same-version digest change) vs the
+    newest chart version, both charts on one appVersion. The CO-proof
+    pins: the four Quay `:master` pins (same-tag digest change), crane
+    (newest go-containerregistry release), and the opm server image —
+    the last either checked or excluded with its recorded reason if no
+    stable upstream tag exists, the choice and evidence recorded in
+    the design record. No "checker pending" entries remain.
+  - [ ] 5. **Staged workflow, docs, design record.**
+    `tools/check-pins/workflow.yaml` (weekly cron at a quiet arbitrary
+    minute plus workflow_dispatch, `permissions: contents: read`,
+    explicit timeout-minutes, ubuntu-latest, no secrets, ci.yaml's
+    exact SHA-pinned actions, location-independent content so the
+    authorized move is a pure `git mv`) and `MOVE.md` recording the
+    authorized-session steps. docs/maintenance.md documents the job:
+    schedule, report location, exit semantics, exclusion policy. The
+    design record lands here (per-source choices, the future
+    issue-write policy verbatim: one fixed serialized issue, edited
+    only on material change, never closed on partial results), and the
+    roadmap item is checked off.

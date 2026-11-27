@@ -6,7 +6,7 @@ GO ?= go
 GOLANGCI_LINT ?= golangci-lint
 BIN := bin/kind-ocp
 
-.PHONY: build test lint integration generate regenerate pin-compliance-catalog all
+.PHONY: build test lint integration generate regenerate pin-compliance-catalog check-pins all
 all: build test lint
 
 ## build: compile the kind-ocp binary to $(BIN)
@@ -58,3 +58,10 @@ regenerate:
 ## commit the result together with a pin bump)
 pin-compliance-catalog:
 	$(GO) run ./tools/pin-compliance-catalog
+
+## check-pins: weekly advisory staleness report for every pinned external
+## input, compared against its upstream source (needs network; check-only —
+## never edits anything, and exits 0 on any complete report: drift is a
+## staleness signal, not breakage)
+check-pins:
+	$(GO) run ./tools/check-pins
