@@ -512,9 +512,28 @@ func TestCheckOpenShiftAPIUnknownOnAnOversizedGraph(t *testing.T) {
 // response cap cannot bound a gzip stream's expansion, so the archive
 // scan itself stops at maxLayerDecodedBytes of decoded content.
 func TestImageReferencesScanIsBounded(t *testing.T) {
-	huge := gzippedTar(map[string]string{"release-manifests/blob": strings.Repeat("\x00", maxLayerDecodedBytes+1)})
-	_, _, err := imageReferencesFromLayer([]byte(huge))
-	if err == nil || !strings.Contains(err.Error(), "decoded content exceeds") {
-		t.Fatalf("an over-bound decoded scan returned %v, want the bound error", err)
-	}
+	t.Run("content past the bound", func(t *testing.T) {
+		huge := gzippedTar(map[string]string{"release-manifests/blob": strings.Repeat("\x00", maxLayerDecodedBytes+1)})
+		_, _, err := imageReferencesFromLayer([]byte(huge))
+		if err == nil || !strings.Contains(err.Error(), "decoded content exceeds") {
+			t.Fatalf("an over-bound decoded scan returned %v, want the bound error", err)
+		}
+	})
+	t.Run("a cut exactly at a block boundary is the bound, not a missing file", func(t *testing.T) {
+		// One entry whose header and content fill the budget exactly:
+		// the archive's next block — the trailer's first zero block —
+		// starts exactly at the bound, so io.LimitedReader hands tar
+		// an io.EOF where a header would be and tar reports a clean
+		// archive end. The remaining count, not that clean end, must
+		// classify the scan: the bound ended it, and the file was
+		// never shown absent.
+		sized := gzippedTar(map[string]string{"release-manifests/blob": strings.Repeat("\x00", maxLayerDecodedBytes-512)})
+		body, found, err := imageReferencesFromLayer([]byte(sized))
+		if err == nil || !strings.Contains(err.Error(), "decoded content exceeds") {
+			t.Fatalf("a boundary-cut scan returned (found %v, err %v), want the bound error", found, err)
+		}
+		if found || body != nil {
+			t.Errorf("a boundary-cut scan reported the file found: body %q", body)
+		}
+	})
 }

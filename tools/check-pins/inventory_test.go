@@ -113,6 +113,8 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 // lives in, not the package directory around it.
 func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 	cases := []struct{ entry, file string }{
+		{"openshift/api CRDs (18 consumed manifests)", "internal/layers/openshiftapicrds/pin_gen.go"},
+		{"openshift/api CRDs (18 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
 		{"OLM release and its configmap registry image", "internal/layers/olm/olm.go"},
 		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
 		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
@@ -138,6 +140,31 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 		if !strings.Contains(enforcing, tc.file) {
 			t.Errorf("%s: enforcing %q does not name the exact file %q", tc.entry, enforcing, tc.file)
 		}
+	}
+}
+
+// TestInventoryAttributesCRDSourcesToItsFile pins the split the
+// openshift/api enforcing line must keep: the generated pin file
+// carries ModuleVersion, ModuleCommit, and ModuleDigests, while the
+// CRDSources path table is hand-maintained in openshiftapicrds.go. A
+// review round found the line attributing CRDSources to pin_gen.go,
+// sending the maintainer to a file no regeneration writes it to.
+func TestInventoryAttributesCRDSourcesToItsFile(t *testing.T) {
+	var enforcing string
+	for _, e := range fixtureInventory(t) {
+		if e.name == "openshift/api CRDs (18 consumed manifests)" {
+			enforcing = e.enforcing
+			break
+		}
+	}
+	if enforcing == "" {
+		t.Fatal("no inventory entry named \"openshift/api CRDs (18 consumed manifests)\"")
+	}
+	if !strings.Contains(enforcing, "openshiftapicrds.go (CRDSources)") {
+		t.Errorf("the enforcing line does not attribute CRDSources to openshiftapicrds.go: %q", enforcing)
+	}
+	if strings.Contains(enforcing, "ModuleDigests, CRDSources") {
+		t.Errorf("the enforcing line still lists CRDSources among the generated pin file's constants: %q", enforcing)
 	}
 }
 

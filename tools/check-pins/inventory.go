@@ -123,7 +123,7 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				fmt.Sprintf("module github.com/openshift/api %s (commit %s)", openshiftapicrds.ModuleVersion, openshiftapicrds.ModuleCommit),
 				fmt.Sprintf("%d CRD manifest digests, verified at fetch", len(openshiftapicrds.ModuleDigests)),
 			},
-			enforcing: "go.mod (github.com/openshift/api), internal/layers/openshiftapicrds/pin_gen.go (ModuleVersion, ModuleCommit, ModuleDigests, CRDSources), and tools/check-pins/cincinnati.go (trackedStableChannel, the stable minor compared against)",
+			enforcing: "go.mod (github.com/openshift/api), internal/layers/openshiftapicrds/pin_gen.go (ModuleVersion, ModuleCommit, ModuleDigests), internal/layers/openshiftapicrds/openshiftapicrds.go (CRDSources), and tools/check-pins/cincinnati.go (trackedStableChannel, the stable minor compared against)",
 			bump:      "bump the go.mod github.com/openshift/api requirement, then make generate (re-derives the pin file); make test keeps the pin file and go.mod in sync; when the bump moves to a commit that renamed manifest paths (the weekly check reports manifests absent at the payload's commit — observed for 4.22.22's), update CRDSources in internal/layers/openshiftapicrds to the new paths in the same edit, or make generate cannot derive the pin file; when the bump moves to a newer release cycle, move trackedStableChannel in tools/check-pins/cincinnati.go to that cycle's stable minor",
 			check:     &sourceCheck{check: checkOpenShiftAPI, hosts: openshiftAPIHosts},
 			outcome: result{

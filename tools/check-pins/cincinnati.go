@@ -371,21 +371,24 @@ func imageReferencesFromLayer(blob []byte) (body []byte, found bool, err error) 
 		return nil, false, nil
 	}
 	defer func() { _ = gz.Close() }()
-	tr := tar.NewReader(&byteBoundedReader{r: gz, remaining: maxLayerDecodedBytes, limit: maxLayerDecodedBytes})
+	lr := &io.LimitedReader{R: gz, N: maxLayerDecodedBytes}
+	tr := tar.NewReader(lr)
 	for {
 		hdr, err := tr.Next()
-		if err == io.EOF {
+		if err == io.EOF && lr.N > 0 {
+			// A clean end within the budget: the layer does not carry
+			// the file.
 			return nil, false, nil
 		}
 		if err != nil {
-			return nil, false, err
+			return nil, false, scanBound(err, lr)
 		}
 		if hdr.Name != imageReferencesPath {
 			continue
 		}
 		b, err := io.ReadAll(io.LimitReader(tr, maxImageReferencesBytes+1))
 		if err != nil {
-			return nil, false, err
+			return nil, false, scanBound(err, lr)
 		}
 		if len(b) > maxImageReferencesBytes {
 			return nil, false, fmt.Errorf("the file exceeds %d bytes", maxImageReferencesBytes)
@@ -394,25 +397,18 @@ func imageReferencesFromLayer(blob []byte) (body []byte, found bool, err error) 
 	}
 }
 
-// byteBoundedReader reads from r until remaining bytes are exhausted,
-// then errors: the bound on a decoded archive scan, which the
-// compressed response cap cannot provide on its own.
-type byteBoundedReader struct {
-	r         io.Reader
-	remaining int64
-	limit     int64
-}
-
-func (b *byteBoundedReader) Read(p []byte) (int, error) {
-	if b.remaining <= 0 {
-		return 0, fmt.Errorf("the decoded content exceeds %d bytes", b.limit)
+// scanBound re-attributes one archive-scan failure to the decoded-scan
+// bound when that bound ended the scan. io.LimitedReader reports the
+// excess as io.EOF, which tar surfaces as a truncation error — or, cut
+// exactly at a block boundary, as the scan loop's clean end — so the
+// reader's remaining count, not the returned error, tells a bounded
+// scan from a broken one: exhaustion names the bound, never a missing
+// file.
+func scanBound(err error, lr *io.LimitedReader) error {
+	if lr.N <= 0 {
+		return fmt.Errorf("the decoded content exceeds %d bytes", maxLayerDecodedBytes)
 	}
-	if int64(len(p)) > b.remaining {
-		p = p[:b.remaining]
-	}
-	n, err := b.r.Read(p)
-	b.remaining -= int64(n)
-	return n, err
+	return err
 }
 
 // openShiftAPICommitFromReferences reads the openshift/api component's

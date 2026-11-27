@@ -312,17 +312,19 @@ func retryWait(resp *http.Response, attempt int, now func() time.Time) time.Dura
 // retryAfter parses one Retry-After header value: delay-seconds or
 // HTTP-date. ok is false for an absent or unparseable value. Huge
 // delay-seconds saturate before the unit multiplication, so no value
-// can overflow time.Duration and wrap negative.
+// can overflow time.Duration and wrap negative. The seconds stay
+// int64 throughout: converting the saturation bound to int would
+// refuse to compile on a 32-bit platform, where int is 32 bits.
 func retryAfter(h http.Header, now time.Time) (time.Duration, bool) {
 	value := h.Get("Retry-After")
 	if value == "" {
 		return 0, false
 	}
-	if secs, err := strconv.Atoi(value); err == nil {
+	if secs, err := strconv.ParseInt(value, 10, 64); err == nil {
 		if secs < 0 {
 			secs = 0
 		}
-		if maxSecs := int(math.MaxInt64 / int64(time.Second)); secs > maxSecs {
+		if maxSecs := math.MaxInt64 / int64(time.Second); secs > maxSecs {
 			secs = maxSecs
 		}
 		return time.Duration(secs) * time.Second, true
@@ -386,11 +388,17 @@ var errBodyTooLarge = errors.New("body past the size cap")
 // allocating for whatever the server claims.
 func readCapped(r io.Reader, max int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, max+1))
-	if err != nil {
-		return nil, fmt.Errorf("reading body: %w", err)
-	}
+	// The bound is checked before the read error: a valid io.Reader
+	// may return bytes and a non-EOF error in the same Read, so the
+	// chunk that crosses the bound can arrive together with the
+	// failure. A body past the bound is deterministic whatever the
+	// read error says — the same bytes would come back — while a read
+	// failure below the bound stays transient and keeps its budget.
 	if int64(len(b)) > max {
 		return nil, fmt.Errorf("body exceeds %d bytes: %w", max, errBodyTooLarge)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading body: %w", err)
 	}
 	return b, nil
 }

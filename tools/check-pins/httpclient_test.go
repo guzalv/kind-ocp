@@ -46,6 +46,11 @@ type fakeResponse struct {
 	// readErr, when set, is delivered by the response body after all
 	// of body's bytes: the shape of a connection reset mid-body.
 	readErr error
+	// readErrTogether, when set, delivers readErr in the same Read
+	// that returns body's final bytes: the io.Reader contract allows
+	// bytes and a non-EOF error in one call, the shape of a reset
+	// arriving with the last chunk.
+	readErrTogether bool
 }
 
 func (f *fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -86,7 +91,7 @@ func (r fakeResponse) respond(req *http.Request) *http.Response {
 	}
 	var body io.Reader = strings.NewReader(r.body)
 	if r.readErr != nil {
-		body = &failingReader{b: []byte(r.body), err: r.readErr}
+		body = &failingReader{b: []byte(r.body), err: r.readErr, errWithBytes: r.readErrTogether}
 	}
 	return &http.Response{
 		StatusCode: r.status,
@@ -98,10 +103,14 @@ func (r fakeResponse) respond(req *http.Request) *http.Response {
 }
 
 // failingReader delivers b and then err: some bytes arrive, then the
-// read fails — a mid-body transport failure after the headers.
+// read fails — a mid-body transport failure after the headers. With
+// errWithBytes set, the Read that returns the last of b returns err
+// together with it — the io.Reader contract allows bytes and a
+// non-EOF error in the same call.
 type failingReader struct {
-	b   []byte
-	err error
+	b            []byte
+	err          error
+	errWithBytes bool
 }
 
 func (r *failingReader) Read(p []byte) (int, error) {
@@ -110,6 +119,9 @@ func (r *failingReader) Read(p []byte) (int, error) {
 	}
 	n := copy(p, r.b)
 	r.b = r.b[n:]
+	if len(r.b) == 0 && r.errWithBytes {
+		return n, r.err
+	}
 	return n, nil
 }
 
@@ -440,6 +452,30 @@ func TestGetRetriesTransientBodyReadFailures(t *testing.T) {
 			t.Errorf("the mid-body failure recorded %d waits, want 1", len(waits))
 		}
 	})
+	t.Run("recovers when the failure arrives with the bytes", func(t *testing.T) {
+		// The io.Reader contract allows one Read to return bytes and
+		// a non-EOF error together; a failure below the cap keeps its
+		// retry budget whatever shape it arrives in.
+		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/blob": {
+				{status: 200, body: `{"partial":`, readErr: io.ErrUnexpectedEOF, readErrTogether: true},
+				{status: 200, body: `{"whole":"body"}`},
+			},
+		}, "api.example.test")
+		body, err := c.get(context.Background(), "https://api.example.test/blob")
+		if err != nil {
+			t.Fatalf("a read failure arriving with the bytes did not recover: %v", err)
+		}
+		if string(body) != `{"whole":"body"}` {
+			t.Errorf("body = %q, want the re-fetched whole body", body)
+		}
+		if got := tr.requestCount(); got != 2 {
+			t.Errorf("the source was attempted %d times, want 2", got)
+		}
+		if waits := sleeper.recorded(); len(waits) != 1 {
+			t.Errorf("the mid-body failure recorded %d waits, want 1", len(waits))
+		}
+	})
 	t.Run("a persistent read failure exhausts the budget", func(t *testing.T) {
 		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
 			"https://api.example.test/blob": {
@@ -658,6 +694,31 @@ func TestGetCapsBodies(t *testing.T) {
 		}
 		if waits := sleeper.recorded(); len(waits) != 0 {
 			t.Errorf("an oversized body waited %v, want none", waits)
+		}
+	})
+	t.Run("over the cap, with the failure arriving with the final bytes", func(t *testing.T) {
+		// The chunk that crosses the cap can arrive in the same Read
+		// that fails — io.ReadAll returns both the bytes and the
+		// error. The cap is checked first: the body is past the bound
+		// whatever the read error says, so the failure is the size
+		// cap's after one attempt, never a retried read failure (the
+		// review round's probe made four requests and waited 2s, 4s,
+		// and 8s here).
+		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/blob": {
+				{status: 200, body: strings.Repeat("a", 1025), readErr: io.ErrUnexpectedEOF, readErrTogether: true},
+				{status: 200, body: "must not be served"},
+			},
+		}, "api.example.test")
+		_, err := c.get(context.Background(), "https://api.example.test/blob")
+		if err == nil || !strings.Contains(err.Error(), "body exceeds") {
+			t.Fatalf("an oversized body with a failing final read returned %v, want the size-cap error", err)
+		}
+		if got := tr.requestCount(); got != 1 {
+			t.Errorf("an oversized body with a failing final read was retried: %d attempts, want 1", got)
+		}
+		if waits := sleeper.recorded(); len(waits) != 0 {
+			t.Errorf("an oversized body with a failing final read waited %v, want none", waits)
 		}
 	})
 	t.Run("exactly at the cap", func(t *testing.T) {
