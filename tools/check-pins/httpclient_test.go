@@ -300,7 +300,7 @@ func TestGetTimesOutAgainstAStalledServer(t *testing.T) {
 	if err == nil {
 		t.Fatal("a stalled server produced a result, want a timeout error")
 	}
-	if !strings.Contains(err.Error(), "Client.Timeout") && !strings.Contains(err.Error(), "context deadline exceeded") {
+	if !strings.Contains(err.Error(), "the request timed out") {
 		t.Errorf("the error does not name a timeout: %v", err)
 	}
 	if elapsed > 2*time.Second {
@@ -498,8 +498,8 @@ func TestGetRetriesTransientBodyReadFailures(t *testing.T) {
 			},
 		}, "api.example.test")
 		_, err := c.get(context.Background(), "https://api.example.test/blob")
-		if err == nil || !strings.Contains(err.Error(), "connection reset") {
-			t.Fatalf("a persistent read failure returned %v, want the read error", err)
+		if err == nil || !strings.Contains(err.Error(), "reading the response body failed") {
+			t.Fatalf("a persistent read failure returned %v, want the fixed read-failure reason", err)
 		}
 		if got := tr.requestCount(); got != 4 {
 			t.Errorf("the source was attempted %d times, want the 4 bounded attempts", got)
@@ -813,16 +813,18 @@ func TestGetTreatsALocationlessRedirectAsFinal(t *testing.T) {
 }
 
 // TestRedirectFailuresNeverNameTheTarget pins the diagnostics rule the
-// manual redirect following exists for: the live Quay blob redirect
+// fixed-reason classification exists for: the live Quay blob redirect
 // carries signed query values in its Location, and a Location can
 // carry userinfo too, so no failure message may contain the redirect
-// target — only the original reviewed URL and the rule that was
-// broken. The secret marker planted in every target must stay absent
-// from the error, whatever fails: the destination rule, the Location's
-// own parse, or the transport on the hop. net/http's own failures
-// arrive wrapped in a *url.Error whose text embeds the hop URL;
-// hopError strips that wrapper, which is what the transport-failure
-// case proves.
+// target — only the original reviewed URL and the reason class. The
+// secret marker planted in every target must stay absent from the
+// error, whatever fails: the destination rule, the Location's own
+// parse (net/http parses a Location before consulting the redirect
+// policy and embeds it raw in the failure), or the transport on the
+// hop. net/http wraps every Do failure in a *url.Error naming the
+// last request — the hop target, its query included, or the raw
+// Location for a policy refusal — so the classification at the
+// reporting boundary is what keeps all of it out.
 func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 	const secret = "SUPER-SECRET-SIGNED-VALUE"
 	cases := []struct {
@@ -863,7 +865,7 @@ func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 		// error is the hop's cause, not the fake's exhausted-queue
 		// message. net/http wraps each in a *url.Error naming the hop
 		// target with its query; the surfaced error must carry only
-		// the cause.
+		// the fixed reason class.
 		tr := &fakeTransport{
 			queues: map[string][]fakeResponse{
 				"https://api.example.test/hop": {
@@ -891,8 +893,44 @@ func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 		if strings.Contains(err.Error(), "/hop") {
 			t.Errorf("the failure names the hop target (the *url.Error wrapper survived): %v", err)
 		}
-		if !strings.Contains(err.Error(), "connection reset by peer") {
-			t.Errorf("the failure does not name the transport cause: %v", err)
+		if !strings.Contains(err.Error(), "the request failed") {
+			t.Errorf("the failure does not carry the fixed request-failure reason: %v", err)
+		}
+		if !strings.Contains(err.Error(), "https://api.example.test/redirect") {
+			t.Errorf("the failure does not name the original reviewed URL: %v", err)
+		}
+	})
+	t.Run("a real dial failure on an allowed hop", func(t *testing.T) {
+		// The same rule over a real transport: a redirect to a
+		// reviewed host on a dead port (the verifier's probe shape —
+		// what net/http actually returns is a *url.Error naming the
+		// dialed address) surfaces as the fixed reason and the
+		// original URL, never the hop.
+		hop := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://127.0.0.1:1/target?sig="+secret, http.StatusFound)
+		}))
+		defer hop.Close()
+		c := &boundedClient{
+			transport:    insecureTransport,
+			allowedHosts: []string{strings.TrimPrefix(hop.URL, "https://"), "127.0.0.1:1"},
+			timeout:      5 * time.Second,
+			retries:      0,
+			maxBody:      1024,
+			sleep:        sleepContext,
+			now:          time.Now,
+		}
+		_, err := c.get(context.Background(), hop.URL+"/start")
+		if err == nil {
+			t.Fatal("a hop to a dead port produced a result, want a failure")
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "/target") {
+			t.Errorf("the failure names the hop target: %v", err)
+		}
+		if !strings.Contains(err.Error(), "the request failed") {
+			t.Errorf("the failure does not carry the fixed request-failure reason: %v", err)
+		}
+		if !strings.Contains(err.Error(), hop.URL+"/start") {
+			t.Errorf("the failure does not name the original reviewed URL: %v", err)
 		}
 	})
 }
@@ -940,10 +978,71 @@ func TestGetTimesOutAcrossTheRedirectChain(t *testing.T) {
 	if err == nil {
 		t.Fatal("a stalled redirect target produced a result, want a timeout error")
 	}
-	if !strings.Contains(err.Error(), "context deadline exceeded") {
+	if !strings.Contains(err.Error(), "the request timed out") {
 		t.Errorf("the error does not name a timeout: %v", err)
 	}
 	if elapsed > 2*time.Second {
 		t.Errorf("the stalled chain took %s, want a fast timeout failure", elapsed)
+	}
+}
+
+// TestGetDiscardsNon200Bodies pins the diagnostics rule the review
+// round found missing, over real TLS servers: a redirect whose
+// Location carries a signed query value, answered by a 403 whose body
+// echoes the request URI it was served — the shape a redirected error
+// page takes — must surface as the reviewed URL and the status alone.
+// The body is discarded unread, so nothing it echoes can reach the
+// diagnostic; and the 403 server also proves, on the real transport,
+// that the redirected request carried no Referer (net/http derives one
+// from the previous hop before consulting the redirect policy; the
+// policy deletes it).
+func TestGetDiscardsNon200Bodies(t *testing.T) {
+	const secret = "SUPER-SECRET-SIGNED-VALUE"
+	referers := make(chan string, 1)
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case referers <- r.Referer():
+		default:
+		}
+		w.WriteHeader(http.StatusForbidden)
+		// The echo shape: the error page names the request URI it was
+		// served, signed query value included.
+		_, _ = fmt.Fprintln(w, "denied:", r.URL.RequestURI())
+	}))
+	hop := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/blob?sig="+secret, http.StatusFound)
+	}))
+	// LIFO: the servers' Close waits for outstanding requests.
+	defer target.Close()
+	defer hop.Close()
+	c := &boundedClient{
+		transport:    insecureTransport,
+		allowedHosts: []string{strings.TrimPrefix(hop.URL, "https://"), strings.TrimPrefix(target.URL, "https://")},
+		timeout:      5 * time.Second,
+		retries:      0, // an ordinary 403 is terminal: one attempt is the whole exchange
+		maxBody:      1024,
+		sleep:        sleepContext,
+		now:          time.Now,
+	}
+	_, err := c.get(context.Background(), hop.URL+"/start")
+	if err == nil {
+		t.Fatal("the redirected 403 produced a result, want the status error")
+	}
+	if !strings.Contains(err.Error(), "403") {
+		t.Errorf("the error does not name the status: %v", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("the error leaked the echoed request URI's signed value: %v", err)
+	}
+	if !strings.Contains(err.Error(), hop.URL+"/start") {
+		t.Errorf("the error does not name the original reviewed URL: %v", err)
+	}
+	select {
+	case ref := <-referers:
+		if ref != "" {
+			t.Errorf("the redirected request carried a Referer: %q", ref)
+		}
+	default:
+		t.Error("the 403 server was never reached, so nothing proved the Referer rule")
 	}
 }

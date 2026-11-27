@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/guzalv/kind-ocp/assets"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
@@ -199,16 +198,20 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 
 // TestSCCsIntegrityComparesTheWholeStream pins the SCC integrity rule
 // against the real committed asset and the recorded fixture bytes:
-// the comparison is the writer's own assembly, whole-file, so a
-// document prepended to the managed stream is drift — the suffix the
-// old comparison read still matched — and the unchanged stream is
+// the comparison is the writer's own validated assembly, whole-file,
+// so a document prepended to the managed stream is drift — the suffix
+// the old comparison read still matched — and the unchanged stream is
 // not.
 func TestSCCsIntegrityComparesTheWholeStream(t *testing.T) {
 	pinned := pinnedSCCFixtures(t)
+	pinnedAsset, err := platformobjects.AssembleSCCsAsset(pinned["restricted-v2"], pinned["privileged"])
+	if err != nil {
+		t.Fatalf("the recorded fixtures do not assemble: %v", err)
+	}
 	t.Run("a document prepended to the managed stream", func(t *testing.T) {
 		prepended := "apiVersion: security.openshift.io/v1\nkind: SecurityContextConstraints\nmetadata:\n  name: extra\n---\n" +
-			string(platformobjects.SCCsAsset(pinned["restricted-v2"], pinned["privileged"]))
-		detail, differs := sccsIntegrityDetail(prepended, pinned)
+			string(pinnedAsset)
+		detail, differs := sccsIntegrityDetail(prepended, pinnedAsset)
 		if !differs {
 			t.Fatal("a prepended document was accepted, want integrity drift")
 		}
@@ -219,7 +222,7 @@ func TestSCCsIntegrityComparesTheWholeStream(t *testing.T) {
 		}
 	})
 	t.Run("the unchanged stream", func(t *testing.T) {
-		if _, differs := sccsIntegrityDetail(assets.PlatformObjectsSCCs, pinned); differs {
+		if _, differs := sccsIntegrityDetail(assets.PlatformObjectsSCCs, pinnedAsset); differs {
 			t.Fatal("the unchanged committed asset was flagged, want current")
 		}
 	})
@@ -277,26 +280,29 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 		}
 	})
 	t.Run("a duplicate-key bomb at the size cap", func(t *testing.T) {
-		// The availability shape: 52,428 repeated keys, at the read's
-		// cap, refused at the breadth bound — never handed to the map
-		// decode whose duplicate check is quadratic.
+		// The availability shape, built to fail safely even unguarded:
+		// an over-broad mapping of DISTINCT keys (an identical-key
+		// body handed to an unguarded map decode would retain one
+		// diagnostic per key pair and exhaust memory before any
+		// assertion could fail), refused at the breadth bound — never
+		// handed to the map decode whose duplicate check is quadratic.
+		bomb := &bytes.Buffer{}
+		for i := 0; i < 1030; i++ {
+			fmt.Fprintf(bomb, "k%d: 1\n", i)
+		}
 		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
 			if path == platformobjects.UpstreamDefaultConfigPath && atHead {
-				return bytes.Repeat([]byte("a: 1\n"), 52428)
+				return bomb.Bytes()
 			}
 			return body
 		})}
 		c := platformTestClient(tr)
-		start := time.Now()
 		res, err := checkPlatformObjects(context.Background(), c)
 		if err != nil {
 			t.Fatalf("a rejected body failed the run: %v", err)
 		}
 		if res.state != stateUnknown || !strings.Contains(res.reason, "more than 1024 keys") {
 			t.Fatalf("state = %v reason = %q, want the breadth-bound unknown", res.state, res.reason)
-		}
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
-			t.Errorf("refusing the bomb took %s, want the bounded path", elapsed)
 		}
 	})
 	t.Run("a garbage body for the pinned SCC", func(t *testing.T) {
@@ -314,7 +320,7 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 		if res.state != stateUnknown {
 			t.Fatalf("state = %v, want unknown; a 200 error page is not a completed comparison (details %+v)", res.state, res.details)
 		}
-		for _, want := range []string{"restricted-v2", "make regenerate would refuse it too"} {
+		for _, want := range []string{"restricted-v2", "make regenerate would refuse them the same way"} {
 			if !strings.Contains(res.reason, want) {
 				t.Errorf("the unknown reason does not name %q: %q", want, res.reason)
 			}
@@ -335,8 +341,72 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 		if res.state != stateUnknown {
 			t.Fatalf("state = %v, want unknown; a misidentified manifest is not a completed comparison (details %+v)", res.state, res.details)
 		}
-		if !strings.Contains(res.reason, `named "other", want "privileged"`) {
-			t.Errorf("the unknown reason does not name the identity mismatch: %q", res.reason)
+		for _, want := range []string{`named "other", want "privileged"`, "a pin bump would refuse them the same way"} {
+			if !strings.Contains(res.reason, want) {
+				t.Errorf("the unknown reason does not name %q: %q", want, res.reason)
+			}
+		}
+	})
+	t.Run("the pinned restricted-v2 manifest missing its terminal newline", func(t *testing.T) {
+		// The review round's probe: the manifest alone passes the
+		// identity gate, but the writer's assembly merges the
+		// document separator into its last line and produces one
+		// document instead of two — regeneration refuses it. The
+		// checker must classify unknown, never drift: reporting
+		// "make regenerate would rewrite it" here would claim
+		// regeneration does something it would refuse to do.
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if strings.HasSuffix(path, "scc-restricted-v2.yaml") {
+				return bytes.TrimSuffix(body, []byte("\n"))
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("a rejected body failed the run: %v", err)
+		}
+		if res.state != stateUnknown {
+			t.Fatalf("state = %v, want unknown; the un-assemblable pair is not a completed comparison (details %+v)", res.state, res.details)
+		}
+		for _, want := range []string{"do not assemble", "make regenerate would refuse them the same way"} {
+			if !strings.Contains(res.reason, want) {
+				t.Errorf("the unknown reason does not name %q: %q", want, res.reason)
+			}
+		}
+		if strings.Contains(res.reason, "would rewrite") {
+			t.Errorf("the unknown reason claims regeneration would rewrite the asset: %q", res.reason)
+		}
+	})
+	t.Run("the HEAD SCC manifests missing a terminal newline", func(t *testing.T) {
+		// The staleness half of the same rule: a pin bump goes
+		// through the same validated assembly, so a HEAD pair that
+		// does not assemble is unknown too — never "a pin bump would
+		// pick it up", which a bump would refuse to do. The first
+		// document's terminal newline is what breaks the assembly
+		// (the separator merges into its last line); the last
+		// document's is only content, and stays ordinary drift.
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if atHead && strings.HasSuffix(path, "scc-restricted-v2.yaml") {
+				return bytes.TrimSuffix(body, []byte("\n"))
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("a rejected body failed the run: %v", err)
+		}
+		if res.state != stateUnknown {
+			t.Fatalf("state = %v, want unknown; an un-assemblable HEAD pair is not a completed comparison (details %+v)", res.state, res.details)
+		}
+		for _, want := range []string{"upstream HEAD do not assemble", "a pin bump would refuse them the same way"} {
+			if !strings.Contains(res.reason, want) {
+				t.Errorf("the unknown reason does not name %q: %q", want, res.reason)
+			}
+		}
+		if strings.Contains(res.reason, "would pick it up") {
+			t.Errorf("the unknown reason claims a pin bump would pick the content up: %q", res.reason)
 		}
 	})
 }

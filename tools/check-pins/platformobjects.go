@@ -130,15 +130,19 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 	}
 
 	// The SCCs are whole upstream files; the committed asset must be
-	// byte-exactly what the pinned bytes produce — through the same
-	// assembly tools/regenerate writes — and upstream HEAD must still
-	// match the pinned bytes. Each fetched copy is validated as the
-	// manifest it claims to be (the writer's own validation,
-	// platformobjects.ValidateSCCManifest) before any comparison: a
-	// body that is not the one SecurityContextConstraints the pin
-	// addresses is an unknown result, never drift — and never a claim
-	// that make regenerate would rewrite the asset, because
-	// regeneration refuses such a body instead of splicing it.
+	// byte-exactly what the pinned bytes produce — and upstream HEAD
+	// must still match the pinned bytes. Both sides go through the
+	// writer's own validated assembly
+	// (platformobjects.AssembleSCCsAsset: each manifest validated as
+	// the manifest it claims to be, then the assembled stream
+	// validated as exactly the two SecurityContextConstraints the
+	// asset carries), and both pairs are assembled before any drift is
+	// reported. A pair that does not assemble is an unknown result,
+	// never drift: regeneration would refuse it — not rewrite anything
+	// — so neither drift claim ("make regenerate would rewrite it",
+	// "a pin bump would pick it up") would be true, and whatever a
+	// 200 response carries, an input the writer refuses is not a
+	// completed comparison.
 	kasCommit := platformobjects.KubeAPIServerOperatorCommit
 	pinnedSCCs := make(map[string][]byte, len(managedSCCNames))
 	headSCCs := make(map[string][]byte, len(managedSCCNames))
@@ -148,20 +152,22 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 		if err != nil {
 			return unknownResult("fetching the pinned %s SCC manifest: %v", name, err), nil
 		}
-		if err := platformobjects.ValidateSCCManifest(pinnedBytes, name); err != nil {
-			return unknownResult("the pinned %s SCC manifest from %s@%s does not hold: %v — not the manifest the pin addresses, so not a completed comparison (make regenerate would refuse it too)",
-				name, platformobjects.KubeAPIServerOperatorRepo, abbrev(kasCommit), err), nil
-		}
 		headBytes, err := c.get(ctx, rawContentURL(platformobjects.KubeAPIServerOperatorRepo, upstreamHeadRef, path))
 		if err != nil {
 			return unknownResult("fetching the %s SCC manifest at upstream HEAD: %v", name, err), nil
 		}
-		if err := platformobjects.ValidateSCCManifest(headBytes, name); err != nil {
-			return unknownResult("the %s SCC manifest at upstream HEAD does not hold: %v — not a completed comparison", name, err), nil
-		}
 		pinnedSCCs[name], headSCCs[name] = pinnedBytes, headBytes
 	}
-	if detail, differs := sccsIntegrityDetail(assets.PlatformObjectsSCCs, pinnedSCCs); differs {
+	pinnedAsset, err := platformobjects.AssembleSCCsAsset(pinnedSCCs["restricted-v2"], pinnedSCCs["privileged"])
+	if err != nil {
+		return unknownResult("the pinned SCC manifests from %s@%s do not assemble into the sccs.yaml asset the writer would produce: %v — make regenerate would refuse them the same way, so this is not a completed comparison",
+			platformobjects.KubeAPIServerOperatorRepo, abbrev(kasCommit), err), nil
+	}
+	if _, err := platformobjects.AssembleSCCsAsset(headSCCs["restricted-v2"], headSCCs["privileged"]); err != nil {
+		return unknownResult("the SCC manifests at upstream HEAD do not assemble into the sccs.yaml asset the writer would produce: %v — a pin bump would refuse them the same way, so staleness is not a completed comparison",
+			err), nil
+	}
+	if detail, differs := sccsIntegrityDetail(assets.PlatformObjectsSCCs, pinnedAsset); differs {
 		details = append(details, detail)
 	}
 	for _, name := range managedSCCNames {
@@ -180,16 +186,16 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 	return result{state: stateDrifted, details: details}, nil
 }
 
-// sccsIntegrityDetail compares the committed sccs.yaml against what
-// the pinned upstream SCC manifests produce, through the writer's own
-// assembly (platformobjects.SCCsAsset), whole-file: a prepended or
+// sccsIntegrityDetail compares the committed sccs.yaml against the
+// pinned bytes' assembled product — pinnedAsset, what
+// platformobjects.AssembleSCCsAsset produced and validated the same
+// way the writer validates what it writes — whole-file: a prepended or
 // edited document, a hand-edited header line, or a stale pin reference
 // all differ from what the pinned bytes produce, and make regenerate
 // would rewrite every one of them. differs is false only when the
 // committed asset is byte-identical to the pinned bytes' product.
-func sccsIntegrityDetail(committed string, pinned map[string][]byte) (detail driftDetail, differs bool) {
-	expected := platformobjects.SCCsAsset(pinned["restricted-v2"], pinned["privileged"])
-	if committed == string(expected) {
+func sccsIntegrityDetail(committed string, pinnedAsset []byte) (detail driftDetail, differs bool) {
+	if committed == string(pinnedAsset) {
 		return driftDetail{}, false
 	}
 	return driftDetail{

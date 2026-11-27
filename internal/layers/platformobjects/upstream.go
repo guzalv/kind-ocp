@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/guzalv/kind-ocp/internal/kube"
 )
 
 // Bounds on one upstream YAML document this package reads. The read is
@@ -376,4 +378,65 @@ func sccsHeader() string {
 	fmt.Fprintf(&b, "#   %s\n", fmt.Sprintf(UpstreamSCCPathTemplate, "privileged"))
 	b.WriteString("\n")
 	return b.String()
+}
+
+// AssembleSCCsAsset builds the sccs.yaml content from the two pinned
+// SCC manifests exactly the way tools/regenerate writes it: each
+// manifest validated (ValidateSCCManifest), assembled through
+// SCCsAsset, and the assembled stream validated in full. It is the
+// writer's own procedure, shared with tools/check-pins, so the weekly
+// checker computes the same product — and refuses the same inputs —
+// as regeneration itself. Without the stream-level validation a
+// manifest that passes the per-manifest gate alone can still break
+// the assembled asset (a lost terminal newline merges the document
+// separator into the manifest's last line and produces one
+// SecurityContextConstraints instead of two), and a checker comparing
+// only raw assembly bytes would then report drift for content
+// regeneration refuses to write. Going through this one procedure is
+// what makes the checker's claims about regeneration true.
+func AssembleSCCsAsset(restricted, privileged []byte) ([]byte, error) {
+	if err := ValidateSCCManifest(restricted, "restricted-v2"); err != nil {
+		return nil, fmt.Errorf("the restricted-v2 SCC manifest: %w", err)
+	}
+	if err := ValidateSCCManifest(privileged, "privileged"); err != nil {
+		return nil, fmt.Errorf("the privileged SCC manifest: %w", err)
+	}
+	content := SCCsAsset(restricted, privileged)
+	if err := validateSCCStream(content); err != nil {
+		return nil, err
+	}
+	return content, nil
+}
+
+// validateSCCStream checks the assembled sccs.yaml content — the bytes
+// that would be committed, not just the fetched inputs: exactly the two
+// expected SecurityContextConstraints, in order, each carrying every
+// top-level field the pinned CRD marks required (the same set the
+// layer's Verify reads live, so an upstream manifest that drops one —
+// nullable or not — fails here, at regeneration time, instead of in
+// every later create run).
+func validateSCCStream(content []byte) error {
+	objs, err := kube.DecodeManifests(bytes.NewReader(content))
+	if err != nil {
+		return fmt.Errorf("the assembled SCC stream does not decode: %w", err)
+	}
+	wantNames := []string{"restricted-v2", "privileged"}
+	if len(objs) != len(wantNames) {
+		return fmt.Errorf("the assembled SCC stream carries %d objects, want %d", len(objs), len(wantNames))
+	}
+	for i, obj := range objs {
+		if obj.GetAPIVersion() != "security.openshift.io/v1" || obj.GetKind() != "SecurityContextConstraints" {
+			return fmt.Errorf("the assembled SCC stream's object %d is a %s %s, want a security.openshift.io/v1 SecurityContextConstraints",
+				i+1, obj.GetAPIVersion(), obj.GetKind())
+		}
+		if obj.GetName() != wantNames[i] {
+			return fmt.Errorf("the assembled SCC stream's object %d is %q, want %q", i+1, obj.GetName(), wantNames[i])
+		}
+		for _, field := range RequiredSCCFields {
+			if _, present := obj.Object[field]; !present {
+				return fmt.Errorf("the assembled %s SCC carries no %q field, which the CRD requires (has the upstream manifest changed?)", obj.GetName(), field)
+			}
+		}
+	}
+	return nil
 }

@@ -2,6 +2,7 @@ package platformobjects
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,12 +28,31 @@ func upstreamFixture(t *testing.T, name string) []byte {
 // separator, an empty trailing document — still reads. A refusal is an
 // error like any unreadable input: regenerate stops, and check-pins
 // classifies unknown.
+//
+// The over-breadth fixture uses distinct keys and the duplicate
+// fixtures stay small on purpose. An earlier round built the
+// over-breadth case as tens of thousands of repeated keys at the size
+// cap: if the bounds ever stop refusing it, the decode's pairwise
+// duplicate-key check — one retained diagnostic per key pair, quadratic
+// in the mapping's breadth — exhausts memory before any assertion can
+// fail. The shapes here fail safely even unguarded: distinct keys
+// decode into a plain map, and a small duplicate set retains a small
+// diagnostic set, so removing a bound fails the test with a message
+// instead of an out-of-memory kill.
 func TestUpstreamArgumentsBounds(t *testing.T) {
 	depthBomb := strings.Repeat("{a: ", maxUpstreamYAMLDepth+1) + "1" + strings.Repeat("}", maxUpstreamYAMLDepth+1)
 	breadthBomb := &bytes.Buffer{}
 	for i := 0; i <= maxUpstreamYAMLKeys; i++ {
-		breadthBomb.WriteString("k: 1\n")
+		fmt.Fprintf(breadthBomb, "k%d: 1\n", i)
 	}
+	// One duplicate past a realistically broad mapping: the duplicate
+	// check runs over the whole breadth, not just the first keys, and
+	// names both lines.
+	lateDuplicate := &bytes.Buffer{}
+	for i := 0; i < 500; i++ {
+		fmt.Fprintf(lateDuplicate, "k%d: 1\n", i)
+	}
+	lateDuplicate.WriteString("k0: 2\n")
 	nodeBomb := &bytes.Buffer{}
 	for i := 0; i < maxUpstreamYAMLNodes+1; i++ {
 		nodeBomb.WriteString("- 1\n")
@@ -51,6 +71,7 @@ func TestUpstreamArgumentsBounds(t *testing.T) {
 		{"tree past the node bound", nodeBomb.String(), "more than 8192 parsed nodes"},
 		{"anchor alias", "apiServerArguments: &anchor\n  f:\n  - v\nother: *anchor\n", "anchor alias"},
 		{"duplicate mapping keys", "apiServerArguments: {}\na: 1\na: 2\n", "line 3: mapping key a already defined at line 2"},
+		{"duplicate key late in a broad mapping", lateDuplicate.String(), "line 501: mapping key k0 already defined at line 1"},
 		{"non-scalar mapping key", "? [a, b]\n: 1\n", "non-scalar mapping key"},
 		{"not a mapping", "- one\n- two\n", "cannot unmarshal"},
 	}
@@ -74,30 +95,6 @@ func TestUpstreamArgumentsBounds(t *testing.T) {
 			t.Errorf("args = %v, want the field read whole", args)
 		}
 	})
-}
-
-// TestUpstreamArgumentsDuplicateKeyBombIsBounded pins the availability
-// property the bounds exist for: a body of repeated keys at the size
-// cap is refused at the breadth bound in linear time. Decoding the
-// same body straight into a map (the shape before the bounds) runs
-// gopkg.in/yaml.v3's pairwise duplicate check — one retained
-// diagnostic per matching pair — which is quadratic in the mapping's
-// breadth: 8,000 repeated keys already measured 3.6 s and ~32M
-// retained diagnostics, and this document carries 52,428.
-func TestUpstreamArgumentsDuplicateKeyBombIsBounded(t *testing.T) {
-	doc := bytes.Repeat([]byte("a: 1\n"), maxUpstreamYAMLBytes/len("a: 1\n"))
-	if len(doc) > maxUpstreamYAMLBytes {
-		t.Fatalf("test built %d bytes, want at most the %d-byte cap", len(doc), maxUpstreamYAMLBytes)
-	}
-	start := time.Now()
-	_, err := UpstreamArguments(doc, "repo", "commit", "path", "apiServerArguments")
-	elapsed := time.Since(start)
-	if err == nil || !strings.Contains(err.Error(), "more than 1024 keys") {
-		t.Fatalf("UpstreamArguments returned %v, want the breadth-bound refusal", err)
-	}
-	if elapsed > 5*time.Second {
-		t.Errorf("refusing the bomb took %s, want the bounded linear-time path", elapsed)
-	}
 }
 
 // TestUpstreamArgumentsDeepNestingIsBounded pins the other adversarial

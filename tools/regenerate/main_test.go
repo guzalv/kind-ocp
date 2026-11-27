@@ -917,6 +917,22 @@ func TestAssembleSCCs(t *testing.T) {
 		}
 	})
 
+	t.Run("refuses a manifest that breaks the assembled stream", func(t *testing.T) {
+		// The review round's probe: a restricted-v2 manifest missing
+		// its terminal newline passes the per-manifest identity gate,
+		// but the assembly merges the document separator into the
+		// manifest's last line and produces one document instead of
+		// two. The writer refuses it here — and tools/check-pins goes
+		// through the same shared assembly, so it reports unknown
+		// instead of drift claiming this tool would rewrite the asset.
+		fetched := syntheticFetched()
+		fetched["scc-restricted-v2.yaml"] = []byte(strings.TrimSuffix(syntheticRestricted, "\n"))
+		_, err := assembleSCCs(fetched)
+		if err == nil {
+			t.Fatal("assembleSCCs accepted a manifest missing its terminal newline, want a stream-validation error")
+		}
+	})
+
 	t.Run("refuses an assembled stream that lost a CRD-required field", func(t *testing.T) {
 		// Upstream dropping a required key must fail at regeneration
 		// time, not in every later create run — nullable or not: the

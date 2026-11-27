@@ -222,70 +222,12 @@ func fetchUpstream(ctx context.Context, transport http.RoundTripper) (map[string
 }
 
 // assembleSCCs builds the full sccs.yaml content from the fetched bytes
-// — through platformobjects.SCCsAsset, the one layout definition shared
-// with tools/check-pins — and validates what it built before returning
-// it. Nothing is written here.
+// through platformobjects.AssembleSCCsAsset — the one validated
+// assembly, shared with tools/check-pins, that validates each manifest
+// and the assembled stream exactly the way the writer writes it.
+// Nothing is written here.
 func assembleSCCs(fetched map[string][]byte) ([]byte, error) {
-	// Shape validation: each fetched file must be exactly the one SCC it
-	// claims to be, or the pin has stopped pointing at the expected
-	// layout.
-	for name, fixture := range map[string]string{
-		"restricted-v2": "scc-restricted-v2.yaml",
-		"privileged":    "scc-privileged.yaml",
-	} {
-		if err := checkOneSCC(fetched[fixture], name); err != nil {
-			return nil, err
-		}
-	}
-	content := platformobjects.SCCsAsset(fetched["scc-restricted-v2.yaml"], fetched["scc-privileged.yaml"])
-	if err := validateSCCStream(content); err != nil {
-		return nil, err
-	}
-	return content, nil
-}
-
-// validateSCCStream checks the assembled sccs.yaml content — the bytes
-// that would be committed, not just the fetched inputs: exactly the two
-// expected SecurityContextConstraints, in order, each carrying every
-// top-level field the pinned CRD marks required (the same set the
-// layer's Verify reads live, so an upstream manifest that drops one —
-// nullable or not — fails here, at regeneration time, instead of in
-// every later create run).
-func validateSCCStream(content []byte) error {
-	objs, err := kube.DecodeManifests(bytes.NewReader(content))
-	if err != nil {
-		return fmt.Errorf("the assembled SCC stream does not decode: %w", err)
-	}
-	wantNames := []string{"restricted-v2", "privileged"}
-	if len(objs) != len(wantNames) {
-		return fmt.Errorf("the assembled SCC stream carries %d objects, want %d", len(objs), len(wantNames))
-	}
-	for i, obj := range objs {
-		if obj.GetAPIVersion() != "security.openshift.io/v1" || obj.GetKind() != "SecurityContextConstraints" {
-			return fmt.Errorf("the assembled SCC stream's object %d is a %s %s, want a security.openshift.io/v1 SecurityContextConstraints",
-				i+1, obj.GetAPIVersion(), obj.GetKind())
-		}
-		if obj.GetName() != wantNames[i] {
-			return fmt.Errorf("the assembled SCC stream's object %d is %q, want %q", i+1, obj.GetName(), wantNames[i])
-		}
-		for _, field := range platformobjects.RequiredSCCFields {
-			if _, present := obj.Object[field]; !present {
-				return fmt.Errorf("the assembled %s SCC carries no %q field, which the CRD requires (has the upstream manifest changed?)", obj.GetName(), field)
-			}
-		}
-	}
-	return nil
-}
-
-// checkOneSCC validates one fetched SCC manifest: the shared
-// platformobjects.ValidateSCCManifest — one document, the expected
-// identity, every CRD-required field — so the writer and the weekly
-// checker can never disagree about what a valid SCC manifest is.
-func checkOneSCC(b []byte, wantName string) error {
-	if err := platformobjects.ValidateSCCManifest(b, wantName); err != nil {
-		return fmt.Errorf("the pinned %s SCC manifest: %w", wantName, err)
-	}
-	return nil
+	return platformobjects.AssembleSCCsAsset(fetched["scc-restricted-v2.yaml"], fetched["scc-privileged.yaml"])
 }
 
 // cmRef names one ConfigMap in a manifest stream.

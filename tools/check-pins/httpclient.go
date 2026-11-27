@@ -22,10 +22,14 @@ import (
 //     (per-checker allowlists; see the checkers), carrying no
 //     userinfo. No source can send the tool somewhere unreviewed, and
 //     no redirect can downgrade the transport. Redirects are followed
-//     by this client itself (fetchChain), never by net/http.
+//     by the standard http.Client; its CheckRedirect callback
+//     (checkRedirect) is the one place every hop is decided, and the
+//     destination rule is enforced there, before the hop is sent.
 //   - one per-request timeout covering the whole attempt — the
 //     original request, every redirect hop, and the body read
-//     included; a stalled server fails the attempt, not the job.
+//     included (http.Client.Timeout's own semantics: one deadline for
+//     the whole exchange); a stalled server fails the attempt, not
+//     the job.
 //   - bounded retries: a fixed attempt cap, with backoff that honors
 //     the two rate-limit conventions the consulted sources use —
 //     Retry-After (seconds or HTTP-date) and the GitHub-style
@@ -41,18 +45,28 @@ import (
 //     and is never retried.
 //   - size-capped bodies: a response larger than the cap is an error,
 //     read stops at the bound, never at the server's leisure.
-//   - diagnostics never name a redirect target. The live Quay blob
-//     redirect carries signed query values in its Location, and a
-//     Location can carry userinfo too, so failures name the original
-//     reviewed URL plus a fixed reason, and net/http's own failure
-//     text — which embeds the request URL, i.e. the hop target — is
-//     stripped to its cause (hopError). No Referer is sent on any
-//     hop: net/http derives one automatically when it follows
-//     redirects itself, and no consulted source needs it.
+//   - no Referer is ever sent. net/http derives one from the previous
+//     hop before consulting CheckRedirect, and once a redirect has
+//     been followed the previous hop's URL is upstream-derived text —
+//     a Location, signed query values included — so the callback
+//     deletes it. No consulted source needs it.
+//   - diagnostics carry fixed reasons, never upstream response text.
+//     The live Quay blob redirect carries signed query values in its
+//     Location, and a redirected error page can echo the request URI
+//     it was served — signed values included — so non-200 bodies are
+//     discarded unread, and every request or read failure is
+//     classified to a fixed reason at this boundary
+//     (requestFailureReason, readFailureReason): the raw net/http
+//     error is never surfaced, because it embeds the last request's
+//     URL — for a refused redirect, the raw Location whole — and its
+//     cause can carry upstream text verbatim (a malformed Location is
+//     embedded in net/http's own parse failure). Failures name the
+//     original reviewed URL plus the reason class; a redirect refusal
+//     names the rule that was broken.
 //
-// Outages surface as errors naming the URL, the status, and a short
-// single-line body excerpt; checkers turn them into unknown results,
-// never drift and never a failed run.
+// Outages surface as errors naming the reviewed URL and the reason;
+// checkers turn them into unknown results, never drift and never a
+// failed run.
 const (
 	// requestTimeout bounds one attempt, redirects and body read
 	// included. The consulted payloads are at most a few megabytes;
@@ -141,25 +155,38 @@ func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]b
 	if err != nil {
 		return nil, fmt.Errorf("fetching %s: %w", rawURL, err)
 	}
+	// The standard client follows redirects itself; every property the
+	// source policy demands of a hop is enforced in checkRedirect, the
+	// one callback net/http consults after copying the original
+	// request's headers onto the hop request — a derived Referer
+	// included — and before the hop is sent. Client.Timeout spans the
+	// whole attempt: the original request, every hop, and the final
+	// body read.
+	client := &http.Client{
+		Transport:     c.transport,
+		Timeout:       c.timeout,
+		CheckRedirect: c.checkRedirect,
+	}
 	for attempt := 0; ; attempt++ {
-		// One attempt spans the original request, every reviewed
-		// redirect hop, and the final body read. The derived context's
-		// deadline bounds the whole chain — the request context governs
-		// connection, headers, and body alike — the way
-		// http.Client.Timeout bounded net/http's own redirect
-		// following. It is cancelled before the next attempt, so an
-		// expired attempt does not poison the retry that follows it.
-		actx, cancel := context.WithTimeout(ctx, c.timeout)
-		resp, err := c.fetchChain(actx, u, accept)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			cancel()
+			// parseAllowedURL has already parsed and validated this
+			// URL, so this cannot happen; a failure here is
+			// deterministic and never retried.
+			return nil, fmt.Errorf("fetching %s: building the request: %w", rawURL, err)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
 			// A cancelled or expired context is the caller giving up:
 			// never retried (every retry would fail the same way).
 			if ctx.Err() != nil {
 				return nil, fmt.Errorf("fetching %s: %w", rawURL, ctx.Err())
 			}
 			if attempt >= c.retries {
-				return nil, fmt.Errorf("fetching %s: %w", rawURL, err)
+				return nil, fmt.Errorf("fetching %s: %s", rawURL, requestFailureReason(err))
 			}
 			if werr := c.wait(ctx, rawURL, resp, attempt); werr != nil {
 				return nil, werr
@@ -169,7 +196,6 @@ func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]b
 		if resp.StatusCode == http.StatusOK {
 			body, rerr := readCapped(resp.Body, c.maxBody)
 			_ = resp.Body.Close()
-			cancel()
 			if rerr != nil {
 				// A body past the cap is deterministic: another
 				// attempt would serve the same bytes. A cancelled or
@@ -178,7 +204,7 @@ func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]b
 				// timeout — is transient and gets the same bounded
 				// retry budget.
 				if errors.Is(rerr, errBodyTooLarge) || ctx.Err() != nil || attempt >= c.retries {
-					return nil, fmt.Errorf("fetching %s: %w", rawURL, rerr)
+					return nil, fmt.Errorf("fetching %s: %s", rawURL, readFailureReason(rerr))
 				}
 				if werr := c.wait(ctx, rawURL, resp, attempt); werr != nil {
 					return nil, werr
@@ -187,11 +213,14 @@ func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]b
 			}
 			return body, nil
 		}
-		excerpt := bodyExcerpt(resp.Body)
+		// A non-200 answer from the reviewed source. The body is
+		// discarded unread — a redirected error page can echo the
+		// request URI it was served, signed query values from the
+		// redirect's Location included — and the failure names the
+		// reviewed URL and the status alone.
 		_ = resp.Body.Close()
-		cancel()
 		if !retriableResponse(resp, c.now) || attempt >= c.retries {
-			return nil, &fetchStatusError{url: rawURL, status: resp.StatusCode, excerpt: excerpt}
+			return nil, &fetchStatusError{url: rawURL, status: resp.StatusCode}
 		}
 		if werr := c.wait(ctx, rawURL, resp, attempt); werr != nil {
 			return nil, werr
@@ -199,129 +228,127 @@ func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]b
 	}
 }
 
-// fetchChain issues one attempt's request chain — the original URL,
-// then every redirect hop the responses name — and returns the final
-// response with its body unread. It speaks to the transport directly,
-// never through an http.Client, and follows redirects itself so that
-// four properties hold by construction instead of by post-hoc
-// scrubbing:
+// errRedirectsExhausted is the redirect-chain bound, mirroring the
+// fixed text of net/http's own default policy: the chain stops at
+// maxRedirects requests.
+var errRedirectsExhausted = fmt.Errorf("stopped after %d redirects", maxRedirects)
+
+// redirectRefusal marks a redirect the destination rule refused,
+// raised inside net/http's redirect policy. Its text is fixed and safe
+// by construction — allowedDestination names the broken rule, never
+// the target — and the type survives net/http's *url.Error wrapper
+// (which unwraps), so the reporting boundary can classify the refusal
+// instead of collapsing it into the generic request reason.
+type redirectRefusal struct{ err error }
+
+func (e *redirectRefusal) Error() string { return "refusing the redirect: " + e.err.Error() }
+func (e *redirectRefusal) Unwrap() error { return e.err }
+
+// checkRedirect is the http.Client's redirect policy — the one
+// callback net/http consults for every hop, after copying the original
+// request's headers onto the hop request and deriving a Referer from
+// the previous hop, and before the hop is sent. That ordering is what
+// makes this the right place for the two per-hop rules:
 //
-//   - every hop passes the destination rule (allowedDestination)
-//     before the request is issued;
-//   - no diagnostic names the redirect target. net/http's client
-//     wraps every failure in a *url.Error whose text embeds the
-//     request URL — the hop target, which a Location can carry signed
-//     query values or userinfo for — and it parses a 3xx's Location
-//     header before consulting any CheckRedirect policy, embedding
-//     the raw header in a parse failure (both were observed leaking
-//     signed values in tests). Speaking to the transport avoids both:
-//     the chain resolves the Location itself with a fixed refusal
-//     message, and net/http's own failure wrapper never exists.
-//     Transport-level failures (hopError) carry no URL;
-//   - no Referer is ever sent. net/http's client derives one from the
-//     previous request on each hop it follows; no consulted source
-//     needs it, and these hop requests carry none;
-//   - the client speaks GET only, so a redirect can never change the
-//     method, drop a body, or smuggle a verb.
+//   - the Referer is deleted. The derived value is the previous hop's
+//     URL — upstream-controlled text once a redirect has been
+//     followed, a Location's signed query values included — and no
+//     consulted source needs it;
+//   - the hop must pass the same destination rule as the original URL
+//     (allowedDestination: absolute https, no userinfo, reviewed
+//     host), so no redirect can send the tool somewhere unreviewed or
+//     downgrade the transport.
 //
-// The chain is bounded at maxRedirects requests, and every request in
-// it carries actx, whose deadline spans the whole attempt — including
-// the final response's body, which the request context governs.
-func (c *boundedClient) fetchChain(actx context.Context, u *url.URL, accept string) (*http.Response, error) {
-	transport := c.transport
-	if transport == nil {
-		transport = http.DefaultTransport
+// The chain is bounded at maxRedirects requests, the same bound
+// net/http's default policy enforces.
+func (c *boundedClient) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return errRedirectsExhausted
 	}
-	current := u
-	for requests := 1; ; requests++ {
-		if requests > maxRedirects {
-			return nil, fmt.Errorf("stopped after %d redirects", maxRedirects)
-		}
-		req, err := http.NewRequestWithContext(actx, http.MethodGet, current.String(), nil)
-		if err != nil {
-			return nil, fmt.Errorf("building the request: %w", err)
-		}
-		if accept != "" {
-			req.Header.Set("Accept", accept)
-		}
-		resp, err := transport.RoundTrip(req)
-		if err != nil {
-			return nil, hopError(err)
-		}
-		if !redirectStatus(resp.StatusCode) || resp.Header.Get("Location") == "" {
-			// The final answer: a 200, an error status, or a 3xx that
-			// names nowhere to go (net/http returns those as final
-			// responses too).
-			return resp, nil
-		}
-		next, rerr := resolveRedirect(current, resp.Header.Get("Location"), c.allowedHosts)
-		_ = resp.Body.Close()
-		if rerr != nil {
-			return nil, rerr
-		}
-		current = next
+	req.Header.Del("Referer")
+	if err := allowedDestination(req.URL, c.allowedHosts); err != nil {
+		return &redirectRefusal{err: err}
 	}
+	return nil
 }
 
-// redirectStatus reports whether one status is a redirect net/http
-// would have followed: the five codes its own redirectBehavior
-// recognizes. The client speaks GET only, so 303's method rewrite is a
-// no-op and every hop is the same GET.
-func redirectStatus(code int) bool {
-	switch code {
-	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
-		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		return true
+// requestFailureReason renders one failed request as a fixed safe
+// reason; the raw error is never quoted. net/http wraps every Do
+// failure in a *url.Error whose URL is the last request's — for a
+// refused redirect, the raw Location header whole, signed query values
+// and userinfo included — and the wrapped cause can itself carry
+// upstream text (a malformed Location is embedded in net/http's own
+// parse failure verbatim). So this boundary classifies instead of
+// quoting: every recognized class maps to a fixed reason, everything
+// unrecognized maps to a generic one, and a misclassification —
+// upstream text that happens to shape like one of the recognized
+// classes — can only ever select another fixed reason, never leak
+// bytes.
+func requestFailureReason(err error) string {
+	var refusal *redirectRefusal
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "the request timed out"
+	case errors.Is(err, context.Canceled):
+		return "the request was cancelled"
+	case errors.As(err, &refusal):
+		return refusal.Error()
+	case errors.Is(err, errRedirectsExhausted):
+		return errRedirectsExhausted.Error()
 	}
-	return false
-}
-
-// resolveRedirect resolves one hop's Location against the URL it came
-// from and applies the destination rule to the target. The refusal
-// messages name the rule that was broken and never the Location or
-// the target URL: a Location can carry credentials in its userinfo or
-// signed query values, and diagnostics must stay tied to the original
-// reviewed endpoint, which the caller names.
-func resolveRedirect(current *url.URL, location string, allowedHosts []string) (*url.URL, error) {
-	target, err := current.Parse(location)
-	if err != nil {
-		return nil, errors.New("the redirect carries a Location that does not resolve to a URL against the endpoint it came from")
-	}
-	if err := allowedDestination(target, allowedHosts); err != nil {
-		return nil, fmt.Errorf("refusing the redirect: %w", err)
-	}
-	return target, nil
-}
-
-// hopError strips one *url.Error to its cause, if any wrapper got
-// that far. The chain speaks to the transport directly, so net/http's
-// client-side *url.Error — whose text embeds the request URL, i.e. a
-// redirect target that can carry signed query values or userinfo —
-// never wraps a failure; this is defense in depth for any
-// transport-level error that arrives url.Error-shaped anyway. The
-// cause (a transport failure, a timeout, a cancelled context) carries
-// no URL; the caller's message names the original reviewed endpoint.
-func hopError(err error) error {
 	var ue *url.Error
-	if errors.As(err, &ue) {
-		return ue.Err
+	if errors.As(err, &ue) && ue.Err != nil {
+		// net/http sets Timeout() on every timeout shape it wraps,
+		// including TLS handshake timeouts that are not
+		// context.DeadlineExceeded.
+		if ue.Timeout() {
+			return "the request timed out"
+		}
+		// net/http's Location-parse failure embeds the raw header in
+		// its own message; recognize the class by the fixed stdlib
+		// prefix and name the class, never the bytes. A message that
+		// stops matching falls through to the generic reason.
+		if strings.HasPrefix(ue.Err.Error(), "failed to parse Location header") {
+			return "the redirect's Location does not name a parseable URL"
+		}
 	}
-	return err
+	return "the request failed"
+}
+
+// readFailureReason renders one failed body read as a fixed safe
+// reason. The size cap's refusal is this package's own fixed text and
+// surfaces whole; every other read failure — a reset, an unexpected
+// EOF, a deadline — is classified to a fixed reason, never quoted: the
+// raw transport error is not this package's text.
+func readFailureReason(err error) string {
+	if errors.Is(err, errBodyTooLarge) {
+		return err.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "the attempt timed out while reading the body"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "the request was cancelled"
+	}
+	return "reading the response body failed"
 }
 
 // fetchStatusError is one request's final status failure after its
 // retries. It is a type — not just text — so a checker can tell a
 // deterministic answer from the reviewed source (a 404: the thing is
 // not there) from an outage (transport failure, 5xx, rate-limit
-// exhaustion), which the report classifies differently.
+// exhaustion), which the report classifies differently. The body is
+// deliberately absent: a redirected error page can echo the request
+// URI it was served — signed query values from the redirect's
+// Location included — so non-200 bodies are discarded unread and the
+// failure names the reviewed URL and the status alone.
 type fetchStatusError struct {
-	url     string
-	status  int
-	excerpt string
+	url    string
+	status int
 }
 
 func (e *fetchStatusError) Error() string {
-	return fmt.Sprintf("fetching %s: unexpected status %d%s", e.url, e.status, e.excerpt)
+	return fmt.Sprintf("fetching %s: unexpected status %d", e.url, e.status)
 }
 
 // wait sleeps for one retry's backoff and reports why it stopped
@@ -340,7 +367,8 @@ func (c *boundedClient) wait(ctx context.Context, rawURL string, resp *http.Resp
 // rule itself never names the URL in an error (see
 // allowedDestination); this caller wraps any refusal with the reviewed
 // URL it was given, and only reviewed URLs reach the url.Parse branch
-// below — redirect targets go through resolveRedirect instead.
+// below — redirect targets pass the same rule inside checkRedirect
+// instead.
 func parseAllowedURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -532,21 +560,4 @@ func readCapped(r io.Reader, max int64) ([]byte, error) {
 		return nil, fmt.Errorf("reading body: %w", err)
 	}
 	return b, nil
-}
-
-// bodyExcerpt renders a short, single-line excerpt of a non-200
-// response body, so failures name the mistake without dumping an HTML
-// page into the report. Whatever control characters the body carried
-// are the renderer's business (sanitizeForReport); this only collapses
-// whitespace.
-func bodyExcerpt(r io.Reader) string {
-	b, err := io.ReadAll(io.LimitReader(r, 256))
-	if err != nil || len(b) == 0 {
-		return ""
-	}
-	s := strings.Join(strings.Fields(string(b)), " ")
-	if len(s) > 200 {
-		s = s[:200] + "…"
-	}
-	return " (body: " + s + ")"
 }
