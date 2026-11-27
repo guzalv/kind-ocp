@@ -47,8 +47,9 @@ func TestRunProducesACompleteReport(t *testing.T) {
 }
 
 // TestRunFailsOnAnUnreadableInventory pins the structural-failure
-// side of the exit semantics: an unreadable go.mod or consumer-action
-// file fails the run (AC-5.3's non-zero side).
+// side of the exit semantics: an unreadable or unparseable go.mod, or
+// an unreadable consumer-action file, fails the run (AC-5.3's
+// non-zero side).
 func TestRunFailsOnAnUnreadableInventory(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -57,6 +58,15 @@ func TestRunFailsOnAnUnreadableInventory(t *testing.T) {
 		{
 			name:  "missing go.mod",
 			files: repoFiles{gomod: "testdata/no-such-go.mod"},
+		},
+		{
+			name: "go.mod with a malformed requirement",
+			files: repoFiles{
+				gomod:    "testdata/malformed-go.mod",
+				create:   "../../.github/actions/create/action.yml",
+				delete:   "../../.github/actions/delete/action.yml",
+				selfTest: "../../.github/workflows/action-self-test.yaml",
+			},
 		},
 		{
 			name: "missing consumer action file",

@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/openshift/api v0.0.0-20260317165824-54a3998d81eb
 	github.com/spf13/cobra v1.10.2
+	golang.org/x/mod v0.43.0
 	gopkg.in/yaml.v3 v3.0.1
 	k8s.io/api v0.37.2
 	k8s.io/apimachinery v0.37.2

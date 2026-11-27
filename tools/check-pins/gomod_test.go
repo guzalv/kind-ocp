@@ -8,7 +8,8 @@ import (
 )
 
 // TestKindLibraryVersion pins the go.mod read: both require forms,
-// trailing comments, and the refusal when the requirement is absent.
+// quoted paths and versions, trailing comments, and the refusal when
+// the requirement is absent.
 func TestKindLibraryVersion(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -31,6 +32,28 @@ func TestKindLibraryVersion(t *testing.T) {
 			name: "trailing comment",
 			gomod: "require (\n" +
 				"\tsigs.k8s.io/kind v0.33.0 // tracked with the node image\n" +
+				")\n",
+			want: "v0.33.0",
+		},
+		{
+			name:  "quoted path",
+			gomod: "module example\n\nrequire \"sigs.k8s.io/kind\" v0.33.0\n",
+			want:  "v0.33.0",
+		},
+		{
+			name:  "quoted version",
+			gomod: "module example\n\nrequire sigs.k8s.io/kind \"v0.33.0\"\n",
+			want:  "v0.33.0",
+		},
+		{
+			name:  "quoted path and version",
+			gomod: "module example\n\nrequire \"sigs.k8s.io/kind\" \"v0.33.0\"\n",
+			want:  "v0.33.0",
+		},
+		{
+			name: "quoted block entry",
+			gomod: "require (\n" +
+				"\t\"sigs.k8s.io/kind\" \"v0.33.0\"\n" +
 				")\n",
 			want: "v0.33.0",
 		},
@@ -88,6 +111,42 @@ func TestKindLibraryVersionRefusesNonRequirements(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got, err := kindLibraryVersion(tc.gomod); err == nil {
 				t.Fatalf("kindLibraryVersion(%s) = %q, want the refusal: an exclude or replace line is not a requirement", tc.name, got)
+			}
+		})
+	}
+}
+
+// TestKindLibraryVersionRefusesAMalformedRequirement pins the parser
+// side of the structural failure: a requirement the go command would
+// refuse is refused here too, rather than being read as a pin (the
+// review round's probes — a token scanner accepted not-a-version and
+// passed literal quotes through as the value).
+func TestKindLibraryVersionRefusesAMalformedRequirement(t *testing.T) {
+	cases := []struct {
+		name  string
+		gomod string
+	}{
+		{
+			name:  "version is not a version",
+			gomod: "module example\n\nrequire sigs.k8s.io/kind not-a-version\n",
+		},
+		{
+			name:  "requirement without a version",
+			gomod: "module example\n\nrequire sigs.k8s.io/kind\n",
+		},
+		{
+			name:  "unterminated require block",
+			gomod: "module example\n\nrequire (\n\tsigs.k8s.io/kind v0.33.0\n",
+		},
+		{
+			name:  "extra token in the requirement",
+			gomod: "module example\n\nrequire sigs.k8s.io/kind v0.33.0 extra\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := kindLibraryVersion(tc.gomod); err == nil {
+				t.Fatalf("kindLibraryVersion(%s) = %q, want the refusal: the go command refuses this go.mod", tc.name, got)
 			}
 		})
 	}
