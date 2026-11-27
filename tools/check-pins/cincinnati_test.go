@@ -446,6 +446,50 @@ func TestCheckOpenShiftAPIAllAbsentIsUnknown(t *testing.T) {
 	}
 }
 
+// TestCheckOpenShiftAPIMostlyAbsentIsDrift pins the absence rule's
+// other boundary: one manifest served plus seventeen 404s is drift
+// naming every absence. The conservative unknown is reserved for the
+// batch no manifest survived, where an unreadable commit and a removed
+// layout look the same — a commit that renamed many paths is exactly
+// this shape, and it must classify, not stall.
+func TestCheckOpenShiftAPIMostlyAbsentIsDrift(t *testing.T) {
+	files := moduleCRDFiles(t, testMovedCommitHex, nil)
+	served := openshiftapicrds.CRDSources[0]
+	servedURL, err := openshiftapicrds.ManifestURL(testMovedCommitHex, served.Path)
+	if err != nil {
+		t.Fatalf("building the served manifest's URL: %v", err)
+	}
+	for url := range files {
+		if url != servedURL {
+			files[url] = fakeResponse{status: 404, body: "not found"}
+		}
+	}
+	tr := &fakeTransport{
+		queues: cincinnatiQueues(testMovedCommitHex),
+		files:  files,
+	}
+	c, _ := apiTestClient(tr)
+	res, err := checkOpenShiftAPI(context.Background(), c)
+	if err != nil {
+		t.Fatalf("checkOpenShiftAPI: %v", err)
+	}
+	if res.state != stateDrifted {
+		t.Fatalf("state = %v, want drifted for one served manifest and seventeen absences; reason %q", res.state, res.reason)
+	}
+	text := res.details[0].text
+	if !strings.Contains(text, "17 of the 18") {
+		t.Errorf("the drift detail does not name the seventeen changes: %s", text)
+	}
+	if got := strings.Count(text, "(absent at the payload's commit)"); got != len(openshiftapicrds.CRDSources)-1 {
+		t.Errorf("the drift detail names %d absences, want %d: %s", got, len(openshiftapicrds.CRDSources)-1, text)
+	}
+	// The one served manifest matches the pinned digest, so it is
+	// neither changed nor absent.
+	if strings.Contains(text, served.Name) {
+		t.Errorf("the drift detail names the served manifest %s: %s", served.Name, text)
+	}
+}
+
 // TestCheckOpenShiftAPIUnknownOnACRDFetchFailure pins the
 // incomplete-comparison rule at the CRD stage: a manifest fetch that
 // fails non-404, after its bounded retries, makes the whole entry
