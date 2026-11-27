@@ -15,34 +15,17 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/internal/fscheck"
 )
 
-// The StackRox chart pins. The chart tarballs are the pinned unit: each is
-// fetched from StackRox's public chart repository at a recorded version and
-// verified against a reviewed SHA-256 digest before anything reads it (a
-// chart repository, like a GitHub release asset, can re-publish the same
-// version). The images the chart references are the released public tags of
-// the appVersion (quay.io/stackrox-io/main:5.0.0, central-db:5.0.0, …):
-// the chart owns them, so a chart bump is an image bump.
-//
-// Bump procedure: pick a released version, take its digest from the
-// repository's index.yaml (https://charts.stackrox.io/index.yaml), record
-// both here, and run the example once. The two charts are released together
-// per StackRox version and should stay on the same appVersion.
-const (
-	chartRepository = "https://charts.stackrox.io"
+// The StackRox chart pins live in examples/stackrox/chartpins (an
+// importable package — this one is a command), which documents the
+// pinning model and the bump procedure.
 
-	centralChartVersion = "500.0.0"
-	centralChartSHA256  = "4a39146348a3419e7024f18841a81c50a20cbccb4aa3263fedda7936942484c2"
-
-	securedChartVersion = "500.0.0"
-	securedChartSHA256  = "db9a1f31dd48bd0f45610adadd74b3e541890df9111eaa4cbd619fac2254e788"
-
-	// maxChartBytes bounds the archive download. The pinned charts are a
-	// few hundred kilobytes; a gigabyte-sized answer is not a chart.
-	maxChartBytes = 64 << 20
-)
+// maxChartBytes bounds the archive download. The pinned charts are a
+// few hundred kilobytes; a gigabyte-sized answer is not a chart.
+const maxChartBytes = 64 << 20
 
 // chartPin names one pinned chart and where it was extracted.
 type chartPin struct {
@@ -72,11 +55,11 @@ func fetchCharts(ctx context.Context, work string) (central, secured *chartPin, 
 	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		return requireHTTPS(req.URL.String())
 	}}
-	central, err = fetchChart(ctx, client, chartsDir, "stackrox-central-services", centralChartVersion, centralChartSHA256)
+	central, err = fetchChart(ctx, client, chartsDir, "stackrox-central-services", chartpins.CentralChartVersion, chartpins.CentralChartSHA256)
 	if err != nil {
 		return nil, nil, err
 	}
-	secured, err = fetchChart(ctx, client, chartsDir, "stackrox-secured-cluster-services", securedChartVersion, securedChartSHA256)
+	secured, err = fetchChart(ctx, client, chartsDir, "stackrox-secured-cluster-services", chartpins.SecuredChartVersion, chartpins.SecuredChartSHA256)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -90,7 +73,7 @@ func fetchCharts(ctx context.Context, work string) (central, secured *chartPin, 
 // production callers pass a plain client with the https-only redirect rule.
 func fetchChart(ctx context.Context, client *http.Client, chartsDir, name, version, digest string) (*chartPin, error) {
 	extractDir := filepath.Join(chartsDir, name)
-	url := fmt.Sprintf("%s/%s-%s.tgz", chartRepository, name, version)
+	url := fmt.Sprintf("%s/%s-%s.tgz", chartpins.Repository, name, version)
 	archive, err := fetchVerified(ctx, client, url, digest)
 	if err != nil {
 		return nil, fmt.Errorf("fetching the %s chart: %w", name, err)

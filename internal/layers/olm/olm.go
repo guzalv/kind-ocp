@@ -74,7 +74,7 @@ const (
 	// DefaultVersion is the OLM release kind-ocp installs by default,
 	// overridable through the layer's config section. The default's two
 	// manifest files are verified against reviewed SHA-256 digests
-	// (reviewedReleaseDigests). An override has no reviewed digest, so
+	// (ReviewedReleaseDigests). An override has no reviewed digest, so
 	// whoever sets it trusts the release publisher's bytes: the fetch
 	// stays TLS-authenticated github.com with https-only redirects, but
 	// nothing checks the content against a review.
@@ -290,7 +290,7 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Dura
 
 // fetchRelease downloads both manifests of the pinned release,
 // verifies them against the reviewed digests before decoding (see
-// reviewedReleaseDigests), and decodes them into objects, CRD manifest
+// ReviewedReleaseDigests), and decodes them into objects, CRD manifest
 // first. The transport is a parameter so the fetch, its verification,
 // and the decode are unit-testable against a replaying transport; the
 // fetcher (kube.FetchManifest) owns the HTTP client, its https-only
@@ -306,7 +306,7 @@ func fetchRelease(ctx context.Context, transport http.RoundTripper, version stri
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyReviewedDigest(reviewedReleaseDigests, version, file, body); err != nil {
+		if err := verifyReviewedDigest(ReviewedReleaseDigests, version, file, body); err != nil {
 			return nil, err
 		}
 		fileObjs, err := kube.DecodeManifests(bytes.NewReader(body))
@@ -318,15 +318,17 @@ func fetchRelease(ctx context.Context, transport http.RoundTripper, version stri
 	return objs, nil
 }
 
-// reviewedReleaseDigests maps the default release's manifest files to
+// ReviewedReleaseDigests maps the default release's manifest files to
 // their reviewed SHA-256 digests. GitHub release assets are mutable —
 // a maintainer can replace an asset without touching its tag — so the
 // version pin alone does not bind the bytes, and these are the bytes
 // that get applied with cluster-admin credentials. Only the default
 // release is reviewed; an overridden version is trusted as pinned (see
 // DefaultVersion). Bump these together with DefaultVersion. The table
-// is fixed package data: nothing writes it, at runtime or in tests.
-var reviewedReleaseDigests = map[string]string{
+// is fixed package data: nothing writes it, at runtime or in tests;
+// tools/check-pins reads it to compare the live assets against the
+// review.
+var ReviewedReleaseDigests = map[string]string{
 	crdsManifest: "2ecd51a33dfa00a5abcae7bf47bcc4eea6c6d6b4212bb36d6b887aa6ef6d63c5",
 	olmManifest:  "3a6cd5caea67bedc11464ad443fa0826d3777d7f1b4f2dfa00766a739f2ab44c",
 }

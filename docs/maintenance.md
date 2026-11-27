@@ -22,7 +22,7 @@ The pin table itself lives in the root README ("Defaults and pins").
   recorded GO-2026-6865 advisory at the crane pin on every crane or bundle
   bump.
 - **StackRox charts (example)**: record the new version and digest from
-  `https://charts.stackrox.io/index.yaml` in `examples/stackrox/charts.go`
+  `https://charts.stackrox.io/index.yaml` in `examples/stackrox/chartpins`
   and run the example once.
 - **Consumer actions**: the `kind_ocp_version` input default
   (kept identical in `.github/actions/create/action.yml` and

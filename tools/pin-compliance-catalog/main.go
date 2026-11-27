@@ -62,11 +62,13 @@
 // Pins, all immutable and all verified for both linux/amd64 and
 // linux/arm64 before anything is written:
 //
-//   - bundleImage: the bundle image the manifests are extracted from.
+//   - compliance.BundleImage: the bundle image the manifests are
+//     extracted from.
 //     The extraction requires the /manifests content to be byte-identical
 //     across the two platforms, so the committed catalog is
 //     platform-independent.
-//   - imagePins: the floating reference each workload image is known by
+//   - compliance.ImagePins: the floating reference each workload image
+//     is known by
 //     in the bundle's CSV, and the digest that reference must be
 //     rewritten to.
 //   - the proof's catalog server image, read from the proof's own
@@ -81,7 +83,7 @@
 //
 // To bump the Compliance Operator: resolve the new bundle digest and
 // the digests its CSV's floating references currently point at (for
-// both platforms), edit the constants below, run
+// both platforms), edit the pins in internal/verify/compliance, run
 // `make pin-compliance-catalog`, commit the regenerated manifests, and
 // re-run the live proof (the tagged integration test) on both default
 // clusters. The tool refuses to write anything unless every check
@@ -119,63 +121,13 @@ import (
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
-// craneModule and craneVersion pin the one external tool the
-// regeneration reads the registries through. `go install` with GOBIN
-// pointed at a private directory resolves exactly that version and
-// verifies its checksums against the module proxy's database, so the
-// invocation is as reproducible as a committed binary without adding
-// anything to this repo's module graph. Bumping it is a maintenance
-// decision: read the release notes, bump, and re-run
-// `make pin-compliance-catalog` expecting byte-identical output. The
-// pinned graph carries a known advisory (GO-2026-6865,
-// klauspost/compress, fixed in v1.20.2) with no reachable path in
-// this use — no layer bytes reach the affected decoder unverified —
-// and it must be reassessed at the next bump of this pin or the
-// bundle.
-const (
-	craneModule  = "github.com/google/go-containerregistry/cmd/crane"
-	craneVersion = "v0.21.5"
-)
-
+// The crane pin and the bundle and image pins live in
+// internal/verify/compliance (next to the proof's own server-image
+// pin), so the tool, the proof, and tools/check-pins read one source.
+//
 // runTimeout bounds one whole regeneration: the registry reads, and on
 // first use the module download and build of the pinned crane.
 const runTimeout = 30 * time.Minute
-
-// bundleImage is the digest-pinned bundle image the committed catalog
-// manifests are extracted from. The tag the upstream catalog floats on
-// (:latest) resolved to this digest when this pin was recorded.
-const bundleImage = "ghcr.io/complianceascode/compliance-operator-bundle@sha256:7dcfa003c4a47886a24e46234fd4c4598100de769e61e6d949cbff3af230e78d"
-
-// imagePin rewrites one floating image reference, wherever it appears
-// in the bundle manifests, to an immutable digest. The floating shape
-// is the reference the bundle's CSV carries; the digest is the manifest
-// list that reference resolved to when this pin was recorded.
-type imagePin struct {
-	floating string
-	digest   string
-}
-
-// imagePins is the rewrite table. Every entry's digest is verified to
-// be a manifest list carrying linux/amd64 and linux/arm64 before the
-// rewritten manifests are written.
-var imagePins = []imagePin{
-	{
-		floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-dev:master",
-		digest:   "sha256:db7d55544de2621d0c5c423763b8cba1d41538e00307b9cf66358c0258d9939c",
-	},
-	{
-		floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-openscap-dev:master",
-		digest:   "sha256:f031084ff31a17f33c8e58a0566665d1c1325ed8928c26d679a0985165b32036",
-	},
-	{
-		floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev:master",
-		digest:   "sha256:d798f32ebb3e726e2f0231364e583d5d10485ac7d7396d5bdb34206c89a1f6e2",
-	},
-	{
-		floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-must-gather-dev:master",
-		digest:   "sha256:32ee7fd9c5aeaba83d4bd81f51806bb6a9779cc30f1c0bfd384898d495f9db90",
-	},
-}
 
 // outputDir is the committed directory the manifests are written to,
 // relative to the repository root (the tool is run from there).
@@ -239,11 +191,11 @@ func run() error {
 	// Every workload pin first: a pin that does not resolve, or that
 	// stops carrying both platforms, fails the run before anything is
 	// fetched for the bundle.
-	for _, pin := range imagePins {
-		if err := verifyManifestList(ctx, crane, pin.digestRef()); err != nil {
+	for _, pin := range compliance.ImagePins {
+		if err := verifyManifestList(ctx, crane, pin.DigestRef()); err != nil {
 			return err
 		}
-		fmt.Printf("verified %s -> %s (linux/amd64 and linux/arm64 present)\n", pin.floating, pin.digest)
+		fmt.Printf("verified %s -> %s (linux/amd64 and linux/arm64 present)\n", pin.Floating, pin.Digest)
 	}
 
 	// The proof's catalog server image, verified through the proof's
@@ -256,13 +208,13 @@ func run() error {
 
 	// The bundle: proven to be a manifest list on both platforms, then
 	// pulled and unpacked per platform and compared.
-	manifests, err := exportBundleManifests(ctx, crane, bundleImage)
+	manifests, err := exportBundleManifests(ctx, crane, compliance.BundleImage)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("verified %s carries %d identical manifest files on linux/amd64 and linux/arm64\n", bundleImage, len(manifests))
+	fmt.Printf("verified %s carries %d identical manifest files on linux/amd64 and linux/arm64\n", compliance.BundleImage, len(manifests))
 
-	rewritten, err := rewriteManifests(manifests, imagePins)
+	rewritten, err := rewriteManifests(manifests, compliance.ImagePins)
 	if err != nil {
 		return err
 	}
@@ -383,12 +335,12 @@ func newCraneWorkspace(root string) (*craneWorkspace, error) {
 // directory. The build keeps the maintainer's environment — it talks
 // to the module proxy, never to the image registries.
 func buildCrane(ctx context.Context, ws *craneWorkspace) error {
-	cmd := exec.CommandContext(ctx, "go", "install", craneModule+"@"+craneVersion)
+	cmd := exec.CommandContext(ctx, "go", "install", compliance.CraneModule+"@"+compliance.CraneVersion)
 	cmd.Env = append(os.Environ(), "GOBIN="+filepath.Dir(ws.bin))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("building the pinned crane %s: %w: %s", craneVersion, err, truncate(stderr.Bytes(), 500))
+		return fmt.Errorf("building the pinned crane %s: %w: %s", compliance.CraneVersion, err, truncate(stderr.Bytes(), 500))
 	}
 	return nil
 }
@@ -887,12 +839,12 @@ func validateCSV(manifests map[string][]byte) (*csvSummary, error) {
 // refuses the result when any file still mentions a floating :master or
 // :latest reference — an unknown floating reference must fail the bump,
 // not ship.
-func rewriteManifests(manifests map[string][]byte, pins []imagePin) (map[string][]byte, error) {
+func rewriteManifests(manifests map[string][]byte, pins []compliance.ImagePin) (map[string][]byte, error) {
 	rewritten := make(map[string][]byte, len(manifests))
 	for name, content := range manifests {
 		out := content
 		for _, pin := range pins {
-			out = bytes.ReplaceAll(out, []byte(pin.floating), []byte(pin.digestRef()))
+			out = bytes.ReplaceAll(out, []byte(pin.Floating), []byte(pin.DigestRef()))
 		}
 		rewritten[name] = out
 	}
@@ -915,13 +867,6 @@ func rewriteManifests(manifests map[string][]byte, pins []imagePin) (map[string]
 		}
 	}
 	return rewritten, nil
-}
-
-// digestRef renders one pin as the immutable reference it rewrites to.
-func (p imagePin) digestRef() string {
-	rest, _, _ := strings.Cut(p.floating, "@")
-	rest, _, _ = strings.Cut(rest, ":")
-	return rest + "@" + p.digest
 }
 
 // dedupe returns refs without duplicates, first occurrence first.

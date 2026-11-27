@@ -13,14 +13,16 @@ import (
 // never be imported by the create path (or anything else that ships
 // in the binary) — it deploys an operator, which is a deployment
 // proof's job, not a layer's, not the CLI's, not the façade's. The
-// two allowed consumers are the tagged integration test under
+// three allowed consumers are the tagged integration test under
 // test/integration, which runs the proof against clusters the create
-// path produced and deletes them after, and the catalog regeneration
+// path produced and deletes them after; the catalog regeneration
 // tool under tools/pin-compliance-catalog, the proof's maintenance
-// half: it reads the proof's server pin (never its cluster behavior)
-// so the tool's verification and the proof's deployment cannot drift
-// apart. The tool runs only on a maintainer's machine and is linked
-// into nothing that ships.
+// half, which reads the proof's server pin (never its cluster
+// behavior) so the tool's verification and the proof's deployment
+// cannot drift apart; and the pins-staleness tool under
+// tools/check-pins, which reads the same pins for its weekly advisory
+// report. The two tools run only on a maintainer's machine and are
+// linked into nothing that ships.
 //
 // The test parses every Go file in the module (test files included)
 // and fails on any import of this package outside those places.
@@ -69,6 +71,11 @@ func TestNothingImportsTheProofOutsideItsConsumers(t *testing.T) {
 			case strings.HasPrefix(rel, "tools"+string(filepath.Separator)+"pin-compliance-catalog"+string(filepath.Separator)):
 				// The catalog regeneration tool: the proof's
 				// maintenance half, reading the proof's pins.
+			case strings.HasPrefix(rel, "tools"+string(filepath.Separator)+"check-pins"+string(filepath.Separator)):
+				// The pins-staleness tool: reads the proof's pins
+				// (never its cluster behavior) for the weekly
+				// advisory report — the same read-only use the
+				// regeneration tool makes of them.
 			case strings.HasSuffix(path, "_test.go") && strings.HasPrefix(rel, "test"+string(filepath.Separator)+"integration"+string(filepath.Separator)):
 				// The tagged integration test, the proof's consumer.
 			case strings.HasSuffix(path, "_test.go"):

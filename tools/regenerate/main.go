@@ -13,8 +13,9 @@
 //
 // Pins are full 40-hex commit SHAs (never a branch: both upstream repos'
 // default branch is "main", and "master" only resolves through GitHub's
-// post-rename redirect). To bump them, edit the constants below and re-run
-// — or resolve each repo's latest commit and do both. Run via
+// post-rename redirect), held in internal/layers/platformobjects next to
+// the layer they derive. To bump one, edit it there and re-run — or
+// resolve each repo's latest commit and do both. Run via
 // `make regenerate` or `go run ./tools/regenerate`; the result is committed,
 // so builds and tests need no network.
 //
@@ -95,24 +96,21 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 )
 
-// The pinned upstream commits the assets are regenerated from.
+// The upstream pins live in internal/layers/platformobjects (the layer
+// whose managed content they derive), so tools/check-pins reads the
+// same pins this tool enforces. This tool keeps its established
+// shorthand for them — kas/kcm for the two operators.
 const (
-	// kasCommit pins cluster-kube-apiserver-operator: the source of both
-	// SCC manifests and of the apiServerArguments default.
-	kasCommit = "5105250647f33a232b1bf2982372f7cc66580deb" // cluster-kube-apiserver-operator@main HEAD as of 2026-11-06
-	// kcmCommit pins cluster-kube-controller-manager-operator: the source
-	// of the extendedArguments default.
-	kcmCommit = "cd45079d8bb7a391ba0eb3282d9ef75232fe425c" // cluster-kube-controller-manager-operator@main HEAD as of 2026-11-06
+	kasRepo           = platformobjects.KubeAPIServerOperatorRepo
+	kcmRepo           = platformobjects.KubeControllerManagerOperatorRepo
+	kasCommit         = platformobjects.KubeAPIServerOperatorCommit
+	kcmCommit         = platformobjects.KubeControllerManagerOperatorCommit
+	defaultConfigPath = platformobjects.UpstreamDefaultConfigPath
+	sccPathTemplate   = platformobjects.UpstreamSCCPathTemplate
 )
 
-// The upstream repositories and files the pins address.
+// The layer's two asset files, as written under assets/platform-objects.
 const (
-	kasRepo = "cluster-kube-apiserver-operator"
-	kcmRepo = "cluster-kube-controller-manager-operator"
-
-	defaultConfigPath = "bindata/assets/config/defaultconfig.yaml"
-	sccPathTemplate   = "bindata/bootkube/scc-manifests/0000_20_kube-apiserver-operator_00_scc-%s.yaml"
-
 	objectsFile = "objects.yaml"
 	sccsFile    = "sccs.yaml"
 )

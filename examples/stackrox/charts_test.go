@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 )
 
 // fakeTransport answers every request with a canned response and records
@@ -255,15 +257,15 @@ func TestChartPinsAreRecorded(t *testing.T) {
 	// The pins are the example's determinism knob; a placeholder that
 	// never shipped would silently float the deployment.
 	for name, digest := range map[string]string{
-		"stackrox-central-services":         centralChartSHA256,
-		"stackrox-secured-cluster-services": securedChartSHA256,
+		"stackrox-central-services":         chartpins.CentralChartSHA256,
+		"stackrox-secured-cluster-services": chartpins.SecuredChartSHA256,
 	} {
 		if len(digest) != 64 {
 			t.Errorf("chart %s has no recorded SHA-256 digest", name)
 		}
 	}
-	if centralChartVersion != securedChartVersion {
+	if chartpins.CentralChartVersion != chartpins.SecuredChartVersion {
 		t.Errorf("the two charts are pinned to different versions (%s vs %s); StackRox releases them together",
-			centralChartVersion, securedChartVersion)
+			chartpins.CentralChartVersion, chartpins.SecuredChartVersion)
 	}
 }

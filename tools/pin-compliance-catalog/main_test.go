@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
 // The tool's network-free halves: the rewrite (every pin applied, no
@@ -79,19 +81,19 @@ metadata:
 }
 
 // fixturePins mirrors the real table's shape against the fixtures.
-func fixturePins() []imagePin {
-	return []imagePin{
+func fixturePins() []compliance.ImagePin {
+	return []compliance.ImagePin{
 		{
-			floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-dev:master",
-			digest:   "sha256:" + strings.Repeat("a", 64),
+			Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-dev:master",
+			Digest:   "sha256:" + strings.Repeat("a", 64),
 		},
 		{
-			floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-openscap-dev:master",
-			digest:   "sha256:" + strings.Repeat("b", 64),
+			Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-openscap-dev:master",
+			Digest:   "sha256:" + strings.Repeat("b", 64),
 		},
 		{
-			floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-must-gather-dev:master",
-			digest:   "sha256:" + strings.Repeat("c", 64),
+			Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-must-gather-dev:master",
+			Digest:   "sha256:" + strings.Repeat("c", 64),
 		},
 	}
 }
@@ -106,11 +108,11 @@ func TestRewriteManifestsPinsEveryReference(t *testing.T) {
 	}
 	csv := rewritten["compliance-operator.clusterserviceversion.yaml"]
 	for _, pin := range fixturePins() {
-		if bytes.Contains(csv, []byte(pin.floating)) {
-			t.Errorf("the floating reference %s survived the rewrite", pin.floating)
+		if bytes.Contains(csv, []byte(pin.Floating)) {
+			t.Errorf("the floating reference %s survived the rewrite", pin.Floating)
 		}
-		if !bytes.Contains(csv, []byte(pin.digest)) {
-			t.Errorf("the digest %s does not appear in the rewritten CSV", pin.digest)
+		if !bytes.Contains(csv, []byte(pin.Digest)) {
+			t.Errorf("the digest %s does not appear in the rewritten CSV", pin.Digest)
 		}
 	}
 	// Untouched content survives byte-for-byte.
@@ -702,12 +704,12 @@ func TestWriteManifestsRefusesUnsafeNames(t *testing.T) {
 // TestDigestRefAndDedupe pin the small helpers the rewrite and the
 // effective-reference verification depend on.
 func TestDigestRefAndDedupe(t *testing.T) {
-	pin := imagePin{
-		floating: "quay.io/org/repo/name:master",
-		digest:   "sha256:" + strings.Repeat("d", 64),
+	pin := compliance.ImagePin{
+		Floating: "quay.io/org/repo/name:master",
+		Digest:   "sha256:" + strings.Repeat("d", 64),
 	}
-	if got := pin.digestRef(); got != "quay.io/org/repo/name@"+pin.digest {
-		t.Errorf("digestRef = %q, want the repository with the digest", got)
+	if got := pin.DigestRef(); got != "quay.io/org/repo/name@"+pin.Digest {
+		t.Errorf("DigestRef = %q, want the repository with the digest", got)
 	}
 	deduped := dedupe([]string{"a", "b", "a", "c", "b"})
 	if strings.Join(deduped, ",") != "a,b,c" {

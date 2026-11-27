@@ -662,7 +662,7 @@ func TestVerifyReviewedDigest(t *testing.T) {
 	t.Run("reviewed digests are sha256 hex", func(t *testing.T) {
 		// A mistyped constant must fail here, not at the first real
 		// fetch on some cluster.
-		for file, digest := range reviewedReleaseDigests {
+		for file, digest := range ReviewedReleaseDigests {
 			raw, err := hex.DecodeString(digest)
 			if err != nil || len(raw) != sha256.Size {
 				t.Errorf("digest of %s is not 64 hex characters: %q", file, digest)
