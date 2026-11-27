@@ -58,6 +58,20 @@ func TestKindLibraryVersion(t *testing.T) {
 			want: "v0.33.0",
 		},
 		{
+			name:  "requirement listed twice, same version",
+			gomod: "module example\n\nrequire sigs.k8s.io/kind v0.33.0\n\nrequire sigs.k8s.io/kind v0.33.0\n",
+			want:  "v0.33.0",
+		},
+		{
+			name: "requirement listed twice around another module",
+			gomod: "require (\n" +
+				"\tsigs.k8s.io/kind v0.33.0\n" +
+				"\tgithub.com/openshift/api v0.0.0-20260317165824-54a3998d81eb\n" +
+				"\tsigs.k8s.io/kind v0.33.0\n" +
+				")\n",
+			want: "v0.33.0",
+		},
+		{
 			name: "replace before the require block does not shadow it",
 			gomod: "replace sigs.k8s.io/kind => sigs.k8s.io/kind v0.99.0\n\n" +
 				"require (\n\tsigs.k8s.io/kind v0.33.0\n)\n",
@@ -147,6 +161,49 @@ func TestKindLibraryVersionRefusesAMalformedRequirement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got, err := kindLibraryVersion(tc.gomod); err == nil {
 				t.Fatalf("kindLibraryVersion(%s) = %q, want the refusal: the go command refuses this go.mod", tc.name, got)
+			}
+		})
+	}
+}
+
+// TestKindLibraryVersionRefusesConflictingRequirements pins the
+// ambiguity refusal: requirements naming different versions do not
+// resolve to a pin by file order — the inventory is ambiguous and
+// the run fails (the review round's probe: the first version in
+// document order was silently reported as the pin, while the go
+// command's readonly mode refuses the file outright). A version
+// listed more than once is not ambiguous — see the same-version
+// cases above.
+func TestKindLibraryVersionRefusesConflictingRequirements(t *testing.T) {
+	cases := []struct {
+		name  string
+		gomod string
+	}{
+		{
+			name:  "single-line requires",
+			gomod: "module example\n\nrequire sigs.k8s.io/kind v0.32.0\n\nrequire sigs.k8s.io/kind v0.33.0\n",
+		},
+		{
+			name:  "one block, two entries",
+			gomod: "require (\n\tsigs.k8s.io/kind v0.32.0\n\tsigs.k8s.io/kind v0.33.0\n)\n",
+		},
+		{
+			name:  "block and single line",
+			gomod: "require (\n\tsigs.k8s.io/kind v0.33.0\n)\n\nrequire sigs.k8s.io/kind v0.32.0\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := kindLibraryVersion(tc.gomod)
+			if err == nil {
+				t.Fatalf("kindLibraryVersion(%s) = %q, want the refusal: conflicting requirements do not resolve by file order", tc.name, got)
+			}
+			// The refusal names what conflicts, so the maintainer sees
+			// the ambiguity and not just a failure.
+			for _, want := range []string{"v0.32.0", "v0.33.0"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not name %s: %v", want, err)
+				}
 			}
 		})
 	}
