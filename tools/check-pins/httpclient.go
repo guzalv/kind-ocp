@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,9 +19,9 @@ import (
 //
 //   - every request URL — the one asked for and every redirect target —
 //     must be absolute https on a host the caller reviewed and listed
-//     (per-checker allowlists; see the checkers). No source can send
-//     the tool somewhere unreviewed, and no redirect can downgrade the
-//     transport.
+//     (per-checker allowlists; see the checkers), carrying no
+//     userinfo. No source can send the tool somewhere unreviewed, and
+//     no redirect can downgrade the transport.
 //   - one per-request timeout covering the whole attempt, redirects
 //     and body read included; a stalled server fails the attempt, not
 //     the job.
@@ -29,7 +31,13 @@ import (
 //     X-RateLimit-Remaining / X-RateLimit-Reset pair — falling back to
 //     exponential backoff when neither is present. Any single computed
 //     wait is clamped, so a hostile or misbehaving header cannot park
-//     the job.
+//     the job. A failure is retried when it may clear on its own: a
+//     transport error (one surfacing while following redirects
+//     included), a 429 or 5xx status, a 403 whose headers signal a
+//     rate limit (GitHub serves its rate limits as 403 as well as
+//     429), or a transient failure reading a 200's body. A body past
+//     the size cap is deterministic — the same bytes would come back —
+//     and is never retried.
 //   - size-capped bodies: a response larger than the cap is an error,
 //     read stops at the bound, never at the server's leisure.
 //
@@ -156,13 +164,24 @@ func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]b
 			body, err := readCapped(resp.Body, c.maxBody)
 			_ = resp.Body.Close()
 			if err != nil {
-				return nil, fmt.Errorf("fetching %s: %w", rawURL, err)
+				// A body past the cap is deterministic: another
+				// attempt would serve the same bytes. A cancelled or
+				// expired context is the caller giving up. Anything
+				// else — a connection reset mid-body — is transient
+				// and gets the same bounded retry budget.
+				if errors.Is(err, errBodyTooLarge) || ctx.Err() != nil || attempt >= c.retries {
+					return nil, fmt.Errorf("fetching %s: %w", rawURL, err)
+				}
+				if err := c.wait(ctx, rawURL, resp, attempt); err != nil {
+					return nil, err
+				}
+				continue
 			}
 			return body, nil
 		}
 		excerpt := bodyExcerpt(resp.Body)
 		_ = resp.Body.Close()
-		if !retriableStatus(resp.StatusCode) || attempt >= c.retries {
+		if !retriableResponse(resp, c.now) || attempt >= c.retries {
 			return nil, &fetchStatusError{url: rawURL, status: resp.StatusCode, excerpt: excerpt}
 		}
 		if err := c.wait(ctx, rawURL, resp, attempt); err != nil {
@@ -212,8 +231,10 @@ func (c *boundedClient) redirectPolicy(req *http.Request, via []*http.Request) e
 }
 
 // parseAllowedURL parses one URL and enforces the destination rule:
-// absolute https on an allowed host. Redirect targets go through the
-// same check, so the rule covers the whole chain.
+// absolute https on an allowed host, carrying no userinfo. Redirect
+// targets go through the same check, so the rule covers the whole
+// chain; refusing userinfo keeps a redirect from smuggling Basic
+// credentials to a reviewed host.
 func parseAllowedURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -221,6 +242,9 @@ func parseAllowedURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	}
 	if u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("URL %q: must be an absolute https URL", rawURL)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("URL %q: must not carry userinfo", rawURL)
 	}
 	for _, allowed := range allowedHosts {
 		if u.Host == allowed {
@@ -236,11 +260,24 @@ func parseAllowedURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	return nil, fmt.Errorf("URL %q: host is not one of the reviewed sources (%s)", rawURL, strings.Join(allowedHosts, ", "))
 }
 
-// retriableStatus reports whether one status is worth another attempt:
-// rate limiting and server-side failures may clear; every other 4xx
-// will not, and retrying it only burns the budget.
-func retriableStatus(code int) bool {
-	return code == http.StatusTooManyRequests || code >= 500
+// retriableResponse reports whether one failed response deserves
+// another attempt: rate limiting and server-side failures may clear,
+// and a 403 carrying a rate-limit signal is a rate limit too — GitHub
+// serves its rate limits as 403 as well as 429, with either the
+// X-RateLimit pair or a Retry-After. Every other 4xx will not clear,
+// and retrying it only burns the budget.
+func retriableResponse(resp *http.Response, now func() time.Time) bool {
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return true
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		return false
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		return true
+	}
+	_, hasRetryAfter := retryAfter(resp.Header, now())
+	return hasRetryAfter
 }
 
 // retryWait computes one retry's wait from the response's rate-limit
@@ -273,7 +310,9 @@ func retryWait(resp *http.Response, attempt int, now func() time.Time) time.Dura
 }
 
 // retryAfter parses one Retry-After header value: delay-seconds or
-// HTTP-date. ok is false for an absent or unparseable value.
+// HTTP-date. ok is false for an absent or unparseable value. Huge
+// delay-seconds saturate before the unit multiplication, so no value
+// can overflow time.Duration and wrap negative.
 func retryAfter(h http.Header, now time.Time) (time.Duration, bool) {
 	value := h.Get("Retry-After")
 	if value == "" {
@@ -282,6 +321,9 @@ func retryAfter(h http.Header, now time.Time) (time.Duration, bool) {
 	if secs, err := strconv.Atoi(value); err == nil {
 		if secs < 0 {
 			secs = 0
+		}
+		if maxSecs := int(math.MaxInt64 / int64(time.Second)); secs > maxSecs {
+			secs = maxSecs
 		}
 		return time.Duration(secs) * time.Second, true
 	}
@@ -333,16 +375,22 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// errBodyTooLarge marks a body past the size cap. It is deterministic
+// — another attempt would serve the same bytes — so the retry loop
+// never retries it.
+var errBodyTooLarge = errors.New("body past the size cap")
+
 // readCapped reads r whole, but never more than max bytes: a body past
-// the bound is an error naming the bound, and the read stops one byte
-// past it instead of allocating for whatever the server claims.
+// the bound is an error naming the bound (and marked errBodyTooLarge,
+// never retried), and the read stops one byte past it instead of
+// allocating for whatever the server claims.
 func readCapped(r io.Reader, max int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, max+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading body: %w", err)
 	}
 	if int64(len(b)) > max {
-		return nil, fmt.Errorf("body exceeds %d bytes", max)
+		return nil, fmt.Errorf("body exceeds %d bytes: %w", max, errBodyTooLarge)
 	}
 	return b, nil
 }

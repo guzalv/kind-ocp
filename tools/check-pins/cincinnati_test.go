@@ -71,6 +71,13 @@ func TestCheckOpenShiftAPICurrentWhenThePayloadShipsThePinnedCommit(t *testing.T
 	if tr.requested("https://raw.githubusercontent.com/openshift/api/" + testMovedCommitHex) {
 		t.Error("a CRD comparison ran although the payload ships the pinned commit")
 	}
+	// The current result names the channel it consulted, so a
+	// stale trackedStableChannel is visible in every weekly run.
+	for _, want := range []string{trackedStableChannel, testFixturePayloadVersion} {
+		if !strings.Contains(res.reason, want) {
+			t.Errorf("the current reason does not name %q: %s", want, res.reason)
+		}
+	}
 }
 
 // TestCheckOpenShiftAPICurrentWhenOnlyTheCommitMoved pins the noise
@@ -201,65 +208,106 @@ func TestCheckOpenShiftAPIUnknownOnOutage(t *testing.T) {
 
 // TestCheckOpenShiftAPIUnknownOnUnexpectedShapes pins the shape rule:
 // a graph or payload the checker cannot reduce to the reviewed
-// source's shape is unknown, never a guess — never drift.
+// source's shape is unknown, never a guess — never drift. The
+// registry-facing cases are built from digest-self-consistent
+// fixtures, so each reaches the refusal it names instead of tripping
+// the digest verification first.
 func TestCheckOpenShiftAPIUnknownOnUnexpectedShapes(t *testing.T) {
+	// fabricatedHex is a shaped digest for graphs that are refused
+	// before any fetch exists to verify.
+	fabricatedHex := strings.Repeat("a", 64)
+	// A manifest index body the registry could serve under a correct
+	// digest: the shape refusal, not the digest, must fire.
+	indexBody := `{"manifests":[{"digest":"sha256:` + strings.Repeat("f", 64) + `"}]}`
+	indexDigest := sha256Hex(indexBody)
+	// A whole flow whose manifest and layer are consistent; its pieces
+	// are recombined below to break exactly one hop at a time.
+	whole := newCincinnatiFixture(imageReferencesLayer(openshiftapicrds.ModuleCommit))
+	// A digest the graph can address that no served body hashes to.
+	unhashedDigest := strings.Repeat("0", 64)
+	// Two openshift/api components, the first missing its commit
+	// annotation and the second valid: the count must refuse the pair,
+	// not accept the second writer's commit.
+	ambiguousLayer := layerWithTags(apiComponentTag(""), apiComponentTag(testMovedCommitHex), otherComponentTag())
 	cases := []struct {
 		name   string
-		queues map[string][]fakeResponse
+		queues func() map[string][]fakeResponse
 		reason string
 	}{
 		{
 			name: "unparseable graph",
-			queues: map[string][]fakeResponse{
-				cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: "<html>maintenance</html>"}},
+			queues: func() map[string][]fakeResponse {
+				return map[string][]fakeResponse{
+					cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: "<html>maintenance</html>"}},
+				}
 			},
 			reason: "does not parse",
 		},
 		{
 			name: "graph with no plain release nodes",
-			queues: map[string][]fakeResponse{
-				cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: `{"nodes":[{"version":"4.22.0-rc.1","payload":"quay.io/openshift-release-dev/ocp-release@sha256:` + testNewestPayloadHex + `"}]}`}},
+			queues: func() map[string][]fakeResponse {
+				return map[string][]fakeResponse{
+					cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: `{"nodes":[{"version":"4.22.0-rc.1","payload":"quay.io/openshift-release-dev/ocp-release@sha256:` + fabricatedHex + `"}]}`}},
+				}
 			},
 			reason: "no plain X.Y.Z release node",
 		},
 		{
 			name: "newest payload from another registry",
-			queues: map[string][]fakeResponse{
-				cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: `{"nodes":[{"version":"4.22.22","payload":"evil.test/ocp-release@sha256:` + testNewestPayloadHex + `"}]}`}},
+			queues: func() map[string][]fakeResponse {
+				return map[string][]fakeResponse{
+					cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: `{"nodes":[{"version":"4.22.22","payload":"evil.test/ocp-release@sha256:` + fabricatedHex + `"}]}`}},
+				}
 			},
 			reason: "not the reviewed payload source",
 		},
 		{
 			name: "payload digest resolving to a manifest index",
-			queues: map[string][]fakeResponse{
-				cincinnatiGraphURL + "?channel=" + trackedStableChannel: {
-					{status: 200, body: stableGraph()},
-				},
-				"https://quay.io/v2/openshift-release-dev/ocp-release/manifests/sha256:" + testNewestPayloadHex: {
-					{status: 200, body: `{"manifests":[{"digest":"sha256:` + testLayerHex + `"}]}`},
-				},
+			queues: func() map[string][]fakeResponse {
+				return map[string][]fakeResponse{
+					cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: graphFor(indexDigest)}},
+					manifestURL(indexDigest):                                {{status: 200, body: indexBody}},
+				}
 			},
 			reason: "multi-arch manifest index",
 		},
 		{
+			name: "manifest that does not hash to its requested digest",
+			queues: func() map[string][]fakeResponse {
+				return map[string][]fakeResponse{
+					cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: graphFor(unhashedDigest)}},
+					manifestURL(unhashedDigest):                             {{status: 200, body: whole.manifestBody}},
+				}
+			},
+			reason: "not the sha256:0… it was addressed by",
+		},
+		{
+			name: "layer blob that does not hash to its requested digest",
+			queues: func() map[string][]fakeResponse {
+				queues := whole.queues()
+				queues[layerBlobURL(whole.layerDigest)] = []fakeResponse{{status: 200, body: whole.refsLayer + "x"}}
+				return queues
+			},
+			reason: "hashes to",
+		},
+		{
 			name: "image-references with no openshift/api component",
-			queues: map[string][]fakeResponse{
-				cincinnatiGraphURL + "?channel=" + trackedStableChannel: {
-					{status: 200, body: stableGraph()},
-				},
-				"https://quay.io/v2/openshift-release-dev/ocp-release/manifests/sha256:" + testNewestPayloadHex: {
-					{status: 200, body: payloadManifest(imageReferencesLayer(""))},
-				},
-				"https://quay.io/v2/openshift-release-dev/ocp-release/blobs/sha256:" + testLayerHex: {
-					{status: 200, body: imageReferencesLayer("")},
-				},
+			queues: func() map[string][]fakeResponse {
+				return newCincinnatiFixture(imageReferencesLayer("")).queues()
 			},
 			reason: "no component built from https://github.com/openshift/api",
+		},
+		{
+			name: "image-references with two openshift/api components",
+			queues: func() map[string][]fakeResponse {
+				return newCincinnatiFixture(ambiguousLayer).queues()
+			},
+			reason: "2 components built from https://github.com/openshift/api",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c, _ := apiTestClient(&fakeTransport{queues: tc.queues})
+			c, _ := apiTestClient(&fakeTransport{queues: tc.queues()})
 			res, err := checkOpenShiftAPI(context.Background(), c)
 			if err != nil {
 				t.Fatalf("an unexpected shape failed the run: %v", err)
@@ -277,11 +325,13 @@ func TestCheckOpenShiftAPIUnknownOnUnexpectedShapes(t *testing.T) {
 // TestNewestStablePayload pins the graph reduction directly: the
 // newest plain X.Y.Z node wins across mixed minors, non-release
 // version shapes are skipped, and a payload that is not the public
-// OCP release image by digest is refused.
+// OCP release image by digest is refused. The digests are fabricated
+// here: the reduction runs before any fetch, so nothing verifies them.
 func TestNewestStablePayload(t *testing.T) {
+	newest, older := strings.Repeat("a", 64), strings.Repeat("c", 64)
 	t.Run("mixed minors and skipped shapes", func(t *testing.T) {
 		graph := fmt.Sprintf(`{"nodes":[{"version":"4.21.9","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.0-rc.1","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.18.44","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.10","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.9","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"}]}`,
-			testOlderPayloadHex, testNewestPayloadHex, testOlderPayloadHex, testNewestPayloadHex, testOlderPayloadHex)
+			older, newest, older, newest, older)
 		version, payload, err := newestStablePayload([]byte(graph))
 		if err != nil {
 			t.Fatalf("newestStablePayload: %v", err)
@@ -289,7 +339,7 @@ func TestNewestStablePayload(t *testing.T) {
 		if version != "4.22.10" {
 			t.Errorf("newest version = %q, want 4.22.10", version)
 		}
-		if !strings.HasSuffix(payload, testNewestPayloadHex) {
+		if !strings.HasSuffix(payload, newest) {
 			t.Errorf("payload = %q, want the 4.22.10 node's", payload)
 		}
 	})
@@ -299,44 +349,172 @@ func TestNewestStablePayload(t *testing.T) {
 		}
 	})
 	t.Run("non-release payload", func(t *testing.T) {
-		graph := `{"nodes":[{"version":"4.22.10","payload":"registry.example/other@sha256:` + testNewestPayloadHex + `"}]}`
+		graph := `{"nodes":[{"version":"4.22.10","payload":"registry.example/other@sha256:` + newest + `"}]}`
 		if _, _, err := newestStablePayload([]byte(graph)); err == nil {
 			t.Error("a foreign payload produced a result, want an error")
 		}
 	})
 }
 
-// TestCheckOpenShiftAPISkipsOversizedLayers pins the layer walk: a
-// base layer past the body cap is skipped without a request, and the
-// manifests layer is found after it.
-func TestCheckOpenShiftAPISkipsOversizedLayers(t *testing.T) {
-	refsLayer := imageReferencesLayer(openshiftapicrds.ModuleCommit)
+// TestCheckOpenShiftAPIReadsOnlyTheLastLayer pins the layer rule: the
+// release-manifests content is read from the image's last layer —
+// where the current upstream build appends it — and no other layer is
+// fetched, whatever it carries or weighs.
+func TestCheckOpenShiftAPIReadsOnlyTheLastLayer(t *testing.T) {
+	t.Run("a manifests layer anywhere but last is not read", func(t *testing.T) {
+		refsLayer := imageReferencesLayer(openshiftapicrds.ModuleCommit)
+		otherLayer := gzippedTar(map[string]string{"release-manifests/releases.json": "{}"})
+		manifestBody := manifestWithLayers(refsLayer, otherLayer)
+		payloadDigest := sha256Hex(manifestBody)
+		tr := &fakeTransport{
+			queues: map[string][]fakeResponse{
+				cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: graphFor(payloadDigest)}},
+				manifestURL(payloadDigest):                              {{status: 200, body: manifestBody}},
+				layerBlobURL(sha256Hex(otherLayer)):                     {{status: 200, body: otherLayer}},
+			},
+		}
+		c, _ := apiTestClient(tr)
+		res, err := checkOpenShiftAPI(context.Background(), c)
+		if err != nil {
+			t.Fatalf("checkOpenShiftAPI: %v", err)
+		}
+		if res.state != stateUnknown {
+			t.Fatalf("state = %v, want unknown for a last layer without image-references; details %+v", res.state, res.details)
+		}
+		if !strings.Contains(res.reason, "does not carry "+imageReferencesPath) {
+			t.Errorf("the unknown reason does not name the missing file: %q", res.reason)
+		}
+		if tr.requested(layerBlobURL(sha256Hex(refsLayer))) {
+			t.Error("the first layer's blob was fetched, want only the last layer read")
+		}
+	})
+	t.Run("an oversized last layer is refused without a fetch", func(t *testing.T) {
+		layerDigest := strings.Repeat("1", 64)
+		manifestBody := fmt.Sprintf(`{"schemaVersion":2,"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:%s","size":%d}]}`,
+			layerDigest, int64(maxBodyBytes)+1)
+		payloadDigest := sha256Hex(manifestBody)
+		tr := &fakeTransport{
+			queues: map[string][]fakeResponse{
+				cincinnatiGraphURL + "?channel=" + trackedStableChannel: {{status: 200, body: graphFor(payloadDigest)}},
+				manifestURL(payloadDigest):                              {{status: 200, body: manifestBody}},
+				// The oversized last layer has no canned response: a
+				// request for it would fail the check, proving it is
+				// refused by size before any fetch.
+			},
+		}
+		c, _ := apiTestClient(tr)
+		res, err := checkOpenShiftAPI(context.Background(), c)
+		if err != nil {
+			t.Fatalf("checkOpenShiftAPI: %v", err)
+		}
+		if res.state != stateUnknown {
+			t.Fatalf("state = %v, want unknown for an oversized last layer; details %+v", res.state, res.details)
+		}
+		if !strings.Contains(res.reason, "past the") || !strings.Contains(res.reason, "body cap") {
+			t.Errorf("the unknown reason does not name the size refusal: %q", res.reason)
+		}
+		if tr.requested(layerBlobURL(layerDigest)) {
+			t.Error("the oversized last layer was fetched, want a size-based refusal")
+		}
+	})
+}
+
+// TestCheckOpenShiftAPIAllAbsentIsUnknown pins the conservative side
+// of the absence rule: 404s count as content drift only once another
+// manifest from the same commit was served. An all-404 batch is
+// indistinguishable from an unreadable commit, so it is unknown —
+// never eighteen absences reported as drift.
+func TestCheckOpenShiftAPIAllAbsentIsUnknown(t *testing.T) {
+	files := moduleCRDFiles(t, testMovedCommitHex, nil)
+	for url := range files {
+		files[url] = fakeResponse{status: 404, body: "not found"}
+	}
 	tr := &fakeTransport{
-		queues: map[string][]fakeResponse{
-			cincinnatiGraphURL + "?channel=" + trackedStableChannel: {
-				{status: 200, body: stableGraph()},
-			},
-			"https://quay.io/v2/openshift-release-dev/ocp-release/manifests/sha256:" + testNewestPayloadHex: {
-				{status: 200, body: payloadManifest(refsLayer)},
-			},
-			// The oversized base layer has no canned response: a
-			// request for it would fail the check, proving it is
-			// skipped by size.
-			"https://quay.io/v2/openshift-release-dev/ocp-release/blobs/sha256:" + testLayerHex: {
-				{status: 200, body: refsLayer},
-			},
-		},
+		queues: cincinnatiQueues(testMovedCommitHex),
+		files:  files,
 	}
 	c, _ := apiTestClient(tr)
 	res, err := checkOpenShiftAPI(context.Background(), c)
 	if err != nil {
 		t.Fatalf("checkOpenShiftAPI: %v", err)
 	}
-	if res.state != stateCurrent {
-		t.Fatalf("state = %v, want current; reason %q", res.state, res.reason)
+	if res.state != stateUnknown {
+		t.Fatalf("state = %v, want unknown for an all-404 batch; details %+v", res.state, res.details)
 	}
-	baseLayerURL := "https://quay.io/v2/openshift-release-dev/ocp-release/blobs/sha256:" + strings.Repeat("e", 64)
-	if tr.requested(baseLayerURL) {
-		t.Error("the oversized base layer was fetched, want a size-based skip")
+	if !strings.Contains(res.reason, "every consumed CRD manifest is absent") {
+		t.Errorf("the unknown reason does not name the all-absent batch: %q", res.reason)
+	}
+}
+
+// TestCheckOpenShiftAPIUnknownOnACRDFetchFailure pins the
+// incomplete-comparison rule at the CRD stage: a manifest fetch that
+// fails non-404, after its bounded retries, makes the whole entry
+// unknown naming the manifest — an incomplete comparison never
+// classifies as current or drifted.
+func TestCheckOpenShiftAPIUnknownOnACRDFetchFailure(t *testing.T) {
+	files := moduleCRDFiles(t, testMovedCommitHex, nil)
+	victim := openshiftapicrds.CRDSources[3]
+	url, err := openshiftapicrds.ManifestURL(testMovedCommitHex, victim.Path)
+	if err != nil {
+		t.Fatalf("building the victim's URL: %v", err)
+	}
+	files[url] = fakeResponse{status: 503, body: "down"}
+	tr := &fakeTransport{
+		queues: cincinnatiQueues(testMovedCommitHex),
+		files:  files,
+	}
+	c, sleeper := apiTestClient(tr)
+	res, err := checkOpenShiftAPI(context.Background(), c)
+	if err != nil {
+		t.Fatalf("checkOpenShiftAPI: %v", err)
+	}
+	if res.state != stateUnknown {
+		t.Fatalf("state = %v, want unknown for a CRD fetch failure; details %+v", res.state, res.details)
+	}
+	for _, want := range []string{victim.Name, "fetching the CRD comparison"} {
+		if !strings.Contains(res.reason, want) {
+			t.Errorf("the unknown reason does not name %q: %q", want, res.reason)
+		}
+	}
+	if waits := sleeper.recorded(); len(waits) != 3 {
+		t.Errorf("the failed CRD fetch recorded %d backoff waits, want the 3 bounded retries", len(waits))
+	}
+}
+
+// TestCheckOpenShiftAPIUnknownOnAnOversizedGraph pins the size cap's
+// classification: a source response past the body cap fails the fetch
+// — an unknown result, never drift. The production cap is exercised at
+// a test-friendly bound; the classification is the cap size's, not a
+// specific number's.
+func TestCheckOpenShiftAPIUnknownOnAnOversizedGraph(t *testing.T) {
+	tr := &fakeTransport{
+		queues: map[string][]fakeResponse{
+			cincinnatiGraphURL + "?channel=" + trackedStableChannel: {
+				{status: 200, body: strings.Repeat("a", 4096)},
+			},
+		},
+	}
+	c, _ := apiTestClient(tr)
+	c.maxBody = 2048
+	res, err := checkOpenShiftAPI(context.Background(), c)
+	if err != nil {
+		t.Fatalf("checkOpenShiftAPI: %v", err)
+	}
+	if res.state != stateUnknown {
+		t.Fatalf("state = %v, want unknown for an oversized graph; details %+v", res.state, res.details)
+	}
+	if !strings.Contains(res.reason, "graph fetch failed") || !strings.Contains(res.reason, "body exceeds") {
+		t.Errorf("the unknown reason does not name the capped fetch: %q", res.reason)
+	}
+}
+
+// TestImageReferencesScanIsBounded pins the decoded-scan bound: the
+// response cap cannot bound a gzip stream's expansion, so the archive
+// scan itself stops at maxLayerDecodedBytes of decoded content.
+func TestImageReferencesScanIsBounded(t *testing.T) {
+	huge := gzippedTar(map[string]string{"release-manifests/blob": strings.Repeat("\x00", maxLayerDecodedBytes+1)})
+	_, _, err := imageReferencesFromLayer([]byte(huge))
+	if err == nil || !strings.Contains(err.Error(), "decoded content exceeds") {
+		t.Fatalf("an over-bound decoded scan returned %v, want the bound error", err)
 	}
 }

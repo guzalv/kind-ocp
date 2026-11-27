@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -85,7 +84,14 @@ const (
 	// maxImageReferencesBytes caps the image-references read out of a
 	// payload layer. The file is ~150 KB for 189 components today;
 	// 8 MiB is generous headroom while staying bounded.
+
+	// maxLayerDecodedBytes bounds the decoded content scanned while
+	// walking one payload layer's archive: the response carrying it is
+	// already size-capped, but a gzip stream can expand far past its
+	// compressed size, so the decoded scan gets its own bound. The
+	// release-manifests layer decodes to well under this today.
 	maxImageReferencesBytes = 8 << 20
+	maxLayerDecodedBytes    = 64 << 20
 )
 
 // fullHex matches a full 40-hex-character commit SHA or a sha256
@@ -105,22 +111,24 @@ var stableChannel = regexp.MustCompile(`^stable-[0-9]+\.[0-9]+$`)
 // channels; a stable channel carries only GA releases).
 var releaseVersion = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)$`)
 
-// newOpenShiftAPIClient builds the checker's client over the given
-// transport with exactly the hosts its sources need: the Cincinnati
-// graph, the payload registry (and its CDN redirects), and GitHub's
-// raw-content host for the CRD comparison.
-func newOpenShiftAPIClient(transport http.RoundTripper) *boundedClient {
-	return newBoundedClient(transport,
-		"api.openshift.com",
-		"quay.io", "*.quay.io",
-		"raw.githubusercontent.com")
+// openshiftAPIHosts lists exactly the hosts the openshift/api check
+// consults: the Cincinnati graph, the payload registry (whose blob
+// requests redirect to CDN hosts under *.quay.io), and GitHub's
+// raw-content host for the CRD comparison. The driver builds the
+// checker's bounded client over this allowlist.
+var openshiftAPIHosts = []string{
+	"api.openshift.com",
+	"quay.io", "*.quay.io",
+	"raw.githubusercontent.com",
 }
 
 // checkOpenShiftAPI runs the openshift/api source check. It returns
 // an error only for a broken tool constant (the channel discipline);
 // every upstream problem — outage, unparseable payload, missing
 // component — is an unknown result, never drift and never a failed
-// run.
+// run. Current results carry a reason naming the channel and version
+// consulted, so a stale trackedStableChannel is visible in every
+// weekly run, not only in the drifted ones.
 func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 	graphURL, err := stableChannelGraphURL(trackedStableChannel)
 	if err != nil {
@@ -139,7 +147,10 @@ func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 		return unknownResult("%v", err), nil
 	}
 	if payloadCommit == openshiftapicrds.ModuleCommit {
-		return result{state: stateCurrent}, nil
+		return result{
+			state:  stateCurrent,
+			reason: fmt.Sprintf("the newest stable payload in %s is %s, and it ships the pinned module's openshift/api commit %s", trackedStableChannel, version, abbrev(payloadCommit)),
+		}, nil
 	}
 	changed, err := changedCRDs(ctx, c, payloadCommit)
 	if err != nil {
@@ -149,7 +160,11 @@ func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 		// The payload ships a different openshift/api commit whose 18
 		// consumed manifests are byte-identical to the pinned module's
 		// — movement without change is not drift.
-		return result{state: stateCurrent}, nil
+		return result{
+			state: stateCurrent,
+			reason: fmt.Sprintf("the newest stable payload in %s is %s; its openshift/api commit %s differs from the pinned module's %s, but all %d consumed CRD manifests are byte-identical",
+				trackedStableChannel, version, abbrev(payloadCommit), abbrev(openshiftapicrds.ModuleCommit), len(openshiftapicrds.CRDSources)),
+		}, nil
 	}
 	return result{
 		state: stateDrifted,
@@ -277,16 +292,25 @@ type imageReferences struct {
 
 // payloadOpenShiftAPICommit resolves one payload reference to the
 // openshift/api commit it ships: fetch the payload image's manifest
-// from the public registry, walk its layers newest-first for the
-// release-manifests/image-references file, and read the openshift/api
-// component's commit annotation out of it. Exactly one component must
-// claim the openshift/api source location — zero or several is an
-// unknown result, never a guess.
+// from the public registry, verify it hashes to the digest the graph
+// addressed it by, read the image's last layer (where the current
+// upstream build appends release-manifests/image-references), verify
+// it hashes to the digest the manifest addressed it by, and read the
+// openshift/api component's commit annotation out of it. Exactly one
+// component must claim the openshift/api source location — zero or
+// several is an unknown result, never a guess. A last layer that is
+// oversized, not the manifests layer, or not hash-consistent is an
+// unknown result too: the checker reads the one layout the current
+// upstream build produces and does not guess from older layers or
+// other shapes.
 func payloadOpenShiftAPICommit(ctx context.Context, c *boundedClient, payloadRef string) (string, error) {
 	digest := strings.TrimPrefix(payloadRef, payloadRefPrefix)
 	manifestBody, err := c.getWith(ctx, payloadRegistry+"/manifests/"+digest, manifestAccept)
 	if err != nil {
 		return "", fmt.Errorf("reading the payload image's manifest: %v", err)
+	}
+	if err := verifyDigest(manifestBody, digest); err != nil {
+		return "", fmt.Errorf("the payload image's manifest: %v", err)
 	}
 	var manifest registryManifest
 	if err := json.Unmarshal(manifestBody, &manifest); err != nil {
@@ -298,49 +322,56 @@ func payloadOpenShiftAPICommit(ctx context.Context, c *boundedClient, payloadRef
 	if len(manifest.Layers) == 0 {
 		return "", fmt.Errorf("the payload image's manifest carries no layers")
 	}
-	// The release-manifests content is the image's last-added layer;
-	// layers are walked newest-first so a restructured build is found
-	// without assuming the position, and a layer too large for the
-	// body cap is skipped — it is base-image content, not the ~2 MB
-	// manifests layer.
-	for i := len(manifest.Layers) - 1; i >= 0; i-- {
-		layer := manifest.Layers[i]
-		if !strings.HasPrefix(layer.Digest, "sha256:") || !digestHex.MatchString(strings.TrimPrefix(layer.Digest, "sha256:")) {
-			return "", fmt.Errorf("the payload image's manifest carries an invalid layer digest %q", layer.Digest)
-		}
-		if layer.Size > c.maxBody {
-			continue
-		}
-		blob, err := c.get(ctx, payloadRegistry+"/blobs/"+layer.Digest)
-		if err != nil {
-			return "", fmt.Errorf("reading the payload image's layer %s: %v", abbrev(layer.Digest), err)
-		}
-		refsBody, found, err := imageReferencesFromLayer(blob)
-		if err != nil {
-			return "", fmt.Errorf("reading %s out of the payload image's layer %s: %v", imageReferencesPath, abbrev(layer.Digest), err)
-		}
-		if !found {
-			continue
-		}
-		commit, err := openShiftAPICommitFromReferences(refsBody)
-		if err != nil {
-			return "", err
-		}
-		return commit, nil
+	layer := manifest.Layers[len(manifest.Layers)-1]
+	if !strings.HasPrefix(layer.Digest, "sha256:") || !digestHex.MatchString(strings.TrimPrefix(layer.Digest, "sha256:")) {
+		return "", fmt.Errorf("the payload image's manifest carries an invalid layer digest %q", layer.Digest)
 	}
-	return "", fmt.Errorf("no %s layer in the payload image (walked %d layers newest-first)", imageReferencesPath, len(manifest.Layers))
+	if layer.Size > c.maxBody {
+		return "", fmt.Errorf("the payload image's last layer is %d bytes, past the %d-byte body cap: not the ~2 MB release-manifests layer the current upstream build appends",
+			layer.Size, c.maxBody)
+	}
+	blob, err := c.get(ctx, payloadRegistry+"/blobs/"+layer.Digest)
+	if err != nil {
+		return "", fmt.Errorf("reading the payload image's layer %s: %v", abbrev(layer.Digest), err)
+	}
+	if err := verifyDigest(blob, layer.Digest); err != nil {
+		return "", fmt.Errorf("the payload image's layer %s: %v", abbrev(layer.Digest), err)
+	}
+	refsBody, found, err := imageReferencesFromLayer(blob)
+	if err != nil {
+		return "", fmt.Errorf("reading %s out of the payload image's last layer: %v", imageReferencesPath, err)
+	}
+	if !found {
+		return "", fmt.Errorf("the payload image's last layer does not carry %s: an older or restructured build is a layout the checker does not guess from", imageReferencesPath)
+	}
+	return openShiftAPICommitFromReferences(refsBody)
+}
+
+// verifyDigest proves that body is the content its digest addresses:
+// content-addressed storage serves exactly this guarantee, and the
+// checker holds the registry to it, so a manifest or blob that does
+// not hash to the digest it was requested by is an integrity failure,
+// never a payload to interpret.
+func verifyDigest(body []byte, digest string) error {
+	sum := sha256.Sum256(body)
+	if got := "sha256:" + hex.EncodeToString(sum[:]); got != digest {
+		return fmt.Errorf("the served content hashes to %s, not the %s it was addressed by", abbrev(got), abbrev(digest))
+	}
+	return nil
 }
 
 // imageReferencesFromLayer extracts the image-references file from one
 // gzipped image layer. found is false when the layer does not carry
 // it; a layer that is not valid gzip is also not the manifests layer.
+// The decoded archive scan is bounded: the response is already
+// size-capped, but gzip can expand far past its compressed size.
 func imageReferencesFromLayer(blob []byte) (body []byte, found bool, err error) {
 	gz, err := gzip.NewReader(bytes.NewReader(blob))
 	if err != nil {
 		return nil, false, nil
 	}
 	defer func() { _ = gz.Close() }()
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(&byteBoundedReader{r: gz, remaining: maxLayerDecodedBytes, limit: maxLayerDecodedBytes})
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -363,27 +394,51 @@ func imageReferencesFromLayer(blob []byte) (body []byte, found bool, err error) 
 	}
 }
 
+// byteBoundedReader reads from r until remaining bytes are exhausted,
+// then errors: the bound on a decoded archive scan, which the
+// compressed response cap cannot provide on its own.
+type byteBoundedReader struct {
+	r         io.Reader
+	remaining int64
+	limit     int64
+}
+
+func (b *byteBoundedReader) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		return 0, fmt.Errorf("the decoded content exceeds %d bytes", b.limit)
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
 // openShiftAPICommitFromReferences reads the openshift/api component's
 // commit out of one image-references body: exactly one tag must carry
 // the openshift/api source location, and its commit must be a full
-// 40-hex SHA.
+// 40-hex SHA. The match is counted before any commit is read, so one
+// component missing its commit annotation plus a second valid one is
+// still the ambiguity it is, not a first-writer-wins coincidence.
 func openShiftAPICommitFromReferences(refsBody []byte) (string, error) {
 	var refs imageReferences
 	if err := json.Unmarshal(refsBody, &refs); err != nil {
 		return "", fmt.Errorf("the payload's image-references does not parse: %v", err)
 	}
-	commit := ""
+	matches, commit := 0, ""
 	for _, tag := range refs.Spec.Tags {
 		if tag.Annotations[sourceLocationAnnotation] != openShiftAPISourceLocation {
 			continue
 		}
-		if commit != "" {
-			return "", fmt.Errorf("the payload's image-references carries several components built from %s; the openshift/api component is ambiguous", openShiftAPISourceLocation)
-		}
+		matches++
 		commit = tag.Annotations[commitIDAnnotation]
 	}
-	if commit == "" {
+	switch {
+	case matches == 0:
 		return "", fmt.Errorf("the payload's image-references carries no component built from %s", openShiftAPISourceLocation)
+	case matches > 1:
+		return "", fmt.Errorf("the payload's image-references carries %d components built from %s; the openshift/api component is ambiguous", matches, openShiftAPISourceLocation)
 	}
 	if !fullHex.MatchString(commit) {
 		return "", fmt.Errorf("the payload's openshift/api component carries commit %q, not a full 40-hex SHA", commit)
@@ -399,10 +454,14 @@ func openShiftAPICommitFromReferences(refsBody []byte) (string, error) {
 // so the pin is read from its enforcing location, not re-fetched. A
 // manifest the payload's commit no longer serves (404) counts as
 // changed: the upstream layout moved, which is the strongest form of
-// content drift. Any other fetch failure is an error: an incomplete
-// comparison must not classify as current or drifted.
+// content drift — but only once another manifest from the same commit
+// was served, because an all-404 batch is indistinguishable from an
+// unreadable commit and is conservatively unknown. Any other fetch
+// failure is an error: an incomplete comparison must not classify as
+// current or drifted.
 func changedCRDs(ctx context.Context, c *boundedClient, commit string) ([]string, error) {
 	changed := make([]string, 0, len(openshiftapicrds.CRDSources))
+	served := 0
 	for _, src := range openshiftapicrds.CRDSources {
 		want, ok := openshiftapicrds.ModuleDigests[src.Name]
 		if !ok {
@@ -421,10 +480,14 @@ func changedCRDs(ctx context.Context, c *boundedClient, commit string) ([]string
 			}
 			return nil, fmt.Errorf("fetching the CRD comparison for %s at openshift/api %s: %v", src.Name, abbrev(commit), err)
 		}
+		served++
 		sum := sha256.Sum256(body)
 		if got := hex.EncodeToString(sum[:]); got != want {
 			changed = append(changed, src.Name)
 		}
+	}
+	if served == 0 {
+		return nil, fmt.Errorf("every consumed CRD manifest is absent at openshift/api %s — an unreadable commit and a fully removed layout look the same, so the comparison cannot classify as drift", abbrev(commit))
 	}
 	return changed, nil
 }

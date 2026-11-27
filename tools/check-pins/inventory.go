@@ -55,25 +55,31 @@ type driftDetail struct {
 // result is one entry's outcome against its upstream. A checker
 // never fails: a source that cannot be checked reports unknown with
 // the reason in reason — an outage is not drift, and never fails the
-// run.
+// run. A current result may carry a reason naming what was verified
+// (the channel and release consulted); an excluded entry carries the
+// recorded reason.
 type result struct {
 	state   state
-	reason  string        // unknown: why; excluded: the recorded reason
+	reason  string        // current: what was verified; unknown: why; excluded: the recorded reason
 	details []driftDetail // drifted: what moved, per drift kind
 }
 
-// checkFunc runs one entry's source check. It returns an error only
-// for a broken tool constant — a refusal that must fail the run
-// before any request is issued; every upstream problem is an unknown
-// result, never an error.
-type checkFunc func(ctx context.Context) (result, error)
+// checkFunc runs one entry's source check over the bounded client the
+// driver builds for it. It returns an error only for a broken tool
+// constant — a refusal that must fail the run before any request is
+// issued; every upstream problem is an unknown result, never an
+// error.
+type checkFunc func(ctx context.Context, c *boundedClient) (result, error)
 
-// checkers carries the source checkers the inventory wires to its
-// entries. A checker that has not landed yet is nil, and its entry
-// reports unknown naming the increment that lands it.
-type checkers struct {
-	openshiftAPI    checkFunc
-	platformObjects checkFunc
+// sourceCheck is one landed source check: the checker function and
+// the reviewed hosts its client is built from, named once beside the
+// checker it belongs to. The driver builds the bounded client over
+// the injected transport and the entry's allowlist, so the inventory
+// wires plain checker functions — no per-source forwarding closures —
+// and a checker's allowlist never widens another's.
+type sourceCheck struct {
+	check checkFunc
+	hosts []string
 }
 
 // entry is one pinned external input with its outcome. An entry whose
@@ -88,8 +94,8 @@ type entry struct {
 	enforcing string   // the file(s) and constant(s) that hold the pin
 	bump      string   // the exact edits a bump needs, per docs/maintenance.md
 
-	check   checkFunc // nil: no checker landed yet
-	outcome result    // placeholder until the driver runs check
+	check   *sourceCheck // nil: no checker landed yet
+	outcome result       // placeholder until the driver runs check
 }
 
 // inventory is the full pin inventory, in report order. Every pin
@@ -97,9 +103,8 @@ type entry struct {
 // so a bump lands here without this tool noticing anything but the
 // report text. kindLibrary is the sigs.k8s.io/kind requirement read
 // from go.mod; actions holds the consumer actions' pins read from
-// their YAML; checks holds the source checkers wired to their entries
-// (nil where the checker has not landed yet).
-func inventory(kindLibrary string, actions consumerActionPins, checks checkers) []entry {
+// their YAML.
+func inventory(kindLibrary string, actions consumerActionPins) []entry {
 	olmReviewed := make([]string, 0, len(olm.ReviewedReleaseDigests()))
 	for file, digest := range olm.ReviewedReleaseDigests() {
 		olmReviewed = append(olmReviewed, fmt.Sprintf("%s %s", file, abbrev(digest)))
@@ -118,9 +123,9 @@ func inventory(kindLibrary string, actions consumerActionPins, checks checkers) 
 				fmt.Sprintf("module github.com/openshift/api %s (commit %s)", openshiftapicrds.ModuleVersion, openshiftapicrds.ModuleCommit),
 				fmt.Sprintf("%d CRD manifest digests, verified at fetch", len(openshiftapicrds.ModuleDigests)),
 			},
-			enforcing: "go.mod (github.com/openshift/api), internal/layers/openshiftapicrds/pin_gen.go (ModuleVersion, ModuleCommit, ModuleDigests), and tools/check-pins/cincinnati.go (trackedStableChannel, the stable minor compared against)",
-			bump:      "bump the go.mod github.com/openshift/api requirement, then make generate (re-derives the pin file); make test keeps the pin file and go.mod in sync; when the bump moves to a newer release cycle, move trackedStableChannel in tools/check-pins/cincinnati.go to that cycle's stable minor",
-			check:     checks.openshiftAPI,
+			enforcing: "go.mod (github.com/openshift/api), internal/layers/openshiftapicrds/pin_gen.go (ModuleVersion, ModuleCommit, ModuleDigests, CRDSources), and tools/check-pins/cincinnati.go (trackedStableChannel, the stable minor compared against)",
+			bump:      "bump the go.mod github.com/openshift/api requirement, then make generate (re-derives the pin file); make test keeps the pin file and go.mod in sync; when the bump moves to a commit that renamed manifest paths (the weekly check reports manifests absent at the payload's commit — observed for 4.22.22's), update CRDSources in internal/layers/openshiftapicrds to the new paths in the same edit, or make generate cannot derive the pin file; when the bump moves to a newer release cycle, move trackedStableChannel in tools/check-pins/cincinnati.go to that cycle's stable minor",
+			check:     &sourceCheck{check: checkOpenShiftAPI, hosts: openshiftAPIHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",
@@ -160,7 +165,7 @@ func inventory(kindLibrary string, actions consumerActionPins, checks checkers) 
 			},
 			enforcing: "internal/layers/platformobjects/pins.go (KubeAPIServerOperatorCommit, KubeControllerManagerOperatorCommit)",
 			bump:      "edit the two commit pins in internal/layers/platformobjects/pins.go, then make regenerate; review the diff like vendored content",
-			check:     checks.platformObjects,
+			check:     &sourceCheck{check: checkPlatformObjects, hosts: platformObjectsHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",

@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +43,9 @@ type fakeResponse struct {
 	header http.Header
 	body   string
 	err    error
+	// readErr, when set, is delivered by the response body after all
+	// of body's bytes: the shape of a connection reset mid-body.
+	readErr error
 }
 
 func (f *fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -79,13 +84,33 @@ func (r fakeResponse) respond(req *http.Request) *http.Response {
 	if header == nil {
 		header = http.Header{}
 	}
+	var body io.Reader = strings.NewReader(r.body)
+	if r.readErr != nil {
+		body = &failingReader{b: []byte(r.body), err: r.readErr}
+	}
 	return &http.Response{
 		StatusCode: r.status,
 		Status:     fmt.Sprintf("%d %s", r.status, http.StatusText(r.status)),
 		Header:     header,
-		Body:       io.NopCloser(strings.NewReader(r.body)),
+		Body:       io.NopCloser(body),
 		Request:    req,
 	}
+}
+
+// failingReader delivers b and then err: some bytes arrive, then the
+// read fails — a mid-body transport failure after the headers.
+type failingReader struct {
+	b   []byte
+	err error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if len(r.b) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.b)
+	r.b = r.b[n:]
+	return n, nil
 }
 
 func (f *fakeTransport) requestCount() int {
@@ -135,7 +160,7 @@ func (p *pinnedClock) now() time.Time { return p.t }
 // testClient builds a client over the fake transport with the recorded
 // sleeper and a pinned clock, returning all three.
 func testClient(queues map[string][]fakeResponse, allowedHosts ...string) (*boundedClient, *fakeTransport, *recordedSleeper, *pinnedClock) {
-	tr := &fakeTransport{queues: queues}
+	tr := &fakeTransport{queues: queues, files: map[string]fakeResponse{}}
 	sleeper := &recordedSleeper{}
 	clock := &pinnedClock{t: time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)}
 	c := &boundedClient{
@@ -335,6 +360,163 @@ func TestGetDoesNotRetryClientErrors(t *testing.T) {
 	}
 }
 
+// TestGetRetries403OnlyOnARateLimitSignal pins the 403 half of the
+// retry rule: GitHub serves its rate limits as 403 as well as 429, so
+// a 403 carrying the X-RateLimit pair or a parseable Retry-After is
+// retried with the header-derived wait — and an ordinary 403 stays
+// terminal.
+func TestGetRetries403OnlyOnARateLimitSignal(t *testing.T) {
+	t.Run("403 with the X-RateLimit pair recovers", func(t *testing.T) {
+		c, _, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/graph": {
+				{status: 403, header: header("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1795780830"), body: "rate limited"}, // reset 2026-11-27 12:00:30 UTC, 30s past the pinned clock
+				{status: 200, body: "ok"},
+			},
+		}, "api.example.test")
+		if _, err := c.get(context.Background(), "https://api.example.test/graph"); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if waits := sleeper.recorded(); len(waits) != 1 || waits[0] != 30*time.Second {
+			t.Errorf("a rate-limited 403 produced waits %v, want [30s]", waits)
+		}
+	})
+	t.Run("403 with Retry-After recovers", func(t *testing.T) {
+		c, _, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/graph": {
+				{status: 403, header: header("Retry-After", "7"), body: "slow down"},
+				{status: 200, body: "ok"},
+			},
+		}, "api.example.test")
+		if _, err := c.get(context.Background(), "https://api.example.test/graph"); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if waits := sleeper.recorded(); len(waits) != 1 || waits[0] != 7*time.Second {
+			t.Errorf("a Retry-After 403 produced waits %v, want [7s]", waits)
+		}
+	})
+	t.Run("an ordinary 403 is terminal", func(t *testing.T) {
+		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/graph": {
+				{status: 403, body: "forbidden"},
+				{status: 200, body: "must not be served"},
+			},
+		}, "api.example.test")
+		_, err := c.get(context.Background(), "https://api.example.test/graph")
+		if err == nil || !strings.Contains(err.Error(), "403") {
+			t.Fatalf("an ordinary 403 returned %v, want the status error", err)
+		}
+		if got := tr.requestCount(); got != 1 {
+			t.Errorf("an ordinary 403 was retried: %d attempts, want 1", got)
+		}
+		if waits := sleeper.recorded(); len(waits) != 0 {
+			t.Errorf("an ordinary 403 waited %v, want none", waits)
+		}
+	})
+}
+
+// TestGetRetriesTransientBodyReadFailures pins the read half of the
+// retry rule: a 200 whose body dies mid-read is a transient failure
+// and gets the same bounded budget, while a body past the size cap is
+// deterministic and never retried.
+func TestGetRetriesTransientBodyReadFailures(t *testing.T) {
+	t.Run("recovers after a mid-body failure", func(t *testing.T) {
+		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/blob": {
+				{status: 200, body: `{"partial":`, readErr: fmt.Errorf("connection reset by peer")},
+				{status: 200, body: `{"whole":"body"}`},
+			},
+		}, "api.example.test")
+		body, err := c.get(context.Background(), "https://api.example.test/blob")
+		if err != nil {
+			t.Fatalf("a mid-body failure did not recover: %v", err)
+		}
+		if string(body) != `{"whole":"body"}` {
+			t.Errorf("body = %q, want the re-fetched whole body", body)
+		}
+		if got := tr.requestCount(); got != 2 {
+			t.Errorf("the source was attempted %d times, want 2", got)
+		}
+		if waits := sleeper.recorded(); len(waits) != 1 {
+			t.Errorf("the mid-body failure recorded %d waits, want 1", len(waits))
+		}
+	})
+	t.Run("a persistent read failure exhausts the budget", func(t *testing.T) {
+		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/blob": {
+				{status: 200, body: "x", readErr: fmt.Errorf("connection reset by peer")},
+				{status: 200, body: "x", readErr: fmt.Errorf("connection reset by peer")},
+				{status: 200, body: "x", readErr: fmt.Errorf("connection reset by peer")},
+				{status: 200, body: "x", readErr: fmt.Errorf("connection reset by peer")},
+			},
+		}, "api.example.test")
+		_, err := c.get(context.Background(), "https://api.example.test/blob")
+		if err == nil || !strings.Contains(err.Error(), "connection reset") {
+			t.Fatalf("a persistent read failure returned %v, want the read error", err)
+		}
+		if got := tr.requestCount(); got != 4 {
+			t.Errorf("the source was attempted %d times, want the 4 bounded attempts", got)
+		}
+		if waits := sleeper.recorded(); len(waits) != 3 {
+			t.Errorf("the persistent read failure recorded %d waits, want 3", len(waits))
+		}
+	})
+}
+
+// TestGetBoundsRedirectLoops pins the redirect bound against a
+// self-redirecting source: the chain stops at maxRedirects, the error
+// is retried like any transport error, and the retry budget caps the
+// whole affair.
+func TestGetBoundsRedirectLoops(t *testing.T) {
+	c, tr, sleeper, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
+	tr.files["https://api.example.test/loop"] = fakeResponse{
+		status: 302,
+		header: http.Header{"Location": {"https://api.example.test/loop"}},
+	}
+	_, err := c.get(context.Background(), "https://api.example.test/loop")
+	if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Fatalf("a self-redirect loop returned %v, want the redirect-bound error", err)
+	}
+	// Four attempts, each spending one request per hop up to the ten
+	// the redirect bound allows: the eleventh is refused before it
+	// reaches the transport.
+	if got := tr.requestCount(); got != (maxRetries+1)*maxRedirects {
+		t.Errorf("the loop made %d requests, want %d attempts of %d requests each", got, maxRetries+1, maxRedirects)
+	}
+	if waits := sleeper.recorded(); len(waits) != maxRetries {
+		t.Errorf("the loop recorded %d backoff waits, want %d", len(waits), maxRetries)
+	}
+}
+
+// TestGetRefusesUserinfo pins the no-userinfo half of the destination
+// rule, on the request URL and on redirect targets alike: Go derives
+// Basic credentials from userinfo and sends them to the host, so a
+// URL carrying userinfo is refused before any such request leaves the
+// client.
+func TestGetRefusesUserinfo(t *testing.T) {
+	t.Run("on the request URL", func(t *testing.T) {
+		c, tr, _, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
+		if _, err := c.get(context.Background(), "https://user:pass@api.example.test/graph"); err == nil {
+			t.Error("a userinfo-carrying URL was allowed, want a refusal")
+		}
+		if got := tr.requestCount(); got != 0 {
+			t.Errorf("a refused URL still reached the transport: %d requests", got)
+		}
+	})
+	t.Run("on a redirect target", func(t *testing.T) {
+		c, tr, _, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/redirect": {
+				{status: 302, header: http.Header{"Location": {"https://user:pass@api.example.test/target"}}},
+			},
+		}, "api.example.test")
+		if _, err := c.get(context.Background(), "https://api.example.test/redirect"); err == nil {
+			t.Error("a userinfo-carrying redirect was followed, want a refusal")
+		}
+		if tr.requested("https://user:pass@api.example.test/target") || tr.requested("https://api.example.test/target") {
+			t.Error("the userinfo-carrying redirect target was fetched, want a refusal before the request")
+		}
+	})
+}
+
 // TestGetHonorsRetryAfter pins the Retry-After half of the rate-limit
 // policy: delay-seconds and HTTP-date both replace the exponential
 // fallback, and the wait is clamped to the maximum.
@@ -432,6 +614,7 @@ func TestRetryWaitClamping(t *testing.T) {
 		{"retry-after seconds", header("Retry-After", "7"), 7 * time.Second},
 		{"retry-after past date", header("Retry-After", "Thu, 26 Nov 2026 12:00:00 GMT"), 0},
 		{"retry-after unparseable falls through to backoff", header("Retry-After", "soon"), 2 * time.Second},
+		{"retry-after int64-max seconds saturates, not wraps", header("Retry-After", strconv.FormatInt(math.MaxInt64, 10)), 60 * time.Second},
 		{"reset past", header("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1795777200"), 0}, // an hour before the pinned clock
 		{"reset far future is clamped", header("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "4102444800"), 60 * time.Second},
 		{"retry-after huge is clamped", header("Retry-After", "99999"), 60 * time.Second},
@@ -459,7 +642,7 @@ func TestRetryWaitClamping(t *testing.T) {
 // error naming it, and a body at the bound passes whole.
 func TestGetCapsBodies(t *testing.T) {
 	t.Run("over the cap", func(t *testing.T) {
-		c, _, _, _ := testClient(map[string][]fakeResponse{
+		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
 			"https://api.example.test/blob": {
 				{status: 200, body: strings.Repeat("a", 1025)},
 			},
@@ -467,6 +650,14 @@ func TestGetCapsBodies(t *testing.T) {
 		_, err := c.get(context.Background(), "https://api.example.test/blob")
 		if err == nil || !strings.Contains(err.Error(), "body exceeds") {
 			t.Fatalf("an oversized body returned %v, want the size-cap error", err)
+		}
+		// The cap is deterministic: another attempt would serve the
+		// same bytes, so the budget is never spent on it.
+		if got := tr.requestCount(); got != 1 {
+			t.Errorf("an oversized body was retried: %d attempts, want 1", got)
+		}
+		if waits := sleeper.recorded(); len(waits) != 0 {
+			t.Errorf("an oversized body waited %v, want none", waits)
 		}
 	})
 	t.Run("exactly at the cap", func(t *testing.T) {

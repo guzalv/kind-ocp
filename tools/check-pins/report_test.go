@@ -23,6 +23,16 @@ func TestReportRendering(t *testing.T) {
 			outcome:   result{state: stateCurrent},
 		},
 		{
+			name:      "current entry with a reason",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome: result{
+				state:  stateCurrent,
+				reason: "the newest stable payload in stable-4.22 is 4.22.22, and it ships the pinned module's openshift/api commit f94a02c8…",
+			},
+		},
+		{
 			name:      "drifted entry",
 			pins:      []string{"pin"},
 			enforcing: "somewhere.go (SomeConst)",
@@ -72,7 +82,7 @@ Weekly, advisory, check-only. Drift means an upstream moved, not that
 anything broke — every digest-pinned input keeps working as pinned.
 Bumps are human-merged; this tool edits nothing.
 
-5 entries: 1 current, 2 drifted, 1 unknown, 1 excluded
+6 entries: 2 current, 2 drifted, 1 unknown, 1 excluded
 
 current entry
   pinned:    pin one
@@ -80,6 +90,12 @@ current entry
   enforcing: somewhere.go (SomeConst)
   bump:      edit it, then make test
   status:    current
+
+current entry with a reason
+  pinned:    pin
+  enforcing: somewhere.go (SomeConst)
+  bump:      edit it, then make test
+  status:    current — the newest stable payload in stable-4.22 is 4.22.22, and it ships the pinned module's openshift/api commit f94a02c8…
 
 drifted entry
   pinned:    pin

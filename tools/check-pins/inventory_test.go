@@ -18,11 +18,11 @@ import (
 
 // fixtureInventory builds the inventory over the testdata fixtures,
 // whose pin values deliberately differ from the checked-in ones. No
-// source checker is wired: the entries carry their placeholder
+// source checker runs here: the entries carry their placeholder
 // outcomes, the shape the driver sees before it runs the checks.
 func fixtureInventory(t *testing.T) []entry {
 	t.Helper()
-	return inventory("v0.33.0", fixturePins(t), checkers{})
+	return inventory("v0.33.0", fixturePins(t))
 }
 
 // TestInventoryEntrySet pins the inventory: every entry the report
@@ -75,25 +75,23 @@ func TestInventoryEntrySet(t *testing.T) {
 }
 
 // TestInventoryWiresTheLandedCheckers pins the checker wiring: the two
-// landed source checks are attached to their entries, and only those
-// (an excluded or pending entry wires no checker).
+// landed source checks are attached to their entries with their own
+// host allowlists, and only those (an excluded or pending entry wires
+// no checker). Each wired checker runs through the driver's own
+// construction — the bounded client built over the entry's allowlist —
+// against canned current sources, and both classify current against
+// the real committed assets.
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
-	var ranOpenshiftAPI, ranPlatformObjects bool
-	entries := inventory("v0.33.0", fixturePins(t), checkers{
-		openshiftAPI: func(context.Context) (result, error) {
-			ranOpenshiftAPI = true
-			return result{state: stateCurrent}, nil
-		},
-		platformObjects: func(context.Context) (result, error) {
-			ranPlatformObjects = true
-			return result{state: stateCurrent}, nil
-		},
-	})
+	entries := inventory("v0.33.0", fixturePins(t))
+	tr := currentSourcesTransport(t)
+	var wired []string
 	for _, e := range entries {
-		if e.check == nil {
+		sc := e.check
+		if sc == nil {
 			continue
 		}
-		res, err := e.check(context.Background())
+		wired = append(wired, e.name)
+		res, err := sc.check(context.Background(), newBoundedClient(tr, sc.hosts...))
 		if err != nil {
 			t.Fatalf("%s: its wired checker failed: %v", e.name, err)
 		}
@@ -101,18 +99,12 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 			t.Errorf("%s: the driver has not run its checker yet, but the outcomes are %v then %v", e.name, res.state, e.outcome.state)
 		}
 	}
-	if !ranOpenshiftAPI || !ranPlatformObjects {
-		t.Errorf("the wired checkers did not both run through the inventory entries (api=%v platform=%v)", ranOpenshiftAPI, ranPlatformObjects)
+	want := []string{
+		"openshift/api CRDs (18 consumed manifests)",
+		"platform-objects managed content",
 	}
-	// Exactly the two landed entries carry checkers.
-	wired := 0
-	for _, e := range entries {
-		if e.check != nil {
-			wired++
-		}
-	}
-	if wired != 2 {
-		t.Errorf("%d inventory entries carry a wired checker, want the two landed ones", wired)
+	if !slices.Equal(wired, want) {
+		t.Errorf("entries carrying a wired checker:\n got  %v\n want %v", wired, want)
 	}
 }
 

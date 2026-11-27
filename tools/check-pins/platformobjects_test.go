@@ -17,6 +17,11 @@ import (
 // splice uses.
 var mutatedKASConfig = []byte("apiVersion: kubecontrolplane.config.openshift.io/v1\nkind: KubeAPIServerConfig\napiServerArguments:\n  some-flag:\n  - \"mutated-value\"\n")
 
+// mutatedKCMConfig is the same shape on the kube-controller-manager
+// side: a valid default configuration whose extendedArguments differ
+// from the recorded fixture's.
+var mutatedKCMConfig = []byte("apiVersion: kubecontrolplane.config.openshift.io/v1\nkind: KubeControllerManagerConfig\nextendedArguments:\n  some-flag:\n  - \"mutated-value\"\n")
+
 // TestCheckPlatformObjectsCurrent pins the all-clear: the recorded
 // fixture bytes served at both the pinned commits and upstream HEAD —
 // the state where HEAD's commit may have moved but its managed
@@ -141,6 +146,32 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 			}
 		}
 	})
+	t.Run("staleness: upstream HEAD moved the kube-controller-manager arguments", func(t *testing.T) {
+		// Both operators' defaultconfigs share the apiVersion prefix,
+		// so the mutation is scoped by its kind line; only the HEAD
+		// copy is mutated, so only the staleness comparison can fire.
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if atHead && path == platformobjects.UpstreamDefaultConfigPath &&
+				strings.HasPrefix(string(body), "apiVersion: kubecontrolplane") &&
+				strings.Contains(string(body), "kind: KubeControllerManagerConfig") {
+				return mutatedKCMConfig
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("checkPlatformObjects: %v", err)
+		}
+		if res.state != stateDrifted || len(res.details) != 1 {
+			t.Fatalf("state = %v details = %+v, want one drifted detail", res.state, res.details)
+		}
+		for _, want := range []string{platformobjects.KubeControllerManagerOperatorRepo, "extendedArguments", "a pin bump would pick it up"} {
+			if !strings.Contains(res.details[0].text, want) {
+				t.Errorf("the KCM staleness drift does not name %q: %s", want, res.details[0].text)
+			}
+		}
+	})
 	t.Run("staleness: upstream HEAD moved an SCC manifest", func(t *testing.T) {
 		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
 			if atHead && strings.HasSuffix(path, "scc-privileged.yaml") {
@@ -160,6 +191,34 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 			if !strings.Contains(res.details[0].text, want) {
 				t.Errorf("the SCC staleness drift does not name %q: %s", want, res.details[0].text)
 			}
+		}
+	})
+}
+
+// TestSCCsIntegrityComparesTheWholeStream pins the SCC integrity rule
+// against the real committed asset and the recorded fixture bytes:
+// the comparison is the writer's own assembly, whole-file, so a
+// document prepended to the managed stream is drift — the suffix the
+// old comparison read still matched — and the unchanged stream is
+// not.
+func TestSCCsIntegrityComparesTheWholeStream(t *testing.T) {
+	pinned := pinnedSCCFixtures(t)
+	t.Run("a document prepended to the managed stream", func(t *testing.T) {
+		prepended := "apiVersion: security.openshift.io/v1\nkind: SecurityContextConstraints\nmetadata:\n  name: extra\n---\n" +
+			string(platformobjects.SCCsAsset(pinned["restricted-v2"], pinned["privileged"]))
+		detail, differs := sccsIntegrityDetail(prepended, pinned)
+		if !differs {
+			t.Fatal("a prepended document was accepted, want integrity drift")
+		}
+		for _, want := range []string{"sccs.yaml", "make regenerate"} {
+			if !strings.Contains(detail.text, want) {
+				t.Errorf("the integrity drift does not name %q: %s", want, detail.text)
+			}
+		}
+	})
+	t.Run("the unchanged stream", func(t *testing.T) {
+		if _, differs := sccsIntegrityDetail(assets.PlatformObjectsSCCs, pinned); differs {
+			t.Fatal("the unchanged committed asset was flagged, want current")
 		}
 	})
 }

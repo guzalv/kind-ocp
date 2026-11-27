@@ -104,21 +104,13 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 	if err != nil {
 		return err
 	}
-	apiClient := newOpenShiftAPIClient(transport)
-	platformClient := newPlatformObjectsClient(transport)
-	entries := inventory(kindLibrary, actions, checkers{
-		openshiftAPI: func(ctx context.Context) (result, error) {
-			return checkOpenShiftAPI(ctx, apiClient)
-		},
-		platformObjects: func(ctx context.Context) (result, error) {
-			return checkPlatformObjects(ctx, platformClient)
-		},
-	})
+	entries := inventory(kindLibrary, actions)
 	for i := range entries {
-		if entries[i].check == nil {
+		sc := entries[i].check
+		if sc == nil {
 			continue
 		}
-		res, err := entries[i].check(ctx)
+		res, err := sc.check(ctx, newBoundedClient(transport, sc.hosts...))
 		if err != nil {
 			return err
 		}

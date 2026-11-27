@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"reflect"
 	"strings"
 
@@ -51,12 +50,10 @@ const (
 	upstreamHeadRef = "HEAD"
 )
 
-// newPlatformObjectsClient builds the checker's client over the given
-// transport with exactly the host its source needs: GitHub raw
-// content.
-func newPlatformObjectsClient(transport http.RoundTripper) *boundedClient {
-	return newBoundedClient(transport, "raw.githubusercontent.com")
-}
+// platformObjectsHosts lists exactly the hosts the platform-objects
+// check consults: GitHub raw content. The driver builds the checker's
+// bounded client over this allowlist.
+var platformObjectsHosts = []string{"raw.githubusercontent.com"}
 
 // managedSplice is one managed argument field: the upstream repo it
 // comes from, the field name inside the operator's rendered default
@@ -126,10 +123,10 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 		}
 	}
 
-	// The SCCs are whole upstream files; the committed asset must end
-	// with exactly the pinned bytes and their separator (the shape
-	// tools/regenerate writes), and upstream HEAD must still match the
-	// pinned bytes.
+	// The SCCs are whole upstream files; the committed asset must be
+	// byte-exactly what the pinned bytes produce — through the same
+	// assembly tools/regenerate writes — and upstream HEAD must still
+	// match the pinned bytes.
 	kasCommit := platformobjects.KubeAPIServerOperatorCommit
 	pinnedSCCs := make(map[string][]byte, len(managedSCCNames))
 	headSCCs := make(map[string][]byte, len(managedSCCNames))
@@ -145,13 +142,8 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 		}
 		pinnedSCCs[name], headSCCs[name] = pinnedBytes, headBytes
 	}
-	committedSuffix := string(pinnedSCCs["restricted-v2"]) + "---\n" + string(pinnedSCCs["privileged"])
-	if !strings.HasSuffix(assets.PlatformObjectsSCCs, committedSuffix) {
-		details = append(details, driftDetail{
-			kind: driftContent,
-			text: fmt.Sprintf("the committed sccs.yaml does not end with the pinned upstream SCC manifests from %s@%s — make regenerate would rewrite it",
-				platformobjects.KubeAPIServerOperatorRepo, abbrev(kasCommit)),
-		})
+	if detail, differs := sccsIntegrityDetail(assets.PlatformObjectsSCCs, pinnedSCCs); differs {
+		details = append(details, detail)
 	}
 	for _, name := range managedSCCNames {
 		if !bytes.Equal(pinnedSCCs[name], headSCCs[name]) {
@@ -167,6 +159,25 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 		return result{state: stateCurrent}, nil
 	}
 	return result{state: stateDrifted, details: details}, nil
+}
+
+// sccsIntegrityDetail compares the committed sccs.yaml against what
+// the pinned upstream SCC manifests produce, through the writer's own
+// assembly (platformobjects.SCCsAsset), whole-file: a prepended or
+// edited document, a hand-edited header line, or a stale pin reference
+// all differ from what the pinned bytes produce, and make regenerate
+// would rewrite every one of them. differs is false only when the
+// committed asset is byte-identical to the pinned bytes' product.
+func sccsIntegrityDetail(committed string, pinned map[string][]byte) (detail driftDetail, differs bool) {
+	expected := platformobjects.SCCsAsset(pinned["restricted-v2"], pinned["privileged"])
+	if committed == string(expected) {
+		return driftDetail{}, false
+	}
+	return driftDetail{
+		kind: driftContent,
+		text: fmt.Sprintf("the committed sccs.yaml is not what the pinned upstream SCC manifests from %s@%s produce — make regenerate would rewrite it",
+			platformobjects.KubeAPIServerOperatorRepo, abbrev(platformobjects.KubeAPIServerOperatorCommit)),
+	}, true
 }
 
 // pinnedOperatorCommit maps one managed repo to its pinned commit —

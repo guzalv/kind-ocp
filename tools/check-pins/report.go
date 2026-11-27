@@ -48,7 +48,11 @@ func render(w io.Writer, generated time.Time, entries []entry) error {
 		fmt.Fprintf(&b, "  bump:      %s\n", sanitizeForReport(e.bump))
 		switch e.outcome.state {
 		case stateCurrent:
-			b.WriteString("  status:    current\n")
+			if e.outcome.reason != "" {
+				fmt.Fprintf(&b, "  status:    current — %s\n", sanitizeForReport(e.outcome.reason))
+			} else {
+				b.WriteString("  status:    current\n")
+			}
 		case stateDrifted:
 			b.WriteString("  status:    drifted\n")
 		case stateUnknown:
