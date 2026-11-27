@@ -62,7 +62,8 @@ import (
 //     cause can carry upstream text verbatim (a malformed Location is
 //     embedded in net/http's own parse failure). Failures name the
 //     original reviewed URL plus the reason class; a redirect refusal
-//     names the rule that was broken.
+//     names the rule that was broken — never the refused target, its
+//     host included.
 //
 // Outages surface as errors naming the reviewed URL and the reason;
 // checkers turn them into unknown results, never drift and never a
@@ -233,16 +234,18 @@ func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]b
 // maxRedirects requests.
 var errRedirectsExhausted = fmt.Errorf("stopped after %d redirects", maxRedirects)
 
-// redirectRefusal marks a redirect the destination rule refused,
-// raised inside net/http's redirect policy. Its text is fixed and safe
-// by construction — allowedDestination names the broken rule, never
-// the target — and the type survives net/http's *url.Error wrapper
-// (which unwraps), so the reporting boundary can classify the refusal
-// instead of collapsing it into the generic request reason.
-type redirectRefusal struct{ err error }
-
-func (e *redirectRefusal) Error() string { return "refusing the redirect: " + e.err.Error() }
-func (e *redirectRefusal) Unwrap() error { return e.err }
+// The destination rule's refusals, one fixed sentinel per broken
+// rule. A refusal can be raised on a redirect's Location —
+// upstream-provided bytes, its host and userinfo included — so none of
+// them formats any part of the refused URL into its message. Each
+// sentinel passes straight through net/http's *url.Error wrapper
+// (which unwraps), which lets the reporting boundary classify a
+// refusal by identity; no custom redirect wrapper is needed.
+var (
+	errNotHTTPS       = errors.New("the destination is not an absolute https URL")
+	errUserinfo       = errors.New("the destination carries userinfo")
+	errUnreviewedHost = errors.New("the destination host is not one of the reviewed sources")
+)
 
 // checkRedirect is the http.Client's redirect policy — the one
 // callback net/http consults for every hop, after copying the original
@@ -266,10 +269,7 @@ func (c *boundedClient) checkRedirect(req *http.Request, via []*http.Request) er
 		return errRedirectsExhausted
 	}
 	req.Header.Del("Referer")
-	if err := allowedDestination(req.URL, c.allowedHosts); err != nil {
-		return &redirectRefusal{err: err}
-	}
-	return nil
+	return allowedDestination(req.URL, c.allowedHosts)
 }
 
 // requestFailureReason renders one failed request as a fixed safe
@@ -285,16 +285,19 @@ func (c *boundedClient) checkRedirect(req *http.Request, via []*http.Request) er
 // classes — can only ever select another fixed reason, never leak
 // bytes.
 func requestFailureReason(err error) string {
-	var refusal *redirectRefusal
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "the request timed out"
 	case errors.Is(err, context.Canceled):
 		return "the request was cancelled"
-	case errors.As(err, &refusal):
-		return refusal.Error()
 	case errors.Is(err, errRedirectsExhausted):
 		return errRedirectsExhausted.Error()
+	case errors.Is(err, errNotHTTPS):
+		return "the redirect's destination is not an absolute https URL"
+	case errors.Is(err, errUserinfo):
+		return "the redirect's destination carries userinfo"
+	case errors.Is(err, errUnreviewedHost):
+		return "the redirect's destination host is not one of the reviewed sources"
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) && ue.Err != nil {
@@ -382,24 +385,22 @@ func parseAllowedURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 
 // allowedDestination enforces the destination rule on one parsed URL:
 // absolute https, no userinfo, host on the reviewed allowlist. It runs
-// on the original URL and on every redirect target, so its errors
-// carry the rule that was broken and never the URL itself — a
-// redirect's Location can carry signed query values or userinfo, and
-// diagnostics stay tied to the original reviewed endpoint, which the
-// callers name. The not-allowed message names the target's host only
-// (host and port, no path, no query, no userinfo): an allowlist
-// mistake is what that message exists to debug, and a bare host can
-// carry no credentials. Refusing userinfo keeps a redirect from
-// smuggling Basic credentials to a reviewed host.
+// on the original URL and on every redirect target. Every refusal is
+// one of the package's fixed sentinels, none of which names the
+// refused URL or its host: a redirect's Location is upstream-provided
+// bytes — its host and userinfo included — and the diagnostic stays
+// tied to the original reviewed endpoint, which the callers name.
+// Refusing userinfo keeps a redirect from smuggling Basic credentials
+// to a reviewed host.
 func allowedDestination(u *url.URL, allowedHosts []string) error {
 	if u.Scheme != "https" || u.Host == "" {
-		return errors.New("the destination is not an absolute https URL")
+		return errNotHTTPS
 	}
 	if u.User != nil {
-		return errors.New("the destination carries userinfo")
+		return errUserinfo
 	}
 	if !hostAllowed(u.Host, allowedHosts) {
-		return fmt.Errorf("the destination host %q is not one of the reviewed sources (%s)", u.Host, strings.Join(allowedHosts, ", "))
+		return errUnreviewedHost
 	}
 	return nil
 }

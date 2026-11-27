@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -146,6 +147,20 @@ func (f *fakeTransport) requested(url string) bool {
 	return false
 }
 
+// requestedMatching reports whether any consulted request's URL
+// contains substr — the assertion for "this destination was never even
+// addressed", which does not depend on predicting the exact URL.
+func (f *fakeTransport) requestedMatching(substr string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, got := range f.requests {
+		if strings.Contains(got, substr) {
+			return true
+		}
+	}
+	return false
+}
+
 // sentReferers returns the Referer header of every request made, in
 // order. The client must never send one — not on the original request
 // and not on any redirect hop.
@@ -271,6 +286,45 @@ func TestGetRefusesUnreviewedRedirects(t *testing.T) {
 	}
 	if string(body) != "ok" {
 		t.Errorf("redirected body = %q, want %q", body, "ok")
+	}
+}
+
+// TestGetRefusedRedirectsNeverNameTheHost pins the hostname half of
+// the diagnostics rule, the shape a review-round probe found: a
+// redirect's Location is upstream-provided text, its host included,
+// so a refused redirect's failure carries the fixed unreviewed-host
+// reason and the original reviewed URL — never the refused target's
+// hostname — and the refusal happens inside the redirect policy,
+// before the hop request is ever sent.
+func TestGetRefusedRedirectsNeverNameTheHost(t *testing.T) {
+	const hostMarker = "UPSTREAM-ONLY-HOSTNAME-MARKER"
+	c, tr, _, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
+	tr.files["https://api.example.test/redirect"] = fakeResponse{
+		status: 302,
+		header: http.Header{"Location": {fmt.Sprintf("https://%s.test/target", hostMarker)}},
+	}
+	_, err := c.get(context.Background(), "https://api.example.test/redirect")
+	if err == nil {
+		t.Fatal("a redirect to an unreviewed host was followed, want a refusal")
+	}
+	if strings.Contains(err.Error(), hostMarker) {
+		t.Errorf("the refusal named the unreviewed target's hostname: %v", err)
+	}
+	if !strings.Contains(err.Error(), "the redirect's destination host is not one of the reviewed sources") {
+		t.Errorf("the refusal does not carry the fixed unreviewed-host reason: %v", err)
+	}
+	if !strings.Contains(err.Error(), "https://api.example.test/redirect") {
+		t.Errorf("the refusal does not name the original reviewed URL: %v", err)
+	}
+	// Refusal before send: the destination rule runs inside the
+	// redirect policy, before the hop request is issued, so the
+	// marker host is never addressed — not on the first attempt and
+	// not on any retry.
+	if tr.requestedMatching(hostMarker) {
+		t.Errorf("the unreviewed target was addressed: %v", tr.requests)
+	}
+	if !tr.requested("https://api.example.test/redirect") {
+		t.Error("the original reviewed URL was never consulted, so nothing proved the refusal path")
 	}
 }
 
@@ -820,11 +874,13 @@ func TestGetTreatsALocationlessRedirectAsFinal(t *testing.T) {
 // secret marker planted in every target must stay absent from the
 // error, whatever fails: the destination rule, the Location's own
 // parse (net/http parses a Location before consulting the redirect
-// policy and embeds it raw in the failure), or the transport on the
-// hop. net/http wraps every Do failure in a *url.Error naming the
-// last request — the hop target, its query included, or the raw
-// Location for a policy refusal — so the classification at the
-// reporting boundary is what keeps all of it out.
+// policy and embeds it raw in the failure), the transport on the hop,
+// or the redirect bound (the exhausted-chain *url.Error names the
+// loop's URL, its query included). net/http wraps every Do failure in
+// a *url.Error naming the last request — the hop target, its query
+// included, or the raw Location for a policy refusal — so the
+// classification at the reporting boundary is what keeps all of it
+// out.
 func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 	const secret = "SUPER-SECRET-SIGNED-VALUE"
 	cases := []struct {
@@ -930,6 +986,80 @@ func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 			t.Errorf("the failure does not carry the fixed request-failure reason: %v", err)
 		}
 		if !strings.Contains(err.Error(), hop.URL+"/start") {
+			t.Errorf("the failure does not name the original reviewed URL: %v", err)
+		}
+	})
+	t.Run("an unparseable Location over a real server", func(t *testing.T) {
+		// net/http embeds the raw Location verbatim in its own
+		// parse-failure message ("failed to parse Location header
+		// %q", client.go), so the classification — not the message —
+		// keeps those bytes out. The invalid percent escape must sit
+		// in the PATH: url.Parse keeps a query's escapes raw (a bad
+		// escape there parses fine and the redirect is followed),
+		// while a path escape is unescaped and rejected.
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://api.example.test/leaked%zz"+secret)
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+		c := &boundedClient{
+			transport:    insecureTransport,
+			allowedHosts: []string{strings.TrimPrefix(srv.URL, "https://"), "api.example.test"},
+			timeout:      5 * time.Second,
+			retries:      0,
+			maxBody:      1024,
+			sleep:        sleepContext,
+			now:          time.Now,
+		}
+		_, err := c.get(context.Background(), srv.URL+"/start")
+		if err == nil {
+			t.Fatal("an unparseable Location was followed, want a failure")
+		}
+		if !strings.Contains(err.Error(), "the redirect's Location does not name a parseable URL") {
+			t.Errorf("the failure does not carry the fixed Location-parse reason: %v", err)
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "leaked%zz") {
+			t.Errorf("the failure leaked the raw Location's bytes: %v", err)
+		}
+		if !strings.Contains(err.Error(), srv.URL+"/start") {
+			t.Errorf("the failure does not name the original reviewed URL: %v", err)
+		}
+	})
+	t.Run("the redirect bound on a self-redirecting server with a signed query", func(t *testing.T) {
+		// The bound's own failure: the exhausted-chain *url.Error
+		// names the loop's URL, its query included, so the surfaced
+		// reason must be the fixed bound text and the original URL.
+		// The signed query enters at the first hop and rides every
+		// later one — the original request itself stays clean.
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			loc := r.URL.RequestURI()
+			if r.URL.RawQuery == "" {
+				loc += "?sig=" + secret
+			}
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+		c := &boundedClient{
+			transport:    insecureTransport,
+			allowedHosts: []string{strings.TrimPrefix(srv.URL, "https://")},
+			timeout:      5 * time.Second,
+			retries:      0, // one attempt: the chain bound itself is under test
+			maxBody:      1024,
+			sleep:        sleepContext,
+			now:          time.Now,
+		}
+		_, err := c.get(context.Background(), srv.URL+"/start")
+		if err == nil {
+			t.Fatal("a self-redirect loop produced a result, want the bound error")
+		}
+		if !strings.Contains(err.Error(), "stopped after 10 redirects") {
+			t.Errorf("the failure does not carry the fixed redirect-bound reason: %v", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("the failure leaked the loop URL's signed query: %v", err)
+		}
+		if !strings.Contains(err.Error(), srv.URL+"/start") {
 			t.Errorf("the failure does not name the original reviewed URL: %v", err)
 		}
 	})
@@ -1045,4 +1175,54 @@ func TestGetDiscardsNon200Bodies(t *testing.T) {
 	default:
 		t.Error("the 403 server was never reached, so nothing proved the Referer rule")
 	}
+	t.Run("a rate-limited 403, retried", func(t *testing.T) {
+		// The committed shape above ends at one attempt (an ordinary
+		// 403 is terminal); a 403 carrying a rate-limit signal is
+		// retried, and every retried attempt's echoed body must be
+		// discarded too — the leak shape is per response, not per
+		// exchange.
+		var hits atomic.Int64
+		target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusForbidden)
+			// The echo shape, on every attempt.
+			_, _ = fmt.Fprintln(w, "denied:", r.URL.RequestURI())
+		}))
+		hop := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/blob?sig="+secret, http.StatusFound)
+		}))
+		// LIFO: the servers' Close waits for outstanding requests.
+		defer target.Close()
+		defer hop.Close()
+		sleeper := &recordedSleeper{}
+		c := &boundedClient{
+			transport:    insecureTransport,
+			allowedHosts: []string{strings.TrimPrefix(hop.URL, "https://"), strings.TrimPrefix(target.URL, "https://")},
+			timeout:      5 * time.Second,
+			retries:      1,
+			maxBody:      1024,
+			sleep:        sleeper.sleep,
+			now:          time.Now,
+		}
+		_, err := c.get(context.Background(), hop.URL+"/start")
+		if err == nil || !strings.Contains(err.Error(), "403") {
+			t.Fatalf("the retried rate-limited 403 returned %v, want the status error", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("the error leaked an echoed request URI's signed value: %v", err)
+		}
+		if !strings.Contains(err.Error(), hop.URL+"/start") {
+			t.Errorf("the error does not name the original reviewed URL: %v", err)
+		}
+		// Two server hits — the attempt and its one retry — prove the
+		// retried exchange really ran, so its discarded body is
+		// covered, not assumed.
+		if got := hits.Load(); got != 2 {
+			t.Errorf("the 403 server answered %d requests, want 2 (the attempt and its one retry)", got)
+		}
+		if waits := sleeper.recorded(); len(waits) != 1 || waits[0] != 1*time.Second {
+			t.Errorf("the retry waits = %v, want the single Retry-After wait [1s]", waits)
+		}
+	})
 }

@@ -338,20 +338,15 @@ func nodeKindName(k yaml.Kind) string {
 	}
 }
 
-// SCCsAsset renders the full sccs.yaml content from the two pinned SCC
+// sccsAsset renders the full sccs.yaml content from the two pinned SCC
 // manifests: the hand-authored header, then restricted-v2 and
 // privileged verbatim, in that fixed order, separated by one document
-// separator.
-//
-// Like UpstreamArguments, it lives here because two tools need the
-// exact same layout: tools/regenerate writes the asset through it, and
-// tools/check-pins compares the committed asset against it — one
-// definition, so the checker can never accept (or flag) a layout the
-// writer would not produce. The comparison is whole-file: any
-// difference from what the pinned bytes produce — a prepended or
-// edited document, a hand-edited header line, a stale pin reference —
-// is content the writer would rewrite.
-func SCCsAsset(restricted, privileged []byte) []byte {
+// separator. It is the rendering half of AssembleSCCsAsset and stays
+// private to it: both consumers of the layout (tools/regenerate, which
+// writes the asset, and tools/check-pins, which compares the committed
+// asset against it) go through the validated assembly, so nothing can
+// compute an unvalidated product the writer would refuse to write.
+func sccsAsset(restricted, privileged []byte) []byte {
 	return []byte(sccsHeader() + string(restricted) + "---\n" + string(privileged))
 }
 
@@ -383,7 +378,7 @@ func sccsHeader() string {
 // AssembleSCCsAsset builds the sccs.yaml content from the two pinned
 // SCC manifests exactly the way tools/regenerate writes it: each
 // manifest validated (ValidateSCCManifest), assembled through
-// SCCsAsset, and the assembled stream validated in full. It is the
+// sccsAsset, and the assembled stream validated in full. It is the
 // writer's own procedure, shared with tools/check-pins, so the weekly
 // checker computes the same product — and refuses the same inputs —
 // as regeneration itself. Without the stream-level validation a
@@ -401,7 +396,7 @@ func AssembleSCCsAsset(restricted, privileged []byte) ([]byte, error) {
 	if err := ValidateSCCManifest(privileged, "privileged"); err != nil {
 		return nil, fmt.Errorf("the privileged SCC manifest: %w", err)
 	}
-	content := SCCsAsset(restricted, privileged)
+	content := sccsAsset(restricted, privileged)
 	if err := validateSCCStream(content); err != nil {
 		return nil, err
 	}

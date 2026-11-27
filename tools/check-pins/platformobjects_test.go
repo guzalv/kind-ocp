@@ -194,6 +194,60 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 			}
 		}
 	})
+	t.Run("integrity: the last document's terminal newline is content, not a broken stream", func(t *testing.T) {
+		// The boundary the assembly rule draws: only the FIRST
+		// document's lost terminal newline breaks the stream (the
+		// separator merges into its last line and the pair reports
+		// unknown); the LAST document's newline is genuine content —
+		// the pair still assembles, so a difference in it is drift,
+		// and the drift claims are true: regeneration would rewrite
+		// the asset without the newline, and a pin bump would pick
+		// the changed bytes up.
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if strings.HasSuffix(path, "scc-privileged.yaml") {
+				return bytes.TrimSuffix(body, []byte("\n"))
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("checkPlatformObjects: %v", err)
+		}
+		if res.state != stateDrifted || len(res.details) != 1 {
+			t.Fatalf("state = %v details = %+v, want exactly the one integrity drift (both refs carry the mutation, so the staleness side matches)", res.state, res.details)
+		}
+		for _, want := range []string{"sccs.yaml", "make regenerate would rewrite it"} {
+			if !strings.Contains(res.details[0].text, want) {
+				t.Errorf("the last-document integrity drift does not name %q: %s", want, res.details[0].text)
+			}
+		}
+	})
+	t.Run("staleness: the last document's terminal newline at HEAD is content", func(t *testing.T) {
+		// The staleness half of the same boundary: the HEAD pair
+		// still assembles, so the changed last document is ordinary
+		// staleness drift — never the unknown an un-assemblable HEAD
+		// pair reports.
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if atHead && strings.HasSuffix(path, "scc-privileged.yaml") {
+				return bytes.TrimSuffix(body, []byte("\n"))
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("checkPlatformObjects: %v", err)
+		}
+		if res.state != stateDrifted || len(res.details) != 1 {
+			t.Fatalf("state = %v details = %+v, want exactly the one staleness drift (the pinned side is unmodified, so the integrity side matches)", res.state, res.details)
+		}
+		for _, want := range []string{"privileged", "a pin bump would pick it up"} {
+			if !strings.Contains(res.details[0].text, want) {
+				t.Errorf("the last-document staleness drift does not name %q: %s", want, res.details[0].text)
+			}
+		}
+	})
 }
 
 // TestSCCsIntegrityComparesTheWholeStream pins the SCC integrity rule
@@ -279,7 +333,7 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 			t.Errorf("the unknown reason does not name the bound: %q", res.reason)
 		}
 	})
-	t.Run("a duplicate-key bomb at the size cap", func(t *testing.T) {
+	t.Run("an over-broad mapping at the size cap", func(t *testing.T) {
 		// The availability shape, built to fail safely even unguarded:
 		// an over-broad mapping of DISTINCT keys (an identical-key
 		// body handed to an unguarded map decode would retain one
