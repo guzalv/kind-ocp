@@ -28,12 +28,14 @@ var insecureTransport = &http.Transport{
 // matching queue and an exhausted queue fails). It never dials, so
 // tests stay network-free; the client's URL and redirect validation
 // still runs in full, because that happens before the transport is
-// consulted.
+// consulted. It records every request's URL and Referer header, so
+// tests can pin where requests went and that none carried a Referer.
 type fakeTransport struct {
 	mu       sync.Mutex
 	queues   map[string][]fakeResponse
 	files    map[string]fakeResponse
 	requests []string
+	referers []string
 }
 
 // fakeResponse is one canned transport result: a response, or a
@@ -57,6 +59,7 @@ func (f *fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req.URL.String())
+	f.referers = append(f.referers, req.Header.Get("Referer"))
 	// A cancelled request never reaches a real server; the fake honors
 	// the same contract so the client's cancellation path is exercised
 	// as it would be over a real connection.
@@ -141,6 +144,15 @@ func (f *fakeTransport) requested(url string) bool {
 		}
 	}
 	return false
+}
+
+// sentReferers returns the Referer header of every request made, in
+// order. The client must never send one — not on the original request
+// and not on any redirect hop.
+func (f *fakeTransport) sentReferers() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.referers...)
 }
 
 // recordedSleeper replaces the production sleeper: it records every
@@ -755,5 +767,183 @@ func TestGetAbortsOnCancelledContext(t *testing.T) {
 	}
 	if got := tr.requestCount(); got > 1 {
 		t.Errorf("a cancelled context still made %d attempts, want at most 1", got)
+	}
+}
+
+// TestGetFollowsRelativeRedirects pins Location resolution: a relative
+// Location resolves against the URL that served it (the current hop,
+// not the original), and the followed request carries no Referer.
+func TestGetFollowsRelativeRedirects(t *testing.T) {
+	c, tr, _, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
+	tr.files["https://api.example.test/dir/page"] = fakeResponse{
+		status: 302,
+		header: http.Header{"Location": {"/other"}},
+	}
+	tr.files["https://api.example.test/other"] = fakeResponse{status: 200, body: "ok"}
+	body, err := c.get(context.Background(), "https://api.example.test/dir/page")
+	if err != nil {
+		t.Fatalf("the relative redirect was refused: %v", err)
+	}
+	if string(body) != "ok" {
+		t.Errorf("body = %q, want %q", body, "ok")
+	}
+	if !tr.requested("https://api.example.test/other") {
+		t.Errorf("the redirect was not resolved against the serving hop: %v", tr.requests)
+	}
+	for _, ref := range tr.sentReferers() {
+		if ref != "" {
+			t.Errorf("a request carried a Referer: %q", ref)
+		}
+	}
+}
+
+// TestGetTreatsALocationlessRedirectAsFinal pins the 3xx edge: a
+// redirect status that names nowhere to go is a final response, the
+// same call net/http makes, and it is not retriable.
+func TestGetTreatsALocationlessRedirectAsFinal(t *testing.T) {
+	c, tr, _, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
+	tr.files["https://api.example.test/r"] = fakeResponse{status: 302}
+	_, err := c.get(context.Background(), "https://api.example.test/r")
+	if err == nil || !strings.Contains(err.Error(), "unexpected status 302") {
+		t.Fatalf("a locationless 302 returned %v, want the status error", err)
+	}
+	if got := tr.requestCount(); got != 1 {
+		t.Errorf("the locationless 302 was retried: %d attempts, want 1", got)
+	}
+}
+
+// TestRedirectFailuresNeverNameTheTarget pins the diagnostics rule the
+// manual redirect following exists for: the live Quay blob redirect
+// carries signed query values in its Location, and a Location can
+// carry userinfo too, so no failure message may contain the redirect
+// target — only the original reviewed URL and the rule that was
+// broken. The secret marker planted in every target must stay absent
+// from the error, whatever fails: the destination rule, the Location's
+// own parse, or the transport on the hop. net/http's own failures
+// arrive wrapped in a *url.Error whose text embeds the hop URL;
+// hopError strips that wrapper, which is what the transport-failure
+// case proves.
+func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
+	const secret = "SUPER-SECRET-SIGNED-VALUE"
+	cases := []struct {
+		name     string
+		location string
+	}{
+		{"non-https target", "http://api.example.test/target?sig=" + secret},
+		{"unreviewed host", "https://evil.test/target?sig=" + secret},
+		{"userinfo target", "https://user:pass@api.example.test/target?sig=" + secret},
+		{"unparseable location", "https://api.example.test/target?sig=" + secret + "\x00://not-a-url"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, tr, _, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
+			tr.files["https://api.example.test/redirect"] = fakeResponse{
+				status: 302,
+				header: http.Header{"Location": {tc.location}},
+			}
+			_, err := c.get(context.Background(), "https://api.example.test/redirect")
+			if err == nil {
+				t.Fatalf("the redirect was followed, want a refusal")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("the failure leaked the redirect target's signed value: %v", err)
+			}
+			if !strings.Contains(err.Error(), "https://api.example.test/redirect") {
+				t.Errorf("the failure does not name the original reviewed URL: %v", err)
+			}
+			for _, ref := range tr.sentReferers() {
+				if ref != "" {
+					t.Errorf("a request carried a Referer: %q", ref)
+				}
+			}
+		})
+	}
+	t.Run("transport failure on the hop", func(t *testing.T) {
+		// Four transport failures — one per attempt — so the final
+		// error is the hop's cause, not the fake's exhausted-queue
+		// message. net/http wraps each in a *url.Error naming the hop
+		// target with its query; the surfaced error must carry only
+		// the cause.
+		tr := &fakeTransport{
+			queues: map[string][]fakeResponse{
+				"https://api.example.test/hop": {
+					{err: fmt.Errorf("connection reset by peer")},
+					{err: fmt.Errorf("connection reset by peer")},
+					{err: fmt.Errorf("connection reset by peer")},
+					{err: fmt.Errorf("connection reset by peer")},
+				},
+			},
+			files: map[string]fakeResponse{
+				"https://api.example.test/redirect": {
+					status: 302,
+					header: http.Header{"Location": {"https://api.example.test/hop?sig=" + secret}},
+				},
+			},
+		}
+		c := platformRedirectTestClient(t, tr)
+		_, err := c.get(context.Background(), "https://api.example.test/redirect")
+		if err == nil {
+			t.Fatal("the hop failure was swallowed, want an error")
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("the failure leaked the hop target's signed value: %v", err)
+		}
+		if strings.Contains(err.Error(), "/hop") {
+			t.Errorf("the failure names the hop target (the *url.Error wrapper survived): %v", err)
+		}
+		if !strings.Contains(err.Error(), "connection reset by peer") {
+			t.Errorf("the failure does not name the transport cause: %v", err)
+		}
+	})
+}
+
+// platformRedirectTestClient builds a client over tr with the
+// production bounds and the recorded sleeper, for redirect tests that
+// need the files/queues split rather than testClient's queues-only
+// construction.
+func platformRedirectTestClient(t *testing.T, tr *fakeTransport) *boundedClient {
+	t.Helper()
+	c := newBoundedClient(tr, "api.example.test")
+	c.sleep = (&recordedSleeper{}).sleep
+	return c
+}
+
+// TestGetTimesOutAcrossTheRedirectChain pins that the per-attempt
+// timeout spans the whole chain, not one hop: a first server that
+// redirects to a second server which never answers fails at the
+// attempt deadline, fast.
+func TestGetTimesOutAcrossTheRedirectChain(t *testing.T) {
+	release := make(chan struct{})
+	stalled := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	hop := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, stalled.URL+"/blob", http.StatusFound)
+	}))
+	// LIFO: release the stalled handler first, then let the servers'
+	// Close (which waits for outstanding requests) proceed.
+	defer hop.Close()
+	defer stalled.Close()
+	defer close(release)
+	c := &boundedClient{
+		transport:    insecureTransport,
+		allowedHosts: []string{strings.TrimPrefix(hop.URL, "https://"), strings.TrimPrefix(stalled.URL, "https://")},
+		timeout:      100 * time.Millisecond,
+		retries:      0, // one attempt: the chain deadline itself is under test
+		maxBody:      1024,
+		sleep:        sleepContext,
+		now:          time.Now,
+	}
+	start := time.Now()
+	_, err := c.get(context.Background(), hop.URL+"/start")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("a stalled redirect target produced a result, want a timeout error")
+	}
+	if !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Errorf("the error does not name a timeout: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("the stalled chain took %s, want a fast timeout failure", elapsed)
 	}
 }

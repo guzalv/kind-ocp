@@ -277,22 +277,13 @@ func validateSCCStream(content []byte) error {
 	return nil
 }
 
-// checkOneSCC validates one fetched SCC manifest: a single document, a
-// SecurityContextConstraints carrying the expected metadata.name.
+// checkOneSCC validates one fetched SCC manifest: the shared
+// platformobjects.ValidateSCCManifest — one document, the expected
+// identity, every CRD-required field — so the writer and the weekly
+// checker can never disagree about what a valid SCC manifest is.
 func checkOneSCC(b []byte, wantName string) error {
-	objs, err := kube.DecodeManifests(bytes.NewReader(b))
-	if err != nil {
+	if err := platformobjects.ValidateSCCManifest(b, wantName); err != nil {
 		return fmt.Errorf("the pinned %s SCC manifest: %w", wantName, err)
-	}
-	if len(objs) != 1 {
-		return fmt.Errorf("the pinned %s SCC manifest: %d objects, want exactly one", wantName, len(objs))
-	}
-	obj := objs[0]
-	if obj.GetKind() != "SecurityContextConstraints" {
-		return fmt.Errorf("the pinned %s SCC manifest: kind %q, want SecurityContextConstraints", wantName, obj.GetKind())
-	}
-	if obj.GetName() != wantName {
-		return fmt.Errorf("the pinned SCC manifest: name %q, want %q (has the upstream layout changed?)", obj.GetName(), wantName)
 	}
 	return nil
 }

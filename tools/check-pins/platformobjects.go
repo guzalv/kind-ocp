@@ -38,7 +38,13 @@ import (
 // side's SHAs are immutable locators, so a fetch failure there is an
 // unknown result naming the exceptional condition, and a HEAD fetch
 // failure is an unknown result naming the outage — neither is drift,
-// because neither is a completed comparison.
+// because neither is a completed comparison. The same holds for a
+// body that parses as neither the bounded YAML the reader accepts nor
+// the manifest it claims to be: whatever a 200 response carries, a
+// rejected input is unknown, never drift — and the reads are bounded
+// (see platformobjects.UpstreamArguments and
+// platformobjects.ValidateSCCManifest), so a malformed body cannot
+// stall or bloat the process past the whole report either.
 const (
 	// rawContentBase prefixes every platform-objects upstream fetch.
 	rawContentBase = "https://raw.githubusercontent.com/openshift/"
@@ -126,7 +132,13 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 	// The SCCs are whole upstream files; the committed asset must be
 	// byte-exactly what the pinned bytes produce — through the same
 	// assembly tools/regenerate writes — and upstream HEAD must still
-	// match the pinned bytes.
+	// match the pinned bytes. Each fetched copy is validated as the
+	// manifest it claims to be (the writer's own validation,
+	// platformobjects.ValidateSCCManifest) before any comparison: a
+	// body that is not the one SecurityContextConstraints the pin
+	// addresses is an unknown result, never drift — and never a claim
+	// that make regenerate would rewrite the asset, because
+	// regeneration refuses such a body instead of splicing it.
 	kasCommit := platformobjects.KubeAPIServerOperatorCommit
 	pinnedSCCs := make(map[string][]byte, len(managedSCCNames))
 	headSCCs := make(map[string][]byte, len(managedSCCNames))
@@ -136,9 +148,16 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 		if err != nil {
 			return unknownResult("fetching the pinned %s SCC manifest: %v", name, err), nil
 		}
+		if err := platformobjects.ValidateSCCManifest(pinnedBytes, name); err != nil {
+			return unknownResult("the pinned %s SCC manifest from %s@%s does not hold: %v — not the manifest the pin addresses, so not a completed comparison (make regenerate would refuse it too)",
+				name, platformobjects.KubeAPIServerOperatorRepo, abbrev(kasCommit), err), nil
+		}
 		headBytes, err := c.get(ctx, rawContentURL(platformobjects.KubeAPIServerOperatorRepo, upstreamHeadRef, path))
 		if err != nil {
 			return unknownResult("fetching the %s SCC manifest at upstream HEAD: %v", name, err), nil
+		}
+		if err := platformobjects.ValidateSCCManifest(headBytes, name); err != nil {
+			return unknownResult("the %s SCC manifest at upstream HEAD does not hold: %v — not a completed comparison", name, err), nil
 		}
 		pinnedSCCs[name], headSCCs[name] = pinnedBytes, headBytes
 	}

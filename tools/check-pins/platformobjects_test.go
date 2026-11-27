@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guzalv/kind-ocp/assets"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
@@ -244,6 +246,99 @@ func TestCheckPlatformObjectsUnknownOnOutage(t *testing.T) {
 	if !strings.Contains(res.reason, "fetching the pinned upstream") {
 		t.Errorf("the unknown reason does not name the failed fetch: %q", res.reason)
 	}
+}
+
+// TestCheckPlatformObjectsUnknownOnRejectedBodies pins the
+// rejected-input rule end to end: a 200 body that is not the bounded
+// YAML the reader accepts, or not the manifest it claims to be, is an
+// unknown result naming the refusal — never drift (an unparseable or
+// misshapen payload is not a completed comparison), and never a failed
+// run. The wrong-name SCC body is valid YAML and a real
+// SecurityContextConstraints — only the identity gate catches it,
+// which is exactly why the gate runs before the byte comparison.
+func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
+	t.Run("an oversized defaultconfig", func(t *testing.T) {
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if path == platformobjects.UpstreamDefaultConfigPath && !atHead {
+				return bytes.Repeat([]byte("#"), 256<<10+1)
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("a rejected body failed the run: %v", err)
+		}
+		if res.state != stateUnknown {
+			t.Fatalf("state = %v, want unknown; details %+v", res.state, res.details)
+		}
+		if !strings.Contains(res.reason, "past the 262144-byte bound") {
+			t.Errorf("the unknown reason does not name the bound: %q", res.reason)
+		}
+	})
+	t.Run("a duplicate-key bomb at the size cap", func(t *testing.T) {
+		// The availability shape: 52,428 repeated keys, at the read's
+		// cap, refused at the breadth bound — never handed to the map
+		// decode whose duplicate check is quadratic.
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if path == platformobjects.UpstreamDefaultConfigPath && atHead {
+				return bytes.Repeat([]byte("a: 1\n"), 52428)
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		start := time.Now()
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("a rejected body failed the run: %v", err)
+		}
+		if res.state != stateUnknown || !strings.Contains(res.reason, "more than 1024 keys") {
+			t.Fatalf("state = %v reason = %q, want the breadth-bound unknown", res.state, res.reason)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("refusing the bomb took %s, want the bounded path", elapsed)
+		}
+	})
+	t.Run("a garbage body for the pinned SCC", func(t *testing.T) {
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if !atHead && strings.HasSuffix(path, "scc-restricted-v2.yaml") {
+				return []byte("<html>an edge error page, served with status 200</html>\n")
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("a rejected body failed the run: %v", err)
+		}
+		if res.state != stateUnknown {
+			t.Fatalf("state = %v, want unknown; a 200 error page is not a completed comparison (details %+v)", res.state, res.details)
+		}
+		for _, want := range []string{"restricted-v2", "make regenerate would refuse it too"} {
+			if !strings.Contains(res.reason, want) {
+				t.Errorf("the unknown reason does not name %q: %q", want, res.reason)
+			}
+		}
+	})
+	t.Run("a valid SCC with the wrong name at upstream HEAD", func(t *testing.T) {
+		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
+			if atHead && strings.HasSuffix(path, "scc-privileged.yaml") {
+				return bytes.Replace(body, []byte("name: privileged"), []byte("name: other"), 1)
+			}
+			return body
+		})}
+		c := platformTestClient(tr)
+		res, err := checkPlatformObjects(context.Background(), c)
+		if err != nil {
+			t.Fatalf("a rejected body failed the run: %v", err)
+		}
+		if res.state != stateUnknown {
+			t.Fatalf("state = %v, want unknown; a misidentified manifest is not a completed comparison (details %+v)", res.state, res.details)
+		}
+		if !strings.Contains(res.reason, `named "other", want "privileged"`) {
+			t.Errorf("the unknown reason does not name the identity mismatch: %q", res.reason)
+		}
+	})
 }
 
 // TestManagedSplicesMatchTheAssetMarkers pins the cross-source
