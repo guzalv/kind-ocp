@@ -22,7 +22,7 @@ func realRepoFiles() repoFiles {
 // whatever the classifications (AC-5.3's exit-0 side).
 func TestRunProducesACompleteReport(t *testing.T) {
 	var b strings.Builder
-	if err := run(&b, realRepoFiles()); err != nil {
+	if err := run(&b, nil, realRepoFiles()); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	got := b.String()
@@ -90,7 +90,7 @@ func TestRunFailsOnAnUnreadableInventory(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var b strings.Builder
-			if err := run(&b, tc.files); err == nil {
+			if err := run(&b, nil, tc.files); err == nil {
 				t.Fatalf("run succeeded against %s, want a structural failure", tc.name)
 			}
 		})
@@ -108,7 +108,7 @@ func TestRunReadsTheFixtureFiles(t *testing.T) {
 		delete:   "testdata/delete.action.yml",
 		selfTest: "testdata/self-test.yaml",
 	}
-	if err := run(&b, files); err != nil {
+	if err := run(&b, nil, files); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	got := b.String()
@@ -121,6 +121,39 @@ func TestRunReadsTheFixtureFiles(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("the report is missing the fixture pin line %q", want)
 		}
+	}
+}
+
+// TestRunRefusesArguments pins the no-arguments contract (AC-5.3):
+// the tool defines no arguments and no flags, so any argument is a
+// structural failure — refused before anything is read or rendered,
+// with no report on stdout (the review round's probe: --bad-flag
+// printed a full report and exited 0).
+func TestRunRefusesArguments(t *testing.T) {
+	var b strings.Builder
+	err := run(&b, []string{"--bad-flag"}, realRepoFiles())
+	if err == nil {
+		t.Fatal("run accepted --bad-flag, want the refusal")
+	}
+	for _, want := range []string{"--bad-flag", "no arguments"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	if b.Len() != 0 {
+		t.Errorf("run wrote a report despite refusing the argument: %q", firstLine(b.String()))
+	}
+
+	// The refusal fires before the inventory read: a missing go.mod
+	// must not shadow it (the run-from-subdir remedy stays reachable
+	// for the no-argument case).
+	var b2 strings.Builder
+	err = run(&b2, []string{"--bad-flag"}, repoFiles{gomod: "testdata/no-such-go.mod"})
+	if err == nil || !strings.Contains(err.Error(), "--bad-flag") {
+		t.Errorf("the argument refusal must fire before the inventory read, got %v", err)
+	}
+	if b2.Len() != 0 {
+		t.Errorf("run wrote output despite refusing the argument: %q", firstLine(b2.String()))
 	}
 }
 
