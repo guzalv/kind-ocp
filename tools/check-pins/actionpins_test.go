@@ -82,6 +82,20 @@ func TestReadConsumerActionPinsRefusesAMissingPin(t *testing.T) {
 	}
 }
 
+// TestReadConsumerActionPinsRefusesMalformedYAML: a consumer-action
+// file that does not parse is a structural failure — the pin source
+// cannot be read (the verify round's probe; pinned here).
+func TestReadConsumerActionPinsRefusesMalformedYAML(t *testing.T) {
+	dir := t.TempDir()
+	broken := filepath.Join(dir, "broken.action.yml")
+	if err := os.WriteFile(broken, []byte("name: broken\nruns: [unclosed\n"), 0o600); err != nil {
+		t.Fatalf("writing the fixture: %v", err)
+	}
+	if _, err := readConsumerActionPins(broken, "testdata/delete.action.yml", "testdata/self-test.yaml"); err == nil {
+		t.Fatal("readConsumerActionPins succeeded against malformed YAML, want a structural failure")
+	}
+}
+
 // TestReadConsumerActionPinsRefusesAnUnreadableFile pins the
 // missing-file side of the structural failure.
 func TestReadConsumerActionPinsRefusesAnUnreadableFile(t *testing.T) {
