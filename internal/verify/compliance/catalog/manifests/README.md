@@ -18,8 +18,10 @@ itself, fetches through a pinned crane in an isolated credential
 environment, and refuses to write on any mismatch — see
 `tools/pin-compliance-catalog`.
 
-Current pins (recorded in `tools/pin-compliance-catalog/main.go`;
-the tool verifies each before writing anything):
+Current pins (recorded in `internal/verify/compliance/pins.go`,
+except the catalog server image in
+`internal/verify/compliance/compliance.go`; the pin tool verifies
+each before writing anything):
 
 | What | Reference |
 |---|---|
@@ -28,10 +30,10 @@ the tool verifies each before writing anything):
 | OpenSCAP scanner | `quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-openscap-dev@sha256:f031084ff31a17f33c8e58a0566665d1c1325ed8928c26d679a0985165b32036` |
 | Profile content | `quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:d798f32ebb3e726e2f0231364e583d5d10485ac7d7396d5bdb34206c89a1f6e2` |
 | Must-gather (annotation only) | `quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-must-gather-dev@sha256:32ee7fd9c5aeaba83d4bd81f51806bb6a9779cc30f1c0bfd384898d495f9db90` |
-| Catalog server (`opm` binary) | `ghcr.io/complianceascode/compliance-operator-catalog@sha256:b5ad7b09f3fa12d99821b7768d6af54eba02e9328feb71c5aee7624401d5a3e8` (in `internal/verify/compliance`) |
+| Catalog server (`opm` binary) | `ghcr.io/complianceascode/compliance-operator-catalog@sha256:b5ad7b09f3fa12d99821b7768d6af54eba02e9328feb71c5aee7624401d5a3e8` (in `internal/verify/compliance/compliance.go`) |
 
 To bump the Compliance Operator: resolve the new bundle digest and the
-digests the CSV's floating references point at, edit the pins in the
-tool, run `make pin-compliance-catalog`, commit the regenerated
+digests the CSV's floating references point at, edit the pins in
+`internal/verify/compliance/pins.go`, run `make pin-compliance-catalog`, commit the regenerated
 manifests together with the pin change, and re-run the live proof (the
 tagged integration test) on both default clusters.
