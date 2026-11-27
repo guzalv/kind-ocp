@@ -53,7 +53,7 @@ func TestInventoryEntrySet(t *testing.T) {
 		if e.enforcing == "" || e.bump == "" {
 			t.Errorf("%s: enforcing location and bump instructions must both be set", e.name)
 		}
-		// Checkers not yet landed (increments 3-4): every entry is
+		// Checkers not yet landed (increment 4): every entry is
 		// unknown with the note naming its increment, or excluded
 		// with the recorded reason; a wired entry carries the
 		// not-run placeholder its driver overwrites.
@@ -74,16 +74,26 @@ func TestInventoryEntrySet(t *testing.T) {
 	}
 }
 
-// TestInventoryWiresTheLandedCheckers pins the checker wiring: the two
-// landed source checks are attached to their entries with their own
-// host allowlists, and only those (an excluded or pending entry wires
-// no checker). Each wired checker runs through the driver's own
+// TestInventoryWiresTheLandedCheckers pins the checker wiring: the
+// four landed source checks are attached to their entries with their
+// own host allowlists, and only those (an excluded or pending entry
+// wires no checker). Each wired checker runs through the driver's own
 // construction — the bounded client built over the entry's allowlist —
-// against canned current sources, and both classify current against
-// the real committed assets.
+// against the canned sources, and classifies: openshift/api, kind, and
+// platform-objects current against the real pinned bytes, and OLM
+// drifted — its synthetic canned assets cannot hash to the production
+// reviewed digests (the unit suite does not embed the real release
+// assets; the current path is covered per-checker against a
+// caller-built table).
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
-	tr := currentSourcesTransport(t)
+	tr := cannedSourcesTransport(t)
+	wantState := map[string]state{
+		"openshift/api CRDs (18 consumed manifests)":   stateCurrent,
+		"kind node image and kind library":             stateCurrent,
+		"OLM release and its configmap registry image": stateDrifted,
+		"platform-objects managed content":             stateCurrent,
+	}
 	var wired []string
 	for _, e := range entries {
 		sc := e.check
@@ -95,12 +105,17 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: its wired checker failed: %v", e.name, err)
 		}
-		if res.state != stateCurrent || e.outcome.state != stateUnknown {
-			t.Errorf("%s: the driver has not run its checker yet, but the outcomes are %v then %v", e.name, res.state, e.outcome.state)
+		if res.state != wantState[e.name] {
+			t.Errorf("%s: the wired checker classified %v, want %v (reason %q, details %+v)", e.name, res.state, wantState[e.name], res.reason, res.details)
+		}
+		if e.outcome.state != stateUnknown {
+			t.Errorf("%s: the driver has not run its checker yet, but the entry outcome is %v", e.name, e.outcome.state)
 		}
 	}
 	want := []string{
 		"openshift/api CRDs (18 consumed manifests)",
+		"kind node image and kind library",
+		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 	}
 	if !slices.Equal(wired, want) {

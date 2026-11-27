@@ -19,14 +19,17 @@ func realRepoFiles() repoFiles {
 
 // TestRunProducesACompleteReport is the run-level contract: the real
 // inventory, rendered end to end against the real go.mod, the real
-// consumer-action YAML, and canned upstream responses for the two
+// consumer-action YAML, and canned upstream responses for the four
 // landed source checks, produces the report header and exits nil —
 // whatever the classifications (AC-5.3's exit-0 side). The canned
-// responses serve the pinned bytes at both refs, so both checks
-// report current against the real committed assets.
+// sources classify openshift/api, kind, and platform-objects current
+// against the real pinned bytes; OLM classifies drifted (its synthetic
+// canned assets cannot hash to the production reviewed digests), which
+// pins the other half of the exit-0 contract: a drifted entry still
+// completes the report.
 func TestRunProducesACompleteReport(t *testing.T) {
 	var b strings.Builder
-	if err := run(context.Background(), &b, nil, realRepoFiles(), currentSourcesTransport(t)); err != nil {
+	if err := run(context.Background(), &b, nil, realRepoFiles(), cannedSourcesTransport(t)); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	got := b.String()
@@ -48,15 +51,23 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing the consumer-action pin line prefix %q", want)
 		}
 	}
-	// The two landed checks ran and classified against the canned
-	// current sources: not the not-run placeholder, not unknown.
+	// The four landed checks ran and classified against the canned
+	// sources: not the not-run placeholder, not unknown.
 	for _, name := range []string{
 		"openshift/api CRDs (18 consumed manifests)",
+		"kind node image and kind library",
+		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 	} {
 		if !strings.Contains(got, name+"\n  pinned:") {
 			t.Errorf("the report is missing the entry %q", name)
 		}
+	}
+	if !strings.Contains(got, "status:    current — the kind ") {
+		t.Error("the report does not carry the kind entry's current classification")
+	}
+	if !strings.Contains(got, "status:    drifted\n") {
+		t.Error("the report does not carry the OLM entry's drifted classification")
 	}
 }
 
@@ -125,7 +136,7 @@ func TestRunReadsTheFixtureFiles(t *testing.T) {
 		delete:   "testdata/delete.action.yml",
 		selfTest: "testdata/self-test.yaml",
 	}
-	if err := run(context.Background(), &b, nil, files, currentSourcesTransport(t)); err != nil {
+	if err := run(context.Background(), &b, nil, files, cannedSourcesTransport(t)); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	got := b.String()

@@ -6,8 +6,10 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 )
@@ -70,6 +74,23 @@ func platformTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, platformObjectsHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
+}
+
+// kindTestClient builds the kind checker's client the same way,
+// returning its recorded sleeper for the outage tests.
+func kindTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
+	c := newBoundedClient(tr, kindHosts...)
+	sleeper := &recordedSleeper{}
+	c.sleep = sleeper.sleep
+	return c, sleeper
+}
+
+// olmTestClient builds the OLM checker's client the same way.
+func olmTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
+	c := newBoundedClient(tr, olmHosts...)
+	sleeper := &recordedSleeper{}
+	c.sleep = sleeper.sleep
+	return c, sleeper
 }
 
 // graphFor renders a stable-channel graph whose newest node is the
@@ -325,14 +346,211 @@ func pinnedSCCFixtures(t *testing.T) map[string][]byte {
 	}
 }
 
-// currentSourcesTransport serves canned sources under which both
-// landed checks report current against the real committed assets: the
-// tracked channel's newest payload ships the pinned module's
-// openshift/api commit, and the platform-objects upstreams serve the
-// recorded fixture bytes at both refs.
-func currentSourcesTransport(t *testing.T) *fakeTransport {
+// githubReleaseJSON renders one GitHub releases-API payload with the
+// given tag and notes body — the subset the checkers read, marshalled
+// through the same struct they unmarshal with.
+func githubReleaseJSON(tag, body string) string {
+	b, err := json.Marshal(githubRelease{TagName: tag, Body: body})
+	if err != nil {
+		panic(err) // cannot happen: the struct is two strings
+	}
+	return string(b)
+}
+
+// kindNotes renders kind release notes whose pre-built list carries
+// the given image references, in the shape the real notes use: a
+// "default node image" line and one bullet per Kubernetes version,
+// each naming the digest-pinned image ref in backticks.
+func kindNotes(images ...string) string {
+	var b strings.Builder
+	b.WriteString("This release contains bug fixes and defaults to Kubernetes 1.36.4.\n\n")
+	if len(images) > 0 {
+		b.WriteString("The default node image is now `" + images[0] + "`.\n\n")
+	}
+	b.WriteString("Images pre-built for this release:\n\n")
+	for _, image := range images {
+		tag, _, _ := strings.Cut(strings.TrimPrefix(image, "kindest/node:"), "@")
+		fmt.Fprintf(&b, "* %s: `%s`\n", tag, image)
+	}
+	return b.String()
+}
+
+// kindFiles serves the kind checker's two sources: the given notes as
+// the library release's payload, and the given latest tag.
+func kindFiles(notes, latestTag, library string) map[string]fakeResponse {
+	return map[string]fakeResponse{
+		kindReleasesAPI + "/tags/" + library: {status: 200, body: githubReleaseJSON(library, notes)},
+		kindReleasesAPI + "/latest":          {status: 200, body: githubReleaseJSON(latestTag, "")},
+	}
+}
+
+// kindCurrentNotes lists the real pinned node image (read from
+// config.DefaultKindNodeImage, its enforcing location) twice — the
+// default-image line and a list bullet, the two places the real notes
+// name an image — alongside a fabricated other-version image, so the
+// parser must find the pinned line among others and agree with its
+// second mention.
+func kindCurrentNotes() string {
+	decoy := "kindest/node:v0.0.1-decoy@sha256:" + strings.Repeat("a", 64)
+	return kindNotes(config.DefaultKindNodeImage, decoy, config.DefaultKindNodeImage)
+}
+
+// realKindLibrary reads the real go.mod's sigs.k8s.io/kind
+// requirement — the library version the run-level inventory binds and
+// the canned kind sources must serve the release for.
+func realKindLibrary(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatalf("reading the real go.mod: %v", err)
+	}
+	library, err := kindLibraryVersion(string(b))
+	if err != nil {
+		t.Fatalf("reading the kind library pin from the real go.mod: %v", err)
+	}
+	return library
+}
+
+// olmAssetURL builds the release-asset download URL for one file of
+// an OLM release — the same URL the olm layer fetches.
+func olmAssetURL(version, file string) string {
+	return olmAssetBase + "/" + version + "/" + file
+}
+
+// olmAssetCDNURL is the signed CDN location a GitHub release-asset
+// download redirects to. The signed marker value doubles as a leak
+// probe: nothing in any diagnostic may name it.
+func olmAssetCDNURL(file string) string {
+	return "https://release-assets.githubusercontent.com/github-production-release-asset/fixture/" + file + "?sig=SIGNED-QUERY-VALUE"
+}
+
+// olmAssetFiles serves one release asset the way GitHub does: a 302
+// from the release URL to the asset CDN (signed query values in the
+// Location), then the bytes from the CDN.
+func olmAssetFiles(version, file, body string) map[string]fakeResponse {
+	cdn := olmAssetCDNURL(file)
+	return map[string]fakeResponse{
+		olmAssetURL(version, file): {status: 302, header: http.Header{"Location": {cdn}}},
+		cdn:                        {status: 200, body: body},
+	}
+}
+
+// testOLMCrdsBody and testOLMOlmBody are synthetic release-asset
+// bodies — any bytes work, because the asset comparison runs against
+// the digest table the test builds.
+const (
+	testOLMCrdsBody = "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\n"
+	testOLMOlmBody  = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
+)
+
+// olmReleaseGoMod renders a minimal go.mod naming the given
+// operator-registry version — the configmap registry version signal's
+// upstream side.
+func olmReleaseGoMod(registryVersion string) string {
+	return fmt.Sprintf("module github.com/operator-framework/operator-lifecycle-manager\n\ngo 1.26.3\n\nrequire (\n\t%s %s\n)\n", olmOperatorRegistryModule, registryVersion)
+}
+
+// pinnedConfigmapRegistry splits olm.DefaultConfigmapRegistryImage,
+// failing the test on a malformed pin.
+func pinnedConfigmapRegistry(t *testing.T) (name, tag, digest string) {
+	t.Helper()
+	name, tag, digest, err := splitPinnedImage(olm.DefaultConfigmapRegistryImage)
+	if err != nil {
+		t.Fatalf("the pinned configmap registry image does not parse: %v", err)
+	}
+	return name, tag, digest
+}
+
+// recordedConfigmapRegistryManifest reads the manifest quay.io serves
+// for the pinned configmap registry image's tag — recorded from the
+// live registry as testdata/configmap-registry-manifest.json (1.6 KB;
+// re-record together with a pin bump). The unit suite does not embed
+// the OLM release's manifest assets — the olm package's own doctrine,
+// and crds.yaml alone is 1.2 MB — but this one small recorded object
+// is what makes the registry digest read's current path classifiable:
+// its bytes hash to the pinned digest, which the loader asserts, so
+// the fixture and the pin cannot silently drift apart.
+func recordedConfigmapRegistryManifest(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "configmap-registry-manifest.json"))
+	if err != nil {
+		t.Fatalf("reading the recorded configmap registry manifest: %v", err)
+	}
+	_, tag, digest := pinnedConfigmapRegistry(t)
+	if got := sha256Hex(string(b)); got != digest {
+		t.Fatalf("the recorded manifest for tag %s hashes to sha256:%s, not the pinned sha256:%s — re-record the fixture together with the pin bump", tag, got, digest)
+	}
+	return string(b)
+}
+
+// olmCurrentFiles serves every source the OLM check consults, with
+// every pin-side value read from the enforcing constants: the two
+// release assets (synthetic bodies — the current path compares them
+// against a caller-built digest table), the latest-release payload
+// naming the pinned version, the release's go.mod naming the
+// operator-registry version the pinned image carries, and the
+// recorded quay.io manifest for the pinned tag. A mutation function
+// sees every served file's URL, so a test can flip exactly one
+// source.
+func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fakeResponse) map[string]fakeResponse {
+	t.Helper()
+	files := map[string]fakeResponse{}
+	for file, body := range map[string]string{olmCrdsFile: testOLMCrdsBody, olmOlmFile: testOLMOlmBody} {
+		for u, resp := range olmAssetFiles(olm.DefaultVersion, file, body) {
+			files[u] = resp
+		}
+	}
+	name, tag, _ := pinnedConfigmapRegistry(t)
+	manifestURL, err := registryManifestURL(name, tag)
+	if err != nil {
+		t.Fatalf("building the pinned configmap registry manifest URL: %v", err)
+	}
+	files[olmReleasesAPI+"/latest"] = fakeResponse{status: 200, body: githubReleaseJSON(olm.DefaultVersion, "")}
+	files[olmRawBase+"/"+olm.DefaultVersion+"/go.mod"] = fakeResponse{status: 200, body: olmReleaseGoMod(tag)}
+	files[manifestURL] = fakeResponse{status: 200, body: recordedConfigmapRegistryManifest(t)}
+	if mutate != nil {
+		for u, resp := range files {
+			files[u] = mutate(u, resp)
+		}
+	}
+	return files
+}
+
+// cannedSourcesTransport serves canned sources under which every
+// landed check completes a real comparison against the real pins:
+// openshift/api, platform-objects, and kind classify current (the
+// tracked channel's newest payload ships the pinned module's commit;
+// the platform-objects upstreams serve the recorded fixture bytes at
+// both refs; the kind release's notes list the pinned node image at
+// its pinned digest, and the pinned release is the latest). OLM
+// classifies drifted: its two canned asset bodies are synthetic and
+// cannot hash to the production reviewed digests — the unit suite
+// does not embed the real release assets (the olm package's own
+// doctrine; the current path is covered per-checker against a
+// caller-built table) — so the run-level tests also pin the contract
+// that a drifted entry still completes the report, exit 0.
+func cannedSourcesTransport(t *testing.T) *fakeTransport {
 	return &fakeTransport{
 		queues: cincinnatiQueues(openshiftapicrds.ModuleCommit),
-		files:  platformUpstreamFiles(t, nil),
+		files: mergeFiles(
+			platformUpstreamFiles(t, nil),
+			kindFiles(kindCurrentNotes(), realKindLibrary(t), realKindLibrary(t)),
+			olmCurrentFiles(t, nil),
+		),
 	}
+}
+
+// mergeFiles merges response maps for cannedSourcesTransport; a
+// repeated URL is a fixture bug and fails loudly.
+func mergeFiles(maps ...map[string]fakeResponse) map[string]fakeResponse {
+	out := map[string]fakeResponse{}
+	for _, m := range maps {
+		for u, resp := range m {
+			if _, clash := out[u]; clash {
+				panic("canned fixture serves two responses for " + u)
+			}
+			out[u] = resp
+		}
+	}
+	return out
 }

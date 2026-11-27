@@ -1109,7 +1109,7 @@ Contract decisions:
     upstream bytes (integrity), and the pinned commits' bytes vs
     upstream HEAD (staleness); drift only when managed content
     actually differs.
-  - [ ] 3. **Release-metadata sources.** The kind node image from the
+  - [x] 3. **Release-metadata sources.** The kind node image from the
     compatible kubernetes-sigs/kind release's notes (never Docker
     Hub's newest tag), the kind library tracked alongside; two drift
     kinds: the pinned tag resolving to a different digest, and a newer

@@ -76,7 +76,11 @@ type checkFunc func(ctx context.Context, c *boundedClient) (result, error)
 // checker it belongs to. The driver builds the bounded client over
 // the injected transport and the entry's allowlist, so the inventory
 // wires plain checker functions — no per-source forwarding closures —
-// and a checker's allowlist never widens another's.
+// and a checker's allowlist never widens another's. The one
+// exception: a checker whose pin lives in a file run() reads (the
+// kind library version, from go.mod) binds that one pin value when
+// the inventory is built — the client is still the driver's, and the
+// binding is a pin value, never a transport or an allowlist.
 type sourceCheck struct {
 	check checkFunc
 	hosts []string
@@ -85,7 +89,7 @@ type sourceCheck struct {
 // entry is one pinned external input with its outcome. An entry whose
 // source checker has landed carries it in check, and the driver's
 // result replaces the placeholder outcome; entries whose checker has
-// not landed (increments 3–4 of this roadmap item) carry the
+// not landed (increment 4 of this roadmap item) carry the
 // pending-checker note instead, and excluded entries carry the
 // recorded reason.
 type entry struct {
@@ -139,9 +143,15 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			},
 			enforcing: "config/defaults.go (DefaultKindNodeImage) and go.mod (sigs.k8s.io/kind)",
 			bump:      "edit DefaultKindNodeImage and the go.mod sigs.k8s.io/kind requirement, then make test and the integration suite — a node-image bump means new clusters (delete and re-create)",
+			check: &sourceCheck{
+				check: func(ctx context.Context, c *boundedClient) (result, error) {
+					return checkKind(ctx, c, kindLibrary)
+				},
+				hosts: kindHosts,
+			},
 			outcome: result{
 				state:  stateUnknown,
-				reason: "the kind release-notes source checker lands with increment 3 of this roadmap item",
+				reason: "the source check has not run",
 			},
 		},
 		{
@@ -152,9 +162,10 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			},
 			enforcing: "internal/layers/olm/olm.go (DefaultVersion, reviewedReleaseDigests, DefaultConfigmapRegistryImage)",
 			bump:      "bump DefaultVersion, then review the new release's crds.yaml and olm.yaml assets and record their digests in the reviewedReleaseDigests table — the table verifies the fetched bytes, so leaving the old digests fails the bump; keep DefaultConfigmapRegistryImage tied to that release (the release's go.mod names the operator-registry version; the digest is that tag's manifest on quay.io), then make test and the integration suite (an overridden version has no reviewed digest)",
+			check:     &sourceCheck{check: checkOLM, hosts: olmHosts},
 			outcome: result{
 				state:  stateUnknown,
-				reason: "the OLM release source checker lands with increment 3 of this roadmap item",
+				reason: "the source check has not run",
 			},
 		},
 		{
