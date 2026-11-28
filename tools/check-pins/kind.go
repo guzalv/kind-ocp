@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/guzalv/kind-ocp/config"
@@ -34,17 +33,26 @@ import (
 // The transport is the GitHub releases API (JSON), not the Atom feed:
 // the API exposes the release body as data, and the bounded client
 // already implements GitHub's rate-limit conventions (403/429 with
-// Retry-After or the X-RateLimit pair). The newest-release
-// determination uses the latest-release endpoint — the most recent
-// non-draft, non-prerelease release, exactly "the newest stable
-// release" — and compares semantically, so a patch of an older line
-// published late (the endpoint orders by publication) never reads as
-// newer than the pin.
+// Retry-After or the X-RateLimit pair). The notes are read for exact
+// image-reference tokens (see nodeImageDigestFromNotes), and the
+// newest-release determination walks the release listing (see
+// newestStableRelease).
 const (
 	// kindReleasesAPI is the GitHub releases API base for
 	// kubernetes-sigs/kind: /tags/<tag> serves one release's metadata
-	// (the notes are its body), /latest serves the newest stable one.
+	// (the notes are its body), and the listing serves every release
+	// for the newest-release determination.
 	kindReleasesAPI = "https://api.github.com/repos/kubernetes-sigs/kind/releases"
+
+	// releasesPerPage and maxListingPages bound the release-listing
+	// walk behind the newest-release determination. 100 is the API's
+	// per-page maximum; the consulted repos carry 39 and 47 releases
+	// today, so five pages (500 releases) is an order of magnitude of
+	// headroom while staying bounded. A listing still full at the
+	// bound cannot prove a semantic maximum, so the check reports
+	// unknown rather than comparing against a truncated record.
+	releasesPerPage = 100
+	maxListingPages = 5
 )
 
 // kindHosts lists exactly the hosts the kind check consults: the
@@ -63,8 +71,14 @@ var kindHosts = []string{"api.github.com"}
 // DefaultKindNodeImage — which fail the run before any request is
 // issued; every upstream problem is an unknown result.
 func checkKind(ctx context.Context, c *boundedClient, library string) (result, error) {
-	if err := kindReleaseTag(library); err != nil {
-		return result{}, err
+	// The library pin is parsed exactly once and its refusal is
+	// structural: a requirement that is not a plain vX.Y.Z release tag
+	// (a pseudo-version or a pre-release) cannot name the compatible
+	// release, and the release-notes source consults releases by tag,
+	// so the run fails before any request exists to issue.
+	pinnedVersion, ok := releaseTagVersion(library)
+	if !ok {
+		return result{}, fmt.Errorf("the go.mod sigs.k8s.io/kind requirement %q is not a plain vX.Y.Z release tag: the release-notes source consults releases by tag, and a pseudo-version or pre-release pin cannot name the compatible release", library)
 	}
 	name, tag, pinnedDigest, err := splitPinnedImage(config.DefaultKindNodeImage)
 	if err != nil {
@@ -76,11 +90,11 @@ func checkKind(ctx context.Context, c *boundedClient, library string) (result, e
 		return unknownResult("the kind %s release fetch failed: %v", library, err), nil
 	}
 	if release.TagName != library {
-		return unknownResult("the release served for tag %s carries tag_name %q, not the tag it was asked for: not the reviewed source's shape", library, release.TagName), nil
+		return unknownResult("the release served for the kind %s tag carries a different tag_name: not the reviewed source's shape", library), nil
 	}
 	notesDigest, err := nodeImageDigestFromNotes(release.Body, name, tag)
 	if err != nil {
-		return unknownResult("the kind %s release's notes: %v", library, err), nil
+		return unknownResult("the kind %s release's notes %v", library, err), nil
 	}
 
 	var details []driftDetail
@@ -91,54 +105,50 @@ func checkKind(ctx context.Context, c *boundedClient, library string) (result, e
 		})
 	}
 
-	latest, err := fetchGitHubRelease(ctx, c, kindReleasesAPI+"/latest")
+	newest, newestVersion, err := newestStableRelease(ctx, c, kindReleasesAPI)
 	if err != nil {
-		return unknownResult("the newest-kind-release fetch failed: %v", err), nil
+		return unknownResult("the newest-kind-release determination failed: %v", err), nil
 	}
-	latestVersion, ok := releaseTagVersion(latest.TagName)
-	if !ok {
-		return unknownResult("GitHub's latest-release endpoint names %q for kind, not a vX.Y.Z release tag", latest.TagName), nil
-	}
-	pinnedVersion, _ := releaseTagVersion(library)
-	if newerRelease(latestVersion, pinnedVersion) {
+	if newerRelease(newestVersion, pinnedVersion) {
 		details = append(details, driftDetail{
 			kind: driftNewerRelease,
-			text: fmt.Sprintf("kind %s is the newest release; the pin is the kind %s release's image", latest.TagName, library),
+			text: fmt.Sprintf("kind %s is the newest stable release; the pin is the kind %s release's image", newest, library),
 		})
 	}
 
 	if len(details) == 0 {
 		return result{
 			state: stateCurrent,
-			reason: fmt.Sprintf("the kind %s release's notes list %s:%s at the pinned digest, and no kind release newer than %s exists (the latest-release endpoint names %s)",
-				library, name, tag, library, latest.TagName),
+			reason: fmt.Sprintf("the kind %s release's notes list %s:%s at the pinned digest, and no kind release newer than %s exists (the listing's newest stable release is %s)",
+				library, name, tag, library, newest),
 		}, nil
 	}
 	return result{state: stateDrifted, details: details}, nil
 }
 
-// kindReleaseTag validates that the go.mod kind library requirement is
-// a plain vX.Y.Z release tag — the shape the releases API addresses
-// releases by. A pseudo-version or pre-release requirement cannot name
-// the compatible release, so the refusal is structural and fires
-// before any request exists to issue.
-func kindReleaseTag(library string) error {
-	if _, ok := releaseTagVersion(library); !ok {
-		return fmt.Errorf("the go.mod sigs.k8s.io/kind requirement %q is not a plain vX.Y.Z release tag: the release-notes source consults releases by tag, and a pseudo-version or pre-release pin cannot name the compatible release", library)
-	}
-	return nil
+// githubRelease is the subset of a GitHub releases-API payload the
+// checkers read: the release's tag, its body (the notes), and the two
+// flags that keep a listing entry out of the newest-stable-release
+// determination.
+type githubRelease struct {
+	TagName    string `json:"tag_name"`
+	Body       string `json:"body"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
 }
 
-// githubRelease is the subset of a GitHub releases-API payload the
-// checkers read: the release's tag and its body — the notes.
-type githubRelease struct {
-	TagName string `json:"tag_name"`
-	Body    string `json:"body"`
+// releasesListingURL builds one release-listing page's URL — the
+// walker's and the tests' one spelling of it, so a fixture can never
+// drift from the walk.
+func releasesListingURL(apiBase string, page int) string {
+	return fmt.Sprintf("%s?per_page=%d&page=%d", apiBase, releasesPerPage, page)
 }
 
 // fetchGitHubRelease fetches one releases-API payload and reduces it
 // to the subset above. A payload that does not parse as JSON is an
-// error the caller classifies as an unknown result, never drift.
+// error with a fixed reason — never the parser's own diagnostic,
+// which quotes the offending upstream bytes — that the caller
+// classifies as an unknown result, never drift.
 func fetchGitHubRelease(ctx context.Context, c *boundedClient, url string) (githubRelease, error) {
 	body, err := c.get(ctx, url)
 	if err != nil {
@@ -146,47 +156,108 @@ func fetchGitHubRelease(ctx context.Context, c *boundedClient, url string) (gith
 	}
 	var release githubRelease
 	if err := json.Unmarshal(body, &release); err != nil {
-		return githubRelease{}, fmt.Errorf("the release payload does not parse as JSON: %v", err)
+		return githubRelease{}, fmt.Errorf("the release payload does not parse as JSON")
 	}
 	return release, nil
 }
 
-// notesImagePattern builds the pattern that finds one image reference
-// in release notes: the exact name:tag (quoted — the tag is
-// pin-derived text), then @sha256: and the hex digest. The hex run is
-// unbounded in the pattern and validated to be exactly 64 characters
-// afterwards, so a longer run cannot pass as a digest by matching its
-// first 64 characters.
+// newestStableRelease walks a repository's release listing over the
+// releases API and returns the tag and parsed version of the
+// semantically newest stable release: the highest vX.Y.Z among the
+// non-draft, non-prerelease releases. The listing — not the
+// latest-release endpoint — is the record: that endpoint names
+// whatever GitHub's publication order puts first (maintainers can
+// even deselect it with make_latest), so it proves nothing about the
+// semantic maximum, while the complete listing does. The walk is
+// complete by construction: it stops only on a partial page (the
+// listing's own end — the API serves an empty page past it), and a
+// listing still full at the page bound is an error, because a
+// truncated listing cannot prove a maximum. Drafts, prereleases, and
+// tags that are not plain vX.Y.Z release tags are skipped — the same
+// discipline the Cincinnati checker applies to non-GA channel nodes —
+// and a listing with no stable release at all is an error too. Every
+// error carries a fixed reason: no upstream tag string is echoed.
+func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) (string, [3]int, error) {
+	var newestTag string
+	var newest [3]int
+	found := false
+	for page := 1; page <= maxListingPages; page++ {
+		body, err := c.get(ctx, releasesListingURL(apiBase, page))
+		if err != nil {
+			return "", [3]int{}, fmt.Errorf("fetching the release listing: %w", err)
+		}
+		var listing []githubRelease
+		if err := json.Unmarshal(body, &listing); err != nil {
+			return "", [3]int{}, fmt.Errorf("the release listing does not parse as JSON")
+		}
+		for _, release := range listing {
+			if release.Draft || release.Prerelease {
+				continue
+			}
+			version, ok := releaseTagVersion(release.TagName)
+			if !ok {
+				continue
+			}
+			if !found || newerRelease(version, newest) {
+				newest, newestTag, found = version, release.TagName, true
+			}
+		}
+		if len(listing) < releasesPerPage {
+			if !found {
+				return "", [3]int{}, fmt.Errorf("the release listing carries no stable vX.Y.Z release")
+			}
+			return newestTag, newest, nil
+		}
+	}
+	return "", [3]int{}, fmt.Errorf("the release listing is longer than %d pages of %d releases: a truncated listing cannot prove the newest stable release", maxListingPages, releasesPerPage)
+}
+
+// refTokenChars is the character class that can continue an image
+// reference token: registry hosts and ports, repository paths, tags,
+// digest algorithms, and hex digests — plus the separators between
+// them. A reference delimited on both sides by characters outside
+// this class is a complete token, not a fragment of a longer one.
+const refTokenChars = `A-Za-z0-9._/:@-`
+
+// notesImagePattern builds the pattern that finds one complete image
+// reference token in release notes: the exact name:tag (quoted — the
+// tag is pin-derived text), then @sha256: and exactly 64 lowercase
+// hex characters, delimited on both sides by a character that cannot
+// continue an image reference. The delimiters are what make the match
+// a token read rather than a substring scrape: a reference nested in
+// a different registry's name (…/kindest/node:v1.36.4@…) is preceded
+// by a token character and never matches, and a digest run that does
+// not end at exactly 64 hex characters (a 65th hex digit, or any
+// letter glued to the 64th) is followed by a token character and
+// never matches either.
 func notesImagePattern(name, tag string) *regexp.Regexp {
-	return regexp.MustCompile(regexp.QuoteMeta(name+":"+tag) + `@sha256:([0-9a-f]+)`)
+	leading := `(?:\A|[^` + refTokenChars + `])`
+	trailing := `(?:\z|[^` + refTokenChars + `])`
+	return regexp.MustCompile(leading + regexp.QuoteMeta(name+":"+tag) + `@sha256:([0-9a-f]{64})` + trailing)
 }
 
 // nodeImageDigestFromNotes reads the digest a kind release's notes
-// carry for one node image tag. The notes list every pre-built image
-// of the release and may name the default image a second time, so the
-// tag can appear more than once — but every occurrence must agree and
-// every digest must be a full sha256: a tag the notes do not list, a
-// digest that is not 64 hex characters, or conflicting occurrences
-// are all shapes the checker refuses to guess from.
+// carry for one node image tag. The notes record every pre-built
+// image of the release as an exact digest-pinned reference token and
+// may name the default image a second time, so the tag can appear
+// more than once — but every occurrence must agree. The first valid
+// token's digest is the record, and the first disagreement with it
+// refuses: a tag the notes do not carry as a complete token, or
+// occurrences that disagree, are shapes the checker refuses to guess
+// from. The 64-hex length is enforced by the pattern itself, so every
+// match's capture is a full sha256 by construction.
 func nodeImageDigestFromNotes(notes, name, tag string) (string, error) {
 	matches := notesImagePattern(name, tag).FindAllStringSubmatch(notes, -1)
 	if len(matches) == 0 {
-		return "", fmt.Errorf("carry no digest for %s:%s — the release lists only the images it built, so the node image pin and the kind library pin may be out of sync", name, tag)
+		return "", fmt.Errorf("carry no image-reference token for %s:%s — the release lists only the images it built, so the node image pin and the kind library pin may be out of sync", name, tag)
 	}
-	var seen []string
-	for _, match := range matches {
-		digest := match[1]
-		if !digestHex.MatchString(digest) {
-			return "", fmt.Errorf("carry a malformed digest for %s:%s (%d hex characters, not 64)", name, tag, len(digest))
-		}
-		if !slices.Contains(seen, digest) {
-			seen = append(seen, digest)
+	digest := matches[0][1]
+	for _, match := range matches[1:] {
+		if match[1] != digest {
+			return "", fmt.Errorf("carry conflicting digests for %s:%s — the release's own record disagrees with itself", name, tag)
 		}
 	}
-	if len(seen) > 1 {
-		return "", fmt.Errorf("carry conflicting digests for %s:%s (%d distinct values)", name, tag, len(seen))
-	}
-	return seen[0], nil
+	return digest, nil
 }
 
 // releaseTagVersion parses a vX.Y.Z release tag into a comparable
@@ -215,8 +286,8 @@ var pinnedTagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
 // reference is a broken repo-side pin, so callers fail the run on the
 // refusal before any request is issued. The name's shape is not
 // validated here: the kind checker only searches notes text with it,
-// and the OLM checker's registry URL builder applies its own host
-// rule.
+// and the OLM checker's registry URL builder applies its own
+// quay.io rule.
 func splitPinnedImage(ref string) (name, tag, digest string, err error) {
 	left, digestPart, found := strings.Cut(ref, "@")
 	if !found {

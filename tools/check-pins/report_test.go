@@ -42,6 +42,7 @@ func TestReportRendering(t *testing.T) {
 				details: []driftDetail{
 					{kind: driftSameTagDigest, text: "the pinned tag now resolves to sha256:aa…"},
 					{kind: driftNewerRelease, text: "upstream v2.0.0 exists"},
+					{kind: driftVersionMismatch, text: "the release names v1.74.0, the pinned image tag is v1.73.0"},
 				},
 			},
 		},
@@ -79,8 +80,9 @@ func TestReportRendering(t *testing.T) {
 	want := `kind-ocp pins staleness report — 2026-11-27T17:00:00Z
 
 Weekly, advisory, check-only. Drift means an upstream moved, not that
-anything broke — every digest-pinned input keeps working as pinned.
-Bumps are human-merged; this tool edits nothing.
+anything was updated. Bumps are human-merged; this tool edits nothing.
+A same-tag digest change is also an integrity signal: the enforcing
+code refuses bytes that no longer match a reviewed digest.
 
 6 entries: 2 current, 2 drifted, 1 unknown, 1 excluded
 
@@ -104,6 +106,7 @@ drifted entry
   status:    drifted
     - same-tag digest change: the pinned tag now resolves to sha256:aa…
     - newer release: upstream v2.0.0 exists
+    - version mismatch: the release names v1.74.0, the pinned image tag is v1.73.0
 
 content-drifted entry
   pinned:    pin

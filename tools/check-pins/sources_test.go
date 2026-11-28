@@ -352,7 +352,33 @@ func pinnedSCCFixtures(t *testing.T) map[string][]byte {
 func githubReleaseJSON(tag, body string) string {
 	b, err := json.Marshal(githubRelease{TagName: tag, Body: body})
 	if err != nil {
-		panic(err) // cannot happen: the struct is two strings
+		panic(err) // cannot happen: the struct is plain strings and bools
+	}
+	return string(b)
+}
+
+// stableRelease, prereleaseTag, and draftRelease build release-listing
+// entries: a draft or a prerelease decoy carries a plain vX.Y.Z tag,
+// so only its flag can keep it out of the newest-stable-release
+// determination — the filtering the fixtures exist to exercise.
+func stableRelease(tag string) githubRelease {
+	return githubRelease{TagName: tag}
+}
+
+func prereleaseTag(tag string) githubRelease {
+	return githubRelease{TagName: tag, Prerelease: true}
+}
+
+func draftRelease(tag string) githubRelease {
+	return githubRelease{TagName: tag, Draft: true}
+}
+
+// releaseListingJSON renders one releases-API listing page over the
+// given releases.
+func releaseListingJSON(releases ...githubRelease) string {
+	b, err := json.Marshal(releases)
+	if err != nil {
+		panic(err) // cannot happen: a slice of plain structs
 	}
 	return string(b)
 }
@@ -375,12 +401,38 @@ func kindNotes(images ...string) string {
 	return b.String()
 }
 
-// kindFiles serves the kind checker's two sources: the given notes as
-// the library release's payload, and the given latest tag.
-func kindFiles(notes, latestTag, library string) map[string]fakeResponse {
-	return map[string]fakeResponse{
+// kindFiles serves the kind checker's sources: the given notes as the
+// library release's payload, and the given release-listing pages (a
+// single partial page is the common shape; a full page must be
+// followed by the next page's files, exactly as the walk requests
+// them — the API serves an empty page past the listing's end).
+func kindFiles(notes, library string, pages ...[]githubRelease) map[string]fakeResponse {
+	files := map[string]fakeResponse{
 		kindReleasesAPI + "/tags/" + library: {status: 200, body: githubReleaseJSON(library, notes)},
-		kindReleasesAPI + "/latest":          {status: 200, body: githubReleaseJSON(latestTag, "")},
+	}
+	for i, page := range pages {
+		files[releasesListingURL(kindReleasesAPI, i+1)] = fakeResponse{status: 200, body: releaseListingJSON(page...)}
+	}
+	return files
+}
+
+// kindCurrentListing is the canned release listing behind the kind
+// current path: the pinned release is the newest stable one; a draft
+// and a prerelease above it must be filtered by their flags; and an
+// older patch published after the pin (the listing orders by creation
+// date) must not read as newer. Every decoy is derived from the pin,
+// so the proof survives a pin bump.
+func kindCurrentListing(pin string) []githubRelease {
+	v, ok := releaseTagVersion(pin)
+	if !ok {
+		panic("test bug: kindCurrentListing needs a plain release tag, got " + pin)
+	}
+	return []githubRelease{
+		draftRelease(fmt.Sprintf("v%d.%d.%d", v[0], v[1]+2, v[2])),
+		prereleaseTag(fmt.Sprintf("v%d.%d.%d", v[0], v[1]+1, v[2])),
+		stableRelease(fmt.Sprintf("v%d.%d.%d", v[0], v[1]-1, v[2]+9)), // a late-published patch of the previous line
+		stableRelease(pin),
+		stableRelease(fmt.Sprintf("v%d.%d.%d", v[0], v[1]-2, v[2])),
 	}
 }
 
@@ -483,15 +535,28 @@ func recordedConfigmapRegistryManifest(t *testing.T) string {
 	return string(b)
 }
 
+// olmCurrentListing is the OLM canned release listing: the pinned
+// release is the newest stable one, with a draft and a prerelease
+// above it that only their flags can keep out of the
+// newest-stable-release determination.
+func olmCurrentListing() []githubRelease {
+	return []githubRelease{
+		draftRelease("v0.48.0"),
+		prereleaseTag("v0.47.0"),
+		stableRelease(olm.DefaultVersion),
+		stableRelease("v0.45.0"),
+	}
+}
+
 // olmCurrentFiles serves every source the OLM check consults, with
 // every pin-side value read from the enforcing constants: the two
 // release assets (synthetic bodies — the current path compares them
-// against a caller-built digest table), the latest-release payload
-// naming the pinned version, the release's go.mod naming the
-// operator-registry version the pinned image carries, and the
-// recorded quay.io manifest for the pinned tag. A mutation function
-// sees every served file's URL, so a test can flip exactly one
-// source.
+// against a caller-built digest table), the release listing naming
+// the pinned version as the newest stable release, the release's
+// go.mod naming the operator-registry version the pinned image
+// carries, and the recorded quay.io manifest for the pinned tag. A
+// mutation function sees every served file's URL, so a test can flip
+// exactly one source.
 func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fakeResponse) map[string]fakeResponse {
 	t.Helper()
 	files := map[string]fakeResponse{}
@@ -505,7 +570,7 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 	if err != nil {
 		t.Fatalf("building the pinned configmap registry manifest URL: %v", err)
 	}
-	files[olmReleasesAPI+"/latest"] = fakeResponse{status: 200, body: githubReleaseJSON(olm.DefaultVersion, "")}
+	files[releasesListingURL(olmReleasesAPI, 1)] = fakeResponse{status: 200, body: releaseListingJSON(olmCurrentListing()...)}
 	files[olmRawBase+"/"+olm.DefaultVersion+"/go.mod"] = fakeResponse{status: 200, body: olmReleaseGoMod(tag)}
 	files[manifestURL] = fakeResponse{status: 200, body: recordedConfigmapRegistryManifest(t)}
 	if mutate != nil {
@@ -522,19 +587,19 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 // tracked channel's newest payload ships the pinned module's commit;
 // the platform-objects upstreams serve the recorded fixture bytes at
 // both refs; the kind release's notes list the pinned node image at
-// its pinned digest, and the pinned release is the latest). OLM
-// classifies drifted: its two canned asset bodies are synthetic and
-// cannot hash to the production reviewed digests — the unit suite
-// does not embed the real release assets (the olm package's own
-// doctrine; the current path is covered per-checker against a
-// caller-built table) — so the run-level tests also pin the contract
-// that a drifted entry still completes the report, exit 0.
+// its pinned digest, and the listing's newest stable release is the
+// pin). OLM classifies drifted: its two canned asset bodies are
+// synthetic and cannot hash to the production reviewed digests — the
+// unit suite does not embed the real release assets (the olm
+// package's own doctrine; the current path is covered per-checker
+// against a caller-built table) — so the run-level tests also pin the
+// contract that a drifted entry still completes the report, exit 0.
 func cannedSourcesTransport(t *testing.T) *fakeTransport {
 	return &fakeTransport{
 		queues: cincinnatiQueues(openshiftapicrds.ModuleCommit),
 		files: mergeFiles(
 			platformUpstreamFiles(t, nil),
-			kindFiles(kindCurrentNotes(), realKindLibrary(t), realKindLibrary(t)),
+			kindFiles(kindCurrentNotes(), realKindLibrary(t), kindCurrentListing(realKindLibrary(t))),
 			olmCurrentFiles(t, nil),
 		),
 	}

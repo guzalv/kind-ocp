@@ -44,6 +44,11 @@ const (
 	// driftContent: the consumed upstream content itself changed (the
 	// openshift/api CRDs, the platform-objects managed content).
 	driftContent driftKind = "content change"
+	// driftVersionMismatch: the pinned image's version no longer
+	// matches the version its own release names (the configmap
+	// registry image untied from the OLM release's go.mod) — which
+	// pin moved is not implied, so it is not a newer release.
+	driftVersionMismatch driftKind = "version mismatch"
 )
 
 // driftDetail is one drift line: its kind and its specifics.

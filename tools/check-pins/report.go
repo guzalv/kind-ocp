@@ -22,8 +22,9 @@ func render(w io.Writer, generated time.Time, entries []entry) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "kind-ocp pins staleness report — %s\n\n", generated.Format(time.RFC3339))
 	b.WriteString("Weekly, advisory, check-only. Drift means an upstream moved, not that\n")
-	b.WriteString("anything broke — every digest-pinned input keeps working as pinned.\n")
-	b.WriteString("Bumps are human-merged; this tool edits nothing.\n\n")
+	b.WriteString("anything was updated. Bumps are human-merged; this tool edits nothing.\n")
+	b.WriteString("A same-tag digest change is also an integrity signal: the enforcing\n")
+	b.WriteString("code refuses bytes that no longer match a reviewed digest.\n\n")
 
 	counts := make(map[state]int)
 	for _, e := range entries {

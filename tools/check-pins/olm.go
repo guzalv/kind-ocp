@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -27,15 +28,23 @@ import (
 // names the operator-registry version the release builds against,
 // which is the tag the pinned image must carry — quay.io's tag
 // listings are never consulted (they answer "what is the newest tag",
-// which is not the question). The digest signal is the same-tag rule:
-// the pinned tag's manifest on the registry, read through the same
-// registry API and Accept header the Cincinnati checker's payload
-// read uses, must still hash to the pinned digest.
+// which is not the question), and a go.mod naming anything but a
+// plain vX.Y.Z release tag is a shape change, never a mismatch. The
+// digest signal is the same-tag rule: the pinned tag's manifest on
+// the registry, read through the same registry API and Accept header
+// the Cincinnati checker's payload read uses, must still hash to the
+// pinned digest — and must first prove it is a manifest or manifest
+// index at all, because a registry error page behind a 200 is not the
+// tag's record.
 //
-// The newest OLM release comes from the GitHub latest-release
-// endpoint (the most recent non-draft, non-prerelease release),
-// compared semantically against the pin — the same determination the
-// kind checker makes.
+// The newest OLM release comes from the GitHub release listing — the
+// same determination the kind checker makes: the semantically newest
+// stable release (drafts, prereleases, and non-release tags skipped),
+// compared against the pin, so a date-ordered or maintainer-designated
+// "latest" pointer can never decide the comparison. A version
+// mismatch between the release's go.mod and the pinned image's tag is
+// its own drift kind, distinct from a newer release: the pin being
+// untied from its release says nothing about which one moved.
 const (
 	// olmReleasesAPI is the GitHub releases API base for OLM.
 	olmReleasesAPI = "https://api.github.com/repos/operator-framework/operator-lifecycle-manager/releases"
@@ -61,7 +70,19 @@ const (
 	// the reviewed digest table is keyed by.
 	olmCrdsFile = "crds.yaml"
 	olmOlmFile  = "olm.yaml"
+
+	// configmapRegistryHost is the one registry the configmap
+	// registry image's tag is read from. The URL builder refuses a
+	// pin naming any other host structurally, so the registry read
+	// can never ride the client's wider OLM allowlist to a
+	// non-registry destination.
+	configmapRegistryHost = "quay.io"
 )
+
+// olmReleaseFiles is the pinned release's manifest asset list, in the
+// olm layer's own fetch order — the one list both the table
+// validation and the fetch loop walk.
+var olmReleaseFiles = []string{olmCrdsFile, olmOlmFile}
 
 // olmHosts lists exactly the hosts the OLM check consults: GitHub's
 // release-asset download endpoint and its release-asset CDN (the
@@ -112,43 +133,36 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 	}
 
 	var details []driftDetail
-	// The reviewed digests are looked up before any fetch: a table
+	// The reviewed digests are validated before any fetch: a table
 	// missing one of the release's files is a broken constant, and
 	// the refusal must fail the run before a request is issued —
 	// the olm layer's own fetch fails the same way.
-	reviewed := make(map[string]string, 2)
-	for _, file := range []string{olmCrdsFile, olmOlmFile} {
-		want, ok := digests[file]
-		if !ok {
+	for _, file := range olmReleaseFiles {
+		if _, ok := digests[file]; !ok {
 			return result{}, fmt.Errorf("the reviewed digest table records no digest for OLM %s's %s — the release layout changed, and the olm layer's own fetch fails the same way", olm.DefaultVersion, file)
 		}
-		reviewed[file] = want
 	}
-	for _, file := range []string{olmCrdsFile, olmOlmFile} {
+	for _, file := range olmReleaseFiles {
 		body, err := c.get(ctx, olmAssetBase+"/"+olm.DefaultVersion+"/"+file)
 		if err != nil {
 			return unknownResult("fetching OLM %s's %s: %v", olm.DefaultVersion, file, err), nil
 		}
-		if got := sha256HexOf(body); got != reviewed[file] {
+		if got := sha256HexOf(body); got != digests[file] {
 			details = append(details, driftDetail{
 				kind: driftSameTagDigest,
-				text: fmt.Sprintf("OLM %s's %s does not match its reviewed digest: got sha256:%s, want sha256:%s — the release's bytes are not what was reviewed", olm.DefaultVersion, file, got, reviewed[file]),
+				text: fmt.Sprintf("OLM %s's %s does not match its reviewed digest: got sha256:%s, want sha256:%s — the release's bytes are not what was reviewed", olm.DefaultVersion, file, got, digests[file]),
 			})
 		}
 	}
 
-	latest, err := fetchGitHubRelease(ctx, c, olmReleasesAPI+"/latest")
+	newest, newestVersion, err := newestStableRelease(ctx, c, olmReleasesAPI)
 	if err != nil {
-		return unknownResult("the newest-OLM-release fetch failed: %v", err), nil
+		return unknownResult("the newest-OLM-release determination failed: %v", err), nil
 	}
-	latestVersion, ok := releaseTagVersion(latest.TagName)
-	if !ok {
-		return unknownResult("GitHub's latest-release endpoint names %q for OLM, not a vX.Y.Z release tag", latest.TagName), nil
-	}
-	if newerRelease(latestVersion, pinnedVersion) {
+	if newerRelease(newestVersion, pinnedVersion) {
 		details = append(details, driftDetail{
 			kind: driftNewerRelease,
-			text: fmt.Sprintf("OLM %s is the newest release; the pin is %s", latest.TagName, olm.DefaultVersion),
+			text: fmt.Sprintf("OLM %s is the newest stable release; the pin is %s", newest, olm.DefaultVersion),
 		})
 	}
 
@@ -162,7 +176,7 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 	}
 	if named != registryTag {
 		details = append(details, driftDetail{
-			kind: driftNewerRelease,
+			kind: driftVersionMismatch,
 			text: fmt.Sprintf("the pinned OLM release's go.mod names %s %s, but the pinned configmap registry image tag is %s — retie DefaultConfigmapRegistryImage to the release", olmOperatorRegistryModule, named, registryTag),
 		})
 	}
@@ -170,6 +184,9 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 	manifest, err := c.getWith(ctx, manifestURL, manifestAccept)
 	if err != nil {
 		return unknownResult("reading the pinned configmap registry image's tag on the registry: %v", err), nil
+	}
+	if err := validateRegistryManifest(manifest); err != nil {
+		return unknownResult("%v", err), nil
 	}
 	if got := sha256HexOf(manifest); got != registryDigest {
 		details = append(details, driftDetail{
@@ -181,7 +198,7 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 	if len(details) == 0 {
 		return result{
 			state: stateCurrent,
-			reason: fmt.Sprintf("OLM %s is the newest release; its %s and %s match their reviewed digests; its go.mod names %s %s, matching the pinned configmap registry image's tag; and the pinned tag's manifest on the registry still hashes to the pinned digest",
+			reason: fmt.Sprintf("the pinned OLM release %s is the listing's newest stable release; its %s and %s match their reviewed digests; its go.mod names %s %s, matching the pinned configmap registry image's tag; and the pinned tag's manifest on the registry still hashes to the pinned digest",
 				olm.DefaultVersion, olmCrdsFile, olmOlmFile, olmOperatorRegistryModule, named),
 		}, nil
 	}
@@ -192,13 +209,16 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 // one OLM release's go.mod — the configmap registry image's version
 // signal. Only require directives are consulted (f.Require holds
 // requirements alone, so exclude and replace lines naming the module
-// cannot fabricate a signal), and the requirements must agree — zero
-// or several distinct versions is a shape the checker refuses to
-// guess from, never drift.
+// cannot fabricate a signal), the requirements must agree, and the
+// named version must be a plain vX.Y.Z release tag — the shape the
+// pinned image's tag carries, so anything else (a pre-release, a
+// pseudo-version, a v2+ module path change) is a shape change the
+// checker reports as an unknown result, never drift. Every refusal is
+// a fixed reason; no upstream version string is echoed into one.
 func operatorRegistryVersion(gomod []byte) (string, error) {
 	f, err := modfile.Parse("go.mod", gomod, nil)
 	if err != nil {
-		return "", fmt.Errorf("the pinned release's go.mod does not parse: %v", err)
+		return "", fmt.Errorf("the pinned release's go.mod does not parse as a go.mod file")
 	}
 	var versions []string
 	for _, require := range f.Require {
@@ -208,38 +228,71 @@ func operatorRegistryVersion(gomod []byte) (string, error) {
 	}
 	switch len(versions) {
 	case 1:
-		return versions[0], nil
 	case 0:
 		return "", fmt.Errorf("the pinned release's go.mod names no %s requirement — the configmap registry version signal's shape moved", olmOperatorRegistryModule)
 	default:
-		return "", fmt.Errorf("the pinned release's go.mod carries conflicting %s requirements: %s", olmOperatorRegistryModule, strings.Join(versions, ", "))
+		return "", fmt.Errorf("the pinned release's go.mod carries conflicting %s requirements — the configmap registry version signal's shape moved", olmOperatorRegistryModule)
 	}
+	named := versions[0]
+	if _, ok := releaseTagVersion(named); !ok {
+		return "", fmt.Errorf("the pinned release's go.mod names %s at a version that is not a plain vX.Y.Z release tag — the configmap registry version signal's shape moved", olmOperatorRegistryModule)
+	}
+	return named, nil
 }
 
-// registryManifestURL builds the registry API URL that reads one
-// pinned image's tag: https://<host>/v2/<path>/manifests/<tag>. The
-// host comes from the pinned image reference itself (quay.io today),
-// so the pin is read from its enforcing location — and the client's
-// allowlist is the policy: a pin naming an unreviewed registry is
-// refused at fetch time with the fixed unreviewed-host reason, never
-// silently fetched. A name whose first segment is not a registry host
-// (no dot, no port — a docker-hub-implied name like kindest/node) or
-// whose path carries empty, ".", or ".." segments is a broken pin the
-// caller fails the run on.
+// registryManifestShape is the subset of a registry image manifest or
+// manifest index that the shape validation reads: the schema version,
+// the index's manifest list, and the image manifest's config.
+type registryManifestShape struct {
+	SchemaVersion int `json:"schemaVersion"`
+	Manifests     []struct {
+		Digest string `json:"digest"`
+	} `json:"manifests"`
+	Config *struct {
+		Digest string `json:"digest"`
+	} `json:"config"`
+}
+
+// validateRegistryManifest refuses a 200 body that is not a registry
+// image manifest or manifest index — the two shapes the same-tag
+// digest rule is defined on. A registry can answer 200 with an error
+// document or a maintenance page; hashing such a body would report a
+// same-tag digest change that is really an unknown, so the shape is
+// proven before the hash. Every refusal is a fixed reason; no body
+// bytes are echoed into one.
+func validateRegistryManifest(body []byte) error {
+	var shape registryManifestShape
+	if err := json.Unmarshal(body, &shape); err != nil {
+		return fmt.Errorf("the pinned tag's registry body does not parse as JSON")
+	}
+	if shape.SchemaVersion != 2 {
+		return fmt.Errorf("the pinned tag's registry body does not carry schemaVersion 2")
+	}
+	if len(shape.Manifests) == 0 && shape.Config == nil {
+		return fmt.Errorf("the pinned tag's registry body is neither an image manifest nor a manifest index (no image config, no manifest list)")
+	}
+	return nil
+}
+
+// registryManifestURL builds the registry API URL that reads the
+// pinned configmap registry image's tag on quay.io — the one registry
+// the reviewed source policy consults:
+// https://quay.io/v2/<path>/manifests/<tag>. A pin naming any other
+// host is a broken pin the caller fails the run on, so the registry
+// read can never ride the client's wider OLM allowlist to a
+// non-registry destination, and a name whose path carries empty,
+// ".", or ".." segments is refused the same way.
 func registryManifestURL(name, tag string) (string, error) {
 	host, path, ok := strings.Cut(name, "/")
-	if !ok || path == "" {
-		return "", fmt.Errorf("the pinned image %q names no registry host: the registry read cannot address the pinned tag", name)
-	}
-	if !strings.ContainsAny(host, ".:") && host != "localhost" {
-		return "", fmt.Errorf("the pinned image %q names no registry host (first segment %q has no dot or port): the registry read cannot address the pinned tag", name, host)
+	if !ok || host != configmapRegistryHost {
+		return "", fmt.Errorf("the pinned image %q is not on %s: the registry read consults quay.io only, and a pin on another registry is a source-policy change, not a bump", name, configmapRegistryHost)
 	}
 	for _, segment := range strings.Split(path, "/") {
 		if segment == "" || segment == "." || segment == ".." {
 			return "", fmt.Errorf("the pinned image %q carries the path segment %q: the registry read refuses it", name, segment)
 		}
 	}
-	return "https://" + host + "/v2/" + path + "/manifests/" + tag, nil
+	return "https://" + configmapRegistryHost + "/v2/" + path + "/manifests/" + tag, nil
 }
 
 // sha256HexOf returns the hex-encoded SHA-256 of b.

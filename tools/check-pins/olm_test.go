@@ -33,12 +33,13 @@ func checkOLMResult(t *testing.T, tr *fakeTransport, table map[string]string) re
 
 // TestCheckOLMCurrent pins the all-clear: the pinned release's two
 // assets matching the (caller-built) reviewed digests, the pinned
-// release being the newest, the release's go.mod naming the
-// operator-registry version the pinned image carries, and the
-// recorded quay.io manifest for the pinned tag still hashing to the
-// pinned digest — every URL derived from the enforcing constants.
-// The asset downloads go through GitHub's signed release-asset
-// redirect, which is followed to the CDN with no Referer sent.
+// release being the listing's newest stable release, the release's
+// go.mod naming the operator-registry version the pinned image
+// carries, and the recorded quay.io manifest for the pinned tag still
+// hashing to the pinned digest — every URL derived from the enforcing
+// constants. The asset downloads go through GitHub's signed
+// release-asset redirect, which is followed to the CDN with no
+// Referer sent.
 func TestCheckOLMCurrent(t *testing.T) {
 	files := olmCurrentFiles(t, nil)
 	tr := &fakeTransport{files: files}
@@ -47,7 +48,7 @@ func TestCheckOLMCurrent(t *testing.T) {
 		t.Fatalf("state = %v, want current; reason %q, details %+v", res.state, res.reason, res.details)
 	}
 	for _, want := range []string{
-		"OLM " + olm.DefaultVersion + " is the newest release",
+		"the pinned OLM release " + olm.DefaultVersion + " is the listing's newest stable release",
 		"match their reviewed digests",
 		olmOperatorRegistryModule,
 		"matching the pinned configmap registry image's tag",
@@ -58,18 +59,18 @@ func TestCheckOLMCurrent(t *testing.T) {
 		}
 	}
 	// Every source was consulted through its real URL: both release
-	// assets (each a download redirect plus a CDN fetch), the
-	// latest-release endpoint, the release's go.mod, and the registry
-	// manifest for the pinned tag.
+	// assets (each a download redirect plus a CDN fetch), the release
+	// listing, the release's go.mod, and the registry manifest for
+	// the pinned tag.
 	if got := tr.requestCount(); got != 7 {
-		t.Errorf("the check made %d requests, want 7 (two assets through their redirects, latest, go.mod, registry manifest)", got)
+		t.Errorf("the check made %d requests, want 7 (two assets through their redirects, the listing, go.mod, registry manifest)", got)
 	}
 	for _, url := range []string{
 		olmAssetURL(olm.DefaultVersion, olmCrdsFile),
 		olmAssetURL(olm.DefaultVersion, olmOlmFile),
 		olmAssetCDNURL(olmCrdsFile),
 		olmAssetCDNURL(olmOlmFile),
-		olmReleasesAPI + "/latest",
+		releasesListingURL(olmReleasesAPI, 1),
 		olmRawBase + "/" + olm.DefaultVersion + "/go.mod",
 	} {
 		if !tr.requested(url) {
@@ -134,21 +135,30 @@ func TestCheckOLMAssetDigestDrift(t *testing.T) {
 	})
 }
 
+// mutateOLMListing replaces the canned OLM release listing with the
+// given one — the mutation behind every newest-release fixture.
+func mutateOLMListing(listing ...githubRelease) func(url string, resp fakeResponse) fakeResponse {
+	return func(url string, resp fakeResponse) fakeResponse {
+		if url == releasesListingURL(olmReleasesAPI, 1) {
+			return fakeResponse{status: 200, body: releaseListingJSON(listing...)}
+		}
+		return resp
+	}
+}
+
 // TestCheckOLMNewerReleaseDrift pins the newer-release drift: a
 // newest OLM release above the pin is its own drift kind, even though
 // the pinned release's own artifacts all still match.
 func TestCheckOLMNewerReleaseDrift(t *testing.T) {
-	files := olmCurrentFiles(t, func(url string, resp fakeResponse) fakeResponse {
-		if url == olmReleasesAPI+"/latest" {
-			return fakeResponse{status: 200, body: githubReleaseJSON("v0.47.0", "")}
-		}
-		return resp
-	})
+	files := olmCurrentFiles(t, mutateOLMListing(
+		stableRelease("v0.47.0"),
+		stableRelease(olm.DefaultVersion),
+	))
 	res := checkOLMResult(t, &fakeTransport{files: files}, callerTable())
 	if res.state != stateDrifted || len(res.details) != 1 || res.details[0].kind != driftNewerRelease {
 		t.Fatalf("state %v, details %+v, want drifted with one newer-release detail", res.state, res.details)
 	}
-	for _, want := range []string{"v0.47.0", "the newest release", olm.DefaultVersion} {
+	for _, want := range []string{"v0.47.0", "the newest stable release", olm.DefaultVersion} {
 		if !strings.Contains(res.details[0].text, want) {
 			t.Errorf("the drift detail does not name %q: %s", want, res.details[0].text)
 		}
@@ -157,10 +167,11 @@ func TestCheckOLMNewerReleaseDrift(t *testing.T) {
 
 // TestCheckOLMVersionSignalDrift pins the configmap registry image's
 // tie to its release: the release's go.mod naming an operator-registry
-// version the pinned image does not carry is drift telling the
-// maintainer to retie the image pin — the signal comes from the
-// release's go.mod at the tag, never from quay.io's tag listings (no
-// registry tag-list URL is ever consulted).
+// version the pinned image does not carry is drift of its own kind —
+// a version mismatch, not a newer release, because which pin moved is
+// not implied — telling the maintainer to retie the image pin. The
+// signal comes from the release's go.mod at the tag, never from
+// quay.io's tag listings (no registry tag-list URL is ever consulted).
 func TestCheckOLMVersionSignalDrift(t *testing.T) {
 	_, tag, _ := pinnedConfigmapRegistry(t)
 	files := olmCurrentFiles(t, func(url string, resp fakeResponse) fakeResponse {
@@ -171,8 +182,8 @@ func TestCheckOLMVersionSignalDrift(t *testing.T) {
 	})
 	tr := &fakeTransport{files: files}
 	res := checkOLMResult(t, tr, callerTable())
-	if res.state != stateDrifted || len(res.details) != 1 || res.details[0].kind != driftNewerRelease {
-		t.Fatalf("state %v, details %+v, want drifted with one version-signal detail", res.state, res.details)
+	if res.state != stateDrifted || len(res.details) != 1 || res.details[0].kind != driftVersionMismatch {
+		t.Fatalf("state %v, details %+v, want drifted with one version-mismatch detail", res.state, res.details)
 	}
 	text := res.details[0].text
 	for _, want := range []string{olmOperatorRegistryModule + " v1.99.0", "configmap registry image tag is " + tag, "retie"} {
@@ -188,8 +199,17 @@ func TestCheckOLMVersionSignalDrift(t *testing.T) {
 	}
 }
 
+// republishedManifestBody stands in for a re-published image: a
+// well-formed registry manifest (the shape validation accepts — an
+// image manifest carries a config) whose bytes hash to something
+// other than the recorded manifest's digest.
+func republishedManifestBody() string {
+	return `{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":1,"digest":"sha256:` + strings.Repeat("f", 64) + `"}}`
+}
+
 // TestCheckOLMQuayTagDigestDrift pins the same-tag rule on the
 // configmap registry image: the pinned tag's manifest on the registry
+// — a well-formed manifest, its shape proven before the hash —
 // hashing to anything but the pinned digest is a same-tag digest
 // change naming both digests.
 func TestCheckOLMQuayTagDigestDrift(t *testing.T) {
@@ -200,7 +220,7 @@ func TestCheckOLMQuayTagDigestDrift(t *testing.T) {
 	}
 	files := olmCurrentFiles(t, func(url string, resp fakeResponse) fakeResponse {
 		if url == manifestURL {
-			return fakeResponse{status: 200, body: "{\"schemaVersion\":2,\"re-published\":\"true\"}"}
+			return fakeResponse{status: 200, body: republishedManifestBody()}
 		}
 		return resp
 	})
@@ -228,12 +248,15 @@ func TestCheckOLMAllDriftKindsTogether(t *testing.T) {
 	}
 	files := olmCurrentFiles(t, func(url string, resp fakeResponse) fakeResponse {
 		switch url {
-		case olmReleasesAPI + "/latest":
-			return fakeResponse{status: 200, body: githubReleaseJSON("v0.47.0", "")}
+		case releasesListingURL(olmReleasesAPI, 1):
+			return fakeResponse{status: 200, body: releaseListingJSON(
+				stableRelease("v0.47.0"),
+				stableRelease(olm.DefaultVersion),
+			)}
 		case olmRawBase + "/" + olm.DefaultVersion + "/go.mod":
 			return fakeResponse{status: 200, body: olmReleaseGoMod("v1.99.0")}
 		case manifestURL:
-			return fakeResponse{status: 200, body: "re-published manifest bytes"}
+			return fakeResponse{status: 200, body: republishedManifestBody()}
 		}
 		return resp
 	})
@@ -245,7 +268,7 @@ func TestCheckOLMAllDriftKindsTogether(t *testing.T) {
 	if res.state != stateDrifted || len(res.details) != 5 {
 		t.Fatalf("state %v, details %+v, want drifted with 5 details", res.state, res.details)
 	}
-	wantKinds := []driftKind{driftSameTagDigest, driftSameTagDigest, driftNewerRelease, driftNewerRelease, driftSameTagDigest}
+	wantKinds := []driftKind{driftSameTagDigest, driftSameTagDigest, driftNewerRelease, driftVersionMismatch, driftSameTagDigest}
 	for i, want := range wantKinds {
 		if res.details[i].kind != want {
 			t.Errorf("detail %d kind = %v, want %v", i, res.details[i].kind, want)
@@ -293,7 +316,13 @@ func TestCheckOLMUnknownOnOutage(t *testing.T) {
 
 // TestCheckOLMUnknownOnUnexpectedShapes pins the shape rule: a
 // payload the checker cannot reduce to the reviewed source's shape is
-// unknown, never a guess — never drift.
+// unknown, never a guess — never drift. Every new refusal path is
+// covered: a listing page that does not parse, a go.mod naming a
+// version that is not a plain release tag, and a registry body that
+// is not a manifest or manifest index (not JSON, not schemaVersion 2,
+// or neither shape) — the shape is proven before the same-tag hash,
+// so a registry error page behind a 200 can never read as a digest
+// change.
 func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 	registryName, registryTag, _ := pinnedConfigmapRegistry(t)
 	manifestURL, err := registryManifestURL(registryName, registryTag)
@@ -306,24 +335,24 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 		reason string
 	}{
 		{
-			name: "unparseable latest payload",
+			name: "unparseable release listing",
 			mutate: func(url string, resp fakeResponse) fakeResponse {
-				if url == olmReleasesAPI+"/latest" {
+				if url == releasesListingURL(olmReleasesAPI, 1) {
 					return fakeResponse{status: 200, body: "<html>maintenance</html>"}
 				}
 				return resp
 			},
-			reason: "does not parse as JSON",
+			reason: "the release listing does not parse as JSON",
 		},
 		{
-			name: "latest tag not a release tag",
+			name: "listing fetch failing",
 			mutate: func(url string, resp fakeResponse) fakeResponse {
-				if url == olmReleasesAPI+"/latest" {
-					return fakeResponse{status: 200, body: githubReleaseJSON("v0.46", "")}
+				if url == releasesListingURL(olmReleasesAPI, 1) {
+					return fakeResponse{status: 503, body: "down"}
 				}
 				return resp
 			},
-			reason: "not a vX.Y.Z release tag",
+			reason: "the newest-OLM-release determination failed",
 		},
 		{
 			name: "unparseable go.mod",
@@ -346,6 +375,46 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 			reason: "names no " + olmOperatorRegistryModule + " requirement",
 		},
 		{
+			name: "go.mod naming a non-release-tag version",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == olmRawBase+"/"+olm.DefaultVersion+"/go.mod" {
+					return fakeResponse{status: 200, body: olmReleaseGoMod("v1.73.0-rc.1")}
+				}
+				return resp
+			},
+			reason: "not a plain vX.Y.Z release tag",
+		},
+		{
+			name: "registry body not JSON",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: "<html>maintenance</html>"}
+				}
+				return resp
+			},
+			reason: "the pinned tag's registry body does not parse as JSON",
+		},
+		{
+			name: "registry body not schemaVersion 2",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":1,"manifests":[{"digest":"sha256:` + strings.Repeat("f", 64) + `"}]}`}
+				}
+				return resp
+			},
+			reason: "does not carry schemaVersion 2",
+		},
+		{
+			name: "registry body neither manifest nor index",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"errors":[{"message":"maintenance"}]}`}
+				}
+				return resp
+			},
+			reason: "neither an image manifest nor a manifest index",
+		},
+		{
 			name: "registry manifest read failing",
 			mutate: func(url string, resp fakeResponse) fakeResponse {
 				if url == manifestURL {
@@ -354,16 +423,6 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 				return resp
 			},
 			reason: "reading the pinned configmap registry image's tag on the registry",
-		},
-		{
-			name: "latest-release fetch failing",
-			mutate: func(url string, resp fakeResponse) fakeResponse {
-				if url == olmReleasesAPI+"/latest" {
-					return fakeResponse{status: 503, body: "down"}
-				}
-				return resp
-			},
-			reason: "the newest-OLM-release fetch failed",
 		},
 	}
 	for _, tc := range cases {
@@ -401,8 +460,10 @@ func TestCheckOLMRefusesATableMissingAFile(t *testing.T) {
 
 // TestOperatorRegistryVersion pins the version signal's reader
 // directly: a go.mod naming exactly one operator-registry requirement
-// yields it, and an unparseable file, a missing requirement, or
-// conflicting requirements are errors naming the shape.
+// yields it, and an unparseable file, a missing requirement,
+// conflicting requirements, or a named version that is not a plain
+// vX.Y.Z release tag (the shape the pinned image's tag carries) are
+// errors naming the shape.
 func TestOperatorRegistryVersion(t *testing.T) {
 	if got, err := operatorRegistryVersion([]byte(olmReleaseGoMod("v1.73.0"))); err != nil || got != "v1.73.0" {
 		t.Errorf("operatorRegistryVersion(synthetic go.mod) = %q, %v, want v1.73.0, nil", got, err)
@@ -427,6 +488,11 @@ func TestOperatorRegistryVersion(t *testing.T) {
 			gomod:  "module example.com/m\n\ngo 1.26.3\n\nrequire (\n\t" + olmOperatorRegistryModule + " v1.73.0\n\t" + olmOperatorRegistryModule + " v1.74.0\n)\n",
 			reason: "conflicting",
 		},
+		{
+			name:   "non-release-tag version",
+			gomod:  olmReleaseGoMod("v1.73.0-rc.1"),
+			reason: "not a plain vX.Y.Z release tag",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := operatorRegistryVersion([]byte(tc.gomod))
@@ -437,10 +503,11 @@ func TestOperatorRegistryVersion(t *testing.T) {
 	}
 }
 
-// TestRegistryManifestURL pins the registry URL builder directly:
-// the real pinned image's name yields the quay.io manifests URL for
-// its tag, and a hostless name or a path with empty, ".", or ".."
-// segments is refused.
+// TestRegistryManifestURL pins the registry URL builder directly: the
+// real pinned image's name yields the quay.io manifests URL for its
+// tag, and a name on any other host (the quay.io-only rule — a pin
+// elsewhere is a source-policy change, not a bump), a hostless name,
+// or a path with empty, ".", or ".." segments is refused.
 func TestRegistryManifestURL(t *testing.T) {
 	name, tag, _ := pinnedConfigmapRegistry(t)
 	got, err := registryManifestURL(name, tag)
@@ -454,6 +521,7 @@ func TestRegistryManifestURL(t *testing.T) {
 	for _, bad := range []string{
 		"kindest/node",
 		"kindest",
+		"ghcr.io/operator-framework/configmap-operator-registry",
 		"quay.io/operator-framework//configmap-operator-registry",
 		"quay.io/operator-framework/../operator-registry",
 		"quay.io/operator-framework/.",
