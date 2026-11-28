@@ -19,9 +19,11 @@ import (
 	"time"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
+	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
 // Shared fixtures for the source-checker tests and the run-level
@@ -91,6 +93,30 @@ func olmTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
 	sleeper := &recordedSleeper{}
 	c.sleep = sleeper.sleep
 	return c, sleeper
+}
+
+// chartsTestClient builds the charts checker's client the same way,
+// with the recorded sleeper installed so retry paths never wait in
+// real time.
+func chartsTestClient(tr *fakeTransport) *boundedClient {
+	c := newBoundedClient(tr, chartsHosts...)
+	c.sleep = (&recordedSleeper{}).sleep
+	return c
+}
+
+// quayPinsTestClient builds the Quay :master checker's client the
+// same way.
+func quayPinsTestClient(tr *fakeTransport) *boundedClient {
+	c := newBoundedClient(tr, quayPinsHosts...)
+	c.sleep = (&recordedSleeper{}).sleep
+	return c
+}
+
+// craneTestClient builds the crane checker's client the same way.
+func craneTestClient(tr *fakeTransport) *boundedClient {
+	c := newBoundedClient(tr, craneHosts...)
+	c.sleep = (&recordedSleeper{}).sleep
+	return c
 }
 
 // graphFor renders a stable-channel graph whose newest node is the
@@ -596,16 +622,19 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 
 // cannedSourcesTransport serves canned sources under which every
 // landed check completes a real comparison against the real pins:
-// openshift/api, platform-objects, and kind classify current (the
-// tracked channel's newest payload ships the pinned module's commit;
-// the platform-objects upstreams serve the recorded fixture bytes at
-// both refs; the kind release's notes list the pinned node image at
-// its pinned digest, and the listing's newest stable release is the
-// pin). OLM classifies drifted: its two canned asset bodies are
-// synthetic and cannot hash to the production reviewed digests — the
-// unit suite does not embed the real release assets (the olm
-// package's own doctrine; the current path is covered per-checker
-// against a caller-built table) — so the run-level tests also pin the
+// openshift/api, platform-objects, kind, charts, and crane classify
+// current (the tracked channel's newest payload ships the pinned
+// module's commit; the platform-objects upstreams serve the recorded
+// fixture bytes at both refs; the kind release's notes list the
+// pinned node image at its pinned digest, and the listing's newest
+// stable release is the pin; the chart index carries the pinned
+// versions at their recorded digests as the newest entries; the
+// go-containerregistry listing's newest stable release is the crane
+// pin). OLM and the Quay :master pins classify drifted: their canned
+// bodies are synthetic and cannot hash to the production reviewed
+// digests (the unit suites do not embed the real release assets or
+// registry manifests; the current paths are covered per-checker
+// against caller-built tables) — so the run-level tests also pin the
 // contract that a drifted entry still completes the report, exit 0.
 func cannedSourcesTransport(t *testing.T) *fakeTransport {
 	return &fakeTransport{
@@ -614,7 +643,238 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 			platformUpstreamFiles(t, nil),
 			kindFiles(kindCurrentNotes(), realKindLibrary(t), kindCurrentListing(realKindLibrary(t))),
 			olmCurrentFiles(t, nil),
+			chartsFiles(t, chartsCurrentEntries(), nil),
+			quayPinsCannedFiles(t),
+			craneCannedFiles(),
 		),
+	}
+}
+
+// chartIndexEntry is one synthetic index entry: the three fields the
+// checker reads, with the noDigest and noAppVersion flags rendering
+// the entry without that field (the shapes the refusal paths need).
+type chartIndexEntry struct {
+	version      string
+	digest       string
+	appVersion   string
+	noDigest     bool
+	noAppVersion bool
+}
+
+// chartsFixtureAppVersion is the synthetic appVersion the canned
+// entries share — a fixture value, deliberately not any live chart's
+// appVersion: the pair signals compare equality only, and no live
+// probe data is embedded in tests.
+const chartsFixtureAppVersion = "9.9.9-fixture"
+
+// chartIndexYAML renders one synthetic Helm repository index over the
+// given charts' entry lists, with every scalar quoted so arbitrary
+// test values cannot re-shape the document, and one unrelated chart
+// alongside the pinned ones so the entry lookup must find its charts
+// among others. Chart order is the map's sorted key order,
+// deterministic whatever the iteration order is.
+func chartIndexYAML(charts map[string][]chartIndexEntry) string {
+	var b strings.Builder
+	b.WriteString("apiVersion: v1\nentries:\n")
+	for _, name := range slices.Sorted(maps.Keys(charts)) {
+		fmt.Fprintf(&b, "  %s:\n", name)
+		for _, e := range charts[name] {
+			fmt.Fprintf(&b, "    - version: %q\n", e.version)
+			if !e.noDigest {
+				fmt.Fprintf(&b, "      digest: %q\n", e.digest)
+			}
+			if !e.noAppVersion {
+				fmt.Fprintf(&b, "      appVersion: %q\n", e.appVersion)
+			}
+		}
+	}
+	b.WriteString("generated: \"2026-11-27T00:00:00Z\"\n")
+	return b.String()
+}
+
+// olderChartVersion renders a plain X.Y.Z version semantically below
+// the given pinned triple — the older published entry the canned
+// index lists below the pin, derived from the pin so a bump
+// re-derives it.
+func olderChartVersion(pinned string) string {
+	v, ok := parseReleaseVersion(pinned)
+	if !ok {
+		panic("test bug: olderChartVersion needs a plain X.Y.Z pin, got " + pinned)
+	}
+	switch {
+	case v[2] > 0:
+		return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2]-1)
+	case v[1] > 0:
+		return fmt.Sprintf("%d.%d.%d", v[0], v[1]-1, 99)
+	default:
+		return fmt.Sprintf("%d.%d.%d", v[0]-1, 99, 99)
+	}
+}
+
+// chartsCurrentEntries builds the two pinned charts' entry lists from
+// the enforcing constants: the pinned version carrying its recorded
+// digest, a pre-release-shaped version above the pin that the newest
+// determination must skip (it is listed first, like the real
+// date-descended index, proving the determination never trusts index
+// order), and an older published version below the pin. Every value
+// is derived from the chartpins constants, so the fixture classifies
+// current against the real pins and a pin bump re-derives it.
+func chartsCurrentEntries() map[string][]chartIndexEntry {
+	entry := func(version, digest string) chartIndexEntry {
+		return chartIndexEntry{version: version, digest: digest, appVersion: chartsFixtureAppVersion}
+	}
+	return map[string][]chartIndexEntry{
+		centralChartName: {
+			entry(chartpins.CentralChartVersion+"-rc.1", strings.Repeat("a", 64)),
+			entry(chartpins.CentralChartVersion, chartpins.CentralChartSHA256),
+			entry(olderChartVersion(chartpins.CentralChartVersion), strings.Repeat("b", 64)),
+		},
+		securedChartName: {
+			entry(chartpins.SecuredChartVersion+"-rc.1", strings.Repeat("c", 64)),
+			entry(chartpins.SecuredChartVersion, chartpins.SecuredChartSHA256),
+			entry(olderChartVersion(chartpins.SecuredChartVersion), strings.Repeat("d", 64)),
+		},
+		"unrelated-chart": {
+			entry("1.0.0", strings.Repeat("e", 64)),
+		},
+	}
+}
+
+// chartsFiles serves one synthetic index at the real index URL (built
+// from the enforcing repository constant), with a mutation function
+// over the served response.
+func chartsFiles(t *testing.T, charts map[string][]chartIndexEntry, mutate func(url string, resp fakeResponse) fakeResponse) map[string]fakeResponse {
+	t.Helper()
+	indexURL, err := chartsIndexURL(chartpins.Repository)
+	if err != nil {
+		t.Fatalf("building the chart repository index URL: %v", err)
+	}
+	files := map[string]fakeResponse{
+		indexURL: {status: 200, body: chartIndexYAML(charts)},
+	}
+	if mutate != nil {
+		for u, resp := range files {
+			files[u] = mutate(u, resp)
+		}
+	}
+	return files
+}
+
+// chartsCurrentFiles serves the current index, with a mutation
+// function over the served response.
+func chartsCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fakeResponse) map[string]fakeResponse {
+	t.Helper()
+	return chartsFiles(t, chartsCurrentEntries(), mutate)
+}
+
+// testQuayManifests are synthetic manifest bodies for the
+// caller-built pin tables: single-arch image manifests and one
+// manifest index, each well-formed under the registry shape
+// validation.
+var testQuayManifests = []string{
+	manifestWithLayers(baseLayerBody),
+	manifestWithLayers(baseLayerBody, "a second layer"),
+	`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("f", 64) + `","size":123}]}`,
+	manifestWithLayers("a fourth fixture body"),
+}
+
+// testQuayPins builds one caller-built pin per synthetic manifest,
+// each pin's digest the real sha256 of its manifest — the current
+// path classifies against synthetic bytes without embedding any live
+// registry manifest, the OLM checker's caller-table doctrine.
+func testQuayPins() []compliance.ImagePin {
+	pins := make([]compliance.ImagePin, len(testQuayManifests))
+	for i, body := range testQuayManifests {
+		pins[i] = compliance.ImagePin{
+			Floating: fmt.Sprintf("quay.io/ocp-isc-tenant/fixture-%d:master", i),
+			Digest:   "sha256:" + sha256Hex(body),
+		}
+	}
+	return pins
+}
+
+// quayManifestURLFor splits one floating reference and builds its
+// manifest URL — the tests' one spelling of the URL the checker
+// derives from a pin, failing the test on a malformed fixture pin.
+func quayManifestURLFor(t *testing.T, floating string) string {
+	t.Helper()
+	name, tag, err := splitFloatingImage(floating)
+	if err != nil {
+		t.Fatalf("the fixture pin %q does not parse: %v", floating, err)
+	}
+	url, err := registryManifestURL(name, tag)
+	if err != nil {
+		t.Fatalf("building the fixture pin %q manifest URL: %v", floating, err)
+	}
+	return url
+}
+
+// quayPinsFiles serves one manifest body per pin at its real manifest
+// URL — direct 200s; the anonymous token handshake is exercised
+// separately through queues — with a mutation function over the
+// served responses. pins and bodies are index-aligned.
+func quayPinsFiles(t *testing.T, pins []compliance.ImagePin, bodies []string, mutate func(url string, resp fakeResponse) fakeResponse) map[string]fakeResponse {
+	t.Helper()
+	if len(pins) != len(bodies) {
+		t.Fatalf("test bug: %d pins but %d bodies", len(pins), len(bodies))
+	}
+	files := map[string]fakeResponse{}
+	for i, pin := range pins {
+		files[quayManifestURLFor(t, pin.Floating)] = fakeResponse{status: 200, body: bodies[i]}
+	}
+	if mutate != nil {
+		for u, resp := range files {
+			files[u] = mutate(u, resp)
+		}
+	}
+	return files
+}
+
+// quayPinsCannedFiles serves the production pins' manifest URLs with
+// synthetic manifest bodies: like the OLM release assets, the
+// synthetic bytes cannot hash to the production pins' digests, so the
+// run-level canned report carries the Quay entry as drifted (the
+// current path is covered per-checker against caller-built pins).
+func quayPinsCannedFiles(t *testing.T) map[string]fakeResponse {
+	t.Helper()
+	files := map[string]fakeResponse{}
+	for i, pin := range compliance.ImagePins {
+		files[quayManifestURLFor(t, pin.Floating)] = fakeResponse{status: 200, body: manifestWithLayers(fmt.Sprintf("canned fixture body %d", i))}
+	}
+	return files
+}
+
+// craneCurrentListing is the crane canned release listing, derived
+// from the crane pin: the pinned release is the newest stable one; a
+// draft and a prerelease above it must be filtered by their flags; a
+// stable tag above it that is not a plain vX.Y.Z must be skipped by
+// the tag discipline; and an older patch published after the pin (the
+// listing orders by creation date) must not read as newer.
+func craneCurrentListing() []githubRelease {
+	pin := compliance.CraneVersion
+	v, ok := releaseTagVersion(pin)
+	if !ok {
+		panic("test bug: craneCurrentListing needs a plain release tag, got " + pin)
+	}
+	return []githubRelease{
+		draftRelease(fmt.Sprintf("v%d.%d.%d", v[0], v[1]+1, v[2])),
+		prereleaseTag(fmt.Sprintf("v%d.%d.%d", v[0], v[1]+1, v[2])),
+		stableRelease(fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2]+1)), // no v prefix: not a plain release tag
+		stableRelease(fmt.Sprintf("v%d.%d.%d", v[0], v[1]-1, v[2]+9)),
+		stableRelease(pin),
+		stableRelease(fmt.Sprintf("v%d.%d.%d", v[0], v[1]-2, v[2])),
+	}
+}
+
+// craneCannedFiles serves the go-containerregistry listing with the
+// crane pin as its newest stable release.
+func craneCannedFiles() map[string]fakeResponse {
+	apiBase, err := craneReleasesAPI(compliance.CraneModule)
+	if err != nil {
+		panic("test bug: " + err.Error())
+	}
+	return map[string]fakeResponse{
+		releasesListingURL(apiBase, 1): {status: 200, body: releaseListingJSON(craneCurrentListing()...)},
 	}
 }
 

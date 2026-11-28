@@ -152,6 +152,25 @@ func (c *boundedClient) get(ctx context.Context, rawURL string) ([]byte, error) 
 // checker names them so the registry cannot pick a schema the caller
 // does not parse.
 func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]byte, error) {
+	return c.getAuthorized(ctx, rawURL, accept, "")
+}
+
+// getAuthorized is getWith with one optional Authorization header —
+// the registry token handshake's second half. The one consulted
+// source that needs it (the quay.io manifest read behind the CO-proof
+// pins) serves manifests only against an anonymous, scope-limited
+// bearer token obtained from its own auth endpoint, the same
+// handshake docker and crane perform; no consulted source is ever
+// sent a credential this tool holds, because it holds none — the
+// parallel of tools/pin-compliance-catalog's crane, which runs its
+// registry reads under an explicitly empty credential environment and
+// still obtains and sends anonymous tokens. The header value is never
+// quoted in any diagnostic (the client classifies failures to fixed
+// reasons), and the destination rule bounds every hop, redirects
+// included, to the caller's reviewed allowlist — the same allowlist
+// the token's own request ran under — so the token cannot be
+// forwarded anywhere unreviewed.
+func (c *boundedClient) getAuthorized(ctx context.Context, rawURL, accept, authorization string) ([]byte, error) {
 	u, err := parseAllowedURL(rawURL, c.allowedHosts)
 	if err != nil {
 		return nil, fmt.Errorf("fetching %s: %w", rawURL, err)
@@ -178,6 +197,9 @@ func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]b
 		}
 		if accept != "" {
 			req.Header.Set("Accept", accept)
+		}
+		if authorization != "" {
+			req.Header.Set("Authorization", authorization)
 		}
 		resp, err := client.Do(req)
 		if err != nil {

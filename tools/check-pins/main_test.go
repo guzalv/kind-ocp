@@ -19,14 +19,17 @@ func realRepoFiles() repoFiles {
 
 // TestRunProducesACompleteReport is the run-level contract: the real
 // inventory, rendered end to end against the real go.mod, the real
-// consumer-action YAML, and canned upstream responses for the four
-// landed source checks, produces the report header and exits nil —
+// consumer-action YAML, and canned upstream responses for every
+// landed source check, produces the report header and exits nil —
 // whatever the classifications (AC-5.3's exit-0 side). The canned
-// sources classify openshift/api, kind, and platform-objects current
-// against the real pinned bytes; OLM classifies drifted (its synthetic
-// canned assets cannot hash to the production reviewed digests), which
-// pins the other half of the exit-0 contract: a drifted entry still
-// completes the report.
+// sources classify openshift/api, kind, platform-objects, charts, and
+// crane current against the real pinned bytes; OLM and the Quay
+// :master pins classify drifted (their synthetic canned bodies
+// cannot hash to the production reviewed digests), which pins the
+// other half of the exit-0 contract: drifted entries still complete
+// the report. The catalog server image is excluded with its recorded
+// reason, so the summary carries no unknown: every entry classifies
+// or is excluded — the increment-4 completion goal.
 func TestRunProducesACompleteReport(t *testing.T) {
 	var b strings.Builder
 	if err := run(context.Background(), &b, nil, realRepoFiles(), cannedSourcesTransport(t)); err != nil {
@@ -51,23 +54,44 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing the consumer-action pin line prefix %q", want)
 		}
 	}
-	// The four landed checks ran and classified against the canned
-	// sources: not the not-run placeholder, not unknown.
+	// Every entry appears, whatever its state; nothing is silently
+	// absent (AC-1.1).
 	for _, name := range []string{
 		"openshift/api CRDs (18 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
+		"StackRox charts (example)",
+		"CO proof workload image pins (Quay :master feed)",
+		"CO proof catalog server image",
+		"CO proof crane (registry reader)",
+		"CO proof bundle image (GHCR :latest feed)",
+		"scc-admission builder image",
+		"kind-ocp release (consumer actions)",
+		"consumer-action toolchain pins (setup-go, checkout, go_version)",
 	} {
 		if !strings.Contains(got, name+"\n  pinned:") {
 			t.Errorf("the report is missing the entry %q", name)
 		}
 	}
-	if !strings.Contains(got, "status:    current — the kind ") {
-		t.Error("the report does not carry the kind entry's current classification")
+	// The seven landed checks ran and classified against the canned
+	// sources, the catalog server image carries its recorded
+	// exclusion, and the summary counts match: 5 current, 2 drifted,
+	// 0 unknown, 5 excluded — a complete report classifies
+	// everything.
+	for _, want := range []string{
+		"12 entries: 5 current, 2 drifted, 0 unknown, 5 excluded",
+		"status:    current — the kind ",
+		"status:    current — both pinned chart digests match",
+		"status:    current — no go-containerregistry release newer than ",
+		"status:    excluded — no stable upstream tag exists",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the report is missing %q", want)
+		}
 	}
-	if !strings.Contains(got, "status:    drifted\n") {
-		t.Error("the report does not carry the OLM entry's drifted classification")
+	if got := strings.Count(got, "status:    drifted\n"); got != 2 {
+		t.Errorf("the report carries %d plain drifted statuses, want 2 (OLM and the Quay pins)", got)
 	}
 }
 

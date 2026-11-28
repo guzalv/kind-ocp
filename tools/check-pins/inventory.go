@@ -195,9 +195,10 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			},
 			enforcing: "examples/stackrox/chartpins/pins.go (CentralChartVersion, CentralChartSHA256, SecuredChartVersion, SecuredChartSHA256)",
 			bump:      "record the new versions and digests from https://charts.stackrox.io/index.yaml in examples/stackrox/chartpins/pins.go, then run the example once",
+			check:     &sourceCheck{check: checkCharts, hosts: chartsHosts},
 			outcome: result{
 				state:  stateUnknown,
-				reason: "the charts-index source checker lands with increment 4 of this roadmap item",
+				reason: "the source check has not run",
 			},
 		},
 		{
@@ -205,9 +206,10 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			pins:      quayPins,
 			enforcing: "internal/verify/compliance/pins.go (ImagePins)",
 			bump:      "edit ImagePins in internal/verify/compliance/pins.go, then make pin-compliance-catalog and the integration suite (the live proof)",
+			check:     &sourceCheck{check: checkQuayPins, hosts: quayPinsHosts},
 			outcome: result{
 				state:  stateUnknown,
-				reason: "the Quay same-tag source checker lands with increment 4 of this roadmap item",
+				reason: "the source check has not run",
 			},
 		},
 		{
@@ -216,8 +218,8 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			enforcing: "internal/verify/compliance/compliance.go (DefaultCatalogServerImage)",
 			bump:      "edit DefaultCatalogServerImage in internal/verify/compliance/compliance.go together with the bundle pin, then make pin-compliance-catalog and the integration suite",
 			outcome: result{
-				state:  stateUnknown,
-				reason: "the registry source checker (or its recorded exclusion) lands with increment 4 of this roadmap item",
+				state:  stateExcluded,
+				reason: "no stable upstream tag exists: the GHCR repository's tag set is latest plus per-commit sha-<40-hex> tags (a CI development feed, the bundle image's family), and the pin is digest-only, so no same-tag comparison exists — against latest or a sha-* tag the answer moves on every upstream push, which is noise, not signal; the digest is re-derived when the CO-proof pins bump (make pin-compliance-catalog)",
 			},
 		},
 		{
@@ -225,9 +227,10 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			pins:      []string{compliance.CraneModule + " " + compliance.CraneVersion},
 			enforcing: "internal/verify/compliance/pins.go (CraneModule, CraneVersion)",
 			bump:      "read the release notes, bump CraneVersion in internal/verify/compliance/pins.go, re-run make pin-compliance-catalog expecting byte-identical output; reassess the GO-2026-6865 advisory recorded on the pin",
+			check:     &sourceCheck{check: checkCrane, hosts: craneHosts},
 			outcome: result{
 				state:  stateUnknown,
-				reason: "the go-containerregistry release source checker lands with increment 4 of this roadmap item",
+				reason: "the source check has not run",
 			},
 		},
 		{

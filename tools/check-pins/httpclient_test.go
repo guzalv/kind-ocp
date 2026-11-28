@@ -29,14 +29,16 @@ var insecureTransport = &http.Transport{
 // matching queue and an exhausted queue fails). It never dials, so
 // tests stay network-free; the client's URL and redirect validation
 // still runs in full, because that happens before the transport is
-// consulted. It records every request's URL and Referer header, so
-// tests can pin where requests went and that none carried a Referer.
+// consulted. It records every request's URL, Referer header, and
+// Authorization header, so tests can pin where requests went, that
+// none carried a Referer, and which requests carried a bearer token.
 type fakeTransport struct {
 	mu       sync.Mutex
 	queues   map[string][]fakeResponse
 	files    map[string]fakeResponse
 	requests []string
 	referers []string
+	auths    []string
 }
 
 // fakeResponse is one canned transport result: a response, or a
@@ -61,6 +63,7 @@ func (f *fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req.URL.String())
 	f.referers = append(f.referers, req.Header.Get("Referer"))
+	f.auths = append(f.auths, req.Header.Get("Authorization"))
 	// A cancelled request never reaches a real server; the fake honors
 	// the same contract so the client's cancellation path is exercised
 	// as it would be over a real connection.
@@ -168,6 +171,15 @@ func (f *fakeTransport) sentReferers() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.referers...)
+}
+
+// sentAuthorizations returns the Authorization header of every request
+// made, in order — the record the registry token-handshake tests pin
+// the bearer token's use against.
+func (f *fakeTransport) sentAuthorizations() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.auths...)
 }
 
 // recordedSleeper replaces the production sleeper: it records every

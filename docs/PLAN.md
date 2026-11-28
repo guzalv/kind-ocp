@@ -1119,7 +1119,7 @@ Contract decisions:
     tracked with its release (version signal from the release's go.mod
     at the tag, never quay.io tag listings; the pinned tag's current
     digest per the same-tag rule).
-  - [ ] 4. **Registry-index and CO-proof sources.** StackRox charts
+  - [x] 4. **Registry-index and CO-proof sources.** StackRox charts
     from charts.stackrox.io/index.yaml: pinned versions still present
     with the recorded SHA-256 (same-version digest change) vs the
     newest chart version, both charts on one appVersion. The CO-proof

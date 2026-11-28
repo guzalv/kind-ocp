@@ -53,10 +53,12 @@ func TestInventoryEntrySet(t *testing.T) {
 		if e.enforcing == "" || e.bump == "" {
 			t.Errorf("%s: enforcing location and bump instructions must both be set", e.name)
 		}
-		// Checkers not yet landed (increment 4): every entry is
-		// unknown with the note naming its increment, or excluded
-		// with the recorded reason; a wired entry carries the
-		// not-run placeholder its driver overwrites.
+		// Without running a checker, every entry is either unknown
+		// with the not-run placeholder its driver overwrites, or
+		// excluded with the recorded reason. No entry may carry a
+		// lands-with-increment note anymore: increment 4's completion
+		// goal is that every entry carries a real classification or
+		// a recorded exclusion.
 		switch e.outcome.state {
 		case stateUnknown, stateExcluded:
 			if e.outcome.reason == "" {
@@ -64,6 +66,9 @@ func TestInventoryEntrySet(t *testing.T) {
 			}
 		default:
 			t.Errorf("%s: outcome is %v; without running a checker it must be unknown or excluded", e.name, e.outcome.state)
+		}
+		if strings.Contains(e.outcome.reason, "increment") {
+			t.Errorf("%s: outcome reason %q still names a pending increment — no checker-pending entries remain", e.name, e.outcome.reason)
 		}
 		if len(e.outcome.details) != 0 {
 			t.Errorf("%s: outcome carries drift details with no checker run", e.name)
@@ -74,25 +79,58 @@ func TestInventoryEntrySet(t *testing.T) {
 	}
 }
 
+// TestInventoryRecordsTheCatalogServerExclusion pins increment 4's
+// recorded decision: the catalog server image's entry is excluded —
+// no checker wired — with a reason naming the evidence (no stable
+// upstream tag; latest plus per-commit sha-* tags, a CI development
+// feed) and the re-derivation path (the CO-proof pins bump).
+func TestInventoryRecordsTheCatalogServerExclusion(t *testing.T) {
+	var catalog entry
+	for _, e := range fixtureInventory(t) {
+		if e.name == "CO proof catalog server image" {
+			catalog = e
+			break
+		}
+	}
+	if catalog.name == "" {
+		t.Fatal("no inventory entry named \"CO proof catalog server image\"")
+	}
+	if catalog.check != nil {
+		t.Error("the catalog server image entry wires a checker; the recorded decision is an exclusion")
+	}
+	if catalog.outcome.state != stateExcluded {
+		t.Fatalf("the catalog server image outcome is %v, want excluded", catalog.outcome.state)
+	}
+	for _, want := range []string{"no stable upstream tag", "latest", "sha-", "development feed", "re-derived"} {
+		if !strings.Contains(catalog.outcome.reason, want) {
+			t.Errorf("the exclusion reason does not name %q: %s", want, catalog.outcome.reason)
+		}
+	}
+}
+
 // TestInventoryWiresTheLandedCheckers pins the checker wiring: the
-// four landed source checks are attached to their entries with their
+// seven landed source checks are attached to their entries with their
 // own host allowlists, and only those (an excluded or pending entry
 // wires no checker). Each wired checker runs through the driver's own
 // construction — the bounded client built over the entry's allowlist —
-// against the canned sources, and classifies: openshift/api, kind, and
-// platform-objects current against the real pinned bytes, and OLM
-// drifted — its synthetic canned assets cannot hash to the production
-// reviewed digests (the unit suite does not embed the real release
-// assets; the current path is covered per-checker against a
-// caller-built table).
+// against the canned sources, and classifies: openshift/api, kind,
+// platform-objects, charts, and crane current against the real pinned
+// bytes, and OLM and the Quay :master pins drifted — their synthetic
+// canned bodies cannot hash to the production reviewed digests (the
+// unit suites do not embed the real release assets or registry
+// manifests; the current paths are covered per-checker against
+// caller-built tables).
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
 	wantState := map[string]state{
-		"openshift/api CRDs (18 consumed manifests)":   stateCurrent,
-		"kind node image and kind library":             stateCurrent,
-		"OLM release and its configmap registry image": stateDrifted,
-		"platform-objects managed content":             stateCurrent,
+		"openshift/api CRDs (18 consumed manifests)":       stateCurrent,
+		"kind node image and kind library":                 stateCurrent,
+		"OLM release and its configmap registry image":     stateDrifted,
+		"platform-objects managed content":                 stateCurrent,
+		"StackRox charts (example)":                        stateCurrent,
+		"CO proof workload image pins (Quay :master feed)": stateDrifted,
+		"CO proof crane (registry reader)":                 stateCurrent,
 	}
 	var wired []string
 	for _, e := range entries {
@@ -117,6 +155,9 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
+		"StackRox charts (example)",
+		"CO proof workload image pins (Quay :master feed)",
+		"CO proof crane (registry reader)",
 	}
 	if !slices.Equal(wired, want) {
 		t.Errorf("entries carrying a wired checker:\n got  %v\n want %v", wired, want)
