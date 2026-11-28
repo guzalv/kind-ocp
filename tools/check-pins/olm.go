@@ -241,9 +241,13 @@ func operatorRegistryVersion(gomod []byte) (string, error) {
 }
 
 // registryDescriptor is the descriptor subset the shape validation
-// reads: the digest that identifies the described content.
+// reads: the mediaType, size, and digest every OCI descriptor
+// carries. Size is a pointer so its absence is detectable — a
+// missing size must not read as a zero-sized descriptor.
 type registryDescriptor struct {
-	Digest string `json:"digest"`
+	MediaType string `json:"mediaType"`
+	Digest    string `json:"digest"`
+	Size      *int64 `json:"size"`
 }
 
 // registryManifestShape is the subset of a registry image manifest or
@@ -264,10 +268,11 @@ type registryManifestShape struct {
 // same-tag digest change that is really an unknown, so the shape is
 // proven before the hash. Recognizable means valid descriptors: an
 // image manifest carries a config and at least one layer, an index
-// carries at least one manifest, and every descriptor carries a full
-// sha256 digest — a body whose descriptors are absent or digest-less
-// is not the tag's record either. Every refusal is a fixed reason; no
-// body bytes are echoed into one.
+// carries at least one manifest, and every descriptor carries a
+// mediaType, a full sha256 digest, and a size that is present and
+// not negative — a body whose descriptors are absent, digest-less,
+// or missing their metadata is not the tag's record either. Every
+// refusal is a fixed reason; no body bytes are echoed into one.
 func validateRegistryManifest(body []byte) error {
 	var shape registryManifestShape
 	if err := json.Unmarshal(body, &shape); err != nil {
@@ -279,19 +284,19 @@ func validateRegistryManifest(body []byte) error {
 	switch {
 	case len(shape.Manifests) > 0:
 		for _, manifest := range shape.Manifests {
-			if !validDescriptorDigest(manifest.Digest) {
+			if !validDescriptor(manifest) {
 				return fmt.Errorf("the pinned tag's registry body is a manifest index with an invalid manifest descriptor")
 			}
 		}
 	case shape.Config != nil:
-		if !validDescriptorDigest(shape.Config.Digest) {
+		if !validDescriptor(*shape.Config) {
 			return fmt.Errorf("the pinned tag's registry body is an image manifest with an invalid config descriptor")
 		}
 		if len(shape.Layers) == 0 {
 			return fmt.Errorf("the pinned tag's registry body is an image manifest with no layer descriptors")
 		}
 		for _, layer := range shape.Layers {
-			if !validDescriptorDigest(layer.Digest) {
+			if !validDescriptor(layer) {
 				return fmt.Errorf("the pinned tag's registry body is an image manifest with an invalid layer descriptor")
 			}
 		}
@@ -299,6 +304,13 @@ func validateRegistryManifest(body []byte) error {
 		return fmt.Errorf("the pinned tag's registry body is neither an image manifest nor a manifest index (no image config, no manifest list)")
 	}
 	return nil
+}
+
+// validDescriptor reports whether one descriptor carries every field
+// the OCI descriptor schema requires: a mediaType, a full sha256
+// digest, and a size that is present and not negative.
+func validDescriptor(d registryDescriptor) bool {
+	return d.MediaType != "" && validDescriptorDigest(d.Digest) && d.Size != nil && *d.Size >= 0
 }
 
 // validDescriptorDigest reports whether digest is a full sha256

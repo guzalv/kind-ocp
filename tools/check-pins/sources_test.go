@@ -106,13 +106,20 @@ func graphFor(payloadDigest string) string {
 // digest keeps the fixture honest anyway.
 const baseLayerBody = "base image content, never read by the checker"
 
+// configBlobBody is the synthetic image config the fixture manifests
+// describe. No checker fetches it (only the last layer is read), but
+// a real body keeps the config descriptor's digest and size honest to
+// the fixture doctrine.
+const configBlobBody = `{"architecture":"amd64","os":"linux"}`
+
 // manifestWithLayers renders a single-arch registry manifest over the
-// given layer bodies, each addressed by its real digest and size.
+// given layer bodies, each addressed by its real digest and size, and
+// a config descriptor carrying every field the shape validation
+// requires.
 func manifestWithLayers(layers ...string) string {
 	var b strings.Builder
-	b.WriteString(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"digest":"sha256:`)
-	b.WriteString(strings.Repeat("d", 64))
-	b.WriteString(`"},"layers":[`)
+	fmt.Fprintf(&b, `{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":"sha256:%s","size":%d},"layers":[`,
+		sha256Hex(configBlobBody), len(configBlobBody))
 	for i, body := range layers {
 		if i > 0 {
 			b.WriteString(",")

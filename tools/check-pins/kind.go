@@ -193,21 +193,16 @@ func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) 
 			return "", [3]int{}, fmt.Errorf("fetching the release listing: %w", err)
 		}
 		// A listing page is the reviewed API's shape only as a JSON
-		// array. The JSON literal null also unmarshals into a nil
-		// slice without error, which would end the walk early and
-		// return the pages read so far as a complete record, so the
-		// page's JSON kind is proven before its entries are read. An
-		// empty array stays a valid end page.
-		var rawPage json.RawMessage
-		if err := json.Unmarshal(body, &rawPage); err != nil {
-			return "", [3]int{}, fmt.Errorf("the release listing does not parse as JSON")
-		}
-		if len(rawPage) == 0 || rawPage[0] != '[' {
-			return "", [3]int{}, fmt.Errorf("the release listing page is not a JSON array")
-		}
+		// array of release objects. Decoding the page straight into a
+		// fresh slice rejects every other JSON kind as a decode
+		// error — except the JSON literal null, which decodes into a
+		// nil slice without one and would end the walk early,
+		// returning the pages read so far as a complete record — so
+		// a nil slice is refused too. An empty array stays a valid
+		// end page: [] decodes into a non-nil empty slice.
 		var listing []githubRelease
-		if err := json.Unmarshal(rawPage, &listing); err != nil {
-			return "", [3]int{}, fmt.Errorf("the release listing does not parse as JSON")
+		if err := json.Unmarshal(body, &listing); err != nil || listing == nil {
+			return "", [3]int{}, fmt.Errorf("the release listing page is not a JSON array")
 		}
 		for _, release := range listing {
 			// Every entry must carry the three fields the
@@ -272,23 +267,23 @@ var refTokenPattern = regexp.MustCompile(`[` + refTokenChars + `]+`)
 // shapes the checker refuses to guess from.
 func nodeImageDigestFromNotes(notes, name, tag string) (string, error) {
 	prefix := name + ":" + tag + "@sha256:"
-	var digests []string
+	digest, found := "", false
 	for _, token := range refTokenPattern.FindAllString(notes, -1) {
 		hexRun, ok := strings.CutPrefix(token, prefix)
 		if !ok || !digestHex.MatchString(hexRun) {
 			continue
 		}
-		digests = append(digests, hexRun)
-	}
-	if len(digests) == 0 {
-		return "", fmt.Errorf("carry no image-reference token for %s:%s — the release lists only the images it built, so the node image pin and the kind library pin may be out of sync", name, tag)
-	}
-	for _, digest := range digests[1:] {
-		if digest != digests[0] {
+		// The first valid token is the record; every further one
+		// must agree with it.
+		if found && hexRun != digest {
 			return "", fmt.Errorf("carry conflicting digests for %s:%s — the release's own record disagrees with itself", name, tag)
 		}
+		digest, found = hexRun, true
 	}
-	return digests[0], nil
+	if !found {
+		return "", fmt.Errorf("carry no image-reference token for %s:%s — the release lists only the images it built, so the node image pin and the kind library pin may be out of sync", name, tag)
+	}
+	return digest, nil
 }
 
 // releaseTagVersion parses a vX.Y.Z release tag into a comparable

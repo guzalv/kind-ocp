@@ -354,10 +354,11 @@ func fullListingPage(v [3]int) []githubRelease {
 // digest run that does not end at exactly 64 hex characters, and two
 // conflicting references sharing a single separator (the parser must
 // see both, not only the first), are no record at all. The listing
-// cases pin the walk's own shape rule: an entry that omits the
-// fields the determination reads — whose absent flags would default
-// to false and fabricate a stable release — is refused, never
-// classified.
+// cases pin the walk's own shape rule: a page that is not a JSON
+// array — unparseable, or another JSON kind — and an entry that omits
+// the fields the determination reads — whose absent flags would
+// default to false and fabricate a stable release — are refused,
+// never classified.
 func TestCheckKindUnknownOnUnexpectedShapes(t *testing.T) {
 	_, tag, _, err := splitPinnedImage(config.DefaultKindNodeImage)
 	if err != nil {
@@ -441,7 +442,16 @@ func TestCheckKindUnknownOnUnexpectedShapes(t *testing.T) {
 				files[releasesListingURL(kindReleasesAPI, 1)] = fakeResponse{status: 200, body: "<html>maintenance</html>"}
 				return files
 			},
-			reason: "does not parse as JSON",
+			reason: "the release listing page is not a JSON array",
+		},
+		{
+			name: "listing page a JSON object",
+			files: func() map[string]fakeResponse {
+				files := currentFiles(kindCurrentNotes())
+				files[releasesListingURL(kindReleasesAPI, 1)] = fakeResponse{status: 200, body: `{"message":"maintenance"}`}
+				return files
+			},
+			reason: "the release listing page is not a JSON array",
 		},
 		{
 			name: "listing entry carrying only a tag",

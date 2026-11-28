@@ -319,13 +319,15 @@ func TestCheckOLMUnknownOnOutage(t *testing.T) {
 // TestCheckOLMUnknownOnUnexpectedShapes pins the shape rule: a
 // payload the checker cannot reduce to the reviewed source's shape is
 // unknown, never a guess — never drift. Every new refusal path is
-// covered: a listing page that does not parse, a go.mod naming a
+// covered: a listing page that is not a JSON array, a go.mod naming a
 // version that is not a plain release tag, and a registry body that
 // is not a manifest or manifest index (not JSON, not schemaVersion 2,
 // neither shape, or recognizable only with invalid descriptors — a
-// digest-less or empty descriptor is not the tag's record) — the
-// shape is proven before the same-tag hash, so a registry error page
-// behind a 200 can never read as a digest change.
+// digest-less or empty descriptor, or a valid digest on a descriptor
+// missing its mediaType or size or carrying a negative size, is not
+// the tag's record) — the shape is proven before the same-tag hash,
+// so a registry error page behind a 200 can never read as a digest
+// change.
 func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 	registryName, registryTag, _ := pinnedConfigmapRegistry(t)
 	manifestURL, err := registryManifestURL(registryName, registryTag)
@@ -345,7 +347,7 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 				}
 				return resp
 			},
-			reason: "the release listing does not parse as JSON",
+			reason: "the release listing page is not a JSON array",
 		},
 		{
 			name: "listing fetch failing",
@@ -441,7 +443,7 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 			name: "registry body an image manifest with no layers",
 			mutate: func(url string, resp fakeResponse) fakeResponse {
 				if url == manifestURL {
-					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{"digest":"sha256:` + strings.Repeat("f", 64) + `"}}`}
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":"sha256:` + strings.Repeat("f", 64) + `","size":3215}}`}
 				}
 				return resp
 			},
@@ -451,7 +453,57 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 			name: "registry body an image manifest with an invalid layer digest",
 			mutate: func(url string, resp fakeResponse) fakeResponse {
 				if url == manifestURL {
-					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{"digest":"sha256:` + strings.Repeat("f", 64) + `"},"layers":[{"digest":"sha256:short"},{"digest":"sha256:` + strings.Repeat("e", 64) + `"}]}`}
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":"sha256:` + strings.Repeat("f", 64) + `","size":3215},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:short","size":123},{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:` + strings.Repeat("e", 64) + `","size":456}]}`}
+				}
+				return resp
+			},
+			reason: "image manifest with an invalid layer descriptor",
+		},
+		{
+			name: "registry body a manifest index whose descriptor is missing its mediaType",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"manifests":[{"digest":"sha256:` + strings.Repeat("f", 64) + `","size":123}]}`}
+				}
+				return resp
+			},
+			reason: "manifest index with an invalid manifest descriptor",
+		},
+		{
+			name: "registry body a manifest index whose descriptor is missing its size",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("f", 64) + `"}]}`}
+				}
+				return resp
+			},
+			reason: "manifest index with an invalid manifest descriptor",
+		},
+		{
+			name: "registry body a manifest index whose descriptor carries a negative size",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("f", 64) + `","size":-1}]}`}
+				}
+				return resp
+			},
+			reason: "manifest index with an invalid manifest descriptor",
+		},
+		{
+			name: "registry body an image manifest whose config is missing its metadata",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{"digest":"sha256:` + strings.Repeat("f", 64) + `"},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:` + strings.Repeat("e", 64) + `","size":123}]}`}
+				}
+				return resp
+			},
+			reason: "image manifest with an invalid config descriptor",
+		},
+		{
+			name: "registry body an image manifest whose layer is missing its size",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":"sha256:` + strings.Repeat("f", 64) + `","size":3215},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:` + strings.Repeat("e", 64) + `"}]}`}
 				}
 				return resp
 			},
@@ -477,6 +529,91 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 			}
 			if !strings.Contains(res.reason, tc.reason) {
 				t.Errorf("the unknown reason %q does not name %q", res.reason, tc.reason)
+			}
+		})
+	}
+}
+
+// TestValidateRegistryManifest pins the registry shape guard
+// directly: the recorded real quay.io manifest, a well-formed image
+// manifest, and a well-formed manifest index are the tag's record —
+// a zero size is a present size, distinct from a missing one — and
+// every descriptor-shape refusal carries its fixed reason.
+func TestValidateRegistryManifest(t *testing.T) {
+	hex64 := strings.Repeat("f", 64)
+	const manifestMediaType = "application/vnd.oci.image.manifest.v1+json"
+	for _, tc := range []struct {
+		name   string
+		body   string
+		reason string // empty: the body is the tag's record
+	}{
+		{
+			name: "the recorded real image manifest",
+			body: recordedConfigmapRegistryManifest(t),
+		},
+		{
+			name: "a well-formed image manifest",
+			body: manifestWithLayers(baseLayerBody),
+		},
+		{
+			name: "a well-formed manifest index",
+			body: `{"schemaVersion":2,"manifests":[{"mediaType":"` + manifestMediaType + `","digest":"sha256:` + hex64 + `","size":123}]}`,
+		},
+		{
+			name: "a zero-sized descriptor is a present size",
+			body: `{"schemaVersion":2,"manifests":[{"mediaType":"` + manifestMediaType + `","digest":"sha256:` + hex64 + `","size":0}]}`,
+		},
+		{
+			name:   "not JSON",
+			body:   "<html>maintenance</html>",
+			reason: "does not parse as JSON",
+		},
+		{
+			name:   "not schemaVersion 2",
+			body:   `{"schemaVersion":1,"manifests":[]}`,
+			reason: "does not carry schemaVersion 2",
+		},
+		{
+			name:   "neither manifest nor index",
+			body:   `{"schemaVersion":2,"errors":[{"message":"maintenance"}]}`,
+			reason: "neither an image manifest nor a manifest index",
+		},
+		{
+			name:   "index descriptor missing its mediaType",
+			body:   `{"schemaVersion":2,"manifests":[{"digest":"sha256:` + hex64 + `","size":123}]}`,
+			reason: "manifest index with an invalid manifest descriptor",
+		},
+		{
+			name:   "index descriptor missing its size",
+			body:   `{"schemaVersion":2,"manifests":[{"mediaType":"` + manifestMediaType + `","digest":"sha256:` + hex64 + `"}]}`,
+			reason: "manifest index with an invalid manifest descriptor",
+		},
+		{
+			name:   "index descriptor with a negative size",
+			body:   `{"schemaVersion":2,"manifests":[{"mediaType":"` + manifestMediaType + `","digest":"sha256:` + hex64 + `","size":-1}]}`,
+			reason: "manifest index with an invalid manifest descriptor",
+		},
+		{
+			name:   "image manifest config missing its metadata",
+			body:   `{"schemaVersion":2,"config":{"digest":"sha256:` + hex64 + `"},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:` + hex64 + `","size":123}]}`,
+			reason: "image manifest with an invalid config descriptor",
+		},
+		{
+			name:   "image manifest layer missing its size",
+			body:   `{"schemaVersion":2,"config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":"sha256:` + hex64 + `","size":3215},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:` + hex64 + `"}]}`,
+			reason: "image manifest with an invalid layer descriptor",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateRegistryManifest([]byte(tc.body))
+			if tc.reason == "" {
+				if err != nil {
+					t.Fatalf("validateRegistryManifest refused the tag's record: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("validateRegistryManifest = %v, want a refusal naming %q", err, tc.reason)
 			}
 		})
 	}
