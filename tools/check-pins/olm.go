@@ -198,8 +198,8 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 	if len(details) == 0 {
 		return result{
 			state: stateCurrent,
-			reason: fmt.Sprintf("the pinned OLM release %s is the listing's newest stable release; its %s and %s match their reviewed digests; its go.mod names %s %s, matching the pinned configmap registry image's tag; and the pinned tag's manifest on the registry still hashes to the pinned digest",
-				olm.DefaultVersion, olmCrdsFile, olmOlmFile, olmOperatorRegistryModule, named),
+			reason: fmt.Sprintf("no OLM release newer than %s exists (the listing's newest stable release is %s); the pinned release's %s and %s match their reviewed digests; its go.mod names %s %s, matching the pinned configmap registry image's tag; and the pinned tag's manifest on the registry still hashes to the pinned digest",
+				olm.DefaultVersion, newest, olmCrdsFile, olmOlmFile, olmOperatorRegistryModule, named),
 		}, nil
 	}
 	return result{state: stateDrifted, details: details}, nil
@@ -240,17 +240,21 @@ func operatorRegistryVersion(gomod []byte) (string, error) {
 	return named, nil
 }
 
+// registryDescriptor is the descriptor subset the shape validation
+// reads: the digest that identifies the described content.
+type registryDescriptor struct {
+	Digest string `json:"digest"`
+}
+
 // registryManifestShape is the subset of a registry image manifest or
 // manifest index that the shape validation reads: the schema version,
-// the index's manifest list, and the image manifest's config.
+// the image manifest's config and layer descriptors, and the index's
+// manifest descriptors.
 type registryManifestShape struct {
-	SchemaVersion int `json:"schemaVersion"`
-	Manifests     []struct {
-		Digest string `json:"digest"`
-	} `json:"manifests"`
-	Config *struct {
-		Digest string `json:"digest"`
-	} `json:"config"`
+	SchemaVersion int                  `json:"schemaVersion"`
+	Manifests     []registryDescriptor `json:"manifests"`
+	Config        *registryDescriptor  `json:"config"`
+	Layers        []registryDescriptor `json:"layers"`
 }
 
 // validateRegistryManifest refuses a 200 body that is not a registry
@@ -258,8 +262,12 @@ type registryManifestShape struct {
 // digest rule is defined on. A registry can answer 200 with an error
 // document or a maintenance page; hashing such a body would report a
 // same-tag digest change that is really an unknown, so the shape is
-// proven before the hash. Every refusal is a fixed reason; no body
-// bytes are echoed into one.
+// proven before the hash. Recognizable means valid descriptors: an
+// image manifest carries a config and at least one layer, an index
+// carries at least one manifest, and every descriptor carries a full
+// sha256 digest — a body whose descriptors are absent or digest-less
+// is not the tag's record either. Every refusal is a fixed reason; no
+// body bytes are echoed into one.
 func validateRegistryManifest(body []byte) error {
 	var shape registryManifestShape
 	if err := json.Unmarshal(body, &shape); err != nil {
@@ -268,10 +276,37 @@ func validateRegistryManifest(body []byte) error {
 	if shape.SchemaVersion != 2 {
 		return fmt.Errorf("the pinned tag's registry body does not carry schemaVersion 2")
 	}
-	if len(shape.Manifests) == 0 && shape.Config == nil {
+	switch {
+	case len(shape.Manifests) > 0:
+		for _, manifest := range shape.Manifests {
+			if !validDescriptorDigest(manifest.Digest) {
+				return fmt.Errorf("the pinned tag's registry body is a manifest index with an invalid manifest descriptor")
+			}
+		}
+	case shape.Config != nil:
+		if !validDescriptorDigest(shape.Config.Digest) {
+			return fmt.Errorf("the pinned tag's registry body is an image manifest with an invalid config descriptor")
+		}
+		if len(shape.Layers) == 0 {
+			return fmt.Errorf("the pinned tag's registry body is an image manifest with no layer descriptors")
+		}
+		for _, layer := range shape.Layers {
+			if !validDescriptorDigest(layer.Digest) {
+				return fmt.Errorf("the pinned tag's registry body is an image manifest with an invalid layer descriptor")
+			}
+		}
+	default:
 		return fmt.Errorf("the pinned tag's registry body is neither an image manifest nor a manifest index (no image config, no manifest list)")
 	}
 	return nil
+}
+
+// validDescriptorDigest reports whether digest is a full sha256
+// digest — the digest form the enforcing pins and every descriptor
+// the checkers read carry.
+func validDescriptorDigest(digest string) bool {
+	hexRun, ok := strings.CutPrefix(digest, "sha256:")
+	return ok && digestHex.MatchString(hexRun)
 }
 
 // registryManifestURL builds the registry API URL that reads the

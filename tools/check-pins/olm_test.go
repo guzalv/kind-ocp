@@ -32,14 +32,14 @@ func checkOLMResult(t *testing.T, tr *fakeTransport, table map[string]string) re
 }
 
 // TestCheckOLMCurrent pins the all-clear: the pinned release's two
-// assets matching the (caller-built) reviewed digests, the pinned
-// release being the listing's newest stable release, the release's
-// go.mod naming the operator-registry version the pinned image
-// carries, and the recorded quay.io manifest for the pinned tag still
-// hashing to the pinned digest — every URL derived from the enforcing
-// constants. The asset downloads go through GitHub's signed
-// release-asset redirect, which is followed to the CDN with no
-// Referer sent.
+// assets matching the (caller-built) reviewed digests, no OLM release
+// newer than the pin existing (the listing's newest stable release
+// being the pin), the release's go.mod naming the operator-registry
+// version the pinned image carries, and the recorded quay.io manifest
+// for the pinned tag still hashing to the pinned digest — every URL
+// derived from the enforcing constants. The asset downloads go
+// through GitHub's signed release-asset redirect, which is followed
+// to the CDN with no Referer sent.
 func TestCheckOLMCurrent(t *testing.T) {
 	files := olmCurrentFiles(t, nil)
 	tr := &fakeTransport{files: files}
@@ -48,7 +48,8 @@ func TestCheckOLMCurrent(t *testing.T) {
 		t.Fatalf("state = %v, want current; reason %q, details %+v", res.state, res.reason, res.details)
 	}
 	for _, want := range []string{
-		"the pinned OLM release " + olm.DefaultVersion + " is the listing's newest stable release",
+		"no OLM release newer than " + olm.DefaultVersion + " exists",
+		"the listing's newest stable release is " + olm.DefaultVersion,
 		"match their reviewed digests",
 		olmOperatorRegistryModule,
 		"matching the pinned configmap registry image's tag",
@@ -200,11 +201,12 @@ func TestCheckOLMVersionSignalDrift(t *testing.T) {
 }
 
 // republishedManifestBody stands in for a re-published image: a
-// well-formed registry manifest (the shape validation accepts — an
-// image manifest carries a config) whose bytes hash to something
-// other than the recorded manifest's digest.
+// well-formed image manifest (the shape validation accepts — a config
+// descriptor and at least one layer descriptor, every digest a full
+// sha256) whose bytes hash to something other than the recorded
+// manifest's digest.
 func republishedManifestBody() string {
-	return `{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":1,"digest":"sha256:` + strings.Repeat("f", 64) + `"}}`
+	return manifestWithLayers(baseLayerBody)
 }
 
 // TestCheckOLMQuayTagDigestDrift pins the same-tag rule on the
@@ -320,9 +322,10 @@ func TestCheckOLMUnknownOnOutage(t *testing.T) {
 // covered: a listing page that does not parse, a go.mod naming a
 // version that is not a plain release tag, and a registry body that
 // is not a manifest or manifest index (not JSON, not schemaVersion 2,
-// or neither shape) — the shape is proven before the same-tag hash,
-// so a registry error page behind a 200 can never read as a digest
-// change.
+// neither shape, or recognizable only with invalid descriptors — a
+// digest-less or empty descriptor is not the tag's record) — the
+// shape is proven before the same-tag hash, so a registry error page
+// behind a 200 can never read as a digest change.
 func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 	registryName, registryTag, _ := pinnedConfigmapRegistry(t)
 	manifestURL, err := registryManifestURL(registryName, registryTag)
@@ -413,6 +416,46 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 				return resp
 			},
 			reason: "neither an image manifest nor a manifest index",
+		},
+		{
+			name: "registry body a manifest index with an empty descriptor",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"manifests":[{}]}`}
+				}
+				return resp
+			},
+			reason: "manifest index with an invalid manifest descriptor",
+		},
+		{
+			name: "registry body an image manifest with a digest-less config",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{}}`}
+				}
+				return resp
+			},
+			reason: "image manifest with an invalid config descriptor",
+		},
+		{
+			name: "registry body an image manifest with no layers",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{"digest":"sha256:` + strings.Repeat("f", 64) + `"}}`}
+				}
+				return resp
+			},
+			reason: "image manifest with no layer descriptors",
+		},
+		{
+			name: "registry body an image manifest with an invalid layer digest",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == manifestURL {
+					return fakeResponse{status: 200, body: `{"schemaVersion":2,"config":{"digest":"sha256:` + strings.Repeat("f", 64) + `"},"layers":[{"digest":"sha256:short"},{"digest":"sha256:` + strings.Repeat("e", 64) + `"}]}`}
+				}
+				return resp
+			},
+			reason: "image manifest with an invalid layer descriptor",
 		},
 		{
 			name: "registry manifest read failing",

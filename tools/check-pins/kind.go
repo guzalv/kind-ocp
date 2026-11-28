@@ -129,12 +129,15 @@ func checkKind(ctx context.Context, c *boundedClient, library string) (result, e
 // githubRelease is the subset of a GitHub releases-API payload the
 // checkers read: the release's tag, its body (the notes), and the two
 // flags that keep a listing entry out of the newest-stable-release
-// determination.
+// determination. The flags are pointers so their absence is
+// detectable: the listing walk requires every entry to carry them,
+// because an omitted flag read as false would fabricate a stable
+// release.
 type githubRelease struct {
 	TagName    string `json:"tag_name"`
 	Body       string `json:"body"`
-	Draft      bool   `json:"draft"`
-	Prerelease bool   `json:"prerelease"`
+	Draft      *bool  `json:"draft"`
+	Prerelease *bool  `json:"prerelease"`
 }
 
 // releasesListingURL builds one release-listing page's URL — the
@@ -172,11 +175,14 @@ func fetchGitHubRelease(ctx context.Context, c *boundedClient, url string) (gith
 // complete by construction: it stops only on a partial page (the
 // listing's own end — the API serves an empty page past it), and a
 // listing still full at the page bound is an error, because a
-// truncated listing cannot prove a maximum. Drafts, prereleases, and
-// tags that are not plain vX.Y.Z release tags are skipped — the same
-// discipline the Cincinnati checker applies to non-GA channel nodes —
-// and a listing with no stable release at all is an error too. Every
-// error carries a fixed reason: no upstream tag string is echoed.
+// truncated listing cannot prove a maximum. A page that is not a
+// JSON array, or an entry without the fields the determination
+// reads, is an error too — never a record to guess from. Drafts,
+// prereleases, and tags that are not plain vX.Y.Z release tags are
+// skipped — the same discipline the Cincinnati checker applies to
+// non-GA channel nodes — and a listing with no stable release at all
+// is an error too. Every error carries a fixed reason: no upstream
+// tag string is echoed.
 func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) (string, [3]int, error) {
 	var newestTag string
 	var newest [3]int
@@ -186,12 +192,34 @@ func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) 
 		if err != nil {
 			return "", [3]int{}, fmt.Errorf("fetching the release listing: %w", err)
 		}
+		// A listing page is the reviewed API's shape only as a JSON
+		// array. The JSON literal null also unmarshals into a nil
+		// slice without error, which would end the walk early and
+		// return the pages read so far as a complete record, so the
+		// page's JSON kind is proven before its entries are read. An
+		// empty array stays a valid end page.
+		var rawPage json.RawMessage
+		if err := json.Unmarshal(body, &rawPage); err != nil {
+			return "", [3]int{}, fmt.Errorf("the release listing does not parse as JSON")
+		}
+		if len(rawPage) == 0 || rawPage[0] != '[' {
+			return "", [3]int{}, fmt.Errorf("the release listing page is not a JSON array")
+		}
 		var listing []githubRelease
-		if err := json.Unmarshal(body, &listing); err != nil {
+		if err := json.Unmarshal(rawPage, &listing); err != nil {
 			return "", [3]int{}, fmt.Errorf("the release listing does not parse as JSON")
 		}
 		for _, release := range listing {
-			if release.Draft || release.Prerelease {
+			// Every entry must carry the three fields the
+			// determination reads. The API always serves them; an
+			// entry that omits a flag is not the reviewed listing's
+			// shape (reading the omission as false would fabricate a
+			// stable release), and an entry with no tag cannot be
+			// classified at all.
+			if release.TagName == "" || release.Draft == nil || release.Prerelease == nil {
+				return "", [3]int{}, fmt.Errorf("the release listing carries an entry without the fields the newest-release determination reads (tag_name, draft, prerelease)")
+			}
+			if *release.Draft || *release.Prerelease {
 				continue
 			}
 			version, ok := releaseTagVersion(release.TagName)
@@ -215,49 +243,52 @@ func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) 
 // refTokenChars is the character class that can continue an image
 // reference token: registry hosts and ports, repository paths, tags,
 // digest algorithms, and hex digests — plus the separators between
-// them. A reference delimited on both sides by characters outside
-// this class is a complete token, not a fragment of a longer one.
+// them. A maximal run of these characters is a complete token,
+// bounded on both sides by a character that cannot continue an image
+// reference.
 const refTokenChars = `A-Za-z0-9._/:@-`
 
-// notesImagePattern builds the pattern that finds one complete image
-// reference token in release notes: the exact name:tag (quoted — the
-// tag is pin-derived text), then @sha256: and exactly 64 lowercase
-// hex characters, delimited on both sides by a character that cannot
-// continue an image reference. The delimiters are what make the match
-// a token read rather than a substring scrape: a reference nested in
-// a different registry's name (…/kindest/node:v1.36.4@…) is preceded
-// by a token character and never matches, and a digest run that does
-// not end at exactly 64 hex characters (a 65th hex digit, or any
-// letter glued to the 64th) is followed by a token character and
-// never matches either.
-func notesImagePattern(name, tag string) *regexp.Regexp {
-	leading := `(?:\A|[^` + refTokenChars + `])`
-	trailing := `(?:\z|[^` + refTokenChars + `])`
-	return regexp.MustCompile(leading + regexp.QuoteMeta(name+":"+tag) + `@sha256:([0-9a-f]{64})` + trailing)
-}
+// refTokenPattern finds one maximal run of image-reference token
+// characters — one complete reference token. The notes are split
+// into these tokens once and each token is compared against the
+// exact pinned reference, so every occurrence is always visible: a
+// pattern that consumes a delimiter to bound one match would hide a
+// reference sharing that delimiter (two references separated by a
+// single space or newline), and the first of such a pair could be
+// accepted where the record disagrees with itself.
+var refTokenPattern = regexp.MustCompile(`[` + refTokenChars + `]+`)
 
 // nodeImageDigestFromNotes reads the digest a kind release's notes
 // carry for one node image tag. The notes record every pre-built
 // image of the release as an exact digest-pinned reference token and
 // may name the default image a second time, so the tag can appear
-// more than once — but every occurrence must agree. The first valid
-// token's digest is the record, and the first disagreement with it
-// refuses: a tag the notes do not carry as a complete token, or
-// occurrences that disagree, are shapes the checker refuses to guess
-// from. The 64-hex length is enforced by the pattern itself, so every
-// match's capture is a full sha256 by construction.
+// more than once — but every occurrence must agree. A token carries
+// the pin's record only when it is exactly name:tag@sha256: followed
+// by a full 64-hex-character sha256: a digest run that does not end
+// there (a 65th hex character, or any token character glued to the
+// 64th) and a reference nested in a different registry's name
+// (…/kindest/node:v1.36.4@…) are different tokens, not the pin's
+// record. Zero valid tokens, or occurrences that disagree, are
+// shapes the checker refuses to guess from.
 func nodeImageDigestFromNotes(notes, name, tag string) (string, error) {
-	matches := notesImagePattern(name, tag).FindAllStringSubmatch(notes, -1)
-	if len(matches) == 0 {
+	prefix := name + ":" + tag + "@sha256:"
+	var digests []string
+	for _, token := range refTokenPattern.FindAllString(notes, -1) {
+		hexRun, ok := strings.CutPrefix(token, prefix)
+		if !ok || !digestHex.MatchString(hexRun) {
+			continue
+		}
+		digests = append(digests, hexRun)
+	}
+	if len(digests) == 0 {
 		return "", fmt.Errorf("carry no image-reference token for %s:%s — the release lists only the images it built, so the node image pin and the kind library pin may be out of sync", name, tag)
 	}
-	digest := matches[0][1]
-	for _, match := range matches[1:] {
-		if match[1] != digest {
+	for _, digest := range digests[1:] {
+		if digest != digests[0] {
 			return "", fmt.Errorf("carry conflicting digests for %s:%s — the release's own record disagrees with itself", name, tag)
 		}
 	}
-	return digest, nil
+	return digests[0], nil
 }
 
 // releaseTagVersion parses a vX.Y.Z release tag into a comparable

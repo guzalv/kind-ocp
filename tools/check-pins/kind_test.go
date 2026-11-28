@@ -226,13 +226,16 @@ func TestCheckKindUnknownOnAListingFailure(t *testing.T) {
 }
 
 // TestCheckKindListingWalk pins the walk behind the newest-release
-// determination. A full first page is followed to the next (the API
-// serves an empty page past the listing's end), so the newest stable
-// release is found wherever it lives; a listing still full at the
-// page bound cannot prove a semantic maximum, so the check reports
-// unknown rather than comparing against a truncated record; and a
-// listing with no stable release at all is unknown too — never a
-// vacuous current.
+// determination. A full first page is followed to the next, and an
+// empty page is the listing's end (the API serves one past the end),
+// so the newest stable release is found wherever it lives; a null
+// page after a full first page is refused — JSON null also
+// unmarshals into a nil slice, which would end the walk and return
+// the pages read so far as a complete record; a listing still full
+// at the page bound cannot prove a semantic maximum, so the check
+// reports unknown rather than comparing against a truncated record;
+// and a listing with no stable release at all is unknown too — never
+// a vacuous current.
 func TestCheckKindListingWalk(t *testing.T) {
 	v, ok := releaseTagVersion(testKindLibrary)
 	if !ok {
@@ -253,6 +256,40 @@ func TestCheckKindListingWalk(t *testing.T) {
 		}
 		if !tr.requested(releasesListingURL(kindReleasesAPI, 2)) {
 			t.Error("the walk never consulted the listing's second page")
+		}
+	})
+	t.Run("empty second page ends the walk", func(t *testing.T) {
+		tr := &fakeTransport{files: kindFiles(kindCurrentNotes(), testKindLibrary,
+			fullListingPage(v), []githubRelease{})}
+		res := checkKindResult(t, tr)
+		if res.state != stateCurrent {
+			t.Fatalf("state = %v, want current for an empty end page; reason %q, details %+v", res.state, res.reason, res.details)
+		}
+		if got := tr.requestCount(); got != 3 {
+			t.Errorf("the check made %d requests, want 3 (the release's payload plus both listing pages)", got)
+		}
+		if !tr.requested(releasesListingURL(kindReleasesAPI, 2)) {
+			t.Error("the walk never consulted the listing's second page")
+		}
+	})
+	t.Run("null second page after a full first page", func(t *testing.T) {
+		files := kindFiles(kindCurrentNotes(), testKindLibrary, fullListingPage(v))
+		files[releasesListingURL(kindReleasesAPI, 2)] = fakeResponse{status: 200, body: "null"}
+		tr := &fakeTransport{files: files}
+		res := checkKindResult(t, tr)
+		if res.state != stateUnknown {
+			t.Fatalf("state = %v, want unknown for a null listing page; details %+v", res.state, res.details)
+		}
+		for _, want := range []string{
+			"the newest-kind-release determination failed",
+			"is not a JSON array",
+		} {
+			if !strings.Contains(res.reason, want) {
+				t.Errorf("the unknown reason does not name %q: %q", want, res.reason)
+			}
+		}
+		if got := tr.requestCount(); got != 3 {
+			t.Errorf("the check made %d requests, want 3 (the release's payload plus both listing pages)", got)
 		}
 	})
 	t.Run("listing full at the page bound", func(t *testing.T) {
@@ -281,7 +318,7 @@ func TestCheckKindListingWalk(t *testing.T) {
 		listing := []githubRelease{
 			draftRelease("v0.99.0"),
 			prereleaseTag("v0.98.0"),
-			{TagName: "website"}, // not a release tag at all
+			stableRelease("website"), // a complete entry whose tag is not a release tag at all
 		}
 		res := checkKindResult(t, kindTestTransport(kindCurrentNotes(), listing))
 		if res.state != stateUnknown {
@@ -313,10 +350,14 @@ func fullListingPage(v [3]int) []githubRelease {
 // TestCheckKindUnknownOnUnexpectedShapes pins the shape rule: a
 // payload or notes body the checker cannot reduce to the reviewed
 // source's shape is unknown, never a guess — never drift. The notes
-// cases pin the token-boundary read: a reference glued into a longer
-// token, and a digest run that does not end at exactly 64 hex
-// characters, are no token at all — the same refusal as an absent
-// reference, never a malformed-digest guess.
+// cases pin the token read: a reference glued into a longer token, a
+// digest run that does not end at exactly 64 hex characters, and two
+// conflicting references sharing a single separator (the parser must
+// see both, not only the first), are no record at all. The listing
+// cases pin the walk's own shape rule: an entry that omits the
+// fields the determination reads — whose absent flags would default
+// to false and fabricate a stable release — is refused, never
+// classified.
 func TestCheckKindUnknownOnUnexpectedShapes(t *testing.T) {
 	_, tag, _, err := splitPinnedImage(config.DefaultKindNodeImage)
 	if err != nil {
@@ -386,6 +427,14 @@ func TestCheckKindUnknownOnUnexpectedShapes(t *testing.T) {
 			reason: "conflicting digests",
 		},
 		{
+			name: "notes with conflicting digests sharing one separator",
+			files: func() map[string]fakeResponse {
+				notes := "Images pre-built for this release:\n\n* " + tag + ": kindest/node:" + tag + "@sha256:" + kindRebuiltDigest + " kindest/node:" + tag + "@sha256:" + strings.Repeat("d", 64) + "\n"
+				return currentFiles(notes)
+			},
+			reason: "conflicting digests",
+		},
+		{
 			name: "unparseable listing page",
 			files: func() map[string]fakeResponse {
 				files := currentFiles(kindCurrentNotes())
@@ -393,6 +442,33 @@ func TestCheckKindUnknownOnUnexpectedShapes(t *testing.T) {
 				return files
 			},
 			reason: "does not parse as JSON",
+		},
+		{
+			name: "listing entry carrying only a tag",
+			files: func() map[string]fakeResponse {
+				files := currentFiles(kindCurrentNotes())
+				files[releasesListingURL(kindReleasesAPI, 1)] = fakeResponse{status: 200, body: `[{"tag_name":"v99.0.0"}]`}
+				return files
+			},
+			reason: "an entry without the fields the newest-release determination reads",
+		},
+		{
+			name: "listing entry missing one classification flag",
+			files: func() map[string]fakeResponse {
+				files := currentFiles(kindCurrentNotes())
+				files[releasesListingURL(kindReleasesAPI, 1)] = fakeResponse{status: 200, body: `[{"tag_name":"v99.0.0","prerelease":false}]`}
+				return files
+			},
+			reason: "an entry without the fields the newest-release determination reads",
+		},
+		{
+			name: "listing entry with no tag",
+			files: func() map[string]fakeResponse {
+				files := currentFiles(kindCurrentNotes())
+				files[releasesListingURL(kindReleasesAPI, 1)] = fakeResponse{status: 200, body: `[{"draft":false,"prerelease":false}]`}
+				return files
+			},
+			reason: "an entry without the fields the newest-release determination reads",
 		},
 	}
 	for _, tc := range cases {

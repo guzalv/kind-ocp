@@ -357,20 +357,24 @@ func githubReleaseJSON(tag, body string) string {
 	return string(b)
 }
 
+// boolPtr boxes b, so a marshalled listing entry carries its flags —
+// the newest-release determination requires every entry to.
+func boolPtr(b bool) *bool { return &b }
+
 // stableRelease, prereleaseTag, and draftRelease build release-listing
 // entries: a draft or a prerelease decoy carries a plain vX.Y.Z tag,
 // so only its flag can keep it out of the newest-stable-release
 // determination — the filtering the fixtures exist to exercise.
 func stableRelease(tag string) githubRelease {
-	return githubRelease{TagName: tag}
+	return githubRelease{TagName: tag, Draft: boolPtr(false), Prerelease: boolPtr(false)}
 }
 
 func prereleaseTag(tag string) githubRelease {
-	return githubRelease{TagName: tag, Prerelease: true}
+	return githubRelease{TagName: tag, Draft: boolPtr(false), Prerelease: boolPtr(true)}
 }
 
 func draftRelease(tag string) githubRelease {
-	return githubRelease{TagName: tag, Draft: true}
+	return githubRelease{TagName: tag, Draft: boolPtr(true), Prerelease: boolPtr(false)}
 }
 
 // releaseListingJSON renders one releases-API listing page over the

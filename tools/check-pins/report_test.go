@@ -79,8 +79,9 @@ func TestReportRendering(t *testing.T) {
 	}
 	want := `kind-ocp pins staleness report — 2026-11-27T17:00:00Z
 
-Weekly, advisory, check-only. Drift means an upstream moved, not that
-anything was updated. Bumps are human-merged; this tool edits nothing.
+Weekly, advisory, check-only. Drift means a pin no longer matches its
+source — an upstream moved, or the repo's own pins came untied — not
+that anything was updated. Bumps are human-merged; this tool edits nothing.
 A same-tag digest change is also an integrity signal: the enforcing
 code refuses bytes that no longer match a reviewed digest.
 
