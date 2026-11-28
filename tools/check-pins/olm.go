@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 
 	"golang.org/x/mod/modfile"
 
+	"github.com/guzalv/kind-ocp/internal/kube"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 )
 
@@ -22,6 +24,17 @@ import (
 // reviewed digest table (the same table the layer verifies every
 // cluster create against), reporting a same-tag digest change per
 // changed asset.
+//
+// A changed digest is drift only once the body proves it is the
+// release's manifest at all: on a mismatch the bytes are decoded
+// through the same manifest decoder the olm layer applies the assets
+// with (kube.DecodeManifests — multi-document YAML or JSON, every
+// document an object, at least one object), and a body that does not
+// decode is an unknown result with a fixed reason. GitHub's asset CDN
+// can answer 200 with an HTML maintenance page, and hashing that
+// would report a same-tag digest change that is really an
+// outage-shaped unknown — the same before-the-hash shape rule the
+// registry read's validation enforces on its side.
 //
 // The configmap registry image is tracked with its release by two
 // signals. The version signal is the release's go.mod at the tag: it
@@ -148,6 +161,17 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 			return unknownResult("fetching OLM %s's %s: %v", olm.DefaultVersion, file, err), nil
 		}
 		if got := sha256HexOf(body); got != digests[file] {
+			// The bytes are not what was reviewed. Before reading
+			// that as a same-tag digest change, prove the body is
+			// the release's manifest at all — decoded the same way
+			// the olm layer decodes the assets it applies —
+			// because the asset CDN can answer 200 with an HTML
+			// maintenance page, and hashing that would report a
+			// digest change that is really an unknown. The refusal
+			// is a fixed reason; no body bytes are echoed into it.
+			if _, err := kube.DecodeManifests(bytes.NewReader(body)); err != nil {
+				return unknownResult("OLM %s's %s does not match its reviewed digest, and the response does not decode as the release's manifest — whatever the asset endpoint served is not the release's bytes, so the digest comparison is not a completed comparison", olm.DefaultVersion, file), nil
+			}
 			details = append(details, driftDetail{
 				kind: driftSameTagDigest,
 				text: fmt.Sprintf("OLM %s's %s does not match its reviewed digest: got sha256:%s, want sha256:%s — the release's bytes are not what was reviewed", olm.DefaultVersion, file, got, digests[file]),

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -98,7 +99,11 @@ func TestCheckOLMCurrent(t *testing.T) {
 // TestCheckOLMAssetDigestDrift pins the same-release digest change:
 // a release asset whose bytes no longer hash to its reviewed digest
 // is a same-tag digest change naming the file and both digests — per
-// changed asset, so one changed asset reports one detail.
+// changed asset, so one changed asset reports one detail. The served
+// bodies decode as the release's manifest (recognizable YAML), so the
+// drift classification is a completed comparison — the coverage that
+// keeps a real re-publication of the assets reportable as drift while
+// unrecognizable bodies report unknown.
 func TestCheckOLMAssetDigestDrift(t *testing.T) {
 	t.Run("one changed asset", func(t *testing.T) {
 		table := map[string]string{
@@ -316,18 +321,27 @@ func TestCheckOLMUnknownOnOutage(t *testing.T) {
 	}
 }
 
+// cdnMaintenancePage is the HTML body a release-asset CDN can answer
+// 200 with — the payload behind the shape rule on the asset mismatch
+// path. It parses as one YAML scalar string, so the manifest decode
+// refuses it: an unrecognizable body is unknown, never false drift.
+const cdnMaintenancePage = "<!DOCTYPE html>\n<html>\n<head><title>Maintenance</title></head>\n<body>Github's release asset CDN is under maintenance.</body>\n</html>\n"
+
 // TestCheckOLMUnknownOnUnexpectedShapes pins the shape rule: a
 // payload the checker cannot reduce to the reviewed source's shape is
 // unknown, never a guess — never drift. Every new refusal path is
-// covered: a listing page that is not a JSON array, a go.mod naming a
-// version that is not a plain release tag, and a registry body that
-// is not a manifest or manifest index (not JSON, not schemaVersion 2,
-// neither shape, or recognizable only with invalid descriptors — a
-// digest-less or empty descriptor, or a valid digest on a descriptor
-// missing its mediaType or size or carrying a negative size, is not
-// the tag's record) — the shape is proven before the same-tag hash,
-// so a registry error page behind a 200 can never read as a digest
-// change.
+// covered: a release asset answering 200 with a body that does not
+// decode as the release's manifest (the asset CDN's maintenance page,
+// or an empty body — the bytes are not the release's, so the digest
+// comparison is not a completed comparison), a listing page that is
+// not a JSON array, a go.mod naming a version that is not a plain
+// release tag, and a registry body that is not a manifest or manifest
+// index (not JSON, not schemaVersion 2, neither shape, or recognizable
+// only with invalid descriptors — a digest-less or empty descriptor,
+// or a valid digest on a descriptor missing its mediaType or size or
+// carrying a negative size, is not the tag's record) — the shape is
+// proven before the same-tag hash, so a registry error page behind a
+// 200 can never read as a digest change.
 func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 	registryName, registryTag, _ := pinnedConfigmapRegistry(t)
 	manifestURL, err := registryManifestURL(registryName, registryTag)
@@ -339,6 +353,36 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 		mutate func(url string, resp fakeResponse) fakeResponse
 		reason string
 	}{
+		{
+			name: "release asset served as a maintenance page (crds.yaml)",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == olmAssetCDNURL(olmCrdsFile) {
+					return fakeResponse{status: 200, header: http.Header{"Content-Type": {"text/html"}}, body: cdnMaintenancePage}
+				}
+				return resp
+			},
+			reason: "does not decode as the release's manifest",
+		},
+		{
+			name: "release asset served as a maintenance page (olm.yaml)",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == olmAssetCDNURL(olmOlmFile) {
+					return fakeResponse{status: 200, header: http.Header{"Content-Type": {"text/html"}}, body: cdnMaintenancePage}
+				}
+				return resp
+			},
+			reason: "does not decode as the release's manifest",
+		},
+		{
+			name: "release asset served as an empty body",
+			mutate: func(url string, resp fakeResponse) fakeResponse {
+				if url == olmAssetCDNURL(olmOlmFile) {
+					return fakeResponse{status: 200}
+				}
+				return resp
+			},
+			reason: "does not decode as the release's manifest",
+		},
 		{
 			name: "unparseable release listing",
 			mutate: func(url string, resp fakeResponse) fakeResponse {
@@ -534,18 +578,18 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 	}
 }
 
-// TestValidateRegistryManifest pins the registry shape guard
-// directly: the recorded real quay.io manifest, a well-formed image
-// manifest, and a well-formed manifest index are the tag's record —
-// a zero size is a present size, distinct from a missing one — and
-// every descriptor-shape refusal carries its fixed reason.
+// TestValidateRegistryManifest pins the registry shape guard's
+// positive side directly: the recorded real quay.io manifest, a
+// well-formed image manifest, and a well-formed manifest index are
+// the tag's record — a zero size is a present size, distinct from a
+// missing one. The refusal paths are covered through-check
+// (TestCheckOLMUnknownOnUnexpectedShapes), one case per fixed reason.
 func TestValidateRegistryManifest(t *testing.T) {
 	hex64 := strings.Repeat("f", 64)
 	const manifestMediaType = "application/vnd.oci.image.manifest.v1+json"
 	for _, tc := range []struct {
-		name   string
-		body   string
-		reason string // empty: the body is the tag's record
+		name string
+		body string
 	}{
 		{
 			name: "the recorded real image manifest",
@@ -563,57 +607,10 @@ func TestValidateRegistryManifest(t *testing.T) {
 			name: "a zero-sized descriptor is a present size",
 			body: `{"schemaVersion":2,"manifests":[{"mediaType":"` + manifestMediaType + `","digest":"sha256:` + hex64 + `","size":0}]}`,
 		},
-		{
-			name:   "not JSON",
-			body:   "<html>maintenance</html>",
-			reason: "does not parse as JSON",
-		},
-		{
-			name:   "not schemaVersion 2",
-			body:   `{"schemaVersion":1,"manifests":[]}`,
-			reason: "does not carry schemaVersion 2",
-		},
-		{
-			name:   "neither manifest nor index",
-			body:   `{"schemaVersion":2,"errors":[{"message":"maintenance"}]}`,
-			reason: "neither an image manifest nor a manifest index",
-		},
-		{
-			name:   "index descriptor missing its mediaType",
-			body:   `{"schemaVersion":2,"manifests":[{"digest":"sha256:` + hex64 + `","size":123}]}`,
-			reason: "manifest index with an invalid manifest descriptor",
-		},
-		{
-			name:   "index descriptor missing its size",
-			body:   `{"schemaVersion":2,"manifests":[{"mediaType":"` + manifestMediaType + `","digest":"sha256:` + hex64 + `"}]}`,
-			reason: "manifest index with an invalid manifest descriptor",
-		},
-		{
-			name:   "index descriptor with a negative size",
-			body:   `{"schemaVersion":2,"manifests":[{"mediaType":"` + manifestMediaType + `","digest":"sha256:` + hex64 + `","size":-1}]}`,
-			reason: "manifest index with an invalid manifest descriptor",
-		},
-		{
-			name:   "image manifest config missing its metadata",
-			body:   `{"schemaVersion":2,"config":{"digest":"sha256:` + hex64 + `"},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:` + hex64 + `","size":123}]}`,
-			reason: "image manifest with an invalid config descriptor",
-		},
-		{
-			name:   "image manifest layer missing its size",
-			body:   `{"schemaVersion":2,"config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":"sha256:` + hex64 + `","size":3215},"layers":[{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","digest":"sha256:` + hex64 + `"}]}`,
-			reason: "image manifest with an invalid layer descriptor",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateRegistryManifest([]byte(tc.body))
-			if tc.reason == "" {
-				if err != nil {
-					t.Fatalf("validateRegistryManifest refused the tag's record: %v", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tc.reason) {
-				t.Fatalf("validateRegistryManifest = %v, want a refusal naming %q", err, tc.reason)
+			if err := validateRegistryManifest([]byte(tc.body)); err != nil {
+				t.Fatalf("validateRegistryManifest refused the tag's record: %v", err)
 			}
 		})
 	}

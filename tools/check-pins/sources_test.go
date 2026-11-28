@@ -499,8 +499,10 @@ func olmAssetFiles(version, file, body string) map[string]fakeResponse {
 }
 
 // testOLMCrdsBody and testOLMOlmBody are synthetic release-asset
-// bodies — any bytes work, because the asset comparison runs against
-// the digest table the test builds.
+// bodies: single-document Kubernetes manifests, so they decode as the
+// release's manifest — the asset comparison runs against the digest
+// table the test builds, and a mismatching body must stay
+// recognizable for the drift path to remain a completed comparison.
 const (
 	testOLMCrdsBody = "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\n"
 	testOLMOlmBody  = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
