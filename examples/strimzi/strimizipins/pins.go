@@ -7,11 +7,16 @@
 //
 // Bump: resolve the new OperatorHub community-operators bundle digest
 // (the strimzi-1.x channel head in the operatorhub.io catalog), edit
-// the constants below, run `make pin-strimzi-catalog`, and run the
-// example once. The CSV version, the Kafka version, and the Kafka
-// image must move together: the tool refuses a bundle whose CSV
-// version disagrees with OperatorVersion, and the Kafka image is the
-// one that CSV's image map carries for KafkaVersion.
+// the constants below, run `make pin-strimzi-catalog`, commit the
+// regenerated manifests, then delete and re-create the clusters
+// before running the example: the install's binding gate refuses a
+// cluster whose catalog server was staged from different bytes, so a
+// pin bump is delete-and-recreate by design (the running operator
+// would keep serving the old bytes otherwise). The CSV version, the
+// Kafka version, and the Kafka image must move together: the tool
+// refuses a bundle whose CSV version disagrees with OperatorVersion,
+// and the Kafka image is the one that CSV's image map carries for
+// KafkaVersion.
 package strimizipins
 
 const (

@@ -15,8 +15,10 @@
 package catalog
 
 import (
+	"crypto/sha256"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -324,13 +326,17 @@ func relatedImageRefs(parsed csv) []string {
 
 // Assembled is the committed catalog after one assembly: the
 // file-based-catalog stream the example's catalog server delivers,
-// plus the validated CSV the same assembly validated — the identity
-// the install's resolution wait requires and the Deployment names its
-// rollout wait polls — so the delivery and the waits cannot drift
-// apart.
+// the stream's SHA-256 — the content identity the delivery binds
+// into the catalog server pod's immutable spec and the install's
+// binding gate compares against a reused server — and the validated
+// CSV the same assembly validated: the identity the install's
+// resolution wait requires and the Deployment names its rollout wait
+// polls. One assembly carries all of them, so the delivery and the
+// waits cannot drift apart.
 type Assembled struct {
-	Stream string
-	CSV    Validated
+	Stream       string
+	StreamSHA256 string
+	CSV          Validated
 }
 
 // Assemble assembles the committed catalog once. The bundle entry
@@ -339,7 +345,10 @@ type Assembled struct {
 // output is deterministic, and the shared validator has already bound
 // the CSV's version and image references to the pins package — a
 // regenerated manifest set that ships a floating reference fails
-// here, before anything is applied to a cluster.
+// here, before anything is applied to a cluster. The returned
+// identity (the stream's SHA-256) is derived from the same bytes, so
+// a cluster's delivery can be bound to exactly what this run
+// assembled.
 func Assemble() (*Assembled, error) {
 	names, raw, err := committedManifests()
 	if err != nil {
@@ -421,7 +430,8 @@ func Assemble() (*Assembled, error) {
 	if err := catalogFitsItsConfigMap(stream); err != nil {
 		return nil, err
 	}
-	return &Assembled{Stream: stream, CSV: *validated}, nil
+	digest := sha256.Sum256([]byte(stream))
+	return &Assembled{Stream: stream, StreamSHA256: hex.EncodeToString(digest[:]), CSV: *validated}, nil
 }
 
 // committedManifests reads every committed manifest file and its

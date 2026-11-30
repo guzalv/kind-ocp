@@ -51,19 +51,21 @@ func wireForm(t *testing.T, obj *unstructured.Unstructured) *unstructured.Unstru
 }
 
 // TestCatalogObjectsCarryTheServingGotchas pins the catalog server's
-// shape: the single-key ConfigMap holding exactly the assembled
-// stream, the Service that selects the pod, and the pod itself — the
-// pinned opm image overridden to serve this repo's content, the
-// subPath-mounted single served file inside an otherwise-empty
-// directory, the olm.catalogSource label against OLM's default-deny
-// ingress policy, no ServiceAccount token, restricted PodSecurity,
-// and the gRPC health probe as readiness.
+// shape: the single-key immutable ConfigMap holding exactly the
+// assembled stream, the Service that selects the pod, and the pod
+// itself — the pinned opm image overridden to serve this repo's
+// content, the subPath-mounted single served file inside an
+// otherwise-empty directory, the olm.catalogSource label against
+// OLM's default-deny ingress policy, no ServiceAccount token,
+// restricted PodSecurity, the gRPC health probe as readiness, and
+// the stream's SHA-256 bound into the pod's immutable spec as its
+// content identity.
 func TestCatalogObjectsCarryTheServingGotchas(t *testing.T) {
 	assembled, err := catalog.Assemble()
 	if err != nil {
 		t.Fatalf("catalog.Assemble: %v", err)
 	}
-	objs := catalogObjects(assembled.Stream)
+	objs := catalogObjects(assembled)
 	if len(objs) != 3 {
 		t.Fatalf("catalogObjects rendered %d objects, want 3 (ConfigMap, Service, Pod)", len(objs))
 	}
@@ -77,6 +79,9 @@ func TestCatalogObjectsCarryTheServingGotchas(t *testing.T) {
 	}
 	if got := configMap.Data[catalogDataKey]; got != assembled.Stream {
 		t.Errorf("the catalog ConfigMap does not carry the assembled stream byte-for-byte (%d vs %d bytes)", len(got), len(assembled.Stream))
+	}
+	if configMap.Immutable == nil || !*configMap.Immutable {
+		t.Error("the catalog ConfigMap is not immutable — its content could change under the running server, and the bytes a subPath mount serves could never be verified against what a run assembled")
 	}
 
 	service := decodeAs[corev1.Service](t, objs[1])
@@ -118,6 +123,15 @@ func TestCatalogObjectsCarryTheServingGotchas(t *testing.T) {
 	}
 	if len(container.Ports) != 1 || container.Ports[0].ContainerPort != catalogPort {
 		t.Errorf("catalog server container ports = %v, want one on %d", container.Ports, catalogPort)
+	}
+	var identity string
+	for _, env := range container.Env {
+		if env.Name == catalogIdentityEnv {
+			identity = env.Value
+		}
+	}
+	if identity != assembled.StreamSHA256 {
+		t.Errorf("catalog server env %s = %q, want the assembled stream's SHA-256 %q — the pod's immutable spec must carry the content identity the binding gate compares", catalogIdentityEnv, identity, assembled.StreamSHA256)
 	}
 	probe := container.ReadinessProbe
 	if probe == nil || probe.Exec == nil || len(probe.Exec.Command) == 0 || probe.Exec.Command[0] != "/usr/bin/grpc_health_probe" {

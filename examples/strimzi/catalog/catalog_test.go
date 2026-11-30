@@ -2,7 +2,9 @@ package catalog
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -600,7 +602,10 @@ func TestCatalogAssembly(t *testing.T) {
 }
 
 // TestCatalogIsDeterministic pins the assembly's determinism: the same
-// committed manifests render to the same bytes.
+// committed manifests render to the same bytes, and the same bytes
+// derive the same content identity — the binding gate compares that
+// identity across runs, so a digest that moved while the bytes stood
+// still would strand every converged cluster.
 func TestCatalogIsDeterministic(t *testing.T) {
 	first, err := Assemble()
 	if err != nil {
@@ -612,6 +617,13 @@ func TestCatalogIsDeterministic(t *testing.T) {
 	}
 	if first.Stream != second.Stream {
 		t.Error("Assemble is not deterministic: the same manifests rendered to different bytes")
+	}
+	if first.StreamSHA256 != second.StreamSHA256 {
+		t.Error("Assemble derived different identities from the same bytes")
+	}
+	digest := sha256.Sum256([]byte(first.Stream))
+	if first.StreamSHA256 != hex.EncodeToString(digest[:]) {
+		t.Errorf("the assembled identity %q is not the SHA-256 of the assembled stream", first.StreamSHA256)
 	}
 }
 

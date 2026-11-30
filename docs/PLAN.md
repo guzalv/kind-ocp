@@ -1611,6 +1611,28 @@ every claim was read from the named source, not assumed.
   64 KiB headroom margin, so a bundle bump that approaches the 1 MiB
   ConfigMap cap fails the bump — the moment to split the delivery —
   instead of failing a run on a cluster.
+- The delivery is verifiably bound to the bytes it serves (security
+  round, 2026-11-30). The ConfigMap is `immutable: true`, so its data
+  can never change under a running server — a changed catalog can
+  only arrive as a new object, never as an in-place relabel of the
+  one a running server snapshotted — and the catalog server pod's
+  immutable spec carries the assembled stream's SHA-256
+  (`KIND_OCP_CATALOG_SHA256`), bound at creation and uneditable
+  after. The install's binding gate reads both, through the
+  preflight's budget, before anything is applied: a reused pod whose
+  identity is absent or foreign, a mutable ConfigMap, different
+  bytes, or a pod whose ConfigMap is gone is refused with the one
+  remedy that is always safe — delete and re-create — and a refusal
+  applies nothing at all. The gate closes the gap the CSV-name tie
+  could not: a same-version bundle respin keeps the CSV and
+  Deployment names every wait checks, and a subPath mount is a
+  snapshot the kubelet never refreshes, so without the gate a re-run
+  could re-apply new bytes under a Ready old server and report the
+  old install as converged (the finding's exact shape — reproduced
+  hermetically: with the gate compiled out, a Ready pod staged from
+  respin bytes over an immutable respin ConfigMap, beside a resolved
+  Subscription, a Succeeded same-named CSV, and a rolled-out
+  same-named Deployment, installs "successfully").
 
 ### The OLM install (increment 2)
 
@@ -1657,14 +1679,18 @@ every claim was read from the named source, not assumed.
   resolution wait requires, and the Deployment names the rollout wait
   polls — so the delivery and the waits cannot drift apart.
 - A pin bump is delete-and-recreate, not an in-place upgrade, and the
-  example treats it that way by construction: applying a new catalog
-  ConfigMap does not refresh the running server pod's subPath mount
-  (kubelet neither restarts nor re-mounts a pod on ConfigMap content
-  change), and a cluster whose Subscription already resolved the
-  previous pin keeps naming that CSV — which the resolution wait
-  above refuses by design. A bumped pin therefore wants
-  `kind-ocp delete` and a fresh run, unless a future increment
-  explicitly builds in-place upgrade support.
+  delivery enforces it from three sides: the ConfigMap is immutable
+  (an apply with changed bytes is refused by the API server, never a
+  silent relabel), the binding gate refuses a reused server it cannot
+  bind to the new bytes, and the resolution wait refuses a
+  Subscription that resolved a different CSV name. The security round
+  completed the earlier construction argument (2026-11-30): the
+  CSV-name tie alone refuses only a bump that changes the CSV's name
+  — a same-version respin keeps every name the waits check, which is
+  exactly the gap the binding gate closes. A bumped pin therefore
+  wants `kind-ocp delete` and a fresh run; the regeneration
+  instructions in the pins package and the tool say so, and no
+  in-place upgrade support exists or is planned.
 - The recipe's cluster driving goes through the public kindocp façade
   — `config.Resolve` with an empty Env (no ambient config can change
   what it deploys; the full profile is the package default it
@@ -1696,6 +1722,25 @@ every claim was read from the named source, not assumed.
   through the `olm.catalogSource`-labeled pod). A second run
   converged in 9.8s wall clock: every apply a no-op, every wait
   already satisfied.
+- Security-round live proof 2026-11-30 (same machine and prefix,
+  binary rebuilt from the remedy): run against the clusters the
+  pre-remedy code had installed, the gate refused before any apply —
+  the pod carried no identity — with the delete-and-recreate
+  diagnostic; after delete, create, and a fresh install the delivery
+  measured bound on both clusters (immutable ConfigMap; the sha256
+  of the served catalog.json equal to the pod's identity env,
+  c1c4617f…); a re-run converged in 9.4s with identical
+  resourceVersions and pod UID (no-op applies, no pod recreation); a
+  sabotaged cluster-2 ConfigMap recreated with different bytes under
+  the still-Ready old pod — Subscription resolved, CSV Succeeded,
+  Deployment 1/1, every pre-remedy wait satisfiable — was refused
+  naming the different bytes with nothing applied, while the API
+  server separately refused patching the immutable ConfigMap
+  ("field is immutable when `immutable` is set"); a pod left without
+  its ConfigMap was refused by that branch's own diagnostic; and
+  deleting the sabotaged pod and ConfigMap let the next run converge
+  the delivery again (both recreated, identity restored, every wait
+  satisfied, exit 0).
 
 ### Topology decisions (increments 3–4 will carry them)
 

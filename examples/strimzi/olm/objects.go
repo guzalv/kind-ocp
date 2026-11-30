@@ -48,21 +48,31 @@ func namespaceObject(name string) *unstructured.Unstructured {
 // carrying the assembled catalog, the Service exposing it, and the Pod
 // serving it. Readiness is the gRPC health probe, which is the signal
 // the install waits on before it applies anything that resolves
-// against the catalog.
-func catalogObjects(stream string) []*unstructured.Unstructured {
+// against the catalog. The ConfigMap is immutable and the pod's spec
+// carries the stream's SHA-256, so a reused server can be verifiably
+// bound to the bytes this run assembled (the binding gate reads both
+// before anything is applied).
+func catalogObjects(assembled *catalog.Assembled) []*unstructured.Unstructured {
 	return []*unstructured.Unstructured{
-		catalogConfigMap(stream),
+		catalogConfigMap(assembled.Stream),
 		catalogService(),
-		catalogServerPod(),
+		catalogServerPod(assembled.StreamSHA256),
 	}
 }
 
 // catalogConfigMap carries the assembled file-based catalog under one
-// key.
+// key, immutable: a subPath mount is a snapshot the kubelet never
+// refreshes, so a ConfigMap whose data could change under a running
+// server could never be proven to hold the bytes that server serves.
+// Immutability closes that hole from the API side — a changed catalog
+// can only arrive as a new object, never as an in-place relabel of
+// the one a running server snapshotted.
 func catalogConfigMap(stream string) *unstructured.Unstructured {
+	immutable := true
 	return mustUnstructured(&corev1.ConfigMap{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{Name: catalogServerName, Namespace: catalogNamespace, Labels: catalogLabels()},
+		Immutable:  &immutable,
 		Data:       map[string]string{catalogDataKey: stream},
 	})
 }
@@ -93,9 +103,12 @@ func catalogService() *unstructured.Unstructured {
 // its timestamped directory) reads as duplicate catalog content to
 // opm's walker. A subPath mount is a snapshot: kubelet does not
 // refresh it on ConfigMap content change, so a pin bump is
-// delete-and-recreate, not a re-apply (see PLAN §10). The pod needs
-// no ServiceAccount token: the catalog is inert content.
-func catalogServerPod() *unstructured.Unstructured {
+// delete-and-recreate, not a re-apply — and because that is true, the
+// pod's immutable spec carries the stream's SHA-256 as its content
+// identity, which the binding gate compares against the bytes a
+// re-run assembled before anything is applied (see PLAN §10). The pod
+// needs no ServiceAccount token: the catalog is inert content.
+func catalogServerPod(streamSHA256 string) *unstructured.Unstructured {
 	probe := &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{
 			Exec: &corev1.ExecAction{Command: []string{"/usr/bin/grpc_health_probe", "-addr=:50051", "-rpc-timeout=5s"}},
@@ -121,11 +134,16 @@ func catalogServerPod() *unstructured.Unstructured {
 				Name:            "catalog",
 				Image:           strimizipins.CatalogServerImage,
 				ImagePullPolicy: corev1.PullIfNotPresent,
-				Command:         []string{"/usr/bin/opm"},
-				Args:            []string{"serve", catalogMountDir},
-				Ports:           []corev1.ContainerPort{{Name: "grpc", ContainerPort: catalogPort}},
-				ReadinessProbe:  probe,
-				LivenessProbe:   probe,
+				// The identity env binds the pod to the exact catalog
+				// bytes it was staged to serve. It lives in the spec,
+				// which is immutable, so it cannot be edited onto a
+				// pod that was created from different bytes.
+				Env:            []corev1.EnvVar{{Name: catalogIdentityEnv, Value: streamSHA256}},
+				Command:        []string{"/usr/bin/opm"},
+				Args:           []string{"serve", catalogMountDir},
+				Ports:          []corev1.ContainerPort{{Name: "grpc", ContainerPort: catalogPort}},
+				ReadinessProbe: probe,
+				LivenessProbe:  probe,
 				SecurityContext: &corev1.SecurityContext{
 					AllowPrivilegeEscalation: &noEscalation,
 					Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},

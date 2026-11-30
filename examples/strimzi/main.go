@@ -12,6 +12,12 @@
 // OperatorHub community-operators bundle's manifests, served by a
 // digest-pinned opm image the run stages in the olm namespace, so OLM
 // resolves the Subscription against exactly the bytes committed here.
+// A reused catalog server is bound to those bytes before anything is
+// applied — an immutable ConfigMap plus the stream's SHA-256 in the
+// pod's immutable spec — so a cluster staged from different bytes (a
+// pin bump, or a same-version respin that keeps every name) is
+// refused with the delete-and-recreate remedy instead of reported as
+// converged.
 // The run waits until the Subscription resolves exactly the CSV those
 // bytes publish, that ClusterServiceVersion Succeeded, and its
 // Deployment rolled out, then prints what is running and the cleanup

@@ -22,9 +22,12 @@
 // To bump the example's Strimzi: resolve the new bundle digest from
 // the operatorhub.io catalog's strimzi-1.x channel head, edit the
 // pins in examples/strimzi/strimizipins, run `make
-// pin-strimzi-catalog`, commit the regenerated manifests, and re-run
-// the example. The tool refuses to write anything unless every check
-// passes.
+// pin-strimzi-catalog`, commit the regenerated manifests, then
+// delete and re-create the clusters and re-run the example — the
+// install's binding gate refuses a cluster whose catalog server was
+// staged from the previous pin's bytes (a pin bump is
+// delete-and-recreate by design). The tool refuses to write anything
+// unless every check passes.
 package main
 
 import (

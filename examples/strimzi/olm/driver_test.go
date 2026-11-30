@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
 )
 
@@ -101,6 +103,10 @@ func groupPath(groupVersion, namespace, resource, name string) string {
 }
 
 func podPath() string { return corePath(catalogNamespace, "pods", catalogServerName) }
+
+func configMapPath() string {
+	return corePath(catalogNamespace, "configmaps", catalogServerName)
+}
 
 func catalogSourcePath() string {
 	return groupPath("operators.coreos.com/v1alpha1", catalogNamespace, "catalogsources", catalogSourceName)
@@ -211,6 +217,7 @@ var assembledOnce = mustAssemble()
 var (
 	committedCSVName     = assembledOnce.CSV.Name
 	committedDeployments = assembledOnce.CSV.Deployments
+	committedDigest      = assembledOnce.StreamSHA256
 )
 
 func mustAssemble() *catalog.Assembled {
@@ -222,18 +229,39 @@ func mustAssemble() *catalog.Assembled {
 }
 
 // fakePod builds the catalog server pod's fixed GET body, Ready or
-// not.
-func fakePod(ready bool) map[string]any {
+// not, carrying the given catalog identity in its spec (empty: none,
+// the shape an older revision of this example staged).
+func fakePod(ready bool, identity string) map[string]any {
 	status := map[string]any{"phase": "Running"}
 	if ready {
 		status["conditions"] = []any{map[string]any{"type": "Ready", "status": "True"}}
+	}
+	container := map[string]any{"name": "catalog"}
+	if identity != "" {
+		container["env"] = []any{map[string]any{"name": catalogIdentityEnv, "value": identity}}
 	}
 	return map[string]any{
 		"kind":       "Pod",
 		"apiVersion": "v1",
 		"metadata":   map[string]any{"name": catalogServerName, "namespace": catalogNamespace},
+		"spec":       map[string]any{"containers": []any{container}},
 		"status":     status,
 	}
+}
+
+// fakeCatalogConfigMap builds the catalog ConfigMap's fixed GET body,
+// carrying the given stream under the served key, immutable or not.
+func fakeCatalogConfigMap(stream string, immutable bool) map[string]any {
+	configMap := map[string]any{
+		"kind":       "ConfigMap",
+		"apiVersion": "v1",
+		"metadata":   map[string]any{"name": catalogServerName, "namespace": catalogNamespace},
+		"data":       map[string]any{catalogDataKey: stream},
+	}
+	if immutable {
+		configMap["immutable"] = true
+	}
+	return configMap
 }
 
 // fakeSubscription builds the Subscription's fixed GET body, resolved
@@ -280,17 +308,29 @@ func fakeDeployment(name string, rolledOut bool) map[string]any {
 }
 
 // convergedWorld fixes the GET responses a fully converged cluster
-// serves: the catalog pod Ready, the Subscription resolved to the
-// committed CSV, that CSV Succeeded, and the CSV's Deployments rolled
-// out. A failure case overrides exactly the response its scenario
-// breaks.
+// serves: the catalog ConfigMap immutable and carrying the committed
+// stream, the catalog pod Ready and carrying the committed stream's
+// identity, the Subscription resolved to the committed CSV, that CSV
+// Succeeded, and the CSV's Deployments rolled out. A failure case
+// overrides exactly the response its scenario breaks.
 func (a *fakeAPIServer) convergedWorld() {
-	a.respond(podPath(), fakePod(true))
+	a.respond(configMapPath(), fakeCatalogConfigMap(assembledOnce.Stream, true))
+	a.respond(podPath(), fakePod(true, committedDigest))
 	a.respond(subscriptionPath(), fakeSubscription(committedCSVName))
 	a.respond(csvPath(committedCSVName), fakeCSV(committedCSVName, "Succeeded"))
 	for _, deployment := range committedDeployments {
 		a.respond(deploymentPath(deployment), fakeDeployment(deployment, true))
 	}
+}
+
+// respondAbsent removes any fixed GET response for one object path,
+// so reads answer 404 until something applies it — the shape of an
+// object a scenario deleted or never had.
+func (a *fakeAPIServer) respondAbsent(path string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.responses, path)
+	delete(a.store, path)
 }
 
 // writeKubeconfig writes a kubeconfig pointing at serverURL, the same
@@ -385,6 +425,8 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 		call string
 		last bool
 	}{
+		{"the binding gate's pod read", "GET " + podPath(), false},
+		{"the binding gate's ConfigMap read", "GET " + configMapPath(), false},
 		{"the operator namespace apply", "PATCH " + namespacePath(OperatorNamespace), false},
 		{"the catalog ConfigMap apply", "PATCH " + corePath(catalogNamespace, "configmaps", catalogServerName), false},
 		{"the catalog server pod apply", "PATCH " + podPath(), false},
@@ -415,6 +457,29 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 		if callIndex(calls, "GET "+deploymentPath(deployment)) < 0 {
 			t.Errorf("the %s Deployment the CSV declares was never waited on", deployment)
 		}
+	}
+
+	// The applied delivery is the bound delivery: the ConfigMap
+	// immutable and carrying exactly the assembled stream, the pod's
+	// spec carrying the stream's identity — the pair the binding gate
+	// of the next run will read back.
+	appliedConfigMap := api.stored(configMapPath())
+	if appliedConfigMap == nil {
+		t.Fatalf("no catalog ConfigMap stored in %s", catalogNamespace)
+	}
+	if appliedConfigMap["immutable"] != true {
+		t.Errorf("the applied catalog ConfigMap carries immutable = %v, want true", appliedConfigMap["immutable"])
+	}
+	appliedData, _ := appliedConfigMap["data"].(map[string]any)
+	if appliedData[catalogDataKey] != assembledOnce.Stream {
+		t.Errorf("the applied catalog ConfigMap does not carry the assembled stream byte-for-byte (%d vs %d bytes)", len(fmt.Sprint(appliedData[catalogDataKey])), len(assembledOnce.Stream))
+	}
+	appliedPod := api.stored(podPath())
+	if appliedPod == nil {
+		t.Fatalf("no catalog server pod stored in %s", catalogNamespace)
+	}
+	if identity := storedPodIdentity(appliedPod); identity != committedDigest {
+		t.Errorf("the applied catalog server pod carries the identity %q, want the assembled stream's SHA-256 %q", identity, committedDigest)
 	}
 
 	// The CatalogSource: in olm, addressing the serving Service,
@@ -467,7 +532,8 @@ func TestInstallRefusesAClusterWithoutOLM(t *testing.T) {
 // before anything that resolves against it is applied.
 func TestInstallFailsWhenTheCatalogServerNeverBecomesReady(t *testing.T) {
 	api := newFakeAPIServer(t)
-	api.respond(podPath(), fakePod(false))
+	api.convergedWorld()
+	api.respond(podPath(), fakePod(false, committedDigest))
 	err := runInstall(t, api)
 	if err == nil {
 		t.Fatal("install with a never-Ready catalog server: unexpected success")
@@ -561,6 +627,116 @@ func TestInstallFailsWhenTheDeploymentNeverRollsOut(t *testing.T) {
 	}
 }
 
+// TestInstallRefusesACatalogServerItCannotBind is the binding gate's
+// regression matrix (security round, 2026-11-30): a reused catalog
+// server the run cannot verifiably bind to the bytes it assembled is
+// refused with the delete-and-recreate remedy, before anything is
+// applied. The first case is the finding's exact shape — a
+// same-version bundle respin whose catalog bytes changed while the
+// CSV name, the Deployment name, and every wait's observable state
+// stayed those of the committed pin: a Ready server, a resolved
+// Subscription, a Succeeded CSV, and a rolled-out Deployment all
+// agree with the old install, and the gate is the only thing that
+// refuses it. Every refusal must leave the cluster untouched.
+func TestInstallRefusesACatalogServerItCannotBind(t *testing.T) {
+	const foreignDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const foreignStream = "the catalog bytes of a same-version respin"
+	cases := []struct {
+		name string
+		pod  map[string]any // nil: the pod is absent
+		cm   map[string]any // nil: the ConfigMap is absent
+		want string
+	}{
+		{
+			name: "a pod staged from respin bytes over an immutable ConfigMap of respin bytes — the names every wait checks unchanged",
+			pod:  fakePod(true, foreignDigest),
+			cm:   fakeCatalogConfigMap(foreignStream, true),
+			want: foreignDigest,
+		},
+		{
+			name: "a pod with no identity beside a mutable ConfigMap — the delivery an older shape staged",
+			pod:  fakePod(true, ""),
+			cm:   fakeCatalogConfigMap(assembledOnce.Stream, false),
+			want: "no " + catalogIdentityEnv + " identity",
+		},
+		{
+			name: "a pod with no identity and no ConfigMap",
+			pod:  fakePod(true, ""),
+			cm:   nil,
+			want: "no " + catalogIdentityEnv + " identity",
+		},
+		{
+			name: "a bound pod whose ConfigMap carries different bytes",
+			pod:  fakePod(true, committedDigest),
+			cm:   fakeCatalogConfigMap(foreignStream, true),
+			want: "different catalog bytes",
+		},
+		{
+			name: "a bound pod whose ConfigMap is mutable",
+			pod:  fakePod(true, committedDigest),
+			cm:   fakeCatalogConfigMap(assembledOnce.Stream, false),
+			want: "is mutable",
+		},
+		{
+			name: "a bound pod whose ConfigMap is gone",
+			pod:  fakePod(true, committedDigest),
+			cm:   nil,
+			want: "is gone",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPIServer(t)
+			api.convergedWorld()
+			if tc.pod != nil {
+				api.respond(podPath(), tc.pod)
+			} else {
+				api.respondAbsent(podPath())
+			}
+			if tc.cm != nil {
+				api.respond(configMapPath(), tc.cm)
+			} else {
+				api.respondAbsent(configMapPath())
+			}
+			err := runInstall(t, api)
+			if err == nil {
+				t.Fatal("install against a catalog server it cannot bind: unexpected success")
+			}
+			for _, want := range []string{tc.want, "delete-and-recreate"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not name %q: %v", want, err)
+				}
+			}
+			if applied := api.appliedPaths(); len(applied) != 0 {
+				t.Errorf("a refused binding still applied objects: %v — the gate must fail closed before the first apply", applied)
+			}
+		})
+	}
+}
+
+// TestInstallPassesTheBindingGateOnAMatchingWorld proves the gate's
+// pass side is exactly the verifiable binding: a pod whose identity
+// matches and an immutable ConfigMap carrying the same bytes let the
+// install proceed (here it then dies at the catalog server's Ready
+// wait — the pod response models a deleted pod, and the fake
+// apiserver serves no status for the applied one — which proves the
+// gate itself passed and the pod was re-applied).
+func TestInstallPassesTheBindingGateOnAMatchingWorld(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.convergedWorld()
+	api.respondAbsent(podPath())
+	err := runInstall(t, api)
+	if err == nil {
+		t.Fatal("install with a deleted catalog server pod: unexpected success")
+	}
+	if !strings.Contains(err.Error(), "did not become Ready") {
+		t.Fatalf("the install did not reach the catalog server wait (the gate refused instead): %v", err)
+	}
+	if callIndex(api.recordedCalls(), "PATCH "+podPath()) < 0 {
+		t.Error("the catalog server pod was never re-applied — a matching binding must converge the delivery, not refuse it")
+	}
+}
+
 // nested reads one string field, for the assertions over stored
 // objects.
 func nested(obj map[string]any, fields ...string) (string, bool) {
@@ -577,4 +753,18 @@ func nested(obj map[string]any, fields ...string) (string, bool) {
 	}
 	s, ok := current.(string)
 	return s, ok
+}
+
+// storedPodIdentity reads the catalog identity out of a stored (applied)
+// pod's spec, through the same typed shape the install reads back.
+func storedPodIdentity(stored map[string]any) string {
+	wire, err := json.Marshal(stored)
+	if err != nil {
+		return ""
+	}
+	var pod corev1.Pod
+	if err := json.Unmarshal(wire, &pod); err != nil {
+		return ""
+	}
+	return catalogIdentity(&pod)
 }

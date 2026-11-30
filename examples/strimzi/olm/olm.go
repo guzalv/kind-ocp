@@ -7,6 +7,15 @@
 // committed catalog publishes, for that ClusterServiceVersion to
 // succeed, and for its Deployment to roll out.
 //
+// A reused cluster passes a binding gate before anything is applied:
+// the catalog ConfigMap is immutable and the server pod's immutable
+// spec carries the stream's SHA-256, so a catalog server this run
+// cannot verifiably bind to the bytes it assembled — a pin bump, a
+// same-version respin that keeps every name the waits check, or a
+// delivery staged by an older shape — is refused with the
+// delete-and-recreate remedy instead of reported as converged
+// (security round, 2026-11-30).
+//
 // The catalog server carries the CO proof's gotchas whole
 // (internal/verify/compliance, PLAN §10): the ConfigMap subPath-mounted
 // as a single file inside an otherwise-empty served directory (a whole
@@ -71,9 +80,11 @@ const operatorsAPI = "operators.coreos.com/v1alpha1"
 // with headroom for cold image pulls on CI runners. The unit tests
 // drive the install through the budgets struct below instead.
 const (
-	// preflightTimeout bounds only the discovery check, tightly: a
-	// cluster without the olm layer must fail here in seconds, not at
-	// a wait's timeout.
+	// preflightTimeout bounds the pre-apply cluster reads — the
+	// discovery check and the binding gate's pod and ConfigMap reads:
+	// a cluster without the olm layer must fail here in seconds, not
+	// at a wait's timeout, and a stalled apiserver must not stall the
+	// run past the same budget.
 	preflightTimeout = 2 * time.Minute
 
 	// waitTimeout bounds each of the four cluster waits — the catalog
@@ -85,8 +96,9 @@ const (
 
 // budgets carries the install's wait bounds, so the unit tests can
 // drive the install against a fake apiserver with budgets the test
-// can out-live: preflight bounds the discovery check, wait bounds
-// each cluster wait through a fresh deadline per wait.
+// can out-live: preflight bounds the pre-apply cluster reads (the
+// discovery check and the binding gate), wait bounds each cluster
+// wait through a fresh deadline per wait.
 type budgets struct {
 	preflight time.Duration
 	wait      time.Duration
@@ -165,6 +177,19 @@ func install(ctx context.Context, opts Options, b budgets) error {
 		return fmt.Errorf("API %s is not served: the Strimzi example installs through OLM — was the olm layer applied? (run create with the full profile first)", operatorsAPI)
 	}
 
+	// The binding gate, before anything is applied: a reused catalog
+	// server must be verifiably bound to the bytes this run assembled.
+	// A refusal applies nothing at all, and the catalog ConfigMap's
+	// immutability means no apply can ever relabel an old snapshot as
+	// the current catalog — the two properties together are what make
+	// the waits below a proof rather than an observation of names.
+	bindingCtx, cancel := context.WithTimeout(ctx, b.preflight)
+	bindingErr := verifyCatalogBinding(bindingCtx, client.Clientset, assembled)
+	cancel()
+	if bindingErr != nil {
+		return bindingErr
+	}
+
 	// The namespaces before anything that lives in them: the olm
 	// namespace is a converge on clusters the layers built, the
 	// operator namespace is a create — either way the applies that
@@ -178,7 +203,7 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	// catalog opm refuses to load, or an image the node cannot pull,
 	// fails at the wait below with the pod's own state as the reason.
 	log.Info("staging the example's catalog", "server", catalogServerName, "namespace", catalogNamespace)
-	if err := client.Apply(ctx, fieldManager, catalogObjects(assembled.Stream)); err != nil {
+	if err := client.Apply(ctx, fieldManager, catalogObjects(assembled)); err != nil {
 		return fmt.Errorf("applying the example's catalog server: %w", err)
 	}
 	if err := waitForCatalogServer(ctx, client.Clientset, b.wait); err != nil {
