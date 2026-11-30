@@ -2263,7 +2263,11 @@ every claim was read from the named source, not assumed.
   The `templatedVolumes` array carries no `image` key and the
   container templates still carry only env, securityContext, and
   volumeMounts (read from the committed CRDs), so those stay outside
-  the table. Second, foreign node pools: the pinned Kafka reconciler
+  the table; the MirrorMaker 2's `template.buildPod` does carry
+  image-accepting volumes, but this CRD version has no `spec.build`
+  at all — no build pod can ever render from it — so it stays
+  outside the table with the build feature it belongs to. Second,
+  foreign node pools: the pinned Kafka reconciler
   selects pools by the `strimzi.io/cluster` label, not by name, so an
   extra pool carrying the label would add brokers — and its own
   pod-template images — beside the workloads this run applies; the
