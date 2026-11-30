@@ -1383,7 +1383,7 @@ Decisions beyond the sources:
   cross toolchain). This item unblocks the curl install line in the
   README rework below.
 
-- [ ] **README rework: lead with the general value.** Queued behind
+- [ ] **README rework: general value, CO-neutral defaults.** Queued behind
   the release-binaries item above — the install one-liner needs
   published artifacts. The README today is framed by StackRox/CO
   (the intro's second sentence is their dependency list; the proofs
@@ -1418,6 +1418,22 @@ Decisions beyond the sources:
      and a heavier case (6 clusters, profile `full`) — and let users
      interpolate; the cold/warm/re-run/delete/verify rows keep their
      operations.
+  6. One scoped code change, not docs: de-CO the scc-admission
+     default. `watchedNamespaces` defaults to
+     `["openshift-compliance"]` — a namespace named after the
+     Compliance Operator, baked into the general product's default,
+     and the CO proof relies on that default instead of setting it
+     (its code says a cluster that changed the default fails the
+     proof). The layer ships a neutral default instead: a
+     plainly-generic namespace the live probe still mutates, so
+     full-profile `verify` keeps proving admission end to end
+     out of the box — an empty default that skips the probe is not
+     acceptable. The CO proof then sets its namespace explicitly in
+     its own configuration. Everything that moves with it: the
+     layer's default settings, the proof's config, the integration
+     tests, the README pins-table row (scc-admission scope), and the
+     consumer actions' documented defaults. The round records the
+     neutral default's name and rationale in its design record.
 
 ## 10. Strimzi operator starter — design record
 
