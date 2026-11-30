@@ -1360,6 +1360,60 @@ Decisions beyond the sources:
     example references, docs/maintenance.md bump procedures, and the
     roadmap checkbox once every increment above has landed.
 
+- [ ] **Release binaries.** Cross-built, checksummed release
+  artifacts so consumers need no Go toolchain:
+  `kind-ocp-<os>-<arch>` for linux/amd64, linux/arm64, darwin/amd64,
+  and darwin/arm64, plus a `SHA256SUMS` file, attached to the GitHub
+  release of each tag. A release workflow stages under a
+  non-protected path (`.github/` is protected for workflow sessions —
+  the consumer-actions and check-pins authorized-move pattern) and
+  builds on tag push. Per-artifact smoke tests prove every artifact
+  runs on its platform (linux artifacts in containers, darwin
+  artifacts natively), and a draft release is validated on the remote
+  before it is published. Design constraint the round must resolve
+  before anything builds: darwin artifacts must keep cgo enabled —
+  the state tree's extended-ACL checks fail closed in a
+  `CGO_ENABLED=0` darwin build — so plain cross-compilation from
+  linux does not suffice for darwin (mac runners, or a cgo-capable
+  cross toolchain). This item unblocks the curl install line in the
+  README rework below.
+
+- [ ] **README rework: lead with the general value.** Queued behind
+  the release-binaries item above — the install one-liner needs
+  published artifacts. The README today is framed by StackRox/CO
+  (the intro's second sentence is their dependency list; the proofs
+  lead). The rework:
+
+  1. Open with a short, plain statement of why kind-ocp exists and
+     the benefit it provides — N OCP-like clusters (OpenShift API
+     surface, admission behavior, OLM, SCCs) on one Docker daemon in
+     minutes, for any engineer or CI job whose work targets
+     OpenShift: cheap, fast, disposable.
+  2. StackRox and the Compliance Operator become examples — listed
+     alongside Strimzi as recipes that prove the substrate — not the
+     project's framing. Deep sections that document the proofs stay;
+     the leading framing does not.
+  3. Straight from that statement to running clusters, nothing in
+     between: the install one-liner (`curl -fsSL …
+     kind-ocp-<os>-<arch> -o kind-ocp && chmod +x kind-ocp`), then
+     `kind-ocp create`, then a real `kubectl --kubeconfig
+     "$(kind-ocp kubeconfig kind-ocp-1)" get nodes` and one command
+     that shows the OCP look and feel (e.g. `kubectl get
+     clusterversion`) — actual output, not description. No inline
+     commentary about prerequisites; they live in their dedicated
+     usage section.
+  4. The "Defaults and pins" table drops the proof- and
+     example-specific rows (the CO catalog, the StackRox charts). A
+     dropped row moves to the respective example's README only where
+     it adds value there; otherwise it is simply gone.
+  5. The performance table's last data rows name no operation ("2
+     clusters, profile `minimal`", "3 clusters, profile `full`") and
+     conflate cluster count with profile. Replace the count×profile
+     spread with two measured anchors — a single-cluster `create`
+     and a heavier case (6 clusters, profile `full`) — and let users
+     interpolate; the cold/warm/re-run/delete/verify rows keep their
+     operations.
+
 ## 10. Strimzi operator starter — design record
 
 Grounded decisions for the increments above. Live-probe dates inline;
