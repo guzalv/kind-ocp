@@ -50,8 +50,9 @@ func TestPinsAreWellFormed(t *testing.T) {
 // fixtureCSV is one bundle CSV that satisfies every validation rule:
 // the pins package's version, one owned CRD, digest-pinned images in
 // the relatedImages, the deployment, the init container, and the
-// image-carrying env maps — plus one configuration env the image-env
-// recognition must not read.
+// image-carrying env maps — plus one configuration env that resolves
+// through valueFrom (the committed CSV's STRIMZI_NAMESPACE shape) and
+// one with a plain value, both outside the image-env recognition.
 func fixtureCSV() string {
 	return `apiVersion: operators.coreos.com/v1alpha1
 kind: ClusterServiceVersion
@@ -87,6 +88,10 @@ spec:
               - name: strimzi-cluster-operator
                 image: quay.io/strimzi/operator@sha256:` + strings.Repeat("b", 64) + `
                 env:
+                - name: STRIMZI_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.annotations['olm.targetNamespaces']
                 - name: STRIMZI_KAFKA_IMAGES
                   value: |
                     ` + strimizipins.KafkaVersion + `=` + strimizipins.KafkaImage + `
@@ -214,6 +219,44 @@ func TestValidateManifestsRefusesAFloatingReference(t *testing.T) {
 		if _, err := ValidateManifests(manifests); err == nil {
 			t.Errorf("%s: ValidateManifests accepted a floating reference, want the refusal", tc.name)
 		}
+	}
+}
+
+// TestValidateManifestsRefusesAnIndirectImageEnv pins the literal
+// rule for image envs: an MM2 map whose literal is replaced by a
+// ConfigMap key reference — the Kafka pin and the relatedImages left
+// valid, so only this rule can refuse the CSV — must fail naming the
+// env, and so must an image env whose value went empty or
+// whitespace-only (shapes the tokenizer reads no tokens from and
+// would otherwise skip silently). The non-image valueFrom envs the
+// fixture carries keep validating, which is the STRIMZI_NAMESPACE
+// path the committed CSV relies on.
+func TestValidateManifestsRefusesAnIndirectImageEnv(t *testing.T) {
+	indirect := fixtureManifests()
+	mutateCSV(indirect,
+		`- name: STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES
+                  value: |
+                    4.2.0=quay.io/strimzi/kafka@sha256:`+strings.Repeat("c", 64),
+		`- name: STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES
+                  valueFrom:
+                    configMapKeyRef:
+                      name: strimzi-images
+                      key: mirror-maker-2`)
+	_, err := ValidateManifests(indirect)
+	if err == nil || !strings.Contains(err.Error(), "STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES") {
+		t.Errorf("ValidateManifests on an MM2 value resolved through valueFrom = %v, want the refusal naming the env", err)
+	}
+
+	empty := fixtureManifests()
+	mutateCSV(empty, "4.2.0=quay.io/strimzi/kafka@sha256:"+strings.Repeat("c", 64), "")
+	if _, err := ValidateManifests(empty); err == nil || !strings.Contains(err.Error(), "STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES") {
+		t.Errorf("ValidateManifests on an empty image-env value = %v, want the refusal naming the env", err)
+	}
+
+	whitespace := fixtureManifests()
+	mutateCSV(whitespace, "4.2.0=quay.io/strimzi/kafka@sha256:"+strings.Repeat("c", 64), "   ")
+	if _, err := ValidateManifests(whitespace); err == nil || !strings.Contains(err.Error(), "STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES") {
+		t.Errorf("ValidateManifests on a whitespace-only image-env value = %v, want the refusal naming the env", err)
 	}
 }
 

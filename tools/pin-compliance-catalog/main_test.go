@@ -178,9 +178,9 @@ func TestCompareManifestSets(t *testing.T) {
 // like the ones real indexes carry.
 func fixtureList(amdDigest, armDigest string) []byte {
 	return []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[
-		{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"` + amdDigest + `","platform":{"os":"linux","architecture":"amd64"}},
-		{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"` + armDigest + `","platform":{"os":"linux","architecture":"arm64"}},
-		{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("d", 64) + `"}]}`)
+		{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"` + amdDigest + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},
+		{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"` + armDigest + `","size":742,"platform":{"os":"linux","architecture":"arm64"}},
+		{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("d", 64) + `","size":743}]}`)
 }
 
 // TestExportBundleManifestsPullsTheVerifiedIndexChildren pins the
@@ -261,10 +261,10 @@ func TestExportBundleManifestsRefusesAnUnverifiedIndex(t *testing.T) {
 }
 
 // TestExportBundleManifestsRefusesNonImageChildren pins the child
-// selection: a platform served as a nested index is refused by the
-// child selection, and a platform served as a schema-1 manifest is
-// refused by the index's descriptor check — with nothing pulled for
-// any platform in either case.
+// selection: a platform whose only entry is a nested index or a
+// schema-1 manifest is refused by the index's structure check — a
+// platform-labeled nested index names no image itself — with nothing
+// pulled for any platform in either case.
 func TestExportBundleManifestsRefusesNonImageChildren(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -274,7 +274,7 @@ func TestExportBundleManifestsRefusesNonImageChildren(t *testing.T) {
 		{
 			name:      "a nested index",
 			mediaType: "application/vnd.oci.image.index.v1+json",
-			refusal:   "no concrete image manifest",
+			refusal:   "no concrete image entry",
 		},
 		{
 			name:      "a schema-1 manifest",
@@ -282,9 +282,9 @@ func TestExportBundleManifestsRefusesNonImageChildren(t *testing.T) {
 			refusal:   "not a concrete image manifest or a nested index",
 		},
 	} {
-		list := []byte(`{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
-			`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","platform":{"os":"linux","architecture":"amd64"}},` +
-			`{"mediaType":"` + tc.mediaType + `","digest":"sha256:` + strings.Repeat("c", 64) + `","platform":{"os":"linux","architecture":"arm64"}}]}`)
+		list := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+			`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+			`{"mediaType":"` + tc.mediaType + `","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`)
 		var calls []string
 		runner := func(_ context.Context, _ io.Reader, args ...string) ([]byte, error) {
 			calls = append(calls, strings.Join(args, " "))

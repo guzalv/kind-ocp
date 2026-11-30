@@ -1416,18 +1416,33 @@ every claim was read from the named source, not assumed.
   from the pinned CSV; `relatedImages` also carries it). The
   deployment's init containers are read as well as its containers,
   and the validator refuses a CSV whose STRIMZI_KAFKA_IMAGES map does
-  not carry the pin table's Kafka version and image pair.
+  not carry the pin table's Kafka version and image pair. A
+  recognized image env must also hold its references as a nonempty
+  literal (second review round, 2026-11-30): an env that resolves its
+  value through `valueFrom`, or carries an empty or whitespace-only
+  value the tokenizer reads no tokens from, changes what the cluster
+  runs with no pin vouching for it, so both are refusals naming the
+  env. Non-image envs keep their `valueFrom` — the committed CSV's
+  STRIMZI_NAMESPACE and friends read run-time fields through
+  fieldRefs.
 - The manifest-list verification a pin must pass is structural, not
   label-deep (review round, 2026-11-30): the fetched manifest must
   carry an OCI index or Docker manifest list media type, and every
   child entry a well-formed image descriptor (a sha256 digest and a
   concrete-manifest or nested-index media type), before the platform
   coverage counts. A JSON document with two platform labels and no
-  image descriptors used to meet the check. Grounded: quay.io serves
-  the strimzi images as OCI indexes and the CO images as Docker
-  manifest lists, both with top-level media types and concrete
-  children (measured 2026-11-30), so the structural requirement costs
-  nothing real.
+  image descriptors used to meet the check. The structure rule was
+  completed in the second review round (2026-11-30): the list must
+  declare schemaVersion 2 and every entry a positive size — the
+  required fields of both index shapes — and a required platform
+  counts only when a concrete image manifest carries it: a
+  platform-labeled nested index names no image itself and no longer
+  passes as coverage (nested indexes remain legal as extra entries).
+  Grounded: quay.io serves the strimzi images as OCI indexes and the
+  CO images as Docker manifest lists, both with top-level media types
+  and concrete children (measured 2026-11-30), so the structural
+  requirement costs nothing real — both live regeneration targets
+  produced byte-identical output under the completed check.
 - The pinned-crane read path — the private workspace, the isolated
   credential environment, the hash-bound registry reads, the
   structural manifest-list verification, the pull-then-export bundle

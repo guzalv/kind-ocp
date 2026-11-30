@@ -37,18 +37,19 @@ func refusingRunner(t *testing.T) Runner {
 }
 
 // TestParseManifestList pins the structure rule: a manifest list is an
-// OCI image index or a Docker manifest list whose every entry is a
-// well-formed image descriptor, carrying both required platforms. The
-// pass and every refusal path.
+// OCI image index or a Docker manifest list at schema version 2 whose
+// every entry is a well-formed image descriptor — a sha256 digest, a
+// positive size, a known media type — carrying a concrete image entry
+// for both required platforms. The pass and every refusal path.
 func TestParseManifestList(t *testing.T) {
 	ref := "quay.io/org/repo@sha256:" + strings.Repeat("a", 64)
 
 	// A proper index: both platforms as concrete children, plus the
 	// platform-less attestation entry real indexes carry.
 	both := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
-		`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","platform":{"os":"linux","architecture":"amd64"}},` +
-		`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","platform":{"os":"linux","architecture":"arm64"}},` +
-		`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("d", 64) + `"}]}`)
+		`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+		`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}},` +
+		`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("d", 64) + `","size":743}]}`)
 	index, err := parseManifestList(both, ref)
 	if err != nil {
 		t.Errorf("parseManifestList on a list carrying both platforms: %v", err)
@@ -58,10 +59,21 @@ func TestParseManifestList(t *testing.T) {
 
 	// A Docker manifest list is as proper as an OCI index.
 	docker := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[` +
-		`{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","digest":"sha256:` + strings.Repeat("b", 64) + `","platform":{"os":"linux","architecture":"amd64"}},` +
-		`{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","digest":"sha256:` + strings.Repeat("c", 64) + `","platform":{"os":"linux","architecture":"arm64"}}]}`)
+		`{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+		`{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`)
 	if _, err := parseManifestList(docker, ref); err != nil {
 		t.Errorf("parseManifestList on a Docker manifest list: %v", err)
+	}
+
+	// A nested index stays legal as an extra entry — real multi-arch
+	// indexes carry other platforms — as long as the required
+	// platforms have concrete children.
+	extras := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+		`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+		`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}},` +
+		`{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:` + strings.Repeat("e", 64) + `","size":742,"platform":{"os":"linux","architecture":"ppc64le"}}]}`)
+	if _, err := parseManifestList(extras, ref); err != nil {
+		t.Errorf("parseManifestList on a list carrying a nested index as an extra entry: %v", err)
 	}
 
 	for _, tc := range []struct {
@@ -76,8 +88,22 @@ func TestParseManifestList(t *testing.T) {
 		},
 		{
 			name:    "no top-level media type",
-			body:    `{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","platform":{"os":"linux","architecture":"arm64"}}]}`,
+			body:    `{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
 			refusal: "not an OCI image index or a Docker manifest list",
+		},
+		{
+			name: "no schema version",
+			body: `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
+			refusal: "schemaVersion",
+		},
+		{
+			name: "schema version 1",
+			body: `{"schemaVersion":1,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
+			refusal: "schemaVersion",
 		},
 		{
 			name: "platform labels with no image descriptors at all",
@@ -87,35 +113,63 @@ func TestParseManifestList(t *testing.T) {
 		},
 		{
 			name:    "an empty descriptor list",
-			body:    `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`,
+			body:    `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`,
 			refusal: "carries no image descriptors",
 		},
 		{
 			name: "a child with a malformed digest",
-			body: `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
-				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:short","platform":{"os":"linux","architecture":"amd64"}},` +
-				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","platform":{"os":"linux","architecture":"arm64"}}]}`,
+			body: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:short","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
 			refusal: "whose digest",
 		},
 		{
 			name: "a child with no digest",
-			body: `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
-				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","platform":{"os":"linux","architecture":"amd64"}},` +
-				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","platform":{"os":"linux","architecture":"arm64"}}]}`,
+			body: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
 			refusal: "whose digest",
 		},
 		{
 			name: "a child with an unknown media type",
-			body: `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
-				`{"mediaType":"application/vnd.docker.distribution.manifest.v1+prettyjws","digest":"sha256:` + strings.Repeat("b", 64) + `","platform":{"os":"linux","architecture":"amd64"}},` +
-				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","platform":{"os":"linux","architecture":"arm64"}}]}`,
+			body: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.docker.distribution.manifest.v1+prettyjws","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
 			refusal: "media type",
 		},
 		{
+			name: "a child with no size",
+			body: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
+			refusal: "whose size",
+		},
+		{
+			name: "a child with a zero size",
+			body: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":0,"platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
+			refusal: "whose size",
+		},
+		{
+			name: "a child with a negative size",
+			body: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":-1,"platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("c", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
+			refusal: "whose size",
+		},
+		{
 			name: "a missing platform",
-			body: `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
-				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","platform":{"os":"linux","architecture":"amd64"}}]}`,
+			body: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}}]}`,
 			refusal: "linux/arm64",
+		},
+		{
+			name: "a platform covered only by a nested index",
+			body: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+				`{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","size":741,"platform":{"os":"linux","architecture":"amd64"}},` +
+				`{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:` + strings.Repeat("e", 64) + `","size":742,"platform":{"os":"linux","architecture":"arm64"}}]}`,
+			refusal: "no concrete image entry",
 		},
 		{
 			name:    "malformed JSON",
@@ -130,12 +184,13 @@ func TestParseManifestList(t *testing.T) {
 }
 
 // TestMissingPlatforms pins the platform arithmetic: nothing missing
-// when both are carried, each absent platform reported by name.
+// when both are carried, each absent platform reported by name, and a
+// nested index labeled with a platform not counting as its coverage.
 func TestMissingPlatforms(t *testing.T) {
 	both := []Entry{
-		{MediaType: "application/vnd.oci.image.manifest.v1+json", Digest: "sha256:" + strings.Repeat("b", 64), Platform: &Platform{OS: "linux", Architecture: "amd64"}},
-		{MediaType: "application/vnd.oci.image.manifest.v1+json", Digest: "sha256:" + strings.Repeat("c", 64), Platform: &Platform{OS: "linux", Architecture: "arm64"}},
-		{MediaType: "application/vnd.oci.image.manifest.v1+json", Digest: "sha256:" + strings.Repeat("d", 64)},
+		{MediaType: "application/vnd.oci.image.manifest.v1+json", Digest: "sha256:" + strings.Repeat("b", 64), Size: 741, Platform: &Platform{OS: "linux", Architecture: "amd64"}},
+		{MediaType: "application/vnd.oci.image.manifest.v1+json", Digest: "sha256:" + strings.Repeat("c", 64), Size: 742, Platform: &Platform{OS: "linux", Architecture: "arm64"}},
+		{MediaType: "application/vnd.oci.image.manifest.v1+json", Digest: "sha256:" + strings.Repeat("d", 64), Size: 743},
 		{},
 	}
 	if missing := missingPlatforms(both); len(missing) != 0 {
@@ -145,6 +200,13 @@ func TestMissingPlatforms(t *testing.T) {
 	missing := missingPlatforms(amdOnly)
 	if len(missing) != 1 || missing[0] != "linux/arm64" {
 		t.Errorf("missingPlatforms = %v, want [linux/arm64]", missing)
+	}
+	nestedOnly := []Entry{
+		both[0],
+		{MediaType: "application/vnd.oci.image.index.v1+json", Digest: "sha256:" + strings.Repeat("e", 64), Size: 742, Platform: &Platform{OS: "linux", Architecture: "arm64"}},
+	}
+	if missing := missingPlatforms(nestedOnly); len(missing) != 1 || missing[0] != "linux/arm64" {
+		t.Errorf("missingPlatforms on a platform carried only by a nested index = %v, want [linux/arm64]", missing)
 	}
 }
 

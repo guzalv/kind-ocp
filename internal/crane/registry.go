@@ -42,24 +42,6 @@ var imageManifestMediaTypes = map[string]bool{
 	"application/vnd.docker.distribution.manifest.v2+json": true,
 }
 
-// descriptorMediaTypes are the media types a well-formed manifest
-// list entry may carry: a concrete image manifest, or a nested index —
-// attestation manifests arrive as concrete manifests under the
-// unknown/unknown platform, and some registries nest per-platform
-// indexes. Requiring a known media type on every entry is what makes
-// the platform coverage mean an image: a JSON document with platform
-// labels and no image descriptors does not pass.
-var descriptorMediaTypes = func() map[string]bool {
-	combined := map[string]bool{}
-	for mediaType := range imageManifestMediaTypes {
-		combined[mediaType] = true
-	}
-	for mediaType := range indexMediaTypes {
-		combined[mediaType] = true
-	}
-	return combined
-}()
-
 // VerifyManifestList asks the pinned crane for one reference's
 // manifest, hashes the exact bytes it printed against the requested
 // digest, and refuses anything that is not a manifest list carrying
@@ -146,8 +128,9 @@ func verifyFetchedDigest(manifest []byte, ref string) error {
 
 // Index is one decoded manifest list.
 type Index struct {
-	MediaType string  `json:"mediaType"`
-	Manifests []Entry `json:"manifests"`
+	SchemaVersion int     `json:"schemaVersion"`
+	MediaType     string  `json:"mediaType"`
+	Manifests     []Entry `json:"manifests"`
 }
 
 // Entry is one child of a manifest list. An attestation entry carries
@@ -156,6 +139,7 @@ type Index struct {
 type Entry struct {
 	MediaType string    `json:"mediaType"`
 	Digest    string    `json:"digest"`
+	Size      int64     `json:"size"`
 	Platform  *Platform `json:"platform"`
 }
 
@@ -167,9 +151,11 @@ type Platform struct {
 
 // parseManifestList decodes one hash-verified manifest as a manifest
 // list, and refuses everything that is not one: a media type other
-// than an OCI index or a Docker manifest list, an empty descriptor
-// list, an entry whose digest or media type is not a well-formed image
-// descriptor, or a list missing either required platform.
+// than an OCI index or a Docker manifest list, a schema version other
+// than the 2 both carry, an empty descriptor list, an entry whose
+// digest, size, or media type is not a well-formed image descriptor,
+// or a list with no concrete image entry for either required
+// platform.
 func parseManifestList(manifest []byte, ref string) (Index, error) {
 	var index Index
 	if err := json.Unmarshal(manifest, &index); err != nil {
@@ -178,6 +164,9 @@ func parseManifestList(manifest []byte, ref string) (Index, error) {
 	if !indexMediaTypes[index.MediaType] {
 		return Index{}, fmt.Errorf("%s carries the media type %q, not an OCI image index or a Docker manifest list", ref, index.MediaType)
 	}
+	if index.SchemaVersion != 2 {
+		return Index{}, fmt.Errorf("%s carries schemaVersion %d, not the 2 every OCI index and Docker manifest list declares", ref, index.SchemaVersion)
+	}
 	if len(index.Manifests) == 0 {
 		return Index{}, fmt.Errorf("%s is not a manifest list: it carries no image descriptors", ref)
 	}
@@ -185,12 +174,19 @@ func parseManifestList(manifest []byte, ref string) (Index, error) {
 		if !digestPattern.MatchString(entry.Digest) {
 			return Index{}, fmt.Errorf("%s carries an image descriptor whose digest %q is not a sha256 digest", ref, entry.Digest)
 		}
-		if !descriptorMediaTypes[entry.MediaType] {
+		// A concrete image manifest or a nested index: attestation
+		// manifests arrive as concrete manifests under the
+		// unknown/unknown platform, and some registries nest
+		// per-platform indexes.
+		if !imageManifestMediaTypes[entry.MediaType] && !indexMediaTypes[entry.MediaType] {
 			return Index{}, fmt.Errorf("%s carries an image descriptor with the media type %q, not a concrete image manifest or a nested index", ref, entry.MediaType)
+		}
+		if entry.Size <= 0 {
+			return Index{}, fmt.Errorf("%s carries an image descriptor whose size %d is not a positive byte count", ref, entry.Size)
 		}
 	}
 	if missing := missingPlatforms(index.Manifests); len(missing) > 0 {
-		return Index{}, fmt.Errorf("%s carries no entry for %s", ref, strings.Join(missing, " or "))
+		return Index{}, fmt.Errorf("%s carries no concrete image entry for %s — a nested index labeled with the platform names no image itself", ref, strings.Join(missing, " or "))
 	}
 	return index, nil
 }
@@ -220,10 +216,18 @@ func missingPlatforms(manifests []Entry) []string {
 		os, arch := platform[0], platform[1]
 		carried := false
 		for _, m := range manifests {
-			if m.Platform != nil && m.Platform.OS == os && m.Platform.Architecture == arch {
-				carried = true
-				break
+			if m.Platform == nil || m.Platform.OS != os || m.Platform.Architecture != arch {
+				continue
 			}
+			// Only a concrete image manifest counts as coverage: a
+			// nested index labeled with the platform names no image
+			// itself, so counting it would let an unverified document
+			// stand in for the platform's image.
+			if !imageManifestMediaTypes[m.MediaType] {
+				continue
+			}
+			carried = true
+			break
 		}
 		if !carried {
 			missing = append(missing, os+"/"+arch)

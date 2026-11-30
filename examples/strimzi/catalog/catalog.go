@@ -96,9 +96,18 @@ type csvContainer struct {
 // Strimzi image maps (STRIMZI_*_IMAGES) and the OLM RELATED_IMAGE_*
 // entries carry image references in their values.
 type csvEnvVar struct {
-	Name  string `yaml:"name"`
-	Value string `yaml:"value"`
+	Name      string           `yaml:"name"`
+	Value     string           `yaml:"value"`
+	ValueFrom *csvEnvValueFrom `yaml:"valueFrom"`
 }
+
+// csvEnvValueFrom models an env value the cluster resolves indirectly
+// at run time — the committed CSV's STRIMZI_NAMESPACE reads
+// olm.targetNamespaces through a fieldRef. Only presence matters to
+// the validator: a recognized image env must hold its references as a
+// literal, where the digest rule can read every token, so any
+// valueFrom there is a refusal no matter which source it names.
+type csvEnvValueFrom struct{}
 
 // CRD is one CustomResourceDefinition the CSV owns.
 type CRD struct {
@@ -132,11 +141,13 @@ type Validated struct {
 // disagrees with the pins package (the committed content and the pin
 // table must move together), one that owns no CustomResourceDefinitions
 // (OLM's resolver needs the provided APIs), one whose Kafka image map
-// does not carry the pins package's Kafka pair, or one whose image
+// does not carry the pins package's Kafka pair, one whose image
 // references are not all exact digest references — a floating
 // reference anywhere the validator reads (relatedImages, deployment
 // and init-container images, the image-carrying env values) fails
-// here. The example's assembly and the regeneration tool call the
+// here — or one whose image-carrying envs do not hold their values
+// as nonempty literals. The example's assembly and the regeneration
+// tool call the
 // same function, so the committed catalog, the tool's output, and the
 // pin table cannot drift apart.
 func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
@@ -205,10 +216,14 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 // deploymentImages collects every image reference the CSV's install
 // deployments carry — the images of the containers and the init
 // containers, and the references inside the image-carrying env values
-// — and the STRIMZI_KAFKA_IMAGES version map. Every token of a
-// recognized image env is validated, not only the ones that look like
-// references: a token whose digest was stripped is a floating
-// reference, and the refusal names it.
+// — and the STRIMZI_KAFKA_IMAGES version map. A recognized image env
+// must hold its references as a nonempty literal: a value resolved
+// indirectly through valueFrom, or an empty value the tokenizer reads
+// no tokens from, changes what the cluster runs without any pin
+// vouching for it. Every token of a recognized image env is then
+// validated, not only the ones that look like references: a token
+// whose digest was stripped is a floating reference, and the refusal
+// names it.
 func deploymentImages(parsed csv) (images []string, kafkaImages map[string]string, err error) {
 	kafkaImages = map[string]string{}
 	for _, d := range parsed.Spec.Install.Spec.Deployments {
@@ -219,6 +234,12 @@ func deploymentImages(parsed csv) (images []string, kafkaImages map[string]strin
 				for _, env := range container.Env {
 					if !envImagePattern.MatchString(env.Name) {
 						continue
+					}
+					if env.ValueFrom != nil {
+						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment resolves its value through valueFrom — an image-carrying env must hold its references as a literal, where the digest rule can read them", env.Name)
+					}
+					if strings.TrimSpace(env.Value) == "" {
+						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries an empty value — an image-carrying env must hold at least one image reference", env.Name)
 					}
 					for _, token := range strings.Fields(env.Value) {
 						version, ref := "", token

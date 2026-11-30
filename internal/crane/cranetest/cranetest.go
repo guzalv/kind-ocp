@@ -25,13 +25,16 @@ func DigestRefFor(body []byte) string {
 }
 
 // ManifestListBody builds one proper OCI image index naming both
-// required platforms with concrete image-manifest children.
+// required platforms with concrete image-manifest children: schema
+// version 2 and positive descriptor sizes, the fields the structure
+// check reads.
 func ManifestListBody(amdDigest, armDigest string) []byte {
 	list := map[string]any{
-		"mediaType": "application/vnd.oci.image.index.v1+json",
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.index.v1+json",
 		"manifests": []any{
-			map[string]any{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": amdDigest, "platform": map[string]any{"os": "linux", "architecture": "amd64"}},
-			map[string]any{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": armDigest, "platform": map[string]any{"os": "linux", "architecture": "arm64"}},
+			map[string]any{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": amdDigest, "size": 741, "platform": map[string]any{"os": "linux", "architecture": "amd64"}},
+			map[string]any{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": armDigest, "size": 742, "platform": map[string]any{"os": "linux", "architecture": "arm64"}},
 		},
 	}
 	encoded, err := json.Marshal(list)
