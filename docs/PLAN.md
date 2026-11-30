@@ -1180,12 +1180,19 @@ no secret referenced anywhere; and nothing that names the file's own
 location, so the authorized move is a pure `git mv` with no content
 edit — the test resolves the workflow at either known path and fails
 when both or neither exists, so the move session edits no test. A
-mutation table in the same test breaks every asserted invariant
-against the real document (a changed SHA or version comment, a
-dropped or sub-floor timeout, a wildcarded or colliding minute, an
-added trigger, input, permission grant, action, secret, or staged
-path) and requires the check to refuse each break naming the
-invariant it broke.
+mutation table in the same test breaks every asserted invariant of
+a small fixed fixture — the real document's shape, checked against
+fixture ci.yaml facts — and requires the check to refuse each break
+naming the invariant it broke: a changed SHA or version comment, a
+dropped or sub-floor timeout, a wildcarded, colliding, or
+zero-padded minute (disjointness compares parsed minute numbers, so
+`017` cannot sneak past `17`), an added trigger, input, permission
+grant, action, secret, or staged path. The breaks anchor to the
+fixture's constant text, never to the live files' current spellings,
+so valid maintenance edits of the real workflow — a timeout
+increase, a coordinated action-pin bump alongside ci.yaml — leave
+the table green; the contract test above stays the one comparison
+against the real files.
 
 Per-source choices, as built (one report entry each):
 

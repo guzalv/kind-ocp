@@ -42,9 +42,10 @@ Everything happens in one authorized session, in order:
    follows the workflow to the operative path on its own), commit
    and push, dispatch the workflow once (`workflow_dispatch`), and
    confirm the run is green with the complete report in the job log —
-   every entry classified current, drifted, or excluded, zero
-   unknown, no "checker pending". Confirm the Actions tab shows the
-   weekly schedule (Wednesdays 04:23 UTC).
+   exit 0, the inventory's 12 entries, every entry classified
+   current, drifted, or excluded, zero unknown, no "checker
+   pending". Confirm the Actions tab shows the weekly schedule
+   (Wednesdays 04:23 UTC).
 
 4. Remove this file in the same session once the move has landed
    (the precedent: `action/MOVE.md` was removed after its move):
