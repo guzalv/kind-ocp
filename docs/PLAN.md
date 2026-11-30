@@ -1383,9 +1383,51 @@ Decisions beyond the sources:
   cross toolchain). This item unblocks the curl install line in the
   README rework below.
 
+- [ ] **OpenShift deployment-mode enablement.** Queued behind the
+  release-binaries item above. Today the substrate's OpenShift-ness
+  serves monitored workloads only: a consumer that *deploys* in
+  OpenShift mode cannot run — the StackRox charts with
+  `env.openshift` unset auto-detect OpenShift from the served
+  `config.openshift.io/v1`, then fail on the objects that follow
+  (observed live: ServiceMonitor/PrometheusRule into
+  `openshift-monitoring`, `no matches for kind
+  monitoring.coreos.com/v1`). The motivation is CI: promoting this
+  substrate to carry part of StackRox's real-OCP verification means
+  running the same `env.openshift=true` values real OpenShift CI
+  runs, so the code path under test is the production one. Three
+  pieces, each an established pattern:
+
+  1. **Standard SCC set**: `nonroot-v2` at minimum (the charts bind
+     to it), the rest of the standard set alongside — regenerated
+     from the same pinned upstream commits the platform-objects
+     layer already reads.
+  2. **Route API**: the `route.openshift.io/v1` CRD through the
+     openshift-api-crds fetch pattern, plus a Route shim controller
+     — the scc-admission precedent: watch Routes, program NodePort
+     services behind them, populate `status.ingress` (host,
+     conditions) the way the real router does. CRD-only is not the
+     goal: without reachability, the exposure path under test is a
+     stub.
+  3. **Monitoring**: the `monitoring.coreos.com/v1` CRDs
+     (ServiceMonitor, PrometheusRule — what makes the charts'
+     OpenShift mode apply at all), then the prometheus operator and
+     one Prometheus instance through a pinned OLM catalog (the
+     Strimzi/CO pattern) so scraping is real enough to assert
+     against.
+
+  Fidelity is recorded honestly: the shim is not openshift/router
+  (no host-network semantics) and the monitoring stack is not
+  cluster-monitoring; the README's "where real OpenShift remains
+  necessary" gets the new line. check-pins inventory entries for
+  every new pinned input. The stackrox example keeps its
+  `env.openshift: false` pin until this lands and is proven;
+  dropping it is a follow-up decision, as is the CI promotion
+  itself (consumer-owned).
+
 - [ ] **README rework: general value, CO-neutral defaults.** Queued behind
-  the release-binaries item above — the install one-liner needs
-  published artifacts. The README today is framed by StackRox/CO
+  the OpenShift deployment-mode item above (which sits behind
+  release binaries — the install one-liner needs published
+  artifacts). The README today is framed by StackRox/CO
   (the intro's second sentence is their dependency list; the proofs
   lead). The rework:
 
