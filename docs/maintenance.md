@@ -90,10 +90,7 @@ current, drifted, or excluded with its recorded reason — unknown only
 on upstream trouble, never on drift. The pins-stale workflow runs it
 weekly, Wednesdays 04:23 UTC (`23 4 * * 3`, a minute that never
 shares ci.yaml's nightly 04:17 slot), plus manual dispatch. The
-workflow is staged at `tools/check-pins/workflow.yaml` until an
-authorized session moves it to `.github/workflows/pins-stale.yaml`;
-`tools/check-pins/MOVE.md` records the move's steps and post-move
-touch-ups.
+workflow lives at `.github/workflows/pins-stale.yaml`.
 
 The report lives in the job's run log — the stdout of
 `make check-pins`. Nothing else is written: no issue, no pull

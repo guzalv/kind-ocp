@@ -1040,10 +1040,10 @@ Contract decisions:
   source and reports drift — deliberately check-only: no self-update,
   no auto-PR; humans merge bumps (the platform-objects and catalog
   diffs are reviewed like vendored content). New tool
-  `tools/check-pins` plus a workflow file staged next to it
-  (`tools/check-pins/workflow.yaml`, moved to
-  `.github/workflows/pins-stale.yaml` by an authorized session after
-  the gates pass — `.github/` is protected for these sessions).
+  `tools/check-pins` plus a workflow file (now at
+  `.github/workflows/pins-stale.yaml`, moved there by an authorized
+  session after the gates passed — `.github/` is protected for the
+  workflow sessions).
   Source policy, per pin: openshift/api via the Cincinnati graph
   (stable-4.X channel) for the newest stable payload, resolving the
   payload's openshift/api component commit for exact provenance —

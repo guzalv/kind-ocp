@@ -1,7 +1,7 @@
 // Command check-pins compares every pinned external input against its
 // upstream source and reports drift: a weekly, advisory, check-only
 // staleness report for the kind-ocp maintainer. It runs from the CI
-// job staged in workflow.yaml beside this tool (and from
+// job in `.github/workflows/pins-stale.yaml` (and from
 // `make check-pins`); it is deliberately not part of PR CI, which
 // stays network-free.
 //
