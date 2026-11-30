@@ -40,9 +40,13 @@ const (
 	catalogChannel     = "strimzi-1.x"
 )
 
-// digestRefPattern matches an exact digest-pinned image reference,
-// the only shape a validated CSV may carry.
-var digestRefPattern = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
+// digestRefPattern matches an exact digest-pinned image reference, the
+// only shape a validated CSV may carry. The repository portion refuses
+// the image maps' delimiters — comma and equals — alongside whitespace:
+// the Strimzi operator splits its image maps on those bytes, so a
+// reference carrying one is not the reference the cluster runs, and
+// both are illegal in a repository name anyway.
+var digestRefPattern = regexp.MustCompile(`^[^,@=\s]+@sha256:[0-9a-f]{64}$`)
 
 // envImagePattern matches the env names whose values carry image
 // references: OLM's RELATED_IMAGE_* convention and the Strimzi
@@ -51,6 +55,26 @@ var digestRefPattern = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 // CSV's STRIMZI_DEFAULT_MAVEN_BUILDER). The values of every other env
 // are configuration, never image references.
 var envImagePattern = regexp.MustCompile(`^(RELATED_IMAGE_.+|STRIMZI_[A-Z0-9_]*IMAGES?|STRIMZI_DEFAULT_MAVEN_BUILDER)$`)
+
+// isImageMapEnv reports whether an env name is one of the Strimzi
+// operator's image maps: the STRIMZI_*_IMAGES envs the operator's
+// Util.parseMap reads as version=reference pairs. Every other
+// recognized image env (STRIMZI_DEFAULT_*, OLM's RELATED_IMAGE_*) is
+// read whole by whoever consumes it.
+func isImageMapEnv(name string) bool {
+	return strings.HasPrefix(name, "STRIMZI_") && strings.HasSuffix(name, "IMAGES")
+}
+
+// splitStrimziImageMap splits an image-map env value exactly the way
+// the Strimzi operator's Util.parseMap does: on commas and whitespace
+// (space, tab, newline, carriage return), consecutive delimiters
+// collapsing into one. The records this returns are the operands
+// Strimzi itself reads, so validating per record validates what runs.
+func splitStrimziImageMap(value string) []string {
+	return strings.FieldsFunc(value, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+}
 
 // csv is the parsed shape of a Strimzi bundle's
 // ClusterServiceVersion — the fields the validator and the assembly
@@ -146,10 +170,13 @@ type Validated struct {
 // reference anywhere the validator reads (relatedImages, deployment
 // and init-container images, the image-carrying env values) fails
 // here — or one whose image-carrying envs do not hold their values
-// as nonempty literals. The example's assembly and the regeneration
-// tool call the
-// same function, so the committed catalog, the tool's output, and the
-// pin table cannot drift apart.
+// as nonempty literals the way their consumers read them: the
+// STRIMZI_*_IMAGES maps as Strimzi's own parseMap would split them
+// (commas and whitespace delimiting version=reference pairs), and
+// every single-image env as one whole reference. The example's
+// assembly and the regeneration tool call the same function, so the
+// committed catalog, the tool's output, and the pin table cannot
+// drift apart.
 func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	var csvName string
 	for name, content := range manifests {
@@ -218,12 +245,13 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 // containers, and the references inside the image-carrying env values
 // — and the STRIMZI_KAFKA_IMAGES version map. A recognized image env
 // must hold its references as a nonempty literal: a value resolved
-// indirectly through valueFrom, or an empty value the tokenizer reads
-// no tokens from, changes what the cluster runs without any pin
-// vouching for it. Every token of a recognized image env is then
-// validated, not only the ones that look like references: a token
-// whose digest was stripped is a floating reference, and the refusal
-// names it.
+// indirectly through valueFrom, or an empty value, changes what the
+// cluster runs without any pin vouching for it. Map envs are then
+// split on the Strimzi operator's own delimiters and every record
+// validated independently; single-image envs are validated as whole
+// references, never cut at `=` — the operands read those values whole,
+// so map syntax in one of them runs a reference the digest rule never
+// saw (security round, 2026-11-30).
 func deploymentImages(parsed csv) (images []string, kafkaImages map[string]string, err error) {
 	kafkaImages = map[string]string{}
 	for _, d := range parsed.Spec.Install.Spec.Deployments {
@@ -241,22 +269,33 @@ func deploymentImages(parsed csv) (images []string, kafkaImages map[string]strin
 					if strings.TrimSpace(env.Value) == "" {
 						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries an empty value — an image-carrying env must hold at least one image reference", env.Name)
 					}
-					for _, token := range strings.Fields(env.Value) {
-						version, ref := "", token
-						if before, after, found := strings.Cut(token, "="); found {
-							version, ref = before, after
+					if isImageMapEnv(env.Name) {
+						records := splitStrimziImageMap(env.Value)
+						if len(records) == 0 {
+							return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries no version=reference pair", env.Name)
 						}
-						if !digestRefPattern.MatchString(ref) {
-							return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, not an exact digest-pinned image reference", env.Name, token)
-						}
-						if env.Name == "STRIMZI_KAFKA_IMAGES" {
-							if version == "" {
-								return nil, nil, fmt.Errorf("the STRIMZI_KAFKA_IMAGES env carries %q, not a version=reference pair", token)
+						for _, record := range records {
+							version, ref, found := strings.Cut(record, "=")
+							if !found || version == "" || ref == "" {
+								return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, not a version=reference pair", env.Name, record)
 							}
-							kafkaImages[version] = ref
+							if !digestRefPattern.MatchString(ref) {
+								return nil, nil, fmt.Errorf("the %s env of the CSV's deployment maps %s to %q, not an exact digest-pinned image reference", env.Name, version, ref)
+							}
+							if env.Name == "STRIMZI_KAFKA_IMAGES" {
+								kafkaImages[version] = ref
+							}
+							images = append(images, ref)
 						}
-						images = append(images, ref)
+						continue
 					}
+					if strings.Contains(env.Value, "=") {
+						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, a version=reference pair — a single-image env must hold one whole image reference", env.Name, env.Value)
+					}
+					if !digestRefPattern.MatchString(env.Value) {
+						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, not an exact digest-pinned image reference", env.Name, env.Value)
+					}
+					images = append(images, env.Value)
 				}
 			}
 		}

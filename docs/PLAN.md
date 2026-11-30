@@ -1341,7 +1341,12 @@ Decisions beyond the sources:
     MirrorMaker 2 on every cluster 2..N replicating from cluster 1;
     bounded Ready waits for every workload. No `type: route`,
     `type: ingress`, or `type: loadbalancer` listeners and no Route
-    objects anywhere. Hermetic rendering tests.
+    objects anywhere. No entity operator: the Kafka CRs deploy no
+    topic/user operator — enabling the topic operator without
+    `STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE` pinned in the CSV would
+    run Strimzi's floating `quay.io/strimzi/operator:latest`
+    fallback (§10), so any future enabling requires first requiring
+    that env's literal digest pin. Hermetic rendering tests.
   - [ ] 4. **Readiness gate.** A run-unique topic on cluster 1, a
     bounded set of run-unique messages produced on cluster 1, and a
     consumer on every target cluster reading exactly this run's
@@ -1478,7 +1483,20 @@ every claim was read from the named source, not assumed.
   runs with no pin vouching for it, so both are refusals naming the
   env. Non-image envs keep their `valueFrom` — the committed CSV's
   STRIMZI_NAMESPACE and friends read run-time fields through
-  fieldRefs.
+  fieldRefs. The map envs are parsed with the delimiters the Strimzi
+  operator itself uses (security round, 2026-11-30): `Util.parseMap`
+  tokenizes the `STRIMZI_*_IMAGES` envs on commas and whitespace
+  alike and splits each record at its first `=`, so the validator
+  splits on exactly that set and validates every record
+  independently, while the digest rule refuses the delimiters
+  themselves (comma, equals — both illegal in a repository name)
+  inside a reference: a comma-joined value whose first record floated
+  while its last carried the digest used to pass validation as one
+  combined literal while Strimzi's own map held the floating operand.
+  Single-image env values are validated as whole references, never
+  cut at `=` — the operands read those values whole, so
+  `version=reference` syntax there would run a string the digest rule
+  never saw.
 - The manifest-list verification a pin must pass is structural, not
   label-deep (review round, 2026-11-30): the fetched manifest must
   carry an OCI index or Docker manifest list media type, and every
@@ -1559,4 +1577,13 @@ every claim was read from the named source, not assumed.
   accumulating state the comparison would have to filter. The entity
   operator (topic/user operators) is not deployed: the example
   shapes no KafkaUser and the topic's lifecycle is the proof's own,
-  which keeps one more pod off the kind-scale budget.
+  which keeps one more pod off the kind-scale budget. The absence is
+  also pin policy: Strimzi's EntityTopicOperator falls back to the
+  floating `quay.io/strimzi/operator:latest` when
+  `STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE` is absent from the operator
+  deployment and a Kafka CR enables the topic operator (read from
+  Strimzi's source, `EntityTopicOperator.fromCrd`; security round,
+  2026-11-30), so any future change that enables the entity operator
+  must first require that env's literal digest pin from the validated
+  CSV — the increment that renders the Kafka CRs carries that
+  refusal.

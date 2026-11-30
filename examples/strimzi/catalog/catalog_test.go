@@ -49,10 +49,11 @@ func TestPinsAreWellFormed(t *testing.T) {
 
 // fixtureCSV is one bundle CSV that satisfies every validation rule:
 // the pins package's version, one owned CRD, digest-pinned images in
-// the relatedImages, the deployment, the init container, and the
-// image-carrying env maps — plus one configuration env that resolves
-// through valueFrom (the committed CSV's STRIMZI_NAMESPACE shape) and
-// one with a plain value, both outside the image-env recognition.
+// the relatedImages, the deployment, the init container, the
+// image-carrying env maps, and one single-image env — plus one
+// configuration env that resolves through valueFrom (the committed
+// CSV's STRIMZI_NAMESPACE shape) and one with a plain value, both
+// outside the image-env recognition.
 func fixtureCSV() string {
 	return `apiVersion: operators.coreos.com/v1alpha1
 kind: ClusterServiceVersion
@@ -98,6 +99,8 @@ spec:
                 - name: STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES
                   value: |
                     4.2.0=quay.io/strimzi/kafka@sha256:` + strings.Repeat("c", 64) + `
+                - name: STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE
+                  value: quay.io/strimzi/operator@sha256:` + strings.Repeat("e", 64) + `
                 - name: STRIMZI_FULL_RECONCILIATION_INTERVAL_MS
                   value: "120000"
 `
@@ -151,6 +154,7 @@ func TestValidateManifestsAcceptsPinnedManifests(t *testing.T) {
 		"quay.io/strimzi/operator@sha256:" + strings.Repeat("b", 64),
 		"quay.io/strimzi/operator@sha256:" + strings.Repeat("a", 64), // the init container's image
 		"quay.io/strimzi/bridge@sha256:" + strings.Repeat("d", 64),
+		"quay.io/strimzi/operator@sha256:" + strings.Repeat("e", 64), // the single-image env's value
 		strimizipins.KafkaImage,
 		"quay.io/strimzi/kafka@sha256:" + strings.Repeat("c", 64), // the MM2 map's entry
 	} {
@@ -257,6 +261,133 @@ func TestValidateManifestsRefusesAnIndirectImageEnv(t *testing.T) {
 	mutateCSV(whitespace, "4.2.0=quay.io/strimzi/kafka@sha256:"+strings.Repeat("c", 64), "   ")
 	if _, err := ValidateManifests(whitespace); err == nil || !strings.Contains(err.Error(), "STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES") {
 		t.Errorf("ValidateManifests on a whitespace-only image-env value = %v, want the refusal naming the env", err)
+	}
+}
+
+// mm2Block is the fixture's MM2 map as committed: a newline-separated
+// block scalar carrying one pinned entry.
+const mm2Block = `- name: STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES
+                  value: |
+                    4.2.0=quay.io/strimzi/kafka@sha256:`
+
+// TestValidateManifestsAcceptsCommaSeparatedImageMaps pins the map
+// parsing against the Strimzi operator's own: Util.parseMap tokenizes
+// the STRIMZI_*_IMAGES envs on commas and whitespace alike, so the
+// same entries the committed CSV separates with newlines validate
+// comma-separated too — the shape a whitespace-only tokenizer read as
+// one combined literal (security round, 2026-11-30).
+func TestValidateManifestsAcceptsCommaSeparatedImageMaps(t *testing.T) {
+	comma := fixtureManifests()
+	mutateCSV(comma, mm2Block+strings.Repeat("c", 64),
+		`- name: STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES
+                  value: 4.2.0=quay.io/strimzi/kafka@sha256:`+strings.Repeat("c", 64)+
+			",4.2.1=quay.io/strimzi/kafka@sha256:"+strings.Repeat("f", 64))
+	validated, err := ValidateManifests(comma)
+	if err != nil {
+		t.Fatalf("ValidateManifests on a comma-separated map: %v", err)
+	}
+	unique := map[string]bool{}
+	for _, image := range validated.Images {
+		unique[image] = true
+	}
+	for _, want := range []string{
+		"quay.io/strimzi/kafka@sha256:" + strings.Repeat("c", 64),
+		"quay.io/strimzi/kafka@sha256:" + strings.Repeat("f", 64),
+	} {
+		if !unique[want] {
+			t.Errorf("the summary does not carry the comma-separated map's %s: %v", want, validated.Images)
+		}
+	}
+}
+
+// TestValidateManifestsRefusesAMapTheOperatorReadsDifferently pins the
+// security round's P1: the map envs are validated record by record on
+// Strimzi's own delimiters, so the comma-joined value whose first
+// record floats while its last carries the digest — one combined
+// literal the whitespace-only tokenizer accepted — is refused, and so
+// is every floating member, every reference that carries a map
+// delimiter, a map of delimiters alone, and a record that is not a
+// version=reference pair at all.
+func TestValidateManifestsRefusesAMapTheOperatorReadsDifferently(t *testing.T) {
+	pinned := "quay.io/strimzi/kafka@sha256:" + strings.Repeat("c", 64)
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{
+			// The P1's own shape: Strimzi's map holds the example's
+			// Kafka version → the floating repository, while the
+			// combined literal ends in a digest.
+			name:  "a floating first record hides behind a pinned last one",
+			value: strimizipins.KafkaVersion + "=quay.io/strimzi/kafka,4.2.0=" + pinned,
+		},
+		{
+			name:  "any member floats by tag",
+			value: "4.2.0=" + pinned + ",4.2.1=quay.io/strimzi/kafka:latest",
+		},
+		{
+			name:  "a member loses its digest",
+			value: "4.2.0=" + pinned + ",4.2.1=quay.io/strimzi/kafka",
+		},
+		{
+			name:  "a reference carries the map's comma delimiter",
+			value: "4.2.0=quay.io/strimzi/kafka,evil@sha256:" + strings.Repeat("f", 64),
+		},
+		{
+			name:  "a reference carries the map's equals delimiter",
+			value: "4.2.0=quay.io/strimzi/kafka=evil@sha256:" + strings.Repeat("f", 64),
+		},
+		{
+			name:  "a bare reference is not a version=reference pair",
+			value: "4.2.0=" + pinned + ",quay.io/strimzi/kafka@sha256:" + strings.Repeat("f", 64),
+		},
+		{
+			name:  "delimiters alone carry no pair",
+			value: `',, ,'`,
+		},
+	} {
+		manifests := fixtureManifests()
+		mutateCSV(manifests, mm2Block+strings.Repeat("c", 64),
+			`- name: STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES
+                  value: `+tc.value)
+		_, err := ValidateManifests(manifests)
+		if err == nil || !strings.Contains(err.Error(), "STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES") {
+			t.Errorf("%s: ValidateManifests = %v, want the refusal naming the env", tc.name, err)
+		}
+	}
+}
+
+// TestValidateManifestsRefusesAVersionPairInASingleImageEnv pins the
+// single-image half of the parsing rule: the STRIMZI_DEFAULT_* envs
+// and OLM's RELATED_IMAGE_* convention are read whole by the operands,
+// so their values must be exactly one digest-pinned reference — map
+// syntax in one of them changes the value the cluster runs verbatim
+// into a string the digest rule never saw whole.
+func TestValidateManifestsRefusesAVersionPairInASingleImageEnv(t *testing.T) {
+	topicOperator := "quay.io/strimzi/operator@sha256:" + strings.Repeat("e", 64)
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "a version=reference pair",
+			value: "4.2.0=" + topicOperator,
+		},
+		{
+			name:  "two whitespace-joined references",
+			value: topicOperator + " quay.io/strimzi/operator@sha256:" + strings.Repeat("b", 64),
+		},
+		{
+			name:  "two comma-joined references",
+			value: topicOperator + ",quay.io/strimzi/operator@sha256:" + strings.Repeat("b", 64),
+		},
+	} {
+		manifests := fixtureManifests()
+		mutateCSV(manifests, topicOperator, tc.value)
+		_, err := ValidateManifests(manifests)
+		if err == nil || !strings.Contains(err.Error(), "STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE") {
+			t.Errorf("%s: ValidateManifests = %v, want the refusal naming the env", tc.name, err)
+		}
 	}
 }
 
