@@ -164,6 +164,15 @@ type Validated struct {
 	Deployments   []string
 	OwnedCRDs     []CRD
 	RelatedImages []RelatedImage
+
+	// ImageEnvs maps every image-carrying env name of the CSV's install
+	// deployments to its committed literal value — the pins the
+	// operator's own defaults resolve through
+	// (STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE and friends). Validation
+	// has already vetted each value as literal digest references, so a
+	// name's presence in this map is a pin: the workload layer's
+	// entity-operator guard reads exactly that (PLAN §10).
+	ImageEnvs map[string]string
 }
 
 // ValidateManifests finds a manifest set's single
@@ -217,7 +226,7 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		return nil, fmt.Errorf("%s owns no CustomResourceDefinitions — OLM's resolver needs the provided APIs", csvName)
 	}
 
-	images, kafkaImages, err := deploymentImages(parsed)
+	images, kafkaImages, imageEnvs, err := deploymentImages(parsed)
 	if err != nil {
 		return nil, err
 	}
@@ -250,23 +259,26 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		Deployments:   deployments,
 		OwnedCRDs:     parsed.Spec.CustomResourceDefinitions.Owned,
 		RelatedImages: parsed.Spec.RelatedImages,
+		ImageEnvs:     imageEnvs,
 	}, nil
 }
 
 // deploymentImages collects every image reference the CSV's install
 // deployments carry — the images of the containers and the init
 // containers, and the references inside the image-carrying env values
-// — and the STRIMZI_KAFKA_IMAGES version map. A recognized image env
-// must hold its references as a nonempty literal: a value resolved
-// indirectly through valueFrom, or an empty value, changes what the
-// cluster runs without any pin vouching for it. Map envs are then
-// split on the Strimzi operator's own delimiters and every record
+// — the STRIMZI_KAFKA_IMAGES version map, and the name-to-literal map
+// of every image-carrying env (Validated.ImageEnvs). A recognized
+// image env must hold its references as a nonempty literal: a value
+// resolved indirectly through valueFrom, or an empty value, changes
+// what the cluster runs without any pin vouching for it. Map envs are
+// then split on the Strimzi operator's own delimiters and every record
 // validated independently; single-image envs are validated as whole
 // references, never cut at `=` — the operands read those values whole,
 // so map syntax in one of them runs a reference the digest rule never
 // saw.
-func deploymentImages(parsed csv) (images []string, kafkaImages map[string]string, err error) {
+func deploymentImages(parsed csv) (images []string, kafkaImages map[string]string, imageEnvs map[string]string, err error) {
 	kafkaImages = map[string]string{}
+	imageEnvs = map[string]string{}
 	for _, d := range parsed.Spec.Install.Spec.Deployments {
 		pod := d.Spec.Template.Spec
 		for _, group := range [][]csvContainer{pod.Containers, pod.InitContainers} {
@@ -277,23 +289,24 @@ func deploymentImages(parsed csv) (images []string, kafkaImages map[string]strin
 						continue
 					}
 					if env.ValueFrom != nil {
-						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment resolves its value through valueFrom — an image-carrying env must hold its references as a literal, where the digest rule can read them", env.Name)
+						return nil, nil, nil, fmt.Errorf("the %s env of the CSV's deployment resolves its value through valueFrom — an image-carrying env must hold its references as a literal, where the digest rule can read them", env.Name)
 					}
 					if strings.TrimSpace(env.Value) == "" {
-						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries an empty value — an image-carrying env must hold at least one image reference", env.Name)
+						return nil, nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries an empty value — an image-carrying env must hold at least one image reference", env.Name)
 					}
+					imageEnvs[env.Name] = env.Value
 					if isImageMapEnv(env.Name) {
 						records := splitStrimziImageMap(env.Value)
 						if len(records) == 0 {
-							return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries no version=reference pair", env.Name)
+							return nil, nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries no version=reference pair", env.Name)
 						}
 						for _, record := range records {
 							version, ref, found := strings.Cut(record, "=")
 							if !found || version == "" || ref == "" {
-								return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, not a version=reference pair", env.Name, record)
+								return nil, nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, not a version=reference pair", env.Name, record)
 							}
 							if !digestRefPattern.MatchString(ref) {
-								return nil, nil, fmt.Errorf("the %s env of the CSV's deployment maps %s to %q, not an exact digest-pinned image reference", env.Name, version, ref)
+								return nil, nil, nil, fmt.Errorf("the %s env of the CSV's deployment maps %s to %q, not an exact digest-pinned image reference", env.Name, version, ref)
 							}
 							if env.Name == "STRIMZI_KAFKA_IMAGES" {
 								kafkaImages[version] = ref
@@ -303,17 +316,17 @@ func deploymentImages(parsed csv) (images []string, kafkaImages map[string]strin
 						continue
 					}
 					if strings.Contains(env.Value, "=") {
-						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, a version=reference pair — a single-image env must hold one whole image reference", env.Name, env.Value)
+						return nil, nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, a version=reference pair — a single-image env must hold one whole image reference", env.Name, env.Value)
 					}
 					if !digestRefPattern.MatchString(env.Value) {
-						return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, not an exact digest-pinned image reference", env.Name, env.Value)
+						return nil, nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, not an exact digest-pinned image reference", env.Name, env.Value)
 					}
 					images = append(images, env.Value)
 				}
 			}
 		}
 	}
-	return images, kafkaImages, nil
+	return images, kafkaImages, imageEnvs, nil
 }
 
 func relatedImageRefs(parsed csv) []string {

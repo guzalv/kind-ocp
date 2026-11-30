@@ -1,0 +1,282 @@
+// Package workload deploys the Strimzi example's Kafka workloads: the
+// source Kafka on cluster 1 and, on every target cluster, a target
+// Kafka plus one MirrorMaker 2 replicating from the source over the
+// clusters' shared kind network — the recipe's workload layer over the
+// operator layer the olm package installs.
+//
+// Topology (PLAN §10): the source carries an internal PLAINTEXT
+// listener and one nodeport-type PLAINTEXT listener whose broker
+// advertises the cluster-1 control-plane node's address on the shared
+// kind network, so every target's MirrorMaker 2 dials the same
+// address the broker advertises; every target Kafka listens only
+// internally. Listener auth is PLAINTEXT throughout: the transport is
+// the shared kind Docker network the clusters already trust, and the
+// example creates no credentials at all. The Route API is absent by
+// design on this substrate, so no route, ingress, or loadbalancer
+// listener is rendered anywhere — internal and nodeport only.
+//
+// The Kafka CRs deploy no entity operator: enabling the topic
+// operator without STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in the
+// CSV would run Strimzi's floating quay.io/strimzi/operator:latest
+// fallback (§10), so the renderer refuses an entity-operator stanza
+// unless the validated CSV pins that env. Every workload runs
+// kind-scale: single-broker KRaft clusters (KafkaNodePool, combined
+// controller and broker role, ephemeral storage, shrunken requests
+// and JVM heaps) and single-replica MirrorMaker 2 with
+// single-replication internal topics.
+//
+// Re-running converges: the applies are server-side applies of the
+// same content under the same field manager, and the bounded Ready
+// waits are already satisfied. Failures name the phase and the cause,
+// and leave the cluster exactly as it is (kind-ocp delete cleans up).
+package workload
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
+	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
+	"github.com/guzalv/kind-ocp/internal/kube"
+)
+
+// strimziAPIVersion is the API the workloads live in. The preflight
+// asks for it, so a cluster without the operator's CRDs fails in
+// seconds instead of at a wait's timeout.
+const strimziAPIVersion = "kafka.strimzi.io/v1"
+
+// Wait budgets. Fixed constants, not options: bounded waits, with
+// headroom for the cold image pulls of the Kafka and MirrorMaker 2
+// images on slow links — the waits are per workload, each with its
+// own fresh deadline.
+const (
+	// preflightTimeout bounds the pre-apply cluster reads — the
+	// discovery check and the node-address resolution.
+	preflightTimeout = 2 * time.Minute
+
+	// waitTimeout bounds each workload's Ready wait.
+	waitTimeout = 15 * time.Minute
+)
+
+// Options configures one workload deployment.
+type Options struct {
+	// KubeconfigPath is the cluster-admin kubeconfig of the cluster to
+	// deploy on. Required.
+	KubeconfigPath string
+
+	// SourceBootstrap is the source cluster's cross-cluster bootstrap
+	// endpoint (host:port) one target cluster's MirrorMaker 2
+	// replicates from — the value DeploySource returned for the run's
+	// source cluster. Required by DeployTarget; DeploySource does not
+	// read it.
+	SourceBootstrap string
+
+	// Log receives the deployment's progress lines. Nil means
+	// slog.Default.
+	Log *slog.Logger
+}
+
+// DeploySource deploys the source Kafka on cluster 1 — one KRaft
+// single-broker Kafka cluster carrying the cross-cluster nodeport
+// listener — and waits until it reports Ready. It returns the
+// cross-cluster bootstrap endpoint the run's target clusters'
+// MirrorMaker 2 replicates from: the cluster-1 control-plane node's
+// address on the shared kind network plus the pinned bootstrap
+// NodePort — the same address the broker advertises, so the two
+// cannot drift.
+func DeploySource(ctx context.Context, opts Options) (string, error) {
+	if opts.KubeconfigPath == "" {
+		return "", errors.New("strimzi workload: KubeconfigPath is required")
+	}
+	log := opts.Log
+	if log == nil {
+		log = slog.Default()
+	}
+
+	// The validated CSV before the cluster is touched: the
+	// entity-operator guard reads the pins the renderer must be able
+	// to refuse against, and a run that fails on bad local content
+	// must not leave a half-deployed workload behind.
+	assembled, err := catalog.Assemble()
+	if err != nil {
+		return "", fmt.Errorf("assembling the example's catalog: %w", err)
+	}
+
+	client, err := openClient(opts.KubeconfigPath)
+	if err != nil {
+		return "", err
+	}
+	if err := preflight(ctx, client); err != nil {
+		return "", err
+	}
+
+	// The one run-time input: the cluster-1 control-plane node's
+	// address on the shared kind network, the same address the
+	// stackrox example's Sensors and verify's cross-cluster check use.
+	addressCtx, cancel := context.WithTimeout(ctx, preflightTimeout)
+	addr, err := controlPlaneNodeAddress(addressCtx, client.Clientset)
+	cancel()
+	if err != nil {
+		return "", fmt.Errorf("resolving the control-plane node's address on the kind network: %w", err)
+	}
+
+	objects := sourceObjects(addr)
+	if err := refuseEntityOperator(objects, assembled.CSV); err != nil {
+		return "", err
+	}
+	log.Info("deploying the source Kafka", "kafka", SourceName, "namespace", olm.OperatorNamespace, "advertisedHost", listenerHost(addr))
+	if err := client.Apply(ctx, olm.FieldManager, objects); err != nil {
+		return "", fmt.Errorf("applying the source Kafka: %w", err)
+	}
+	if err := waitForReady(ctx, client.Dynamic, kafkaGVR, "Kafka", SourceName, waitTimeout); err != nil {
+		return "", err
+	}
+
+	endpoint := bootstrapEndpoint(addr)
+	log.Info("the source Kafka is Ready", "crossClusterBootstrap", endpoint)
+	return endpoint, nil
+}
+
+// DeployTarget deploys one target cluster's workload: the target
+// Kafka (internal listener only), then the MirrorMaker 2 replicating
+// from the source's cross-cluster bootstrap endpoint — the Kafka
+// first, because the MirrorMaker 2's Connect framework stores its
+// internal topics on it. Both waits are bounded; a failure names the
+// phase and leaves the cluster in place.
+func DeployTarget(ctx context.Context, opts Options) error {
+	if opts.KubeconfigPath == "" {
+		return errors.New("strimzi workload: KubeconfigPath is required")
+	}
+	if opts.SourceBootstrap == "" {
+		return errors.New("strimzi workload: SourceBootstrap is required — the value DeploySource returned for the run's source cluster")
+	}
+	log := opts.Log
+	if log == nil {
+		log = slog.Default()
+	}
+
+	assembled, err := catalog.Assemble()
+	if err != nil {
+		return fmt.Errorf("assembling the example's catalog: %w", err)
+	}
+
+	client, err := openClient(opts.KubeconfigPath)
+	if err != nil {
+		return err
+	}
+	if err := preflight(ctx, client); err != nil {
+		return err
+	}
+
+	target := targetObjects()
+	if err := refuseEntityOperator(target, assembled.CSV); err != nil {
+		return err
+	}
+	log.Info("deploying the target Kafka", "kafka", TargetName, "namespace", olm.OperatorNamespace)
+	if err := client.Apply(ctx, olm.FieldManager, target); err != nil {
+		return fmt.Errorf("applying the target Kafka: %w", err)
+	}
+	if err := waitForReady(ctx, client.Dynamic, kafkaGVR, "Kafka", TargetName, waitTimeout); err != nil {
+		return err
+	}
+
+	mirror := mirrorMaker2(opts.SourceBootstrap)
+	log.Info("deploying MirrorMaker 2", "mirrormaker2", MirrorName, "namespace", olm.OperatorNamespace, "from", opts.SourceBootstrap)
+	if err := client.Apply(ctx, olm.FieldManager, []*unstructured.Unstructured{mirror}); err != nil {
+		return fmt.Errorf("applying MirrorMaker 2: %w", err)
+	}
+	if err := waitForReady(ctx, client.Dynamic, mirrorGVR, "KafkaMirrorMaker2", MirrorName, waitTimeout); err != nil {
+		return err
+	}
+	log.Info("MirrorMaker 2 is Ready", "mirrormaker2", MirrorName)
+	return nil
+}
+
+// openClient loads one kubeconfig and builds the one client set the
+// whole deployment uses: every request resolves exactly the cluster
+// that load resolved, and the shared transport refuses redirects.
+func openClient(kubeconfigPath string) (*kube.Client, error) {
+	cfg, err := kube.RESTConfig(kubeconfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("loading the kubeconfig: %w", err)
+	}
+	client, err := kube.NewNoRedirectClientFromConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("building Kubernetes clients: %w", err)
+	}
+	return client, nil
+}
+
+// preflight refuses a cluster the workloads cannot land on, in
+// seconds with the reason: the Strimzi CRDs come with the operator
+// layer this example runs first.
+func preflight(ctx context.Context, client *kube.Client) error {
+	preflightCtx, cancel := context.WithTimeout(ctx, preflightTimeout)
+	served, err := kube.GroupVersionServed(preflightCtx, client.Discovery, strimziAPIVersion)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("checking for the Strimzi CRDs: %w", err)
+	}
+	if !served {
+		return fmt.Errorf("API %s is not served: the Strimzi operator installs the Kafka CRDs — run the example's operator layer on this cluster first", strimziAPIVersion)
+	}
+	return nil
+}
+
+// controlPlaneNodeAddress returns the cluster's control-plane node
+// internal address on the kind network. kind-ocp clusters are
+// single-node, so exactly one is expected; more than one is not an
+// error (any node's address serves the NodePort). IPv4 is preferred
+// so a composed endpoint needs no bracket formatting.
+func controlPlaneNodeAddress(ctx context.Context, cs kubernetes.Interface) (netip.Addr, error) {
+	nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: "node-role.kubernetes.io/control-plane"})
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("listing control-plane nodes: %w", err)
+	}
+	var v6 netip.Addr
+	for _, node := range nodes.Items {
+		for _, addr := range node.Status.Addresses {
+			if addr.Type != corev1.NodeInternalIP || addr.Address == "" {
+				continue
+			}
+			parsed, err := netip.ParseAddr(addr.Address)
+			if err != nil {
+				continue
+			}
+			if parsed.Is4() {
+				return parsed, nil
+			}
+			v6 = parsed
+		}
+	}
+	if v6.IsValid() {
+		return v6, nil
+	}
+	return netip.Addr{}, errors.New("no control-plane node reports an internal address")
+}
+
+// listenerHost renders a node address as a Kafka listener host: bare
+// for IPv4, bracketed for IPv6 — the host:port form the broker's
+// advertised.listeners and a bootstrap endpoint share.
+func listenerHost(addr netip.Addr) string {
+	if addr.Is4() || addr.Is4In6() {
+		return addr.String()
+	}
+	return "[" + addr.String() + "]"
+}
+
+// bootstrapEndpoint composes the source's cross-cluster bootstrap
+// endpoint: the node address and the pinned bootstrap NodePort the
+// targets' MirrorMaker 2 dials.
+func bootstrapEndpoint(addr netip.Addr) string {
+	return fmt.Sprintf("%s:%d", listenerHost(addr), bootstrapNodePort)
+}

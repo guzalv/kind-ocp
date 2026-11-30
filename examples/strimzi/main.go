@@ -20,10 +20,13 @@
 // converged.
 // The run waits until the Subscription resolves exactly the CSV those
 // bytes publish, that ClusterServiceVersion Succeeded, and its
-// Deployment rolled out, then prints what is running and the cleanup
-// command. The Kafka and MirrorMaker 2 workloads that ride on this operator — the source on cluster 1, the replicating targets on
-// 2..N, and the cross-cluster readiness proof — are the recipe's
-// workload layer; this command is its operator layer.
+// Deployment rolled out, then deploys the workloads: the source Kafka
+// on cluster 1 and, on every cluster 2..N, a target Kafka plus one
+// MirrorMaker 2 replicating from it over the shared kind network, each
+// with a bounded Ready wait. The run then prints what is running and
+// the cleanup command. The cross-cluster readiness proof — a topic
+// produced on cluster 1, replicated, consumable from cluster 2 — is
+// the recipe's proof layer.
 //
 // Beyond Docker it needs network access to the image registries the
 // pins name. The example creates no credentials at all — the transport
@@ -41,9 +44,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
+	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
 	"github.com/guzalv/kind-ocp/internal/shell"
 	"github.com/guzalv/kind-ocp/kindocp"
 )
@@ -132,14 +137,38 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		}
 	}
 
-	printSummary(cfg, records, kubeconfigs)
+	// The workloads: the source Kafka on cluster 1 first — every
+	// MirrorMaker 2 replicates from it — then the target Kafka and
+	// MirrorMaker 2 on every cluster 2..N. requireEveryCluster has
+	// already refused a prefix with fewer than two clusters.
+	names := cfg.ClusterNames()
+	source, targets := names[0], names[1:]
+	log.Info("deploying the source Kafka", "cluster", source)
+	bootstrap, err := workload.DeploySource(ctx, workload.Options{KubeconfigPath: kubeconfigs[source], Log: log})
+	if err != nil {
+		return fmt.Errorf("deploying the source Kafka on %s: %w", source, err)
+	}
+	for _, name := range targets {
+		log.Info("deploying the target Kafka and MirrorMaker 2", "cluster", name)
+		if err := workload.DeployTarget(ctx, workload.Options{
+			KubeconfigPath:  kubeconfigs[name],
+			SourceBootstrap: bootstrap,
+			Log:             log,
+		}); err != nil {
+			return fmt.Errorf("deploying the Kafka workloads on %s: %w", name, err)
+		}
+	}
+
+	printSummary(cfg, records, kubeconfigs, source, targets)
 	return nil
 }
 
-func printSummary(cfg *config.Config, records []kindocp.Record, kubeconfigs map[string]string) {
+func printSummary(cfg *config.Config, records []kindocp.Record, kubeconfigs map[string]string, source string, targets []string) {
 	fmt.Fprintf(os.Stderr, "\nThe Strimzi operator is running on every cluster (%s), installed through OLM from the example's pinned catalog\n", joinNames(records))
+	fmt.Fprintf(os.Stderr, "The Kafka workloads are Ready: the source Kafka on %s, and a target Kafka plus one MirrorMaker 2 replicating from it on %s (PLAINTEXT over the shared kind network; internal listeners elsewhere)\n",
+		source, strings.Join(targets, " "))
 	for _, rec := range records {
-		fmt.Fprintf(os.Stderr, "  %s: kubectl --kubeconfig %s -n %s get csv\n",
+		fmt.Fprintf(os.Stderr, "  %s: kubectl --kubeconfig %s -n %s get csv,kafka,kafkanodepool,kafkamirrormaker2\n",
 			rec.Name, shell.Quote(kubeconfigs[rec.Name]), olm.OperatorNamespace)
 	}
 	fmt.Fprintf(os.Stderr, "Cleanup: %s\n", deleteCommand(cfg))

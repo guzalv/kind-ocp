@@ -14,10 +14,11 @@ import (
 	"github.com/guzalv/kind-ocp/internal/kube"
 )
 
-// fieldManager is the install's server-side-apply ownership identity,
-// distinct from every layer's (kube.LayerFieldManager), so the
-// install's applies own exactly the fields they render.
-const fieldManager = kube.FieldManager + "/strimzi-example"
+// FieldManager is the example's server-side-apply ownership identity —
+// the operator and the workload layers share it — distinct from every
+// layer's (kube.LayerFieldManager), so the example's applies own
+// exactly the fields they render.
+const FieldManager = kube.FieldManager + "/strimzi-example"
 
 // The catalog server's delivery constants: one ConfigMap key, one
 // served file, one port — OLM's own convention for catalog servers.

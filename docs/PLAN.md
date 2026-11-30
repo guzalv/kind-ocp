@@ -1333,7 +1333,7 @@ Decisions beyond the sources:
     resolve-and-succeed wait plus the operator Deployment's rollout
     wait. Failures exit non-zero naming cluster, phase, and cause,
     and leave the clusters in place. Hermetic rendering tests.
-  - [ ] 3. **Kafka and MirrorMaker 2.** The source Kafka on cluster 1
+  - [x] 3. **Kafka and MirrorMaker 2.** The source Kafka on cluster 1
     (KafkaNodePool, KRaft, single broker, kind-scale resources and
     JVM options) with a `nodeport`-type PLAINTEXT listener whose
     brokers advertise the cluster-1 node's address on the shared kind
@@ -1813,3 +1813,109 @@ every claim was read from the named source, not assumed.
   must first require that env's literal digest pin from the validated
   CSV — the increment that renders the Kafka CRs carries that
   refusal.
+
+### The workload layer (increment 3)
+
+- The layer is `examples/strimzi/workload`, the olm package's shape:
+  fixed-name objects, one field manager shared with the operator
+  layer (`olm.FieldManager` — the example's SSA identity, so its
+  applies own exactly the fields its two layers render), bounded
+  waits over `internal/kube`'s hardened client and poll machinery,
+  and hermetic rendering tests that pin the object contract. Names:
+  the source Kafka `source`, the target `target`, the node pool
+  `kafka`, MirrorMaker 2 `mirror`, all in the operator namespace.
+- The nodeport listener's NodePorts are pinned constants
+  (32100 bootstrap, 32101 broker 0), not allocations: the rendering
+  stays a pure function of the node address, the targets' MirrorMaker
+  2 dial the same port every run, and a re-run applies the same
+  bytes. A collision with a dynamically allocated NodePort (verify's
+  cross-cluster check, the stackrox example) fails the Service apply
+  loudly instead of drifting. `advertisedHost` is the cluster-1
+  control-plane node's InternalIP resolved at run time through the
+  Kubernetes API (the stackrox example's `controlPlaneNodeAddress`
+  shape, re-implemented because that example is a package main),
+  IPv4 preferred, IPv6 bracketed; `DeploySource` returns the composed
+  bootstrap endpoint so the brokers' advertisement and the targets'
+  dial cannot drift apart.
+- The Kafka CRs carry `spec.kafka.version` and nothing else the node
+  pool owns: the 1.x API moved pod shaping (replicas, storage,
+  resources, JVM options) onto `KafkaNodePool` — `spec.kafka` has no
+  replicas or storage fields at all — so the kind-scale requests
+  (250m CPU, 1Gi memory) and heap (512m) live on the pool, KRaft
+  combined mode (`roles: [controller, broker]`, one replica,
+  ephemeral storage). The Kafka CR's config pins every replication
+  factor to 1: a single-broker cluster cannot satisfy Kafka's
+  defaults. Observed live: the broker pod ran the pinned
+  `strimizipins.KafkaImage` digest through the operator's
+  STRIMZI_KAFKA_IMAGES map with the pool's requests and
+  `-Xms512m -Xmx512m`.
+- The KafkaNodePool status carries no conditions at all (observed
+  live: `conditions: []`, with replicas, nodeIds, clusterId,
+  observedGeneration, labelSelector), so the workload's Ready waits
+  are on the Kafka CR — whose Ready condition covers its pools'
+  reconciliation, the operator reporting one cluster — and on the
+  KafkaMirrorMaker2 CR. Both waits carry a generation guard
+  (`status.observedGeneration` at `metadata.generation`, the rollout
+  wait's discipline) so a stale Ready=True from a previous generation
+  — a re-run that just changed the spec — never satisfies the wait.
+  Single broker + ephemeral storage produce Warning conditions beside
+  Ready (Strimzi's own notice that a restart loses messages) —
+  expected for a disposable demo, and the readiness signal is Ready,
+  not Warnings.
+- MirrorMaker 2's Connect version is the pins package's Kafka
+  version, resolved through the CSV's pinned
+  STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES map (observed live: the MM2 pod
+  ran the same pinned digest as the brokers) — the operator errors on
+  an unmapped version rather than floating, so a version-pin drift
+  fails loudly at the Ready wait — probed live: an MM2 CR with
+  version 9.9.9 went NotReady with InvalidResourceException ("Kafka
+  version 9.9.9 is not supported. Supported versions are: 4.2.0,
+  4.2.1, 4.2.2, 4.3.0, 4.3.1, 4.3.2.") and no pod created. Its internal topics live on its own
+  single-broker target at replication factor 1 (the Connect worker's
+  three storage topics through `spec.target.config`, the mirrored
+  topics and offset-syncs topic through the source connector's
+  config), and the source connector's topic refresh is 10 s because
+  the readiness gate's run-unique topic is created after the workload
+  is Ready — the operator's default (600 s) would make the gate wait
+  ten minutes for a topic the connector can discover in seconds.
+- The entity-operator refusal is carried as specified: the renderer
+  refuses a Kafka CR with an `entityOperator` stanza unless the
+  validated CSV pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE — the
+  shared validator now exposes the CSV's image envs as
+  `Validated.ImageEnvs` (every recognized image env's committed
+  literal, already vetted as digest references), so presence in that
+  map is a pin. The committed CSV carries the pin (the guard's pass
+  side is pinned by test), the rendered CRs carry no stanza, and the
+  refusal's edge is exactly a future CSV that drops the pin — or a
+  future CR that enables the stanza without first landing the pin
+  requirement.
+- Hermetic rendering tests pin the contract without a cluster: the
+  source's cross-cluster listener (PLAINTEXT nodeport, the advertised
+  node address, the pinned NodePorts, single-broker config), the
+  target's internal-only listener, the kind-scale pools, MM2's
+  single-replication shape and version pin, the exposure invariants
+  (every listener internal or nodeport; no object kind but Kafka,
+  KafkaNodePool, KafkaMirrorMaker2), and the entity-operator refusal
+  matrix. The tests decode rendered objects through apimachinery's
+  JSON — the dynamic client's own decode, where integral numbers
+  arrive as int64 — so number assertions read the shape the waits
+  observe. The readiness reader is table-tested directly.
+- Live proof 2026-11-30 (arm64, the Apple-Silicon gate, on the
+  converged default prefix): the first run deployed the source Kafka
+  Ready in ~33 s, the target Kafka in ~34 s, and MirrorMaker 2 in
+  ~62 s (2m20 s wall clock including the no-op operator layer on
+  both clusters); the Kafka CR's status.listeners reported the cross
+  listener at `172.18.0.2:32100`, the node's address on the shared
+  kind network, and the NodePort Services carried the pinned ports
+  (`source-kafka-cross-bootstrap` 9094:32100, `source-kafka-cross-0`
+  9094:32101). A manual probe proved the data path before the gate
+  increment lands: one message produced on cluster 1 through the
+  internal listener was consumed from cluster 2's own Kafka under
+  the mirrored name `source.<topic>`, with MM2's status.connectors
+  reporting the `source->target.MirrorSourceConnector` RUNNING. A
+  second run converged in 8.6 s: every apply a no-op, every wait
+  already satisfied, no pod recreated (0 restarts, original pod ages
+  unchanged), exit 0. The NodePorts stay on the shared kind network
+  (only kind's own apiserver port is published to the host), no
+  entity-operator pod exists, and the Route API is absent from both
+  clusters outright.

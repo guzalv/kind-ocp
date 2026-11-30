@@ -198,7 +198,7 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	// operator namespace is a create — either way the applies that
 	// follow keep their failure modes in the waits, not in a
 	// REST-mapping error.
-	if err := client.Apply(ctx, fieldManager, namespaceObjects()); err != nil {
+	if err := client.Apply(ctx, FieldManager, namespaceObjects()); err != nil {
 		return fmt.Errorf("applying the example's namespaces: %w", err)
 	}
 
@@ -206,7 +206,7 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	// catalog opm refuses to load, or an image the node cannot pull,
 	// fails at the wait below with the pod's own state as the reason.
 	log.Info("staging the example's catalog", "server", catalogServerName, "namespace", catalogNamespace)
-	if err := client.Apply(ctx, fieldManager, catalogObjects(assembled)); err != nil {
+	if err := client.Apply(ctx, FieldManager, catalogObjects(assembled)); err != nil {
 		return fmt.Errorf("applying the example's catalog server: %w", err)
 	}
 	if err := waitForCatalogServer(ctx, client.Clientset, b.wait); err != nil {
@@ -214,7 +214,7 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	}
 
 	log.Info("installing the Strimzi operator through OLM", "catalog", catalogAddress(), "namespace", OperatorNamespace)
-	if err := client.Apply(ctx, fieldManager, installObjects()); err != nil {
+	if err := client.Apply(ctx, FieldManager, installObjects()); err != nil {
 		return fmt.Errorf("applying the Strimzi operator install objects: %w", err)
 	}
 
