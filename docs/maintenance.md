@@ -81,3 +81,29 @@ create/verify plus the Compliance Operator proof) on PRs carrying the
 determinism signal for all pins: it re-creates clusters from the pins on
 a cold runner. Actions are SHA-pinned, permissions are `contents: read`,
 no secrets. The workflow lives at `.github/workflows/ci.yaml`.
+
+## Pins-staleness job (weekly)
+
+`make check-pins` (tools/check-pins) compares every pinned external
+input against its upstream source and prints one report: every entry
+current, drifted, or excluded with its recorded reason — unknown only
+on upstream trouble, never on drift. The pins-stale workflow runs it
+weekly, Wednesdays 04:23 UTC (`23 4 * * 3`, a minute that never
+shares ci.yaml's nightly 04:17 slot), plus manual dispatch. The
+workflow is staged at `tools/check-pins/workflow.yaml` until an
+authorized session moves it to `.github/workflows/pins-stale.yaml`;
+`tools/check-pins/MOVE.md` records the move's steps and post-move
+touch-ups.
+
+The report lives in the job's run log — the stdout of
+`make check-pins`. Nothing else is written: no issue, no pull
+request, no edit (the recorded future policy for issue writes is in
+PLAN.md §9). Excluded entries carry their reasons in the same
+output, so the exclusion count is read there, not hard-coded here.
+
+Exit semantics: the job is advisory. `make check-pins` exits 0 on
+any complete report — drift never fails the job. A non-zero exit
+means structural failure: refused arguments or an unreadable pin
+inventory. An upstream outage reports unknown entries, never drift.
+Bump instructions for every drifted pin are in the report itself,
+one per entry.

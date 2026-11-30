@@ -1,0 +1,57 @@
+# Pins-staleness CI (PLAN.md §7, design record §9): a weekly,
+# advisory, check-only job that compares every pinned external input
+# against its upstream source and prints the drift report into this
+# job's log. Drift never fails the run — the tool exits 0 on any
+# complete report; a non-zero exit means structural failure
+# (docs/maintenance.md, "Pins-staleness job").
+#
+# Security posture, fixed by review:
+#   - Every action is SHA-pinned to the commit the version comment
+#     names, the same commits ci.yaml pins; a floating tag cannot
+#     change what runs here.
+#   - The only permission grant is the workflow-level read on the
+#     repository contents, the job grants nothing more, and the
+#     checkout is configured to leave its token off the runner: no
+#     step of this job ever holds a write credential.
+#   - No secret is referenced: the checks read public upstream APIs
+#     only.
+#   - The schedule minute (23) differs from ci.yaml's nightly minute
+#     (17), so the two jobs never share a slot.
+#   - The timeout exceeds the tool's own 15-minute run budget, so a
+#     worst-case run completes with unknown results instead of being
+#     killed mid-report by the job timeout.
+#
+# Location-independent by construction: the job works from the
+# repository root through `make check-pins`, and nothing in this file
+# names the file's own location — moving it into place is a pure
+# `git mv` with no content edit.
+name: pins-stale
+
+on:
+  schedule:
+    # Weekly, Wednesdays 04:23 UTC: a quiet, arbitrary minute that
+    # never shares ci.yaml's nightly 04:17 slot.
+    - cron: "23 4 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pins-stale:
+    name: pins staleness report
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Report pinned-input staleness
+        run: make check-pins
