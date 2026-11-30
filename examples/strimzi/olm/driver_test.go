@@ -17,55 +17,30 @@ import (
 )
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the
-// install touches, plus the actors the install depends on. Every actor
-// advances inside the request handlers, so the install's polls drive
-// the world forward exactly as they would against the real OLM
-// controllers.
+// install touches. It records every object request in order, stores
+// every apply, and serves the fixed GET responses the test sets per
+// case: each wait observes exactly the state its case declares, so a
+// wait that passes proves the install read the state it needed, and a
+// wait that fails proves it refused to accept anything else.
 type fakeAPIServer struct {
 	server *httptest.Server
 
-	mu    sync.Mutex
-	store map[string]*fakeObject // object path → object
-	calls []string               // "METHOD path" of every object request, in order
+	mu        sync.Mutex
+	store     map[string]map[string]any // object path → applied object
+	responses map[string]map[string]any // object path → fixed GET response
+	calls     []string                  // "METHOD path" of every object request, in order
 
 	// serveOLM lists operators.coreos.com in discovery; clearing it
 	// models a cluster without the olm layer.
 	serveOLM bool
-	// catalogPodReady marks the catalog server pod Ready once applied;
-	// clearing it models a catalog the cluster cannot serve.
-	catalogPodReady bool
-	// resolveSubscription advances OLM's resolution once the
-	// Subscription is applied: status.currentCSV is set to the name of
-	// the CSV the committed catalog actually publishes (read from the
-	// catalog package, so a bundle bump moves the fake with it) and
-	// that CSV is installed with no phase yet.
-	resolveSubscription bool
-	// csvSucceeds advances the CSV to phase Succeeded once it exists.
-	csvSucceeds bool
-	// deploymentRollsOut creates the CSV's Deployment with a complete
-	// rollout once the CSV succeeds; clearing it models an operator
-	// whose Deployment never converges.
-	deploymentRollsOut bool
-}
-
-// fakeObject is one stored object plus the status mutations the actors
-// have already applied to it, so each advances exactly once.
-type fakeObject struct {
-	obj     map[string]any
-	phase   bool // the CSV's phase was set
-	current bool // the Subscription's currentCSV was set
-	ready   bool // the pod's Ready condition was set
 }
 
 func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	t.Helper()
 	api := &fakeAPIServer{
-		store:               map[string]*fakeObject{},
-		serveOLM:            true,
-		catalogPodReady:     true,
-		resolveSubscription: true,
-		csvSucceeds:         true,
-		deploymentRollsOut:  true,
+		store:     map[string]map[string]any{},
+		responses: map[string]map[string]any{},
+		serveOLM:  true,
 	}
 	mux := http.NewServeMux()
 
@@ -113,77 +88,45 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	return api
 }
 
-// committedCSVName and committedDeployments are the CSV name and
-// Deployment names the committed catalog publishes, resolved once so
-// every actor and assertion reads the same values a bundle bump would
-// move.
-var (
-	committedCSVName     = mustValidatedCSV().Name
-	committedDeployments = mustValidatedCSV().Deployments
-)
+// Object paths — the keys the store, the fixed responses, and the
+// recorded calls share.
+func namespacePath(name string) string { return "/api/v1/namespaces/" + name }
 
-func mustValidatedCSV() *catalog.Validated {
-	validated, err := catalog.ValidatedCSV()
-	if err != nil {
-		panic(fmt.Sprintf("reading the committed catalog's CSV: %v", err))
-	}
-	return validated
+func corePath(namespace, resource, name string) string {
+	return "/api/v1/namespaces/" + namespace + "/" + resource + "/" + name
 }
 
-// handleObject serves one object request against the store, advancing
-// the simulated world first: the actors move inside the reads the
-// install's waits issue, so a poll that observes a precondition also
-// causes its consequence — the shape a real reconcile loop has.
+func groupPath(groupVersion, namespace, resource, name string) string {
+	return "/apis/" + groupVersion + "/namespaces/" + namespace + "/" + resource + "/" + name
+}
+
+func podPath() string { return corePath(catalogNamespace, "pods", catalogServerName) }
+
+func catalogSourcePath() string {
+	return groupPath("operators.coreos.com/v1alpha1", catalogNamespace, "catalogsources", catalogSourceName)
+}
+
+func subscriptionPath() string {
+	return groupPath("operators.coreos.com/v1alpha1", OperatorNamespace, "subscriptions", subscriptionName)
+}
+
+func csvPath(name string) string {
+	return groupPath("operators.coreos.com/v1alpha1", OperatorNamespace, "clusterserviceversions", name)
+}
+
+func deploymentPath(name string) string {
+	return groupPath("apps/v1", OperatorNamespace, "deployments", name)
+}
+
+// handleObject serves one object request: applies are stored (and
+// echoed), reads are served from the fixed per-case responses first
+// and the applied objects second, and anything else is a 404.
 func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSuffix(r.URL.Path, "/")
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls = append(a.calls, r.Method+" "+strings.SplitN(r.URL.RequestURI(), "?", 2)[0])
-
-	podKey := "/api/v1/namespaces/" + catalogNamespace + "/pods/" + catalogServerName
-	if a.catalogPodReady {
-		if stored, ok := a.store[podKey]; ok && !stored.ready {
-			stored.ready = true
-			stored.obj["status"] = map[string]any{
-				"phase":      "Running",
-				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-			}
-		}
-	}
-	subKey := "/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/subscriptions/" + subscriptionName
-	if a.resolveSubscription {
-		if stored, ok := a.store[subKey]; ok && !stored.current {
-			stored.current = true
-			status, _ := stored.obj["status"].(map[string]any)
-			if status == nil {
-				status = map[string]any{}
-				stored.obj["status"] = status
-			}
-			status["currentCSV"] = committedCSVName
-			a.store[csvKey()] = &fakeObject{obj: map[string]any{
-				"apiVersion": "operators.coreos.com/v1alpha1",
-				"kind":       "ClusterServiceVersion",
-				"metadata":   map[string]any{"name": committedCSVName, "namespace": OperatorNamespace},
-			}}
-		}
-	}
-	if a.csvSucceeds {
-		if stored, ok := a.store[csvKey()]; ok && !stored.phase {
-			stored.phase = true
-			stored.obj["status"] = map[string]any{"phase": "Succeeded"}
-			if a.deploymentRollsOut {
-				for _, deployment := range committedDeployments {
-					a.store[deploymentKey(deployment)] = &fakeObject{obj: map[string]any{
-						"apiVersion": "apps/v1",
-						"kind":       "Deployment",
-						"metadata":   map[string]any{"name": deployment, "namespace": OperatorNamespace},
-						"status":     map[string]any{"updatedReplicas": 1, "availableReplicas": 1, "replicas": 1},
-					}}
-				}
-			}
-		}
-	}
 
 	switch r.Method {
 	case http.MethodPatch:
@@ -192,15 +135,15 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("decoding request body: %v", err), http.StatusBadRequest)
 			return
 		}
-		if _, exists := a.store[key]; !exists {
-			a.store[key] = &fakeObject{obj: obj}
-		} else {
-			a.store[key].obj = obj
-		}
+		a.store[key] = obj
 		a.write(w, rawJSON(obj))
 	case http.MethodGet:
+		if fixed, ok := a.responses[key]; ok {
+			a.write(w, rawJSON(fixed))
+			return
+		}
 		if stored, ok := a.store[key]; ok {
-			a.write(w, rawJSON(stored.obj))
+			a.write(w, rawJSON(stored))
 			return
 		}
 		a.notFound(w, key)
@@ -209,12 +152,11 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func csvKey() string {
-	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/clusterserviceversions/" + committedCSVName
-}
-
-func deploymentKey(name string) string {
-	return "/apis/apps/v1/namespaces/" + OperatorNamespace + "/deployments/" + name
+// respond fixes the GET response for one object path.
+func (a *fakeAPIServer) respond(path string, obj map[string]any) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.responses[path] = obj
 }
 
 func (a *fakeAPIServer) notFound(w http.ResponseWriter, key string) {
@@ -246,7 +188,7 @@ func (a *fakeAPIServer) stored(key string) map[string]any {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if stored, ok := a.store[key]; ok {
-		return stored.obj
+		return stored
 	}
 	return nil
 }
@@ -259,6 +201,96 @@ func (a *fakeAPIServer) appliedPaths() []string {
 		}
 	}
 	return paths
+}
+
+// assembledOnce is the committed catalog's single assembly, resolved
+// once so every case and assertion reads the same values a bundle
+// bump would move.
+var assembledOnce = mustAssemble()
+
+var (
+	committedCSVName     = assembledOnce.CSV.Name
+	committedDeployments = assembledOnce.CSV.Deployments
+)
+
+func mustAssemble() *catalog.Assembled {
+	assembled, err := catalog.Assemble()
+	if err != nil {
+		panic(fmt.Sprintf("assembling the committed catalog: %v", err))
+	}
+	return assembled
+}
+
+// fakePod builds the catalog server pod's fixed GET body, Ready or
+// not.
+func fakePod(ready bool) map[string]any {
+	status := map[string]any{"phase": "Running"}
+	if ready {
+		status["conditions"] = []any{map[string]any{"type": "Ready", "status": "True"}}
+	}
+	return map[string]any{
+		"kind":       "Pod",
+		"apiVersion": "v1",
+		"metadata":   map[string]any{"name": catalogServerName, "namespace": catalogNamespace},
+		"status":     status,
+	}
+}
+
+// fakeSubscription builds the Subscription's fixed GET body, resolved
+// to the named CSV (empty: not resolved yet).
+func fakeSubscription(currentCSV string) map[string]any {
+	sub := map[string]any{
+		"kind":       "Subscription",
+		"apiVersion": "operators.coreos.com/v1alpha1",
+		"metadata":   map[string]any{"name": subscriptionName, "namespace": OperatorNamespace},
+	}
+	if currentCSV != "" {
+		sub["status"] = map[string]any{"currentCSV": currentCSV}
+	}
+	return sub
+}
+
+// fakeCSV builds a ClusterServiceVersion's fixed GET body, with or
+// without a phase.
+func fakeCSV(name, phase string) map[string]any {
+	csv := map[string]any{
+		"kind":       "ClusterServiceVersion",
+		"apiVersion": "operators.coreos.com/v1alpha1",
+		"metadata":   map[string]any{"name": name, "namespace": OperatorNamespace},
+	}
+	if phase != "" {
+		csv["status"] = map[string]any{"phase": phase}
+	}
+	return csv
+}
+
+// fakeDeployment builds a Deployment's fixed GET body, rolled out or
+// stuck at zero updated replicas.
+func fakeDeployment(name string, rolledOut bool) map[string]any {
+	status := map[string]any{"replicas": 1, "updatedReplicas": 0, "availableReplicas": 0}
+	if rolledOut {
+		status = map[string]any{"replicas": 1, "updatedReplicas": 1, "availableReplicas": 1}
+	}
+	return map[string]any{
+		"kind":       "Deployment",
+		"apiVersion": "apps/v1",
+		"metadata":   map[string]any{"name": name, "namespace": OperatorNamespace},
+		"status":     status,
+	}
+}
+
+// convergedWorld fixes the GET responses a fully converged cluster
+// serves: the catalog pod Ready, the Subscription resolved to the
+// committed CSV, that CSV Succeeded, and the CSV's Deployments rolled
+// out. A failure case overrides exactly the response its scenario
+// breaks.
+func (a *fakeAPIServer) convergedWorld() {
+	a.respond(podPath(), fakePod(true))
+	a.respond(subscriptionPath(), fakeSubscription(committedCSVName))
+	a.respond(csvPath(committedCSVName), fakeCSV(committedCSVName, "Succeeded"))
+	for _, deployment := range committedDeployments {
+		a.respond(deploymentPath(deployment), fakeDeployment(deployment, true))
+	}
 }
 
 // writeKubeconfig writes a kubeconfig pointing at serverURL, the same
@@ -289,30 +321,23 @@ users:
 }
 
 // testBudgets are short enough for a failing wait to give up within
-// the test's patience; every successful stage advances on its first
-// poll.
+// the test's patience; every successful stage passes on its first
+// poll, so one wait budget serves every wait.
 func testBudgets() budgets {
-	return budgets{
-		preflight:     5 * time.Second,
-		catalogServer: 5 * time.Second,
-		csvResolve:    5 * time.Second,
-		csvSucceeded:  5 * time.Second,
-		rollout:       5 * time.Second,
-	}
+	return budgets{preflight: 2 * time.Second, wait: 2 * time.Second}
 }
 
-// runInstall drives the install against the fake apiserver with the
-// given budgets.
-func runInstall(t *testing.T, api *fakeAPIServer, b budgets) error {
+// runInstall drives the install against the fake apiserver.
+func runInstall(t *testing.T, api *fakeAPIServer) error {
 	t.Helper()
-	return install(context.Background(), Options{KubeconfigPath: writeKubeconfig(t, api.server.URL)}, b)
+	return install(context.Background(), Options{KubeconfigPath: writeKubeconfig(t, api.server.URL)}, testBudgets())
 }
 
-// callAt returns the index of the first recorded call whose path ends
-// in the given suffix, or -1.
-func callAt(calls []string, suffix string) int {
+// callIndex returns the position of the first recorded call that is
+// exactly want ("METHOD path"), or -1.
+func callIndex(calls []string, want string) int {
 	for i, call := range calls {
-		if strings.HasSuffix(call, " "+suffix) {
+		if call == want {
 			return i
 		}
 	}
@@ -320,43 +345,56 @@ func callAt(calls []string, suffix string) int {
 }
 
 // TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst is the
-// install's happy path, asserting the objects the install applied (the
+// install's happy path: the objects the install applied (the
 // gotchas: CatalogSource in olm addressing the serving Service, the
-// Subscription carrying the catalog's own package and channel) and the
-// ordering the gotchas need: the namespaces before anything that lives
-// in them, the catalog server before the CatalogSource that addresses
-// it, and the whole install before the CSV and Deployment waits.
+// Subscription carrying the catalog's own package and channel) and
+// the order it applied and read them in — namespaces before anything
+// that lives in them, the catalog server applied and read Ready
+// before the CatalogSource that addresses it, the whole install
+// applied before the CSV and Deployment reads that prove it.
 func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) {
 	api := newFakeAPIServer(t)
-	if err := runInstall(t, api, testBudgets()); err != nil {
+	api.convergedWorld()
+	if err := runInstall(t, api); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 
 	calls := api.recordedCalls()
-	namespaceAt := callAt(calls, "/api/v1/namespaces/"+OperatorNamespace)
-	configMapAt := callAt(calls, "/api/v1/namespaces/"+catalogNamespace+"/configmaps/"+catalogServerName)
-	podAt := callAt(calls, "/api/v1/namespaces/"+catalogNamespace+"/pods/"+catalogServerName)
-	catalogAt := callAt(calls, "/apis/operators.coreos.com/v1alpha1/namespaces/"+catalogNamespace+"/catalogsources/"+catalogSourceName)
-	subscriptionAt := callAt(calls, "/apis/operators.coreos.com/v1alpha1/namespaces/"+OperatorNamespace+"/subscriptions/"+subscriptionName)
-	for name, at := range map[string]int{
-		"the operator namespace apply": namespaceAt,
-		"the catalog ConfigMap apply":  configMapAt,
-		"the catalog server pod apply": podAt,
-		"the CatalogSource apply":      catalogAt,
-		"the Subscription apply":       subscriptionAt,
-	} {
-		if at < 0 {
-			t.Fatalf("no %s was recorded (calls = %v)", name, calls)
-		}
+	// The install's own order, applies and reads interleaved: each
+	// read proves the install waited on exactly that state before the
+	// step that depends on it.
+	sequence := []struct{ name, call string }{
+		{"the operator namespace apply", "PATCH " + namespacePath(OperatorNamespace)},
+		{"the catalog ConfigMap apply", "PATCH " + corePath(catalogNamespace, "configmaps", catalogServerName)},
+		{"the catalog server pod apply", "PATCH " + podPath()},
+		{"the catalog server Ready read", "GET " + podPath()},
+		{"the CatalogSource apply", "PATCH " + catalogSourcePath()},
+		{"the Subscription apply", "PATCH " + subscriptionPath()},
+		{"the Subscription resolution read", "GET " + subscriptionPath()},
+		{"the committed CSV read", "GET " + csvPath(committedCSVName)},
+		{"the committed CSV's Deployment rollout read", "GET " + deploymentPath(committedDeployments[0])},
 	}
-	if namespaceAt >= configMapAt || configMapAt >= catalogAt || podAt >= catalogAt || catalogAt >= subscriptionAt {
-		t.Errorf("ordering violated: namespace %d, configmap %d, pod %d, catalog source %d, subscription %d — the catalog must be staged and Ready before the install that resolves against it",
-			namespaceAt, configMapAt, podAt, catalogAt, subscriptionAt)
+	last := -1
+	for _, step := range sequence {
+		at := callIndex(calls, step.call)
+		if at < 0 {
+			t.Fatalf("no %s was recorded (calls = %v)", step.name, calls)
+		}
+		if at <= last {
+			t.Errorf("the %s (call %d) did not follow the step before it (call %d) — the catalog must be staged and read Ready before the install that resolves against it, and the install applied before the reads that prove it (calls = %v)",
+				step.name, at, last, calls)
+		}
+		last = at
+	}
+	for _, deployment := range committedDeployments {
+		if callIndex(calls, "GET "+deploymentPath(deployment)) < 0 {
+			t.Errorf("the %s Deployment the CSV declares was never waited on", deployment)
+		}
 	}
 
 	// The CatalogSource: in olm, addressing the serving Service,
 	// serving committed content rather than a pulled image.
-	catalogSource := api.stored("/apis/operators.coreos.com/v1alpha1/namespaces/" + catalogNamespace + "/catalogsources/" + catalogSourceName)
+	catalogSource := api.stored(catalogSourcePath())
 	if catalogSource == nil {
 		t.Fatalf("no CatalogSource stored in %s", catalogNamespace)
 	}
@@ -369,7 +407,7 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 
 	// The Subscription: the catalog's own package and channel, so the
 	// resolution cannot drift from the committed content.
-	sub := api.stored("/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/subscriptions/" + subscriptionName)
+	sub := api.stored(subscriptionPath())
 	if sub == nil {
 		t.Fatalf("no Subscription stored in %s", OperatorNamespace)
 	}
@@ -379,18 +417,6 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 	if channel, _ := nested(sub, "spec", "channel"); channel != catalog.DefaultChannel {
 		t.Errorf("Subscription channel = %v, want the catalog's own %q", channel, catalog.DefaultChannel)
 	}
-
-	// The resolution waited on exactly the CSV the catalog publishes
-	// and the rollout on exactly the Deployments the CSV declares —
-	// both derived from the committed content, not hardcoded names.
-	if api.stored(csvKey()) == nil {
-		t.Fatalf("the %s CSV the Subscription resolved was never read", committedCSVName)
-	}
-	for _, deployment := range committedDeployments {
-		if api.stored(deploymentKey(deployment)) == nil {
-			t.Errorf("the %s Deployment the CSV declares was never waited on", deployment)
-		}
-	}
 }
 
 // TestInstallRefusesAClusterWithoutOLM proves the preflight: a cluster
@@ -399,7 +425,7 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 func TestInstallRefusesAClusterWithoutOLM(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.serveOLM = false
-	err := runInstall(t, api, testBudgets())
+	err := runInstall(t, api)
 	if err == nil {
 		t.Fatal("install on a cluster without OLM: unexpected success")
 	}
@@ -416,21 +442,21 @@ func TestInstallRefusesAClusterWithoutOLM(t *testing.T) {
 // before anything that resolves against it is applied.
 func TestInstallFailsWhenTheCatalogServerNeverBecomesReady(t *testing.T) {
 	api := newFakeAPIServer(t)
-	api.catalogPodReady = false
-	err := runInstall(t, api, testBudgets())
+	api.respond(podPath(), fakePod(false))
+	err := runInstall(t, api)
 	if err == nil {
 		t.Fatal("install with a never-Ready catalog server: unexpected success")
 	}
 	if !strings.Contains(err.Error(), "catalog server pod") || !strings.Contains(err.Error(), "did not become Ready") {
 		t.Errorf("the refusal does not name the catalog server wait: %v", err)
 	}
-	for _, suffix := range []string{
-		"/catalogsources/" + catalogSourceName,
-		"/subscriptions/" + subscriptionName,
-		"/operatorgroups/" + operatorGroupName,
+	for _, path := range []string{
+		catalogSourcePath(),
+		groupPath("operators.coreos.com/v1", OperatorNamespace, "operatorgroups", operatorGroupName),
+		subscriptionPath(),
 	} {
-		if callAt(api.recordedCalls(), suffix) >= 0 {
-			t.Errorf("the install applied %s past a catalog that never served — the install must resolve against a serving catalog", suffix)
+		if callIndex(api.recordedCalls(), "PATCH "+path) >= 0 {
+			t.Errorf("the install applied %s past a catalog that never served — the install must resolve against a serving catalog", path)
 		}
 	}
 }
@@ -440,8 +466,9 @@ func TestInstallFailsWhenTheCatalogServerNeverBecomesReady(t *testing.T) {
 // naming the Subscription.
 func TestInstallFailsWhenTheSubscriptionNeverResolves(t *testing.T) {
 	api := newFakeAPIServer(t)
-	api.resolveSubscription = false
-	err := runInstall(t, api, testBudgets())
+	api.convergedWorld()
+	api.respond(subscriptionPath(), fakeSubscription(""))
+	err := runInstall(t, api)
 	if err == nil {
 		t.Fatal("install with a never-resolving Subscription: unexpected success")
 	}
@@ -450,12 +477,39 @@ func TestInstallFailsWhenTheSubscriptionNeverResolves(t *testing.T) {
 	}
 }
 
+// TestInstallRefusesACSVTheCommittedCatalogDoesNotPublish is the
+// reused-cluster regression: a Subscription that resolved a
+// different, already-Succeeded CSV — with the committed pin's own
+// Deployment sitting rolled out beside it — must fail the install
+// naming both names, not succeed from objects the committed content
+// never named.
+func TestInstallRefusesACSVTheCommittedCatalogDoesNotPublish(t *testing.T) {
+	const impostor = "strimzi-cluster-operator.v0.0.1-leftover"
+	api := newFakeAPIServer(t)
+	api.convergedWorld()
+	api.respond(subscriptionPath(), fakeSubscription(impostor))
+	api.respond(csvPath(impostor), fakeCSV(impostor, "Succeeded"))
+	err := runInstall(t, api)
+	if err == nil {
+		t.Fatal("install against a Subscription resolved to another CSV: unexpected success")
+	}
+	for _, want := range []string{impostor, committedCSVName} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %s: %v", want, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "did not resolve the CSV the committed catalog publishes") {
+		t.Errorf("the refusal does not name the resolution wait: %v", err)
+	}
+}
+
 // TestInstallFailsWhenTheCSVNeverSucceeds proves the phase wait: a CSV
 // that never reaches Succeeded fails the install naming the CSV.
 func TestInstallFailsWhenTheCSVNeverSucceeds(t *testing.T) {
 	api := newFakeAPIServer(t)
-	api.csvSucceeds = false
-	err := runInstall(t, api, testBudgets())
+	api.convergedWorld()
+	api.respond(csvPath(committedCSVName), fakeCSV(committedCSVName, ""))
+	err := runInstall(t, api)
 	if err == nil {
 		t.Fatal("install with a never-Succeeding CSV: unexpected success")
 	}
@@ -469,8 +523,11 @@ func TestInstallFailsWhenTheCSVNeverSucceeds(t *testing.T) {
 // the install naming the Deployment.
 func TestInstallFailsWhenTheDeploymentNeverRollsOut(t *testing.T) {
 	api := newFakeAPIServer(t)
-	api.deploymentRollsOut = false
-	err := runInstall(t, api, testBudgets())
+	api.convergedWorld()
+	for _, deployment := range committedDeployments {
+		api.respond(deploymentPath(deployment), fakeDeployment(deployment, false))
+	}
+	err := runInstall(t, api)
 	if err == nil {
 		t.Fatal("install with a never-rolling-out Deployment: unexpected success")
 	}

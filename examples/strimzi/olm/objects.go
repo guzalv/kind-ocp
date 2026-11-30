@@ -91,8 +91,10 @@ func catalogService() *unstructured.Unstructured {
 // subPath-mounted file inside an otherwise-empty directory: a whole
 // ConfigMap volume's kubelet-managed layout (the ..data symlink and
 // its timestamped directory) reads as duplicate catalog content to
-// opm's walker. The pod needs no ServiceAccount token: the catalog is
-// inert content.
+// opm's walker. A subPath mount is a snapshot: kubelet does not
+// refresh it on ConfigMap content change, so a pin bump is
+// delete-and-recreate, not a re-apply (see PLAN §10). The pod needs
+// no ServiceAccount token: the catalog is inert content.
 func catalogServerPod() *unstructured.Unstructured {
 	probe := &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{

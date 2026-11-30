@@ -7,23 +7,24 @@ import (
 	"strings"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/shell"
 	"github.com/guzalv/kind-ocp/kindocp"
 )
 
 // resolveConfig resolves the example's flags through kind-ocp's own
 // resolution path. The example never reads a config file or KIND_OCP_*
 // environment: it is a recipe with its own shape (always profile
-// full), and an ambient config would change what it deploys.
-func resolveConfig(prefix, stateRoot *string, count *int) (*config.Config, error) {
-	flags := config.Flags{}
-	if *prefix != "" {
-		flags.Prefix = prefix
+// full), and an ambient config would change what it deploys. --count
+// carries kind-ocp's own default, so it always overlays: an explicit
+// zero stays a zero the ≥2 guard refuses — never the unset-default
+// sentinel an empty default would force.
+func resolveConfig(prefix, stateRoot string, count int) (*config.Config, error) {
+	flags := config.Flags{Count: &count}
+	if prefix != "" {
+		flags.Prefix = &prefix
 	}
-	if *count != 0 {
-		flags.Count = count
-	}
-	if *stateRoot != "" {
-		flags.StateRoot = stateRoot
+	if stateRoot != "" {
+		flags.StateRoot = &stateRoot
 	}
 	return config.Resolve(flags, config.Env{})
 }
@@ -51,11 +52,6 @@ func ensureClusters(ctx context.Context, cfg *config.Config, log *slog.Logger) (
 	return records, kubeconfigs, nil
 }
 
-// shellQuote renders one argument for a copy-paste command line.
-func shellQuote(arg string) string {
-	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
-}
-
 // joinNames renders the cluster names for a summary line.
 func joinNames(records []kindocp.Record) string {
 	names := make([]string, 0, len(records))
@@ -70,5 +66,5 @@ func joinNames(records []kindocp.Record) string {
 // --config pins it against an ambient KIND_OCP_CONFIG.
 func deleteCommand(cfg *config.Config) string {
 	return fmt.Sprintf("kind-ocp delete --config '' --prefix %s --state-root %s",
-		shellQuote(cfg.Prefix), shellQuote(cfg.StateRoot))
+		shell.Quote(cfg.Prefix), shell.Quote(cfg.StateRoot))
 }

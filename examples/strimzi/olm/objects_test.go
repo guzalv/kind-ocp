@@ -59,11 +59,11 @@ func wireForm(t *testing.T, obj *unstructured.Unstructured) *unstructured.Unstru
 // ingress policy, no ServiceAccount token, restricted PodSecurity,
 // and the gRPC health probe as readiness.
 func TestCatalogObjectsCarryTheServingGotchas(t *testing.T) {
-	stream, err := catalog.Stream()
+	assembled, err := catalog.Assemble()
 	if err != nil {
-		t.Fatalf("catalog.Stream: %v", err)
+		t.Fatalf("catalog.Assemble: %v", err)
 	}
-	objs := catalogObjects(stream)
+	objs := catalogObjects(assembled.Stream)
 	if len(objs) != 3 {
 		t.Fatalf("catalogObjects rendered %d objects, want 3 (ConfigMap, Service, Pod)", len(objs))
 	}
@@ -75,8 +75,8 @@ func TestCatalogObjectsCarryTheServingGotchas(t *testing.T) {
 	if len(configMap.Data) != 1 {
 		t.Fatalf("the catalog ConfigMap carries %d keys, want exactly one", len(configMap.Data))
 	}
-	if got := configMap.Data[catalogDataKey]; got != stream {
-		t.Errorf("the catalog ConfigMap does not carry the assembled stream byte-for-byte (%d vs %d bytes)", len(got), len(stream))
+	if got := configMap.Data[catalogDataKey]; got != assembled.Stream {
+		t.Errorf("the catalog ConfigMap does not carry the assembled stream byte-for-byte (%d vs %d bytes)", len(got), len(assembled.Stream))
 	}
 
 	service := decodeAs[corev1.Service](t, objs[1])
@@ -243,24 +243,39 @@ func TestNamespaceObjectsCoverBothHomes(t *testing.T) {
 	}
 }
 
-// TestOperatorDeploymentsComeFromTheCommittedCSV pins the rollout
-// wait's derivation: the Deployment names are the committed CSV's own
-// install-strategy deployments, read through the same validation the
-// catalog serves — so a bundle bump moves the wait with the install,
-// and a CSV that declares nothing to roll out is refused up front.
-func TestOperatorDeploymentsComeFromTheCommittedCSV(t *testing.T) {
-	validated, err := catalog.ValidatedCSV()
+// TestCheckDeploymentsRefusesAnUnrollableCSV pins the rollout wait's
+// precondition: the Deployment names the wait polls are the committed
+// CSV's own install-strategy deployments (one assembly carries both
+// the delivery and the wait), and a CSV that declares nothing to roll
+// out — or a nameless deployment — is refused before the cluster is
+// touched.
+func TestCheckDeploymentsRefusesAnUnrollableCSV(t *testing.T) {
+	assembled, err := catalog.Assemble()
 	if err != nil {
-		t.Fatalf("catalog.ValidatedCSV: %v", err)
+		t.Fatalf("catalog.Assemble: %v", err)
 	}
-	if len(validated.Deployments) == 0 {
-		t.Fatal("the committed CSV declares no deployments — the rollout wait would have nothing to poll")
+	if err := checkDeployments(assembled.CSV); err != nil {
+		t.Fatalf("the committed CSV's deployments were refused: %v", err)
 	}
-	deployments, err := operatorDeployments()
-	if err != nil {
-		t.Fatalf("operatorDeployments: %v", err)
-	}
-	if strings.Join(deployments, ",") != strings.Join(validated.Deployments, ",") {
-		t.Errorf("operatorDeployments = %v, want the committed CSV's %v", deployments, validated.Deployments)
+	for _, tc := range []struct {
+		name string
+		csv  catalog.Validated
+		want string
+	}{
+		{
+			name: "a CSV that declares no deployments",
+			csv:  catalog.Validated{Name: "csv.v1.0.0"},
+			want: "declares no deployments",
+		},
+		{
+			name: "a CSV that declares a nameless deployment",
+			csv:  catalog.Validated{Name: "csv.v1.0.0", Deployments: []string{"strimzi-cluster-operator", ""}},
+			want: "no name",
+		},
+	} {
+		err := checkDeployments(tc.csv)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: checkDeployments = %v, want the refusal naming %q", tc.name, err, tc.want)
+		}
 	}
 }

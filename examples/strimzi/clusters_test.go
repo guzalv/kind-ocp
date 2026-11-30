@@ -9,7 +9,7 @@ import (
 )
 
 func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {
-	cfg, err := resolveConfig(new(string), new(string), new(int))
+	cfg, err := resolveConfig("", "", config.DefaultCount)
 	if err != nil {
 		t.Fatalf("resolveConfig with no flags = %v", err)
 	}
@@ -25,8 +25,7 @@ func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {
 }
 
 func TestResolveConfigAppliesOverrides(t *testing.T) {
-	prefix, stateRoot, count := "strimzi-demo", "/tmp/example-state", intPtr(3)
-	cfg, err := resolveConfig(&prefix, &stateRoot, count)
+	cfg, err := resolveConfig("strimzi-demo", "/tmp/example-state", 3)
 	if err != nil {
 		t.Fatalf("resolveConfig = %v", err)
 	}
@@ -34,8 +33,6 @@ func TestResolveConfigAppliesOverrides(t *testing.T) {
 		t.Errorf("overrides not applied: %q/%d/%q", cfg.Prefix, cfg.Count, cfg.StateRoot)
 	}
 }
-
-func intPtr(i int) *int { return &i }
 
 // TestRequireEveryClusterRefusesASingleCluster pins the topology
 // floor: the example replicates across clusters, so a prefix with one

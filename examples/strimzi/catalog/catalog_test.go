@@ -523,11 +523,11 @@ func TestValidateManifestsAcceptsTheCommittedCatalog(t *testing.T) {
 // bundle entry free of any image reference, one inline object per
 // committed manifest, and every related image digest-pinned.
 func TestCatalogAssembly(t *testing.T) {
-	catalog, err := renderCatalog()
+	assembled, err := Assemble()
 	if err != nil {
-		t.Fatalf("renderCatalog: %v", err)
+		t.Fatalf("Assemble: %v", err)
 	}
-	docs := decodeJSONDocuments(t, catalog)
+	docs := decodeJSONDocuments(t, assembled.Stream)
 	if len(docs) != 3 {
 		t.Fatalf("the catalog renders %d documents, want 3 (package, channel, bundle)", len(docs))
 	}
@@ -602,16 +602,16 @@ func TestCatalogAssembly(t *testing.T) {
 // TestCatalogIsDeterministic pins the assembly's determinism: the same
 // committed manifests render to the same bytes.
 func TestCatalogIsDeterministic(t *testing.T) {
-	first, err := renderCatalog()
+	first, err := Assemble()
 	if err != nil {
-		t.Fatalf("renderCatalog: %v", err)
+		t.Fatalf("Assemble: %v", err)
 	}
-	second, err := renderCatalog()
+	second, err := Assemble()
 	if err != nil {
-		t.Fatalf("renderCatalog (again): %v", err)
+		t.Fatalf("Assemble (again): %v", err)
 	}
-	if first != second {
-		t.Error("renderCatalog is not deterministic: the same manifests rendered to different bytes")
+	if first.Stream != second.Stream {
+		t.Error("Assemble is not deterministic: the same manifests rendered to different bytes")
 	}
 }
 
@@ -623,11 +623,11 @@ func TestCatalogIsDeterministic(t *testing.T) {
 // assembly itself refuses an oversize stream, so this test proves the
 // committed content stays inside the bound.
 func TestCatalogFitsItsConfigMap(t *testing.T) {
-	catalog, err := renderCatalog()
+	assembled, err := Assemble()
 	if err != nil {
-		t.Fatalf("renderCatalog: %v", err)
+		t.Fatalf("Assemble: %v", err)
 	}
-	if err := catalogFitsItsConfigMap(catalog); err != nil {
+	if err := catalogFitsItsConfigMap(assembled.Stream); err != nil {
 		t.Fatal(err)
 	}
 	// The refusal itself: a stream at and past the limit, and one

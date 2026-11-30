@@ -3,8 +3,9 @@
 // catalog server in the olm namespace (OLM's global catalog namespace,
 // the only one besides the Subscription's own that OLM resolves
 // against), applies the CatalogSource, OperatorGroup, and Subscription,
-// and waits for the operator's ClusterServiceVersion to resolve and
-// succeed and for its Deployment to roll out.
+// and waits for the Subscription to resolve exactly the CSV the
+// committed catalog publishes, for that ClusterServiceVersion to
+// succeed, and for its Deployment to roll out.
 //
 // The catalog server carries the CO proof's gotchas whole
 // (internal/verify/compliance, PLAN §10): the ConfigMap subPath-mounted
@@ -14,9 +15,11 @@
 // default-deny ingress policy for the olm namespace, and the gRPC
 // health probe as the readiness the install waits on. The example's
 // catalog is self-assembled — its single channel entry names exactly
-// the CSV it embeds — so the Subscription resolution needs none of the
-// CO proof's channel-head fallback: a currentCSV that names nothing is
-// this repo's own assembly defect, and the wait fails naming it.
+// the CSV it embeds — so the resolution wait is tied to that CSV's
+// name, with none of the CO proof's channel-head fallback: a
+// currentCSV naming any other CSV (a leftover install from another
+// bundle on a reused cluster, or an assembly defect) fails the wait
+// naming both names, never installing something adjacent.
 //
 // Every wait is bounded by a fixed budget; a failure names the phase it
 // died in and leaves the cluster exactly as it is (kind-ocp delete
@@ -68,35 +71,29 @@ const operatorsAPI = "operators.coreos.com/v1alpha1"
 // with headroom for cold image pulls on CI runners. The unit tests
 // drive the install through the budgets struct below instead.
 const (
+	// preflightTimeout bounds only the discovery check, tightly: a
+	// cluster without the olm layer must fail here in seconds, not at
+	// a wait's timeout.
 	preflightTimeout = 2 * time.Minute
 
-	// catalogServerTimeout covers the pinned opm image's pull on a
-	// cold node plus opm loading the committed catalog.
-	catalogServerTimeout = 10 * time.Minute
-
-	// csvResolveTimeout and csvSucceededTimeout are two waits under
-	// two fresh deadlines: the second starts only after the first
-	// returned, so it can never inherit a spent budget.
-	csvResolveTimeout   = 10 * time.Minute
-	csvSucceededTimeout = 10 * time.Minute
-
-	rolloutTimeout = 10 * time.Minute
+	// waitTimeout bounds each of the four cluster waits — the catalog
+	// server, the CSV resolution, the CSV phase, and the rollout. Every
+	// wait derives its own fresh deadline from this one budget, so no
+	// wait can inherit a spent one.
+	waitTimeout = 10 * time.Minute
 )
 
-// budgets carries every wait's bound, so the unit tests can drive the
-// install against a fake apiserver with budgets the test can out-live.
+// budgets carries the install's wait bounds, so the unit tests can
+// drive the install against a fake apiserver with budgets the test
+// can out-live: preflight bounds the discovery check, wait bounds
+// each cluster wait through a fresh deadline per wait.
 type budgets struct {
-	preflight, catalogServer, csvResolve, csvSucceeded, rollout time.Duration
+	preflight time.Duration
+	wait      time.Duration
 }
 
 func defaultBudgets() budgets {
-	return budgets{
-		preflight:     preflightTimeout,
-		catalogServer: catalogServerTimeout,
-		csvResolve:    csvResolveTimeout,
-		csvSucceeded:  csvSucceededTimeout,
-		rollout:       rolloutTimeout,
-	}
+	return budgets{preflight: preflightTimeout, wait: waitTimeout}
 }
 
 // Options configures one install run.
@@ -110,12 +107,13 @@ type Options struct {
 }
 
 // Install installs the Strimzi operator on the cluster behind
-// opts.KubeconfigPath through OLM and waits until it runs: the CSV
-// Succeeded and every Deployment the CSV declares rolled out. The
-// operator and its objects stay on the cluster; the caller owns the
-// cluster's lifecycle around it. Re-running is a converge: the applies
-// are server-side applies of the same content under the same field
-// manager, and the waits are already satisfied.
+// opts.KubeconfigPath through OLM and waits until it runs: the
+// Subscription resolved exactly the CSV the committed catalog
+// publishes, that CSV Succeeded, and every Deployment it declares
+// rolled out. The operator and its objects stay on the cluster; the
+// caller owns the cluster's lifecycle around it. Re-running is a
+// converge: the applies are server-side applies of the same content
+// under the same field manager, and the waits are already satisfied.
 func Install(ctx context.Context, opts Options) error {
 	return install(ctx, opts, defaultBudgets())
 }
@@ -131,13 +129,15 @@ func install(ctx context.Context, opts Options, b budgets) error {
 
 	// The local inputs assemble and validate before the cluster is
 	// touched: a run that fails on bad local content must not leave a
-	// half-staged catalog behind.
-	stream, err := catalog.Stream()
+	// half-staged catalog behind. One assembly serves the whole
+	// install — the stream the server delivers, the CSV identity the
+	// resolution wait requires, and the Deployment names the rollout
+	// wait polls — so the delivery and the waits cannot drift apart.
+	assembled, err := catalog.Assemble()
 	if err != nil {
 		return fmt.Errorf("assembling the example's catalog: %w", err)
 	}
-	deployments, err := operatorDeployments()
-	if err != nil {
+	if err := checkDeployments(assembled.CSV); err != nil {
 		return err
 	}
 
@@ -178,10 +178,10 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	// catalog opm refuses to load, or an image the node cannot pull,
 	// fails at the wait below with the pod's own state as the reason.
 	log.Info("staging the example's catalog", "server", catalogServerName, "namespace", catalogNamespace)
-	if err := client.Apply(ctx, fieldManager, catalogObjects(stream)); err != nil {
+	if err := client.Apply(ctx, fieldManager, catalogObjects(assembled.Stream)); err != nil {
 		return fmt.Errorf("applying the example's catalog server: %w", err)
 	}
-	if err := waitForCatalogServer(ctx, client.Clientset, b.catalogServer); err != nil {
+	if err := waitForCatalogServer(ctx, client.Clientset, b.wait); err != nil {
 		return err
 	}
 
@@ -190,15 +190,15 @@ func install(ctx context.Context, opts Options, b budgets) error {
 		return fmt.Errorf("applying the Strimzi operator install objects: %w", err)
 	}
 
-	csv, err := waitForResolvedCSV(ctx, client.Dynamic, b.csvResolve)
+	csv, err := waitForResolvedCSV(ctx, client.Dynamic, assembled.CSV.Name, b.wait)
 	if err != nil {
 		return err
 	}
-	if err := waitForCSVSucceeded(ctx, client.Dynamic, csv, b.csvSucceeded); err != nil {
+	if err := waitForCSVSucceeded(ctx, client.Dynamic, csv, b.wait); err != nil {
 		return err
 	}
-	for _, deployment := range deployments {
-		if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, deployment, b.rollout); err != nil {
+	for _, deployment := range assembled.CSV.Deployments {
+		if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, deployment, b.wait); err != nil {
 			return fmt.Errorf("the Strimzi operator's Deployment %s did not roll out: %w", deployment, err)
 		}
 	}
@@ -206,22 +206,18 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	return nil
 }
 
-// operatorDeployments returns the Deployment names OLM creates from
-// the committed CSV's install strategy — the objects the rollout wait
-// polls, derived from the same validated content the catalog serves so
-// a bundle bump cannot desynchronize the wait from the install.
-func operatorDeployments() ([]string, error) {
-	validated, err := catalog.ValidatedCSV()
-	if err != nil {
-		return nil, fmt.Errorf("reading the committed catalog's CSV: %w", err)
+// checkDeployments refuses a validated CSV whose install strategy
+// deploys nothing the rollout wait could poll: OLM creates the CSV's
+// deployments under the names the CSV declares, so those names are
+// the wait's whole polling set.
+func checkDeployments(csv catalog.Validated) error {
+	if len(csv.Deployments) == 0 {
+		return fmt.Errorf("the pinned CSV %s declares no deployments — the operator would install nothing and no rollout could ever complete", csv.Name)
 	}
-	if len(validated.Deployments) == 0 {
-		return nil, fmt.Errorf("the pinned CSV %s declares no deployments — the operator would install nothing and no rollout could ever complete", validated.Name)
-	}
-	for _, name := range validated.Deployments {
+	for _, name := range csv.Deployments {
 		if name == "" {
-			return nil, fmt.Errorf("the pinned CSV %s declares a deployment with no name — the rollout wait would poll nothing", validated.Name)
+			return fmt.Errorf("the pinned CSV %s declares a deployment with no name — the rollout wait would poll nothing", csv.Name)
 		}
 	}
-	return validated.Deployments, nil
+	return nil
 }

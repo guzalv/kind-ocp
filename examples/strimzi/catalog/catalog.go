@@ -322,22 +322,32 @@ func relatedImageRefs(parsed csv) []string {
 	return refs
 }
 
-// renderCatalog assembles the committed manifests into the
-// file-based-catalog stream the serving pod exposes. The bundle entry
+// Assembled is the committed catalog after one assembly: the
+// file-based-catalog stream the example's catalog server delivers,
+// plus the validated CSV the same assembly validated — the identity
+// the install's resolution wait requires and the Deployment names its
+// rollout wait polls — so the delivery and the waits cannot drift
+// apart.
+type Assembled struct {
+	Stream string
+	CSV    Validated
+}
+
+// Assemble assembles the committed catalog once. The bundle entry
 // embeds every manifest inline and carries no image: inline objects
 // are what OLM installs, so nothing is pulled for the resolution. The
-// output is deterministic, and the shared validator has already
-// bound the CSV's version and image references to the pins package —
-// a regenerated manifest set that ships a floating reference fails
-// the example at assembly, before anything is applied to a cluster.
-func renderCatalog() (string, error) {
+// output is deterministic, and the shared validator has already bound
+// the CSV's version and image references to the pins package — a
+// regenerated manifest set that ships a floating reference fails
+// here, before anything is applied to a cluster.
+func Assemble() (*Assembled, error) {
 	names, raw, err := committedManifests()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	validated, err := ValidateManifests(raw)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	// The properties OLM's resolver reads: package identity, one GVK
@@ -363,11 +373,11 @@ func renderCatalog() (string, error) {
 	for _, name := range names {
 		var value any
 		if err := yaml.Unmarshal(raw[name], &value); err != nil {
-			return "", fmt.Errorf("parsing the committed manifest %s: %w", name, err)
+			return nil, fmt.Errorf("parsing the committed manifest %s: %w", name, err)
 		}
 		encoded, err := json.Marshal(value)
 		if err != nil {
-			return "", fmt.Errorf("encoding the committed manifest %s as JSON: %w", name, err)
+			return nil, fmt.Errorf("encoding the committed manifest %s as JSON: %w", name, err)
 		}
 		properties = append(properties, catalogProperty{
 			Type:  "olm.bundle.object",
@@ -401,7 +411,7 @@ func renderCatalog() (string, error) {
 	enc := json.NewEncoder(&b)
 	for _, doc := range catalog {
 		if err := enc.Encode(doc); err != nil {
-			return "", fmt.Errorf("encoding the catalog's %s document: %w", doc.Schema, err)
+			return nil, fmt.Errorf("encoding the catalog's %s document: %w", doc.Schema, err)
 		}
 	}
 	stream := b.String()
@@ -409,30 +419,9 @@ func renderCatalog() (string, error) {
 	// a stream that cannot ride its ConfigMap fails here, before
 	// anything is applied to a cluster.
 	if err := catalogFitsItsConfigMap(stream); err != nil {
-		return "", err
-	}
-	return stream, nil
-}
-
-// Stream returns the assembled file-based-catalog stream the example's
-// catalog server serves: the same deterministic, validated, size-bound
-// bytes the assembly renders. The example's OLM install delivers
-// exactly this content through its catalog ConfigMap, so what OLM
-// resolves against is what this repo committed.
-func Stream() (string, error) { return renderCatalog() }
-
-// ValidatedCSV returns the committed catalog's single
-// ClusterServiceVersion after validation: the identity, image
-// references, owned APIs, and Deployment names the example's OLM
-// install drives from. The same validation the assembly and the
-// regeneration tool run, so the install cannot drift from the
-// committed content.
-func ValidatedCSV() (*Validated, error) {
-	_, raw, err := committedManifests()
-	if err != nil {
 		return nil, err
 	}
-	return ValidateManifests(raw)
+	return &Assembled{Stream: stream, CSV: *validated}, nil
 }
 
 // committedManifests reads every committed manifest file and its

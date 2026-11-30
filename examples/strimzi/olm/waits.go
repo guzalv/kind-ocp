@@ -70,22 +70,21 @@ func podObservation(pod *corev1.Pod) string {
 	return b.String()
 }
 
-// waitForResolvedCSV waits for the Subscription to resolve the CSV the
-// catalog's single channel entry names, and returns that CSV's name.
-// The example's catalog is self-assembled — the one channel entry
-// names exactly the CSV the assembly embeds — so there is no
-// channel-head/CSV mismatch to fall back over (the CO proof's fallback
-// exists for an upstream catalog that did mismatch): a currentCSV
-// that names nothing is a defect in this repo's own assembly, and the
-// wait fails naming it rather than installing something adjacent.
-func waitForResolvedCSV(ctx context.Context, dyn dynamic.Interface, timeout time.Duration) (string, error) {
+// waitForResolvedCSV waits for the Subscription to resolve exactly the
+// CSV the committed catalog publishes, and returns that CSV's name.
+// The catalog's single channel entry names that CSV and no other, so
+// a currentCSV naming anything else is not this catalog resolving —
+// it is a leftover Subscription from another bundle on a reused
+// cluster, or an assembly defect — and the wait fails naming both
+// names rather than installing something adjacent.
+func waitForResolvedCSV(ctx context.Context, dyn dynamic.Interface, expected string, timeout time.Duration) (string, error) {
 	var csv string
 	err := kube.WaitForCondition(ctx, timeout,
-		fmt.Sprintf("the %s Subscription resolving a CSV", subscriptionName),
-		fmt.Sprintf("the %s Subscription did not resolve an installable CSV", subscriptionName),
+		fmt.Sprintf("the %s Subscription resolving the CSV the committed catalog publishes (%s)", subscriptionName, expected),
+		fmt.Sprintf("the %s Subscription did not resolve the CSV the committed catalog publishes (%s)", subscriptionName, expected),
 		func(ctx context.Context) (bool, string) {
 			var observation string
-			csv, observation = resolveCSV(ctx, dyn)
+			csv, observation = resolveCSV(ctx, dyn, expected)
 			return csv != "", observation
 		})
 	if err != nil {
@@ -95,11 +94,14 @@ func waitForResolvedCSV(ctx context.Context, dyn dynamic.Interface, timeout time
 }
 
 // resolveCSV is one resolution observation: the Subscription's
-// currentCSV once that CSV exists in the operator namespace — OLM sets
-// currentCSV when it resolves the Subscription and creates the CSV
-// right after, so both orders of arrival are waited through — else
-// nothing.
-func resolveCSV(ctx context.Context, dyn dynamic.Interface) (csv string, observation string) {
+// currentCSV once it names the CSV the committed catalog publishes and
+// that CSV exists in the operator namespace — OLM sets currentCSV
+// when it resolves the Subscription and creates the CSV right after,
+// so both orders of arrival are waited through — else nothing. A
+// currentCSV naming any other CSV is an observation naming both
+// names, never a resolution: the install refuses to adopt a CSV the
+// committed content does not name.
+func resolveCSV(ctx context.Context, dyn dynamic.Interface, expected string) (csv string, observation string) {
 	sub, err := dyn.Resource(subscriptionGVR).Namespace(OperatorNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
 	if err != nil {
 		return "", fmt.Sprintf("reading the %s Subscription: %v", subscriptionName, err)
@@ -110,6 +112,9 @@ func resolveCSV(ctx context.Context, dyn dynamic.Interface) (csv string, observa
 	}
 	if current == "" {
 		return "", fmt.Sprintf("the %s Subscription has no status.currentCSV yet", subscriptionName)
+	}
+	if current != expected {
+		return "", fmt.Sprintf("the %s Subscription resolved currentCSV %q, but the committed catalog publishes %q — a leftover install from another bundle (kind-ocp delete and a fresh run installs the committed pin), or an assembly defect", subscriptionName, current, expected)
 	}
 	if _, err := dyn.Resource(csvGVR).Namespace(OperatorNamespace).Get(ctx, current, metav1.GetOptions{}); err != nil {
 		if apierrors.IsNotFound(err) {

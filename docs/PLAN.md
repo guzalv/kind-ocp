@@ -1587,24 +1587,42 @@ every claim was read from the named source, not assumed.
   `--cache-dir` in v1.73.0 (the flag's own help: "if set, sync and
   persist server cache directory" — unset, the file-based catalog is
   served from memory), so the pod needs no writable cache volume.
-- The Subscription resolution wait carries no fallback. The CO
-  proof's fallback exists for an upstream catalog whose channel head
-  named a CSV the catalog never created; this catalog is
-  self-assembled — its single channel entry names exactly the CSV the
-  assembly embeds — so a `currentCSV` that names nothing is this
-  repo's own assembly defect, and the wait times out naming it rather
-  than installing something adjacent. The wait does see the
-  currentCSV-before-CSV-object arrival order (OLM sets
-  `status.currentCSV` when it resolves, then creates the CSV), so it
-  requires the named CSV to exist before it returns.
+- The Subscription resolution wait is tied to the committed catalog's
+  own CSV name, with no fallback. The CO proof's fallback exists for
+  an upstream catalog whose channel head named a CSV the catalog
+  never created; this catalog is self-assembled — its single channel
+  entry names exactly the CSV the assembly embeds — so the wait
+  requires `status.currentCSV` to name exactly that CSV and requires
+  the named CSV to exist (OLM sets `currentCSV` when it resolves,
+  then creates the CSV, so both orders of arrival are waited
+  through). A `currentCSV` naming any other CSV — a leftover install
+  from another bundle on a reused cluster, or an assembly defect —
+  fails the wait naming both names rather than installing something
+  adjacent (review round, 2026-11-30: the earlier wait accepted any
+  existing `currentCSV`, so a reused cluster with a different
+  Succeeded CSV and a leftover ready Deployment could satisfy the
+  install from objects the committed content never named).
 - The rollout wait polls Deployment names derived from the validated
-  CSV's install strategy (`catalog.Validated.Deployments`), never a
-  hardcoded name: OLM creates the CSV's deployments under their
-  CSV-declared names, which carry the operator version
-  (`strimzi-cluster-operator.v1.3.2` today), so a hardcoded name
-  would break on every bundle bump. An install whose CSV declares no
-  deployments, or one with an empty name, is refused before the
-  cluster is touched.
+  CSV's install strategy, never a hardcoded name: OLM creates the
+  CSV's deployments under their CSV-declared names, which carry the
+  operator version with dashes (`strimzi-cluster-operator-v1.3.2`
+  today, where the CSV itself is
+  `strimzi-cluster-operator.v1.3.2`), so a hardcoded name would break
+  on every bundle bump. An install whose CSV declares no deployments,
+  or one with an empty name, is refused before the cluster is
+  touched. One assembly (`catalog.Assemble`) serves the whole
+  install — the stream the server delivers, the CSV identity the
+  resolution wait requires, and the Deployment names the rollout wait
+  polls — so the delivery and the waits cannot drift apart.
+- A pin bump is delete-and-recreate, not an in-place upgrade, and the
+  example treats it that way by construction: applying a new catalog
+  ConfigMap does not refresh the running server pod's subPath mount
+  (kubelet neither restarts nor re-mounts a pod on ConfigMap content
+  change), and a cluster whose Subscription already resolved the
+  previous pin keeps naming that CSV — which the resolution wait
+  above refuses by design. A bumped pin therefore wants
+  `kind-ocp delete` and a fresh run, unless a future increment
+  explicitly builds in-place upgrade support.
 - The recipe's cluster driving goes through the public kindocp façade
   — `config.Resolve` with an empty Env (no ambient config can change
   what it deploys; the full profile is the package default it
@@ -1618,6 +1636,14 @@ every claim was read from the named source, not assumed.
   per-cluster installs are sequential (the stackrox Sensor-loop
   shape), so a failure's attribution — cluster, phase, cause — stays
   trivial and the clusters stay in place.
+- The example's `--count` carries kind-ocp's own default
+  (`config.DefaultCount`) rather than a zero sentinel, so it always
+  overlays and an explicit `--count 0` is a real zero the ≥2 guard
+  refuses — the same strictness the product CLI gets from reading
+  flag presence (review round, 2026-11-30: a zero sentinel silently
+  turned an explicit `--count 0` into the default 2 and deployed two
+  full clusters). The example's shell-quoting for printed commands
+  reuses `internal/shell.Quote` rather than a local reimplementation.
 - Live proof 2026-11-30, on a verified full-profile two-cluster
   prefix (arm64 — the Apple-Silicon gate): first run staged the
   catalog server (pod Ready in ~15s per cluster), resolved the

@@ -12,10 +12,10 @@
 // OperatorHub community-operators bundle's manifests, served by a
 // digest-pinned opm image the run stages in the olm namespace, so OLM
 // resolves the Subscription against exactly the bytes committed here.
-// The run waits until the operator's ClusterServiceVersion Succeeded
-// and its Deployment rolled out, then prints what is running and the
-// cleanup command. The Kafka and MirrorMaker 2 workloads that ride on
-// this operator — the source on cluster 1, the replicating targets on
+// The run waits until the Subscription resolves exactly the CSV those
+// bytes publish, that ClusterServiceVersion Succeeded, and its
+// Deployment rolled out, then prints what is running and the cleanup
+// command. The Kafka and MirrorMaker 2 workloads that ride on this operator — the source on cluster 1, the replicating targets on
 // 2..N, and the cross-cluster readiness proof — are the recipe's
 // workload layer; this command is its operator layer.
 //
@@ -30,29 +30,20 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
+	"github.com/guzalv/kind-ocp/internal/shell"
 	"github.com/guzalv/kind-ocp/kindocp"
 )
 
 func main() {
-	prefix := flag.String("prefix", "", "cluster name prefix (default kind-ocp)")
-	count := flag.Int("count", 0, "number of clusters; the operator installs on every one (default 2)")
-	stateRoot := flag.String("state-root", "", "kind-ocp state root (default $XDG_STATE_HOME/kind-ocp)")
-	flag.Parse()
-
-	// The recipe always uses the full profile (the OpenShift layers are
-	// the point); only prefix, count, and state root are exposed, through
-	// kind-ocp's own precedence chain.
-	cfg, err := resolveConfig(prefix, stateRoot, count)
+	cfg, err := parseFlags(os.Args[1:])
 	if err != nil {
-		fail(err)
-	}
-	if err := requireEveryCluster(cfg); err != nil {
 		fail(err)
 	}
 
@@ -63,6 +54,28 @@ func main() {
 	if err := deploy(ctx, cfg, log); err != nil {
 		fail(err)
 	}
+}
+
+// parseFlags parses the command line into the run's configuration,
+// through the ≥2 guard: one parse-to-validation path, so an explicit
+// --count 0 cannot hide behind the unset default.
+func parseFlags(args []string) (*config.Config, error) {
+	flags := flag.NewFlagSet("strimzi-example", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	prefix := flags.String("prefix", "", "cluster name prefix (default kind-ocp)")
+	count := flags.Int("count", config.DefaultCount, "number of clusters; the operator installs on every one")
+	stateRoot := flags.String("state-root", "", "kind-ocp state root (default $XDG_STATE_HOME/kind-ocp)")
+	if err := flags.Parse(args); err != nil {
+		return nil, err
+	}
+	cfg, err := resolveConfig(*prefix, *stateRoot, *count)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireEveryCluster(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 func fail(err error) {
@@ -107,7 +120,7 @@ func printSummary(cfg *config.Config, records []kindocp.Record, kubeconfigs map[
 	fmt.Fprintf(os.Stderr, "\nThe Strimzi operator is running on every cluster (%s), installed through OLM from the example's pinned catalog\n", joinNames(records))
 	for _, rec := range records {
 		fmt.Fprintf(os.Stderr, "  %s: kubectl --kubeconfig %s -n %s get csv\n",
-			rec.Name, shellQuote(kubeconfigs[rec.Name]), olm.OperatorNamespace)
+			rec.Name, shell.Quote(kubeconfigs[rec.Name]), olm.OperatorNamespace)
 	}
 	fmt.Fprintf(os.Stderr, "Cleanup: %s\n", deleteCommand(cfg))
 }
