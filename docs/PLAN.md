@@ -1349,9 +1349,11 @@ Decisions beyond the sources:
     `quay.io/strimzi/operator:latest` fallback (§10) — so any future
     enabling requires first re-verifying that env's literal digest
     pin. A reused cluster passes an adoption gate before any workload
-    apply: live Kafka/MM2 objects carrying image overrides or
-    operand stanzas the recipe never renders are refused with the
-    delete-and-recreate remedy (§10). Hermetic rendering tests.
+    apply: live Kafka/MM2/node-pool objects carrying image overrides,
+    operand stanzas, or pod templates the recipe never renders are
+    refused with the delete-and-recreate remedy, and so is a foreign
+    node pool labeled for the run's Kafka, which the operator would
+    reconcile into it (§10). Hermetic rendering tests.
   - [ ] 4. **Readiness gate.** A run-unique topic on cluster 1, a
     bounded set of run-unique messages produced on cluster 1, and a
     consumer on every target cluster reading exactly this run's
@@ -1937,17 +1939,26 @@ every claim was read from the named source, not assumed.
   make the gate wait ten minutes for a topic the connector can
   discover in seconds.
 - The refused-spec-field table is one source of truth for two armor
-  faces (security round, 2026-11-30). Its set was read from the
-  committed CRDs, not memory: the Kafka CRD accepts `spec.kafka.image`
-  and `spec.kafka.brokerRackInitImage` — overrides that take
-  precedence over the version→digest maps the committed CSV pins —
-  beside the optional-operand stanzas `spec.entityOperator`,
+  faces (security round, 2026-11-30; extended by its review round
+  below). Its set was read from the committed CRDs, not memory: the
+  Kafka CRD accepts `spec.kafka.image` and
+  `spec.kafka.brokerRackInitImage` — overrides that take precedence
+  over the version→digest maps the committed CSV pins — beside the
+  optional-operand stanzas `spec.entityOperator`,
   `spec.cruiseControl`, and `spec.kafkaExporter`; the
   KafkaMirrorMaker2 CRD accepts `spec.image` and
-  `spec.clientRackInitImage`; the KafkaNodePool CRD carries no image
-  field at all, and the container templates carry only env,
-  securityContext, and volumeMounts, so no image can arrive through a
-  template. The render face refuses any of these paths on the
+  `spec.clientRackInitImage`; and every kind's pod template
+  (`spec.kafka.template.pod` on the Kafka, `spec.template.pod` on the
+  MirrorMaker 2 and the node pool) accepts volumes that mount an OCI
+  image (`volumes[].image.reference`), which the operator copies into
+  the pods it generates — so the pod-template stanza is refused
+  whole: this example renders no pod template at all, and no retained
+  template content is something a run vouches for. The KafkaNodePool
+  CRD carries no image-override field of its own, so the pool's
+  refused set is its pod template alone; the container templates carry
+  only env, securityContext, and volumeMounts, so no image can arrive
+  through a container template. The render face refuses any of these
+  paths on the
   example's own rendered objects — the entity-operator entry carries
   the policy note that the pinned CSV pins
   `STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE` at a literal digest today
@@ -1966,12 +1977,19 @@ every claim was read from the named source, not assumed.
   refused paths and no revision of this example ever rendered them,
   so no live occurrence is a field this run's apply would remove — a
   merged dry-run read could not forgive one, and reading live keeps
-  the hardened client's apply path single. The KafkaNodePool is read
-  by no gate: its CRD carries no image field, so its benign foreign
-  fields — an independently managed resource limit, valid per the
-  CRD's integer-or-string quantities, observed live as the JSON
-  number `1` beside the recipe's string requests — are preserved and
-  never read. The guard reads no CSV at all: it is a policy on the
+  the hardened client's apply path single. The node pool is read by
+  the gate for its pod template alone, so its benign foreign fields
+  — an independently managed resource limit, valid per the CRD's
+  integer-or-string quantities, observed live as the JSON number `1`
+  beside the recipe's string requests — are preserved and never read.
+  Beside the rendered objects' own reads, the gate lists the node
+  pools the operator would reconcile into the run's Kafka: the pinned
+  Kafka reconciler selects pools by the `strimzi.io/cluster` label
+  — every pool in the namespace carrying it, not only the one this
+  example renders — so a foreign pool with the label is refused with
+  the same remedy, while pools labeled for another Kafka never match
+  the selector and are not the run's to judge. The guard reads no CSV
+  at all: it is a policy on the
   example's own rendered and adopted content, and the catalog
   validator already vets every image-carrying env of the CSV as
   literal digest references, so no second CSV-reading API exists in
@@ -2228,3 +2246,78 @@ every claim was read from the named source, not assumed.
   fill of it would deploy unreviewed operands. After its removal the
   final no-op re-run exited 0 in 6.4 s; the MM2 worker's restart
   count stayed 13 through every probe.
+- Adoption-gate review round 2026-11-30 (the security round's follow-up):
+  the review found two holes in the round's table. First, image-backed
+  pod volumes: the committed CRDs accept
+  `spec.kafka.template.pod.volumes[].image.reference` on the Kafka and
+  `spec.template.pod.volumes[].image.reference` on the MirrorMaker 2
+  and the node pool, and the pinned operator's JAR passes pod-template
+  volumes through `TemplateUtils` into the generated pods — the
+  security round's "no image can arrive through a template" claim was
+  true of the container templates and false of the pod templates, and
+  the render carries none, so a retained one survived every apply. The
+  stanza is now refused whole on all three kinds rather than per
+  volume: this example renders no pod template at all, so no retained
+  template content is something a run vouches for, and a plain path
+  (`kafka.template.pod`, `template.pod`) needs no per-volume walker.
+  The `templatedVolumes` array carries no `image` key and the
+  container templates still carry only env, securityContext, and
+  volumeMounts (read from the committed CRDs), so those stay outside
+  the table. Second, foreign node pools: the pinned Kafka reconciler
+  selects pools by the `strimzi.io/cluster` label, not by name, so an
+  extra pool carrying the label would add brokers — and its own
+  pod-template images — beside the workloads this run applies; the
+  gate now lists the pools with that label (the same selector the
+  operator uses) and refuses every name this run does not render,
+  while pools labeled for another Kafka never match the selector and
+  are not the run's to judge. The same round collapsed the gate's
+  structure: one shared path checker over plain path lists with three
+  contextual categories (image override, operand stanza, pod
+  template) serves both armor faces, replacing the per-field
+  diagnostic framework and the separate render/retain inspection
+  loops; the delete remedy now states that deleting the demo Kafka or
+  a node pool discards its ephemeral broker data with the pods. The
+  hermetic suite was rebuilt to match: field-policy tables (the
+  refusals above, every case asserting nothing was applied), and one
+  request-order test whose fake apiserver refuses every apply so a
+  passing deploy stops at its first PATCH — no wait is driven, no
+  apply is modeled, and every test context is bounded to 30 s so a
+  broken fixture fails fast instead of holding a 15-minute wait. The
+  fake's fixed-response store no longer claims to prove server-side
+  apply preserves the pool's foreign fields — that proof is the
+  live no-op run below, where the foreign integer limit is read back
+  after the run's real applies.
+  Live proof on the same converged arm64 prefix: the rebuilt gate's
+  no-op re-run exited 0 in 11.0 s with the foreign integer CPU limit
+  still on cluster 2's pool and the pool's resourceVersion unchanged
+  — the SSA-preservation check. An empty `spec.kafka.template.pod`
+  staged on the live source Kafka under a foreign field manager was
+  refused before any workload apply (exit 1 in 6.9 s, naming
+  `spec.kafka.template.pod`, the volume-copying behavior, and the
+  ephemeral-data remedy; this example's field manager's managedFields
+  time and the pool's resourceVersion unchanged, the broker pod not
+  rolled); an empty `spec.template.pod` staged on the live
+  MirrorMaker 2 was refused the same way (7.8 s) with the target
+  Kafka untouched — resourceVersion, managedFields time, and pool
+  all unchanged, the refusal landing before the target Kafka's apply;
+  an empty `spec.template.pod` staged on cluster 2's live node pool
+  was refused naming the KafkaNodePool (7.7 s). A foreign
+  `KafkaNodePool` named `extra`, labeled `strimzi.io/cluster=target`
+  with `replicas: 0`, was staged on cluster 2: the operator's own log
+  shows it taken into the target — "KafkaNodePool extra in namespace
+  strimzi was MODIFIED" under `Kafka(strimzi/target)`, with a
+  `StrimziPodSet(strimzi/target-extra)` reconciled — and the run
+  refused it before any workload apply (exit 1 in 7.7 s naming the
+  pool, the label, and the reconciler behavior; this example's
+  managedFields times unchanged on all three workload objects), no
+  broker pod materializing at `replicas: 0`. A pool labeled for
+  another Kafka (`strimzi.io/cluster=someone-elses-kafka`) did not
+  block the run: it converged to exit 0 in 7.3 s with the pool
+  present. After every removal the final no-op re-run exited 0 in
+  7.7 s with both Kafkas and the MirrorMaker 2 Ready, the foreign
+  limit intact, no template anywhere, and the MM2 worker's restart
+  count unchanged at 13 through every probe. The data path re-proven
+  after the round: a run-unique topic created explicitly on cluster 1
+  (auto-creation off), five messages produced through the source's
+  internal listener, all five consumed from cluster 2's own Kafka
+  under `source.<topic>`.

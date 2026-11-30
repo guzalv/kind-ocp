@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,54 +21,40 @@ import (
 )
 
 // The gate tests drive the real deploy functions against a fake
-// apiserver — the olm package's harness shape, scoped to the workload
-// layer's surface: the two strimzi groups in discovery, the object
-// GET/PATCH endpoints with fixed per-case responses, and the two
-// collection reads the deploy makes (nodes for the node address, the
-// pool's broker pods for the wait). They pin the adoption gate's
-// contract (the security round's regressions): a converged cluster
-// whose live objects carry only what this run renders deploys as a
-// no-op with the gate's reads ahead of the applies, the node pool's
-// benign foreign fields are never read, and a live object carrying an
-// image override or an operand stanza this run does not render is
-// refused before anything is applied — including the MirrorMaker 2
-// refusal landing before the target Kafka's apply. No Docker, no
-// network.
+// apiserver — the olm package's harness shape, scoped to what the
+// adoption gate touches: the strimzi group in discovery, the object
+// GET endpoints with fixed per-case responses, the node-pool
+// collection the gate lists (filtered by the label selector the way
+// the real apiserver filters server-side), and the nodes collection
+// the source's address resolution reads. Every PATCH answers 500, so
+// a deploy that passes the gate stops at its first apply: the order
+// test observes every gate read ahead of that apply without driving
+// any wait, and every refusal case asserts nothing was applied at
+// all. The fake does not model server-side apply — the preservation
+// of the pool's foreign fields through a real apply is proven on the
+// real cluster (PLAN §10). No Docker, no network.
 
-// fakeAPIServer is an in-memory apiserver carrying the API surface the
-// workload deploy touches. It records every object and collection
-// request in order, stores every apply, and serves the fixed GET
-// responses the test sets per case.
+// fakeAPIServer is an in-memory apiserver carrying the API surface
+// the workload gate touches. It records every object and collection
+// request in order, serves the fixed GET responses the test sets per
+// case, and refuses every apply.
 type fakeAPIServer struct {
 	server *httptest.Server
 
-	mu        sync.Mutex
-	store     map[string]map[string]any // object path → applied object
-	responses map[string]map[string]any // object path → fixed GET response
-	calls     []string                  // "METHOD path" of every object or collection request, in order
-
-	// postApply fixes a GET body a path serves only once the deploy
-	// has PATCHed it: the shape of an object this run re-created and
-	// the cluster then reported Ready, which a fixed response cannot
-	// model (a fixed response would answer the gate's pre-apply read
-	// too). Before the apply the path answers as it otherwise would;
-	// the store's own membership is the applied marker, because every
-	// PATCH stores its object.
-	postApply map[string]map[string]any
+	mu    sync.Mutex
+	calls []string                  // "METHOD path" of every object or collection request, in order
+	reads map[string]map[string]any // object path → fixed GET body
+	pools []map[string]any          // the node-pool collection's items
 
 	// nodes is the fixed node collection the address resolution
-	// reads; pods is the fixed pod collection the broker-pod evidence
 	// reads.
 	nodes corev1.NodeList
-	pods  corev1.PodList
 }
 
 func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	t.Helper()
 	api := &fakeAPIServer{
-		store:     map[string]map[string]any{},
-		responses: map[string]map[string]any{},
-		postApply: map[string]map[string]any{},
+		reads: map[string]map[string]any{},
 		nodes: corev1.NodeList{
 			TypeMeta: metav1.TypeMeta{Kind: "NodeList", APIVersion: "v1"},
 			Items: []corev1.Node{{
@@ -89,61 +76,49 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	})
 	mux.HandleFunc("/apis", func(w http.ResponseWriter, _ *http.Request) {
 		api.write(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[
-		{"name":"kafka.strimzi.io","versions":[{"groupVersion":"kafka.strimzi.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"kafka.strimzi.io/v1","version":"v1"}},
-		{"name":"core.strimzi.io","versions":[{"groupVersion":"core.strimzi.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"core.strimzi.io/v1","version":"v1"}}]}`)
+		{"name":"kafka.strimzi.io","versions":[{"groupVersion":"kafka.strimzi.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"kafka.strimzi.io/v1","version":"v1"}}]}`)
 	})
 	mux.HandleFunc("/api/v1", func(w http.ResponseWriter, _ *http.Request) {
 		api.write(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[
-		{"name":"nodes","singularName":"node","namespaced":false,"kind":"Node","verbs":["get","list"]},
-		{"name":"pods","singularName":"pod","namespaced":true,"kind":"Pod","verbs":["get","list","patch"]}]}`)
+		{"name":"nodes","singularName":"node","namespaced":false,"kind":"Node","verbs":["get","list"]}]}`)
 	})
-	groupResources := map[string]string{
-		"/apis/kafka.strimzi.io/v1": `{"kind":"APIResourceList","groupVersion":"kafka.strimzi.io/v1","resources":[
+	mux.HandleFunc("/apis/kafka.strimzi.io/v1", func(w http.ResponseWriter, _ *http.Request) {
+		api.write(w, `{"kind":"APIResourceList","groupVersion":"kafka.strimzi.io/v1","resources":[
 		{"name":"kafkas","singularName":"kafka","namespaced":true,"kind":"Kafka","verbs":["get","patch"]},
-		{"name":"kafkanodepools","singularName":"kafkanodepool","namespaced":true,"kind":"KafkaNodePool","verbs":["get","patch"]},
-		{"name":"kafkamirrormaker2s","singularName":"kafkamirrormaker2","namespaced":true,"kind":"KafkaMirrorMaker2","verbs":["get","patch"]}]}`,
-		"/apis/core.strimzi.io/v1": `{"kind":"APIResourceList","groupVersion":"core.strimzi.io/v1","resources":[
-		{"name":"strimzipodsets","singularName":"strimzipodset","namespaced":true,"kind":"StrimziPodSet","verbs":["get","patch"]}]}`,
-	}
-	mux.HandleFunc("/apis/", func(w http.ResponseWriter, r *http.Request) {
-		if body, ok := groupResources[r.URL.Path]; ok {
-			api.write(w, body)
-			return
-		}
-		api.handleObject(w, r)
+		{"name":"kafkanodepools","singularName":"kafkanodepool","namespaced":true,"kind":"KafkaNodePool","verbs":["get","list","patch"]},
+		{"name":"kafkamirrormaker2s","singularName":"kafkamirrormaker2","namespaced":true,"kind":"KafkaMirrorMaker2","verbs":["get","patch"]}]}`)
 	})
-	mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
-		switch strings.TrimSuffix(r.URL.Path, "/") {
-		case nodesCollectionPath():
-			api.recorded(w, r, func() string { return rawJSON(api.fixedNodes()) })
-		case podsCollectionPath():
-			api.recorded(w, r, func() string { return rawJSON(api.fixedPods()) })
-		default:
-			api.handleObject(w, r)
-		}
+	mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, r *http.Request) {
+		api.recorded(w, r, func() string { return rawJSON(api.fixedNodes()) })
 	})
+	mux.HandleFunc(nodePoolsCollectionPath(), func(w http.ResponseWriter, r *http.Request) {
+		api.recorded(w, r, func() string { return rawJSON(api.poolsList(r.URL.Query().Get("labelSelector"))) })
+	})
+	mux.HandleFunc("/apis/", api.handleObject)
+	mux.HandleFunc("/api/v1/", api.handleObject)
 
 	api.server = httptest.NewServer(mux)
 	t.Cleanup(api.server.Close)
 	return api
 }
 
-// Object paths — the keys the store, the fixed responses, and the
-// recorded calls share.
+// Object paths — the keys the fixed reads and the recorded calls
+// share.
 func groupPath(groupVersion, resource, name string) string {
 	return "/apis/" + groupVersion + "/namespaces/" + olm.OperatorNamespace + "/" + resource + "/" + name
 }
 
-func kafkaPath(name string) string  { return groupPath("kafka.strimzi.io/v1", "kafkas", name) }
-func nodePoolPath() string          { return groupPath("kafka.strimzi.io/v1", "kafkanodepools", nodePoolName) }
-func mirrorPath() string            { return groupPath("kafka.strimzi.io/v1", "kafkamirrormaker2s", MirrorName) }
-func podSetPath(name string) string { return groupPath("core.strimzi.io/v1", "strimzipodsets", name) }
-func podsCollectionPath() string    { return "/api/v1/namespaces/" + olm.OperatorNamespace + "/pods" }
-func nodesCollectionPath() string   { return "/api/v1/nodes" }
+func kafkaPath(name string) string { return groupPath("kafka.strimzi.io/v1", "kafkas", name) }
+func nodePoolPath() string         { return groupPath("kafka.strimzi.io/v1", "kafkanodepools", nodePoolName) }
+func mirrorPath() string           { return groupPath("kafka.strimzi.io/v1", "kafkamirrormaker2s", MirrorName) }
+func nodePoolsCollectionPath() string {
+	return "/apis/kafka.strimzi.io/v1/namespaces/" + olm.OperatorNamespace + "/kafkanodepools"
+}
 
-// handleObject serves one object request: applies are stored (and
-// echoed), reads are served from the fixed per-case responses first
-// and the applied objects second, and anything else is a 404.
+// handleObject serves one object request: reads come from the fixed
+// per-case responses, everything else is a 404, and every apply is
+// recorded and refused — the fake does not model server-side apply,
+// and a deploy that passes the gate must stop at its first apply.
 func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSuffix(r.URL.Path, "/")
 
@@ -152,30 +127,16 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 	a.calls = append(a.calls, r.Method+" "+strings.SplitN(r.URL.RequestURI(), "?", 2)[0])
 
 	switch r.Method {
-	case http.MethodPatch:
-		var obj map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&obj); err != nil {
-			http.Error(w, fmt.Sprintf("decoding request body: %v", err), http.StatusBadRequest)
-			return
-		}
-		a.store[key] = obj
-		a.write(w, rawJSON(obj))
 	case http.MethodGet:
-		if fixed, ok := a.responses[key]; ok {
+		if fixed, ok := a.reads[key]; ok {
 			a.write(w, rawJSON(fixed))
 			return
 		}
-		if post, ok := a.postApply[key]; ok {
-			if _, applied := a.store[key]; applied {
-				a.write(w, rawJSON(post))
-				return
-			}
-		}
-		if stored, ok := a.store[key]; ok {
-			a.write(w, rawJSON(stored))
-			return
-		}
 		a.notFound(w, key)
+	case http.MethodPatch:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"InternalError","code":500,"message":"the fake apiserver does not model applies"}`)
 	default:
 		http.Error(w, "method not handled: "+r.Method, http.StatusMethodNotAllowed)
 	}
@@ -190,20 +151,37 @@ func (a *fakeAPIServer) recorded(w http.ResponseWriter, r *http.Request, body fu
 	a.write(w, body())
 }
 
+// respond fixes one object path's GET body.
 func (a *fakeAPIServer) respond(path string, obj map[string]any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.responses[path] = obj
+	a.reads[path] = obj
 }
 
-// respondAfterApply fixes the GET body one path serves once the
-// deploy has PATCHed it, and leaves the path answering as it
-// otherwise would until then: the shape of an object this run
-// re-created and the cluster then reported Ready.
-func (a *fakeAPIServer) respondAfterApply(path string, obj map[string]any) {
+// servePools fixes the node-pool collection's items.
+func (a *fakeAPIServer) servePools(pools ...map[string]any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.postApply[path] = obj
+	a.pools = pools
+}
+
+// poolsList answers the collection read with the staged pools that
+// carry the label the selector names — the filtering the real
+// apiserver performs server-side, so a pool labeled for another Kafka
+// never reaches the gate.
+func (a *fakeAPIServer) poolsList(selector string) map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	key, value, _ := strings.Cut(selector, "=")
+	items := []map[string]any{}
+	for _, pool := range a.pools {
+		metadata, _ := pool["metadata"].(map[string]any)
+		labels, _ := metadata["labels"].(map[string]any)
+		if labels[key] == value {
+			items = append(items, pool)
+		}
+	}
+	return map[string]any{"apiVersion": "kafka.strimzi.io/v1", "kind": "KafkaNodePoolList", "items": items}
 }
 
 func (a *fakeAPIServer) notFound(w http.ResponseWriter, key string) {
@@ -247,59 +225,6 @@ func (a *fakeAPIServer) fixedNodes() corev1.NodeList {
 	return a.nodes
 }
 
-func (a *fakeAPIServer) fixedPods() corev1.PodList {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.pods
-}
-
-// servePods fixes the pod collection the broker-pod evidence reads.
-func (a *fakeAPIServer) servePods(pods ...corev1.Pod) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.pods = corev1.PodList{TypeMeta: metav1.TypeMeta{Kind: "PodList", APIVersion: "v1"}, Items: pods}
-}
-
-// readyCR builds one custom resource's fixed GET body: Ready at its
-// generation.
-func readyCR(t *testing.T, kind, name string) *unstructured.Unstructured {
-	t.Helper()
-	obj := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": strimziAPIVersion,
-		"kind":       kind,
-		"metadata":   map[string]any{"name": name, "namespace": olm.OperatorNamespace, "generation": int64(1)},
-		"status": map[string]any{
-			"observedGeneration": int64(1),
-			"conditions":         []any{map[string]any{"type": "Ready", "status": "True"}},
-		},
-	}}
-	return wireForm(t, obj)
-}
-
-// namedPodSet builds the pod set the wait reads under the name the
-// operator gives it for one Kafka cluster, with every count current
-// and ready.
-func namedPodSet(t *testing.T, name string) *unstructured.Unstructured {
-	t.Helper()
-	obj := podSetFixture(t, 1, 1, 1, 1, 1)
-	obj.Object["metadata"].(map[string]any)["name"] = name
-	return obj
-}
-
-// convergedKafkaWorld fixes the GET responses a converged Kafka
-// workload serves: the Kafka CR Ready at its generation, the pool
-// observed with its broker selector, the pod set current and ready,
-// and the broker pods running the rendered settings. pins carries the
-// live pool's spec (the recipe's settings, plus any foreign fields a
-// reused pool retains — an independently managed integer limit).
-func (a *fakeAPIServer) convergedKafkaWorld(t *testing.T, kafka string, pins poolPins) {
-	t.Helper()
-	a.respond(kafkaPath(kafka), readyCR(t, "Kafka", kafka).Object)
-	a.respond(nodePoolPath(), poolFixture(t, 1, 1, 1, pins).Object)
-	a.respond(podSetPath(podSetName(kafka)), namedPodSet(t, podSetName(kafka)).Object)
-	a.servePods(brokerPodFixture(renderHeapFlags(pins.jvmOptions), pins.requests, true))
-}
-
 // writeKubeconfig writes a kubeconfig pointing at serverURL, the same
 // shape the state store exports.
 func writeKubeconfig(t *testing.T, serverURL string) string {
@@ -328,18 +253,24 @@ users:
 }
 
 // runDeploySource drives the source deployment against the fake
-// apiserver.
+// apiserver under a context bounded to seconds: every request the
+// fake serves is local, so a broken fixture must fail the test at
+// the bound instead of holding it for a wait's 15-minute timeout.
 func runDeploySource(t *testing.T, api *fakeAPIServer) error {
 	t.Helper()
-	_, err := DeploySource(context.Background(), Options{KubeconfigPath: writeKubeconfig(t, api.server.URL)})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := DeploySource(ctx, Options{KubeconfigPath: writeKubeconfig(t, api.server.URL)})
 	return err
 }
 
 // runDeployTarget drives one target deployment against the fake
-// apiserver.
+// apiserver under the same bounded context.
 func runDeployTarget(t *testing.T, api *fakeAPIServer) error {
 	t.Helper()
-	return DeployTarget(context.Background(), Options{
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return DeployTarget(ctx, Options{
 		KubeconfigPath:  writeKubeconfig(t, api.server.URL),
 		SourceBootstrap: "172.18.0.2:32100",
 	})
@@ -367,139 +298,175 @@ func firstPatchIndex(calls []string) int {
 	return -1
 }
 
-// wantApplied asserts every path was applied, in order.
-func wantApplied(t *testing.T, api *fakeAPIServer, paths ...string) {
+// liveKafka builds one live Kafka CR's fixed GET body — the rendered
+// shape with a Ready status — carrying whatever the case sets under
+// spec: the shape a foreign manager's retention leaves.
+func liveKafka(t *testing.T, name string, set func(spec map[string]any)) map[string]any {
 	t.Helper()
-	applied := api.appliedPaths()
-	if len(applied) != len(paths) {
-		t.Fatalf("applied %v, want exactly %v", applied, paths)
+	var kafka *unstructured.Unstructured
+	if name == SourceName {
+		kafka, _ = sourceFixture(t)
+	} else {
+		kafka, _ = targetFixture(t)
 	}
-	for i, path := range paths {
-		if applied[i] != path {
-			t.Fatalf("applied %v, want %v in order", applied, paths)
-		}
-	}
+	set(kafka.Object["spec"].(map[string]any))
+	return liveReady(t, kafka).Object
 }
 
-// TestDeploySourceGatesTheLiveKafkaBeforeApplying is the source's
-// happy path on a converged cluster: the gate reads the live Kafka
-// before anything is applied, the applies land, and the wait is
-// satisfied by the green world — the deployment this run renders is
-// the one the cluster already runs.
-func TestDeploySourceGatesTheLiveKafkaBeforeApplying(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.convergedKafkaWorld(t, SourceName, recipePins)
-
-	endpoint, err := DeploySource(context.Background(), Options{KubeconfigPath: writeKubeconfig(t, api.server.URL)})
-	if err != nil {
-		t.Fatalf("DeploySource on a converged cluster: %v", err)
-	}
-	if want := "172.18.0.2:32100"; endpoint != want {
-		t.Errorf("endpoint = %q, want %q", endpoint, want)
-	}
-
-	calls := api.recordedCalls()
-	gate := callIndex(calls, "GET "+kafkaPath(SourceName))
-	firstPatch := firstPatchIndex(calls)
-	if gate < 0 || firstPatch < 0 || gate > firstPatch {
-		t.Errorf("the gate's read of the live Kafka (call %d) must precede the first apply (call %d): %v", gate, firstPatch, calls)
-	}
-	wantApplied(t, api, kafkaPath(SourceName), nodePoolPath())
+// liveMirror builds one live MirrorMaker 2 CR's fixed GET body
+// carrying whatever the case sets under spec.
+func liveMirror(t *testing.T, set func(spec map[string]any)) map[string]any {
+	t.Helper()
+	mirror := mirrorMaker2("172.18.0.2:32100")
+	set(mirror.Object["spec"].(map[string]any))
+	return liveReady(t, wireForm(t, mirror)).Object
 }
 
-// TestDeployTargetGatesKafkaAndMirrorMaker2BeforeApplying is the
-// target's happy path: both gated objects are read — the Kafka from
-// the converged world, the MirrorMaker 2 absent, the fresh shape this
-// run re-creates — before the first apply, the node pool's benign
-// foreign integer limit (a field another manager owns, valid per the
-// CRD) is never read and never refused, and every wait is satisfied.
-func TestDeployTargetGatesKafkaAndMirrorMaker2BeforeApplying(t *testing.T) {
-	api := newFakeAPIServer(t)
-	// The live pool retains a foreign integer CPU limit beside the
-	// recipe's requests — the exact field the security round required
-	// preserved.
-	api.convergedKafkaWorld(t, TargetName, poolPins{
-		jvmOptions: recipePins.jvmOptions,
-		requests:   recipePins.requests,
-		limits:     map[string]any{"cpu": int64(1)},
+// livePool builds the live KafkaNodePool's fixed GET body for one
+// Kafka cluster — the rendered pool's wire form carrying whatever the
+// case sets under spec.
+func livePool(t *testing.T, kafka string, set func(spec map[string]any)) map[string]any {
+	t.Helper()
+	var pool *unstructured.Unstructured
+	if kafka == SourceName {
+		_, pool = sourceFixture(t)
+	} else {
+		_, pool = targetFixture(t)
+	}
+	set(pool.Object["spec"].(map[string]any))
+	return pool.Object
+}
+
+// liveReady stamps one rendered object into its live converged shape:
+// generation 1, observed, Ready.
+func liveReady(t *testing.T, obj *unstructured.Unstructured) *unstructured.Unstructured {
+	t.Helper()
+	obj.Object["metadata"].(map[string]any)["generation"] = int64(1)
+	obj.Object["status"] = map[string]any{
+		"observedGeneration": int64(1),
+		"conditions":         []any{map[string]any{"type": "Ready", "status": "True"}},
+	}
+	return obj
+}
+
+// foreignPool builds one live KafkaNodePool's body for a pool another
+// manager owns: the rendered pool's shape under another name, labeled
+// for the given Kafka cluster.
+func foreignPool(t *testing.T, name, cluster string) map[string]any {
+	t.Helper()
+	_, pool := targetFixture(t)
+	pool.Object["metadata"].(map[string]any)["name"] = name
+	pool.Object["metadata"].(map[string]any)["labels"].(map[string]any)[clusterLabel] = cluster
+	return wireForm(t, pool).Object
+}
+
+// convergedWorld fixes the reads a converged cluster serves: the
+// Kafka CR Ready at its generation, the rendered pool carrying the
+// benign foreign integer CPU limit beside the recipe's requests (a
+// field another manager owns — the gate must read the pool and not
+// refuse it), and the pool collection the gate lists — the rendered
+// pool plus whatever extra pools the case stages.
+func (a *fakeAPIServer) convergedWorld(t *testing.T, kafka string, extraPools ...map[string]any) {
+	t.Helper()
+	a.respond(kafkaPath(kafka), liveKafka(t, kafka, func(map[string]any) {}))
+	pool := livePool(t, kafka, func(spec map[string]any) {
+		spec["resources"].(map[string]any)["limits"] = map[string]any{"cpu": int64(1)}
 	})
-	// The MirrorMaker 2 is gone (a half-cleaned cluster): the gate's
-	// read answers 404, the apply re-creates it, and the wait observes
-	// the Ready body only then.
-	api.respondAfterApply(mirrorPath(), readyCR(t, "KafkaMirrorMaker2", MirrorName).Object)
+	a.respond(nodePoolPath(), pool)
+	pools := append([]map[string]any{pool}, extraPools...)
+	a.servePools(pools...)
+}
 
-	if err := runDeployTarget(t, api); err != nil {
-		t.Fatalf("DeployTarget on a cluster carrying a benign foreign pool limit: %v", err)
-	}
+// TestDeployGatesEveryReadBeforeTheFirstApply pins the gate's call
+// order: on a converged cluster every gate read — the live Kafka, the
+// live node pool, the pool collection the extra-pool check lists, and
+// the live MirrorMaker 2 on a target — precedes the first apply. The
+// fake apiserver refuses every apply, so the deploy stops exactly
+// there and no wait is driven. The staged pool carries the benign
+// foreign integer CPU limit, and the collection carries a pool whose
+// cluster label names another Kafka: both must pass the gate — the
+// collection's server-side filtering keeps the foreign-labeled pool
+// from ever reaching it, which is exactly the boundary the refusal
+// suite's extra-pool case draws from the other side.
+func TestDeployGatesEveryReadBeforeTheFirstApply(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		kafka  string
+		deploy func(t *testing.T, api *fakeAPIServer) error
+		stopIn string
+		reads  []string
+	}{
+		{
+			name:   "source",
+			kafka:  SourceName,
+			deploy: runDeploySource,
+			stopIn: "applying the source Kafka",
+			reads: []string{
+				"GET " + kafkaPath(SourceName),
+				"GET " + nodePoolPath(),
+				"GET " + nodePoolsCollectionPath(),
+			},
+		},
+		{
+			name:   "target",
+			kafka:  TargetName,
+			deploy: runDeployTarget,
+			stopIn: "applying the target Kafka",
+			reads: []string{
+				"GET " + kafkaPath(TargetName),
+				"GET " + nodePoolPath(),
+				"GET " + nodePoolsCollectionPath(),
+				"GET " + mirrorPath(),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPIServer(t)
+			api.convergedWorld(t, tc.kafka, foreignPool(t, "someone-elses", "someone-elses-kafka"))
 
-	calls := api.recordedCalls()
-	firstPatch := firstPatchIndex(calls)
-	for _, gate := range []string{"GET " + kafkaPath(TargetName), "GET " + mirrorPath()} {
-		if at := callIndex(calls, gate); at < 0 || at > firstPatch {
-			t.Errorf("the gate's %s (call %d) must precede the first apply (call %d): %v", gate, at, firstPatch, calls)
-		}
+			err := tc.deploy(t, api)
+			if err == nil || !strings.Contains(err.Error(), tc.stopIn) {
+				t.Fatalf("the deploy must stop at its first apply against the fake apiserver: %v", err)
+			}
+			calls := api.recordedCalls()
+			firstPatch := firstPatchIndex(calls)
+			if firstPatch < 0 {
+				t.Fatal("the deploy applied nothing — it must reach the first apply")
+			}
+			for _, read := range tc.reads {
+				if at := callIndex(calls, read); at < 0 || at > firstPatch {
+					t.Errorf("the gate's %s (call %d) must precede the first apply (call %d): %v", read, at, firstPatch, calls)
+				}
+			}
+		})
 	}
-	// The pool is read by no gate: its first read is the wait's, after
-	// the apply.
-	if at := callIndex(calls, "GET "+nodePoolPath()); at < 0 || at < firstPatch {
-		t.Errorf("the node pool was read before the first apply (call %d, first apply %d) — the gate must not read the pool: %v", at, firstPatch, calls)
-	}
-	wantApplied(t, api, kafkaPath(TargetName), nodePoolPath(), mirrorPath())
 }
 
 // TestDeployRefusesRetainedFieldsOnLiveObjects pins the adoption
-// gate's refusals — the security round's finding: server-side apply
-// owns exactly the fields its render carries, so an image override or
-// an operand stanza another manager left on a live object survives
-// the apply and every wait would report Ready beside an image or pod
-// the committed catalog never vouched for. Every case refuses before
-// anything is applied — including the MirrorMaker 2 case, whose
-// refusal lands before the target Kafka's apply — and names the
-// field, the precedence it takes, and the delete-and-recreate remedy.
+// gate's refusals — the security and review rounds' findings:
+// server-side apply owns exactly the fields its render carries, so an
+// image override, an operand stanza, or a pod template another
+// manager left on a live object survives the apply, and every wait
+// would report Ready beside an image or pod the committed catalog
+// never vouched for; and the operator reconciles every pool carrying
+// the Kafka's cluster label into the Kafka, so a foreign pool with
+// the label would add brokers beside the workloads this run applies.
+// Every case refuses before anything is applied — including the
+// MirrorMaker 2 cases, whose refusals land before the target Kafka's
+// apply — and names the field, the precedence or behavior it drives,
+// and the delete-and-recreate remedy.
 func TestDeployRefusesRetainedFieldsOnLiveObjects(t *testing.T) {
-	// liveKafkaWith returns one live Kafka CR's wire form — the
-	// rendered shape with a Ready status — carrying whatever the case
-	// sets under spec: the shape a foreign manager's retention leaves.
-	liveKafkaWith := func(t *testing.T, name string, set func(spec map[string]any)) map[string]any {
-		var kafka *unstructured.Unstructured
-		if name == SourceName {
-			kafka, _ = sourceFixture(t)
-		} else {
-			kafka, _ = targetFixture(t)
-		}
-		set(kafka.Object["spec"].(map[string]any))
-		kafka.Object["metadata"].(map[string]any)["generation"] = int64(1)
-		kafka.Object["status"] = map[string]any{
-			"observedGeneration": int64(1),
-			"conditions":         []any{map[string]any{"type": "Ready", "status": "True"}},
-		}
-		return wireForm(t, kafka).Object
-	}
-	// liveMirrorWith returns one live MirrorMaker 2 CR's wire form
-	// carrying whatever the case sets under spec.
-	liveMirrorWith := func(t *testing.T, set func(spec map[string]any)) map[string]any {
-		mirror := wireForm(t, mirrorMaker2("172.18.0.2:32100"))
-		set(mirror.Object["spec"].(map[string]any))
-		mirror.Object["metadata"].(map[string]any)["generation"] = int64(1)
-		mirror.Object["status"] = map[string]any{
-			"observedGeneration": int64(1),
-			"conditions":         []any{map[string]any{"type": "Ready", "status": "True"}},
-		}
-		return mirror.Object
-	}
-
 	for _, tc := range []struct {
 		name    string
 		stage   func(t *testing.T, api *fakeAPIServer)
 		deploy  func(t *testing.T, api *fakeAPIServer) error
-		object  string
 		refusal []string
 	}{
 		{
 			name: "the live source Kafka carries a broker image override",
 			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.convergedKafkaWorld(t, SourceName, recipePins)
-				api.respond(kafkaPath(SourceName), liveKafkaWith(t, SourceName, func(spec map[string]any) {
+				api.convergedWorld(t, SourceName)
+				api.respond(kafkaPath(SourceName), liveKafka(t, SourceName, func(spec map[string]any) {
 					spec["kafka"].(map[string]any)["image"] = "quay.io/example/kafka:latest"
 				}))
 			},
@@ -508,27 +475,25 @@ func TestDeployRefusesRetainedFieldsOnLiveObjects(t *testing.T) {
 				"the live Kafka " + olm.OperatorNamespace + "/" + SourceName + " carries spec.kafka.image",
 				"takes precedence over the image the committed CSV pins",
 				"delete the object",
+				"ephemeral broker data",
 			},
 		},
 		{
 			name: "the live source Kafka carries a rack init image override",
 			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.convergedKafkaWorld(t, SourceName, recipePins)
-				api.respond(kafkaPath(SourceName), liveKafkaWith(t, SourceName, func(spec map[string]any) {
+				api.convergedWorld(t, SourceName)
+				api.respond(kafkaPath(SourceName), liveKafka(t, SourceName, func(spec map[string]any) {
 					spec["kafka"].(map[string]any)["brokerRackInitImage"] = "quay.io/example/init:latest"
 				}))
 			},
-			deploy: runDeploySource,
-			refusal: []string{
-				"carries spec.kafka.brokerRackInitImage",
-				"takes precedence",
-			},
+			deploy:  runDeploySource,
+			refusal: []string{"carries spec.kafka.brokerRackInitImage", "takes precedence"},
 		},
 		{
 			name: "the live source Kafka carries a retained entity-operator stanza — an empty stanza is refused like a filled one",
 			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.convergedKafkaWorld(t, SourceName, recipePins)
-				api.respond(kafkaPath(SourceName), liveKafkaWith(t, SourceName, func(spec map[string]any) {
+				api.convergedWorld(t, SourceName)
+				api.respond(kafkaPath(SourceName), liveKafka(t, SourceName, func(spec map[string]any) {
 					spec["entityOperator"] = map[string]any{}
 				}))
 			},
@@ -540,10 +505,21 @@ func TestDeployRefusesRetainedFieldsOnLiveObjects(t *testing.T) {
 			},
 		},
 		{
+			name: "the live source Kafka carries a Cruise Control operand stanza",
+			stage: func(t *testing.T, api *fakeAPIServer) {
+				api.convergedWorld(t, SourceName)
+				api.respond(kafkaPath(SourceName), liveKafka(t, SourceName, func(spec map[string]any) {
+					spec["cruiseControl"] = map[string]any{}
+				}))
+			},
+			deploy:  runDeploySource,
+			refusal: []string{"carries spec.cruiseControl", "a stanza this run does not render"},
+		},
+		{
 			name: "the live source Kafka carries a Kafka Exporter operand stanza",
 			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.convergedKafkaWorld(t, SourceName, recipePins)
-				api.respond(kafkaPath(SourceName), liveKafkaWith(t, SourceName, func(spec map[string]any) {
+				api.convergedWorld(t, SourceName)
+				api.respond(kafkaPath(SourceName), liveKafka(t, SourceName, func(spec map[string]any) {
 					spec["kafkaExporter"] = map[string]any{}
 				}))
 			},
@@ -551,13 +527,34 @@ func TestDeployRefusesRetainedFieldsOnLiveObjects(t *testing.T) {
 			refusal: []string{"carries spec.kafkaExporter"},
 		},
 		{
+			name: "the live source Kafka carries a retained pod template — its volumes can mount OCI images",
+			stage: func(t *testing.T, api *fakeAPIServer) {
+				api.convergedWorld(t, SourceName)
+				api.respond(kafkaPath(SourceName), liveKafka(t, SourceName, func(spec map[string]any) {
+					spec["kafka"].(map[string]any)["template"] = map[string]any{"pod": map[string]any{
+						"volumes": []any{map[string]any{
+							"name":  "certs",
+							"image": map[string]any{"reference": "quay.io/example/certs:latest"},
+						}},
+					}}
+				}))
+			},
+			deploy: runDeploySource,
+			refusal: []string{
+				"the live Kafka " + olm.OperatorNamespace + "/" + SourceName + " carries spec.kafka.template.pod",
+				"the operator copies a pod template's volumes into the pods it generates",
+				"an OCI image",
+				"delete the object",
+				"ephemeral broker data",
+			},
+		},
+		{
 			name: "the live target Kafka carries a broker image override",
 			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.convergedKafkaWorld(t, TargetName, recipePins)
-				api.respond(kafkaPath(TargetName), liveKafkaWith(t, TargetName, func(spec map[string]any) {
+				api.convergedWorld(t, TargetName)
+				api.respond(kafkaPath(TargetName), liveKafka(t, TargetName, func(spec map[string]any) {
 					spec["kafka"].(map[string]any)["image"] = "quay.io/example/kafka:latest"
 				}))
-				api.respond(mirrorPath(), readyCR(t, "KafkaMirrorMaker2", MirrorName).Object)
 			},
 			deploy:  runDeployTarget,
 			refusal: []string{"carries spec.kafka.image"},
@@ -565,8 +562,8 @@ func TestDeployRefusesRetainedFieldsOnLiveObjects(t *testing.T) {
 		{
 			name: "the live MirrorMaker 2 carries a Connect image override — the refusal lands before the target Kafka's apply",
 			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.convergedKafkaWorld(t, TargetName, recipePins)
-				api.respond(mirrorPath(), liveMirrorWith(t, func(spec map[string]any) {
+				api.convergedWorld(t, TargetName)
+				api.respond(mirrorPath(), liveMirror(t, func(spec map[string]any) {
 					spec["image"] = "quay.io/example/connect:latest"
 				}))
 			},
@@ -580,13 +577,68 @@ func TestDeployRefusesRetainedFieldsOnLiveObjects(t *testing.T) {
 		{
 			name: "the live MirrorMaker 2 carries a client rack init image override",
 			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.convergedKafkaWorld(t, TargetName, recipePins)
-				api.respond(mirrorPath(), liveMirrorWith(t, func(spec map[string]any) {
+				api.convergedWorld(t, TargetName)
+				api.respond(mirrorPath(), liveMirror(t, func(spec map[string]any) {
 					spec["clientRackInitImage"] = "quay.io/example/init:latest"
 				}))
 			},
 			deploy:  runDeployTarget,
 			refusal: []string{"carries spec.clientRackInitImage"},
+		},
+		{
+			name: "the live MirrorMaker 2 carries a retained pod template",
+			stage: func(t *testing.T, api *fakeAPIServer) {
+				api.convergedWorld(t, TargetName)
+				api.respond(mirrorPath(), liveMirror(t, func(spec map[string]any) {
+					spec["template"] = map[string]any{"pod": map[string]any{
+						"volumes": []any{map[string]any{
+							"name":  "certs",
+							"image": map[string]any{"reference": "quay.io/example/certs:latest"},
+						}},
+					}}
+				}))
+			},
+			deploy: runDeployTarget,
+			refusal: []string{
+				"the live KafkaMirrorMaker2 " + olm.OperatorNamespace + "/" + MirrorName + " carries spec.template.pod",
+				"the operator copies a pod template's volumes into the pods it generates",
+				"delete the object",
+			},
+		},
+		{
+			name: "the live node pool carries a retained pod template — the pool is gated like every other kind",
+			stage: func(t *testing.T, api *fakeAPIServer) {
+				api.convergedWorld(t, SourceName)
+				api.respond(nodePoolPath(), livePool(t, SourceName, func(spec map[string]any) {
+					spec["template"] = map[string]any{"pod": map[string]any{
+						"volumes": []any{map[string]any{
+							"name":  "certs",
+							"image": map[string]any{"reference": "quay.io/example/certs:latest"},
+						}},
+					}}
+				}))
+			},
+			deploy: runDeploySource,
+			refusal: []string{
+				"the live KafkaNodePool " + olm.OperatorNamespace + "/" + nodePoolName + " carries spec.template.pod",
+				"an OCI image",
+				"delete the object",
+				"ephemeral broker data",
+			},
+		},
+		{
+			name: "the namespace carries a foreign node pool labeled for the run's Kafka",
+			stage: func(t *testing.T, api *fakeAPIServer) {
+				api.convergedWorld(t, TargetName, foreignPool(t, "extra", TargetName))
+			},
+			deploy: runDeployTarget,
+			refusal: []string{
+				"the live KafkaNodePool " + olm.OperatorNamespace + "/extra is labeled " + clusterLabel + "=" + TargetName,
+				"a pool this run does not render",
+				"the operator reconciles every pool carrying that label",
+				"delete the object",
+				"ephemeral broker data",
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

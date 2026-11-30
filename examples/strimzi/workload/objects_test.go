@@ -320,14 +320,14 @@ func TestNoExternalExposureAnywhere(t *testing.T) {
 // armor: every field the gate table refuses is refused on a rendered
 // object, with the message its category carries — an image override
 // names the CSV's pinned images as the only ones the workloads run,
-// an optional operand names the example as deploying none, and the
-// entity-operator entry carries §10's policy note: the pinned CSV
-// pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a literal digest today,
-// but the env is not a contract — a future bundle could drop it, and
-// the topic operator would then run Strimzi's floating
-// quay.io/strimzi/operator:latest fallback. The CRs this example
-// renders carry none of these fields, and the node pool — whose CRD
-// carries no image field at all — is refused nowhere.
+// an optional operand names the example as deploying none, a pod
+// template names the volumes the operator copies into the generated
+// pods, and the entity-operator entry carries §10's policy note: the
+// pinned CSV pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a literal
+// digest today, but that env is not a contract — a future bundle
+// could drop it, and the topic operator would then run Strimzi's
+// floating quay.io/strimzi/operator:latest fallback. The CRs this
+// example renders carry none of these fields.
 func TestRefuseRenderedSpecFieldsCarryThePolicies(t *testing.T) {
 	// The rendered objects carry no refused field and pass.
 	for _, objs := range [][]*unstructured.Unstructured{
@@ -397,6 +397,17 @@ func TestRefuseRenderedSpecFieldsCarryThePolicies(t *testing.T) {
 			note:  "an optional operand this example deploys without",
 		},
 		{
+			name: "a Kafka pod template",
+			obj: kafka("future-pod-template", map[string]any{
+				"kafka": map[string]any{
+					"template":  map[string]any{"pod": map[string]any{}},
+					"listeners": internal,
+				},
+			}),
+			field: "spec.kafka.template.pod",
+			note:  "a pod template this example never renders",
+		},
+		{
 			name: "a MirrorMaker 2 image override",
 			obj: &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": strimziAPIVersion,
@@ -417,6 +428,28 @@ func TestRefuseRenderedSpecFieldsCarryThePolicies(t *testing.T) {
 			}},
 			field: "spec.clientRackInitImage",
 			note:  "the committed CSV pins",
+		},
+		{
+			name: "a MirrorMaker 2 pod template",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": strimziAPIVersion,
+				"kind":       "KafkaMirrorMaker2",
+				"metadata":   map[string]any{"name": "future-mirror-template", "namespace": olm.OperatorNamespace},
+				"spec":       map[string]any{"template": map[string]any{"pod": map[string]any{}}},
+			}},
+			field: "spec.template.pod",
+			note:  "a pod template this example never renders",
+		},
+		{
+			name: "a node pool pod template",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": strimziAPIVersion,
+				"kind":       "KafkaNodePool",
+				"metadata":   map[string]any{"name": "future-pool-template", "namespace": olm.OperatorNamespace},
+				"spec":       map[string]any{"template": map[string]any{"pod": map[string]any{}}},
+			}},
+			field: "spec.template.pod",
+			note:  "a pod template this example never renders",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

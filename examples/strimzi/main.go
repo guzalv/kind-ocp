@@ -24,11 +24,13 @@
 // on cluster 1 and, on every cluster 2..N, a target Kafka plus one
 // MirrorMaker 2 replicating from it over the shared kind network, each
 // with a bounded Ready wait. A reused cluster passes an adoption gate
-// before any workload apply: a live Kafka or MirrorMaker 2 carrying
-// an image override or an operand stanza the recipe never renders — a
-// field another manager owns, which the apply would keep — is refused
-// with the delete-and-recreate remedy rather than reported as
-// converged. The run then prints what is running and
+// before any workload apply: a live Kafka, MirrorMaker 2, or node pool
+// carrying an image override, an operand stanza, or a pod template the
+// recipe never renders — a field another manager owns, which the apply
+// would keep — is refused with the delete-and-recreate remedy rather
+// than reported as converged, and so is a foreign node pool labeled
+// for the run's Kafka, which the operator would reconcile into it. The
+// run then prints what is running and
 // the cleanup command. The cross-cluster readiness proof — a topic
 // produced on cluster 1, replicated, consumable from cluster 2 — is
 // the recipe's proof layer.

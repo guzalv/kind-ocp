@@ -37,13 +37,16 @@
 //
 // A reused cluster passes an adoption gate before any workload apply:
 // a server-side apply owns exactly the fields its render carries, so
-// a live Kafka or MirrorMaker 2 carrying an image override or an
-// operand stanza this run does not render — fields another manager
-// owns — would keep them through the apply, and every wait would
-// report Ready beside an image or pod the committed catalog never
-// vouched for. The gate refuses them with the delete-and-recreate
-// remedy; the node pool's benign foreign fields (an independently
-// managed resource limit) are preserved and never read.
+// a live Kafka, MirrorMaker 2, or node pool carrying an image
+// override, an operand stanza, or a pod template this run does not
+// render — fields another manager owns — would keep them through the
+// apply, and every wait would report Ready beside an image or pod the
+// committed catalog never vouched for; the operator reconciles every
+// node pool carrying the Kafka's cluster label into the Kafka, so a
+// foreign pool with the label is refused the same way. The gate
+// refuses them with the delete-and-recreate remedy; the node pool's
+// benign foreign fields (an independently managed resource limit) are
+// preserved — the pool's refused set is its pod template alone.
 //
 // Re-running converges: the applies are server-side applies of the
 // same content under the same field manager, and the bounded Ready
@@ -172,9 +175,9 @@ func DeploySource(ctx context.Context, opts Options) (string, error) {
 // Kafka (internal listener only), then the MirrorMaker 2 replicating
 // from the source's cross-cluster bootstrap endpoint — the Kafka
 // first, because the MirrorMaker 2's Connect framework stores its
-// internal topics on it. Both objects pass the render check and the
-// adoption gate before the first apply, so a refusal over either one
-// applies nothing at all. The Kafka wait observes the CR, the pool,
+// internal topics on it. Every object passes the render check and
+// the adoption gate before the first apply, so a refusal over any
+// one of them applies nothing at all. The Kafka wait observes the CR, the pool,
 // the broker pod set, and the running broker pods; the MirrorMaker 2
 // wait observes its CR. Both waits are bounded; a failure names the
 // phase and leaves the cluster in place.
