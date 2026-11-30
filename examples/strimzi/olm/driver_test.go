@@ -36,9 +36,10 @@ type fakeAPIServer struct {
 	// has PATCHed it: the shape of an object the run re-created and
 	// the cluster then reported Ready, which a fixed response cannot
 	// model (a fixed response would answer the gate's pre-apply read
-	// too). Before the apply the path answers as it otherwise would.
+	// too). Before the apply the path answers as it otherwise would;
+	// the store's own membership is the applied marker, because every
+	// PATCH stores its object.
 	postApply map[string]map[string]any
-	patched   map[string]bool
 
 	// serveOLM lists operators.coreos.com in discovery; clearing it
 	// models a cluster without the olm layer.
@@ -51,7 +52,6 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 		store:     map[string]map[string]any{},
 		responses: map[string]map[string]any{},
 		postApply: map[string]map[string]any{},
-		patched:   map[string]bool{},
 		serveOLM:  true,
 	}
 	mux := http.NewServeMux()
@@ -155,16 +155,17 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.store[key] = obj
-		a.patched[key] = true
 		a.write(w, rawJSON(obj))
 	case http.MethodGet:
 		if fixed, ok := a.responses[key]; ok {
 			a.write(w, rawJSON(fixed))
 			return
 		}
-		if post, ok := a.postApply[key]; ok && a.patched[key] {
-			a.write(w, rawJSON(post))
-			return
+		if post, ok := a.postApply[key]; ok {
+			if _, applied := a.store[key]; applied {
+				a.write(w, rawJSON(post))
+				return
+			}
 		}
 		if stored, ok := a.store[key]; ok {
 			a.write(w, rawJSON(stored))

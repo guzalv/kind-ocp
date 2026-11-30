@@ -1877,15 +1877,24 @@ every claim was read from the named source, not assumed.
   themselves: it lists the pool's pods by the label selector the
   pool's status reports and requires exactly `spec.replicas` of them,
   each Ready, each running the JVM heap and resource requests the
-  pool's spec pins — the kafka container's `KAFKA_HEAP_OPTS` (observed
-  live: the pool's `{"-Xms": "512m", "-Xmx": "512m"}` ran as
-  `-Xms512m -Xmx512m`) and its resource quantities, compared as
-  quantities so a value's spelling cannot fake a match. The pod read
-  is evidence no status-write order can fake: the wait holds until
-  the ready broker demonstrably runs the pool's pinned settings, and
-  the reverse holds too — a ready broker already running the pinned
-  settings satisfies the read with no roll demanded, so a pool change
-  that renders what the broker already runs never waits for a roll.
+  pool object the run rendered pins — the kafka container's
+  `KAFKA_HEAP_OPTS` (observed live: the rendered `{"-Xms": "512m",
+  "-Xmx": "512m"}` ran as `-Xms512m -Xmx512m`) and its resource
+  quantities, compared as quantities so a value's spelling cannot
+  fake a match. The rendered pool is the comparison's source of
+  truth, never the live pool: the pins are what this run applied, so
+  a live-pool field the run does not render cannot hold the wait (an
+  independently managed resource limit is valid per the CRD's
+  integer-or-string quantities and unread), while a live pool drifted
+  from the render after the apply still does — the wait serves this
+  run's deployment. The direct read covers exactly the settings it
+  compares, heap and requests; for other pool settings (storage,
+  roles) the pod set's counts are the gate once the operator has
+  re-rendered the pod set — before that re-render the counts still
+  describe the previous revision and speak for no field. The reverse
+  holds too: a ready broker already running the rendered settings
+  satisfies the read with no roll demanded, so a pool change that
+  renders what the broker already runs never waits for a roll.
   The live trace of the heap change pins the other holds:
   `currentPods=0` while the old broker kept serving (`readyPods=1`),
   the pod recreated with the new heap and `readyPods=0` for ~18 s,
@@ -1953,7 +1962,16 @@ every claim was read from the named source, not assumed.
   ready while the broker's own condition does not, a pool pinning
   neither heap nor resources, and the unchanged re-run that must stay
   a no-op — plus the pool changed to what the ready broker already
-  runs, which must satisfy the reader with no roll demanded.
+  runs, which must satisfy the reader with no roll demanded; the
+  live pool carrying an independently managed integer resource limit
+  (valid per the CRD, kept a JSON number by the API server), which
+  must be accepted because the wait compares only what the run
+  rendered; and the live pool drifted from the render after the
+  apply, which must still hold for this run's settings. The settings
+  source itself is tested at the parse: the heap flags and requests
+  read out of the rendered pool object, and a non-string value there
+  — the renderer's own bug — fails the deploy loudly before any
+  wait.
 - Live proof 2026-11-30 (arm64, the Apple-Silicon gate, on the
   converged default prefix): the first run deployed the source Kafka
   Ready in ~33 s, the target Kafka in ~34 s, and MirrorMaker 2 in
@@ -2046,3 +2064,67 @@ every claim was read from the named source, not assumed.
   The same round simplified the entity-operator refusal to field
   presence: `spec.entityOperator: {}` is refused like any filled
   stanza, because the field's presence is the enabling.
+- Third review round 2026-11-30: the review verified with
+  server-side dry-run that the committed KafkaNodePool CRD accepts
+  integer quantities (`x-kubernetes-int-or-string` on both requests
+  and limits) and the API server keeps `spec.resources.limits.cpu: 1`
+  a JSON number on the pool — while the same quantity renders onto
+  the Pod as the string `"1"`. The wait's generic live-pool resource
+  parser (NestedStringMap over every request and limit) therefore
+  rejected a valid, independently managed limit before any comparison:
+  the recipe's managedFields own only the requests it renders, its
+  apply cannot remove a foreign limit, and every poll held on the
+  parse error while every status was green and the ready broker
+  matched. The fix moves the comparison's source of truth to the
+  rendered pool: `waitForKafkaCluster` now receives the KafkaNodePool
+  object the run just applied, parses its heap flags and resource
+  requests once before the poll (the rendered object is this
+  package's own string content — a value that does not read or parse
+  is a renderer bug that fails the deploy loudly, before any wait),
+  and compares those against the running brokers; the live pool is
+  read only for its status (observedGeneration, labelSelector) and
+  its replica count, so a field this run does not render can never
+  hold the wait, while a live pool drifted from the render after the
+  apply still does — the wait serves this run's deployment. The
+  generic live limits parser is gone; no current requirement checks
+  limits the recipe never sets. The regression table adds the
+  integer-limit acceptance (the live pool carrying
+  `limits.cpu: int64(1)`, otherwise converged, accepted) and the
+  drifted-live-pool rejection (the live pool settled on 516m after
+  the run applied 512m, rejected on the rendered heap) beside the
+  retained window and no-roll cases, and a parse test pins the
+  settings source. The comment layering was trimmed per the same
+  round: the code describes the direct evidence as covering exactly
+  the settings it compares (heap and requests), with the pod set's
+  counts gating the uninspected fields only after the operator
+  re-renders the pod set; the status-write ordering evidence stays
+  here. The round also closed the two carried lows: the fake
+  apiserver's `patched` map duplicated the store's own apply marker
+  (store membership is the marker now), and the binding refusal
+  quotes the pod env value it echoes.
+  Live on the converged prefix (arm64), before/after on the same
+  state: the integer limit patched out-of-band onto cluster 2's
+  target pool (read back as the JSON number `1` beside the recipe's
+  string requests) rolled the target broker — new pod, the operator
+  rendering the pool's integer onto the Pod as `"1"` — and the fixed
+  recipe run exited 0 in 8.9 s, its Kafka wait holding the last ~2 s
+  of the roll and releasing on the rendered settings with the limit
+  present. The pre-fix binary built from the previous commit, run
+  against that same settled green state (pool 18/18, pod set
+  pods=current=ready=1, broker Ready and matching), held every poll
+  for 75 s until interrupted, its last observation the exact
+  mechanism: `reading the node pool strimzi/kafka resource limits:
+  .spec.resources.limits accessor error: contains non-string value in
+  the map under key "cpu": 1 is of the type int64, expected string`.
+  The stale-window protection re-proven on the source: a 516m
+  out-of-band divergence repaired by a recipe run held the source
+  Kafka wait exactly 60 s past its apply and released only when the
+  new broker (new pod) ran the rendered `-Xms512m -Xmx512m` Ready;
+  the MM2 worker took one liveness restart on the roll and
+  self-healed. The data path re-proven with a run-unique topic
+  created explicitly on cluster 1 (auto-creation off), five messages
+  produced through the source's internal listener, all five consumed
+  from cluster 2's own Kafka under `source.<topic>` exactly once.
+  No-op re-runs before and after the probes exited 0 (14.0 s and
+  6.3 s) with every pod byte-identical — the foreign limit stays on
+  cluster 2's pool, accepted by every later run.

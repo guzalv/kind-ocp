@@ -107,10 +107,15 @@ func node(name string, labels map[string]string, addresses ...corev1.NodeAddress
 }
 
 // poolPins is the settings a pool fixture pins — the spec fields the
-// broker-pod evidence reads back on the running pods.
+// broker-pod evidence reads back on the running pods. Requests are
+// this run's own render (strings); limits carry raw values, because
+// the CRD accepts integer or string quantities and the API server
+// keeps an integer as a JSON number — the shape an independently
+// managed limit arrives in on the live pool.
 type poolPins struct {
 	jvmOptions map[string]string
 	requests   map[string]string
+	limits     map[string]any
 }
 
 // recipePins is the settings nodePool() renders: the kind-scale heap
@@ -136,18 +141,11 @@ func anyMap(m map[string]string) map[string]any {
 // conditions at all on the real operator).
 func poolFixture(t *testing.T, generation, observed, replicas int64, pins poolPins) *unstructured.Unstructured {
 	t.Helper()
-	spec := map[string]any{"replicas": replicas}
-	if len(pins.jvmOptions) > 0 {
-		spec["jvmOptions"] = anyMap(pins.jvmOptions)
-	}
-	if len(pins.requests) > 0 {
-		spec["resources"] = map[string]any{"requests": anyMap(pins.requests)}
-	}
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "kafka.strimzi.io/v1",
 		"kind":       "KafkaNodePool",
 		"metadata":   map[string]any{"name": nodePoolName, "namespace": "strimzi", "generation": generation},
-		"spec":       spec,
+		"spec":       poolSpec(replicas, pins),
 		"status":     map[string]any{"observedGeneration": observed, "conditions": []any{}},
 	}}
 	return wireForm(t, obj)
@@ -180,6 +178,40 @@ func brokerPodFixture(heap string, requests map[string]string, ready bool) corev
 	}
 }
 
+// poolSpec builds one pool fixture's spec: the replica count and the
+// pinned settings.
+func poolSpec(replicas int64, pins poolPins) map[string]any {
+	spec := map[string]any{"replicas": replicas}
+	if len(pins.jvmOptions) > 0 {
+		spec["jvmOptions"] = anyMap(pins.jvmOptions)
+	}
+	resources := map[string]any{}
+	if len(pins.requests) > 0 {
+		resources["requests"] = anyMap(pins.requests)
+	}
+	if len(pins.limits) > 0 {
+		resources["limits"] = pins.limits
+	}
+	if len(resources) > 0 {
+		spec["resources"] = resources
+	}
+	return spec
+}
+
+// renderedPoolFixture builds the node pool one run rendered, in wire
+// form, pinning the given settings — the object whose pins the
+// broker-pod evidence verifies on the running pods.
+func renderedPoolFixture(t *testing.T, pins poolPins) *unstructured.Unstructured {
+	t.Helper()
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": strimziAPIVersion,
+		"kind":       "KafkaNodePool",
+		"metadata":   map[string]any{"name": nodePoolName, "namespace": "strimzi"},
+		"spec":       poolSpec(1, pins),
+	}}
+	return wireForm(t, obj)
+}
+
 // podSetFixture builds one StrimziPodSet in wire form with the given
 // generation and status counts — the operator's own controller for a
 // pool's broker pods, observed live to report observedGeneration,
@@ -205,18 +237,22 @@ func podSetFixture(t *testing.T, generation, observed, pods, current, ready int6
 // reader: Ready is satisfied only when the Kafka CR is Ready at its
 // generation, the node pool is observed at its generation, every
 // broker the pool demands is at the pod set's current revision and
-// ready, and the running broker pods carry the pool's pinned settings.
-// The regressions the table must hold: a pool-only change never
-// touches the Kafka CR (observed live: the CR stayed generation 1,
-// Ready=True, through a pool heap change), so the old Kafka-only
+// ready, and the running broker pods run the settings the run
+// rendered. The regressions the table must hold: a pool-only change
+// never touches the Kafka CR (observed live: the CR stayed generation
+// 1, Ready=True, through a pool heap change), so the old Kafka-only
 // reader accepted it while the broker still ran the old settings; and
 // the operator writes the pool's status before it re-renders the pod
 // set (read in the pinned operator's bytecode), so the statuses can
 // all report green while the old broker is still serving — only the
-// broker's own rendered settings close that window. An unchanged
-// re-run is a no-op: every object already current, the reader
-// satisfied on the first poll; a pool change that renders what the
-// broker already runs satisfies the reader with no roll demanded.
+// broker's own rendered settings close that window. The rendered pool
+// is the settings' source of truth: a live-pool field the run does
+// not render never holds the wait (an independently managed integer
+// resource limit is valid per the CRD and unread), while a live pool
+// drifted away from the render still does. An unchanged re-run is a
+// no-op: every object already current, the reader satisfied on the
+// first poll; a pool change that renders what the broker already runs
+// satisfies the reader with no roll demanded.
 func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 	ready := func() map[string]any { return map[string]any{"type": "Ready", "status": "True"} }
 	// runningRecipe is the broker the recipe's pool pins, rendered.
@@ -224,25 +260,30 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		return []corev1.Pod{brokerPodFixture("-Xms512m -Xmx512m", recipePins.requests, true)}
 	}
 	for _, tc := range []struct {
-		name   string
-		kafka  func(t *testing.T) *unstructured.Unstructured
-		pool   func(t *testing.T) *unstructured.Unstructured
-		podSet func(t *testing.T) *unstructured.Unstructured
-		pods   []corev1.Pod
-		ready  bool
-		why    string
+		name     string
+		kafka    func(t *testing.T) *unstructured.Unstructured
+		rendered func(t *testing.T) *unstructured.Unstructured
+		pool     func(t *testing.T) *unstructured.Unstructured
+		podSet   func(t *testing.T) *unstructured.Unstructured
+		pods     []corev1.Pod
+		ready    bool
+		why      string
 	}{
 		{
-			name:   "everything current — an unchanged re-run after a Kafka spec change converged",
-			kafka:  func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 2, 2, ready()) },
-			pool:   func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
-			podSet: func(t *testing.T) *unstructured.Unstructured { return podSetFixture(t, 1, 1, 1, 1, 1) },
-			pods:   runningRecipe(),
-			ready:  true,
+			name:     "everything current — an unchanged re-run after a Kafka spec change converged",
+			kafka:    func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 2, 2, ready()) },
+			rendered: func(t *testing.T) *unstructured.Unstructured { return renderedPoolFixture(t, recipePins) },
+			pool:     func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
+			podSet:   func(t *testing.T) *unstructured.Unstructured { return podSetFixture(t, 1, 1, 1, 1, 1) },
+			pods:     runningRecipe(),
+			ready:    true,
 		},
 		{
 			name:  "pool observed at its new generation, pod set still at the previous one with every count current, the old broker still serving — the window between the pool's status write and the pod set's re-render",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
+			},
 			pool: func(t *testing.T) *unstructured.Unstructured {
 				return poolFixture(t, 2, 2, 1, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
 			},
@@ -253,6 +294,9 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "pool change the operator has not observed — the Kafka CR's stale Ready must not satisfy the wait",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
+			},
 			pool: func(t *testing.T) *unstructured.Unstructured {
 				return poolFixture(t, 2, 1, 1, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
 			},
@@ -265,6 +309,9 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "pool observed, broker still on the old settings — currentPods behind",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
+			},
 			pool: func(t *testing.T) *unstructured.Unstructured {
 				return poolFixture(t, 2, 2, 1, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
 			},
@@ -277,6 +324,9 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "broker rolled but not Ready yet",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
+			},
 			pool: func(t *testing.T) *unstructured.Unstructured {
 				return poolFixture(t, 2, 2, 1, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
 			},
@@ -289,6 +339,9 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "pod set generation the operator has not reconciled",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
+			},
 			pool: func(t *testing.T) *unstructured.Unstructured {
 				return poolFixture(t, 2, 2, 1, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
 			},
@@ -301,7 +354,10 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "broker pod gone — the pod set manages fewer pods than the pool demands",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 0, 0, 0)
 			},
@@ -311,7 +367,10 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "Kafka spec change — the CR's own stale Ready",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 2, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 1, 1, 1)
 			},
@@ -321,7 +380,10 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "pool carries no replicas — the broker count to wait for is unknown",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 0, recipePins) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 0, recipePins) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 0, 0, 0)
 			},
@@ -331,7 +393,10 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "pool changed to what the ready broker already runs — no roll demanded",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 2, 2, 1, recipePins) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 2, 2, 1, recipePins) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 1, 1, 1)
 			},
@@ -341,7 +406,10 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "pod set counts claim ready, the broker pod's own condition does not",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 1, 1, 1)
 			},
@@ -349,19 +417,25 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 			why:  "waiting for the broker pod target-kafka-0 Ready",
 		},
 		{
-			name:  "broker runs the pinned heap, a drifted resource request",
+			name:  "broker runs the rendered heap, a drifted resource request",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 1, 1, 1)
 			},
 			pods: []corev1.Pod{brokerPodFixture("-Xms512m -Xmx512m", map[string]string{"cpu": "500m", "memory": "1Gi"}, true)},
-			why:  "waiting for the broker pod target-kafka-0 to run the node pool's cpu request 250m (runs 500m)",
+			why:  "waiting for the broker pod target-kafka-0 to run the rendered cpu request 250m (runs 500m)",
 		},
 		{
-			name:  "pool pins a heap, the broker pod carries no KAFKA_HEAP_OPTS",
+			name:  "rendered pool pins a heap, the broker pod carries no KAFKA_HEAP_OPTS",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, recipePins) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 1, 1, 1)
 			},
@@ -369,9 +443,12 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 			why:  "no KAFKA_HEAP_OPTS",
 		},
 		{
-			name:  "pool pins neither heap nor resources — nothing to verify on the pod but count and readiness",
+			name:  "rendered pool pins neither heap nor resources — nothing to verify on the pod but count and readiness",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, poolPins{}) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, poolPins{})
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1, poolPins{}) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 1, 1, 1)
 			},
@@ -381,16 +458,53 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 		{
 			name:  "the pool demands two brokers, the selector finds one",
 			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
-			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 2, recipePins) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 2, recipePins) },
 			podSet: func(t *testing.T) *unstructured.Unstructured {
 				return podSetFixture(t, 1, 1, 2, 2, 2)
 			},
 			pods: runningRecipe(),
 			why:  "waiting for the node pool's 2 broker pods (found 1)",
 		},
+		{
+			name:  "the live pool carries an independently managed integer resource limit — valid per the CRD, not this run's render, never read",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured {
+				return poolFixture(t, 1, 1, 1, poolPins{jvmOptions: recipePins.jvmOptions, requests: recipePins.requests, limits: map[string]any{"cpu": int64(1)}})
+			},
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 1, 1, 1, 1, 1)
+			},
+			pods:  runningRecipe(),
+			ready: true,
+		},
+		{
+			name:  "live pool drifted from the render after the apply — the wait still holds for this run's settings",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 2, 2, ready()) },
+			rendered: func(t *testing.T) *unstructured.Unstructured {
+				return renderedPoolFixture(t, recipePins)
+			},
+			pool: func(t *testing.T) *unstructured.Unstructured {
+				return poolFixture(t, 3, 3, 1, poolPins{jvmOptions: map[string]string{"-Xms": "516m", "-Xmx": "516m"}, requests: recipePins.requests})
+			},
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 3, 3, 1, 1, 1)
+			},
+			pods: []corev1.Pod{brokerPodFixture("-Xms516m -Xmx516m", recipePins.requests, true)},
+			why:  "rendered JVM heap -Xms512m -Xmx512m (runs -Xms516m -Xmx516m)",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, why := kafkaClusterReady(tc.kafka(t), tc.pool(t), tc.podSet(t), tc.pods)
+			settings, err := renderedBrokerSettings(tc.rendered(t))
+			if err != nil {
+				t.Fatalf("renderedBrokerSettings: %v", err)
+			}
+			got, why := kafkaClusterReady(tc.kafka(t), tc.pool(t), tc.podSet(t), tc.pods, settings)
 			if got != tc.ready {
 				t.Errorf("kafkaClusterReady = %v, want %v (why: %s)", got, tc.ready, why)
 			}
@@ -398,6 +512,79 @@ func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
 				t.Errorf("kafkaClusterReady's why = %q, want it to carry %q", why, tc.why)
 			}
 		})
+	}
+}
+
+// TestRenderedBrokerSettingsReadTheRenderedPool pins the settings
+// source: the heap flags and resource requests are parsed out of the
+// pool the run rendered — the recipe's own string content — and a
+// value that is not a string is a renderer bug that fails the deploy
+// loudly before any wait.
+func TestRenderedBrokerSettingsReadTheRenderedPool(t *testing.T) {
+	t.Run("the recipe's rendered pool", func(t *testing.T) {
+		settings, err := renderedBrokerSettings(renderedPoolFixture(t, recipePins))
+		if err != nil {
+			t.Fatalf("renderedBrokerSettings: %v", err)
+		}
+		wantHeap := map[string]string{"-Xms": "512m", "-Xmx": "512m"}
+		if len(settings.heap) != len(wantHeap) {
+			t.Fatalf("heap flags = %v, want %v", settings.heap, wantHeap)
+		}
+		for flag, want := range wantHeap {
+			if got := settings.heap[flag]; got != want {
+				t.Errorf("heap flag %s = %q, want %q", flag, got, want)
+			}
+		}
+		wantCPU := resource.MustParse("250m")
+		wantMemory := resource.MustParse("1Gi")
+		if got := settings.requests[corev1.ResourceCPU]; !got.Equal(wantCPU) {
+			t.Errorf("cpu request = %s, want %s", got.String(), wantCPU.String())
+		}
+		if got := settings.requests[corev1.ResourceMemory]; !got.Equal(wantMemory) {
+			t.Errorf("memory request = %s, want %s", got.String(), wantMemory.String())
+		}
+		if len(settings.requests) != 2 {
+			t.Errorf("requests = %v, want exactly cpu and memory", settings.requests)
+		}
+	})
+	t.Run("a rendered pool pinning nothing verifies nothing", func(t *testing.T) {
+		settings, err := renderedBrokerSettings(renderedPoolFixture(t, poolPins{}))
+		if err != nil {
+			t.Fatalf("renderedBrokerSettings: %v", err)
+		}
+		if len(settings.heap) != 0 || len(settings.requests) != 0 {
+			t.Errorf("settings = %+v, want nothing pinned", settings)
+		}
+	})
+	t.Run("a rendered request that is not a string fails loudly — the renderer's own bug", func(t *testing.T) {
+		obj := wireForm(t, &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": strimziAPIVersion,
+			"kind":       "KafkaNodePool",
+			"metadata":   map[string]any{"name": nodePoolName, "namespace": "strimzi"},
+			"spec": map[string]any{
+				"resources": map[string]any{"requests": map[string]any{"cpu": int64(1)}},
+			},
+		}})
+		if _, err := renderedBrokerSettings(obj); err == nil {
+			t.Fatal("renderedBrokerSettings accepted a non-string request value — the rendered pool is this package's own content and must fail loudly")
+		}
+	})
+}
+
+// TestRenderedPoolPicksThePoolToVerify pins the plumbing: the Kafka
+// wait verifies the pins of the KafkaNodePool the run applied, and a
+// rendered workload without one fails the deploy loudly instead of
+// waiting on settings it cannot name.
+func TestRenderedPoolPicksThePoolToVerify(t *testing.T) {
+	pool, err := renderedPool(targetObjects())
+	if err != nil {
+		t.Fatalf("renderedPool: %v", err)
+	}
+	if pool.GetKind() != "KafkaNodePool" || pool.GetName() != nodePoolName {
+		t.Errorf("renderedPool picked the %s %s, want the KafkaNodePool %s", pool.GetKind(), pool.GetName(), nodePoolName)
+	}
+	if _, err := renderedPool([]*unstructured.Unstructured{targetKafka()}); err == nil {
+		t.Error("renderedPool accepted a rendered workload carrying no KafkaNodePool")
 	}
 }
 

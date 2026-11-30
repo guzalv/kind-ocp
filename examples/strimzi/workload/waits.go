@@ -23,25 +23,18 @@ import (
 // kinds have no typed Go types in this module, so the waits read them
 // through the dynamic client. A Kafka cluster's readiness is observed
 // across the Kafka CR, its node pool, the pool's StrimziPodSet, and
-// the running broker pods themselves, because a pool-only change
-// never touches the Kafka CR (observed live: a pool heap change left
-// the Kafka CR at generation 1, Ready=True, while the broker rolled)
-// and the pool's own status carries no conditions at all. The
-// StrimziPodSet is the operator's own controller for a pool's broker
-// pods; its status counts the pods at the pod set's current revision
-// and the pods that are ready. The broker pods are the evidence no
-// status write can fake: the operator's KafkaReconciler writes the
-// pool's status — observedGeneration among it — and awaits that write
-// before it re-renders the pod set and rolls the pods (read in the
-// bytecode of the pinned operator image: updateNodePoolStatuses
-// precedes listeners, podSet, rollingUpdate, and podsReady in the
-// reconcile chain), so a poll can observe the pool at its new
-// generation while the pod set still sits at the previous one with
-// every count current and the old broker still serving — every
-// status green, the change not landed. The wait therefore also reads
-// what the broker runs: its JVM heap and resource requests must match
-// the pool's spec. The MirrorMaker 2 CR needs none of that: it owns
-// no pools, so its wait reads the CR alone.
+// the running broker pods themselves: a pool-only change never touches
+// the Kafka CR (observed live: a pool heap change left the Kafka CR at
+// generation 1, Ready=True, while the broker rolled), the pool's own
+// status carries no conditions at all, and the StrimziPodSet is the
+// operator's own controller for a pool's broker pods — its status
+// counts the pods at the pod set's current revision and the pods that
+// are ready. The broker pods are the direct evidence for the settings
+// the wait compares — the JVM heap and resource requests the run's
+// rendered pool pins; the status-write ordering that makes the direct
+// read necessary, with its bytecode and live-trace evidence, is
+// recorded in PLAN §10. The MirrorMaker 2 CR needs none of that: it
+// owns no pools, so its wait reads the CR alone.
 var (
 	kafkaGVR = schema.GroupVersionResource{
 		Group: "kafka.strimzi.io", Version: "v1", Resource: "kafkas",
@@ -64,18 +57,20 @@ var (
 // broker the pool's replica count demands, at the pod set's current
 // revision, and ready), and the running broker pods the pool's status
 // selector names (exactly as many as the pool demands, each Ready,
-// each running the JVM heap and resource requests the pool's spec
-// pins). The pod read is what a pool-only change — the only change
-// that leaves the Kafka CR's status untouched — is held by until the
-// broker demonstrably runs the pool's settings: the statuses can all
-// report green while the old broker is still serving (the operator
-// writes the pool's status before it re-renders the pod set), and a
-// broker already running the pinned settings satisfies the read
-// without any roll.
-func waitForKafkaCluster(ctx context.Context, client *kube.Client, kafka string, timeout time.Duration) error {
+// each running the JVM heap and resource requests the rendered pool
+// passed in pins). The rendered pool is the source of truth for those
+// pins — the settings this run applied — so a live-pool field the run
+// does not render (an independently managed resource limit) never
+// holds the wait, while a broker already running the rendered
+// settings satisfies it with no roll demanded.
+func waitForKafkaCluster(ctx context.Context, client *kube.Client, kafka string, rendered *unstructured.Unstructured, timeout time.Duration) error {
+	settings, err := renderedBrokerSettings(rendered)
+	if err != nil {
+		return err
+	}
 	return kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("the Kafka cluster %s/%s becoming Ready (Kafka CR, node pool, broker pod set, broker pods)", olm.OperatorNamespace, kafka),
-		fmt.Sprintf("the Kafka cluster %s/%s did not become Ready — read the Kafka CR's conditions, the node pool's observedGeneration, the StrimziPodSet's pod counts, the broker pods' rendered JVM heap and resources against the node pool's spec, and the operator pod's logs; the cluster is left in place for debugging (kind-ocp delete cleans up)", olm.OperatorNamespace, kafka),
+		fmt.Sprintf("the Kafka cluster %s/%s did not become Ready — read the Kafka CR's conditions, the node pool's observedGeneration, the StrimziPodSet's pod counts, the broker pods' rendered JVM heap and requests, and the operator pod's logs; the cluster is left in place for debugging (kind-ocp delete cleans up)", olm.OperatorNamespace, kafka),
 		func(ctx context.Context) (bool, string) {
 			read := func(gvr schema.GroupVersionResource, name string) (*unstructured.Unstructured, error) {
 				return client.Dynamic.Resource(gvr).Namespace(olm.OperatorNamespace).Get(ctx, name, metav1.GetOptions{})
@@ -96,7 +91,7 @@ func waitForKafkaCluster(ctx context.Context, client *kube.Client, kafka string,
 			if err != nil {
 				return false, err.Error()
 			}
-			return kafkaClusterReady(kafkaObj, pool, podSet, pods)
+			return kafkaClusterReady(kafkaObj, pool, podSet, pods, settings)
 		})
 }
 
@@ -107,7 +102,7 @@ func waitForKafkaCluster(ctx context.Context, client *kube.Client, kafka string,
 // generation, the pod set's brokers current and ready, then the
 // running brokers themselves — so the first object whose state is
 // stale names the hold.
-func kafkaClusterReady(kafka, pool, podSet *unstructured.Unstructured, pods []corev1.Pod) (bool, string) {
+func kafkaClusterReady(kafka, pool, podSet *unstructured.Unstructured, pods []corev1.Pod, settings brokerSettings) (bool, string) {
 	if ready, why := resourceReady(kafka); !ready {
 		return false, why
 	}
@@ -121,7 +116,7 @@ func kafkaClusterReady(kafka, pool, podSet *unstructured.Unstructured, pods []co
 	if ready, why := podSetRolledOut(podSet, replicas); !ready {
 		return false, why
 	}
-	return brokerPodsMatchPool(pool, pods, replicas)
+	return brokerPodsMatchRendered(settings, pods, replicas)
 }
 
 // brokerPods lists the running broker pods the pool's own status
@@ -146,27 +141,24 @@ func brokerPods(ctx context.Context, cs kubernetes.Interface, pool *unstructured
 	return pods.Items, nil
 }
 
-// brokerPodsMatchPool reports whether the running broker pods carry
-// the pool's pinned settings: exactly as many as the pool's replica
-// count demands, each Ready, and each running the JVM heap and
-// resource requests the pool's spec pins — the settings the operator
-// renders onto the kafka container (observed live: the pool's
-// {"-Xms": "512m", "-Xmx": "512m"} and 250m/1Gi requests ran as
+// brokerPodsMatchRendered reports whether the running broker pods are
+// the ones the pool demands and run the settings this run rendered:
+// exactly as many as the pool's replica count demands, each Ready,
+// and each running the JVM heap and resource requests the rendered
+// pool pins (observed live: the rendered {"-Xms": "512m",
+// "-Xmx": "512m"} and 250m/1Gi requests ran as
 // KAFKA_HEAP_OPTS=-Xms512m -Xmx512m and the same quantities on the
-// container). This is the evidence a status-write order cannot fake:
-// the operator writes the pool's status before it re-renders the pod
-// set, so the window where every status is green and the old broker
-// is still serving is closed by reading what the broker runs. The
-// reverse holds too: a ready broker already running the pinned
-// settings satisfies the read with no roll demanded.
-func brokerPodsMatchPool(pool *unstructured.Unstructured, pods []corev1.Pod, replicas int64) (bool, string) {
+// kafka container). The heap and the requests are the settings the
+// wait compares; for pool settings it does not compare (storage,
+// roles), the pod set's counts are the gate once the operator has
+// re-rendered the pod set — before that re-render the counts still
+// describe the previous revision, so they speak for no field (the
+// ordering evidence lives in PLAN §10). The reverse holds too: a
+// ready broker already running the rendered settings satisfies the
+// read with no roll demanded.
+func brokerPodsMatchRendered(settings brokerSettings, pods []corev1.Pod, replicas int64) (bool, string) {
 	if int64(len(pods)) != replicas {
 		return false, fmt.Sprintf("waiting for the node pool's %d broker pods (found %d)", replicas, len(pods))
-	}
-	heapWant := poolHeapFlags(pool)
-	requests, limits, err := poolPinnedResources(pool)
-	if err != nil {
-		return false, err.Error()
 	}
 	for i := range pods {
 		pod := &pods[i]
@@ -177,40 +169,66 @@ func brokerPodsMatchPool(pool *unstructured.Unstructured, pods []corev1.Pod, rep
 		if container == nil {
 			return false, fmt.Sprintf("the broker pod %s carries no kafka container", pod.Name)
 		}
-		if len(heapWant) > 0 {
-			heapGot := containerHeapFlags(container)
-			for flag, want := range heapWant {
-				if got, ok := heapGot[flag]; !ok || got != want {
-					running := renderHeapFlags(heapGot)
-					if running == "" {
-						running = "no KAFKA_HEAP_OPTS"
-					}
-					return false, fmt.Sprintf("waiting for the broker pod %s to run the node pool's JVM heap %s (runs %s)", pod.Name, renderHeapFlags(heapWant), running)
+		for flag, want := range settings.heap {
+			if got, ok := containerHeapFlags(container)[flag]; !ok || got != want {
+				running := renderHeapFlags(containerHeapFlags(container))
+				if running == "" {
+					running = "no KAFKA_HEAP_OPTS"
 				}
+				return false, fmt.Sprintf("waiting for the broker pod %s to run the rendered JVM heap %s (runs %s)", pod.Name, renderHeapFlags(settings.heap), running)
 			}
 		}
-		if ready, why := resourcesMatch(pod.Name, "request", requests, container.Resources.Requests); !ready {
-			return false, why
-		}
-		if ready, why := resourcesMatch(pod.Name, "limit", limits, container.Resources.Limits); !ready {
+		if ready, why := requestsMatch(pod.Name, settings.requests, container.Resources.Requests); !ready {
 			return false, why
 		}
 	}
 	return true, ""
 }
 
-// poolHeapFlags reads the JVM heap flags the pool's spec pins: -Xms
-// and -Xmx, the two this example's pools pin. A pool that pins
-// neither runs the operator's default heap — nothing is pinned, so
-// nothing is verified on the pod.
-func poolHeapFlags(pool *unstructured.Unstructured) map[string]string {
-	flags := map[string]string{}
+// brokerSettings is the broker sizing the run's rendered node pool
+// pins: the JVM heap flags and the resource requests, as quantities.
+// The rendered object is the source of truth for what the wait
+// verifies on the running brokers — never the live pool, whose spec
+// fields this run does not own (an independently managed resource
+// limit, valid per the CRD's integer-or-string quantities) must not
+// hold the wait.
+type brokerSettings struct {
+	heap     map[string]string
+	requests corev1.ResourceList
+}
+
+// renderedBrokerSettings reads the broker sizing out of the node pool
+// object the run rendered and applied: the JVM heap flags (-Xms and
+// -Xmx, the two this example's pools pin) and the resource requests,
+// parsed as quantities so a value's spelling cannot fake a match. The
+// rendered object is this package's own content — string quantities —
+// so a value that does not read or parse is a renderer bug that fails
+// the deploy loudly before any wait. A class the rendered pool does
+// not carry pins nothing, and nothing is verified for it: the recipe
+// renders no resource limits, so no live limit is ever compared.
+func renderedBrokerSettings(rendered *unstructured.Unstructured) (brokerSettings, error) {
+	settings := brokerSettings{heap: map[string]string{}}
 	for _, flag := range []string{"-Xms", "-Xmx"} {
-		if value, found, _ := unstructured.NestedString(pool.Object, "spec", "jvmOptions", flag); found && value != "" {
-			flags[flag] = value
+		if value, found, _ := unstructured.NestedString(rendered.Object, "spec", "jvmOptions", flag); found && value != "" {
+			settings.heap[flag] = value
 		}
 	}
-	return flags
+	requests, found, err := unstructured.NestedStringMap(rendered.Object, "spec", "resources", "requests")
+	if err != nil {
+		return brokerSettings{}, fmt.Errorf("reading the rendered node pool %s/%s resource requests: %w", rendered.GetNamespace(), rendered.GetName(), err)
+	}
+	if !found {
+		return settings, nil
+	}
+	settings.requests = corev1.ResourceList{}
+	for name, value := range requests {
+		quantity, err := resource.ParseQuantity(value)
+		if err != nil {
+			return brokerSettings{}, fmt.Errorf("parsing the rendered node pool %s/%s request %s %q: %w", rendered.GetNamespace(), rendered.GetName(), name, value, err)
+		}
+		settings.requests[corev1.ResourceName(name)] = quantity
+	}
+	return settings, nil
 }
 
 // containerHeapFlags parses the JVM heap flags out of the kafka
@@ -246,45 +264,13 @@ func renderHeapFlags(flags map[string]string) string {
 	return strings.Join(tokens, " ")
 }
 
-// poolPinnedResources parses the resource requests and limits the
-// pool's spec pins into quantities — the classes the operator renders
-// onto the kafka container. A class the pool does not pin pins
-// nothing, so nothing is verified for it.
-func poolPinnedResources(pool *unstructured.Unstructured) (requests, limits corev1.ResourceList, err error) {
-	read := func(class string) (corev1.ResourceList, error) {
-		raw, found, err := unstructured.NestedStringMap(pool.Object, "spec", "resources", class)
-		if err != nil {
-			return nil, fmt.Errorf("reading the node pool %s/%s resource %s: %w", olm.OperatorNamespace, pool.GetName(), class, err)
-		}
-		if !found {
-			return nil, nil
-		}
-		pinned := corev1.ResourceList{}
-		for name, value := range raw {
-			quantity, err := resource.ParseQuantity(value)
-			if err != nil {
-				return nil, fmt.Errorf("parsing the node pool %s/%s %s %s %q: %w", olm.OperatorNamespace, pool.GetName(), class, name, value, err)
-			}
-			pinned[corev1.ResourceName(name)] = quantity
-		}
-		return pinned, nil
-	}
-	requests, err = read("requests")
-	if err != nil {
-		return nil, nil, err
-	}
-	limits, err = read("limits")
-	if err != nil {
-		return nil, nil, err
-	}
-	return requests, limits, nil
-}
-
-// resourcesMatch reports whether the kafka container carries every
-// resource quantity the pool's spec pins under one class (requests or
-// limits), compared as quantities so a value's spelling cannot fake a
-// match — the rendered evidence the broker runs the pool's sizing.
-func resourcesMatch(podName, class string, pinned, have corev1.ResourceList) (bool, string) {
+// requestsMatch reports whether the kafka container carries every
+// resource request the rendered pool pins, compared as quantities so
+// a value's spelling cannot fake a match — the rendered evidence the
+// broker runs this run's sizing. The container's limits are never
+// read: the recipe renders none, so no independently managed limit
+// can hold the wait.
+func requestsMatch(podName string, pinned, have corev1.ResourceList) (bool, string) {
 	for name, want := range pinned {
 		got, ok := have[name]
 		if !ok || !got.Equal(want) {
@@ -292,7 +278,7 @@ func resourcesMatch(podName, class string, pinned, have corev1.ResourceList) (bo
 			if ok {
 				running = got.String()
 			}
-			return false, fmt.Sprintf("waiting for the broker pod %s to run the node pool's %s %s %s (runs %s)", podName, name, class, want.String(), running)
+			return false, fmt.Sprintf("waiting for the broker pod %s to run the rendered %s request %s (runs %s)", podName, name, want.String(), running)
 		}
 	}
 	return true, ""

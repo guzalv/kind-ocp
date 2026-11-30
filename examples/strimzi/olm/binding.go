@@ -48,7 +48,7 @@ func verifyCatalogBinding(ctx context.Context, client *kube.Client, assembled *c
 			if identity == "" {
 				return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s carries no %s identity — it was staged by a shape of this example that did not bind one", catalogNamespace, catalogServerName, catalogIdentityEnv))
 			}
-			return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s carries the catalog identity %s, but this run assembled %s", catalogNamespace, catalogServerName, identity, assembled.StreamSHA256))
+			return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s carries the catalog identity %q, but this run assembled %s", catalogNamespace, catalogServerName, identity, assembled.StreamSHA256))
 		}
 	}
 	configMap, cmErr := client.Clientset.CoreV1().ConfigMaps(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})

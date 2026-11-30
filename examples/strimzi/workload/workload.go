@@ -30,7 +30,7 @@
 // waits are already satisfied — the Kafka wait observes the Kafka CR,
 // the node pool, the pool's StrimziPodSet, and the running broker
 // pods, so a re-run that changed only the pool holds until the broker
-// demonstrably runs the pool's pinned settings. Failures name the
+// demonstrably runs the settings the run rendered. Failures name the
 // phase and the cause, and leave the cluster exactly as it
 // is (kind-ocp delete cleans up).
 package workload
@@ -132,7 +132,11 @@ func DeploySource(ctx context.Context, opts Options) (string, error) {
 	if err := client.Apply(ctx, olm.FieldManager, objects); err != nil {
 		return "", fmt.Errorf("applying the source Kafka: %w", err)
 	}
-	if err := waitForKafkaCluster(ctx, client, SourceName, waitTimeout); err != nil {
+	pool, err := renderedPool(objects)
+	if err != nil {
+		return "", err
+	}
+	if err := waitForKafkaCluster(ctx, client, SourceName, pool, waitTimeout); err != nil {
 		return "", err
 	}
 
@@ -177,7 +181,11 @@ func DeployTarget(ctx context.Context, opts Options) error {
 	if err := client.Apply(ctx, olm.FieldManager, target); err != nil {
 		return fmt.Errorf("applying the target Kafka: %w", err)
 	}
-	if err := waitForKafkaCluster(ctx, client, TargetName, waitTimeout); err != nil {
+	pool, err := renderedPool(target)
+	if err != nil {
+		return err
+	}
+	if err := waitForKafkaCluster(ctx, client, TargetName, pool, waitTimeout); err != nil {
 		return err
 	}
 
@@ -206,6 +214,20 @@ func openClient(kubeconfigPath string) (*kube.Client, error) {
 		return nil, fmt.Errorf("building Kubernetes clients: %w", err)
 	}
 	return client, nil
+}
+
+// renderedPool picks the KafkaNodePool out of the objects a run just
+// applied — the pool whose rendered pins the Kafka wait verifies on
+// the running brokers. A rendered workload without one is a renderer
+// bug; the deploy fails loudly instead of waiting on settings it
+// cannot name.
+func renderedPool(objs []*unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	for _, obj := range objs {
+		if obj.GetKind() == "KafkaNodePool" {
+			return obj, nil
+		}
+	}
+	return nil, fmt.Errorf("the rendered workload carries no KafkaNodePool for the Kafka wait to verify against")
 }
 
 // preflight refuses a cluster the workloads cannot land on, in
