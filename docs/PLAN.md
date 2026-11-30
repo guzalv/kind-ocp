@@ -1269,3 +1269,27 @@ Decisions beyond the sources:
   output is already inert against both runner workflow-command
   parsers (the renderer escapes every control character and doubles
   every `#`).
+
+- [ ] **Operator starter: Strimzi (Kafka).** A second tested example
+  for a workload unrelated to StackRox/CO, proving the substrate serves
+  the general OCP-reliant audience: `examples/strimzi`, an
+  `examples/stackrox`-shaped recipe using only kind-ocp's public
+  surface plus standard tooling. The demo topology is the multi-cluster
+  shape itself: Kafka on cluster 1, a MirrorMaker 2 (KafkaConnect)
+  deployment on cluster 2 replicating topics cluster-to-cluster over
+  the shared kind network's NodePorts — the same cross-cluster proof
+  the StackRox example makes, for a different audience. The operator
+  installs through OLM from a pinned community catalog (bundle and
+  image digests verified like every other external input — the catalog
+  construction follows the CO proof's pattern; OLM removes the
+  community catalog, so the example supplies its own). Constraints:
+  internal listeners only — the Route API is absent by design, so
+  external `type: route` listeners are out of scope and documented as
+  such; the pinned bundle's images must be multi-arch so the example
+  runs on Apple Silicon; resource requests shrunk to kind scale;
+  converging re-runs (delete and re-create, or re-apply) per the
+  example conventions; secrets handled per the established credential
+  policy. The readiness gate is a topic produced on cluster 1,
+  replicated by MirrorMaker 2, and consumable from cluster 2 — the
+  end-to-end proof. A README states what the run proves and where real
+  OpenShift remains necessary (Routes, integrated registry).
