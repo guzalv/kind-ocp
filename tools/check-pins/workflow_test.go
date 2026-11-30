@@ -59,12 +59,13 @@ type workflowStepShape struct {
 }
 
 // workflowJobShape is the subset of a workflow job the contract
-// asserts. TimeoutMinutes is an int on purpose: a quoted timeout
-// fails the decode (an explicit integer is itself an invariant), and
-// a missing one decodes as 0, below the floor.
+// asserts. TimeoutMinutes stays a raw any on purpose: decoding into
+// an int silently coerces `20.5` and `2e1` to 20 with no error, so
+// the integer-ness is asserted on the decoded scalar — a missing one
+// decodes as nil and a quoted one as a string, both below the floor.
 type workflowJobShape struct {
 	RunsOn         string              `yaml:"runs-on"`
-	TimeoutMinutes int                 `yaml:"timeout-minutes"`
+	TimeoutMinutes any                 `yaml:"timeout-minutes"`
 	Permissions    map[string]string   `yaml:"permissions"`
 	Steps          []workflowStepShape `yaml:"steps"`
 }
@@ -306,8 +307,12 @@ func checkWorkflowContract(body []byte, ci ciFacts) error {
 	if job.RunsOn != "ubuntu-latest" {
 		return fmt.Errorf("runs-on: the job must run on ubuntu-latest, got %q", job.RunsOn)
 	}
-	if job.TimeoutMinutes < 20 {
-		return fmt.Errorf("timeout-minutes: the job must set an explicit integer timeout of at least 20 (the tool's own run budget is 15 minutes), got %d", job.TimeoutMinutes)
+	// The timeout must be an explicit integer of at least 20: the
+	// decoded scalar's type is checked first, because yaml.v3 would
+	// coerce `20.5` or `2e1` into an int field as 20, no error.
+	timeout, isInt := job.TimeoutMinutes.(int)
+	if !isInt || timeout < 20 {
+		return fmt.Errorf("timeout-minutes: the job must set an explicit integer timeout of at least 20 (the tool's own run budget is 15 minutes), got %T %#v", job.TimeoutMinutes, job.TimeoutMinutes)
 	}
 	if len(job.Permissions) > 0 {
 		return fmt.Errorf("permissions: the job must not grant its own permissions — the workflow-level contents: read is the whole grant, got %v", job.Permissions)
@@ -477,6 +482,9 @@ func TestPinsStaleWorkflowContractMutations(t *testing.T) {
 		}, want: "timeout of at least 20"},
 		{name: "timeout dropped", mutate: func() string {
 			return strings.Replace(mutationWorkflow, "    timeout-minutes: 20\n", "", 1)
+		}, want: "timeout of at least 20"},
+		{name: "timeout fractional", mutate: func() string {
+			return strings.Replace(mutationWorkflow, "timeout-minutes: 20", "timeout-minutes: 20.5", 1)
 		}, want: "timeout of at least 20"},
 		{name: "permissions escalated", mutate: func() string {
 			return strings.Replace(mutationWorkflow, "permissions:\n  contents: read", "permissions:\n  contents: write", 1)

@@ -1184,7 +1184,9 @@ mutation table in the same test breaks every asserted invariant of
 a small fixed fixture — the real document's shape, checked against
 fixture ci.yaml facts — and requires the check to refuse each break
 naming the invariant it broke: a changed SHA or version comment, a
-dropped or sub-floor timeout, a wildcarded, colliding, or
+dropped, sub-floor, or non-integer timeout (the field decodes as a
+raw scalar whose type is asserted, because yaml.v3 coerces `20.5`
+into an int field as 20, no error), a wildcarded, colliding, or
 zero-padded minute (disjointness compares parsed minute numbers, so
 `017` cannot sneak past `17`), an added trigger, input, permission
 grant, action, secret, or staged path. The breaks anchor to the
