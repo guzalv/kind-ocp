@@ -4,4 +4,6 @@ dist/
 *.out
 # go build ./examples/stackrox writes this executable into the repo root
 /stackrox
+# go build ./examples/strimzi writes this executable into the repo root
+/strimzi
 .opencode/

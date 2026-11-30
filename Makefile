@@ -6,7 +6,7 @@ GO ?= go
 GOLANGCI_LINT ?= golangci-lint
 BIN := bin/kind-ocp
 
-.PHONY: build test lint integration generate regenerate pin-compliance-catalog check-pins all
+.PHONY: build test lint integration generate regenerate pin-compliance-catalog pin-strimzi-catalog check-pins all
 all: build test lint
 
 ## build: compile the kind-ocp binary to $(BIN)
@@ -58,6 +58,18 @@ regenerate:
 ## commit the result together with a pin bump)
 pin-compliance-catalog:
 	$(GO) run ./tools/pin-compliance-catalog
+
+## pin-strimzi-catalog: regenerate the Strimzi example's committed
+## catalog manifests (examples/strimzi/catalog/manifests) from the
+## pinned OperatorHub community-operators bundle (needs network: the
+## registries, and on first use the pinned crane's module download —
+## the tool hash-verifies the bundle's manifest against its pin, pulls
+## the exact pinned digest, and verifies that every image the bundle's
+## CSV carries plus the example's catalog server image is a manifest
+## list advertising linux/amd64 and linux/arm64 before writing
+## anything; commit the result together with a pin bump)
+pin-strimzi-catalog:
+	$(GO) run ./tools/pin-strimzi-catalog
 
 ## check-pins: weekly advisory staleness report for every pinned external
 ## input, compared against its upstream source (needs network; check-only —
