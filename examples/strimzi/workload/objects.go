@@ -263,8 +263,9 @@ func targetBootstrapService() string {
 }
 
 // refuseEntityOperator carries §10's pin policy into the renderer: a
-// Kafka CR that enables the entity operator is refused outright,
-// because enabling the topic operator without
+// Kafka CR that carries an entityOperator stanza — any stanza,
+// including an empty one; the field's presence is the enabling — is
+// refused outright, because enabling the topic operator without
 // STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in the operator's own
 // deployment would run Strimzi's floating
 // quay.io/strimzi/operator:latest fallback. The Kafka CRs this
@@ -277,14 +278,13 @@ func refuseEntityOperator(objs []*unstructured.Unstructured) error {
 		if obj.GetKind() != "Kafka" {
 			continue
 		}
-		stanza, found, err := unstructured.NestedMap(obj.Object, "spec", "entityOperator")
+		_, found, err := unstructured.NestedMap(obj.Object, "spec", "entityOperator")
 		if err != nil {
 			return fmt.Errorf("reading the %s Kafka CR's entityOperator stanza: %w", obj.GetName(), err)
 		}
-		if !found || len(stanza) == 0 {
-			continue
+		if found {
+			return fmt.Errorf("the %s Kafka CR enables the entity operator, which this example deploys without: the topic operator would run Strimzi's floating quay.io/strimzi/operator:latest fallback unless %s is pinned in the operator's own deployment — land that env's literal digest pin in the CSV before enabling it (PLAN §10)", obj.GetName(), topicOperatorImageEnv)
 		}
-		return fmt.Errorf("the %s Kafka CR enables the entity operator, which this example deploys without: the topic operator would run Strimzi's floating quay.io/strimzi/operator:latest fallback unless %s is pinned in the operator's own deployment — land that env's literal digest pin in the CSV before enabling it (PLAN §10)", obj.GetName(), topicOperatorImageEnv)
 	}
 	return nil
 }

@@ -352,4 +352,19 @@ func TestRefuseEntityOperatorCarriesThePinPolicy(t *testing.T) {
 			t.Errorf("the refusal does not name %q: %v", want, err)
 		}
 	}
+
+	// The stanza's presence is the enabling — an empty map is refused
+	// like a filled one.
+	empty := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": strimziAPIVersion,
+		"kind":       "Kafka",
+		"metadata":   map[string]any{"name": "future-empty", "namespace": olm.OperatorNamespace},
+		"spec": map[string]any{
+			"kafka":          map[string]any{"listeners": []any{map[string]any{"name": "plain", "port": 9092, "type": "internal", "tls": false}}},
+			"entityOperator": map[string]any{},
+		},
+	}}
+	if err := refuseEntityOperator([]*unstructured.Unstructured{empty}); err == nil {
+		t.Fatal("a Kafka CR carrying an empty entityOperator stanza was accepted — the stanza's presence is the enabling (§10)")
+	}
 }

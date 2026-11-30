@@ -28,9 +28,10 @@
 // Re-running converges: the applies are server-side applies of the
 // same content under the same field manager, and the bounded Ready
 // waits are already satisfied — the Kafka wait observes the Kafka CR,
-// the node pool, and the pool's StrimziPodSet, so a re-run that
-// changed only the pool holds until the broker has rolled. Failures
-// name the phase and the cause, and leave the cluster exactly as it
+// the node pool, the pool's StrimziPodSet, and the running broker
+// pods, so a re-run that changed only the pool holds until the broker
+// demonstrably runs the pool's pinned settings. Failures name the
+// phase and the cause, and leave the cluster exactly as it
 // is (kind-ocp delete cleans up).
 package workload
 
@@ -90,7 +91,7 @@ type Options struct {
 // DeploySource deploys the source Kafka on cluster 1 — one KRaft
 // single-broker Kafka cluster carrying the cross-cluster nodeport
 // listener — and waits until the cluster reports itself Ready across
-// its Kafka CR, node pool, and broker pod set. It returns the
+// its Kafka CR, node pool, broker pod set, and running broker pods. It returns the
 // cross-cluster bootstrap endpoint the run's target clusters'
 // MirrorMaker 2 replicates from: the cluster-1 control-plane node's
 // address on the shared kind network plus the pinned bootstrap
@@ -131,7 +132,7 @@ func DeploySource(ctx context.Context, opts Options) (string, error) {
 	if err := client.Apply(ctx, olm.FieldManager, objects); err != nil {
 		return "", fmt.Errorf("applying the source Kafka: %w", err)
 	}
-	if err := waitForKafkaCluster(ctx, client.Dynamic, SourceName, waitTimeout); err != nil {
+	if err := waitForKafkaCluster(ctx, client, SourceName, waitTimeout); err != nil {
 		return "", err
 	}
 
@@ -145,9 +146,9 @@ func DeploySource(ctx context.Context, opts Options) (string, error) {
 // from the source's cross-cluster bootstrap endpoint — the Kafka
 // first, because the MirrorMaker 2's Connect framework stores its
 // internal topics on it. The Kafka wait observes the CR, the pool,
-// and the broker pod set; the MirrorMaker 2 wait observes its CR.
-// Both waits are bounded; a failure names the phase and leaves the
-// cluster in place.
+// the broker pod set, and the running broker pods; the MirrorMaker 2
+// wait observes its CR. Both waits are bounded; a failure names the
+// phase and leaves the cluster in place.
 func DeployTarget(ctx context.Context, opts Options) error {
 	if opts.KubeconfigPath == "" {
 		return errors.New("strimzi workload: KubeconfigPath is required")
@@ -176,7 +177,7 @@ func DeployTarget(ctx context.Context, opts Options) error {
 	if err := client.Apply(ctx, olm.FieldManager, target); err != nil {
 		return fmt.Errorf("applying the target Kafka: %w", err)
 	}
-	if err := waitForKafkaCluster(ctx, client.Dynamic, TargetName, waitTimeout); err != nil {
+	if err := waitForKafkaCluster(ctx, client, TargetName, waitTimeout); err != nil {
 		return err
 	}
 

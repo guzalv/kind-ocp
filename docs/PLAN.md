@@ -1857,27 +1857,44 @@ every claim was read from the named source, not assumed.
   roll — the Kafka CR's Ready alone cannot gate a pool change. The
   1.x operator runs a pool's brokers through a StrimziPodSet
   (`core.strimzi.io/v1`, named `<cluster>-<pool>`, owned by the
-  pool), whose status carries the missing evidence:
-  `observedGeneration`, `pods`, `currentPods` ("pods … that have the
-  current revision", per the CRD), and `readyPods`. The Kafka wait
-  therefore observes three objects per poll, read in write order —
-  the Kafka CR Ready at its generation (the existing reader, its
-  generation guard intact), the pool's `observedGeneration` at its
-  `metadata.generation`, then the pod set's `observedGeneration` at
-  its generation with `currentPods` and `readyPods` both at the
-  pool's `spec.replicas` — a pool's observedGeneration is the
-  generation the operator last reconciled, its resource writes
-  preceding that status, so the poll order (Kafka CR, pool, pod set)
-  cannot observe the pool's generation without the pod set that
-  generation renders. The live trace of the heap change pins each
-  hold: `currentPods=0` while the old broker kept serving
-  (`readyPods=1`), the pod recreated with the new heap and
-  `readyPods=0` for ~18 s, then all counts current — the Kafka CR
-  stayed `Ready=True` the whole time. The MirrorMaker 2 wait stays on
-  its CR alone: it owns no pools. Single broker + ephemeral storage
-  produce Warning conditions beside Ready (Strimzi's own notice that
-  a restart loses messages) — expected for a disposable demo, and the
-  readiness signal is Ready, not Warnings.
+  pool), whose status carries `observedGeneration`, `pods`,
+  `currentPods` ("pods … that have the current revision", per the
+  CRD), and `readyPods` — but no ordering of those status reads
+  closes the window a pool-only change opens: the operator's
+  KafkaReconciler writes the pool's status (updateNodePoolStatuses,
+  observedGeneration among it, through updateStatusAsync) and awaits
+  that write before it reconciles the listeners, re-renders the pod
+  set, rolls, and waits for podsReady — read in the bytecode of the
+  pinned operator image (the reconcile chain composes
+  updateNodePoolStatuses at lambda 12, listeners 13, podSet 18,
+  rollingUpdate 19, podsReady 20). In the window between the pool's
+  status write and the pod set's re-render, every status is green and
+  stale at once: the Kafka CR `Ready=True` at its generation, the
+  pool observed at its new generation, and the pod set still at its
+  previous generation with `pods`=`currentPods`=`readyPods`=1 — while
+  the old broker keeps serving the previous settings. The Kafka wait
+  therefore reads a fourth thing per poll, the running brokers
+  themselves: it lists the pool's pods by the label selector the
+  pool's status reports and requires exactly `spec.replicas` of them,
+  each Ready, each running the JVM heap and resource requests the
+  pool's spec pins — the kafka container's `KAFKA_HEAP_OPTS` (observed
+  live: the pool's `{"-Xms": "512m", "-Xmx": "512m"}` ran as
+  `-Xms512m -Xmx512m`) and its resource quantities, compared as
+  quantities so a value's spelling cannot fake a match. The pod read
+  is evidence no status-write order can fake: the wait holds until
+  the ready broker demonstrably runs the pool's pinned settings, and
+  the reverse holds too — a ready broker already running the pinned
+  settings satisfies the read with no roll demanded, so a pool change
+  that renders what the broker already runs never waits for a roll.
+  The live trace of the heap change pins the other holds:
+  `currentPods=0` while the old broker kept serving (`readyPods=1`),
+  the pod recreated with the new heap and `readyPods=0` for ~18 s,
+  then all counts current — the Kafka CR stayed `Ready=True` the
+  whole time. The MirrorMaker 2 wait stays on its CR alone: it owns
+  no pools. Single broker + ephemeral storage produce Warning
+  conditions beside Ready (Strimzi's own notice that a restart loses
+  messages) — expected for a disposable demo, and the readiness
+  signal is Ready, not Warnings.
 - MirrorMaker 2's Connect version is the pins package's Kafka
   version, resolved through the CSV's pinned
   STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES map (observed live: the MM2 pod
@@ -1928,9 +1945,15 @@ every claim was read from the named source, not assumed.
   observe. The readiness readers are table-tested directly: the CR
   reader for the generation guard and NotReady reasons, and the
   cluster reader for the pool-aware regression — a pool change the
-  operator has not observed, a broker still on the old settings, a
-  rolled-but-not-ready broker, a missing broker, and the unchanged
-  re-run that must stay a no-op.
+  operator has not observed, the status-write window (the pool
+  observed at its new generation, the pod set still at the previous
+  one with every count current, the old broker still serving), a
+  broker still on the old settings, a rolled-but-not-ready broker, a
+  missing broker, a drifted resource request, a pod set claiming
+  ready while the broker's own condition does not, a pool pinning
+  neither heap nor resources, and the unchanged re-run that must stay
+  a no-op — plus the pool changed to what the ready broker already
+  runs, which must satisfy the reader with no roll demanded.
 - Live proof 2026-11-30 (arm64, the Apple-Silicon gate, on the
   converged default prefix): the first run deployed the source Kafka
   Ready in ~33 s, the target Kafka in ~34 s, and MirrorMaker 2 in
@@ -1982,3 +2005,44 @@ every claim was read from the named source, not assumed.
   4's gate must create its run-unique topic explicitly — with
   auto-creation off, a producer alone cannot bring a topic into
   being.
+- Second review round 2026-11-30: the review read the pinned
+  operator's bytecode and found the wait's ordering assumption
+  backwards — updateNodePoolStatuses writes the pool's
+  observedGeneration (through updateStatusAsync) and the reconcile
+  chain awaits that write before listeners, the pod set's
+  re-render, the roll, and podsReady (composed at lambdas 12, 13,
+  18, 19, 20). Re-verified independently in the same JAR running on
+  cluster 2, then caught live with per-object-type watch traces: a
+  pool-only converge-back (the out-of-band 516m divergence repaired
+  by a recipe run) shows the pool's status write landing at
+  t+13333 ms (gen 7 obs 7, pinning 512m) with the pod set still at
+  generation 6 carrying `pods`=`currentPods`=`readyPods`=1, the old
+  broker still serving `-Xms516m -Xmx516m`, and the Kafka CR
+  `Ready=True` — a 26 ms window in which every status read was green
+  and the change had not landed; the pod set's re-render followed at
+  t+13359. The old predicate accepted exactly that window. The fix
+  adds the fourth read the record above now describes — the running
+  broker pods themselves, listed by the pool's status label
+  selector, required to be exactly `spec.replicas`, each Ready, and
+  each running the pool's pinned JVM heap (`KAFKA_HEAP_OPTS`) and
+  resource requests (compared as quantities, so a value's spelling
+  cannot fake a match). The regression table carries the exact
+  window shape (rejected on the heap mismatch), the drifted
+  resource request, the pod set claiming ready while the broker's
+  own condition does not, the pool pinning neither heap nor
+  resources, and the pool changed to what the ready broker already
+  runs (accepted, no roll demanded). Live on the converged prefix
+  (arm64): the unchanged re-run exited 0 in 13.4 s with the broker
+  byte-identical (no roll demanded); the converge-back run held the
+  Kafka wait ~23 s past its apply — through the status-write
+  window, the pod set's re-render (`currentPods` 1→0), the old
+  broker's readiness drop, and the new broker's boot — and released
+  only when the new pod ran `-Xms512m -Xmx512m` Ready (exit 0, 71 s
+  wall); the follow-up re-run exited 0 in 8.4 s with every pod
+  byte-identical. The data path re-proven after the roll: a
+  run-unique topic created explicitly on cluster 1, five messages
+  produced through the internal listener, all five consumed from
+  cluster 2's own Kafka under `source.<topic>`, consumer exit 0.
+  The same round simplified the entity-operator refusal to field
+  presence: `spec.entityOperator: {}` is refused like any filled
+  stanza, because the field's presence is the enabling.
