@@ -1402,6 +1402,42 @@ every claim was read from the named source, not assumed.
   that fails the run before anything is applied when any CSV image
   reference is not an immutable digest, extended to the
   STRIMZI_*_IMAGES env shapes.
+- One shared CSV validator (examples/strimzi/catalog,
+  `ValidateManifests`) serves the assembly and the regeneration tool,
+  so the committed content, the tool's output, and the pin table
+  cannot drift apart (review round, 2026-11-30). It validates every
+  token of a recognized image env — a `version=reference` pair's
+  reference, or the whole value of a single-image env — instead of
+  guessing from punctuation: a reference whose digest was stripped
+  carries no `:` and used to slip past the extraction silently. The
+  recognized names are OLM's `RELATED_IMAGE_*`, the Strimzi
+  `STRIMZI_*IMAGE[S]` envs, and `STRIMZI_DEFAULT_MAVEN_BUILDER` (the
+  one image-carrying Strimzi env whose name ends in neither, read
+  from the pinned CSV; `relatedImages` also carries it). The
+  deployment's init containers are read as well as its containers,
+  and the validator refuses a CSV whose STRIMZI_KAFKA_IMAGES map does
+  not carry the pin table's Kafka version and image pair.
+- The manifest-list verification a pin must pass is structural, not
+  label-deep (review round, 2026-11-30): the fetched manifest must
+  carry an OCI index or Docker manifest list media type, and every
+  child entry a well-formed image descriptor (a sha256 digest and a
+  concrete-manifest or nested-index media type), before the platform
+  coverage counts. A JSON document with two platform labels and no
+  image descriptors used to meet the check. Grounded: quay.io serves
+  the strimzi images as OCI indexes and the CO images as Docker
+  manifest lists, both with top-level media types and concrete
+  children (measured 2026-11-30), so the structural requirement costs
+  nothing real.
+- The pinned-crane read path — the private workspace, the isolated
+  credential environment, the hash-bound registry reads, the
+  structural manifest-list verification, the pull-then-export bundle
+  extraction, and the committed-manifest writer — lives in
+  internal/crane, shared by pin-compliance-catalog and
+  pin-strimzi-catalog (review round, 2026-11-30; the strimzi tool had
+  copied the compliance tool's implementation whole). The two tools
+  keep their own bundle policies: the CO proof's multi-platform
+  compare-and-rewrite against the Strimzi tool's single-platform
+  verbatim commit.
 - The bundle's CSV carries no nodeSelector and no tolerations (the
   scope watch item, resolved: nothing assumes worker nodes, and the
   single control-plane node with the empty master label schedules
@@ -1417,8 +1453,9 @@ every claim was read from the named source, not assumed.
   finding), while the plain opm image is multi-arch (amd64, arm64,
   ppc64le, s390x — measured 2026-11-30) and carries `/usr/bin/opm`,
   `/usr/bin/grpc_health_probe`, and busybox `cat`/`sh` under
-  `/busybox` with a non-root USER 1001: one image serves the piece
-  concatenation, the catalog, and the gRPC health probe.
+  `/busybox` with a non-root USER 1001: one image serves the catalog's
+  single served file, its ConfigMap delivery, and the gRPC health
+  probe.
 - The assembled file-based catalog measures 605,061 bytes against the
   pinned bundle (2026-11-30: the bundle's 14 manifests, 889 KB of
   YAML, compact to ~530 KB of canonical JSON before the base64 of the

@@ -1,0 +1,430 @@
+// Package catalog holds the Strimzi example's committed OLM catalog:
+// the pinned OperatorHub community-operators bundle's /manifests
+// content, embedded here as committed files, the one CSV validator
+// the example's assembly and the regeneration tool
+// (tools/pin-strimzi-catalog) share, and the assembly that renders
+// the manifests into the file-based-catalog stream the example's
+// catalog server exposes.
+//
+// The bundle entry the assembly emits embeds the manifests inline and
+// carries no image reference at all, so OLM resolves the Subscription
+// against exactly the bytes committed here. Every image reference the
+// CSV carries must already be an immutable digest — the validator
+// refuses a floating one before anything is applied to a cluster, and
+// the regeneration tool refuses it before anything is written.
+package catalog
+
+import (
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+)
+
+//go:embed manifests/*.yaml
+var catalogManifests embed.FS
+
+// The names of the catalog's published package and channel — the
+// pinned bundle's own annotations, so the Subscription cannot drift
+// from the catalog.
+const (
+	catalogPackageName = "strimzi-kafka-operator"
+	catalogChannel     = "strimzi-1.x"
+)
+
+// digestRefPattern matches an exact digest-pinned image reference,
+// the only shape a validated CSV may carry.
+var digestRefPattern = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
+
+// envImagePattern matches the env names whose values carry image
+// references: OLM's RELATED_IMAGE_* convention and the Strimzi
+// operator's own STRIMZI_*IMAGE / STRIMZI_*IMAGES maps, plus the one
+// image-carrying Strimzi env whose name ends in neither (the pinned
+// CSV's STRIMZI_DEFAULT_MAVEN_BUILDER). The values of every other env
+// are configuration, never image references.
+var envImagePattern = regexp.MustCompile(`^(RELATED_IMAGE_.+|STRIMZI_[A-Z0-9_]*IMAGES?|STRIMZI_DEFAULT_MAVEN_BUILDER)$`)
+
+// csv is the parsed shape of a Strimzi bundle's
+// ClusterServiceVersion — the fields the validator and the assembly
+// read.
+type csv struct {
+	Metadata struct {
+		Name string `yaml:"name"`
+	} `yaml:"metadata"`
+	Spec struct {
+		Version                   string         `yaml:"version"`
+		RelatedImages             []RelatedImage `yaml:"relatedImages"`
+		CustomResourceDefinitions struct {
+			Owned []CRD `yaml:"owned"`
+		} `yaml:"customresourcedefinitions"`
+		Install struct {
+			Spec struct {
+				Deployments []csvDeployment `yaml:"deployments"`
+			} `yaml:"spec"`
+		} `yaml:"install"`
+	} `yaml:"spec"`
+}
+
+// csvDeployment is one install-strategy deployment.
+type csvDeployment struct {
+	Spec struct {
+		Template struct {
+			Spec struct {
+				Containers     []csvContainer `yaml:"containers"`
+				InitContainers []csvContainer `yaml:"initContainers"`
+			} `yaml:"spec"`
+		} `yaml:"template"`
+	} `yaml:"spec"`
+}
+
+// csvContainer is one container (or init container) of a deployment's
+// pod template.
+type csvContainer struct {
+	Image string      `yaml:"image"`
+	Env   []csvEnvVar `yaml:"env"`
+}
+
+// csvEnvVar is one env entry of the CSV's install deployment; the
+// Strimzi image maps (STRIMZI_*_IMAGES) and the OLM RELATED_IMAGE_*
+// entries carry image references in their values.
+type csvEnvVar struct {
+	Name  string `yaml:"name"`
+	Value string `yaml:"value"`
+}
+
+// CRD is one CustomResourceDefinition the CSV owns.
+type CRD struct {
+	Group   string `yaml:"group"`
+	Kind    string `yaml:"kind"`
+	Version string `yaml:"version"`
+}
+
+// RelatedImage is one named image reference the CSV carries.
+type RelatedImage struct {
+	Name  string `json:"name" yaml:"name"`
+	Image string `json:"image" yaml:"image"`
+}
+
+// Validated is a manifest set's single ClusterServiceVersion after
+// validation: the identity and image references the regeneration tool
+// verifies multi-arch, and the owned APIs and related images the
+// catalog assembly renders. Every image reference it carries is an
+// exact digest reference.
+type Validated struct {
+	Name          string
+	Version       string
+	Images        []string
+	OwnedCRDs     []CRD
+	RelatedImages []RelatedImage
+}
+
+// ValidateManifests finds a manifest set's single
+// ClusterServiceVersion, parses it, and validates it against the pins
+// package: one without identity or version, one whose version
+// disagrees with the pins package (the committed content and the pin
+// table must move together), one that owns no CustomResourceDefinitions
+// (OLM's resolver needs the provided APIs), one whose Kafka image map
+// does not carry the pins package's Kafka pair, or one whose image
+// references are not all exact digest references — a floating
+// reference anywhere the validator reads (relatedImages, deployment
+// and init-container images, the image-carrying env values) fails
+// here. The example's assembly and the regeneration tool call the
+// same function, so the committed catalog, the tool's output, and the
+// pin table cannot drift apart.
+func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
+	var csvName string
+	for name, content := range manifests {
+		var doc struct {
+			Kind string `yaml:"kind"`
+		}
+		if err := yaml.Unmarshal(content, &doc); err != nil {
+			return nil, fmt.Errorf("parsing %s as YAML: %w", name, err)
+		}
+		if doc.Kind == "ClusterServiceVersion" {
+			if csvName != "" {
+				return nil, fmt.Errorf("the manifest set carries two ClusterServiceVersions: %s and %s", csvName, name)
+			}
+			csvName = name
+		}
+	}
+	if csvName == "" {
+		return nil, errors.New("the manifest set carries no ClusterServiceVersion")
+	}
+	var parsed csv
+	if err := yaml.Unmarshal(manifests[csvName], &parsed); err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", csvName, err)
+	}
+	if parsed.Metadata.Name == "" || parsed.Spec.Version == "" {
+		return nil, fmt.Errorf("%s carries no metadata.name or no spec.version", csvName)
+	}
+	if parsed.Spec.Version != strimizipins.OperatorVersion {
+		return nil, fmt.Errorf("%s is version %s, but the pins package records %s — the pin table and the bundle must move together (make pin-strimzi-catalog regenerates the committed manifests)", csvName, parsed.Spec.Version, strimizipins.OperatorVersion)
+	}
+	if len(parsed.Spec.CustomResourceDefinitions.Owned) == 0 {
+		return nil, fmt.Errorf("%s owns no CustomResourceDefinitions — OLM's resolver needs the provided APIs", csvName)
+	}
+
+	images, kafkaImages, err := deploymentImages(parsed)
+	if err != nil {
+		return nil, err
+	}
+	images = append(images, relatedImageRefs(parsed)...)
+	if len(images) == 0 {
+		return nil, fmt.Errorf("%s carries no image references at all — the shape the validator reads has changed", csvName)
+	}
+	for _, image := range images {
+		if !digestRefPattern.MatchString(image) {
+			return nil, fmt.Errorf("%s carries the non-digest image reference %q — every image the CSV names must be an immutable digest (make pin-strimzi-catalog regenerates the committed manifests from a complete pin table)", csvName, image)
+		}
+	}
+	pinnedKafka, ok := kafkaImages[strimizipins.KafkaVersion]
+	if !ok {
+		return nil, fmt.Errorf("%s carries no STRIMZI_KAFKA_IMAGES entry for Kafka %s — move the Kafka version pin with the bundle", csvName, strimizipins.KafkaVersion)
+	}
+	if pinnedKafka != strimizipins.KafkaImage {
+		return nil, fmt.Errorf("%s maps Kafka %s to %s, but the pins package records %s — move the Kafka image pin with the bundle", csvName, strimizipins.KafkaVersion, pinnedKafka, strimizipins.KafkaImage)
+	}
+
+	return &Validated{
+		Name:          parsed.Metadata.Name,
+		Version:       parsed.Spec.Version,
+		Images:        images,
+		OwnedCRDs:     parsed.Spec.CustomResourceDefinitions.Owned,
+		RelatedImages: parsed.Spec.RelatedImages,
+	}, nil
+}
+
+// deploymentImages collects every image reference the CSV's install
+// deployments carry — the images of the containers and the init
+// containers, and the references inside the image-carrying env values
+// — and the STRIMZI_KAFKA_IMAGES version map. Every token of a
+// recognized image env is validated, not only the ones that look like
+// references: a token whose digest was stripped is a floating
+// reference, and the refusal names it.
+func deploymentImages(parsed csv) (images []string, kafkaImages map[string]string, err error) {
+	kafkaImages = map[string]string{}
+	for _, d := range parsed.Spec.Install.Spec.Deployments {
+		pod := d.Spec.Template.Spec
+		for _, group := range [][]csvContainer{pod.Containers, pod.InitContainers} {
+			for _, container := range group {
+				images = append(images, container.Image)
+				for _, env := range container.Env {
+					if !envImagePattern.MatchString(env.Name) {
+						continue
+					}
+					for _, token := range strings.Fields(env.Value) {
+						version, ref := "", token
+						if before, after, found := strings.Cut(token, "="); found {
+							version, ref = before, after
+						}
+						if !digestRefPattern.MatchString(ref) {
+							return nil, nil, fmt.Errorf("the %s env of the CSV's deployment carries %q, not an exact digest-pinned image reference", env.Name, token)
+						}
+						if env.Name == "STRIMZI_KAFKA_IMAGES" {
+							if version == "" {
+								return nil, nil, fmt.Errorf("the STRIMZI_KAFKA_IMAGES env carries %q, not a version=reference pair", token)
+							}
+							kafkaImages[version] = ref
+						}
+						images = append(images, ref)
+					}
+				}
+			}
+		}
+	}
+	return images, kafkaImages, nil
+}
+
+func relatedImageRefs(parsed csv) []string {
+	var refs []string
+	for _, ri := range parsed.Spec.RelatedImages {
+		refs = append(refs, ri.Image)
+	}
+	return refs
+}
+
+// renderCatalog assembles the committed manifests into the
+// file-based-catalog stream the serving pod exposes. The bundle entry
+// embeds every manifest inline and carries no image: inline objects
+// are what OLM installs, so nothing is pulled for the resolution. The
+// output is deterministic, and the shared validator has already
+// bound the CSV's version and image references to the pins package —
+// a regenerated manifest set that ships a floating reference fails
+// the example at assembly, before anything is applied to a cluster.
+func renderCatalog() (string, error) {
+	names, err := catalogManifestFiles()
+	if err != nil {
+		return "", err
+	}
+	raw := make(map[string][]byte, len(names))
+	for _, name := range names {
+		content, err := catalogManifests.ReadFile(name)
+		if err != nil {
+			return "", fmt.Errorf("reading the committed manifest %s: %w", name, err)
+		}
+		raw[name] = content
+	}
+	validated, err := ValidateManifests(raw)
+	if err != nil {
+		return "", err
+	}
+
+	// The properties OLM's resolver reads: package identity, one GVK
+	// per owned API, one inline object per manifest file — each
+	// manifest encoded as canonical JSON, the encoding the catalog
+	// embeds.
+	properties := []catalogProperty{
+		{Type: "olm.package", Value: map[string]any{
+			"packageName": catalogPackageName,
+			"version":     validated.Version,
+		}},
+	}
+	for _, owned := range validated.OwnedCRDs {
+		properties = append(properties, catalogProperty{
+			Type: "olm.gvk",
+			Value: map[string]any{
+				"group":   owned.Group,
+				"kind":    owned.Kind,
+				"version": owned.Version,
+			},
+		})
+	}
+	for _, name := range names {
+		var value any
+		if err := yaml.Unmarshal(raw[name], &value); err != nil {
+			return "", fmt.Errorf("parsing the committed manifest %s: %w", name, err)
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return "", fmt.Errorf("encoding the committed manifest %s as JSON: %w", name, err)
+		}
+		properties = append(properties, catalogProperty{
+			Type:  "olm.bundle.object",
+			Value: map[string]any{"data": base64.StdEncoding.EncodeToString(encoded)},
+		})
+	}
+
+	catalog := []catalogDocument{
+		{
+			Schema:         "olm.package",
+			Name:           catalogPackageName,
+			DefaultChannel: catalogChannel,
+		},
+		{
+			Schema:  "olm.channel",
+			Name:    catalogChannel,
+			Package: catalogPackageName,
+			// One entry, no replaces: the entry is the channel's head
+			// by construction, and a fresh resolution installs it.
+			Entries: []catalogChannelEntry{{Name: validated.Name}},
+		},
+		{
+			Schema:        "olm.bundle",
+			Name:          validated.Name,
+			Package:       catalogPackageName,
+			Properties:    properties,
+			RelatedImages: validated.RelatedImages,
+		},
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	for _, doc := range catalog {
+		if err := enc.Encode(doc); err != nil {
+			return "", fmt.Errorf("encoding the catalog's %s document: %w", doc.Schema, err)
+		}
+	}
+	stream := b.String()
+	// The delivery bound is part of the assembly, not only the tests:
+	// a stream that cannot ride its ConfigMap fails here, before
+	// anything is applied to a cluster.
+	if err := catalogFitsItsConfigMap(stream); err != nil {
+		return "", err
+	}
+	return stream, nil
+}
+
+// catalogManifestFiles returns the committed manifest file names in a
+// stable order.
+func catalogManifestFiles() ([]string, error) {
+	entries, err := catalogManifests.ReadDir("manifests")
+	if err != nil {
+		return nil, fmt.Errorf("listing the committed catalog manifests: %w", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
+			continue
+		}
+		names = append(names, "manifests/"+entry.Name())
+	}
+	if len(names) == 0 {
+		return nil, errors.New("the committed catalog carries no manifests")
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// catalogConfigMapLimit is the delivery bound for the assembled
+// catalog: the stream rides one ConfigMap (subPath-mounted as the
+// single served file, the CO proof's shape), and a ConfigMap object
+// may not exceed 1 MiB. The catalog measures ~605 KB against the
+// pinned bundle (2026-11-30), so the bound carries real headroom; the
+// size test fails a bump that approaches the cap, so the delivery
+// design is revisited at the moment it matters, not mid-run (see
+// PLAN §10).
+const catalogConfigMapLimit = 1024 * 1024
+
+// catalogSizeHeadroom is how far from the ConfigMap limit the size
+// test demands the assembled catalog stay: a bump that lands within
+// this margin of the cap must redesign the delivery, not discover
+// the API server's refusal on a cluster.
+const catalogSizeHeadroom = 64 * 1024
+
+// catalogFitsItsConfigMap reports whether the assembled stream stays
+// inside one ConfigMap with the demanded headroom.
+func catalogFitsItsConfigMap(catalog string) error {
+	if len(catalog) >= catalogConfigMapLimit {
+		return fmt.Errorf("the assembled catalog is %d bytes, at or beyond a ConfigMap's %d-byte limit — redesign the delivery (see PLAN §10)", len(catalog), catalogConfigMapLimit)
+	}
+	if len(catalog) >= catalogConfigMapLimit-catalogSizeHeadroom {
+		return fmt.Errorf("the assembled catalog is %d bytes, within %d bytes of a ConfigMap's %d-byte limit — leave headroom or redesign the delivery", len(catalog), catalogSizeHeadroom, catalogConfigMapLimit)
+	}
+	return nil
+}
+
+// catalogProperty is one FBC property: a type and its JSON value.
+type catalogProperty struct {
+	Type  string         `json:"type"`
+	Value map[string]any `json:"value"`
+}
+
+// catalogChannelEntry is one channel entry.
+type catalogChannelEntry struct {
+	Name string `json:"name"`
+}
+
+// catalogDocument is one FBC document; the assembled catalog is the
+// three of them concatenated, the format operator tooling reads.
+type catalogDocument struct {
+	Schema string `json:"schema"`
+
+	// olm.package
+	Name           string `json:"name,omitempty"`
+	DefaultChannel string `json:"defaultChannel,omitempty"`
+
+	// olm.channel
+	Package string                `json:"package,omitempty"`
+	Entries []catalogChannelEntry `json:"entries,omitempty"`
+
+	// olm.bundle
+	Properties    []catalogProperty `json:"properties,omitempty"`
+	RelatedImages []RelatedImage    `json:"relatedImages,omitempty"`
+}
