@@ -2325,3 +2325,69 @@ every claim was read from the named source, not assumed.
   (auto-creation off), five messages produced through the source's
   internal listener, all five consumed from cluster 2's own Kafka
   under `source.<topic>`.
+- Adoption-gate follow-up round 2026-12-01 (the review round on
+  8978d6a/2efd822): three findings, all on the extra-pool check and
+  its diagnostics. P1, the 404 skip: the gate ran the pool list only
+  after a successful Kafka GET, but a KafkaNodePool labeled for the
+  run's Kafka exists independently of the Kafka CR, and the pinned
+  reconciler selects by that label the moment the Kafka appears — so
+  a foreign pool staged on a Kafka-less cluster was adopted silently
+  by the first run that created the Kafka. The list now runs whether
+  or not the live Kafka exists, and the hermetic suite carries the
+  regression (Kafka 404, a matching foreign pool in the collection,
+  refusal before any PATCH; the case fails against the old gate,
+  re-verified by mutation before committing). Simplicity, the
+  blocking finding: the category type, the per-path metadata, the two
+  diagnostic maps, and the separate formatters collapsed into plain
+  full paths ("spec.kafka.image") each carrying one policy reason
+  (image override, operand stanza, pod template) that both armor
+  faces print verbatim — the faces differ in framing and remedy only
+  — with the one entity-operator note kept explicit on its path, and
+  the extra-pool check comparing against the single rendered pool
+  (`renderedPool`) the Kafka wait already requires instead of a name
+  set built across all objects. gate_test.go was rebuilt to the same
+  shape: a path-policy table calling `refuseRetainedSpecFields`
+  directly against the fake apiserver (the gate reads no status, so
+  no case stamps any), the request-order test kept for both deploys,
+  and representative refusals still driven through the real deploy
+  functions — including the Kafka-404 regression — with every case
+  asserting nothing was applied; no SSA is modeled in the fixture.
+  P2, the remedy: QA's round had watched a controller-role foreign
+  pool hard-deleted beside its living Kafka wedge the demo's KRaft
+  quorum (the dynamic voter set kept the departed voter, the single
+  remaining voter could not reach majority, the operator's roller
+  could not recover; recovery was deleting the whole Kafka and
+  re-running), so the foreign-pool refusal no longer presents
+  deletion as a remedy at all — it names the observed failure mode,
+  the clean-cluster path (`kind-ocp delete`), or a removal whose
+  controller voter leaves the quorum first, and records that Strimzi
+  documents node-pool scale-down for broker-only nodes (deploying
+  guide §11.3.4, 1.3.x). The workload objects' own refusals keep the
+  delete-and-recreate remedy: those objects are this example's, and
+  that path is the one QA's recovery proved.
+  Live on the same converged arm64 prefix: the baseline no-op run
+  with the rebuilt gate exited 0 in 10.7 s. The P1 regression staged
+  for real on cluster 2 — the target workload objects deleted (the
+  MM2, the Kafka, and its pool; the operator tore the broker and the
+  worker down), then a foreign `KafkaNodePool qa-extra` labeled
+  `strimzi.io/cluster=target` at `replicas: 0` applied to the
+  Kafka-less namespace, the operator's own log carrying it as
+  "ADDED, but the Kafka cluster target to which it belongs does not
+  exist" — and the run refused it (exit 1) naming the pool, the
+  label, the reconciler behavior, and the new controller-aware
+  remedy, with `kafka/target` still absent afterwards: the run
+  applied nothing at all. After the pool's removal (safe at
+  `replicas: 0`, no voter) the recovery run recreated everything and
+  exited 0 in 1 m32 s — the fresh MM2 worker booting against the
+  fresh target and creating its internal topics compact, the waits
+  holding through it. The data path re-proven after the recreation:
+  a run-unique topic created explicitly on cluster 1, five messages
+  produced through the source's internal listener, all five consumed
+  from cluster 2's own Kafka under `source.<topic>`. SSA preservation
+  re-proven on the recreated pool: an integer `limits.cpu: 1` staged
+  under a foreign field manager survived the run's server-side apply
+  of the rendered requests, with the run exiting 0 in 22.7 s (the
+  patch had bumped the pool's generation, and the Kafka wait held
+  through the operator's re-reconcile). Final state: both clusters
+  green, both Kafkas and the MM2 Ready, no template on any workload
+  object, the foreign limit in place.

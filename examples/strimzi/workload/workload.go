@@ -43,10 +43,15 @@
 // apply, and every wait would report Ready beside an image or pod the
 // committed catalog never vouched for; the operator reconciles every
 // node pool carrying the Kafka's cluster label into the Kafka, so a
-// foreign pool with the label is refused the same way. The gate
-// refuses them with the delete-and-recreate remedy; the node pool's
-// benign foreign fields (an independently managed resource limit) are
-// preserved — the pool's refused set is its pod template alone.
+// foreign pool with the label is refused the same way, whether or not
+// the Kafka CR exists yet. The gate refuses the workload objects with
+// the delete-and-recreate remedy; a foreign pool gets a
+// controller-aware remedy instead — this example's pools run KRaft's
+// combined controller and broker roles, and hard-deleting a
+// controller-role pool beside its living Kafka has left the demo's
+// quorum without majority (§10). The node pool's benign foreign
+// fields (an independently managed resource limit) are preserved —
+// the pool's refused set is its pod template alone.
 //
 // Re-running converges: the applies are server-side applies of the
 // same content under the same field manager, and the bounded Ready
