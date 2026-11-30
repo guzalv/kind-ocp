@@ -205,7 +205,13 @@ type brokerSettings struct {
 // so a value that does not read or parse is a renderer bug that fails
 // the deploy loudly before any wait. A class the rendered pool does
 // not carry pins nothing, and nothing is verified for it: the recipe
-// renders no resource limits, so no live limit is ever compared.
+// renders no resource limits, so no live limit is ever compared. A
+// non-string heap value is skipped where a non-string request fails
+// loudly, and the asymmetry is the CRDs': jvmOptions -Xms/-Xmx are
+// plain type: string fields, so the API server rejects a non-string
+// heap at apply time — before any wait — while requests are
+// x-kubernetes-int-or-string, which is why their parse must fail
+// loudly, and does.
 func renderedBrokerSettings(rendered *unstructured.Unstructured) (brokerSettings, error) {
 	settings := brokerSettings{heap: map[string]string{}}
 	for _, flag := range []string{"-Xms", "-Xmx"} {

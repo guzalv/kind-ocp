@@ -9,21 +9,41 @@
 // advertises the cluster-1 control-plane node's address on the shared
 // kind network, so every target's MirrorMaker 2 dials the same
 // address the broker advertises; every target Kafka listens only
-// internally. Listener auth is PLAINTEXT throughout: the transport is
-// the shared kind Docker network the clusters already trust, and the
-// example creates no credentials at all. The Route API is absent by
-// design on this substrate, so no route, ingress, or loadbalancer
-// listener is rendered anywhere — internal and nodeport only.
+// internally. Listener auth is PLAINTEXT throughout, for synthetic
+// data on a trusted, disposable Docker host and network: the transport
+// is the shared kind Docker network, the example creates no
+// credentials at all, and a kind prefix is not a network isolation
+// boundary — every cluster on one Docker daemon shares the kind
+// network, even though Docker publishes only the API-server ports to
+// the host (the example's README states the boundary). The Route API
+// is absent by design on this substrate, so no route, ingress, or
+// loadbalancer listener is rendered anywhere — internal and nodeport
+// only.
 //
-// The Kafka CRs deploy no entity operator: enabling the topic
-// operator without STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in
-// the operator's own deployment would run Strimzi's floating
-// quay.io/strimzi/operator:latest fallback (§10), so the renderer
-// refuses an entity-operator stanza outright. Every workload runs
+// The Kafka CRs deploy no entity operator: the example shapes no
+// KafkaUser or KafkaTopic the operators would own, and one more pod
+// stays off the kind-scale budget. The pinned CSV pins
+// STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a literal digest today, but
+// that env is not a contract this example controls — a future bundle
+// could drop it, and the topic operator would then run Strimzi's
+// floating quay.io/strimzi/operator:latest fallback — so the renderer
+// refuses an entity-operator stanza outright, and a future enabling
+// must first re-verify that env's literal digest pin in the CSV (§10).
+// Every workload runs
 // kind-scale: single-broker KRaft clusters (KafkaNodePool, combined
 // controller and broker role, ephemeral storage, shrunken requests
 // and JVM heaps) and single-replica MirrorMaker 2 with
 // single-replication internal topics.
+//
+// A reused cluster passes an adoption gate before any workload apply:
+// a server-side apply owns exactly the fields its render carries, so
+// a live Kafka or MirrorMaker 2 carrying an image override or an
+// operand stanza this run does not render — fields another manager
+// owns — would keep them through the apply, and every wait would
+// report Ready beside an image or pod the committed catalog never
+// vouched for. The gate refuses them with the delete-and-recreate
+// remedy; the node pool's benign foreign fields (an independently
+// managed resource limit) are preserved and never read.
 //
 // Re-running converges: the applies are server-side applies of the
 // same content under the same field manager, and the bounded Ready
@@ -125,7 +145,10 @@ func DeploySource(ctx context.Context, opts Options) (string, error) {
 	}
 
 	objects := sourceObjects(addr)
-	if err := refuseEntityOperator(objects); err != nil {
+	if err := refuseRenderedSpecFields(objects); err != nil {
+		return "", err
+	}
+	if err := refuseRetainedSpecFields(ctx, client, objects); err != nil {
 		return "", err
 	}
 	log.Info("deploying the source Kafka", "kafka", SourceName, "namespace", olm.OperatorNamespace, "advertisedHost", listenerHost(addr))
@@ -149,7 +172,9 @@ func DeploySource(ctx context.Context, opts Options) (string, error) {
 // Kafka (internal listener only), then the MirrorMaker 2 replicating
 // from the source's cross-cluster bootstrap endpoint — the Kafka
 // first, because the MirrorMaker 2's Connect framework stores its
-// internal topics on it. The Kafka wait observes the CR, the pool,
+// internal topics on it. Both objects pass the render check and the
+// adoption gate before the first apply, so a refusal over either one
+// applies nothing at all. The Kafka wait observes the CR, the pool,
 // the broker pod set, and the running broker pods; the MirrorMaker 2
 // wait observes its CR. Both waits are bounded; a failure names the
 // phase and leaves the cluster in place.
@@ -174,7 +199,12 @@ func DeployTarget(ctx context.Context, opts Options) error {
 	}
 
 	target := targetObjects()
-	if err := refuseEntityOperator(target); err != nil {
+	mirror := mirrorMaker2(opts.SourceBootstrap)
+	gated := append(target, mirror)
+	if err := refuseRenderedSpecFields(gated); err != nil {
+		return err
+	}
+	if err := refuseRetainedSpecFields(ctx, client, gated); err != nil {
 		return err
 	}
 	log.Info("deploying the target Kafka", "kafka", TargetName, "namespace", olm.OperatorNamespace)
@@ -189,7 +219,6 @@ func DeployTarget(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	mirror := mirrorMaker2(opts.SourceBootstrap)
 	log.Info("deploying MirrorMaker 2", "mirrormaker2", MirrorName, "namespace", olm.OperatorNamespace, "from", opts.SourceBootstrap)
 	if err := client.Apply(ctx, olm.FieldManager, []*unstructured.Unstructured{mirror}); err != nil {
 		return fmt.Errorf("applying MirrorMaker 2: %w", err)

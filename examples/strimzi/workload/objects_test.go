@@ -19,7 +19,8 @@ import (
 // kind-scale node pools, MirrorMaker 2's single-replication shape, the
 // exposure invariants (no route, ingress, or loadbalancer listener and
 // no Route objects anywhere — the Route API is absent by design), and
-// §10's entity-operator refusal. No cluster is touched.
+// the refused-spec-field table's render-side armor (§10). No cluster
+// is touched.
 
 // wireForm re-reads one rendered object through its JSON wire form,
 // decoded the way the dynamic client decodes the bytes the API server
@@ -315,56 +316,119 @@ func TestNoExternalExposureAnywhere(t *testing.T) {
 	}
 }
 
-// TestRefuseEntityOperatorCarriesThePinPolicy pins §10's refusal: a
-// Kafka CR that enables the entity operator is refused outright,
-// because enabling the topic operator without
-// STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in the operator's own
-// deployment would run Strimzi's floating quay.io/strimzi/operator:latest
-// fallback. The CRs this example renders carry no stanza at all; a
-// future enabling must land that env's literal digest pin in the CSV
-// and lift this refusal in the same change.
-func TestRefuseEntityOperatorCarriesThePinPolicy(t *testing.T) {
-	// The rendered CRs carry no stanza and pass.
+// TestRefuseRenderedSpecFieldsCarryThePolicies pins the render-side
+// armor: every field the gate table refuses is refused on a rendered
+// object, with the message its category carries — an image override
+// names the CSV's pinned images as the only ones the workloads run,
+// an optional operand names the example as deploying none, and the
+// entity-operator entry carries §10's policy note: the pinned CSV
+// pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a literal digest today,
+// but the env is not a contract — a future bundle could drop it, and
+// the topic operator would then run Strimzi's floating
+// quay.io/strimzi/operator:latest fallback. The CRs this example
+// renders carry none of these fields, and the node pool — whose CRD
+// carries no image field at all — is refused nowhere.
+func TestRefuseRenderedSpecFieldsCarryThePolicies(t *testing.T) {
+	// The rendered objects carry no refused field and pass.
 	for _, objs := range [][]*unstructured.Unstructured{
 		sourceObjects(netip.MustParseAddr("172.18.0.2")),
 		targetObjects(),
+		{mirrorMaker2("172.18.0.2:32100")},
 	} {
-		if err := refuseEntityOperator(objs); err != nil {
-			t.Fatalf("the rendered Kafka CRs were refused: %v", err)
+		if err := refuseRenderedSpecFields(objs); err != nil {
+			t.Fatalf("the rendered objects were refused: %v", err)
 		}
 	}
 
-	enabling := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": strimziAPIVersion,
-		"kind":       "Kafka",
-		"metadata":   map[string]any{"name": "future", "namespace": olm.OperatorNamespace},
-		"spec": map[string]any{
-			"kafka":          map[string]any{"listeners": []any{map[string]any{"name": "plain", "port": 9092, "type": "internal", "tls": false}}},
-			"entityOperator": map[string]any{"topicOperator": map[string]any{}},
-		},
-	}}
-	err := refuseEntityOperator([]*unstructured.Unstructured{enabling})
-	if err == nil {
-		t.Fatal("an entity-operator Kafka CR was accepted — the example deploys no entity operator (§10)")
+	kafka := func(name string, spec map[string]any) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": strimziAPIVersion,
+			"kind":       "Kafka",
+			"metadata":   map[string]any{"name": name, "namespace": olm.OperatorNamespace},
+			"spec":       spec,
+		}}
 	}
-	for _, want := range []string{topicOperatorImageEnv, "operator:latest", "PLAN §10"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the refusal does not name %q: %v", want, err)
-		}
-	}
+	internal := map[string]any{"listeners": []any{map[string]any{"name": "plain", "port": 9092, "type": "internal", "tls": false}}}
 
 	// The stanza's presence is the enabling — an empty map is refused
 	// like a filled one.
-	empty := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": strimziAPIVersion,
-		"kind":       "Kafka",
-		"metadata":   map[string]any{"name": "future-empty", "namespace": olm.OperatorNamespace},
-		"spec": map[string]any{
-			"kafka":          map[string]any{"listeners": []any{map[string]any{"name": "plain", "port": 9092, "type": "internal", "tls": false}}},
-			"entityOperator": map[string]any{},
-		},
-	}}
-	if err := refuseEntityOperator([]*unstructured.Unstructured{empty}); err == nil {
+	enabling := kafka("future", map[string]any{
+		"kafka":          internal,
+		"entityOperator": map[string]any{},
+	})
+	err := refuseRenderedSpecFields([]*unstructured.Unstructured{enabling})
+	if err == nil {
 		t.Fatal("a Kafka CR carrying an empty entityOperator stanza was accepted — the stanza's presence is the enabling (§10)")
+	}
+	for _, want := range []string{"spec.entityOperator", topicOperatorImageEnv, "literal digest today", "operator:latest", "PLAN §10"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the entity-operator refusal does not name %q: %v", want, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		obj   *unstructured.Unstructured
+		field string
+		note  string
+	}{
+		{
+			name:  "a Kafka image override",
+			obj:   kafka("future-image", map[string]any{"kafka": map[string]any{"image": "quay.io/example/kafka:latest", "listeners": internal}}),
+			field: "spec.kafka.image",
+			note:  "the committed CSV pins",
+		},
+		{
+			name:  "a Kafka rack init image override",
+			obj:   kafka("future-init", map[string]any{"kafka": map[string]any{"brokerRackInitImage": "quay.io/example/init:latest", "listeners": internal}}),
+			field: "spec.kafka.brokerRackInitImage",
+			note:  "the committed CSV pins",
+		},
+		{
+			name:  "a Cruise Control operand",
+			obj:   kafka("future-cc", map[string]any{"kafka": internal, "cruiseControl": map[string]any{}}),
+			field: "spec.cruiseControl",
+			note:  "an optional operand this example deploys without",
+		},
+		{
+			name:  "a Kafka Exporter operand",
+			obj:   kafka("future-exporter", map[string]any{"kafka": internal, "kafkaExporter": map[string]any{}}),
+			field: "spec.kafkaExporter",
+			note:  "an optional operand this example deploys without",
+		},
+		{
+			name: "a MirrorMaker 2 image override",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": strimziAPIVersion,
+				"kind":       "KafkaMirrorMaker2",
+				"metadata":   map[string]any{"name": "future-mirror", "namespace": olm.OperatorNamespace},
+				"spec":       map[string]any{"image": "quay.io/example/connect:latest"},
+			}},
+			field: "spec.image",
+			note:  "the committed CSV pins",
+		},
+		{
+			name: "a MirrorMaker 2 client rack init image override",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": strimziAPIVersion,
+				"kind":       "KafkaMirrorMaker2",
+				"metadata":   map[string]any{"name": "future-rack", "namespace": olm.OperatorNamespace},
+				"spec":       map[string]any{"clientRackInitImage": "quay.io/example/init:latest"},
+			}},
+			field: "spec.clientRackInitImage",
+			note:  "the committed CSV pins",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := refuseRenderedSpecFields([]*unstructured.Unstructured{tc.obj})
+			if err == nil {
+				t.Fatalf("a rendered %s carrying %s was accepted", tc.obj.GetKind(), tc.field)
+			}
+			for _, want := range []string{tc.obj.GetKind(), tc.field, tc.note} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not name %q: %v", want, err)
+				}
+			}
+		})
 	}
 }

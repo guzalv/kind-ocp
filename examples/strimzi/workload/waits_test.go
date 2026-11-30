@@ -138,7 +138,9 @@ func anyMap(m map[string]string) map[string]any {
 // poolFixture builds one KafkaNodePool in wire form with the given
 // generation, observedGeneration, replica count, and pinned settings —
 // the fields the cluster reader reads (the pool's status carries no
-// conditions at all on the real operator).
+// conditions at all on the real operator, only the progress signals:
+// observedGeneration and the label selector that names the broker
+// pods).
 func poolFixture(t *testing.T, generation, observed, replicas int64, pins poolPins) *unstructured.Unstructured {
 	t.Helper()
 	obj := &unstructured.Unstructured{Object: map[string]any{
@@ -146,7 +148,11 @@ func poolFixture(t *testing.T, generation, observed, replicas int64, pins poolPi
 		"kind":       "KafkaNodePool",
 		"metadata":   map[string]any{"name": nodePoolName, "namespace": "strimzi", "generation": generation},
 		"spec":       poolSpec(replicas, pins),
-		"status":     map[string]any{"observedGeneration": observed, "conditions": []any{}},
+		"status": map[string]any{
+			"observedGeneration": observed,
+			"conditions":         []any{},
+			"labelSelector":      "strimzi.io/pool=" + nodePoolName,
+		},
 	}}
 	return wireForm(t, obj)
 }

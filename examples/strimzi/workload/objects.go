@@ -54,13 +54,6 @@ const (
 // Strimzi's own convention.
 const clusterLabel = "strimzi.io/cluster"
 
-// topicOperatorImageEnv is the env a future entity-operator enabling
-// must pin before this renderer's refusal may lift: Strimzi's
-// EntityTopicOperator falls back to the floating
-// quay.io/strimzi/operator:latest when the operator deployment
-// carries no pin there (PLAN §10).
-const topicOperatorImageEnv = "STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE"
-
 // sourceObjects renders the source cluster's workload: the Kafka CR
 // and its node pool. The node address is the one run-time input —
 // everything else is fixed content.
@@ -88,7 +81,7 @@ func targetObjects() []*unstructured.Unstructured {
 // depends on the operator's own node-address selection (§10) and every
 // target's MirrorMaker 2 dials the address the broker advertises. No
 // entityOperator: the renderer refuses the stanza outright
-// (refuseEntityOperator).
+// (refuseRenderedSpecFields).
 func sourceKafka(host string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": strimziAPIVersion,
@@ -260,31 +253,4 @@ func singleBrokerConfig() map[string]any {
 // name, on the internal listener's port.
 func targetBootstrapService() string {
 	return fmt.Sprintf("%s-kafka-bootstrap.%s.svc:%d", TargetName, olm.OperatorNamespace, internalListenerPort)
-}
-
-// refuseEntityOperator carries §10's pin policy into the renderer: a
-// Kafka CR that carries an entityOperator stanza — any stanza,
-// including an empty one; the field's presence is the enabling — is
-// refused outright, because enabling the topic operator without
-// STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in the operator's own
-// deployment would run Strimzi's floating
-// quay.io/strimzi/operator:latest fallback. The Kafka CRs this
-// example renders carry no entity-operator stanza at all — the
-// refusal is the armor a future enabling must pass: land that env's
-// literal digest pin in the CSV's operator container first, and lift
-// this refusal in the same change.
-func refuseEntityOperator(objs []*unstructured.Unstructured) error {
-	for _, obj := range objs {
-		if obj.GetKind() != "Kafka" {
-			continue
-		}
-		_, found, err := unstructured.NestedMap(obj.Object, "spec", "entityOperator")
-		if err != nil {
-			return fmt.Errorf("reading the %s Kafka CR's entityOperator stanza: %w", obj.GetName(), err)
-		}
-		if found {
-			return fmt.Errorf("the %s Kafka CR enables the entity operator, which this example deploys without: the topic operator would run Strimzi's floating quay.io/strimzi/operator:latest fallback unless %s is pinned in the operator's own deployment — land that env's literal digest pin in the CSV before enabling it (PLAN §10)", obj.GetName(), topicOperatorImageEnv)
-		}
-	}
-	return nil
 }

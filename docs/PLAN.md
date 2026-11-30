@@ -1342,11 +1342,16 @@ Decisions beyond the sources:
     bounded Ready waits for every workload. No `type: route`,
     `type: ingress`, or `type: loadbalancer` listeners and no Route
     objects anywhere. No entity operator: the Kafka CRs deploy no
-    topic/user operator — enabling the topic operator without
-    `STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE` pinned in the CSV would
-    run Strimzi's floating `quay.io/strimzi/operator:latest`
-    fallback (§10), so any future enabling requires first requiring
-    that env's literal digest pin. Hermetic rendering tests.
+    topic/user operator. The pinned CSV carries
+    `STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE` as a literal digest, but
+    that env is not a contract — a future bundle could drop it and
+    the topic operator would then run Strimzi's floating
+    `quay.io/strimzi/operator:latest` fallback (§10) — so any future
+    enabling requires first re-verifying that env's literal digest
+    pin. A reused cluster passes an adoption gate before any workload
+    apply: live Kafka/MM2 objects carrying image overrides or
+    operand stanzas the recipe never renders are refused with the
+    delete-and-recreate remedy (§10). Hermetic rendering tests.
   - [ ] 4. **Readiness gate.** A run-unique topic on cluster 1, a
     bounded set of run-unique messages produced on cluster 1, and a
     consumer on every target cluster reading exactly this run's
@@ -1809,10 +1814,14 @@ every claim was read from the named source, not assumed.
   `STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE` is absent from the operator
   deployment and a Kafka CR enables the topic operator (read from
   Strimzi's source, `EntityTopicOperator.fromCrd`; security round,
-  2026-11-30), so any future change that enables the entity operator
-  must first require that env's literal digest pin from the validated
-  CSV — the increment that renders the Kafka CRs carries that
-  refusal.
+  2026-11-30). The pinned CSV carries that env at a literal digest
+  (`quay.io/strimzi/operator@sha256:55460ee2…`, read from the
+  committed CSV 2026-11-30), so the floating fallback is a risk a
+  future bundle that drops the env would run, not the current
+  state — the env is the CSV's content, not a contract this example
+  controls. Any future change that enables the entity operator must
+  first re-verify that env's literal digest pin in the validated CSV
+  — the workload layer carries that refusal.
 
 ### The workload layer (increment 3)
 
@@ -1927,19 +1936,46 @@ every claim was read from the named source, not assumed.
   after the workload is Ready — the operator's default (600 s) would
   make the gate wait ten minutes for a topic the connector can
   discover in seconds.
-- The entity-operator refusal is local and unconditional: the
-  renderer refuses a Kafka CR carrying any `entityOperator` stanza,
-  because enabling the topic operator without
-  STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in the operator's own
-  deployment would run Strimzi's floating
-  quay.io/strimzi/operator:latest fallback. The rendered CRs carry no
-  stanza, and the refusal's message names the requirement a future
-  enabling must satisfy first — that env's literal digest pin in the
-  CSV's operator container, lifted together with the refusal. The
-  guard reads no CSV at all: it is a policy on the example's own
-  rendered content, and the catalog validator already vets every
-  image-carrying env of the CSV as literal digest references, so no
-  second CSV-reading API exists in the workload layer.
+- The refused-spec-field table is one source of truth for two armor
+  faces (security round, 2026-11-30). Its set was read from the
+  committed CRDs, not memory: the Kafka CRD accepts `spec.kafka.image`
+  and `spec.kafka.brokerRackInitImage` — overrides that take
+  precedence over the version→digest maps the committed CSV pins —
+  beside the optional-operand stanzas `spec.entityOperator`,
+  `spec.cruiseControl`, and `spec.kafkaExporter`; the
+  KafkaMirrorMaker2 CRD accepts `spec.image` and
+  `spec.clientRackInitImage`; the KafkaNodePool CRD carries no image
+  field at all, and the container templates carry only env,
+  securityContext, and volumeMounts, so no image can arrive through a
+  template. The render face refuses any of these paths on the
+  example's own rendered objects — the entity-operator entry carries
+  the policy note that the pinned CSV pins
+  `STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE` at a literal digest today
+  (`quay.io/strimzi/operator@sha256:55460ee2…`) while that env is
+  not a contract this example controls, so a future enabling must
+  first re-verify the env's literal digest pin in the CSV. The
+  adoption face reads the live Kafka/MM2 objects a run is about to
+  apply onto and refuses any of the same paths found there, with the
+  delete-and-recreate remedy, before the first apply: a server-side
+  apply owns exactly the fields its render carries, so a field
+  another manager left on the live object survives the apply
+  untouched — the finding's exact shape, a retained image override or
+  operand stanza reporting Ready beside an image or pod the committed
+  catalog never vouched for. Reading the live object is exactly
+  reading the effective object here: the render carries none of the
+  refused paths and no revision of this example ever rendered them,
+  so no live occurrence is a field this run's apply would remove — a
+  merged dry-run read could not forgive one, and reading live keeps
+  the hardened client's apply path single. The KafkaNodePool is read
+  by no gate: its CRD carries no image field, so its benign foreign
+  fields — an independently managed resource limit, valid per the
+  CRD's integer-or-string quantities, observed live as the JSON
+  number `1` beside the recipe's string requests — are preserved and
+  never read. The guard reads no CSV at all: it is a policy on the
+  example's own rendered and adopted content, and the catalog
+  validator already vets every image-carrying env of the CSV as
+  literal digest references, so no second CSV-reading API exists in
+  the workload layer.
 - Hermetic rendering tests pin the contract without a cluster: the
   source's cross-cluster listener (PLAINTEXT nodeport, the advertised
   node address, the pinned NodePorts, single-broker config), the
@@ -1947,7 +1983,8 @@ every claim was read from the named source, not assumed.
   single-replication shape, version pin, and per-target offset-syncs
   location, the exposure invariants
   (every listener internal or nodeport; no object kind but Kafka,
-  KafkaNodePool, KafkaMirrorMaker2), and the entity-operator refusal.
+  KafkaNodePool, KafkaMirrorMaker2), and the refused-spec-field
+  table's render-side armor.
   The tests decode rendered objects through apimachinery's
   JSON — the dynamic client's own decode, where integral numbers
   arrive as int64 — so number assertions read the shape the waits
@@ -1969,9 +2006,13 @@ every claim was read from the named source, not assumed.
   rendered; and the live pool drifted from the render after the
   apply, which must still hold for this run's settings. The settings
   source itself is tested at the parse: the heap flags and requests
-  read out of the rendered pool object, and a non-string value there
-  — the renderer's own bug — fails the deploy loudly before any
-  wait.
+  read out of the rendered pool object, a non-string request — the
+  renderer's own bug — fails the deploy loudly before any wait, and
+  a non-string heap is skipped where the request fails loudly
+  because the CRDs differ: jvmOptions -Xms/-Xmx are plain type:
+  string fields the API server rejects at apply time, while requests
+  are x-kubernetes-int-or-string, which is why their parse must fail
+  loudly.
 - Live proof 2026-11-30 (arm64, the Apple-Silicon gate, on the
   converged default prefix): the first run deployed the source Kafka
   Ready in ~33 s, the target Kafka in ~34 s, and MirrorMaker 2 in
@@ -2128,3 +2169,62 @@ every claim was read from the named source, not assumed.
   No-op re-runs before and after the probes exited 0 (14.0 s and
   6.3 s) with every pod byte-identical — the foreign limit stays on
   cluster 2's pool, accepted by every later run.
+- Security round 2026-11-30: the review found the workload layer's
+  pin and topology checks inspecting only the render while the
+  applies preserve fields other managers own — the Kafka and MM2
+  CRDs accept explicit image overrides that take precedence over the
+  catalog's version→digest maps, so a reused cluster carrying a
+  retained override would report Ready beside an unreviewed image,
+  and the render-only entity-operator check missed a retained stanza
+  entirely. The remedy is the refused-spec-field table above: one
+  table, read from the committed CRDs (the KafkaNodePool CRD carries
+  no image field at all, and the container templates carry only env,
+  securityContext, and volumeMounts, so no image can arrive through a
+  template), serving the render-side armor and the live-read
+  adoption gate. Reading the live object rather than a merged dry-run
+  apply was a deliberate choice: the render carries none of the
+  refused paths and no revision of this example ever rendered them,
+  so no live occurrence is a field this run's apply would remove —
+  the live object's refused fields are exactly the effective
+  object's — and the hardened client keeps a single apply path. The
+  same round corrected the entity-operator texts (the finding's
+  second half): the committed CSV pins
+  STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at the literal digest
+  quay.io/strimzi/operator@sha256:55460ee2…, and both live operator
+  Deployments carry it (read live 2026-11-30) — the floating
+  operator:latest fallback is now recorded as the risk a future
+  bundle that drops the env would run, not the current state — and
+  the example README gained the PLAINTEXT trust boundary: the
+  listeners are for synthetic data on a trusted, disposable Docker
+  host and network, and a kind prefix is not a network isolation
+  boundary even though Docker publishes only the API-server ports.
+  Hermetic proof: the fake-apiserver drives (the olm harness's shape,
+  scoped to the workload surface) pin the happy path's call order —
+  the gate reads the live Kafka and MirrorMaker 2 before the first
+  apply, the pool is read by no gate — the benign foreign integer
+  pool limit preserved through a converging run, and the refusals:
+  a retained broker image override and a retained rack init image on
+  the source, a retained Connect image override on the MirrorMaker 2
+  whose refusal lands before the target Kafka's apply, retained
+  operand stanzas, and the retained empty entityOperator stanza —
+  every refusal applying nothing at all.
+  Live proof on the same converged arm64 prefix: the gated binary's
+  no-op re-run exited 0 in 9.9 s with every resourceVersion unchanged
+  and the foreign integer limit still on cluster 2's pool; an image
+  override (quay.io/example/kafka:9.9.9-unreviewed) staged on the
+  live source Kafka under a foreign field manager was refused before
+  any workload apply — exit 1 naming spec.kafka.image, the precedence
+  it takes, and the delete-and-recreate remedy, with this example's
+  field manager's managedFields time unchanged and the Kafka CR's
+  resourceVersion untouched — and removing the field let the next run
+  converge with the Kafka wait holding ~4 m27 s through the broker's
+  roll off the broken image and releasing only when the broker ran
+  the rendered settings Ready (exit 0, 4 m33 s wall). An empty
+  entityOperator stanza staged on cluster 2's target Kafka under a
+  foreign field manager was refused the same way, nothing applied —
+  and the operator was observed to deploy no operand for an empty
+  stanza, so that refusal is exactly the adoption boundary: the
+  stanza is a foreign field on the effective object, and a future
+  fill of it would deploy unreviewed operands. After its removal the
+  final no-op re-run exited 0 in 6.4 s; the MM2 worker's restart
+  count stayed 13 through every probe.

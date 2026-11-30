@@ -23,7 +23,12 @@
 // Deployment rolled out, then deploys the workloads: the source Kafka
 // on cluster 1 and, on every cluster 2..N, a target Kafka plus one
 // MirrorMaker 2 replicating from it over the shared kind network, each
-// with a bounded Ready wait. The run then prints what is running and
+// with a bounded Ready wait. A reused cluster passes an adoption gate
+// before any workload apply: a live Kafka or MirrorMaker 2 carrying
+// an image override or an operand stanza the recipe never renders — a
+// field another manager owns, which the apply would keep — is refused
+// with the delete-and-recreate remedy rather than reported as
+// converged. The run then prints what is running and
 // the cleanup command. The cross-cluster readiness proof — a topic
 // produced on cluster 1, replicated, consumable from cluster 2 — is
 // the recipe's proof layer.
