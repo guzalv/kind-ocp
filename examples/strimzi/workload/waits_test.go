@@ -105,6 +105,158 @@ func node(name string, labels map[string]string, addresses ...corev1.NodeAddress
 	}
 }
 
+// poolFixture builds one KafkaNodePool in wire form with the given
+// generation, observedGeneration, and replica count — the fields the
+// cluster reader reads (the pool's status carries no conditions at
+// all on the real operator).
+func poolFixture(t *testing.T, generation, observed, replicas int64) *unstructured.Unstructured {
+	t.Helper()
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kafka.strimzi.io/v1",
+		"kind":       "KafkaNodePool",
+		"metadata":   map[string]any{"name": nodePoolName, "namespace": "strimzi", "generation": generation},
+		"spec":       map[string]any{"replicas": replicas},
+		"status":     map[string]any{"observedGeneration": observed, "conditions": []any{}},
+	}}
+	return wireForm(t, obj)
+}
+
+// podSetFixture builds one StrimziPodSet in wire form with the given
+// generation and status counts — the operator's own controller for a
+// pool's broker pods, observed live to report observedGeneration,
+// pods, currentPods (pods at the current revision), and readyPods.
+func podSetFixture(t *testing.T, generation, observed, pods, current, ready int64) *unstructured.Unstructured {
+	t.Helper()
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "core.strimzi.io/v1",
+		"kind":       "StrimziPodSet",
+		"metadata":   map[string]any{"name": "fixture-kafka", "namespace": "strimzi", "generation": generation},
+		"spec":       map[string]any{"pods": []any{}},
+		"status": map[string]any{
+			"observedGeneration": observed,
+			"pods":               pods,
+			"currentPods":        current,
+			"readyPods":          ready,
+		},
+	}}
+	return wireForm(t, obj)
+}
+
+// TestKafkaClusterReadyReadsPoolAndBrokerPods pins the Kafka cluster
+// reader: Ready is satisfied only when the Kafka CR is Ready at its
+// generation, the node pool is observed at its generation, and every
+// broker the pool demands is at the pod set's current revision and
+// ready. The regression the table must hold: a pool-only change never
+// touches the Kafka CR (observed live: the CR stayed generation 1,
+// Ready=True, through a pool heap change), so the old Kafka-only
+// reader accepted it while the broker still ran the old settings —
+// the pool's observedGeneration and the pod set's counts hold the
+// wait instead. An unchanged re-run is a no-op: every object already
+// current, the reader satisfied on the first poll.
+func TestKafkaClusterReadyReadsPoolAndBrokerPods(t *testing.T) {
+	ready := func() map[string]any { return map[string]any{"type": "Ready", "status": "True"} }
+	for _, tc := range []struct {
+		name   string
+		kafka  func(t *testing.T) *unstructured.Unstructured
+		pool   func(t *testing.T) *unstructured.Unstructured
+		podSet func(t *testing.T) *unstructured.Unstructured
+		ready  bool
+		why    string
+	}{
+		{
+			name:   "everything current — an unchanged re-run after a Kafka spec change converged",
+			kafka:  func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 2, 2, ready()) },
+			pool:   func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1) },
+			podSet: func(t *testing.T) *unstructured.Unstructured { return podSetFixture(t, 1, 1, 1, 1, 1) },
+			ready:  true,
+		},
+		{
+			name:  "pool change the operator has not observed — the Kafka CR's stale Ready must not satisfy the wait",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 2, 1, 1) },
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 1, 1, 1, 1, 1)
+			},
+			why: "waiting for the node pool's generation 2 to be observed",
+		},
+		{
+			name:  "pool observed, broker still on the old settings — currentPods behind",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 2, 2, 1) },
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 2, 2, 1, 0, 1)
+			},
+			why: "waiting for every broker pod at the pod set's current revision (0 of 1)",
+		},
+		{
+			name:  "broker rolled but not Ready yet",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 2, 2, 1) },
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 2, 2, 1, 1, 0)
+			},
+			why: "waiting for every broker pod Ready (0 of 1)",
+		},
+		{
+			name:  "pod set generation the operator has not reconciled",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 2, 2, 1) },
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 2, 1, 1, 1, 1)
+			},
+			why: "waiting for the broker pod set's generation 2 to be observed",
+		},
+		{
+			name:  "broker pod gone — the pod set manages fewer pods than the pool demands",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1) },
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 1, 1, 0, 0, 0)
+			},
+			why: "waiting for the broker pod set to manage 1 pods (manages 0)",
+		},
+		{
+			name:  "Kafka spec change — the CR's own stale Ready",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 2, 1, ready()) },
+			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 1) },
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 1, 1, 1, 1, 1)
+			},
+			why: "waiting for generation 2 to be observed",
+		},
+		{
+			name:  "pool carries no replicas — the broker count to wait for is unknown",
+			kafka: func(t *testing.T) *unstructured.Unstructured { return readyResource(t, 1, 1, ready()) },
+			pool:  func(t *testing.T) *unstructured.Unstructured { return poolFixture(t, 1, 1, 0) },
+			podSet: func(t *testing.T) *unstructured.Unstructured {
+				return podSetFixture(t, 1, 1, 0, 0, 0)
+			},
+			why: "carries no spec.replicas",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, why := kafkaClusterReady(tc.kafka(t), tc.pool(t), tc.podSet(t))
+			if got != tc.ready {
+				t.Errorf("kafkaClusterReady = %v, want %v (why: %s)", got, tc.ready, why)
+			}
+			if tc.why != "" && !strings.Contains(why, tc.why) {
+				t.Errorf("kafkaClusterReady's why = %q, want it to carry %q", why, tc.why)
+			}
+		})
+	}
+}
+
+// TestPodSetNamePinsTheConvention pins the object path the cluster
+// wait reads: the operator names a pool's pod set `<cluster>-<pool>`,
+// the same naming family as the bootstrap service.
+func TestPodSetNamePinsTheConvention(t *testing.T) {
+	for kafka, want := range map[string]string{SourceName: "source-kafka", TargetName: "target-kafka"} {
+		if got := podSetName(kafka); got != want {
+			t.Errorf("podSetName(%q) = %q, want %q", kafka, got, want)
+		}
+	}
+}
+
 // TestControlPlaneNodeAddressPrefersIPv4OnADualStackNode pins the
 // address the cross-cluster listener advertises: the control-plane
 // node's internal IPv4 address on the kind network, with IPv6 as the

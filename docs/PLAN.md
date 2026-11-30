@@ -1851,17 +1851,33 @@ every claim was read from the named source, not assumed.
   `-Xms512m -Xmx512m`.
 - The KafkaNodePool status carries no conditions at all (observed
   live: `conditions: []`, with replicas, nodeIds, clusterId,
-  observedGeneration, labelSelector), so the workload's Ready waits
-  are on the Kafka CR — whose Ready condition covers its pools'
-  reconciliation, the operator reporting one cluster — and on the
-  KafkaMirrorMaker2 CR. Both waits carry a generation guard
-  (`status.observedGeneration` at `metadata.generation`, the rollout
-  wait's discipline) so a stale Ready=True from a previous generation
-  — a re-run that just changed the spec — never satisfies the wait.
-  Single broker + ephemeral storage produce Warning conditions beside
-  Ready (Strimzi's own notice that a restart loses messages) —
-  expected for a disposable demo, and the readiness signal is Ready,
-  not Warnings.
+  observedGeneration, labelSelector), and a pool-only change never
+  touches the Kafka CR: a live heap change on cluster 2's pool left
+  the target Kafka CR at generation 1, `Ready=True`, throughout the
+  roll — the Kafka CR's Ready alone cannot gate a pool change. The
+  1.x operator runs a pool's brokers through a StrimziPodSet
+  (`core.strimzi.io/v1`, named `<cluster>-<pool>`, owned by the
+  pool), whose status carries the missing evidence:
+  `observedGeneration`, `pods`, `currentPods` ("pods … that have the
+  current revision", per the CRD), and `readyPods`. The Kafka wait
+  therefore observes three objects per poll, read in write order —
+  the Kafka CR Ready at its generation (the existing reader, its
+  generation guard intact), the pool's `observedGeneration` at its
+  `metadata.generation`, then the pod set's `observedGeneration` at
+  its generation with `currentPods` and `readyPods` both at the
+  pool's `spec.replicas` — a pool's observedGeneration is the
+  generation the operator last reconciled, its resource writes
+  preceding that status, so the poll order (Kafka CR, pool, pod set)
+  cannot observe the pool's generation without the pod set that
+  generation renders. The live trace of the heap change pins each
+  hold: `currentPods=0` while the old broker kept serving
+  (`readyPods=1`), the pod recreated with the new heap and
+  `readyPods=0` for ~18 s, then all counts current — the Kafka CR
+  stayed `Ready=True` the whole time. The MirrorMaker 2 wait stays on
+  its CR alone: it owns no pools. Single broker + ephemeral storage
+  produce Warning conditions beside Ready (Strimzi's own notice that
+  a restart loses messages) — expected for a disposable demo, and the
+  readiness signal is Ready, not Warnings.
 - MirrorMaker 2's Connect version is the pins package's Kafka
   version, resolved through the CSV's pinned
   STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES map (observed live: the MM2 pod
@@ -1873,33 +1889,48 @@ every claim was read from the named source, not assumed.
   4.2.1, 4.2.2, 4.3.0, 4.3.1, 4.3.2.") and no pod created. Its internal topics live on its own
   single-broker target at replication factor 1 (the Connect worker's
   three storage topics through `spec.target.config`, the mirrored
-  topics and offset-syncs topic through the source connector's
-  config), and the source connector's topic refresh is 10 s because
-  the readiness gate's run-unique topic is created after the workload
-  is Ready — the operator's default (600 s) would make the gate wait
-  ten minutes for a topic the connector can discover in seconds.
-- The entity-operator refusal is carried as specified: the renderer
-  refuses a Kafka CR with an `entityOperator` stanza unless the
-  validated CSV pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE — the
-  shared validator now exposes the CSV's image envs as
-  `Validated.ImageEnvs` (every recognized image env's committed
-  literal, already vetted as digest references), so presence in that
-  map is a pin. The committed CSV carries the pin (the guard's pass
-  side is pinned by test), the rendered CRs carry no stanza, and the
-  refusal's edge is exactly a future CSV that drops the pin — or a
-  future CR that enables the stanza without first landing the pin
-  requirement.
+  topics and the offset-syncs topic through the source connector's
+  config), with the offset-syncs topic pinned to
+  `offset-syncs.topic.location: target`: Kafka's default writes it on
+  the source cluster named for the target alias
+  (`mm2-offset-syncs.target.internal`, observed live on cluster 1),
+  which every target's connector would share at N>2 even though
+  their target offsets are independent — on its own target each
+  connector keeps its own. The source connector's topic refresh is
+  10 s because the readiness gate's run-unique topic is created
+  after the workload is Ready — the operator's default (600 s) would
+  make the gate wait ten minutes for a topic the connector can
+  discover in seconds.
+- The entity-operator refusal is local and unconditional: the
+  renderer refuses a Kafka CR carrying any `entityOperator` stanza,
+  because enabling the topic operator without
+  STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in the operator's own
+  deployment would run Strimzi's floating
+  quay.io/strimzi/operator:latest fallback. The rendered CRs carry no
+  stanza, and the refusal's message names the requirement a future
+  enabling must satisfy first — that env's literal digest pin in the
+  CSV's operator container, lifted together with the refusal. The
+  guard reads no CSV at all: it is a policy on the example's own
+  rendered content, and the catalog validator already vets every
+  image-carrying env of the CSV as literal digest references, so no
+  second CSV-reading API exists in the workload layer.
 - Hermetic rendering tests pin the contract without a cluster: the
   source's cross-cluster listener (PLAINTEXT nodeport, the advertised
   node address, the pinned NodePorts, single-broker config), the
   target's internal-only listener, the kind-scale pools, MM2's
-  single-replication shape and version pin, the exposure invariants
+  single-replication shape, version pin, and per-target offset-syncs
+  location, the exposure invariants
   (every listener internal or nodeport; no object kind but Kafka,
-  KafkaNodePool, KafkaMirrorMaker2), and the entity-operator refusal
-  matrix. The tests decode rendered objects through apimachinery's
+  KafkaNodePool, KafkaMirrorMaker2), and the entity-operator refusal.
+  The tests decode rendered objects through apimachinery's
   JSON — the dynamic client's own decode, where integral numbers
   arrive as int64 — so number assertions read the shape the waits
-  observe. The readiness reader is table-tested directly.
+  observe. The readiness readers are table-tested directly: the CR
+  reader for the generation guard and NotReady reasons, and the
+  cluster reader for the pool-aware regression — a pool change the
+  operator has not observed, a broker still on the old settings, a
+  rolled-but-not-ready broker, a missing broker, and the unchanged
+  re-run that must stay a no-op.
 - Live proof 2026-11-30 (arm64, the Apple-Silicon gate, on the
   converged default prefix): the first run deployed the source Kafka
   Ready in ~33 s, the target Kafka in ~34 s, and MirrorMaker 2 in
@@ -1919,3 +1950,35 @@ every claim was read from the named source, not assumed.
   (only kind's own apiserver port is published to the host), no
   entity-operator pod exists, and the Route API is absent from both
   clusters outright.
+- Review round 2026-11-30, live on the same converged prefix: a
+  pool-only heap divergence (516m against the rendered 512m) on
+  cluster 2, plus the broker-config change below, rolled both
+  brokers; the three-object Kafka wait held each roll (the source
+  Ready 36 s past its apply, the target 24 s) and the target broker
+  came up running the rendered `-Xms512m -Xmx512m` — the exact
+  scenario the old Kafka-only reader accepted on stale Ready=True.
+  The roll exposed why topic auto-creation had to go: with it on, the
+  wiped target's MM2 internal topics were auto-recreated with the
+  broker default (`cleanup.policy=delete`, 1 partition) before
+  Connect's TopicAdmin could create them, and every later worker boot
+  refused (ConfigException on the offsets topic's cleanup policy,
+  surfaced behind a misleading Jetty "Shared scheduler not started"
+  stack — a permanent CrashLoopBackOff; deleting the miscreated
+  topics and restarting the pod recovered it, observed live). With
+  `auto.create.topics.enable: false` rendered, the same roll
+  liveness-killed the worker (its /health blocks on the dead broker)
+  and it self-healed: the fresh boot found the topics missing,
+  Connect created them compact (observed: 25/5/1 partitions,
+  `cleanup.policy=compact`), and MM2 reported Ready 95 s after its
+  apply. The per-target offset-syncs topic landed on cluster 2 as
+  `mm2-offset-syncs.source.internal` (compact, replication factor 1)
+  with cluster 1 carrying no offset-syncs topic at all. The data path
+  re-proven after the rolls: a topic created explicitly on cluster 1
+  (auto-creation is off now), five messages produced through the
+  internal listener, all five consumed from cluster 2's own Kafka
+  under `source.<topic>`, consumer exit 0. The convergence re-run
+  after that: exit 0, the MM2 wait satisfied in 5 ms, every pod
+  byte-identical (same UIDs, start times, restart counts). Increment
+  4's gate must create its run-unique topic explicitly — with
+  auto-creation off, a producer alone cannot bring a topic into
+  being.

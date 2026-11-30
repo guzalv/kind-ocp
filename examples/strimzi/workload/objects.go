@@ -6,7 +6,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
 )
@@ -55,11 +54,11 @@ const (
 // Strimzi's own convention.
 const clusterLabel = "strimzi.io/cluster"
 
-// topicOperatorImageEnv is the env whose literal digest pin the CSV
-// must carry before a Kafka CR this example renders may enable the
-// entity operator: Strimzi's EntityTopicOperator falls back to the
-// floating quay.io/strimzi/operator:latest when the operator
-// deployment carries no pin there (PLAN §10).
+// topicOperatorImageEnv is the env a future entity-operator enabling
+// must pin before this renderer's refusal may lift: Strimzi's
+// EntityTopicOperator falls back to the floating
+// quay.io/strimzi/operator:latest when the operator deployment
+// carries no pin there (PLAN §10).
 const topicOperatorImageEnv = "STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE"
 
 // sourceObjects renders the source cluster's workload: the Kafka CR
@@ -88,8 +87,8 @@ func targetObjects() []*unstructured.Unstructured {
 // network, with the NodePorts pinned — so broker advertisement never
 // depends on the operator's own node-address selection (§10) and every
 // target's MirrorMaker 2 dials the address the broker advertises. No
-// entityOperator: the renderer refuses one unless the CSV pins the
-// topic-operator image (refuseEntityOperator).
+// entityOperator: the renderer refuses the stanza outright
+// (refuseEntityOperator).
 func sourceKafka(host string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": strimziAPIVersion,
@@ -183,7 +182,12 @@ func nodePool(cluster string) *unstructured.Unstructured {
 // connector's topic refresh is short because the readiness proof's
 // run-unique topic is created after the workload is Ready: the
 // operator's default (600 s) would make the proof wait ten minutes
-// for a topic the connector can discover in seconds.
+// for a topic the connector can discover in seconds. The offset-syncs
+// topic is pinned to the target: Kafka's default writes it on the
+// source cluster named for the target alias, so at N>2 every target's
+// connector would share one mapping topic on cluster 1 even though
+// their target offsets are independent; on its own target each
+// connector keeps its own.
 func mirrorMaker2(sourceBootstrap string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": strimziAPIVersion,
@@ -219,6 +223,7 @@ func mirrorMaker2(sourceBootstrap string) *unstructured.Unstructured {
 					"config": map[string]any{
 						"replication.factor":                    1,
 						"offset-syncs.topic.replication.factor": 1,
+						"offset-syncs.topic.location":           "target",
 						"refresh.topics.interval.seconds":       10,
 					},
 				},
@@ -230,7 +235,15 @@ func mirrorMaker2(sourceBootstrap string) *unstructured.Unstructured {
 // singleBrokerConfig is the broker config every cluster of this
 // example runs: a single-broker cluster cannot satisfy Kafka's
 // defaults (replication factor 3), so every replicated thing is
-// pinned to one.
+// pinned to one. Topic auto-creation is off because the broker's
+// auto-created default — cleanup.policy=delete — is exactly the
+// shape Kafka Connect refuses to boot against: an ephemeral-storage
+// broker restart wipes the MM2 internal topics, and a running
+// worker's client would auto-recreate them with the broker default
+// before Connect's own TopicAdmin can create them compact, bricking
+// every later boot (observed live). With auto-creation off the
+// topics are simply missing after a wipe, and the worker's next boot
+// creates them correctly.
 func singleBrokerConfig() map[string]any {
 	return map[string]any{
 		"offsets.topic.replication.factor":         1,
@@ -238,6 +251,7 @@ func singleBrokerConfig() map[string]any {
 		"transaction.state.log.min.isr":            1,
 		"default.replication.factor":               1,
 		"min.insync.replicas":                      1,
+		"auto.create.topics.enable":                false,
 	}
 }
 
@@ -249,15 +263,16 @@ func targetBootstrapService() string {
 }
 
 // refuseEntityOperator carries §10's pin policy into the renderer: a
-// Kafka CR that enables the entity operator is refused unless the
-// validated CSV pins the topic-operator image env, because Strimzi's
-// EntityTopicOperator falls back to the floating
-// quay.io/strimzi/operator:latest when the operator deployment
-// carries no pin there. The Kafka CRs this example renders carry no
-// entity-operator stanza at all — the refusal is the armor a future
-// enabling must pass: land the env's literal digest pin in the CSV
-// first, or the render fails before the cluster is touched.
-func refuseEntityOperator(objs []*unstructured.Unstructured, csv catalog.Validated) error {
+// Kafka CR that enables the entity operator is refused outright,
+// because enabling the topic operator without
+// STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in the operator's own
+// deployment would run Strimzi's floating
+// quay.io/strimzi/operator:latest fallback. The Kafka CRs this
+// example renders carry no entity-operator stanza at all — the
+// refusal is the armor a future enabling must pass: land that env's
+// literal digest pin in the CSV's operator container first, and lift
+// this refusal in the same change.
+func refuseEntityOperator(objs []*unstructured.Unstructured) error {
 	for _, obj := range objs {
 		if obj.GetKind() != "Kafka" {
 			continue
@@ -269,9 +284,7 @@ func refuseEntityOperator(objs []*unstructured.Unstructured, csv catalog.Validat
 		if !found || len(stanza) == 0 {
 			continue
 		}
-		if _, pinned := csv.ImageEnvs[topicOperatorImageEnv]; !pinned {
-			return fmt.Errorf("the %s Kafka CR enables the entity operator, but the committed CSV pins no %s — the topic operator would run Strimzi's floating quay.io/strimzi/operator:latest fallback; require that env's literal digest pin in the CSV before enabling it (PLAN §10)", obj.GetName(), topicOperatorImageEnv)
-		}
+		return fmt.Errorf("the %s Kafka CR enables the entity operator, which this example deploys without: the topic operator would run Strimzi's floating quay.io/strimzi/operator:latest fallback unless %s is pinned in the operator's own deployment — land that env's literal digest pin in the CSV before enabling it (PLAN §10)", obj.GetName(), topicOperatorImageEnv)
 	}
 	return nil
 }

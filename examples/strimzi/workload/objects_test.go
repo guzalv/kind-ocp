@@ -9,7 +9,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
 )
@@ -20,7 +19,7 @@ import (
 // kind-scale node pools, MirrorMaker 2's single-replication shape, the
 // exposure invariants (no route, ingress, or loadbalancer listener and
 // no Route objects anywhere — the Route API is absent by design), and
-// §10's entity-operator pin refusal. No cluster is touched.
+// §10's entity-operator refusal. No cluster is touched.
 
 // wireForm re-reads one rendered object through its JSON wire form,
 // decoded the way the dynamic client decodes the bytes the API server
@@ -91,8 +90,8 @@ func renderedListeners(t *testing.T, kafka *unstructured.Unstructured) []listene
 // address with pinned NodePorts — the address every target's
 // MirrorMaker 2 dials, so broker advertisement never depends on the
 // operator's own node-address selection (§10). The single-broker
-// config pins every replication factor to one, and no entity-operator
-// stanza is rendered.
+// config pins every replication factor to one and topic
+// auto-creation off, and no entity-operator stanza is rendered.
 func TestSourceKafkaPinsTheCrossClusterListener(t *testing.T) {
 	kafka, _ := sourceFixture(t)
 	if kafka.GetKind() != "Kafka" || kafka.GetName() != SourceName || kafka.GetNamespace() != olm.OperatorNamespace {
@@ -155,6 +154,10 @@ func TestSourceKafkaPinsTheCrossClusterListener(t *testing.T) {
 			t.Errorf("the source's %s = %v, want 1 (a single-broker cluster cannot satisfy Kafka's defaults)", key, config[key])
 		}
 	}
+	autoCreate, found, _ := unstructured.NestedBool(kafka.Object, "spec", "kafka", "config", "auto.create.topics.enable")
+	if !found || autoCreate {
+		t.Error("the source's auto.create.topics.enable is not pinned false — an auto-created topic carries the broker's cleanup.policy=delete, which Kafka Connect refuses to boot its internal topics against")
+	}
 	if _, found, _ := unstructured.NestedMap(kafka.Object, "spec", "entityOperator"); found {
 		t.Error("the source Kafka carries an entityOperator stanza — the example deploys no entity operator (§10)")
 	}
@@ -202,7 +205,10 @@ func TestNodePoolsRunKindScaleKRaftNodes(t *testing.T) {
 
 // TestTargetKafkaIsInternalOnly pins the target's shape: the source's
 // Kafka with exactly one listener, internal and PLAINTEXT — nothing
-// outside its own cluster dials it, so nothing of it is published.
+// outside its own cluster dials it, so nothing of it is published —
+// and the shared single-broker config, whose disabled topic
+// auto-creation is what keeps a wiped target recoverable for
+// MirrorMaker 2's internal topics.
 func TestTargetKafkaIsInternalOnly(t *testing.T) {
 	kafka, _ := targetFixture(t)
 	if kafka.GetName() != TargetName {
@@ -215,6 +221,10 @@ func TestTargetKafkaIsInternalOnly(t *testing.T) {
 	if listeners[0]["type"] != "internal" || listeners[0]["tls"] != false {
 		t.Errorf("the target's only listener = %v, want an internal PLAINTEXT listener", listeners[0])
 	}
+	autoCreate, found, _ := unstructured.NestedBool(kafka.Object, "spec", "kafka", "config", "auto.create.topics.enable")
+	if !found || autoCreate {
+		t.Error("the target's auto.create.topics.enable is not pinned false — an auto-created topic carries the broker's cleanup.policy=delete, which Kafka Connect refuses to boot its internal topics against")
+	}
 	if _, found, _ := unstructured.NestedMap(kafka.Object, "spec", "entityOperator"); found {
 		t.Error("the target Kafka carries an entityOperator stanza — the example deploys no entity operator (§10)")
 	}
@@ -225,7 +235,9 @@ func TestTargetKafkaIsInternalOnly(t *testing.T) {
 // topics on its own target cluster at single replication (one broker),
 // and its source connector reading the source's cross-cluster
 // bootstrap endpoint with the short topic refresh the readiness proof
-// needs (the run-unique topic is created after the workload is Ready).
+// needs (the run-unique topic is created after the workload is Ready)
+// and the offset-syncs topic pinned to its own target — never shared
+// on the source at N>2.
 func TestMirrorMaker2ReplicatesFromTheSource(t *testing.T) {
 	const endpoint = "172.18.0.2:32100"
 	mirror := wireForm(t, mirrorMaker2(endpoint))
@@ -266,6 +278,9 @@ func TestMirrorMaker2ReplicatesFromTheSource(t *testing.T) {
 			t.Errorf("MirrorMaker 2's sourceConnector %s = %d, want %d", key, value, want)
 		}
 	}
+	if location, _, _ := unstructured.NestedString(mirrors[0].(map[string]any), "sourceConnector", "config", "offset-syncs.topic.location"); location != "target" {
+		t.Errorf("MirrorMaker 2's sourceConnector offset-syncs.topic.location = %q, want \"target\" — each target's connector keeps its offset-syncs topic on its own target, never one shared mapping topic on the source (N>2)", location)
+	}
 	if tasks, _, _ := unstructured.NestedInt64(mirrors[0].(map[string]any), "sourceConnector", "tasksMax"); tasks != 1 {
 		t.Errorf("MirrorMaker 2's sourceConnector tasksMax = %d, want 1", tasks)
 	}
@@ -301,67 +316,40 @@ func TestNoExternalExposureAnywhere(t *testing.T) {
 }
 
 // TestRefuseEntityOperatorCarriesThePinPolicy pins §10's refusal: a
-// Kafka CR that enables the entity operator is refused unless the
-// validated CSV pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE, because
-// Strimzi's EntityTopicOperator falls back to the floating
-// quay.io/strimzi/operator:latest when the operator deployment carries
-// no pin there. The CRs this example renders carry no stanza at all;
-// the committed CSV does pin the env (asserted here as the
-// precondition of the pass side), so the refusal's edge is exactly a
-// future CSV that drops the pin.
+// Kafka CR that enables the entity operator is refused outright,
+// because enabling the topic operator without
+// STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE pinned in the operator's own
+// deployment would run Strimzi's floating quay.io/strimzi/operator:latest
+// fallback. The CRs this example renders carry no stanza at all; a
+// future enabling must land that env's literal digest pin in the CSV
+// and lift this refusal in the same change.
 func TestRefuseEntityOperatorCarriesThePinPolicy(t *testing.T) {
-	assembled, err := catalog.Assemble()
-	if err != nil {
-		t.Fatalf("catalog.Assemble: %v", err)
-	}
-
-	// The rendered CRs carry no stanza and pass against any CSV.
+	// The rendered CRs carry no stanza and pass.
 	for _, objs := range [][]*unstructured.Unstructured{
 		sourceObjects(netip.MustParseAddr("172.18.0.2")),
 		targetObjects(),
 	} {
-		if err := refuseEntityOperator(objs, assembled.CSV); err != nil {
+		if err := refuseEntityOperator(objs); err != nil {
 			t.Fatalf("the rendered Kafka CRs were refused: %v", err)
 		}
 	}
 
 	enabling := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "kafka.strimzi.io/v1",
+		"apiVersion": strimziAPIVersion,
 		"kind":       "Kafka",
 		"metadata":   map[string]any{"name": "future", "namespace": olm.OperatorNamespace},
 		"spec": map[string]any{
-			"kafka": map[string]any{"listeners": []any{map[string]any{"name": "plain", "port": 9092, "type": "internal", "tls": false}}},
-			"entityOperator": map[string]any{
-				"topicOperator": map[string]any{},
-			},
+			"kafka":          map[string]any{"listeners": []any{map[string]any{"name": "plain", "port": 9092, "type": "internal", "tls": false}}},
+			"entityOperator": map[string]any{"topicOperator": map[string]any{}},
 		},
 	}}
-	objs := []*unstructured.Unstructured{enabling}
-
-	// The refusal: no pin in the CSV.
-	unpinned := assembled.CSV
-	envs := map[string]string{}
-	for name, value := range assembled.CSV.ImageEnvs {
-		envs[name] = value
-	}
-	delete(envs, topicOperatorImageEnv)
-	unpinned.ImageEnvs = envs
-	err = refuseEntityOperator(objs, unpinned)
+	err := refuseEntityOperator([]*unstructured.Unstructured{enabling})
 	if err == nil {
-		t.Fatal("an entity-operator Kafka CR against a CSV without the topic-operator pin was accepted")
+		t.Fatal("an entity-operator Kafka CR was accepted — the example deploys no entity operator (§10)")
 	}
 	for _, want := range []string{topicOperatorImageEnv, "operator:latest", "PLAN §10"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not name %q: %v", want, err)
 		}
-	}
-
-	// The pass side: the committed CSV pins the env, and the refusal
-	// is the pin's absence, not the stanza's presence.
-	if _, pinned := assembled.CSV.ImageEnvs[topicOperatorImageEnv]; !pinned {
-		t.Fatalf("the committed CSV pins no %s — this test's pass side, and the guard's future edge, assume it", topicOperatorImageEnv)
-	}
-	if err := refuseEntityOperator(objs, assembled.CSV); err != nil {
-		t.Errorf("an entity-operator Kafka CR against the committed CSV (which pins %s) was refused: %v", topicOperatorImageEnv, err)
 	}
 }

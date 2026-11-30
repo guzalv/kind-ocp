@@ -166,40 +166,6 @@ func TestValidateManifestsAcceptsPinnedManifests(t *testing.T) {
 	}
 }
 
-// TestValidateManifestsExposesTheImageEnvs pins Validated.ImageEnvs:
-// every image-carrying env of the CSV's deployment, mapped to its
-// committed literal (already vetted as digest references), and nothing
-// else — the configuration envs the operator reads indirectly
-// (STRIMZI_NAMESPACE through a fieldRef) or as plain values stay out,
-// so a name's presence in the map is a pin. The workload layer's
-// entity-operator guard reads exactly that.
-func TestValidateManifestsExposesTheImageEnvs(t *testing.T) {
-	validated, err := ValidateManifests(fixtureManifests())
-	if err != nil {
-		t.Fatalf("ValidateManifests: %v", err)
-	}
-	for _, name := range []string{
-		"STRIMZI_KAFKA_IMAGES",
-		"STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES",
-		"STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE",
-	} {
-		if _, ok := validated.ImageEnvs[name]; !ok {
-			t.Errorf("ImageEnvs does not carry %s: %v", name, validated.ImageEnvs)
-		}
-	}
-	for _, name := range []string{
-		"STRIMZI_NAMESPACE",
-		"STRIMZI_FULL_RECONCILIATION_INTERVAL_MS",
-	} {
-		if _, ok := validated.ImageEnvs[name]; ok {
-			t.Errorf("ImageEnvs carries %s — only image-carrying envs belong there", name)
-		}
-	}
-	if value := validated.ImageEnvs["STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE"]; value != "quay.io/strimzi/operator@sha256:"+strings.Repeat("e", 64) {
-		t.Errorf("ImageEnvs[STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE] = %q, want the fixture's literal value", value)
-	}
-}
-
 // TestValidateManifestsRefusesAFloatingReference pins the digest
 // refusal across every field the validator reads: a floating
 // reference in a relatedImage, the deployment image, an init
