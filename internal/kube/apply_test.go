@@ -16,7 +16,6 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
-// appliedCall is one server-side apply the recording client saw.
 type appliedCall struct {
 	gvr  schema.GroupVersionResource
 	ns   string
@@ -25,15 +24,13 @@ type appliedCall struct {
 	opts metav1.ApplyOptions
 }
 
-// createdCall is one create the recording client saw.
 type createdCall struct {
 	gvr  schema.GroupVersionResource
 	name string
 	obj  *unstructured.Unstructured
 }
 
-// recordingDynamic records Apply and Create calls. It implements only
-// what Client.Apply and Client.CreateAbsentCRD use; unimplemented
+// recordingDynamic records Apply and Create calls; unimplemented
 // ResourceInterface methods panic via the nil embedded interface.
 type recordingDynamic struct {
 	dynamic.Interface
@@ -76,10 +73,6 @@ func (r *recordingResource) ApplyStatus(_ context.Context, name string, obj *uns
 	return obj, nil
 }
 
-// testDiscovery serves a small API surface: core namespaces (cluster-
-// scoped), apps deployments (namespaced), rbac cluster roles (cluster-
-// scoped), apiextensions CRDs, and the config.openshift.io placeholder
-// resources.
 func testDiscovery() *fakediscovery.FakeDiscovery {
 	return &fakediscovery.FakeDiscovery{Fake: &k8stesting.Fake{
 		Resources: []*metav1.APIResourceList{
@@ -104,8 +97,6 @@ func testDiscovery() *fakediscovery.FakeDiscovery {
 	}}
 }
 
-// applyClient builds a Client over the recording dynamic client and the
-// test discovery surface.
 func applyClient() (*Client, *recordingDynamic) {
 	dyn := &recordingDynamic{}
 	return &Client{Dynamic: dyn, Discovery: testDiscovery()}, dyn
@@ -164,8 +155,7 @@ metadata:
 			if got.obj != objs[i] {
 				t.Errorf("apply %d sent a different object than the input", i)
 			}
-			// The manager the caller supplies is the one every apply
-			// runs under — there is no default to fall back to.
+			// There is no default field manager to fall back to.
 			if got.opts.FieldManager != LayerFieldManager("some-layer") || !got.opts.Force {
 				t.Errorf("apply %d options = %+v, want field manager %q with force", i, got.opts, LayerFieldManager("some-layer"))
 			}
@@ -364,9 +354,8 @@ metadata:
 `)[0]
 	wantGVR := schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
 
-	// A client with no discovery at all: the create path must not need
-	// it — the CRD resource path is fixed by the API, so a batch of
-	// bootstrap CRDs costs one POST each, not a mapper per object.
+	// A client with no discovery: the create path must not need it —
+	// the CRD resource path is fixed by the API.
 	client := func(dyn *recordingDynamic) *Client {
 		return &Client{Dynamic: dyn}
 	}

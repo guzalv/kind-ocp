@@ -10,9 +10,9 @@ import (
 )
 
 // After the mask, implicitly created directories carry no group or
-// other write access: t.TempDir's 0777 subdirectories are the reason
-// the mask exists, so the test creates one the same way (Mkdir with
-// 0777 and no chmod) and checks the resulting mode.
+// other write access; t.TempDir's 0777 subdirectories are the reason
+// the mask exists, so one is created the same way (Mkdir 0777, no
+// chmod).
 func TestMaskAmbientWriteBitsMasksImplicitModes(t *testing.T) {
 	maskAmbientWriteBits()
 	dir := t.TempDir()
@@ -35,7 +35,7 @@ func TestMaskAmbientWriteBitsPreservesStricterMasks(t *testing.T) {
 	defer syscall.Umask(prev)
 	maskAmbientWriteBits()
 	// Reading the umask requires setting one; set it to the value it
-	// must already hold, so the read leaves nothing behind.
+	// must already hold.
 	if cur := syscall.Umask(0o077); cur != 0o077 {
 		t.Errorf("umask = %04o, want the stricter 0077 preserved", cur)
 	}

@@ -14,41 +14,23 @@ import (
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 )
 
-// maxManifestBytes caps how much of a manifest response is read. The
-// pinned manifests are a few hundred kilobytes; anything tens of
-// megabytes is a misresolved URL, not a manifest.
+// maxManifestBytes caps a manifest response: pinned manifests are a
+// few hundred kilobytes; anything tens of megabytes is a misresolved
+// URL, not a manifest.
 const maxManifestBytes = 64 << 20
 
 // maxRedirects bounds the redirect chain of one manifest fetch.
-// Go's default policy allows the same ten; naming the bound keeps it a
-// decision of this package rather than an accident of the zero value.
 const maxRedirects = 10
 
 // FetchManifest GETs one manifest file from rawURL and returns its
-// bytes, undecoded — callers that verify a digest or cache the file
-// need the exact bytes that were fetched; pair it with DecodeManifests
-// to get objects.
-//
-// The URL must be absolute https, and so must every URL the fetch is
-// redirected to: kind-ocp's manifests are pinned upstream artifacts
-// fetched over TLS, and this is the one place a configured value
-// becomes a network request, so a non-TLS or relative URL is refused
-// rather than silently honored, and a redirect to a non-https URL is
-// refused before that request is issued. What comes back here ends up
-// applied with cluster-admin credentials, so no hop may downgrade the
-// transport to unauthenticated plain text. Redirects to other https
-// hosts are allowed — GitHub serves its release assets from
-// release-assets.githubusercontent.com — and the chain is bounded by
-// maxRedirects.
-//
-// The fetcher owns the http.Client it uses, so the redirect policy
-// above is not a caller decision: no caller can re-scope or weaken it
-// by handing in a client of its own. Callers inject only what the
-// fetch itself needs — the transport (nil means http.DefaultTransport;
-// tests replay canned responses through a fake one, keeping them
-// network-free) and the timeout bounding the whole fetch, redirects
-// and body read included. The timeout must be positive: a zero timeout
-// would silently make the fetch unbounded.
+// bytes, undecoded (digest verification and caching need the exact
+// bytes). The URL — and every URL the fetch is redirected to — must
+// be absolute https: what comes back is applied with cluster-admin
+// credentials, so no hop may downgrade the transport to plain text.
+// Redirects to other https hosts are allowed (GitHub serves release
+// assets from release-assets.githubusercontent.com). The fetcher owns
+// the http.Client, so the redirect policy is not a caller decision;
+// the timeout bounds the whole fetch and must be positive.
 func FetchManifest(ctx context.Context, transport http.RoundTripper, timeout time.Duration, rawURL string) ([]byte, error) {
 	if timeout <= 0 {
 		return nil, fmt.Errorf("manifest fetch timeout must be positive, got %s", timeout)
@@ -88,13 +70,9 @@ func FetchManifest(ctx context.Context, transport http.RoundTripper, timeout tim
 	return body, nil
 }
 
-// httpsOnlyRedirect is the redirect policy of the client FetchManifest
-// builds for itself. It refuses a redirect to a non-https URL —
-// net/http calls the policy before issuing the redirected request, so
-// a refused hop never reaches the transport — and bounds the chain at
-// maxRedirects. Because that client never leaves FetchManifest, the
-// policy cannot be composed with, overridden by, or delegated to
-// anything a caller controls.
+// httpsOnlyRedirect is the redirect policy of FetchManifest's client:
+// refuse a non-https hop before the redirected request is issued, and
+// bound the chain at maxRedirects.
 func httpsOnlyRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "https" {
 		return fmt.Errorf("refusing redirect to non-https URL %s", req.URL)
@@ -106,13 +84,9 @@ func httpsOnlyRedirect(req *http.Request, via []*http.Request) error {
 }
 
 // DecodeManifests decodes a multi-document YAML (or JSON) manifest into
-// unstructured objects in document order. Order matters for apply:
-// objects can only be created after the objects they reference (the
-// OLM manifest puts its namespaces before the deployments in them), so
-// the decoded order is the apply order. Empty documents (comment-only
-// or separator-only) are skipped. A document that is not an object,
-// and a stream with no objects at all, are errors: both mean the
-// source is not the manifest the caller pinned.
+// unstructured objects in document order — the apply order, since a
+// manifest's namespaces precede the objects in them. A document that
+// is not an object, and a stream with no objects at all, are errors.
 func DecodeManifests(r io.Reader) ([]*unstructured.Unstructured, error) {
 	dec := utilyaml.NewYAMLOrJSONDecoder(r, 4096)
 	var objs []*unstructured.Unstructured
@@ -135,9 +109,8 @@ func DecodeManifests(r io.Reader) ([]*unstructured.Unstructured, error) {
 	return objs, nil
 }
 
-// bodyExcerpt renders a short, single-line excerpt of a non-200 response
-// body. The common failure is a 404 from a bad release version, and the
-// excerpt names the mistake without dumping an HTML page at the user.
+// bodyExcerpt renders a short, single-line excerpt of a non-200 body
+// (the common failure is a 404 from a bad release version).
 func bodyExcerpt(r io.Reader) string {
 	b, err := io.ReadAll(io.LimitReader(r, 256))
 	if err != nil || len(b) == 0 {

@@ -37,9 +37,7 @@ func TestLayerName(t *testing.T) {
 
 // The apply configuration is a partial Node carrying only the name and
 // the label, so the server-side apply claims exactly that
-// metadata.labels key and cannot disturb anything else on the node.
-// Its marshalled form is the apply request body, so pinning the JSON
-// pins what goes on the wire.
+// metadata.labels key. Its marshalled form is the apply request body.
 func TestMasterLabelApply(t *testing.T) {
 	cfg := masterLabelApply("kind-ocp-1-control-plane")
 	body, err := json.Marshal(cfg)
@@ -98,9 +96,7 @@ func TestCheckMasterLabel(t *testing.T) {
 	})
 
 	// A non-empty label value must fail the check naming the node and
-	// its value: a presence-only check would pass it while scheduling
-	// master-selected Deployments nowhere (their nodeSelectors match
-	// master: "" exactly).
+	// its value: their nodeSelectors match master: "" exactly.
 	t.Run("non-empty label value fails and is named with its value", func(t *testing.T) {
 		nodes := []corev1.Node{
 			node("cp1", map[string]string{controlPlaneLabel: "", masterLabel: "weird"}),
@@ -178,8 +174,7 @@ func nodeList(nodes map[string]map[string]string) string {
 
 // nodeApply records one node apply as seen on the wire: the target,
 // the request's content type and query (the field manager and force
-// flag that make the apply a kind-ocp server-side apply), and the
-// metadata.labels the body carried.
+// flag), and the metadata.labels the body carried.
 type nodeApply struct {
 	node        string
 	contentType string
@@ -191,8 +186,8 @@ type nodeApply struct {
 // else, and in particular no discovery: the typed client the layer
 // applies through resolves Node's fixed resource path without a REST
 // mapper, so a request for any other endpoint would fail the tests.
-// Applies are merged into the served labels, the way the apiserver
-// stores them, so a re-list after an apply observes the converge.
+// Applies are merged into the served labels, so a re-list after an
+// apply observes the converge.
 type fakeNodeAPIServer struct {
 	server *httptest.Server
 
@@ -366,13 +361,10 @@ func TestVerify(t *testing.T) {
 	})
 }
 
-// A master label with a non-empty value — nothing in kind sets one, but
-// a stray `kubectl label node -l node-role.kubernetes.io/control-plane
-// node-role.kubernetes.io/master=weird` produces exactly this state —
-// must be rejected by Verify: a presence-only check would pass it while
-// scheduling master-selected Deployments nowhere. A
-// re-run of the layer must converge the value back to the empty
-// string.
+// A master label with a non-empty value must be rejected by Verify:
+// a presence-only check would pass it while scheduling
+// master-selected Deployments nowhere. A re-run of the layer must
+// converge the value back to the empty string.
 func TestReconcileRestoresEmptyMasterLabelValue(t *testing.T) {
 	api := newFakeNodeAPIServer(t, map[string]map[string]string{
 		"cp1": {controlPlaneLabel: "", masterLabel: "weird"},
@@ -399,10 +391,10 @@ func TestReconcileRestoresEmptyMasterLabelValue(t *testing.T) {
 }
 
 // Verify's read must be bounded: under the caller's unbounded context,
-// a wedged apiserver would hang
-// `kind-ocp verify` indefinitely (the CLI hands
-// it context.Background). The fake apiserver stalls the node list far
-// beyond the read budget; the read must fail within the bound.
+// a wedged apiserver would hang `kind-ocp verify` indefinitely (the
+// CLI hands it context.Background). The fake apiserver stalls the node
+// list far beyond the read budget; the read must fail within the
+// bound.
 func TestVerifyReadIsBounded(t *testing.T) {
 	const readBudget = 200 * time.Millisecond
 	const stall = 3 * time.Second

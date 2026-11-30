@@ -34,10 +34,9 @@ in any environment — cleans everything up.`,
 			if err != nil {
 				printfErr(cmd, "")
 				printfErr(cmd, "create failed: %v", err)
-				// Always print an executable cleanup command. Clusters can
-				// exist even when this run recorded none (a failure during
-				// export or after provisioning, or reuse of earlier state),
-				// so records must not gate the hint.
+				// Always print an executable cleanup command: clusters can
+				// exist even when this run recorded none, so records must
+				// not gate the hint.
 				printfErr(cmd, "Clusters (if any) are kept for debugging. To clean up, run:")
 				printfErr(cmd, "  %s", deleteCommand(cfg))
 				return err

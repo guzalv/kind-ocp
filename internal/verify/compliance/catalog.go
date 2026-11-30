@@ -13,91 +13,60 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// The proof's catalog is committed content, not a registry artifact.
-// Upstream's catalog — the digest the PoC pinned — floats at two
-// levels: its bundle entry references compliance-operator-bundle:latest,
-// and the ClusterServiceVersion that bundle carries pins none of its
-// images (the operator, scanner, and content images all ride :master
-// tags). A registry tag change could have changed which code OLM
-// installed on a proved cluster with no change to this repo.
-//
-// The manifests under catalog/manifests are the pinned bundle image's
-// /manifests content with every image reference rewritten to an
-// immutable digest (tools/pin-compliance-catalog regenerates them —
-// reading the registries through a pinned, digest-verifying crane —
-// and verifies, before writing, that the bundle is byte-identical on
-// linux/amd64 and linux/arm64 and that every image the proof depends
-// on, the catalog server's pin and every reference the rewritten CSV
-// carries included, is a manifest list carrying both platforms — so
-// the catalog is platform-independent and the proof works unchanged
-// on either architecture). This file assembles them into the
-// file-based catalog
-// the proof serves: the bundle entry embeds the manifests inline and
-// carries no image reference at all, so OLM resolves the Subscription
-// against exactly the bytes committed here and pulls nothing for the
-// resolution that this repo does not pin. The workload images the CSV
-// names are the only images the install pulls, each by digest.
+// The proof's catalog is committed content, not a registry artifact:
+// upstream's catalog floats (a :latest bundle entry, a CSV whose
+// images all ride :master tags), so a registry tag change could
+// change what OLM installs with no change to this repo. The manifests
+// under catalog/manifests are the pinned bundle image's /manifests
+// content with every image reference rewritten to an immutable
+// digest (tools/pin-compliance-catalog regenerates them). The bundle
+// entry the assembly emits embeds the manifests inline and carries no
+// image reference at all, so OLM resolves the Subscription against
+// exactly the bytes committed here.
 //
 //go:embed catalog/manifests/*.yaml
 var catalogManifests embed.FS
 
 // The names of the catalog-serving objects. Fixed, like every other
-// name the proof owns: they are the proof's identity inside the
-// cluster it proves.
+// name the proof owns.
 const (
-	// catalogServerName names the ConfigMap, Pod, and Service that
-	// serve the catalog, and the CatalogSource points at the Service.
 	catalogServerName = "compliance-operator-catalog"
 
 	// catalogDataKey is the ConfigMap key the assembled catalog is
-	// written to and the file the serving pod's volume materializes
-	// (a ConfigMap volume materializes one file per key).
+	// written to and the file the serving pod's volume materializes.
 	catalogDataKey = "catalog.json"
 
-	// catalogServerPort is the port opm serves the catalog on and the
-	// Service forwards; it is OLM's own convention for catalog
-	// servers.
+	// catalogServerPort is OLM's own convention for catalog servers.
 	catalogServerPort = 50051
 
-	// catalogMountPath is the directory the catalog is served from: an
-	// emptyDir carrying exactly one file, the ConfigMap's catalog
-	// mounted into it by subPath. A whole ConfigMap volume cannot be
-	// served directly — its kubelet-managed layout (the ..data symlink
-	// and the timestamped directory behind it) is not a plain
-	// directory tree, and opm's walker reads both copies — so the
-	// proof mounts the one key it carries as a single file into a
-	// directory that contains nothing else.
+	// catalogMountPath is an emptyDir the catalog's one key is
+	// subPath-mounted into as a single file: a whole ConfigMap
+	// volume's kubelet-managed layout (the ..data symlink and its
+	// timestamped directory) reads as duplicate catalog content to
+	// opm's walker, so the served directory must contain nothing
+	// else.
 	catalogMountPath = "/serving"
 
-	// catalogChannel is the channel the proof's catalog publishes and
-	// the proof's Subscription subscribes to: upstream's package
-	// shape, carried over.
 	catalogChannel = "alpha"
 
 	// catalogSkipRangeFloor is the lower bound of the channel entry's
-	// skipRange, verbatim from the upstream catalog — the oldest
-	// version the entry lets a Subscription skip from. A fresh
-	// cluster installs the channel head regardless.
+	// skipRange, verbatim from the upstream catalog.
 	catalogSkipRangeFloor = ">=0.1.17"
 )
 
 // catalogAddress is the address the CatalogSource points at: the
 // serving Service's cluster-DNS name, in the form OLM's own registry
-// services use (<service>.<namespace>.svc:<port>), which the catalog
-// operator dials in-cluster.
+// services use.
 func catalogAddress() string {
 	return fmt.Sprintf("%s.%s.svc:%d", catalogServerName, catalogNamespace, catalogServerPort)
 }
 
-// catalogDigestPattern matches an exact digest-pinned image reference
-// (repository plus sha256 digest), the only shape the assembled
-// catalog's CSV may carry.
+// catalogDigestPattern matches an exact digest-pinned image reference,
+// the only shape the assembled catalog's CSV may carry.
 var catalogDigestPattern = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 
 // catalogCSV is the parsed shape of the committed bundle's
-// ClusterServiceVersion: the identity and package metadata the catalog
-// derives from it, and the image references whose digest-pinning the
-// assembly enforces.
+// ClusterServiceVersion.
 type catalogCSV struct {
 	Metadata struct {
 		Name string `yaml:"name"`
@@ -130,8 +99,7 @@ type catalogCSV struct {
 	} `yaml:"spec"`
 }
 
-// catalogCSVOwnedCRD is one CustomResourceDefinition the CSV owns:
-// the GVK the catalog's olm.gvk properties carry.
+// catalogCSVOwnedCRD is one CustomResourceDefinition the CSV owns.
 type catalogCSVOwnedCRD struct {
 	Group   string `yaml:"group"`
 	Kind    string `yaml:"kind"`
@@ -145,8 +113,7 @@ type catalogCSVRelatedImage struct {
 }
 
 // deploymentImages collects every image reference the CSV's install
-// deployment carries: the container images themselves and the
-// RELATED_IMAGE_* environment values the operator reads at runtime.
+// deployment carries, the RELATED_IMAGE_* environment values included.
 func (c catalogCSV) deploymentImages() []string {
 	var images []string
 	for _, d := range c.Spec.Install.Spec.Deployments {
@@ -163,20 +130,12 @@ func (c catalogCSV) deploymentImages() []string {
 }
 
 // renderCatalog assembles the committed manifests into the file-based
-// catalog the serving pod exposes: one olm.package, one olm.channel
-// whose single entry is the bundle, and one olm.bundle that embeds
-// every manifest inline (base64-encoded JSON, the property operator
-// tooling reads bundle objects from) with the package and GVK
-// properties OLM's resolver needs. The bundle entry carries no image:
-// inline objects are what OLM installs, and the catalog needs no
-// bundle image to exist anywhere.
-//
-// The output is deterministic — same manifests, same bytes — and is
-// validated on the way out: the CSV must exist and name its version,
-// and every image reference it carries (the deployment image, the
-// RELATED_IMAGE_* environment values, and the relatedImages list) must
-// be an exact digest reference. A regenerated manifest set that ships
-// a floating reference fails the proof at assembly, before anything is
+// catalog the serving pod exposes. The bundle entry embeds every
+// manifest inline and carries no image: inline objects are what OLM
+// installs, so nothing is pulled for the resolution. The output is
+// deterministic, and every image reference the CSV carries must be an
+// exact digest reference — a regenerated manifest set that ships a
+// floating reference fails the proof at assembly, before anything is
 // applied to the cluster.
 func renderCatalog() (string, error) {
 	names, err := catalogManifestFiles()
@@ -188,9 +147,8 @@ func renderCatalog() (string, error) {
 		return "", err
 	}
 
-	// The properties OLM's resolver reads: the package identity with
-	// the CSV's version, one GVK per owned API, and one inline object
-	// per manifest file.
+	// The properties OLM's resolver reads: package identity, one GVK
+	// per owned API, one inline object per manifest file.
 	properties := []catalogProperty{
 		{Type: "olm.package", Value: map[string]any{
 			"packageName": catalogPackageName,
@@ -274,9 +232,7 @@ func catalogManifestFiles() ([]string, error) {
 
 // decodeCatalogManifests reads every committed manifest as YAML,
 // converts it to canonical JSON (the encoding the catalog embeds), and
-// parses the bundle's single ClusterServiceVersion. Every file must
-// decode; the CSV must exist exactly once; every image reference it
-// carries must be digest-pinned.
+// parses the bundle's single ClusterServiceVersion.
 func decodeCatalogManifests(names []string) (csv catalogCSV, objects map[string][]byte, err error) {
 	objects = make(map[string][]byte, len(names))
 	var csvRaw []byte
@@ -330,12 +286,8 @@ type catalogCSVHeader struct {
 }
 
 // validateCatalogImages refuses a CSV whose image references are not
-// all exact digest references: the deployment container images, the
-// RELATED_IMAGE_* environment values, and the relatedImages entries.
-// This is the assembly-time half of the catalog's determinism
-// contract; the committed-manifest tests pin the same invariant, and
-// the tool that regenerates the manifests refuses to write a floating
-// reference in the first place.
+// all exact digest references: the assembly-time half of the catalog's
+// determinism contract.
 func validateCatalogImages(csv catalogCSV) error {
 	var images []string
 	for _, ri := range csv.Spec.RelatedImages {
@@ -359,16 +311,14 @@ type catalogProperty struct {
 	Value map[string]any `json:"value"`
 }
 
-// catalogChannelEntry is one channel entry: the bundle it names and
-// the version range it lets Subscriptions skip from.
+// catalogChannelEntry is one channel entry.
 type catalogChannelEntry struct {
 	Name      string `json:"name"`
 	SkipRange string `json:"skipRange,omitempty"`
 }
 
 // catalogDocument is one FBC document; the assembled catalog is the
-// three of them concatenated, which is the format operator tooling
-// (opm serve among them) reads.
+// three of them concatenated, the format operator tooling reads.
 type catalogDocument struct {
 	Schema string `json:"schema"`
 

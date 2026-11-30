@@ -99,9 +99,9 @@ func TestDecodeSettings(t *testing.T) {
 	})
 
 	t.Run("removed timeout settings are an unknown-key error", func(t *testing.T) {
-		// The wait budgets are fixed constants, not settings; a config
-		// file still carrying the old keys must fail loudly, not
-		// silently ignore them.
+		// The wait budgets are fixed constants; a config file still
+		// carrying the old keys must fail loudly, not silently ignore
+		// them.
 		_, err := decodeSettings(envWithSettings(t, "olm:\n  timeouts:\n    rollout: 90s\n"))
 		if err == nil || !strings.Contains(err.Error(), "timeouts") {
 			t.Fatalf("decodeSettings(timeouts) = %v, want an unknown-key error", err)
@@ -209,8 +209,7 @@ func objNames(objs []*unstructured.Unstructured) []string {
 
 // releaseExcerpt is the slice of the real v0.46.0 olm.yaml that
 // pinReleaseImages touches: the catalog-operator Deployment with its
-// verbatim argument list (the floating --configmapServerImage between
-// two digest-pinned neighbors), the release's operatorhubio-catalog
+// verbatim argument list, the release's operatorhubio-catalog
 // CatalogSource, and an unrelated CatalogSource that must survive.
 const releaseExcerpt = `
 apiVersion: apps/v1
@@ -326,10 +325,8 @@ func decodeExcerpt(t *testing.T) []*unstructured.Unstructured {
 }
 
 // The release objects ship two floating image references by default:
-// the operatorhubio-catalog CatalogSource at
-// quay.io/operatorhubio/catalog:latest with a 60m poll, and the
-// catalog-operator's --configmapServerImage at
-// quay.io/operator-framework/configmap-operator-registry:latest.
+// the operatorhubio-catalog CatalogSource at :latest, and the
+// catalog-operator's --configmapServerImage at :latest.
 // pinReleaseImages must close both, and only those.
 func TestPinReleaseImages(t *testing.T) {
 	t.Run("pins the configmap registry image and drops the public catalog", func(t *testing.T) {
@@ -380,9 +377,9 @@ func TestPinReleaseImages(t *testing.T) {
 			}
 		}
 		// The resulting registry reference must carry a digest: the
-		// equality check above compares the production constant against
-		// itself, so it would pass even if the constant drifted to
-		// another floating tag.
+		// equality check above compares the production constant
+		// against itself, so it would pass even if the constant
+		// drifted to another floating tag.
 		for _, a := range after {
 			if strings.HasPrefix(a, configmapServerImageArg) && !strings.Contains(a, "@sha256:") {
 				t.Errorf("arg %q is not digest-pinned", a)
@@ -452,19 +449,14 @@ const availableDeployment = `{"kind":"Deployment","apiVersion":"apps/v1",` +
 	`"status":{"observedGeneration":1,"availableReplicas":1,` +
 	`"conditions":[{"type":"Available","status":"True"}]}}`
 
-// Verify's discovery read — the GroupVersionServed call — must be
-// bounded: under the caller's unbounded context, an apiserver that
-// wedged /api and /apis would hang
-// `kind-ocp verify` indefinitely (the CLI hands Verify
-// context.Background) while every neighboring read was bounded. The
-// fake apiserver answers the operator Deployment reads immediately
-// (Available) and stalls both discovery endpoints far beyond the read
-// budget; the reads must fail within the bound, not after the stalls.
-//
+// Verify's discovery read must be bounded: under the caller's
+// unbounded context, an apiserver that wedged /api and /apis would
+// hang `kind-ocp verify` indefinitely (the CLI hands Verify
+// context.Background). The fake apiserver answers the operator
+// Deployment reads immediately and stalls both discovery endpoints
+// far beyond the read budget; the reads must fail within the bound.
 // The budget is exercised through the internal verify helper with a
-// short budget: production waits are fixed constants (AC-3.1 requires
-// bounded waits, not configurable ones), and Verify simply passes
-// rolloutTimeout to this helper.
+// short budget.
 func TestVerifyDiscoveryReadIsBounded(t *testing.T) {
 	const readBudget = 200 * time.Millisecond
 	const stall = 3 * time.Second
@@ -475,10 +467,9 @@ func TestVerifyDiscoveryReadIsBounded(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api", "/apis":
-			// Hold the response far beyond the rollout timeout, and
-			// stop holding once the client cancels: a bounded read
-			// cancels at its deadline, an unbounded one waits the stall
-			// out (twice — /api then /apis).
+			// Hold the response far beyond the read budget, and stop
+			// holding once the client cancels: a bounded read cancels
+			// at its deadline, an unbounded one waits the stall out.
 			select {
 			case <-time.After(stall):
 				if r.URL.Path == "/api" {
@@ -526,9 +517,9 @@ users:
 	err := Layer{}.verify(context.Background(), env, readBudget)
 	elapsed := time.Since(start)
 
-	// The Deployment reads must have been served: they prove Verify got
-	// past settings decoding and client building, so the failure comes
-	// from the discovery read, not from test wiring.
+	// The Deployment reads must have been served: they prove Verify
+	// got past settings decoding and client building, so the failure
+	// comes from the discovery read, not from test wiring.
 	mu.Lock()
 	for _, name := range []string{olmOperatorDeployment, catalogDeployment} {
 		if served["/apis/apps/v1/namespaces/olm/deployments/"+name] == 0 {
@@ -568,12 +559,11 @@ func (t *fileTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-// The version pin does not bind the bytes —
-// GitHub release assets are mutable under a tag — and the manifest
-// bytes are applied with cluster-admin credentials. fetchRelease must
-// verify the default release's files against their reviewed digests
-// before decoding anything, and must trust an overridden version as
-// pinned (the documented operator trust).
+// The version pin does not bind the bytes — GitHub release assets are
+// mutable under a tag — and the manifest bytes are applied with
+// cluster-admin credentials. fetchRelease must verify the default
+// release's files against their reviewed digests before decoding
+// anything, and must trust an overridden version as pinned.
 func TestFetchRelease(t *testing.T) {
 	t.Run("default release bytes are verified before decoding", func(t *testing.T) {
 		// Garbage bodies: even undecodable bytes must produce the
@@ -621,9 +611,9 @@ func TestVerifyReviewedDigest(t *testing.T) {
 	body := []byte(namespaceBody)
 
 	// The production pins bind the real release bytes, which the unit
-	// suite does not embed (the integration test fetches those). The
-	// comparison is therefore tested against caller-built tables; the
-	// production table stays fixed package data that no test touches.
+	// suite does not embed; the comparison is tested against
+	// caller-built tables, and the production table stays fixed
+	// package data that no test touches.
 	otherBody := []byte("some other manifest bytes\n")
 
 	t.Run("matching digest passes", func(t *testing.T) {

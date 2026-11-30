@@ -25,9 +25,8 @@ func aclTool(t *testing.T, name string, args ...string) string {
 	return string(out)
 }
 
-// modeOf returns path's permission bits, pinning the premise every
-// test below stands on: on Linux the POSIX ACL mask is the mode's
-// group bits.
+// modeOf returns path's permission bits — on Linux the POSIX ACL mask
+// is the mode's group bits, the premise every test below stands on.
 func modeOf(t *testing.T, path string) os.FileMode {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -37,16 +36,13 @@ func modeOf(t *testing.T, path string) os.FileMode {
 	return info.Mode().Perm()
 }
 
-// On Linux the POSIX ACL mask is the mode's group bits, so the mode
-// policy and the ACL story are one story: an effective named grant
-// widens the group bits and the mode checks refuse it, a grant the
-// mask leaves ineffective grants nothing. These regressions pin that
-// equivalence on real ACLs.
+// On Linux the mode policy and the ACL story are one story: an effective
+// named grant widens the mode's group bits and the mode checks refuse
+// it. These regressions pin that equivalence on real ACLs.
 
 // A named write grant on a 0600 file is effective exactly when it
-// widens the mode: setfacl -m u:4242:rw recalculates the mask to rw,
-// the file reads 0660, and the managed-file policy refuses it as a
-// mode violation.
+// widens the mode: setfacl recalculates the mask to rw, the file reads
+// 0660, and the mode policy refuses it.
 func TestManagedFileRefusesEffectivePosixGrant(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "kubeconfig")
 	makeFile(t, path, 0o600)
@@ -64,10 +60,9 @@ func TestManagedFileRefusesEffectivePosixGrant(t *testing.T) {
 
 // A grant the mask leaves ineffective grants nothing: a directory
 // created 0700 under a default ACL inherits the named entry, but the
-// creation mode's group bits mask it to nothing and the directory
-// still reads 0700. It is safe, and the managed-dir policy must accept
-// it — refusing the entry itself would break create for every user
-// templating directories with default ACLs.
+// creation mode masks it, and the policy must accept it — refusing it
+// would break create for every user templating directories with
+// default ACLs.
 func TestManagedDirAcceptsMaskedInheritedGrant(t *testing.T) {
 	parent := makeDir(t, filepath.Join(t.TempDir(), "templating"), 0o755)
 	aclTool(t, "setfacl", "-d", "-m", "u:4242:rw", parent)
@@ -75,8 +70,7 @@ func TestManagedDirAcceptsMaskedInheritedGrant(t *testing.T) {
 	if err := os.Mkdir(child, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// The named entry is really there — this regression is about a
-	// masked entry, not a missing one.
+	// The named entry is really there, not missing.
 	if out := aclTool(t, "getfacl", "-cp", child); !strings.Contains(out, "user:4242:") {
 		t.Fatalf("getfacl output must carry the inherited named entry, got:\n%s", out)
 	}
@@ -89,8 +83,7 @@ func TestManagedDirAcceptsMaskedInheritedGrant(t *testing.T) {
 }
 
 // The same equivalence on ancestors: a write grant widens the group
-// bits (0775) and the ancestor policy refuses it as group-writable,
-// while a read grant leaves the mode where it was.
+// bits and the ancestor policy refuses it; a read grant does not.
 func TestAncestorDirPosixGrants(t *testing.T) {
 	t.Run("write grant is refused through the mode", func(t *testing.T) {
 		d := makeDir(t, filepath.Join(t.TempDir(), "writable"), 0o755)

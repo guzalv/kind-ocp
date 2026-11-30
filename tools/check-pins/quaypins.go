@@ -27,19 +27,16 @@ import (
 // token handshake when the direct read is refused — fetch a token for
 // the repository's pull scope from quay.io's auth endpoint, then
 // re-read the manifest with it. The handshake is the one docker and
-// crane perform; it carries no credentials (the tool holds none — the
-// parallel of tools/pin-compliance-catalog's crane, which runs under
-// an explicitly empty credential environment and still obtains and
-// sends anonymous tokens), and the token is sent only as the
-// Authorization header of that repository's own manifest read, over
-// the same reviewed allowlist every other request runs under.
+// crane perform; it carries no credentials (the tool holds none), and
+// the token is sent only as the Authorization header of that
+// repository's own manifest read, over the same reviewed allowlist
+// every other request runs under.
 //
 // Every pin must be read and proven a manifest or manifest index
 // before any digest is compared: one unreadable pin makes the whole
-// entry unknown — an incomplete comparison never classifies (the
-// openshift/api doctrine) — and a 200 body that is not the tag's
-// record (a registry error page) is unknown too, never digest drift.
-// The per-pin drift lines mirror the OLM checker's per-asset drift.
+// entry unknown — an incomplete comparison never classifies — and a
+// 200 body that is not the tag's record (a registry error page) is
+// unknown too, never digest drift.
 const (
 	// quayAuthService and quayAuthEndpoint are the registry's
 	// anonymous token endpoint — the fixed, documented quay.io
@@ -54,15 +51,13 @@ const (
 // consults: the quay.io registry API — both the manifest reads and
 // the anonymous auth endpoint its token handshake uses (manifest
 // reads do not redirect to the blob CDN, so no *.quay.io entries are
-// needed). The driver builds the checker's bounded client over this
-// allowlist.
+// needed).
 var quayPinsHosts = []string{"quay.io"}
 
 // checkQuayPins runs the CO-proof image-pins source check over the
 // production pin table. It returns an error only for broken repo-side
-// pins — an ImagePins table that is empty, or an entry whose floating
-// reference or digest does not parse — which fail the run before any
-// request is issued; every upstream problem is an unknown result.
+// pins, which fail the run before any request is issued; every
+// upstream problem is an unknown result.
 func checkQuayPins(ctx context.Context, c *boundedClient) (result, error) {
 	return checkQuayPinsAgainst(ctx, c, compliance.ImagePins)
 }
@@ -70,9 +65,7 @@ func checkQuayPins(ctx context.Context, c *boundedClient) (result, error) {
 // checkQuayPinsAgainst is checkQuayPins with the pin table as a
 // parameter, so the tests compare against caller-built tables the way
 // the OLM checker's tests do — the production pins bind the real
-// registry bytes (four live manifests), which the unit suite does not
-// embed; the current path is covered per-checker against synthetic
-// pins whose digests the synthetic manifests hash to.
+// registry bytes, which the unit suite does not embed.
 func checkQuayPinsAgainst(ctx context.Context, c *boundedClient, pins []compliance.ImagePin) (result, error) {
 	if len(pins) == 0 {
 		return result{}, fmt.Errorf("the ImagePins table carries no pins — the CO proof's rewrite table is empty, and an empty comparison would report a vacuous current")
@@ -140,9 +133,7 @@ func checkQuayPinsAgainst(ctx context.Context, c *boundedClient, pins []complian
 // fetchQuayManifest reads one manifest from quay.io, performing the
 // registry's anonymous bearer handshake when the direct read is
 // refused: a 401 is the challenge, and the retry carries the token
-// obtained for that repository's pull scope. A read refused after the
-// handshake is the error the caller classifies as unknown — a
-// rate-limited or flapping auth service is an outage, never drift.
+// obtained for that repository's pull scope.
 func fetchQuayManifest(ctx context.Context, c *boundedClient, manifestURL, repository string) ([]byte, error) {
 	body, err := c.getWith(ctx, manifestURL, manifestAccept)
 	if err == nil {
@@ -163,8 +154,7 @@ func fetchQuayManifest(ctx context.Context, c *boundedClient, manifestURL, repos
 // repository's pull scope from the registry's auth endpoint — no
 // credentials, the handshake docker and crane perform. The token
 // value crosses only into the Authorization header of the retry; it
-// is never quoted in a diagnostic, and every failure is a fixed
-// reason (the parser's own diagnostic would quote upstream bytes).
+// is never quoted in a diagnostic.
 func quayAnonymousToken(ctx context.Context, c *boundedClient, repository string) (string, error) {
 	body, err := c.get(ctx, quayTokenURL(repository))
 	if err != nil {
@@ -192,12 +182,11 @@ func quayTokenURL(repository string) string {
 
 // splitFloatingImage splits a floating name:tag reference into its
 // name and tag — the reference shape the ImagePins table's Floating
-// entries carry (no digest; the digest is the table's other field).
-// The tag is validated with the same rule splitPinnedImage applies,
-// so it cannot smuggle path or query material into a URL. The name's
-// host is not validated here: the registry URL builder applies its
-// own quay.io-only rule, which is where a port-carrying or foreign
-// name is refused.
+// entries carry. The tag is validated with the same rule
+// splitPinnedImage applies, so it cannot smuggle path or query
+// material into a URL. The name's host is not validated here: the
+// registry URL builder applies its own quay.io-only rule, which is
+// where a port-carrying or foreign name is refused.
 func splitFloatingImage(ref string) (name, tag string, err error) {
 	i := strings.LastIndex(ref, ":")
 	if i < 0 {

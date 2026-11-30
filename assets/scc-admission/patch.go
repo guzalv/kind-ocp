@@ -9,20 +9,19 @@ import (
 	"net/http"
 )
 
-// maxReviewBytes caps one request body. Admission reviews carry a Pod
-// plus its metadata; four megabytes is far past anything the apiserver
-// sends and small enough that a stuck client cannot pin memory.
+// maxReviewBytes caps one request body: four megabytes is far past
+// anything the apiserver sends and small enough that a stuck client
+// cannot pin memory.
 const maxReviewBytes = 4 << 20
 
 // patchTypeJSONPatch is the AdmissionReview patchType this webhook
-// speaks; the apiserver applies no other kind.
+// speaks.
 const patchTypeJSONPatch = "JSONPatch"
 
 // The admission protocol, hand-rolled down to the fields the webhook
 // reads and writes: the standalone module inside the image carries no
-// dependencies (stdlib only), so k8s.io/api cannot be imported here.
-// Anything the apiserver sends beyond these fields is ignored, never
-// rejected — forward compatibility is how admission versions survive.
+// dependencies, so k8s.io/api cannot be imported. Anything beyond
+// these fields is ignored, never rejected — forward compatibility.
 type admissionReview struct {
 	APIVersion string            `json:"apiVersion"`
 	Kind       string            `json:"kind"`
@@ -69,14 +68,11 @@ type admissionResponse struct {
 	Patch     string `json:"patch,omitempty"`
 }
 
-// buildPatch returns the JSON Patch operations that assign uid to a pod
-// that runs non-root without a UID of its own, or nil when the pod
-// already carries one. Ported from the PoC's scc-shim-webhook.py with
-// its semantics intact: an explicit runAsUser is a choice by the pod's
-// author and mutates nothing (runAsGroup and fsGroup included); an
-// unset runAsUser gets runAsUser, runAsGroup, and fsGroup all set to
-// uid, each only where the pod has not set its own. OpenShift's
-// restricted-v2 SCC assigns the three the same way.
+// buildPatch returns the JSON Patch operations that assign uid to a
+// pod that runs non-root without a UID of its own, or nil when the pod
+// already carries one. An explicit runAsUser mutates nothing; an unset
+// one gets runAsUser, runAsGroup, and fsGroup set to uid, each only
+// where unset — the way OpenShift's restricted-v2 SCC assigns them.
 func buildPatch(spec podSpecLike, uid int64) []patchOp {
 	sc := spec.SecurityContext
 	if sc != nil && sc.RunAsUser != nil {
@@ -97,17 +93,11 @@ func buildPatch(spec podSpecLike, uid int64) []patchOp {
 	return ops
 }
 
-// mutateReview decodes one AdmissionReview and builds the response
-// review: the request's uid echoed, allowed, and — when the pod needs a
-// UID — the base64-encoded JSONPatch that assigns it. A body that is
-// not a review carrying a request is an error the caller reports as a
-// 400, which the apiserver counts as a webhook error and handles
-// through the configured failurePolicy: never a silent allow. A review
-// that carries a request but no object is answered allowed with a
-// patch for the zero-value pod spec: the wiring's rules select pod
-// CREATE only, where the apiserver always sends the object, so this
-// shape cannot occur on a real call — it is stated here to pin the
-// protocol shape exactly.
+// mutateReview decodes one AdmissionReview and builds the response:
+// the request's uid echoed, allowed, and — when the pod needs a UID —
+// the base64-encoded JSONPatch that assigns it. A body that is not a
+// review carrying a request is a 400, which the apiserver handles
+// through the configured failurePolicy: never a silent allow.
 func mutateReview(body []byte, uid int64) (admissionReviewResponse, error) {
 	var review admissionReview
 	if err := json.Unmarshal(body, &review); err != nil {

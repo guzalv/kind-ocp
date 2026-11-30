@@ -23,16 +23,9 @@ import (
 )
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the
-// proof touches, plus the actors the proof depends on: OLM resolving
-// the Subscription (installing a CSV whose name deliberately disagrees
-// with the Subscription's status.currentCSV — the channel-head
-// mismatch the fallback exists for), OLM driving the CSV to Succeeded
-// and rolling out the operator Deployment, the operator creating its
-// default ProfileBundles, the binding controller marking the binding
-// READY, and the scan producing ComplianceCheckResults. Every actor
+// proof touches, plus the actors the proof depends on. Every actor
 // advances inside the request handlers, so the proof's polls drive the
-// world forward exactly as they would against the real controllers,
-// and every request is recorded so the tests can assert ordering.
+// world forward exactly as they would against the real controllers.
 type fakeAPIServer struct {
 	server *httptest.Server
 
@@ -40,40 +33,30 @@ type fakeAPIServer struct {
 	store map[string]*unstructured.Unstructured // object path → object
 	calls []string                              // "METHOD path" of every object request, in order
 
-	// serveOLM lists operators.coreos.com in discovery. Clearing it
-	// models a cluster without the olm layer — the preflight refusal.
+	// serveOLM lists operators.coreos.com in discovery; clearing it
+	// models a cluster without the olm layer.
 	serveOLM bool
-	// catalogPodReady advances the kubelet once the catalog server pod
-	// is applied: the pod runs and its gRPC health probe passes, which
-	// is the Ready condition the proof waits on. Clearing it models a
-	// catalog the cluster cannot serve — an image that will not pull,
-	// or an opm that refuses the content.
+	// catalogPodReady marks the catalog server pod Ready once applied;
+	// clearing it models a catalog the cluster cannot serve.
 	catalogPodReady bool
 	// resolveSubscription advances OLM's resolution once the
 	// Subscription is applied: status.currentCSV is set to a name no
 	// CSV will ever carry (csvGhostName) and one real CSV
-	// (csvInstalledName) is installed with no phase yet. Clearing it
-	// models a Subscription that never resolves.
+	// (csvInstalledName) is installed with no phase yet.
 	resolveSubscription bool
-	// csvSucceeds advances the installed CSV to phase Succeeded and
-	// rolls out the operator Deployment.
-	csvSucceeds bool
-	// createBundles advances the operator to create its default
-	// ProfileBundles, VALID.
-	createBundles bool
-	// bindingReadiness advances the binding controller to mark the
-	// proof's binding READY.
-	bindingReadiness bool
+	csvSucceeds         bool
+	createBundles       bool
+	bindingReadiness    bool
 	// passResults and failResults are the ComplianceCheckResults the
 	// scan produces once the binding is READY. Zero and zero models a
-	// scan whose results never arrive (or arrive NOT-APPLICABLE).
+	// scan whose results never arrive.
 	passResults int
 	failResults int
 }
 
 // The CSV names the fake's OLM installs: one real CSV, and one
-// status.currentCSV value that names nothing — the exact shape the
-// PoC's fallback was written for.
+// status.currentCSV value that names nothing — the shape the PoC's
+// fallback was written for.
 const (
 	csvInstalledName = "compliance-operator.v1.1.1-fake"
 	csvGhostName     = "compliance-operator.v9.9.9-ghost"
@@ -94,8 +77,6 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	}
 	mux := http.NewServeMux()
 
-	// Discovery: the groups and resources the proof touches, with the
-	// scoping the real APIs carry (the REST mapper derives it).
 	mux.HandleFunc("/api", func(w http.ResponseWriter, _ *http.Request) {
 		api.write(w, `{"kind":"APIVersions","versions":["v1"],
 		"serverAddressByClientCIDRs":[{"clientCIDR":"0.0.0.0/0","serverAddress":"127.0.0.1"}]}`)
@@ -167,13 +148,6 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 	defer a.mu.Unlock()
 	a.calls = append(a.calls, r.Method+" "+strings.SplitN(r.URL.RequestURI(), "?", 2)[0])
 
-	// The actors, in the order the real system moves: the kubelet runs
-	// the catalog server pod once it is applied, OLM resolves the
-	// Subscription (installing a CSV whose name disagrees with
-	// status.currentCSV), OLM drives the CSV to Succeeded and rolls
-	// out the operator, the operator creates its ProfileBundles, the
-	// binding controller marks the binding READY, and the scan lands
-	// its results.
 	podKey := "/api/v1/namespaces/" + catalogNamespace + "/pods/" + catalogServerName
 	if a.catalogPodReady {
 		if pod, ok := a.store[podKey]; ok {
@@ -202,8 +176,6 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		if csv, ok := a.store[csvKey(csvInstalledName)]; ok {
 			if _, found, _ := unstructured.NestedString(csv.Object, "status", "phase"); !found {
 				_ = unstructured.SetNestedField(csv.Object, "Succeeded", "status", "phase")
-				// OLM's install plan also applied the operator's
-				// Deployment, rolled out.
 				a.store[deploymentKey()] = &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "apps/v1",
 					"kind":       "Deployment",
@@ -274,7 +246,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// A GET on a path no object sits at is a collection read
-		// (the dynamic client's List); serve the store's children.
+		// (the dynamic client's List).
 		if a.hasCollection(key) {
 			a.list(w, r, key)
 			return
@@ -286,9 +258,8 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 }
 
 // hasCollection reports whether a GET path is a collection read (the
-// dynamic client's List): either stored objects sit under it, or it
-// is one of the known collection paths the proof lists — an empty
-// collection must list as empty, not 404.
+// dynamic client's List): known collection paths must list as empty,
+// not 404.
 func (a *fakeAPIServer) hasCollection(collection string) bool {
 	for _, known := range []string{csvCollectionKey(), resultCollectionKey()} {
 		if collection == known {
@@ -311,9 +282,6 @@ func resultCollectionKey() string {
 	return "/apis/compliance.openshift.io/v1alpha1/namespaces/" + operatorNamespace + "/compliancecheckresults"
 }
 
-// list serves one collection request: the objects under key's
-// collection, filtered by the proof's equality label selector when
-// one is carried.
 func (a *fakeAPIServer) list(w http.ResponseWriter, r *http.Request, collection string) {
 	items := make([]any, 0)
 	selector := map[string]string{}
@@ -418,7 +386,6 @@ func (a *fakeAPIServer) write(w http.ResponseWriter, body string) {
 	_, _ = w.Write([]byte(body))
 }
 
-// rawJSON renders a stored object back as the JSON the apiserver would.
 func rawJSON(obj *unstructured.Unstructured) string {
 	b, err := obj.MarshalJSON()
 	if err != nil {
@@ -427,14 +394,12 @@ func rawJSON(obj *unstructured.Unstructured) string {
 	return string(b)
 }
 
-// recordedCalls returns the recorded object requests, in order.
 func (a *fakeAPIServer) recordedCalls() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.calls...)
 }
 
-// stored returns the object stored at key.
 func (a *fakeAPIServer) stored(key string) *unstructured.Unstructured {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -473,8 +438,8 @@ users:
 }
 
 // testBudgets are short enough for a failing wait to give up within
-// the test's patience, and every successful stage advances on its
-// first poll, so the happy path does not pay them.
+// the test's patience; every successful stage advances on its first
+// poll.
 func testBudgets() budgets {
 	return budgets{
 		preflight:     5 * time.Second,
@@ -489,7 +454,7 @@ func testBudgets() budgets {
 }
 
 // runProve drives the proof against the fake apiserver with the given
-// knobs and budgets, returning its error.
+// knobs and budgets.
 func runProve(t *testing.T, api *fakeAPIServer, b budgets) error {
 	t.Helper()
 	kubeconfig := writeKubeconfig(t, api.server.URL)
@@ -501,22 +466,19 @@ func runProve(t *testing.T, api *fakeAPIServer, b budgets) error {
 
 func slogDiscard() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
-// TestProveInstallsTheOperatorAndScans is the proof's happy path
-// against the fake apiserver — with the CSV fallback exercised (the
-// Subscription's currentCSV names a CSV that never exists), every wait
-// passing, and the scan producing both statuses. It asserts the
-// objects the proof applied (the gotchas: CatalogSource in olm, no
-// config.env on the Subscription, raw result storage off) and the
-// ordering the serving-cert gotcha needs: the secret exists before
-// the Subscription that starts the operator.
+// TestProveInstallsTheOperatorAndScans is the proof's happy path —
+// with the CSV fallback exercised — asserting the objects the proof
+// applied (the gotchas: CatalogSource in olm, no config.env on the
+// Subscription, raw result storage off) and the ordering the gotchas
+// need: the secret before the Subscription, the catalog server before
+// the CatalogSource.
 func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	api := newFakeAPIServer(t)
 	if err := runProve(t, api, testBudgets()); err != nil {
 		t.Fatalf("prove: %v", err)
 	}
 
-	// The serving-cert secret: present, and carrying a usable
-	// keypair.
+	// The serving-cert secret: present, and carrying a usable keypair.
 	secret := api.stored(secretKey())
 	if secret == nil {
 		t.Fatalf("no %s/%s secret stored", operatorNamespace, servingCertSecret)
@@ -536,13 +498,10 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 		t.Errorf("secret type = %v, want %s", secret.Object["type"], corev1.SecretTypeTLS)
 	}
 
-	// The gotcha ordering: the secret was created before the
-	// Subscription (and its CatalogSource) was applied — the operator
-	// the Subscription starts requires the secret to exist — and the
-	// catalog server was staged before the CatalogSource that
-	// addresses it was applied — the install resolves against a
-	// server that is already serving, or the resolution waits on a
-	// catalog that may never come up.
+	// The gotcha ordering: the secret before the Subscription that
+	// starts the operator (the operator exits without it), and the
+	// catalog server before the CatalogSource that addresses it (the
+	// install must resolve against a serving catalog).
 	calls := api.recordedCalls()
 	secretAt, configMapAt, podAt, catalogAt, subscriptionAt := -1, -1, -1, -1, -1
 	for i, call := range calls {
@@ -576,9 +535,7 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	}
 
 	// The staged catalog: the ConfigMap carries exactly the assembled
-	// catalog, the pod serves it from the pinned image with the
-	// health-probe readiness OLM's own catalog pods carry, and the
-	// Service selects the pod.
+	// catalog.
 	configMap := api.stored(catalogConfigMapKey())
 	if configMap == nil {
 		t.Fatalf("no catalog ConfigMap stored in %s", catalogNamespace)
@@ -627,10 +584,8 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 		t.Error("catalog server container allows privilege escalation, want false (restricted PodSecurity in olm)")
 	}
 	// The catalog reaches the server as one subPath-mounted file inside
-	// an otherwise-empty directory: a whole ConfigMap volume's
-	// kubelet-managed layout reads as duplicate content to opm's
-	// walker, so the served directory must contain the file and
-	// nothing else.
+	// an otherwise-empty directory: a whole ConfigMap volume's layout
+	// reads as duplicate content to opm's walker.
 	mounts, _, _ := unstructured.NestedSlice(containers[0].(map[string]any), "volumeMounts")
 	mountShapes := map[string]string{}
 	for _, m := range mounts {
@@ -660,8 +615,7 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	}
 
 	// The CatalogSource: in olm, addressing the proof's catalog
-	// service — no image, because the catalog is committed content
-	// served in-cluster, not a registry artifact.
+	// service — no image, because the catalog is committed content.
 	catalog := api.stored(catalogSourceKey())
 	if catalog == nil {
 		t.Fatalf("no CatalogSource stored in %s", catalogNamespace)
@@ -678,8 +632,7 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 
 	// The Subscription: in the operator namespace, resolving the
 	// proof's source, and carrying no config.env — the upstream CSV
-	// ignores those overrides (BRIEF §7.2), and the operator's own
-	// platform default is OpenShift.
+	// ignores those overrides (BRIEF §7.2).
 	subscription := api.stored(subscriptionObjKey())
 	if subscription == nil {
 		t.Fatalf("no Subscription stored in %s", operatorNamespace)
@@ -694,7 +647,7 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 		t.Errorf("Subscription sourceNamespace = %q, want %q", sourceNS, catalogNamespace)
 	}
 	// The package and channel must be the catalog's own constants, so
-	// the Subscription cannot drift from the catalog the proof emits.
+	// the Subscription cannot drift from the catalog.
 	if channel, _, _ := unstructured.NestedString(subscription.Object, "spec", "channel"); channel != catalogChannel {
 		t.Errorf("Subscription channel = %q, want the catalog's own %q", channel, catalogChannel)
 	}
@@ -733,8 +686,8 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	}
 
 	// The results the fake's scan produced were counted through to
-	// success (prove returned nil); pin that the wait saw both
-	// statuses by checking the store carries them.
+	// success (prove returned nil); pin that the store carries both
+	// statuses.
 	var statuses []string
 	for _, result := range []string{"pass-0", "fail-0"} {
 		obj := api.stored(resultKey(result))
@@ -749,8 +702,7 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 }
 
 // TestProveFailsFastWithoutOLM pins the preflight: a cluster without
-// the olm layer fails in the discovery read, naming the layer,
-// instead of at the CSV wait's timeout.
+// the olm layer fails in the discovery read, naming the layer.
 func TestProveFailsFastWithoutOLM(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.serveOLM = false
@@ -808,10 +760,8 @@ func TestProveTimesOutWhenTheSubscriptionNeverResolves(t *testing.T) {
 }
 
 // TestProveTimesOutWhenTheCatalogServerNeverReadies pins the staging
-// gate: a catalog server whose pod never reports Ready fails the proof
-// there, naming the pod and where to look, before any OLM object is
-// applied — the install must never resolve against a catalog that is
-// not being served.
+// gate: a catalog server that never reports Ready fails the proof
+// there, before any OLM object is applied.
 func TestProveTimesOutWhenTheCatalogServerNeverReadies(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.catalogPodReady = false
@@ -834,8 +784,7 @@ func TestProveTimesOutWhenTheCatalogServerNeverReadies(t *testing.T) {
 }
 
 // TestCountCheckResults pins the conclusion's counting: PASS and FAIL
-// counted, everything else (the NOT-APPLICABLE an unshimmed cluster
-// produces among them) reported as neither.
+// counted, everything else reported as neither.
 func TestCountCheckResults(t *testing.T) {
 	item := func(status string) unstructured.Unstructured {
 		obj := checkResult("x", status)
@@ -865,20 +814,11 @@ func TestCountCheckResults(t *testing.T) {
 	}
 }
 
-// TestDefaultCatalogServerImageIsDigestPinned pins the shape of the proof's
-// one external input: the catalog reference must carry a sha256
-// digest, because the catalog bundles the operator, scanner, and
-// content images — a floating tag here would float all three behind a
-// green proof (AC-4.1). The pin's value is BRIEF §7.2's, carried
-// verbatim; only its shape is asserted, so a digest bump does not
-// touch this test.
 // TestDefaultCatalogServerImageIsDigestPinned pins the shape of the
 // proof's one pinned serving image: the reference must carry a sha256
 // digest, because the image contributes the opm binary the proof's
 // catalog resolution runs through — a floating tag here would float
-// the server behind a green proof (AC-4.1). The pin's value is BRIEF
-// §7.2's, carried verbatim; only its shape is asserted, so a digest
-// bump does not touch this test.
+// the server behind a green proof (AC-4.1).
 func TestDefaultCatalogServerImageIsDigestPinned(t *testing.T) {
 	_, digest, found := strings.Cut(DefaultCatalogServerImage, "@sha256:")
 	if !found {
@@ -896,9 +836,7 @@ func TestDefaultCatalogServerImageIsDigestPinned(t *testing.T) {
 
 // TestServingCertRoundTrip pins the keypair's usability contract: a
 // generated pair validates as-is, an expired or mismatched or
-// malformed pair is refused. The proof creates the secret once and
-// never re-reads it; this oracle is what the happy-path test holds
-// the landed secret against.
+// malformed pair is refused.
 func TestServingCertRoundTrip(t *testing.T) {
 	certPEM, keyPEM, err := generateServingCert(time.Now())
 	if err != nil {
@@ -947,12 +885,8 @@ func TestServingCertRoundTrip(t *testing.T) {
 
 // TestProveIsOneShot pins the one-shot contract: a second Prove on
 // the same cluster is refused, not satisfied. The fake keeps
-// everything the first proof left behind — the serving-cert secret,
-// the resolved Subscription, the Succeeded CSV, the rolled-out
-// Deployment, the READY binding, and its PASS/FAIL results — and no
-// new results would ever arrive (the counters are zeroed), so without
-// the refusal this second run would count the first run's scan as a
-// fresh proof and return nil.
+// everything the first proof left behind and no new results would
+// arrive, so without the refusal the second run would return nil.
 func TestProveIsOneShot(t *testing.T) {
 	api := newFakeAPIServer(t)
 	if err := runProve(t, api, testBudgets()); err != nil {

@@ -9,17 +9,14 @@ import (
 	"testing"
 )
 
-// The state tree's boundary, exercised at its own level: the tests here
-// pin the resolution walk (ResolveDir — the look-before-you-manage
-// companion) and the name guard every walk shares (WalkDirNames). The
-// creating and no-alias walks' policies are pinned where their callers
-// live: the state store's walks in internal/state, and the StackRox
-// example's derived workspace in examples/stackrox.
+// These tests pin the resolution walk (ResolveDir) and the name guard
+// every walk shares (WalkDirNames). The creating and no-alias walks'
+// policies are pinned where their callers live (internal/state,
+// examples/stackrox).
 
 // ResolveDir never writes and never adopts: it answers where an existing
-// directory sits. The three refusals below mirror the walk's ancestor
-// rules — the resolution must not depend on entries another local user
-// can substitute.
+// directory sits, without depending on entries another local user can
+// substitute.
 func TestResolveDirResolvesWithoutCreating(t *testing.T) {
 	base := t.TempDir()
 	target := filepath.Join(base, "real-home", "state")
@@ -43,9 +40,8 @@ func TestResolveDirResolvesWithoutCreating(t *testing.T) {
 		t.Errorf("ResolveDir = %q, want the resolved target %q", got, resolved)
 	}
 
-	// A missing directory is the one honest "cannot resolve": the
-	// comparison a caller needs cannot be made up for a path that does
-	// not exist.
+	// A missing directory is the one honest "cannot resolve": a
+	// comparison cannot be made up for a path that does not exist.
 	if _, err := ResolveDir(filepath.Join(base, "absent")); err == nil || !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("ResolveDir on a missing dir = %v, want an fs.ErrNotExist error", err)
 	}
@@ -85,9 +81,8 @@ func TestResolveDirRefusesUntrustedChains(t *testing.T) {
 	})
 }
 
-// resolvedAnchor is a symlink-free anchor for walk tests: the resolved
-// form of the test's temp directory, the way a caller gets one from
-// ResolveDir's output.
+// resolvedAnchor is a symlink-free anchor for walk tests, the way a
+// caller gets one from ResolveDir's output.
 func resolvedAnchor(t *testing.T) string {
 	t.Helper()
 	resolved, err := filepath.EvalSymlinks(t.TempDir())
@@ -99,10 +94,7 @@ func resolvedAnchor(t *testing.T) string {
 
 // WalkDirNames confines itself to the names it is given: a component
 // that could escape the walk — a parent reference, a separator, an
-// empty name — is refused before anything on disk is touched. The
-// store's and the example's callers pass components that cannot take
-// these shapes; this pins the guard for the shapes no caller can
-// produce.
+// empty name — is refused before anything on disk is touched.
 func TestWalkDirNamesRejectsNamesThatEscapeTheWalk(t *testing.T) {
 	anchor := resolvedAnchor(t)
 	anchorNames := PathNames(anchor)

@@ -43,14 +43,11 @@ func chartsIndexURLFor(t *testing.T) string {
 	return url
 }
 
-// TestCheckChartsCurrent pins the all-clear: both pinned versions
-// present in the index at their recorded digests, no chart version
-// newer than the pins (a pre-release-shaped version above the pin
-// skipped by the version discipline, an older published version below
-// it), and the pinned pair and the newest pair on one appVersion —
-// every value derived from the enforcing constants, so the fixture
-// survives a pin bump. The index is consulted once, through its real
-// URL, with no Referer.
+// TestCheckChartsCurrent pins the all-clear: both pinned versions at
+// their recorded digests, no newer version (a pre-release above the
+// pin skipped by the version discipline, an older version below it),
+// and both pairs on one appVersion — every value derived from the
+// enforcing constants, so the fixture survives a pin bump.
 func TestCheckChartsCurrent(t *testing.T) {
 	tr := &fakeTransport{files: chartsCurrentFiles(t, nil)}
 	res := checkChartsResult(t, tr)
@@ -91,8 +88,7 @@ func mutateChartEntries(t *testing.T, mutate func(charts map[string][]chartIndex
 // newerThan renders a plain X.Y.Z version semantically above the
 // given one, derived from it so a bump re-derives the fixture. The
 // callers pass the pinned entry's version out of the fixture map,
-// so the newer entry is derived from the same data the fixture
-// serves, not from a second reading of the pin constants.
+// not a second reading of the pin constants.
 func newerThan(version string) string {
 	v, ok := parseReleaseVersion(version)
 	if !ok {
@@ -102,13 +98,10 @@ func newerThan(version string) string {
 }
 
 // TestCheckChartsDigestDrift pins the same-version digest change per
-// chart: an index entry for the pinned version carrying a different
-// digest is a same-tag digest change naming the chart and both
-// digests — one detail per changed chart, and the unchanged chart is
-// not named. The re-published digest is a well-formed sha256, so the
-// comparison is completed, and the sha256:-prefixed spelling is
-// accepted as the same value (the index's digest field and the
-// recorded pins are the same digest in either spelling).
+// chart: a different digest on the pinned version's entry is a
+// same-tag digest change naming the chart and both digests — one
+// detail per changed chart. The sha256:-prefixed spelling is accepted
+// as the same value.
 func TestCheckChartsDigestDrift(t *testing.T) {
 	t.Run("central re-published, bare digest", func(t *testing.T) {
 		tr := &fakeTransport{files: mutateChartEntries(t, func(charts map[string][]chartIndexEntry) {
@@ -216,13 +209,10 @@ func TestCheckChartsNewerReleaseDrift(t *testing.T) {
 	})
 }
 
-// TestCheckChartsAppVersionPairDrift pins the pair signals: the two
-// pinned entries on different appVersions is a version mismatch (the
-// repo's own pins came untied), and the two newest entries on
-// different appVersions is its own version mismatch (a bump of both
-// charts to their newest would install mismatched appVersions) — the
-// closest existing drift kind, not a new one; the choice is stated in
-// the increment-4 commit.
+// TestCheckChartsAppVersionPairDrift pins the pair signals: the
+// pinned pair and the newest pair each report a version mismatch when
+// their appVersions desync — the closest existing drift kind, not a
+// new one.
 func TestCheckChartsAppVersionPairDrift(t *testing.T) {
 	t.Run("pinned pair desynced", func(t *testing.T) {
 		tr := &fakeTransport{files: mutateChartEntries(t, func(charts map[string][]chartIndexEntry) {
@@ -277,14 +267,9 @@ func TestCheckChartsAppVersionPairDrift(t *testing.T) {
 }
 
 // TestCheckChartsAllSignalsTogether pins the accumulation and the
-// fixed detail order: every signal firing at once reports each
-// chart's digest and newer-release details together (central, then
-// secured), then the two pair mismatches — and the newest-pair
-// detail fires only because central's newest entry is not its pinned
-// one; when both charts' newest entries are the pinned ones, the
-// pinned-pair detail already reports the same two entries and no
-// duplicate follows (the pinned-pair-only shape is pinned by
-// TestCheckChartsAppVersionPairDrift).
+// fixed detail order; the newest-pair detail fires only when at
+// least one chart's newest entry is not its pinned one, so no
+// duplicate follows the pinned-pair detail.
 func TestCheckChartsAllSignalsTogether(t *testing.T) {
 	tr := &fakeTransport{files: mutateChartEntries(t, func(charts map[string][]chartIndexEntry) {
 		charts[centralChartName][1].digest = strings.Repeat("f", 64)
@@ -313,16 +298,10 @@ func TestCheckChartsAllSignalsTogether(t *testing.T) {
 
 // TestCheckChartsUnknownOnUnexpectedShapes pins the shape rule: an
 // index the checker cannot reduce to the reviewed source's shape is
-// unknown, never a guess — never drift. The cases cover the outage
-// (the index fetch failing after its bounded retries), the malformed
-// document (not YAML, more than one document, not a mapping, no
-// entries mapping, entries not a mapping), the missing chart or
-// pinned version, the ambiguous duplicate pinned version, the
-// malformed entries (a non-mapping entry, an entry without a string
-// version, the pinned entry without a digest, a digest that is not a
-// full sha256, the pinned or newest entry without an appVersion, no
-// plain X.Y.Z version at all), and the bounded-parse refusals (a
-// document past the byte bound, a duplicate mapping key).
+// unknown, never a guess. The cases cover the outage, the malformed
+// document, the missing chart or pinned version, the ambiguous
+// duplicate pinned version, the malformed entries, and the
+// bounded-parse refusals.
 func TestCheckChartsUnknownOnUnexpectedShapes(t *testing.T) {
 	indexURL := chartsIndexURLFor(t)
 	dropChart := func(name string) func(map[string][]chartIndexEntry) {

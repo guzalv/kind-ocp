@@ -18,11 +18,9 @@ import (
 	"github.com/guzalv/kind-ocp/internal/kube"
 )
 
-// The custom resources the proof reads, as resource paths. The kinds
-// have no typed Go types in this module (adding the operator's API as
-// a dependency would drag its whole tree for a handful of status
-// reads), so the proof reads them through the dynamic client — the
-// same pattern the platform-objects layer uses for OpenShift kinds.
+// The custom resources the proof reads, as resource paths: the kinds
+// have no typed Go types in this module, so the proof reads them
+// through the dynamic client.
 var (
 	subscriptionGVR = schema.GroupVersionResource{
 		Group: "operators.coreos.com", Version: "v1alpha1", Resource: "subscriptions",
@@ -42,18 +40,14 @@ var (
 )
 
 // The labels the Compliance Operator stamps on the objects the proof
-// reads (its API constants, mirrored): the check-status label carries
-// a result's status, and the suite label ties a result to the
-// ComplianceSuite — named after the binding — that produced it.
+// reads (its API constants, mirrored).
 const (
 	checkStatusLabel = "compliance.openshift.io/check-status"
 	suiteLabel       = "compliance.openshift.io/suite"
 )
 
-// The check statuses the proof counts. PASS and FAIL are the two
-// outcomes of a real OVAL evaluation; everything else —
-// NOT-APPLICABLE, INFO, MANUAL, ERROR — is a result the proof does
-// not count as evidence.
+// The check statuses the proof counts: PASS and FAIL are the two
+// outcomes of a real OVAL evaluation; everything else is not evidence.
 const (
 	checkStatusPass = "PASS"
 	checkStatusFail = "FAIL"
@@ -61,10 +55,7 @@ const (
 
 // waitForCatalogServer waits for the proof's catalog server pod to
 // report Ready — the readiness probe is the gRPC health check, so
-// Ready is the first moment the catalog is actually servable. The
-// observation carries the pod's phase and every waiting container's
-// reason, so an image that will not pull or a catalog opm refuses to
-// load names itself in the failure.
+// Ready is the first moment the catalog is actually servable.
 func waitForCatalogServer(ctx context.Context, cs kubernetes.Interface, timeout time.Duration) error {
 	return kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("the catalog server pod %s/%s becoming Ready", catalogNamespace, catalogServerName),
@@ -84,9 +75,7 @@ func waitForCatalogServer(ctx context.Context, cs kubernetes.Interface, timeout 
 		})
 }
 
-// podObservation describes a pod that is not Ready: its phase, every
-// waiting container's reason and message, and restart counts when a
-// container is cycling.
+// podObservation describes a pod that is not Ready.
 func podObservation(pod *corev1.Pod) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "phase %s", pod.Status.Phase)
@@ -110,10 +99,7 @@ func podObservation(pod *corev1.Pod) string {
 // fallback is ported whole: status.currentCSV may name a CSV the
 // catalog never creates (a channel-head/CSV-name mismatch in the
 // upstream catalog), so when the named CSV is absent the resolution
-// falls back to the compliance-operator CSV OLM actually installed,
-// and the log names which path was taken. The fallback matches on the
-// csvNamePrefix shape and picks deterministically (sorted, first)
-// where the PoC took whatever the API listed first.
+// falls back to the compliance-operator CSV OLM actually installed.
 func waitForResolvedCSV(ctx context.Context, dyn dynamic.Interface, log *slog.Logger, timeout time.Duration) (string, error) {
 	var viaFallback bool
 	var csv string
@@ -136,9 +122,7 @@ func waitForResolvedCSV(ctx context.Context, dyn dynamic.Interface, log *slog.Lo
 
 // resolveCSV is one resolution observation: the Subscription's
 // currentCSV when that CSV exists, else the first
-// compliance-operator-prefixed CSV in the namespace, else nothing. An
-// empty name with a non-empty observation means "keep waiting"; the
-// observation becomes the failure message on timeout.
+// compliance-operator-prefixed CSV in the namespace, else nothing.
 func resolveCSV(ctx context.Context, dyn dynamic.Interface) (csv string, viaFallback bool, observation string) {
 	sub, err := dyn.Resource(subscriptionGVR).Namespace(operatorNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
 	if err != nil {
@@ -166,8 +150,8 @@ func resolveCSV(ctx context.Context, dyn dynamic.Interface) (csv string, viaFall
 	}
 }
 
-// listCSVs reads the operator namespace's ClusterServiceVersions once,
-// in a stable order.
+// listCSVs reads the operator namespace's ClusterServiceVersions in a
+// stable order.
 func listCSVs(ctx context.Context, dyn dynamic.Interface) ([]string, error) {
 	list, err := dyn.Resource(csvGVR).Namespace(operatorNamespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -207,8 +191,7 @@ func describeNames(names []string) string {
 }
 
 // waitForCSVSucceeded waits for the named ClusterServiceVersion to
-// reach phase Succeeded — OLM's signal that the install plan applied
-// the operator's objects. Fresh deadline by construction: this wait
+// reach phase Succeeded. Fresh deadline by construction: this wait
 // starts only after the resolution wait returned, so it can never
 // inherit a spent budget (the PoC bug).
 func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string, timeout time.Duration) error {
@@ -236,10 +219,7 @@ func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string,
 }
 
 // waitForProfileBundle waits for one operator-created ProfileBundle to
-// report dataStreamStatus VALID: the content image pulled and parsed,
-// the Profile objects the proof's binding references created. Any
-// other status — including the operator's own ERROR — is an
-// observation the wait reports on timeout.
+// report dataStreamStatus VALID: the content image pulled and parsed.
 func waitForProfileBundle(ctx context.Context, dyn dynamic.Interface, bundle string, timeout time.Duration) error {
 	return kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("the %s ProfileBundle becoming VALID", bundle),
@@ -265,11 +245,8 @@ func waitForProfileBundle(ctx context.Context, dyn dynamic.Interface, bundle str
 }
 
 // waitForBindingReady waits for the proof's ScanSettingBinding to
-// reach phase READY: the binding controller found the ocp4-cis
-// Profile and created the ComplianceSuite (named after the binding).
-// INVALID is terminal — the profile the binding names is missing —
-// and is reported as an observation like any other, so the timeout
-// message carries it.
+// reach phase READY. INVALID is terminal — the profile the binding
+// names is missing.
 func waitForBindingReady(ctx context.Context, dyn dynamic.Interface, timeout time.Duration) error {
 	return kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("the %s ScanSettingBinding becoming READY", bindingName),
@@ -297,13 +274,11 @@ func waitForBindingReady(ctx context.Context, dyn dynamic.Interface, timeout tim
 // waitForScanResults is the proof's conclusion: the ocp4-cis scan
 // produced at least one real PASS and at least one real FAIL
 // ComplianceCheckResult, attributed to the proof's own suite by the
-// label the operator stamps. Both are required — a PASS proves the
+// label the operator stamps. Both are required: a PASS proves the
 // platform layers carry the objects the OVAL checks read, a FAIL
 // proves the evaluation actually ran against them (an all-PASS result
-// on a fresh cluster would mean the checks matched nothing, and an
-// all-NOT-APPLICABLE result means the platform layers are missing,
-// which is exactly the failure the PoC's Central-side assertion
-// guarded against).
+// would mean the checks matched nothing, an all-NOT-APPLICABLE result
+// means the platform layers are missing).
 func waitForScanResults(ctx context.Context, dyn dynamic.Interface, log *slog.Logger, timeout time.Duration) error {
 	var lastPass, lastFail int
 	err := kube.WaitForCondition(ctx, timeout,
@@ -327,16 +302,14 @@ func waitForScanResults(ctx context.Context, dyn dynamic.Interface, log *slog.Lo
 		log.Info("the ocp4-cis scan produced real results", "pass", lastPass, "fail", lastFail)
 		return nil
 	}
-	// The failure text carries the hint the all-N/A shape needs: the
-	// checks read the config.openshift.io objects the platform layers
-	// install, so a scan that produces no PASS and no FAIL usually
-	// means those layers were never applied.
+	// The failure text carries the hint the all-N/A shape needs: a
+	// scan that produces no PASS and no FAIL usually means the
+	// platform layers were never applied.
 	return fmt.Errorf("%w — an all-NOT-APPLICABLE scan usually means the OpenShift platform layers are missing (was the cluster created with the full profile?)", err)
 }
 
 // countCheckResults counts one result list's statuses: PASS, FAIL,
-// and everything else. Pure, so the counting is table-tested without
-// an apiserver.
+// and everything else.
 func countCheckResults(items []unstructured.Unstructured) (pass, fail, other int) {
 	for i := range items {
 		switch items[i].GetLabels()[checkStatusLabel] {

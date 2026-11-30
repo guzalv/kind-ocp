@@ -7,9 +7,8 @@ import (
 	"github.com/guzalv/kind-ocp/layers"
 )
 
-// The registry's names are the apply order for profile "full"; this test
-// pins the order so every added layer extends it deliberately
-// (docs/PLAN.md §3.2).
+// Registration order is the apply order for profile "full"; pinned so
+// every added layer extends it deliberately.
 func TestRegistrationOrder(t *testing.T) {
 	reg := NewRegistry()
 	want := []string{"config-openshift", "node-labels", "olm", "openshift-api-crds", "platform-objects", "scc-admission"}

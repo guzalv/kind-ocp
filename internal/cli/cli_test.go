@@ -21,9 +21,8 @@ import (
 	"github.com/guzalv/kind-ocp/provider"
 )
 
-// cliFakeProvisioner is the in-memory provisioner behind CLI tests. When
-// api is set, created clusters get a kubeconfig pointing at it, so the full
-// create path (readiness wait included) runs without Docker.
+// cliFakeProvisioner is the in-memory provisioner behind CLI tests; with
+// api set, the full create path runs without Docker.
 type cliFakeProvisioner struct {
 	clusters  map[string]bool
 	createErr string // non-empty: every Create fails with this message
@@ -75,8 +74,7 @@ type errString string
 func (e errString) Error() string { return string(e) }
 
 // fakeAPIServer serves the two endpoints the create path needs (node
-// readiness and cluster identity) over plain HTTP, the way publicapi's
-// smoke server does.
+// readiness and cluster identity) over plain HTTP.
 type fakeAPIServer struct {
 	server *httptest.Server
 }
@@ -124,9 +122,7 @@ users:
 }
 
 // runCommand executes the root command against a fake provisioner and
-// returns the captured stdout, stderr, and execution error. Extra
-// environment variables (cleared first) let tests exercise the KIND_OCP_*
-// precedence.
+// returns the captured stdout, stderr, and execution error.
 func runCommand(t *testing.T, prov *cliFakeProvisioner, args ...string) (string, string, error) {
 	t.Helper()
 	return runCommandEnv(t, prov, nil, args...)
@@ -158,11 +154,9 @@ func runCommandEnv(t *testing.T, prov *cliFakeProvisioner, env map[string]string
 	return out.String(), errOut.String(), err
 }
 
-// Regression tests for the hazard that scope-only commands rejected
-// create-only selections: `delete --count 3` was an unknown flag, a config
-// file with an override for cluster 3 failed count validation during
-// delete, `delete --count 0` and a malformed KIND_OCP_COUNT failed cleanup.
-// All must succeed: delete is prefix-scoped and ignores create inputs.
+// Regression: scope-only commands must not reject create-only selections
+// (--count, cluster overrides, a malformed KIND_OCP_COUNT) — delete is
+// prefix-scoped and ignores create inputs.
 func TestDeleteAcceptsCreateOnlySelections(t *testing.T) {
 	t.Run("count flag beyond the current count", func(t *testing.T) {
 		prov := &cliFakeProvisioner{clusters: map[string]bool{}}
@@ -214,7 +208,7 @@ clusters:
 		}
 	})
 
-	// The same selections must still be rejected where they matter: create.
+	// The same selections must still be rejected where they matter.
 	t.Run("create still rejects count zero", func(t *testing.T) {
 		prov := &cliFakeProvisioner{clusters: map[string]bool{}}
 		_, _, err := runCommand(t, prov, "create", "--prefix", "t", "--count", "0",
@@ -237,9 +231,8 @@ clusters:
 }
 
 // A typo'd layer name in an unselected profile is a create-only
-// failure (§3.3, §5.3): create must fail fast on it, and the scope
-// commands — delete, list, verify, kubeconfig — must run their normal
-// course with the same config file, never the profile validation.
+// failure: create fails fast on it; the scope commands run their
+// normal course with the same config file.
 func TestUnselectedProfileTypoIsCreateOnly(t *testing.T) {
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	cfgFile := filepath.Join(t.TempDir(), "cfg.yaml")
@@ -257,8 +250,6 @@ profiles:
 	}
 	prov := &cliFakeProvisioner{clusters: map[string]bool{}, api: newFakeAPIServer(t, true)}
 
-	// Create fails on the unselected profile's typo, before anything
-	// is provisioned, naming the profile and the unknown layer.
 	_, errOut, err := runCommand(t, prov, "create", "--config", cfgFile)
 	if err == nil {
 		t.Fatal("create must fail on the unselected profile's unknown layer")
@@ -270,14 +261,12 @@ profiles:
 		t.Errorf("provisioned = %v, want nothing (validation precedes provisioning)", prov.clusters)
 	}
 
-	// A clean create (no config file) builds the cluster the scope
-	// commands below operate on, under the same prefix and state root.
+	// Build the cluster the scope commands below operate on.
 	if _, _, err := runCommand(t, prov, "create", "--prefix", "t", "--count", "1",
 		"--profile", "minimal", "--state-root", stateRoot); err != nil {
 		t.Fatalf("clean create failed: %v", err)
 	}
 
-	// The same config file must not block any scope command.
 	out, _, err := runCommand(t, prov, "list", "--config", cfgFile)
 	if err != nil {
 		t.Fatalf("list with the typo'd config failed: %v", err)
@@ -301,8 +290,8 @@ profiles:
 }
 
 // The cleanup hint must appear after every failed create, including
-// failures that happen before any record is written (the old code gated the
-// hint on having records, which hid live clusters).
+// failures before any record is written (records must not gate the
+// hint).
 func TestCreateFailureAlwaysPrintsCleanupCommand(t *testing.T) {
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	prov := &cliFakeProvisioner{clusters: map[string]bool{}, createErr: "docker exploded"}
@@ -320,10 +309,8 @@ func TestCreateFailureAlwaysPrintsCleanupCommand(t *testing.T) {
 	}
 }
 
-// The printed cleanup command must survive a copy-paste into a real shell
-// when the state root contains spaces and a single quote: the test extracts
-// the rendered line from a failed create's stderr and executes it through
-// sh with a stub kind-ocp that records its argv.
+// The printed cleanup command must survive a copy-paste into a real
+// shell when the state root contains spaces and a single quote.
 func TestCreateFailureCleanupCommandIsShellSafe(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX sh available")
@@ -370,19 +357,17 @@ func TestCreateFailureCleanupCommandIsShellSafe(t *testing.T) {
 	}
 }
 
-// The printed cleanup command must not depend on the config-file lookup it
-// does not carry: a create whose --config flag beat a losing KIND_OCP_CONFIG
-// (here: a nonexistent path) prints a delete line that still has to work
-// when pasted into that same shell. The test extracts the line, splits it
-// with a real sh under the original environment, and runs the split words
-// through the real command tree in that same environment.
+// The printed cleanup command must not depend on the config-file lookup
+// it does not carry: pasted into the same shell whose KIND_OCP_CONFIG
+// lost to --config, it must still delete only the printed prefix's
+// clusters.
 func TestCreateFailureCleanupCommandIgnoresLosingConfigEnv(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX sh available")
 	}
 	stateRoot := filepath.Join(t.TempDir(), "state")
-	// The config file create used: readable, but its count fails create
-	// validation after resolution (the flag still beats the env path).
+	// The config file's count fails create validation after resolution
+	// (the flag still beats the env path).
 	cfgFile := filepath.Join(t.TempDir(), "cfg.yaml")
 	if err := os.WriteFile(cfgFile, []byte("count: 0\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -406,8 +391,7 @@ func TestCreateFailureCleanupCommandIgnoresLosingConfigEnv(t *testing.T) {
 		t.Fatalf("stderr = %q, want a kind-ocp delete line", errOut)
 	}
 
-	// Split the pasted line the way a real shell would, under the original
-	// environment (KIND_OCP_CONFIG still pointing at the losing path).
+	// Split the pasted line the way a real shell would.
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "argv")
 	stub := filepath.Join(dir, "kind-ocp")
@@ -430,9 +414,8 @@ func TestCreateFailureCleanupCommandIgnoresLosingConfigEnv(t *testing.T) {
 		t.Fatalf("the pasted command delivered %q, want %q", args, want)
 	}
 
-	// The words the shell delivered, run through the real command tree in
-	// the same losing environment: the delete must succeed and stay scoped
-	// to the printed prefix and state root.
+	// The shell-delivered words, run through the real command tree in
+	// the same losing environment: the delete must stay scoped.
 	scoped := &cliFakeProvisioner{clusters: map[string]bool{"t-1": true, "t-2": true, "other-1": true}}
 	out, _, err := runCommandEnv(t, scoped, map[string]string{"KIND_OCP_CONFIG": losingEnv}, args...)
 	if err != nil {
@@ -448,9 +431,9 @@ func TestCreateFailureCleanupCommandIgnoresLosingConfigEnv(t *testing.T) {
 	}
 }
 
-// pasteEnv builds the environment a pasted command runs in: the test's own
-// environment minus the KIND_OCP_* variables and PATH, the stub directory
-// first on PATH, and the given (losing) KIND_OCP_CONFIG.
+// pasteEnv builds the environment a pasted command runs in: the test's
+// own environment minus KIND_OCP_* and PATH, the stub directory first on
+// PATH, and the given (losing) KIND_OCP_CONFIG.
 func pasteEnv(stubDir, configEnv string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -462,14 +445,13 @@ func pasteEnv(stubDir, configEnv string) []string {
 	return append(env, "PATH="+stubDir+":/usr/bin:/bin", "KIND_OCP_CONFIG="+configEnv)
 }
 
-// The readiness gate must also bite through the CLI: a provisioned cluster
-// whose nodes never report Ready fails create (it used to exit 0 because
-// kind's internal wait reports timeouts as success).
+// The readiness gate must bite through the CLI: a cluster whose nodes
+// never report Ready fails create (kind's wait reports timeouts as
+// success).
 func TestCreateFailsWhenNodesNeverReady(t *testing.T) {
 	prov := &cliFakeProvisioner{clusters: map[string]bool{}, api: newFakeAPIServer(t, false)}
 	cfgFile := filepath.Join(t.TempDir(), "cfg.yaml")
-	// A short nodeReady timeout keeps the test fast; the API server keeps
-	// reporting the node not Ready.
+	// A short nodeReady timeout keeps the test fast.
 	content := "timeouts:\n  nodeReady: 10ms\n"
 	if err := os.WriteFile(cfgFile, []byte(content), 0o600); err != nil {
 		t.Fatal(err)

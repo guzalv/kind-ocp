@@ -301,13 +301,9 @@ func TestGetRefusesUnreviewedRedirects(t *testing.T) {
 	}
 }
 
-// TestGetRefusedRedirectsNeverNameTheHost pins the hostname half of
-// the diagnostics rule, the shape a review-round probe found: a
-// redirect's Location is upstream-provided text, its host included,
-// so a refused redirect's failure carries the fixed unreviewed-host
+// A refused redirect's failure carries the fixed unreviewed-host
 // reason and the original reviewed URL — never the refused target's
-// hostname — and the refusal happens inside the redirect policy,
-// before the hop request is ever sent.
+// hostname (a redirect's Location is upstream-provided text).
 func TestGetRefusedRedirectsNeverNameTheHost(t *testing.T) {
 	const hostMarker = "UPSTREAM-ONLY-HOSTNAME-MARKER"
 	c, tr, _, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
@@ -329,9 +325,7 @@ func TestGetRefusedRedirectsNeverNameTheHost(t *testing.T) {
 		t.Errorf("the refusal does not name the original reviewed URL: %v", err)
 	}
 	// Refusal before send: the destination rule runs inside the
-	// redirect policy, before the hop request is issued, so the
-	// marker host is never addressed — not on the first attempt and
-	// not on any retry.
+	// redirect policy, so the marker host is never addressed.
 	if tr.requestedMatching(hostMarker) {
 		t.Errorf("the unreviewed target was addressed: %v", tr.requests)
 	}
@@ -450,10 +444,9 @@ func TestGetDoesNotRetryClientErrors(t *testing.T) {
 	}
 }
 
-// TestGetRetries403OnlyOnARateLimitSignal pins the 403 half of the
-// retry rule: GitHub serves its rate limits as 403 as well as 429, so
-// a 403 carrying the X-RateLimit pair or a parseable Retry-After is
-// retried with the header-derived wait — and an ordinary 403 stays
+// The 403 half of the retry rule: GitHub serves its rate limits as
+// 403 as well as 429, so a 403 carrying a rate-limit signal is
+// retried with the header-derived wait — an ordinary 403 stays
 // terminal.
 func TestGetRetries403OnlyOnARateLimitSignal(t *testing.T) {
 	t.Run("403 with the X-RateLimit pair recovers", func(t *testing.T) {
@@ -601,11 +594,10 @@ func TestGetBoundsRedirectLoops(t *testing.T) {
 	}
 }
 
-// TestGetRefusesUserinfo pins the no-userinfo half of the destination
-// rule, on the request URL and on redirect targets alike: Go derives
-// Basic credentials from userinfo and sends them to the host, so a
-// URL carrying userinfo is refused before any such request leaves the
-// client.
+// The no-userinfo half of the destination rule, on the request URL
+// and redirect targets alike: Go derives Basic credentials from
+// userinfo and sends them to the host, so such a URL is refused
+// before any request leaves the client.
 func TestGetRefusesUserinfo(t *testing.T) {
 	t.Run("on the request URL", func(t *testing.T) {
 		c, tr, _, _ := testClient(map[string][]fakeResponse{}, "api.example.test")
@@ -879,20 +871,14 @@ func TestGetTreatsALocationlessRedirectAsFinal(t *testing.T) {
 }
 
 // TestRedirectFailuresNeverNameTheTarget pins the diagnostics rule the
-// fixed-reason classification exists for: the live Quay blob redirect
-// carries signed query values in its Location, and a Location can
-// carry userinfo too, so no failure message may contain the redirect
-// target — only the original reviewed URL and the reason class. The
-// secret marker planted in every target must stay absent from the
-// error, whatever fails: the destination rule, the Location's own
-// parse (net/http parses a Location before consulting the redirect
-// policy and embeds it raw in the failure), the transport on the hop,
-// or the redirect bound (the exhausted-chain *url.Error names the
-// loop's URL, its query included). net/http wraps every Do failure in
-// a *url.Error naming the last request — the hop target, its query
-// included, or the raw Location for a policy refusal — so the
-// classification at the reporting boundary is what keeps all of it
-// out.
+// fixed-reason classification exists for: a redirect's Location can
+// carry signed query values and userinfo, and net/http wraps every Do
+// failure in a *url.Error naming the last request, so no failure
+// message may contain the redirect target — only the original
+// reviewed URL and the reason class. The secret marker planted in
+// every target must stay absent whatever fails: the destination
+// rule, the Location's own parse, the transport on the hop, or the
+// redirect bound.
 func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 	const secret = "SUPER-SECRET-SIGNED-VALUE"
 	cases := []struct {
@@ -931,9 +917,8 @@ func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 	t.Run("transport failure on the hop", func(t *testing.T) {
 		// Four transport failures — one per attempt — so the final
 		// error is the hop's cause, not the fake's exhausted-queue
-		// message. net/http wraps each in a *url.Error naming the hop
-		// target with its query; the surfaced error must carry only
-		// the fixed reason class.
+		// message; the surfaced error must carry only the fixed
+		// reason class.
 		tr := &fakeTransport{
 			queues: map[string][]fakeResponse{
 				"https://api.example.test/hop": {
@@ -970,10 +955,8 @@ func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 	})
 	t.Run("a real dial failure on an allowed hop", func(t *testing.T) {
 		// The same rule over a real transport: a redirect to a
-		// reviewed host on a dead port (the verifier's probe shape —
-		// what net/http actually returns is a *url.Error naming the
-		// dialed address) surfaces as the fixed reason and the
-		// original URL, never the hop.
+		// reviewed host on a dead port surfaces as the fixed reason
+		// and the original URL, never the hop.
 		hop := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "https://127.0.0.1:1/target?sig="+secret, http.StatusFound)
 		}))
@@ -1003,12 +986,11 @@ func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 	})
 	t.Run("an unparseable Location over a real server", func(t *testing.T) {
 		// net/http embeds the raw Location verbatim in its own
-		// parse-failure message ("failed to parse Location header
-		// %q", client.go), so the classification — not the message —
-		// keeps those bytes out. The invalid percent escape must sit
-		// in the PATH: url.Parse keeps a query's escapes raw (a bad
-		// escape there parses fine and the redirect is followed),
-		// while a path escape is unescaped and rejected.
+		// parse-failure message, so the classification — not the
+		// message — keeps those bytes out. The invalid percent escape
+		// must sit in the PATH: url.Parse keeps a query's escapes raw
+		// (a bad escape there parses fine and the redirect is
+		// followed), while a path escape is unescaped and rejected.
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", "https://api.example.test/leaked%zz"+secret)
 			w.WriteHeader(http.StatusFound)
@@ -1039,10 +1021,10 @@ func TestRedirectFailuresNeverNameTheTarget(t *testing.T) {
 	})
 	t.Run("the redirect bound on a self-redirecting server with a signed query", func(t *testing.T) {
 		// The bound's own failure: the exhausted-chain *url.Error
-		// names the loop's URL, its query included, so the surfaced
-		// reason must be the fixed bound text and the original URL.
-		// The signed query enters at the first hop and rides every
-		// later one — the original request itself stays clean.
+		// names the loop's URL, its query included — the signed query
+		// enters at the first hop and rides every later one — so the
+		// surfaced reason must be the fixed bound text and the
+		// original URL.
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			loc := r.URL.RequestURI()
 			if r.URL.RawQuery == "" {
@@ -1128,16 +1110,10 @@ func TestGetTimesOutAcrossTheRedirectChain(t *testing.T) {
 	}
 }
 
-// TestGetDiscardsNon200Bodies pins the diagnostics rule the review
-// round found missing, over real TLS servers: a redirect whose
-// Location carries a signed query value, answered by a 403 whose body
-// echoes the request URI it was served — the shape a redirected error
-// page takes — must surface as the reviewed URL and the status alone.
-// The body is discarded unread, so nothing it echoes can reach the
-// diagnostic; and the 403 server also proves, on the real transport,
-// that the redirected request carried no Referer (net/http derives one
-// from the previous hop before consulting the redirect policy; the
-// policy deletes it).
+// The diagnostics rule over real TLS servers: a redirected 403 whose
+// body echoes the request URI it was served must surface as the
+// reviewed URL and the status alone; the 403 server also proves the
+// redirected request carried no Referer.
 func TestGetDiscardsNon200Bodies(t *testing.T) {
 	const secret = "SUPER-SECRET-SIGNED-VALUE"
 	referers := make(chan string, 1)
@@ -1188,11 +1164,10 @@ func TestGetDiscardsNon200Bodies(t *testing.T) {
 		t.Error("the 403 server was never reached, so nothing proved the Referer rule")
 	}
 	t.Run("a rate-limited 403, retried", func(t *testing.T) {
-		// The committed shape above ends at one attempt (an ordinary
-		// 403 is terminal); a 403 carrying a rate-limit signal is
-		// retried, and every retried attempt's echoed body must be
-		// discarded too — the leak shape is per response, not per
-		// exchange.
+		// An ordinary 403 is terminal; a 403 carrying a rate-limit
+		// signal is retried, and every retried attempt's echoed body
+		// must be discarded too — the leak shape is per response, not
+		// per exchange.
 		var hits atomic.Int64
 		target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)

@@ -29,9 +29,8 @@ func TestQuote(t *testing.T) {
 	}
 }
 
-// The contract is paste-ability: whatever Quote renders must reassemble to
-// the exact original word when a real POSIX shell parses it. This test asks
-// an actual sh to do the parsing rather than trusting the string shape.
+// The contract is paste-ability: whatever Quote renders must reassemble
+// to the exact original word when a real POSIX shell parses it.
 func TestQuoteRoundTripsThroughShell(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX sh available")

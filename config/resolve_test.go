@@ -47,7 +47,7 @@ func TestResolveDefaults(t *testing.T) {
 	}
 }
 
-// The precedence contract (AC-2.2): flag > env > file > default.
+// The precedence contract: flag > env > file > default.
 func TestResolvePrecedence(t *testing.T) {
 	file := writeConfig(t, "prefix: from-file\ncount: 3\nprofile: from-file\n")
 
@@ -143,8 +143,8 @@ func TestResolveRejectsBadInput(t *testing.T) {
 		})
 	}
 
-	// Create-only input is validated by ValidateCreate, not Resolve: the
-	// scope commands must never be blocked by it.
+	// Create-only input is validated by ValidateCreate, not Resolve:
+	// the scope commands must never be blocked by it.
 	t.Run("create-only values resolve but fail ValidateCreate", func(t *testing.T) {
 		flags := func(count int) Flags { return Flags{Count: &count} }
 		for _, count := range []int{0, -1, 65} {
@@ -198,9 +198,8 @@ func TestLoadFileRejectsTrailingDocuments(t *testing.T) {
 }
 
 func TestResolveFileCountZeroFails(t *testing.T) {
-	// `count: 0` is an explicit value, not an omitted one: ValidateCreate
-	// rejects it rather than silently falling back to the default of 2, but
-	// Resolve accepts it so scope commands are not blocked by the file.
+	// `count: 0` is explicit, not omitted: ValidateCreate rejects it,
+	// but Resolve accepts it so scope commands are not blocked.
 	file := writeConfig(t, "count: 0\n")
 	cfg, err := Resolve(Flags{ConfigPath: strPtr(file)}, Env{})
 	if err != nil {
@@ -212,7 +211,6 @@ func TestResolveFileCountZeroFails(t *testing.T) {
 	if err := cfg.ValidateCreate(); err == nil {
 		t.Fatal("expected ValidateCreate to reject count: 0")
 	}
-	// A valid file count still wins over the default.
 	file = writeConfig(t, "count: 3\n")
 	cfg, err = Resolve(Flags{ConfigPath: strPtr(file)}, Env{})
 	if err != nil {
@@ -263,9 +261,8 @@ clusters:
 }
 
 func TestResolveClusterOverrideScope(t *testing.T) {
-	// An override for a cluster outside the current count is a create-only
-	// problem: Resolve accepts it so scope commands (delete, list, verify,
-	// kubeconfig) are never blocked by it; ValidateCreate rejects it.
+	// An override for a cluster outside the current count is a
+	// create-only problem: Resolve accepts it; ValidateCreate rejects it.
 	file := writeConfig(t, `
 count: 2
 clusters:
@@ -366,9 +363,8 @@ func TestCloneIsIndependent(t *testing.T) {
 	cfg.Layers["nested"] = mustYAMLNode(t, "region: eu")
 
 	clone := cfg.Clone()
-	// Mutating the original after cloning must not affect the clone: not
-	// by replacing map entries, and not by writing through the profile
-	// slices and YAML node trees those entries point at.
+	// Mutating the original after cloning must not affect the clone,
+	// including through the profile slices and YAML node trees.
 	cfg.Prefix = "other"
 	cfg.Count = 9
 	cfg.Clusters["p-1"] = ClusterOverride{Profile: "full"}
@@ -414,13 +410,10 @@ func mustYAMLDecodeRegion(t *testing.T, node yaml.Node) string {
 	return s.Region
 }
 
-// YAML node graphs parsed from a config file are not trees: a
-// self-referencing alias (`&x` on a mapping, `*x` inside it) parses into a
-// cycle, one anchor aliased several times parses into shared nodes, and
-// aliases in two layer entries share one target node. Clone must terminate
-// on such graphs — the naive recursive copy exhausts the stack — must not
-// share any node with the original, and must preserve cross-entry sharing:
-// one cloned target, not a fresh copy of the target graph per entry.
+// YAML node graphs are not trees: a self-referencing alias parses into
+// a cycle, and an anchor aliased from two layer entries shares one
+// target node. Clone must terminate, share no node with the original,
+// and preserve cross-entry sharing.
 func TestCloneHandlesAliasGraphs(t *testing.T) {
 	file := writeConfig(t, `
 layers:
@@ -448,10 +441,8 @@ layers:
 		}
 	}
 
-	// Aliases in two layer entries share one target node, so their clones
-	// must share one cloned target rather than repeat the target graph
-	// once per entry, and that target must be a new node, not the
-	// original's.
+	// Aliases in two layer entries share one target node, so their
+	// clones must share one new cloned target.
 	first, second := clone.Layers["alias-one"], clone.Layers["alias-two"]
 	if first.Alias == nil || first.Alias != second.Alias {
 		t.Fatalf("aliases in two layer entries must share one cloned target, got %p and %p", first.Alias, second.Alias)
@@ -460,8 +451,7 @@ layers:
 		t.Fatal("the shared cloned target is a node of the original")
 	}
 
-	// Ordinary aliases still resolve through the clone: every reference
-	// to a shared anchor decodes to the anchor's content.
+	// Ordinary aliases still resolve through the clone.
 	var shared struct {
 		First, Second, Third struct {
 			Version string `yaml:"version"`
@@ -475,8 +465,7 @@ layers:
 		t.Errorf("references decoded through the clone = %+v, want v1 at every reference", shared)
 	}
 
-	// The shared cloned target carries the anchor's content, so an alias
-	// entry still decodes to it through the clone.
+	// The shared cloned target carries the anchor's content.
 	var viaAlias struct {
 		First struct {
 			Version string `yaml:"version"`
@@ -492,10 +481,9 @@ layers:
 }
 
 // collectLayerNodes returns every node pointer reachable from the layer
-// settings through Content and Alias. The walk is cycle-safe because alias
-// graphs can be self-referencing. It starts at each map value's children:
-// map values are per-map copies that two maps never share, so node sharing
-// between an original and its clone can only appear below the roots.
+// settings; cycle-safe because alias graphs can be self-referencing. It
+// starts below each map value: map values are per-map copies, so sharing
+// can only appear below the roots.
 func collectLayerNodes(ls map[string]yaml.Node) map[*yaml.Node]bool {
 	seen := make(map[*yaml.Node]bool)
 	var walk func(*yaml.Node)
@@ -519,9 +507,8 @@ func collectLayerNodes(ls map[string]yaml.Node) map[*yaml.Node]bool {
 }
 
 // An explicitly empty --config disables config-file lookup entirely,
-// KIND_OCP_CONFIG included. kind-ocp pins it in the commands it prints for
-// humans to paste, so those commands cannot be broken by a losing config
-// source in the paste environment.
+// KIND_OCP_CONFIG included — the pin that makes printed commands
+// paste-safe.
 func TestResolveExplicitEmptyConfigDisablesLookup(t *testing.T) {
 	empty := ""
 	cfg, err := Resolve(Flags{ConfigPath: &empty}, Env{ConfigPath: "/nonexistent/kind-ocp.yaml"})
@@ -532,7 +519,6 @@ func TestResolveExplicitEmptyConfigDisablesLookup(t *testing.T) {
 		t.Errorf("prefix = %q, want the default %q (no file may be read)", cfg.Prefix, DefaultPrefix)
 	}
 
-	// Without the flag, the environment path is still read and still fails.
 	if _, err := Resolve(Flags{}, Env{ConfigPath: "/nonexistent/kind-ocp.yaml"}); err == nil {
 		t.Fatal("expected the env config path to be read when no --config flag was passed")
 	}
@@ -579,8 +565,8 @@ layers:
 		t.Errorf("custom profile layers = %v", p.Layers)
 	}
 
-	// The raw layer settings section must round-trip through layers.Env
-	// (covered in the layers package tests); here we assert it is carried.
+	// The raw layer settings section must round-trip through layers.Env;
+	// here we only assert it is carried.
 	if _, ok := cfg.Layers["olm"]; !ok {
 		t.Fatal("layers.olm section not parsed")
 	}

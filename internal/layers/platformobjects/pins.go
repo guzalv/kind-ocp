@@ -2,16 +2,12 @@ package platformobjects
 
 // The upstream provenance of this layer's managed content: the two
 // OpenShift operator repositories the assets are regenerated from and
-// the commits pinned there. tools/regenerate rewrites exactly the
-// managed content these coordinates address, and tools/check-pins
-// compares the same content against the same upstreams — the pins live
-// here so both read one source.
-//
-// The commits are full 40-hex SHAs, never a branch: both repos'
-// default branch is "main", and "master" only resolves through
-// GitHub's post-rename redirect. To bump a pin, edit it here and
-// re-run `make regenerate` (or resolve the repo's latest commit and
-// do both); review the resulting asset diff like any vendored content.
+// the commits pinned there. tools/regenerate and tools/check-pins both
+// read these coordinates. The commits are full 40-hex SHAs, never a
+// branch: both repos' default branch is "main", and "master" only
+// resolves through GitHub's post-rename redirect. To bump a pin, edit
+// it here and re-run `make regenerate`; review the resulting asset
+// diff like any vendored content.
 const (
 	// KubeAPIServerOperatorRepo is the repository behind both SCC
 	// manifests and the apiServerArguments default.
@@ -22,8 +18,7 @@ const (
 	KubeControllerManagerOperatorRepo = "cluster-kube-controller-manager-operator"
 )
 
-// The pinned upstream commits (recorded as each repo's main HEAD when
-// the pin was taken; see the comment on each).
+// The pinned upstream commits (main HEAD when each pin was taken).
 const (
 	// KubeAPIServerOperatorCommit pins cluster-kube-apiserver-operator:
 	// the source of both SCC manifests and of the apiServerArguments

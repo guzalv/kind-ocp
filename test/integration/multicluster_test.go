@@ -60,15 +60,15 @@ func defaultProfileClient(t *testing.T, prefix string, count int) (*kindocp.Clie
 // pin pattern, like the CO catalog), pulled by the kubelet once.
 const podLevelNodePortImage = "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 
-// assertPodLevelNodePortReachable proves AC-1.4's literal property on
-// the live clusters: a pod running on the source cluster reaches a
+// assertPodLevelNodePortReachable proves the literal property on the
+// live clusters: a pod running on the source cluster reaches a
 // NodePort service on the target cluster by node IP. It builds the
 // same service shape the product's check builds — a selectorless
 // NodePort Service whose hand-written EndpointSlice points at the
 // target's own apiserver endpoint, so kube-proxy's real NodePort path
-// carries the traffic — and runs a digest-pinned busybox client pod on
-// the source. The Central-to-Sensor pattern is exactly this shape with
-// real workloads instead of the probe pod.
+// carries the traffic — and runs a digest-pinned busybox client pod
+// on the source. The Central-to-Sensor pattern is exactly this shape
+// with real workloads instead of the probe pod.
 func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, target string, sourceKC, targetKC string) {
 	t.Helper()
 	const ns = "kind-ocp-it-nodeport"
@@ -82,8 +82,6 @@ func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, 
 		t.Fatal(err)
 	}
 
-	// The target's apiserver endpoint: the address its own kubernetes
-	// service routes to.
 	esList, err := targetCS.DiscoveryV1().EndpointSlices("default").List(ctx, metav1.ListOptions{
 		LabelSelector: discoveryv1.LabelServiceName + "=kubernetes",
 	})
@@ -176,14 +174,14 @@ func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, 
 	}
 }
 
-// TestCreateDefaultCountFullProfileAndVerify is the
-// canonical run: the default count (2) with the default profile (full,
-// all six layers) on a real Docker daemon. Both clusters come up
-// (cluster 1 first, cluster 2 concurrently — the create path's
-// fan-out), every layer's check passes on both, the cross-cluster
-// NodePort check passes in both directions, and the pod-level property
-// AC-1.4 names — a pod on cluster 1 reaching a NodePort service on
-// cluster 2 by node IP — is proven directly with a client pod.
+// TestCreateDefaultCountFullProfileAndVerify is the canonical run:
+// the default count (2) with the default profile (full, all six
+// layers) on a real Docker daemon. Both clusters come up (cluster 1
+// first, cluster 2 concurrently — the create path's fan-out), every
+// layer's check passes on both, the cross-cluster NodePort check
+// passes in both directions, and the pod-level property — a pod on
+// cluster 1 reaching a NodePort service on cluster 2 by node IP — is
+// proven directly with a client pod.
 func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
@@ -212,8 +210,6 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 		}
 	}
 
-	// Per-cluster state: each kubeconfig exists, is private, and works
-	// against its own cluster.
 	var instanceIDs []string
 	for _, rec := range records {
 		kc, err := client.Kubeconfig(ctx, rec.Name)
@@ -237,8 +233,6 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 		t.Errorf("both clusters report instance %q; two clusters must be two instances", instanceIDs[0])
 	}
 
-	// Verify: every check passes on both clusters, including the
-	// cross-cluster NodePort check in both directions.
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
@@ -256,8 +250,6 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 		t.Errorf("cross-cluster lines = %d, want one per cluster (2)", cross)
 	}
 
-	// The AC-1.4 property, asserted at pod level: a pod on cluster 1
-	// reaches a NodePort service on cluster 2 by node IP.
 	kc1, err := client.Kubeconfig(ctx, prefix+"-1")
 	if err != nil {
 		t.Fatal(err)
@@ -268,7 +260,6 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	}
 	assertPodLevelNodePortReachable(ctx, t, prefix+"-1", prefix+"-2", kc1, kc2)
 
-	// Delete removes both clusters and all state; idempotent.
 	deleted, err := client.Delete(ctx)
 	if err != nil {
 		t.Fatalf("delete: %v", err)
@@ -282,7 +273,7 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	assertNoLeftoverContainers(t, prefix)
 }
 
-// TestCreateCountThreeConcurrent is the N=3 acceptance (AC-1.2):
+// TestCreateCountThreeConcurrent is the N=3 acceptance:
 // clusters 2 and 3 are created concurrently with the full profile —
 // concurrent layer application included (the PoC's parallel-deploy
 // lesson) — and no per-cluster state corrupts: three complete records,
@@ -320,9 +311,8 @@ func TestCreateCountThreeConcurrent(t *testing.T) {
 	t.Logf("three full-profile clusters in %s (cluster 1 sequential-first, 2 and 3 concurrent)", time.Since(started).Round(time.Second))
 
 	// Each record's kubeconfig still fronts exactly its own live
-	// instance before Verify re-exports the files: the concurrent wave
-	// must leave every cluster's state pointing at the cluster it
-	// provisioned, not a sibling's.
+	// instance: the concurrent wave must leave every cluster's state
+	// pointing at the cluster it provisioned, not a sibling's.
 	for _, rec := range records {
 		kc, err := client.Kubeconfig(ctx, rec.Name)
 		if err != nil {

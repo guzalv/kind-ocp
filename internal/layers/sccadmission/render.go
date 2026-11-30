@@ -29,8 +29,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/kube"
 )
 
-// The names of everything the layer installs. Fixed, not settings: they
-// are the layer's identity inside one cluster, and the TLS secret's DNS
+// The names of everything the layer installs; the TLS secret's DNS
 // names (serviceDNSNames) derive from them.
 const (
 	webhookNamespace  = "scc-admission"
@@ -40,20 +39,14 @@ const (
 	webhookConfig     = "scc-admission"
 	webhookName       = "scc-admission.kind-ocp.io"
 
-	// namespaceNameLabel is the label every Kubernetes apiserver stamps
-	// on every namespace with the namespace's own name (GA since 1.21).
-	// The MutatingWebhookConfiguration selects on it, so the effective
-	// scope is exactly the configured watchedNamespaces list — a
-	// namespace removed from that list stops being mutated the moment
-	// the configuration is re-applied, with no label to go stale.
+	// namespaceNameLabel is the label every apiserver stamps on every
+	// namespace (GA since 1.21). Selecting on it makes the configured
+	// list the exact scope, with no label to go stale.
 	namespaceNameLabel = "kubernetes.io/metadata.name"
 
-	// tlsFingerprintAnnotation carries a SHA-256 fingerprint of the TLS
-	// secret's material on the webhook Deployment's pod template. Every
-	// Apply re-renders it from the secret the run settled on, so a
-	// changed secret changes the template and the Deployment controller
-	// rolls the pods to remount it — including the case where an earlier
-	// run rewrote the secret but died before the roll completed.
+	// tlsFingerprintAnnotation carries a SHA-256 of the TLS material on
+	// the pod template, so a changed secret rolls the pods — including
+	// a secret an earlier run rewrote but never rolled onto.
 	tlsFingerprintAnnotation = "scc-admission.kind-ocp.io/tls-sha256"
 
 	containerPort    = int32(8443)
@@ -63,34 +56,29 @@ const (
 )
 
 // webhookMutatePath and webhookPort are the admission route the
-// registration's service reference and the Service itself must agree
-// on; one pair of constants feeds both renders and the drift check so
-// they cannot fall out of step.
+// registration and the Service must agree on; one pair of constants
+// feeds both renders and the drift check.
 const (
 	webhookMutatePath = "/mutate"
 	webhookPort       = int32(443)
 )
 
-// The layer's default settings, as documented in the package doc.
+// The layer's default settings.
 const (
 	defaultWatchedNamespace = "openshift-compliance"
 	defaultRunAsUser        = int64(1001)
 )
 
 // DefaultBuilderImage is the pinned builder stage of the webhook
-// image's docker build — the only pinned external input of the image
-// (the source comes from this repo, embedded). The digest is the
-// multi-arch index of golang:1.27.4-alpine, the Go toolchain this
-// module builds with (go.mod), so the webhook compiles inside the
-// image with the same toolchain that tests it. Bump it together with
-// go.mod's Go version; the image tag is derived from the rendered
-// Dockerfile, so a bump rolls the webhook automatically.
+// image's docker build — the image's only pinned external input. The
+// digest is the multi-arch index of the golang toolchain this module
+// builds with, so the webhook compiles with the toolchain that tests
+// it. Bump it together with go.mod's Go version; the image tag derives
+// from the rendered Dockerfile, so a bump rolls the image.
 const DefaultBuilderImage = "docker.io/library/golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280"
 
-// serviceDNSNames are the names the webhook's serving certificate must
-// cover. The apiserver dials the Service's DNS name; the longer forms
-// cost nothing and keep the certificate valid against resolvers that
-// expand differently.
+// serviceDNSNames are the names the serving certificate must cover:
+// the apiserver dials a resolver-dependent form of the Service's name.
 func serviceDNSNames() []string {
 	fqdn := webhookService + "." + webhookNamespace
 	return []string{
@@ -102,12 +90,10 @@ func serviceDNSNames() []string {
 }
 
 // namespaceObjects renders the namespaces the layer owns: the webhook's
-// own, plus every watched namespace (created if absent — the namespaces
-// the Compliance Operator will deploy into exist before anything deploys
-// into them). The webhook's own namespace is never rendered twice. A
-// namespace that leaves the configured list is left in place, merely
-// unwatched: the layer never deletes a namespace, which may hold a
-// consumer's workloads.
+// own plus every watched namespace, created if absent. A namespace that
+// leaves the configured list is left in place, merely unwatched — the
+// layer never deletes a namespace, which may hold a consumer's
+// workloads.
 func namespaceObjects(s settings) []*unstructured.Unstructured {
 	objs := []*unstructured.Unstructured{namespaceObject(webhookNamespace)}
 	for _, ns := range s.WatchedNamespaces {
@@ -126,19 +112,13 @@ func namespaceObject(name string) *unstructured.Unstructured {
 	})
 }
 
-// deployment renders the webhook Deployment. The image is the locally
-// built, locally loaded one, so it is never pulled: imagePullPolicy
-// Never fails loudly (ErrImageNeverPull) if the load did not happen,
-// instead of pulling some unrelated image a registry might serve under
-// the name. The pod template carries tlsFingerprint — the SHA-256 of the
-// TLS material the secret holds — so the Deployment controller rolls the
-// pods whenever that material changes; the layer never deletes pods
-// itself. The webhook itself runs non-root, without privileges it does
-// not use, on a read-only root filesystem — the scratch image has
-// nothing to write anyway — and without a ServiceAccount token: the
-// webhook serves admission reviews and never calls the Kubernetes API,
-// so the default token the apiserver would otherwise mount is a live
-// cluster credential nothing uses.
+// deployment renders the webhook Deployment. imagePullPolicy Never
+// fails loudly (ErrImageNeverPull) if the load did not happen, instead
+// of pulling whatever a registry serves under the name. The pod
+// template carries tlsFingerprint, the roll trigger for a changed
+// secret. The webhook runs unprivileged and without a ServiceAccount
+// token: it never calls the Kubernetes API, so the default token would
+// be a live cluster credential nothing uses.
 func deployment(s settings, imageRef, tlsFingerprint string) *unstructured.Unstructured {
 	labels := map[string]string{"app": webhookDeployment}
 	runAsNonRoot := true
@@ -207,11 +187,9 @@ func service() *unstructured.Unstructured {
 }
 
 // mutatingWebhookConfiguration renders the admission registration: pod
-// CREATE operations in the configured watched namespaces, routed to the
-// webhook's Service, trusting the CA that signed the webhook's serving
-// certificate. The namespaceSelector matches the built-in name label
-// against the configured list, so the scope is the list — nothing else.
-// See the package doc for the failurePolicy trade-off.
+// CREATE in the watched namespaces, routed to the webhook's Service,
+// trusting the CA that signed the serving certificate. See the package
+// doc for the failurePolicy trade-off.
 func mutatingWebhookConfiguration(s settings, caCertPEM []byte) *unstructured.Unstructured {
 	return mustUnstructured(&admissionregv1.MutatingWebhookConfiguration{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "admissionregistration.k8s.io/v1", Kind: "MutatingWebhookConfiguration"},
@@ -252,22 +230,13 @@ func mutatingWebhookConfiguration(s settings, caCertPEM []byte) *unstructured.Un
 
 func ptrTo[T any](v T) *T { return &v }
 
-// registrationDriftProblems reports every way the stored
-// MutatingWebhookConfiguration's registration drifts from the shape the
-// layer renders, as check-failure detail lines. The comparison covers
-// the fields that decide the registration's reach — the entry count
-// and name, the namespaceSelector (the admission scope), the
-// objectSelector and matchConditions (both evaluated against the
-// incoming request before the webhook is called, both able to narrow
-// which creates reach it), the rules (which operations on which
-// resources), and the service the entry routes to — but not the fields
-// a healthy apiserver defaults on storage (timeoutSeconds,
-// matchPolicy, the empty objectSelector), which no rendered object
-// carries. The caBundle is compared separately, against the live
-// secret. An empty return means the registration is exactly the
-// layer's, and only then does the check's probe pod say anything about
-// the scope it proves: a probe that passes in the watched namespaces
-// is silent about what a drifted registration mutates elsewhere.
+// registrationDriftProblems reports every way the stored registration
+// drifts from the shape the layer renders, as check-failure detail
+// lines. It compares the fields that decide the registration's reach —
+// entry count and name, selectors, matchConditions, rules, and the
+// routed service — but not the fields a healthy apiserver defaults on
+// storage; the caBundle is compared separately against the live
+// secret. An empty return is what earns the probe.
 func registrationDriftProblems(mwc *admissionregv1.MutatingWebhookConfiguration, s settings) []string {
 	var problems []string
 	if len(mwc.Webhooks) != 1 {
@@ -278,9 +247,8 @@ func registrationDriftProblems(mwc *admissionregv1.MutatingWebhookConfiguration,
 		problems = append(problems, fmt.Sprintf("the %s MutatingWebhookConfiguration's webhook entry is named %q, want %q", webhookConfig, wh.Name, webhookName))
 	}
 
-	// The namespaceSelector is the admission scope. An empty selector
-	// matches every namespace; only the single built-in-name match
-	// against the configured list is the layer's scope.
+	// The namespaceSelector is the admission scope: an empty one
+	// matches every namespace.
 	selector := wh.NamespaceSelector
 	switch {
 	case selector == nil || (len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0):
@@ -298,21 +266,19 @@ func registrationDriftProblems(mwc *admissionregv1.MutatingWebhookConfiguration,
 		}
 	}
 
-	// The objectSelector is evaluated against the object the create
-	// carries, before the webhook is called. The layer renders none
-	// (the API defaults it to the empty selector, which matches every
-	// object), so nil and empty are both the layer's shape — but a
-	// nonempty one can match the probe's own static label while
-	// ordinary pods in the same watched namespace pass unmutated, and
-	// every probe would still pass.
+	// The objectSelector is evaluated against the created object before
+	// the webhook is called. The API defaults a missing one to the
+	// empty selector, so nil and empty are both the layer's shape — but
+	// a nonempty one can match the probe's own label while ordinary
+	// pods pass unmutated, and every probe would still pass.
 	if sel := wh.ObjectSelector; sel != nil && (len(sel.MatchLabels) != 0 || len(sel.MatchExpressions) != 0) {
 		problems = append(problems, fmt.Sprintf("the %s webhook's objectSelector %+v is not empty, which the layer never renders: it can select the probe's own pods while ordinary pod creates in the watched namespaces pass unmutated, and a probe that passes would prove nothing about them", webhookName, *sel))
 	}
 
-	// matchConditions are CEL expressions evaluated before the webhook
-	// is called; the layer renders none. A condition can admit the
-	// probe's creates while refusing ordinary ones — the same
-	// false-pass shape a nonempty objectSelector produces.
+	// matchConditions are CEL expressions evaluated before the call; the
+	// layer renders none, and one can admit the probe's creates while
+	// refusing ordinary ones — the same false-pass shape a nonempty
+	// objectSelector produces.
 	if n := len(wh.MatchConditions); n != 0 {
 		problems = append(problems, fmt.Sprintf("the %s webhook carries %d matchConditions, want none: a condition is evaluated before the webhook is called and can admit the probe's creates while ordinary pod creates in the watched namespaces pass unmutated", webhookName, n))
 	}
@@ -341,12 +307,10 @@ func registrationDriftProblems(mwc *admissionregv1.MutatingWebhookConfiguration,
 	return problems
 }
 
-// tlsFingerprint derives the deployment annotation from the secret's TLS
-// material: a SHA-256 over the three fields in a fixed key order, so any
-// change to what the webhook would serve changes the pod template and
-// rolls the Deployment. It is computed from the secret's effective data
-// — kept or freshly generated — never from what this run did, so a run
-// that interrupts after rewriting the secret still converges on retry.
+// tlsFingerprint derives the deployment annotation from the secret's
+// TLS material: a SHA-256 over the three fields in a fixed key order,
+// computed from the secret's effective data, so a run interrupted
+// after rewriting the secret still converges on retry.
 func tlsFingerprint(data map[string][]byte) string {
 	h := sha256.New()
 	for _, key := range []string{secretCAKey, "tls.crt", "tls.key"} {
@@ -356,14 +320,11 @@ func tlsFingerprint(data map[string][]byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// The builderImage pin, checked as a whole reference. The grammar is the
-// image-reference grammar (distribution/reference): an optional registry
-// domain with an optional port, a slash-separated lowercase repository
-// path, an optional tag, and — mandatory here — a sha256 digest of
-// exactly 64 lowercase hex digits. The value is interpolated verbatim
-// into the Dockerfile (FROM), so anything that is not one well-formed
-// reference, a multiline or whitespace-carrying string included, must be
-// refused before docker ever sees it.
+// The builderImage pin as a whole reference. The value is interpolated
+// verbatim into the Dockerfile (FROM), so anything that is not exactly
+// one well-formed reference carrying a sha256 digest — a multiline or
+// whitespace-carrying string included — must be refused before docker
+// ever sees it.
 var (
 	builderNameComponent = `[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*`
 	builderDomain        = `(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])` +
@@ -373,10 +334,10 @@ var (
 	builderImage = regexp.MustCompile(`^(?:` + builderName + `)(?::` + builderTag + `)?@sha256:[0-9a-f]{64}$`)
 )
 
-// validateBuilderImage enforces the builderImage pin: exactly one valid
-// image reference carrying an exact SHA-256 digest. An unpinned builder
-// would float the image this layer's admission webhook runs; a malformed
-// one would inject into the Dockerfile the build runs.
+// validateBuilderImage enforces the pin: exactly one valid image
+// reference carrying a sha256 digest. An unpinned builder would float
+// the image the webhook runs; a malformed one would inject into the
+// Dockerfile the build runs.
 func validateBuilderImage(ref string) error {
 	if builderImage.MatchString(ref) {
 		return nil
@@ -386,9 +347,8 @@ func validateBuilderImage(ref string) error {
 
 // mustUnstructured converts one typed object to the unstructured form
 // the apply path takes. It cannot fail for the objects this package
-// renders (plain API structs with JSON tags), so the callers stay
-// linear; a conversion error would be a programming bug, and panicking
-// names it at the source instead of at the first apply.
+// renders; a conversion error is a programming bug, and panicking
+// names it at the source.
 func mustUnstructured(obj runtime.Object) *unstructured.Unstructured {
 	converted, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
@@ -397,22 +357,19 @@ func mustUnstructured(obj runtime.Object) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: converted}
 }
 
-// webhookGoMod is the module file of the standalone build context: the
-// embedded source plus this file form a dependency-free module, which
-// is what lets the builder stage compile it with GOPROXY=off — the
-// image build needs no network beyond the pinned builder itself.
+// webhookGoMod is the module file of the standalone build context: a
+// dependency-free module, which is what lets the builder stage compile
+// it with GOPROXY=off — no network beyond the pinned builder.
 const webhookGoMod = `module scc-admission-webhook
 
 go 1.27
 `
 
 // dockerfile renders the image build: the digest-pinned golang builder
-// compiles the embedded webhook source into a static binary, and the
-// scratch stage ships exactly that binary. The hermeticity flags are
-// ENV, not build args, so no caller can weaken them: no cgo, no module
-// downloads (GOPROXY=off fails loudly on any surprise dependency), no
-// toolchain download (GOTOOLCHAIN=local — the pinned image must already
-// carry the toolchain the source needs).
+// compiles the embedded source into a static binary, and the scratch
+// stage ships exactly that binary. The hermeticity flags are ENV, not
+// build args, so no caller can weaken them (no cgo, no module
+// downloads, no toolchain download).
 func dockerfile(builderImage string) string {
 	return fmt.Sprintf(`# Generated by kind-ocp's scc-admission layer; the builder is the pinned
 # external input (DefaultBuilderImage), the source is this repo's embedded
@@ -428,10 +385,9 @@ ENTRYPOINT ["/scc-admission-webhook"]
 `, builderImage)
 }
 
-// buildContext returns the docker build context: the rendered
-// Dockerfile, the standalone module file, and the embedded webhook
-// source. The same bytes feed imageRef's hash, so the image reference
-// changes exactly when what goes into the image changes.
+// buildContext returns the docker build context. The same bytes feed
+// imageRef's hash, so the image reference changes exactly when what
+// goes into the image changes.
 func buildContext(s settings) map[string][]byte {
 	return map[string][]byte{
 		"Dockerfile": []byte(dockerfile(s.BuilderImage)),
@@ -441,13 +397,11 @@ func buildContext(s settings) map[string][]byte {
 	}
 }
 
-// imageRef derives the local image reference from the build inputs.
-// The reference carries no registry hostname (localhost/…) because the
-// image exists only on the local daemon and the cluster's nodes — it
-// is never pulled, and the Deployment's imagePullPolicy says so. The
-// tag is the hash of the build context, so the same source under the
-// same builder pin is the same image: a source or pin change rolls the
-// Deployment through a new tag, and an unchanged re-run is a no-op.
+// imageRef derives the local image reference from the build inputs:
+// no registry hostname (the image exists only locally and is never
+// pulled), and a tag that is the hash of the build context, so the
+// same source under the same builder pin is the same image and any
+// change rolls the Deployment through a new tag.
 func imageRef(s settings) string {
 	h := sha256.New()
 	for _, name := range []string{"Dockerfile", "go.mod", "main.go", "patch.go"} {
@@ -457,14 +411,9 @@ func imageRef(s settings) string {
 	return fmt.Sprintf("localhost/kind-ocp/%s:sha256-%s", Name, hex.EncodeToString(h.Sum(nil))[:16])
 }
 
-// materializeContext writes the docker build context — the rendered
-// Dockerfile, the standalone module file, and the embedded webhook
-// source — into one private temporary directory and returns its path.
-// The same bytes feed imageRef's hash, so the image reference changes
-// exactly when what goes into the image changes. The directory is the
-// layer's own content; the container-runtime invocation that turns it
-// into an image belongs to the provider (env.BuildImage), not here —
-// no layer invokes a container-runtime CLI directly.
+// materializeContext writes the docker build context into one private
+// temporary directory. The container-runtime invocation that turns it
+// into an image belongs to the provider (env.BuildImage), not here.
 func materializeContext(s settings) (string, error) {
 	dir, err := os.MkdirTemp("", "kind-ocp-scc-admission-")
 	if err != nil {
@@ -479,35 +428,21 @@ func materializeContext(s settings) (string, error) {
 	return dir, nil
 }
 
-// probeCleanupTimeout bounds each probe pod's cleanup: the delete and
-// the wait for the read that confirms it. It is independent of the
-// probe's own budget — the probe may have exhausted or been cancelled,
-// and its pod must still be removed — so the cleanup runs under a
-// fresh deadline that ignores the probe's cancellation
-// (context.WithoutCancel) but never runs unbounded.
+// probeCleanupTimeout bounds each probe pod's cleanup under a fresh
+// deadline (context.WithoutCancel): the probe may be cancelled or
+// exhausted, and its pod must still be removed — bounded, never
+// unbounded.
 const probeCleanupTimeout = 30 * time.Second
 
-// runProbe proves the admission path live from inside one watched
-// namespace: it creates pods that run non-root with no UID of their
-// own until one comes back from the API carrying an injected UID (the
-// create response is the object after admission) — the only observable
-// of the apiserver having loaded the MutatingWebhookConfiguration,
-// which lands on a delay of its own — then waits for that pod to reach
-// Running, the kubelet's acceptance of the injected UID (an unmutated
-// pod cannot get there: it fails with CreateContainerError), and
-// checks the UID is the configured one.
-//
-// The timeout bounds the whole probe through a deadline context derived
-// once here: every call the probe makes — the create attempts, the
-// Running wait, the final read — carries that deadline, so a stalled
-// apiserver fails the probe at the budget instead of hanging it. The
-// probe pod is deleted with its own short budget on every path after it
-// exists, the deletion confirmed by a read that no longer finds it, and
-// a cleanup failure fails the probe alongside the probe's own failure —
-// both are reported, so a failed probe that also left its pod behind
-// names the leftover: a check that left its pod behind reports nothing
-// it can be trusted on. The pod is the webhook's own image started with
-// an argument (it idles), so the probe pulls nothing.
+// runProbe proves the admission path live from one watched namespace:
+// it creates pods that run non-root with no UID until one comes back
+// carrying an injected UID — the create response is the object after
+// admission, the only observable of the apiserver having loaded the
+// registration — then waits for Running (the kubelet's acceptance; an
+// unmutated pod fails with CreateContainerError) and checks the UID.
+// The pod is deleted on every path after it exists, the deletion
+// confirmed by read; a cleanup failure fails the probe alongside the
+// probe's own failure.
 func runProbe(ctx context.Context, cs kubernetes.Interface, wantUID int64, imageRef, namespace string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -536,16 +471,10 @@ func runProbe(ctx context.Context, cs kubernetes.Interface, wantUID int64, image
 }
 
 // deleteProbePod removes one probe pod under its own short deadline,
-// derived from the probe's context values but not its cancellation or
-// deadline (the probe is typically over by now, failed or cancelled,
-// and its pod still has to go). Removal is proven, not requested: the
-// API accepting the delete (a 202 as much as a 200) is not the pod
-// being gone, so the cleanup waits, within the same deadline, for a
-// read that no longer finds the pod. uid, when known, becomes a delete
-// precondition — the pod is removed only if it is still the object
-// that was read or created, so a name taken over by anything else is
-// never deleted by this cleanup. A pod that is already gone is
-// success; anything else is an error the caller surfaces.
+// independent of the probe's cancellation. Removal is proven, not
+// requested: the API accepting the delete is not the pod being gone.
+// uid, when known, is a delete precondition, so a name taken over by
+// anything else is never deleted by this cleanup.
 func deleteProbePod(parent context.Context, cs kubernetes.Interface, namespace, name string, uid types.UID, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
 	defer cancel()
@@ -560,12 +489,10 @@ func deleteProbePod(parent context.Context, cs kubernetes.Interface, namespace, 
 }
 
 // waitForPodGone polls until one read no longer finds the named pod —
-// the only proof of deletion — under the cleanup context's own
-// deadline. A read that fails without saying NotFound is not proof
-// either way: it is retried, the last failure surfacing when the
-// deadline runs out. A pod still present after its deletion was
-// accepted (a finalizer can hold one indefinitely) fails the wait
-// naming the leftover; the wait never strips a finalizer to succeed.
+// the only proof of deletion. A read that fails without saying
+// NotFound is retried. A pod still present after its deletion was
+// accepted (a finalizer can hold one indefinitely) fails the wait; it
+// never strips a finalizer to succeed.
 func waitForPodGone(ctx context.Context, cs kubernetes.Interface, namespace, name string) error {
 	var last string
 	for {
@@ -590,28 +517,16 @@ func waitForPodGone(ctx context.Context, cs kubernetes.Interface, namespace, nam
 
 // probeRetryInterval spaces the admission attempts: the apiserver
 // loads MutatingWebhookConfigurations through a watch, which lands on
-// a delay of its own (observed at several seconds on a fresh kind
-// apiserver), and each attempt costs one create and one delete against
-// the local API.
+// a delay of several seconds on a fresh kind apiserver.
 const probeRetryInterval = time.Second
 
 // createProbePod sends one probe pod create as exactly one wire POST.
-// Two mechanisms would otherwise re-send it behind the caller's back:
-// client-go retries requests automatically — any 5xx or 429 answered
-// with a Retry-After header, up to ten times by default — and Go's
-// http.Client follows a 307/308 by re-sending the original request and
-// body to the redirect target, no retry policy consulted. Either
-// makes one typed Create call many POSTs under one name: a later POST
-// can succeed and be cleaned up while an earlier one is still
-// pending, and that earlier one can then commit after the
-// deletion-confirming read, leaving a pod behind a passing probe. The
-// probe's create therefore goes through the layer's own clientset —
-// the one client set every layer request uses, its transport refusing
-// redirects — borrowing its CoreV1 REST client (the same generated
-// construction the typed Create issues through) with retries
-// disabled: the same request minus the replay. Reads and deletes keep
-// the typed methods: a retried read is another observation, and a
-// retried delete stays UID-preconditioned and read-confirmed.
+// client-go retries 5xx/429-with-Retry-After automatically, and Go's
+// http.Client follows a 307/308 by re-sending the original POST;
+// either replay can commit after the deletion-confirming read,
+// leaving a pod behind a passing probe. The create therefore borrows
+// the layer's no-redirect clientset with retries disabled; reads and
+// deletes keep the typed methods.
 func createProbePod(ctx context.Context, cs kubernetes.Interface, namespace string, pod *corev1.Pod) (*corev1.Pod, error) {
 	var created corev1.Pod
 	err := cs.CoreV1().RESTClient().Post().
@@ -627,53 +542,30 @@ func createProbePod(ctx context.Context, cs kubernetes.Interface, namespace stri
 	return &created, nil
 }
 
-// awaitMutation polls the admission path until a freshly created probe
-// pod comes back with a UID injected, returning that pod and how many
-// attempts it took. Every attempt generates its own ownership token
-// and sends its create under a name retained beforehand — as exactly
-// one wire POST (createProbePod: no retries, no redirects followed) —
-// so a create whose outcome is unknown — the transport dropped it, the
-// apiserver answered 5xx or a redirect, the caller's context ended
-// mid-request — is resolved by that name and that token before
-// another attempt is made. One answer settles it: a
-// pod carrying this attempt's token is adopted (and deleted, when it
-// came back unmutated, under the UID the read observed). Every other
-// answer the resolving read can give settles nothing, because a
-// create still in flight can commit after the read — the foreign
-// holder the read observed can go away and let it land, and a pod
-// that did land can carry no token, admission able to strip it — so a
-// free name and a foreign-held name both leave the outcome unknown:
-// the probe fails naming the pod instead of retrying under a fresh
-// name. A create answered AlreadyExists is the one failure that needs
-// no resolution: the API refused it onto a held name, a refused
-// create never commits, and the next attempt goes under a fresh name
-// — decided on the POST's own response, never on a later read of the
-// name. Nothing is deleted without its ownership confirmed by
+// awaitMutation polls until a freshly created probe pod comes back
+// with a UID injected. Every attempt sends its create as exactly one
+// wire POST under a name retained beforehand, stamped with a fresh
+// ownership token; a create whose outcome is unknown is resolved by
+// that name and token before any next attempt — a pod carrying this
+// attempt's token is adopted, every other answer settles nothing (a
+// create still in flight can commit after the read), so the probe
+// fails naming the pod instead of retrying under a fresh name.
+// AlreadyExists is the one self-settling failure: a refused create
+// never commits. Nothing is deleted without ownership confirmed by
 // the token, and every deletion is preconditioned on the observed
-// UID. A pod that comes back unmutated is deleted and the next
-// attempt made under a fresh name; a context that ends — the probe
-// budget's deadline firing, or the caller aborting the run — fails
-// with the attempts counted and the causes named. The budget counts
-// as ended by the clock as well: the context's cancellation can lag
-// the deadline it carries, and a create that fails inside that gap —
-// client-go's rate limiter refuses a request that would wait past
-// the deadline, as an ordinary request error, not a context one —
-// must not displace the observation the probe has already recorded.
-// Transient API errors are retried within the same budget, the last
-// one reported.
-// The caller's context must carry the probe's deadline; every call
-// here, creates included, runs under it, so a stalled apiserver costs
-// the budget and not the run.
+// UID. The budget counts as ended by the clock as well as the
+// context: the cancellation can lag the deadline while client-go's
+// rate limiter already refuses a past-deadline request as an ordinary
+// error, and that artifact must not displace the observation already
+// recorded.
 func awaitMutation(ctx context.Context, cs kubernetes.Interface, imageRef, namespace string) (pod *corev1.Pod, attempts int, err error) {
 	deadline, hasDeadline := ctx.Deadline()
 	started := time.Now()
 	var lastProblem string
-	// budgetGone reports whether the probe's budget is over. The
-	// context is not the only authority: its cancellation can lag
-	// the deadline it carries, while client-go's rate limiter
-	// already refuses a request that would wait past that deadline —
-	// an ordinary request error, not a context one. A create can
-	// fail inside that gap, so the clock decides too.
+	// budgetGone reports whether the probe's budget is over. The clock
+	// decides too: the context's cancellation can lag its deadline,
+	// while client-go's rate limiter already refuses a past-deadline
+	// request as an ordinary error.
 	budgetGone := func() bool {
 		return ctx.Err() != nil || (hasDeadline && !time.Now().Before(deadline))
 	}
@@ -683,53 +575,41 @@ func awaitMutation(ctx context.Context, cs kubernetes.Interface, imageRef, names
 		token := probeAttemptToken()
 		created, createErr := createProbePod(ctx, cs, namespace, probePod(name, token, imageRef))
 		if createErr != nil {
-			// A create aborted by the caller's context or the deadline
-			// keeps the previous observation: the failure text is not an
-			// observation of the admission path, and the budget being
-			// gone — by the context or by the clock — is what the
-			// give-up returns below report.
+			// An aborted create keeps the previous observation; the
+			// budget being gone is what the give-up returns report.
 			if !budgetGone() || lastProblem == "" {
 				lastProblem = fmt.Sprintf("creating the probe pod: %v", createErr)
 			}
 			if !apierrors.IsAlreadyExists(createErr) {
-				// A failed create is not proof that nothing was
-				// created: the request can have been persisted before
-				// the failure, or still be in flight and commit after
-				// it. The attempt is resolved by its retained name and
-				// its own token — before any next attempt, and before
-				// anything is deleted.
+				// A failed create is not proof nothing was created:
+				// the request can have persisted or still commit
+				// after the failure. Resolve by name and token before
+				// any next attempt.
 				created, err = resolveCreate(ctx, cs, namespace, name, token)
 				if err != nil {
 					if !budgetGone() {
 						return nil, attempts, fmt.Errorf("creating the probe pod: %v; the attempt could not be resolved: %w", createErr, err)
 					}
-					// The probe's own context is done — the budget
-					// exhausted or the caller aborted — and the attempt's
-					// outcome is unknown on top of that. Both facts are
-					// reported: the probe's finding, and the pod the
-					// unresolved attempt may have left, by name.
+					// The budget is over and the attempt's outcome is
+					// unknown: report both the probe's finding and the
+					// pod it may have left, by name.
 					if lastProblem == "" {
 						lastProblem = "no observation was recorded"
 					}
 					cause := ctx.Err()
 					if cause == nil {
-						// The clock passed the deadline the context has
-						// not reported yet (budgetGone above): the budget
-						// is over all the same, by the exceeded deadline.
+						// The clock passed a deadline the context has
+						// not reported yet.
 						cause = context.DeadlineExceeded
 					}
 					return nil, attempts, fmt.Errorf("giving up on the admission probe after %d attempts: %w; the last attempt could not be resolved: %w (last observation: %s)", attempts, cause, err, lastProblem)
 				}
 			}
-			// AlreadyExists is the one create failure that settles
-			// itself: the API processed this POST and refused it onto
-			// a name something else holds, and a refused create never
-			// commits — nothing of this attempt's can be left behind,
-			// and the holder is not this attempt's to resolve. The
-			// next attempt goes under a fresh name, decided on the
-			// POST's own definitive response and never on a later
-			// read of the name, which cannot prove what a create
-			// still pending will do.
+			// AlreadyExists settles itself: the API refused the create onto
+			// a held name, a refused create never commits, and the next
+			// attempt goes under a fresh name — decided on the POST's own
+			// response, never a later read, which cannot prove what a
+			// pending create will do.
 		}
 		if created != nil {
 			if created.Spec.SecurityContext != nil && created.Spec.SecurityContext.RunAsUser != nil {
@@ -765,50 +645,21 @@ func awaitMutation(ctx context.Context, cs kubernetes.Interface, imageRef, names
 	}
 }
 
-// probeResolveTimeout bounds the resolution of one ambiguous create.
-// The budget is independent of the probe's own — the probe is
-// typically over by now, its context cancelled or exhausted, and the
-// attempt must still be resolved rather than abandoned — but never
-// unbounded. One definitive read resolves an attempt; the budget
-// exists for reads that keep failing.
+// probeResolveTimeout bounds the resolution of one ambiguous create,
+// independent of the probe's own budget — the attempt must still be
+// resolved, but never unbounded.
 const probeResolveTimeout = 5 * time.Second
 
 // resolveCreate settles one ambiguous probe-pod create by reading the
-// name the attempt retained: did the pod that create would have made
-// come to exist, and is it this attempt's? The answer comes from one
-// read, retried within its own bounded, cancellation-independent
-// budget (an apiserver that just failed a create can fail the read
-// too). Exactly one outcome settles the attempt:
-//
-//   - the name is held by a pod carrying this attempt's token: the
-//     attempt persisted it, and the pod is returned for the caller to
-//     treat exactly as a create's response — mutated, it becomes the
-//     probe's pod; unmutated, it is deleted and the admission path
-//     retried. Its UID travels with it, so the deletion is
-//     preconditioned on the object that was read.
-//
-// Every other outcome is an error naming the pod, because none of
-// them proves the create did not commit:
-//
-//   - the name is free: a create still in flight can commit after the
-//     read, and no number of repeated 404s changes that (they are
-//     more absence, not proof).
-//   - the name is held by a pod without this attempt's token: the
-//     holder can be foreign — and can go away between the read and a
-//     pending create's commit, letting the create land behind the
-//     read — or it can be the pod this attempt did persist, its token
-//     stripped by admission. It is not provably foreign, so it is
-//     never deleted, and the attempt is not provably failed, so it is
-//     never retried away.
-//   - no definitive read within the budget.
-//
-// The caller fails the probe with the error rather than retrying
-// under a fresh name. The pod, if any, is named for inspection
-// together with this attempt's ownership token, and the guidance
-// conditions any hand removal on that token: a matching name or the
-// static probe label alone is not proof of ownership, so the operator
-// — not the error text — establishes what the pod is before removing
-// it.
+// name the attempt retained. Exactly one outcome settles it: the name
+// held by a pod carrying this attempt's token, returned for the caller
+// to treat exactly as a create's response. Every other outcome is an
+// error naming the pod, because none proves the create did not commit:
+// a free name can be landed on by a create still in flight after the
+// read, and a foreign holder can go away and let it land — or be this
+// attempt's own pod with its token stripped by admission, so it is
+// never deleted. The caller fails the probe rather than retrying
+// under a fresh name.
 func resolveCreate(parent context.Context, cs kubernetes.Interface, namespace, name, attemptToken string) (*corev1.Pod, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), probeResolveTimeout)
 	defer cancel()
@@ -847,12 +698,9 @@ func deref(uid *int64) int64 {
 }
 
 // The probe pod's stamps. The static app label marks the pod as a
-// kind-ocp probe for anyone reading the cluster; the per-attempt
-// token under probeAttemptLabelKey is what ownership is decided on:
-// fresh for every attempt of every run and independent of the pod's
-// name, so a pod that merely shares the static label — another
-// run's leftover under a colliding name, or a foreign pod a create
-// was answered AlreadyExists against — is never this attempt's to
+// kind-ocp probe; the per-attempt token is what ownership is decided
+// on — fresh for every attempt and independent of the name, so a pod
+// that merely shares the static label is never this attempt's to
 // adopt or delete.
 const (
 	probeLabelKey        = "app"
@@ -861,12 +709,10 @@ const (
 )
 
 // probePod renders the throwaway probe pod: non-root with no UID of
-// its own — the exact shape the webhook exists to admit — running the
-// webhook image in its idle mode, never restarted, never pulled, and
-// without a ServiceAccount token (the probe never calls the Kubernetes
-// API; the create, the reads, and the cleanup are the caller's). The
-// static app label identifies it as a probe; the attempt token is the
-// ownership marker a later resolution decides on.
+// its own (the shape the webhook exists to admit), the webhook image
+// in its idle mode, never restarted, never pulled, without a
+// ServiceAccount token (the create, reads, and cleanup are the
+// caller's).
 func probePod(name, attemptToken, imageRef string) *corev1.Pod {
 	runAsNonRoot := true
 	return &corev1.Pod{
@@ -889,31 +735,27 @@ func probePod(name, attemptToken, imageRef string) *corev1.Pod {
 	}
 }
 
-// probePodName returns a fresh probe pod name: random because a probe
-// from an earlier run may still be terminating under the deterministic
-// alternative, and a create against a Terminating object is a conflict
-// the probe has no interest in.
+// probePodName returns a fresh probe pod name: random, because a probe
+// from an earlier run may still be terminating under a deterministic
+// name, and a create against a Terminating object is a conflict.
 func probePodName() string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		// crypto/rand never fails on the platforms kind-ocp runs on; a
-		// failed read still yields distinct-enough bytes from a zeroed
-		// buffer only by luck, so fall back to the clock.
+		// crypto/rand never fails on the platforms kind-ocp runs on;
+		// fall back to the clock.
 		return fmt.Sprintf("kind-ocp-scc-probe-%d", time.Now().UnixNano())
 	}
 	return "kind-ocp-scc-probe-" + hex.EncodeToString(b[:])
 }
 
 // probeAttemptToken returns the per-attempt ownership token: fresh
-// random bytes for every attempt, independent of the pod's name, so
-// ownership of a resolved pod is decided by a value only this attempt
-// ever stamped — never by the name it happened to use, and never by
-// the static label every probe pod shares.
+// random bytes, independent of the name, so ownership is decided only
+// by a value this attempt stamped — never the shared static label.
 func probeAttemptToken() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand never fails on the platforms kind-ocp runs on;
-		// the clock keeps distinct-enough tokens flowing instead.
+		// fall back to the clock.
 		return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(b[:])

@@ -7,8 +7,7 @@ import (
 )
 
 func TestName(t *testing.T) {
-	// Everything kind-ocp names today, plus the shapes near the rule's
-	// edges.
+	// The shapes near the rule's edges.
 	valid := []string{
 		"a",
 		"0",
@@ -17,8 +16,7 @@ func TestName(t *testing.T) {
 		"node-labels",
 		"openshift-api-crds",
 		"a-1",
-		// The pin shape: a full git commit SHA, as the
-		// openshift-api-crds layer pins its content.
+		// The pin shape: a full git commit SHA.
 		"54a3998d81eb911e1abb2ffab8b57bfd0571a735",
 	}
 	for _, id := range valid {
@@ -27,9 +25,9 @@ func TestName(t *testing.T) {
 		}
 	}
 
-	// Each rejection is either a name that would collide with another
-	// name on a case-insensitive or normalization-insensitive
-	// filesystem, or not a plain single path component at all.
+	// Each rejection would collide with another name on a
+	// case-insensitive or normalization-insensitive filesystem, or is
+	// not a plain path component.
 	invalid := []string{
 		"",           // nothing
 		".",          // current directory
@@ -51,8 +49,8 @@ func TestName(t *testing.T) {
 			t.Errorf("Name(%q) accepted, want rejected", id)
 			continue
 		}
-		// The error carries the identifier in %q form, escaped
-		// control characters included.
+		// The error carries the identifier in %q form, escaped control
+		// characters included.
 		if quoted := strconv.Quote(id); !strings.Contains(err.Error(), quoted) {
 			t.Errorf("Name(%q) error %q does not name the identifier", id, err)
 		}

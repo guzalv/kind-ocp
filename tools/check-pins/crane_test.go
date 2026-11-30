@@ -43,13 +43,10 @@ func craneFiles(t *testing.T, pages ...[]githubRelease) map[string]fakeResponse 
 	return files
 }
 
-// TestCheckCraneCurrent pins the all-clear: no go-containerregistry
-// release newer than the pin — the listing's newest stable release is
-// the pin, with a draft, a prerelease, and a stable non-plain tag
-// above it all excluded from the determination by their own
-// disciplines, and an older patch published after the pin not reading
-// as newer. Every decoy is derived from the pin, so the fixture
-// survives a pin bump.
+// The all-clear: no go-containerregistry release newer than the pin —
+// the decoys above it are excluded by their own disciplines, and
+// every decoy is derived from the pin, so the fixture survives a pin
+// bump.
 func TestCheckCraneCurrent(t *testing.T) {
 	tr := &fakeTransport{files: craneFiles(t, craneCurrentListing())}
 	res := checkCraneResult(t, tr, compliance.CraneModule, compliance.CraneVersion)

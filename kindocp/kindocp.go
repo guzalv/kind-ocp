@@ -1,10 +1,7 @@
 // Package kindocp is the façade over the provisioning loop: it creates N
-// clusters, applies the configured layers, and verifies the result. The CLI
-// is a thin skin over this package; external Go programs can use it directly
-// for the same behavior.
-//
-// New supplies the shipped defaults (builtin layer registry, kind
-// provisioner); Options overrides either for tests or alternate runtimes.
+// clusters, applies the configured layers, and verifies the result. New
+// supplies the shipped defaults; Options overrides them for tests or
+// alternate runtimes.
 package kindocp
 
 import (
@@ -31,10 +28,8 @@ import (
 	"github.com/guzalv/kind-ocp/provider"
 )
 
-// Options configures a Client. Config is required. Registry and Provisioner
-// default to the shipped implementations (the builtin layer registry and the
-// kind-as-library provisioner, which requires Docker); either can be
-// overridden for tests or alternate runtimes.
+// Options configures a Client. Config is required; Registry and Provisioner
+// default to the shipped implementations.
 type Options struct {
 	Config      *config.Config
 	Registry    *layers.Registry
@@ -44,29 +39,24 @@ type Options struct {
 
 // Client drives cluster lifecycle for one resolved configuration.
 type Client struct {
-	// cfg is a snapshot of the caller's Config taken at construction, so
-	// later mutations of the caller's copy cannot re-scope a live Client.
+	// cfg is a snapshot taken at construction, so later mutations of the
+	// caller's copy cannot re-scope a live Client.
 	cfg   *config.Config
 	reg   *layers.Registry
 	prov  provider.Provisioner
 	log   *slog.Logger
 	store *state.Store
 
-	// clientset builds a kubernetes client from a kubeconfig path. It is a
-	// field so tests can substitute a fake clientset; production callers
-	// get kube.NewClientset — the one typed constructor internal/kube
-	// builds, and it refuses redirects in the transport, so the lifecycle
-	// waits, the identity reads, and the cross-cluster check's creates
-	// and UID-preconditioned cleanup deletes can never be re-sent to an
-	// endpoint a redirect chose.
+	// clientset is a field so tests can substitute a fake; production
+	// callers get kube.NewClientset, whose transport refuses redirects,
+	// so requests can never be re-sent to an endpoint a redirect chose.
 	clientset func(kubeconfigPath string) (kubernetes.Interface, error)
 }
 
 // New builds a Client and opens the per-prefix state store. The prefix is
 // validated even for library-constructed Configs, so an unvalidated prefix
 // can never reach a filesystem join under the state root. The Config is
-// snapshotted (config.Config.Clone): the caller may freely reuse or mutate
-// its copy afterwards without re-scoping this client.
+// snapshotted; the caller may mutate its copy afterwards freely.
 func New(opts Options) (*Client, error) {
 	if opts.Config == nil {
 		return nil, errors.New("kindocp: Config is required")
@@ -105,31 +95,26 @@ func New(opts Options) (*Client, error) {
 func (c *Client) StateRoot() string { return c.store.Root() }
 
 // Record is the create result for one cluster: what kind-ocp provisioned
-// and applied. It mirrors the persisted state record without exposing the
-// storage layout.
+// and applied.
 type Record struct {
 	Name          string    `json:"name"`
 	Context       string    `json:"context"`
 	Profile       string    `json:"profile"`
 	Layers        []string  `json:"layers"`
 	KindNodeImage string    `json:"kindNodeImage"`
-	Status        string    `json:"status"` // RecordStatusPending or RecordStatusComplete
+	Status        string    `json:"status"`
 	CreatedAt     time.Time `json:"createdAt"`
-	// InstanceID identifies the cluster instance (the kube-system namespace
-	// UID). A create run binds it once the cluster's API answers, before
-	// any layer runs, so it is present on every complete record and on
-	// pending records whose run died mid-layer. It is empty only while a
-	// create is still converging the cluster or was interrupted before the
-	// API answered; such records are never trusted for reuse. It changes
-	// when a cluster is deleted and re-created under the same name.
+	// InstanceID identifies the cluster instance (the kube-system
+	// namespace UID), bound once the cluster's API answers and before any
+	// layer runs. It is empty only when the create never got that far;
+	// such records are never trusted for reuse.
 	InstanceID string `json:"instanceId,omitempty"`
 }
 
 // Record statuses.
 const (
-	// RecordStatusPending marks a cluster whose create run did not finish:
-	// it was provisioned and matches the recorded profile, but the layers
-	// may be partially applied.
+	// RecordStatusPending marks a cluster whose create run did not finish;
+	// the layers may be partially applied.
 	RecordStatusPending = "pending"
 	// RecordStatusComplete marks a cluster whose create run applied every
 	// layer.
@@ -149,94 +134,70 @@ func fromStateRecord(r state.Record) Record {
 	}
 }
 
-// Create creates every configured cluster and applies its layers:
-// cluster 1 alone first, then clusters 2..N concurrently (per-cluster
-// state isolation — each cluster's kubeconfig, record, and layer
-// application touch only its own paths). On failure the error names
-// each failing cluster and step; clusters are left in place for
-// debugging (AC-1.7). The concurrent wave runs to completion and
-// aggregates: an error in one cluster neither cancels the others
-// mid-layer nor hides their outcomes behind the first failure.
+// Create creates every configured cluster and applies its layers: cluster 1
+// alone first, then clusters 2..N concurrently. On failure the error names
+// each failing cluster and step; clusters are left in place for debugging
+// (AC-1.7). The concurrent wave runs to completion and aggregates: an error
+// in one cluster neither cancels the others mid-layer nor hides their
+// outcomes behind the first failure.
 //
-// Cluster 1 runs first by itself because its create establishes the
-// shared kind network and pulls the pinned node image — the two
-// cluster-scoped resources every later cluster depends on — so the
-// concurrent wave never races on either. A failure there stops the run
-// before any other cluster starts.
+// Cluster 1 runs first by itself because its create establishes the shared
+// kind network and pulls the pinned node image that every later cluster
+// depends on. A failure there stops the run before any other cluster starts.
 //
-// Every cluster's profile is resolved — and every profile the config
-// defines is validated against the registry, selected or not — before
-// the first cluster is provisioned, so an unknown profile, a typo'd
-// layer name in any defined profile, or an override of an ungenerated
-// cluster name fails before any cluster exists. An existing cluster is
-// reused only when its state record matches the requested node image and
-// profile and the live cluster is the instance the record is bound to;
-// anything else — including an unbound record from an interrupted create,
-// whose live cluster cannot be proven to be the recorded one — is rejected
-// with instructions to delete and re-create, because kind-ocp never
-// removes or upgrades applied layers.
+// Every profile is resolved — and every defined profile validated against
+// the registry, selected or not — before the first cluster is provisioned,
+// so a mistake fails before any cluster exists. An existing cluster is
+// reused only when its state record matches the request and the live
+// cluster is the instance the record is bound to; anything else is rejected
+// with instructions to delete and re-create, because kind-ocp never removes
+// or upgrades applied layers.
 func (c *Client) Create(ctx context.Context) ([]Record, error) {
 	plans, err := c.planClusters()
 	if err != nil {
 		return nil, err
 	}
 	// Cancellation is checked before any side effect runs, the state
-	// boundary included: a run that never started must not touch
-	// anything.
+	// boundary included.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// The store root is ensured — and the state boundary verified —
-	// once, before the fan-out: concurrent per-cluster walks then only
-	// ever find an already-marked root (the discipline state.walk
-	// prescribes for concurrent creation), and the host tune below
-	// runs only after the boundary has been verified: a run whose
-	// state root is refused must not have changed host settings on its
-	// way to failing.
+	// The store root is ensured — and the state boundary verified — once,
+	// before the fan-out: concurrent per-cluster walks then only find an
+	// already-marked root, and a refused state root never reaches the host
+	// tune below.
 	if _, err := c.store.EnsureRoot(); err != nil {
 		return nil, err
 	}
-	// Persist what this run set out to build — the number of clusters,
-	// in a private file beside the state marker — before anything is
-	// provisioned. Verify's whole-prefix count assertion reads that
-	// expectation instead of resolving the create-only count itself
-	// (§3.3: the CLI reads no create-only values outside create, so a
-	// plain verify under a different resolved count cannot drift the
-	// assertion), and an interrupted create leaves the expectation
-	// behind: the shortfall is reported by the next verify, not
-	// silently dropped with the cluster.
+	// Persist the intended cluster count before anything is provisioned:
+	// Verify's whole-prefix assertion reads this expectation (the CLI
+	// reads no create-only values outside create), and an interrupted
+	// create leaves the shortfall visible to the next verify.
 	if err := c.store.SetExpectedClusters(len(plans)); err != nil {
 		return nil, err
 	}
-	// Once per run, before anything is provisioned: the host tune the
-	// runtime asks for (kind's node containers need the inotify
-	// instances), best-effort and never fatal. Only a provisioner that
-	// implements the host-limit capability is asked — the real kind
-	// runtime — so a test double or a remote runtime never changes host
-	// settings. Cancellation and the state boundary have both been
-	// checked above; the raise itself re-checks cancellation before
-	// any write.
+	// The host tune the runtime asks for (kind's node containers need the
+	// inotify instances): once per run, best-effort, and only from a
+	// provisioner that implements the capability, so a test double or a
+	// remote runtime never changes host settings.
 	if raiser, ok := c.prov.(provider.HostLimitRaiser); ok {
 		raiser.RaiseHostLimits(ctx)
 	}
 
-	// records and errs are indexed by plan position, so no goroutine
-	// shares a slice header and the result order is the plan order
-	// regardless of completion order.
+	// records and errs are indexed by plan position: no goroutine shares a
+	// slice header, and the result order is the plan order.
 	records := make([]Record, len(plans))
 	errs := make([]error, len(plans))
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Cluster 1, sequential-first (see the doc comment).
 	rec, err := c.createCluster(ctx, plans[0])
 	if err != nil {
 		return nil, fmt.Errorf("cluster %s: %w", plans[0].name, err)
 	}
 	records[0] = fromStateRecord(rec)
 
-	// Clusters 2..N, concurrently.
 	var wg sync.WaitGroup
 	for i := 1; i < len(plans); i++ {
 		wg.Add(1)
@@ -245,9 +206,8 @@ func (c *Client) Create(ctx context.Context) ([]Record, error) {
 			rec, err := c.createCluster(ctx, plan)
 			if err != nil {
 				// Reported, not returned early: the wave runs to
-				// completion so every cluster's outcome is known and
-				// no in-flight layer application is cancelled out
-				// from under its record.
+				// completion so no in-flight layer application is
+				// cancelled out from under its record.
 				errs[i] = fmt.Errorf("cluster %s: %w", plan.name, err)
 				return
 			}
@@ -257,9 +217,7 @@ func (c *Client) Create(ctx context.Context) ([]Record, error) {
 	wg.Wait()
 
 	if err := errors.Join(errs...); err != nil {
-		// The successful clusters are still reported alongside the
-		// error, as the sequential loop did for the clusters before
-		// the failing one.
+		// The successful clusters are still reported alongside the error.
 		return nonNilRecords(records), err
 	}
 	return records, nil
@@ -283,21 +241,16 @@ type clusterPlan struct {
 }
 
 // planClusters validates the create-only configuration and resolves every
-// cluster's profile up front. A mistake in the last cluster's profile must
-// not leave the earlier clusters behind.
+// cluster's profile up front, so a mistake in the last cluster's profile
+// leaves nothing behind.
 func (c *Client) planClusters() ([]clusterPlan, error) {
 	if err := c.cfg.ValidateCreate(); err != nil {
 		return nil, err
 	}
-	// Every profile the config defines must resolve against the
-	// registry, selected or not: a typo in an unselected profile's
-	// layer list otherwise surfaces only on the run that finally
-	// selects it — or never — while the config file silently drifts
-	// from what this build can apply. The check lives here, in the
-	// create path, so the scope commands stay unaffected by it (§3.3);
-	// it tightens create (a config that previously created fine with a
-	// typo'd unselected profile now fails fast), which is the intent.
-	// Sorted for a deterministic error when several profiles are wrong.
+	// Every profile the config defines must resolve, selected or not: a
+	// typo in an unselected profile's layer list would otherwise surface
+	// only on the run that selects it — or never. Sorted for a
+	// deterministic error when several profiles are wrong.
 	defined := make([]string, 0, len(c.cfg.Profiles))
 	for name := range c.cfg.Profiles {
 		defined = append(defined, name)
@@ -339,10 +292,9 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 	}
 
 	createdAt := time.Now().UTC()
-	// previousID is the instance ID the existing record is bound to. It is
-	// empty on the fresh-create path and non-empty on every reuse (the
-	// reuse check rejects unbound records), so a retry rewrites its
-	// pending record without ever losing the binding.
+	// previousID is the instance ID the existing record is bound to;
+	// non-empty on every reuse (the reuse check rejects unbound records),
+	// so a retry rewrites its pending record without losing the binding.
 	var previousID string
 	if created {
 		log.Info("created kind cluster")
@@ -368,35 +320,28 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 		CreatedAt:     createdAt,
 		InstanceID:    previousID,
 	}
-	// The pending record marks the cluster as managed with this image and
-	// profile before anything slow runs. A create that dies mid-layer
-	// leaves an honest "pending" marker (not an unmanaged cluster), and a
-	// retry of the same instance reconciles from it. On the reuse path it
-	// carries the existing binding; on the fresh path it is unbound until
-	// the API answers below, and an unbound record is never re-adopted.
+	// The pending record marks the cluster as managed before anything slow
+	// runs: a create that dies mid-layer leaves an honest marker a retry
+	// reconciles from. On the fresh path it is unbound until the API
+	// answers below, and an unbound record is never re-adopted.
 	if err := c.store.WriteRecord(rec); err != nil {
 		return state.Record{}, fmt.Errorf("writing state record: %w", err)
 	}
 
-	// One bounded, context-aware readiness check on both the created and the
-	// reused path, before any layer touches the cluster. kind's internal
+	// One bounded readiness check before any layer runs. kind's internal
 	// wait reports a timeout as success, so it is deliberately not used.
 	if err := c.waitNodesReady(ctx, kubeconfigPath); err != nil {
 		return state.Record{}, fmt.Errorf("waiting for nodes Ready: %w", err)
 	}
 
-	// The API just proved responsive; bind the record to this cluster
-	// instance before any layer runs, so a same-named replacement can
-	// never be mistaken for the recorded one — not even by a pending
-	// record.
+	// The API just proved responsive; bind the record to this instance
+	// before any layer runs, so a same-named replacement can never be
+	// mistaken for the recorded one.
 	instanceID, err := c.clusterInstanceID(ctx, kubeconfigPath)
 	if err != nil {
 		return state.Record{}, fmt.Errorf("identifying cluster instance: %w", err)
 	}
 	if previousID != "" && instanceID != previousID {
-		// The cluster was replaced between the reuse check above and this
-		// binding read. Adopting the replacement would apply the recorded
-		// profile to a cluster kind-ocp knows nothing about.
 		return state.Record{}, errors.New(
 			"the cluster with this name was replaced while this run was converging it " +
 				"(same name, different instance) — delete and re-create")
@@ -419,20 +364,13 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 			// planClusters already validated this; guard anyway.
 			return state.Record{}, fmt.Errorf("layer %s is not registered", layerName)
 		}
-		// The cache service is bound per layer: the callback a layer
-		// receives can only address its own cache directory, under the
-		// one pin it passes (layers.CacheDirFunc).
+		// The cache service is bound per layer: a layer's callback can
+		// only address its own cache directory.
 		env.CacheDir = c.store.CacheDirFor(layerName)
-		// The image-loading service is bound per cluster, and only when
-		// the provisioner carries the optional capability
-		// (provider.ImageLoader): a runtime that cannot import images
-		// leaves the service unset, and a layer that needs it refuses
-		// to run rather than build an image nothing can run. The
-		// image-building service (provider.ImageBuilder) is bound the
-		// same way: the build itself is cluster-independent — it lands
-		// on the daemon — but it rides the same per-cluster env so a
-		// layer sees one binding rule for both halves of building and
-		// loading a local image.
+		// The image services are bound only when the provisioner carries
+		// the optional capabilities: a runtime that cannot build or
+		// import images leaves the service unset, and a layer that needs
+		// it refuses to run rather than half-run.
 		env.BuildImage = nil
 		env.LoadImage = nil
 		if builder, ok := c.prov.(provider.ImageBuilder); ok {
@@ -451,8 +389,6 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 	}
 
 	rec.Status = state.StatusComplete
-	// rec.InstanceID was bound above, before the layers ran; the completed
-	// record keeps that binding.
 	if err := c.store.WriteRecord(rec); err != nil {
 		return state.Record{}, fmt.Errorf("writing state record: %w", err)
 	}
@@ -460,14 +396,12 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 }
 
 // checkReuseCompatible rejects reusing an existing cluster that does not
-// match what this run requests. kind-ocp never removes or upgrades applied
-// layers, so a mismatched reuse would leave layers in place that verify no
-// longer checks; the caller is directed to delete and re-create instead.
-// The record must also be bound to the live cluster: a cluster deleted and
-// re-created under the same name is a different instance, and a record that
-// was never bound (its create run was interrupted before the identity was
-// recorded) cannot prove anything about the cluster that now carries the
-// name. Both are rejected; the cluster is kept, never deleted here.
+// match what this run requests: kind-ocp never removes or upgrades applied
+// layers, so a mismatched reuse would leave layers verify no longer checks.
+// The record must also be bound to the live cluster — a cluster re-created
+// under the same name is a different instance, and an unbound record cannot
+// prove anything about the cluster that now carries the name. Both are
+// rejected; the cluster is kept, never deleted here.
 func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, kubeconfigPath string) (state.Record, error) {
 	rec, found, err := c.store.Record(plan.name)
 	if err != nil {
@@ -532,28 +466,19 @@ func (c *Client) clusterInstanceID(ctx context.Context, kubeconfigPath string) (
 // Delete removes every cluster whose name has the exact generated shape
 // <prefix>-<positive integer> — including clusters left over from a run with
 // a larger count — and clears the whole per-prefix state directory. Names of
-// other prefixes are never touched, including overlapping ones (prefix
-// "team" does not match "team-dev-1"). Both halves are idempotent (AC-1.5):
-// a create after a delete starts from zero state.
+// other prefixes are never touched, including overlapping ones. Both halves
+// are idempotent (AC-1.5).
 //
-// The state boundary is checked before any lifecycle side effect: a
-// per-prefix state directory that exists but is not verifiably kind-ocp
-// state (wrong owner, non-private permissions, symlinks, or no state
-// marker) must never be removed, so delete refuses to run at all rather
-// than delete the clusters and strand unrecognized state behind them.
-// The whole deletion is then pinned to the tree that check verified —
-// the verified directory is held open for the deletion's lifetime and
-// compared before every handoff and before cleanup, so state that
-// replaces it at the same path mid-deletion (including a tree a
-// recycling filesystem would hand the very same inode numbers) is a
-// refusal, never a tree to write into or remove. An ancestor alias
-// re-pointed or removed while the clusters are being deleted is a
-// refusal before any further write — never a switch onto a different
-// tree. When no state exists at the start, the first handoff prepares
-// the tree — exclusively, so state that appears in between is a
-// refusal rather than an adoption — and the deletion stays pinned to
-// it, so cleanup removes only state this delete prepared. The held
-// directory is released on every return path, success or failure.
+// The state boundary is checked before any lifecycle side effect: a state
+// directory that exists but is not verifiably kind-ocp state is never
+// removed, so delete refuses to run rather than strand unrecognized state
+// behind the clusters. The deletion stays pinned to the verified tree — the
+// directory is held open and compared before every handoff and before
+// cleanup — so a tree that replaces it at the same path mid-deletion (or an
+// ancestor alias re-pointed) is a refusal, never a tree to write into or
+// remove. When no state exists, the first handoff prepares the tree
+// exclusively, so state that appears in between is a refusal rather than an
+// adoption.
 func (c *Client) Delete(ctx context.Context) ([]string, error) {
 	removal, err := c.store.RemovableRoot()
 	if err != nil {
@@ -569,13 +494,11 @@ func (c *Client) Delete(ctx context.Context) ([]string, error) {
 		if !config.IsGeneratedClusterName(c.cfg.Prefix, name) {
 			continue
 		}
-		// The kubeconfig path is resolved and preflighted under the
-		// tree this deletion is pinned to, before it reaches the
-		// provisioner: kind strips the cluster's context from that
-		// file, and kind's locking creates a missing parent
-		// directory 0755 — which the boundary checks would then
-		// (rightly) refuse. Remove clears whatever this had to
-		// create.
+		// The kubeconfig path is resolved and preflighted under the tree
+		// this deletion is pinned to, before it reaches the provisioner:
+		// kind's locking creates a missing parent directory 0755 — which
+		// the boundary checks would (rightly) refuse. Remove clears
+		// whatever this had to create.
 		kubeconfigPath, err := removal.KubeconfigPath(name)
 		if err != nil {
 			return deleted, err
@@ -671,27 +594,20 @@ type CheckResult struct {
 // (unknown cluster name, no clusters at all) return an error.
 //
 // The whole-prefix form (no names) is the audit form: it opens with the
-// cluster-count assertion — every cluster the last create set out to
-// build, per the expectation create persisted beside the state marker,
-// must be in the inventory — so a cluster whose container and state record
-// both vanished FAILs instead of dropping out of the checks (see
-// checkExpectedClusters). The assertion runs before the empty-inventory
-// refusal: with every cluster vanished, list selects nothing, and the
-// refusal alone would hide the audit FAIL behind a structural error.
-// When nothing exists and the assertion did not FAIL (a prefix create
-// never wrote an expectation for, or one that cannot be asserted), the
-// structural error stands as before. The named form keeps targeted
-// semantics, runs no count assertion, and meets the same refusal.
+// cluster-count assertion — every cluster the last create set out to build,
+// per the expectation create persisted, must be in the inventory — so a
+// cluster whose container and state record both vanished FAILs instead of
+// dropping out of the checks. The assertion runs before the empty-inventory
+// refusal, so with every cluster vanished the FAIL is not hidden behind a
+// structural error. The named form keeps targeted semantics and runs no
+// count assertion.
 //
-// Verify reports management state explicitly: an existing cluster without a
-// state record FAILs "managed-state" instead of passing vacuously with zero
-// layer checks, a record whose create run never finished FAILs
-// "create-status", and a record that is not bound to the live cluster
-// instance FAILs "instance-id". Clusters are selected by list, but every
-// record-derived check (management status, create status, instance
-// identity, context, layer list) reads one current record snapshot after
-// selection, so a record removed or replaced mid-verify fails against
-// current state instead of passing checks written for stale data.
+// Verify reports management state explicitly: an unmanaged cluster FAILs
+// "managed-state", an unfinished create FAILs "create-status", and a record
+// not bound to the live cluster instance FAILs "instance-id". Every
+// record-derived check reads one current record snapshot after selection,
+// so a record removed or replaced mid-verify fails against current state
+// instead of passing checks written for stale data.
 func (c *Client) Verify(ctx context.Context, names []string) ([]CheckResult, error) {
 	infos, err := c.List(ctx)
 	if err != nil {
@@ -699,15 +615,11 @@ func (c *Client) Verify(ctx context.Context, names []string) ([]CheckResult, err
 	}
 	var results []CheckResult
 	if len(names) == 0 {
-		// The count assertion first — it is the only check that can
-		// see a cluster that vanished entirely (list selects from the
-		// inventory, and nothing else names it). With every cluster
-		// gone it FAILs naming what is missing, and the results are
-		// returned without the structural error: the FAIL is the
-		// audit outcome, and the CLI exits non-zero on it. Any other
-		// outcome with an empty inventory (no expectation — a prefix
-		// create never populated — or one that cannot be asserted)
-		// keeps the structural error, exactly as before.
+		// The count assertion first — it is the only check that can see a
+		// cluster that vanished entirely (list selects from the inventory,
+		// and nothing else names it). With every cluster gone it FAILs and
+		// the results are returned without the structural error; any other
+		// empty-inventory outcome keeps the structural error.
 		count := c.checkExpectedClusters(infos)
 		results = append(results, count)
 		if len(infos) == 0 && count.Status != StatusFail {
@@ -729,9 +641,9 @@ func (c *Client) Verify(ctx context.Context, names []string) ([]CheckResult, err
 				return nil, fmt.Errorf("unknown cluster %q (known: %s)", want, joinNames(infos))
 			}
 			if selected[want] {
-				// A repeated name would reach the cross-cluster check
-				// as two peers that are one cluster: the pair count
-				// would be satisfied with nothing to connect to.
+				// A repeated name would reach the cross-cluster check as
+				// two peers that are one cluster: the pair count would be
+				// satisfied with nothing to connect to.
 				return nil, fmt.Errorf("cluster %q is named more than once; name each cluster once", want)
 			}
 			selected[want] = true
@@ -747,7 +659,6 @@ func (c *Client) Verify(ctx context.Context, names []string) ([]CheckResult, err
 		clusters = append(clusters, vc)
 	}
 	// The cross-cluster check runs after the per-cluster checks, over
-	// the clusters they verified: its sources and targets are exactly
 	// the clusters whose identity checks passed (§3.6).
 	results = append(results, c.checkCrossClusterNodePort(ctx, clusters)...)
 	return results, nil
@@ -793,16 +704,13 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 
 	results = append(results, c.checkNodesReady(ctx, info, kubeconfigPath))
 
-	// One current record snapshot drives every record-derived check below:
-	// management status, create status, instance identity, context, and
-	// the layer list. List only selected the cluster; a record removed or
-	// replaced after selection must fail against current state, not pass
-	// checks written for a snapshot — or, with the record gone, no checks
-	// at all.
+	// One current record snapshot drives every record-derived check below.
+	// A record removed or replaced after selection must fail against
+	// current state, not pass checks written for stale data.
 	rec, found, err := c.store.Record(info.Name)
 	if err != nil {
-		// list() read this record's directory moments ago; a read that
-		// fails now must not silently skip the record-derived checks.
+		// A read that fails now must not silently skip the
+		// record-derived checks.
 		results = append(results, CheckResult{
 			Cluster: info.Name,
 			Check:   "managed-state",
@@ -826,25 +734,21 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 	if stop {
 		return results, vc
 	}
-	// The record is bound to the live cluster instance: this cluster
-	// may take part in the cross-cluster check, as source or target,
-	// and the check's mutations stay bound to exactly this instance.
+	// The record is bound to the live cluster: this cluster may take
+	// part in the cross-cluster check, and the check's mutations stay
+	// bound to exactly this instance.
 	vc.instanceID = rec.InstanceID
 
-	// No CacheDir or LoadImage here, by design: the cache callback
-	// creates directories and image loading mutates the cluster's
-	// runtime, and Verify leaves no state behind. A layer whose Verify
-	// needs either must fail (nil service) rather than create state or
-	// load images during a verify run.
+	// No CacheDir or LoadImage here, by design: Verify leaves no state
+	// behind, and a layer whose Verify needs either must fail rather than
+	// create state or load images during a verify run.
 	env := layers.Env{
 		ClusterName: info.Name,
 		ContextName: rec.Context,
-		// The mutating layer checks are bound to the instance
-		// checkRecordIdentity just confirmed: the layer re-reads the
-		// cluster's identity through its own clients and refuses to
-		// mutate anything else, so a kubeconfig replaced between that
-		// check and the layer's load cannot turn the probe into a
-		// mutation of an unverified replacement.
+		// Bound to the instance checkRecordIdentity just confirmed: a
+		// kubeconfig replaced between that check and the layer's load
+		// cannot turn the probe into a mutation of an unverified
+		// replacement.
 		ClusterInstanceID: rec.InstanceID,
 		KubeconfigPath:    kubeconfigPath,
 		Log:               log,
@@ -872,21 +776,11 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 }
 
 // checkRecordIdentity verifies that the record describes the live cluster,
-// from the one snapshot the caller read after selecting the cluster. It
-// produces:
-//
-//   - create-status FAIL when the record is pending (the create run did not
-//     finish; a bound pending record can still be converged by re-running
-//     create);
-//   - instance-id FAIL, stopping further checks, when the record is not
-//     bound to a cluster instance (its create run was interrupted before
-//     the identity was recorded — the name alone proves nothing), when the
-//     live identity cannot be read, or when the live cluster is a different
-//     instance than the recorded one (it was probably deleted and
-//     re-created outside kind-ocp).
-//
-// stop=true means the remaining layer checks are meaningless against this
-// cluster; the caller must not run them.
+// from the snapshot the caller read after selecting the cluster. It FAILs
+// create-status when the record is pending, and FAILs instance-id — with
+// stop=true, skipping the remaining layer checks — when the record is not
+// bound to a cluster instance, when the live identity cannot be read, or
+// when the live cluster is a different instance than the recorded one.
 func (c *Client) checkRecordIdentity(ctx context.Context, name string, rec state.Record, kubeconfigPath string) (results []CheckResult, stop bool) {
 	if rec.Status == state.StatusPending {
 		results = append(results, CheckResult{
@@ -931,55 +825,27 @@ func (c *Client) checkRecordIdentity(ctx context.Context, name string, rec state
 }
 
 // expectedClustersCheck is the count assertion's name in verify output.
-// Its line is prefix-scoped (the CLUSTER column carries the prefix, not
-// a cluster name): it asserts a property of the whole prefix — the
-// inventory matches what create built — and no cluster can be named the
-// bare prefix (generated names are <prefix>-<integer>), so the line
-// never collides with a cluster's own.
+// Its line is prefix-scoped: no cluster can be named the bare prefix
+// (generated names are <prefix>-<integer>), so the line never collides
+// with a cluster's own.
 const expectedClustersCheck = "cluster-count"
 
-// checkExpectedClusters asserts the audit form's completeness: every
-// cluster the last create set out to build is in the inventory — the
-// union of the provisioner's clusters and the state records, which is
-// what list selected from. The expectation is what create persisted
-// beside the state marker, never the count this client happened to
-// resolve: the CLI reads create-only values only for create, so a
-// prefix created with --count 3 verified by a plain verify that would
-// resolve count 2 reports the create's truth (no drift, and no FAIL
-// from the survivor set shrinking).
+// checkExpectedClusters asserts that every cluster the last create set out
+// to build is in the inventory. The expectation is what create persisted,
+// never the count this client happened to resolve: the CLI reads
+// create-only values only for create, so a plain verify under a different
+// resolved count cannot drift the assertion.
 //
-// The check degrades to a SKIP — never a false FAIL, and never blocking
-// the clusters that exist — whenever the expectation cannot be asserted:
-// a state root written by an older binary carries none, an expectation
-// that cannot be read is corrupt state (the reason is reported, the
-// other checks still run), and so is a value no create could have
-// written — an integer outside create's range or a shape that is not an
-// integer at all (a string, a fraction, an overflow). The classifier is
-// create's own count bound (config.IsCreatableCount — create validates
-// 1..maxCount before persisting), and it runs before any name is
-// generated: a corrupt count can be arbitrarily large, and the
-// generated-name set is allocated to match the count, so classifying
-// first keeps both the FAIL detail (at most maxCount missing names) and
-// the memory verify spends bounded by what create can actually build.
-// Only one condition FAILs: a valid expectation with named clusters
-// missing from both the provisioner and state — exactly the
-// vanished-cluster case no other check can see, including the one
-// where every cluster vanished and list selected nothing. The FAIL's
-// recovery names the expected count and says to re-run the original
-// create command with the same prefix, configuration, and count. A
-// smaller count is a supported downscope — it rewrites the expectation
-// to the smaller count — and it can clear this failure without
-// restoring anything, but only when it excludes every missing cluster:
-// the first cluster (<prefix>-1) is inside every count create can
-// write, so a missing first cluster fails under every downscope. Extra
-// prefix-scoped clusters beyond the expectation are not a FAIL:
-// leftovers from a larger count are a supported state (create never
-// removes them), and each still gets its own lines below.
-//
-// The expected names come from Config.ClusterNames — the same entry
-// point create plans with — on a Config carrying just the persisted
-// expectation and the prefix, so the assertion cannot drift from what
-// create named the clusters.
+// The check degrades to a SKIP — never a false FAIL — whenever the
+// expectation cannot be asserted: no expectation (state written by an older
+// binary), an unreadable one, or a value no create could have written. The
+// classifier is create's own count bound (config.IsCreatableCount), and it
+// runs before any name is generated: a corrupt count can be arbitrarily
+// large, so classifying first keeps the FAIL detail and verify's memory
+// bounded. Only a valid expectation with named clusters missing from both
+// the provisioner and state FAILs. Extra prefix-scoped clusters beyond the
+// expectation are not a FAIL: leftovers from a larger count are supported
+// state, and each still gets its own lines below.
 func (c *Client) checkExpectedClusters(infos []ClusterInfo) CheckResult {
 	line := func(status CheckStatus, detail string) CheckResult {
 		return CheckResult{Cluster: c.cfg.Prefix, Check: expectedClustersCheck, Status: status, Detail: detail}
@@ -1036,8 +902,7 @@ func (c *Client) checkNodesReady(ctx context.Context, info ClusterInfo, kubeconf
 		result.Detail = err.Error()
 		return result
 	}
-	// One API call, but bounded like every other: a stalled response must
-	// fail the check, not hang verify.
+	// Bounded: a stalled response must fail the check, not hang verify.
 	checkCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeouts.NodeReady)
 	defer cancel()
 	ready, notReady, err := kube.NodesReady(checkCtx, cs)
@@ -1064,17 +929,14 @@ func (c *Client) checkNodesReady(ctx context.Context, info ClusterInfo, kubeconf
 // cluster name for this prefix; anything else is rejected before it can
 // reach a state path.
 //
-// The cached copy is returned only after the state boundary and the file
-// itself verify (store.CheckKubeconfig): a kubeconfig that is not a
-// private, caller-owned regular file — a restored tree, a tampered cache —
-// is refused instead of handed to kubectl. The returned path is the
-// symlink-resolved path that was verified. The re-exported copy is
-// verified the same way, and the verification must return exactly the
-// path the export wrote: a state root that moved during the export
-// (an ancestor alias re-pointed) means the verified file is some other
-// tree's pre-existing cache — not what was just exported — so the
-// answer is a refusal naming both trees, never a path into a tree the
-// call did not export into.
+// The cached copy is returned only after it verifies as a private,
+// caller-owned regular file (store.CheckKubeconfig); the returned path is
+// the symlink-resolved path that was verified. The re-exported copy is
+// verified the same way, and the verification must return exactly the path
+// the export wrote: a state root that moved during the export means the
+// verified file is some other tree's pre-existing cache, so the answer is a
+// refusal naming both trees, never a path into a tree the call did not
+// export into.
 func (c *Client) Kubeconfig(ctx context.Context, name string) (string, error) {
 	if !config.IsGeneratedClusterName(c.cfg.Prefix, name) {
 		return "", fmt.Errorf("unknown cluster %q (clusters for prefix %q are named %s-<i>)", name, c.cfg.Prefix, c.cfg.Prefix)
@@ -1107,11 +969,9 @@ func (c *Client) Kubeconfig(ctx context.Context, name string) (string, error) {
 		return "", err
 	}
 	// The export only counts when the state it wrote is the state this
-	// call verified: with the state root moved mid-export, the
-	// post-check verifies a different tree's pre-existing cache — not
-	// what kind just wrote — and returning it would hand out a
-	// kubeconfig this call never exported. There is no repair either:
-	// re-exporting into the new tree would follow the moved root.
+	// call verified: with the state root moved mid-export, the post-check
+	// verifies a different tree's pre-existing cache, and returning it
+	// would hand out a kubeconfig this call never exported.
 	verified, err := c.store.CheckKubeconfig(name)
 	if err != nil {
 		return "", fmt.Errorf("verifying the exported kubeconfig: %w", err)

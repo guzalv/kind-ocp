@@ -40,9 +40,9 @@ type Flags struct {
 	Count     *int
 	Profile   *string
 	StateRoot *string
-	// ConfigPath is the --config flag. A non-nil pointer to an empty string
-	// means --config was passed as empty ("--config ''"): config-file
-	// lookup is disabled, KIND_OCP_CONFIG included.
+	// ConfigPath is the --config flag. A non-nil pointer to an empty
+	// string ("--config ''") disables config-file lookup,
+	// KIND_OCP_CONFIG included.
 	ConfigPath *string
 }
 
@@ -56,10 +56,9 @@ type Env struct {
 
 var prefixPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
-// ValidatePrefix checks that prefix can start generated cluster names. It is
-// enforced both by Resolve and by consumers (the kindocp façade) that receive
-// a Config directly, so an unvalidated prefix can never reach a filesystem
-// join.
+// ValidatePrefix checks that prefix can start generated cluster names.
+// Enforced by Resolve and by consumers that receive a Config directly,
+// so an unvalidated prefix never reaches a filesystem join.
 func ValidatePrefix(prefix string) error {
 	if !prefixPattern.MatchString(prefix) || len(prefix) > 40 {
 		return fmt.Errorf("prefix %q is not a valid cluster name prefix (lowercase alphanumeric and '-', 1-40 chars)", prefix)
@@ -67,9 +66,9 @@ func ValidatePrefix(prefix string) error {
 	return nil
 }
 
-// LoadFile reads and strictly decodes a config file. Unknown keys are errors:
-// a typo like "profle:" must not silently fall back to a default. A file with
-// more than one YAML document is rejected rather than silently truncating.
+// LoadFile reads and strictly decodes a config file. Unknown keys are
+// errors (a typo must not silently fall back to a default); so is a
+// file with more than one YAML document.
 func LoadFile(path string) (*File, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -87,21 +86,15 @@ func LoadFile(path string) (*File, error) {
 	return &f, nil
 }
 
-// Resolve merges defaults, the config file (if any), environment variables,
-// and flags into a Config. See the package comment for precedence.
-//
-// Resolve validates only what every command shares: the file's structural
-// format and the prefix (the scope). Create-only semantics — count, profile,
-// node image, timeouts, cluster overrides — are validated by
-// Config.ValidateCreate, so a config with a create-only mistake still
-// resolves for the scope commands (delete, list, verify, kubeconfig), which
-// accept and ignore create inputs.
+// Resolve merges defaults, the config file (if any), environment
+// variables, and flags into a Config; see the package comment for
+// precedence. Resolve validates only the shared scope;
+// Config.ValidateCreate the create-only semantics.
 func Resolve(flags Flags, env Env) (*Config, error) {
 	var file *File
-	// An explicitly passed --config wins outright, and an explicitly empty
-	// one ("--config ''") disables file lookup entirely — KIND_OCP_CONFIG
-	// included. That is what makes commands kind-ocp prints for humans to
-	// paste independent of the environment they are pasted into.
+	// An explicit --config wins outright; an explicitly empty one
+	// disables file lookup entirely, KIND_OCP_CONFIG included — that is
+	// what makes printed commands paste-safe.
 	path := env.ConfigPath
 	if flags.ConfigPath != nil {
 		path = *flags.ConfigPath
@@ -144,11 +137,8 @@ func Resolve(flags Flags, env Env) (*Config, error) {
 		cfg.StateRoot = abs
 	}
 
-	// Scope-only validation: the prefix must be safe for every command.
-	// Create-only semantics (count, profile, node image, timeouts,
-	// overrides) are checked by Config.ValidateCreate in the create path,
-	// so a create-only mistake never blocks delete, list, verify, or
-	// kubeconfig.
+	// Scope-only validation; create-only semantics are checked by
+	// Config.ValidateCreate in the create path.
 	if err := ValidatePrefix(cfg.Prefix); err != nil {
 		return nil, err
 	}
@@ -185,10 +175,10 @@ func overlayFile(cfg *Config, file *File) {
 	}
 }
 
-// overlayEnv applies environment values that win over the file. Values whose
-// flag counterpart was passed are skipped entirely: only the winning value of
-// a key is parsed, so a malformed KIND_OCP_COUNT never fails a run that
-// passes a valid --count.
+// overlayEnv applies environment values that win over the file. Values
+// whose flag counterpart was passed are skipped: only the winning
+// value of a key is parsed, so a malformed KIND_OCP_COUNT never fails
+// a run that passes a valid --count.
 func overlayEnv(cfg *Config, env Env, flags Flags) error {
 	if env.Prefix != "" && flags.Prefix == nil {
 		cfg.Prefix = env.Prefix

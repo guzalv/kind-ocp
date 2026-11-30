@@ -160,10 +160,9 @@ func TestCheckAncestorDir(t *testing.T) {
 	t.Run("group-writable dir is rejected", func(t *testing.T) {
 		d := makeDir(t, filepath.Join(dir, "a770"), 0o770)
 		wantErr(t, CheckAncestorDir(d), "group-writable")
-		// The refusal must carry its remedy (§5.3: a cold machine
-		// hits this with no way forward otherwise) and be classifiable
-		// as an ancestor-policy refusal, so the state layer can offer
-		// the state-root alternative on top of it.
+		// The refusal must carry its remedy and be classifiable as an
+		// ancestor-policy refusal, so the state layer can offer the
+		// state-root alternative on top of it.
 		err := CheckAncestorDir(d)
 		if !errors.Is(err, ErrUnsafeAncestor) {
 			t.Errorf("CheckAncestorDir(0770) = %v, want an ErrUnsafeAncestor chain", err)
@@ -174,10 +173,9 @@ func TestCheckAncestorDir(t *testing.T) {
 	})
 
 	t.Run("group- and world-writable dir is rejected with one fix", func(t *testing.T) {
-		// 0777 sets both write bits: the remedy must clear them
-		// together — chmod g-w alone would leave 0757, still
-		// world-writable — and applying the printed command must
-		// leave the directory acceptable to the policy.
+		// The remedy must clear both write bits together — chmod g-w
+		// alone would leave 0757 — and applying it must satisfy the
+		// policy.
 		d := makeDir(t, filepath.Join(dir, "a777"), 0o777)
 		err := CheckAncestorDir(d)
 		wantErr(t, err, "group- and world-writable")
@@ -196,8 +194,7 @@ func TestCheckAncestorDir(t *testing.T) {
 	})
 
 	t.Run("spaced path remedy is quoted", func(t *testing.T) {
-		// The remedy must paste into a shell as printed: a path
-		// containing spaces is rendered as a single-quoted word.
+		// The remedy must paste into a shell as printed.
 		d := makeDir(t, filepath.Join(dir, "has space"), 0o775)
 		err := CheckAncestorDir(d)
 		wantErr(t, err, "group-writable")
@@ -207,8 +204,8 @@ func TestCheckAncestorDir(t *testing.T) {
 	})
 
 	t.Run("world-writable-only dir is rejected with chmod o-w", func(t *testing.T) {
-		// 0002 carries no group-write bit, so this pins the
-		// world-writable branch and its remedy exactly.
+		// 0002 carries no group-write bit, pinning the world-writable
+		// branch and its remedy.
 		d := makeDir(t, filepath.Join(dir, "a002"), 0o002)
 		err := CheckAncestorDir(d)
 		wantErr(t, err, "world-writable")
@@ -220,9 +217,8 @@ func TestCheckAncestorDir(t *testing.T) {
 		}
 	})
 	t.Run("sticky world-writable dir passes", func(t *testing.T) {
-		// The /tmp shape: world-writable, but the sticky bit keeps
-		// another user from substituting entries. The sticky bit lives
-		// in os.FileMode's high bits, not in Perm().
+		// The /tmp shape: the sticky bit keeps another user from
+		// substituting entries. It lives in FileMode's high bits.
 		d := makeDir(t, filepath.Join(dir, "a1777"), 0o777|fs.ModeSticky)
 		if err := CheckAncestorDir(d); err != nil {
 			t.Errorf("CheckAncestorDir(1777) = %v, want nil (sticky bit)", err)

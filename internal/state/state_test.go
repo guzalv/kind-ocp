@@ -21,8 +21,6 @@ import (
 func TestOpenIsLazyAndEnsureCreatesPerms(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "nested", "state")
 	store := Open(root)
-	// Open must not create anything: opening a store for a prefix that has
-	// no clusters is side-effect free (delete of a nonexistent prefix).
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatalf("Open created %s; it must be lazy", root)
 	}
@@ -61,7 +59,6 @@ func TestRecordRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Record file must be 0600.
 	info, err := os.Stat(store.recordPath(rec.Name))
 	if err != nil {
 		t.Fatal(err)
@@ -80,17 +77,15 @@ func TestRecordRoundtrip(t *testing.T) {
 		t.Errorf("round-trip mismatch: %+v", got)
 	}
 
-	// Absent record: found=false, not an error.
 	_, found, err = store.Record("nope")
 	if err != nil || found {
 		t.Errorf("Record(nope) = (%v, %v), want (false, nil)", found, err)
 	}
 }
 
-// The expected-cluster count create persists round-trips through the
-// sidecar file beside the marker, and a tree that never carried one
-// (an older binary's, or a missing tree) reports its absence instead
-// of an error — verify degrades to a SKIP on that, never a false FAIL.
+// The expected-cluster count round-trips through the sidecar beside the
+// marker; a tree that never carried one reports absence, not an error —
+// verify degrades to a SKIP, never a false FAIL.
 func TestExpectedClustersRoundTrip(t *testing.T) {
 	store := Open(filepath.Join(t.TempDir(), "state"))
 	if _, err := store.EnsureRoot(); err != nil {
@@ -106,17 +101,14 @@ func TestExpectedClustersRoundTrip(t *testing.T) {
 	if err != nil || !found || got != 2 {
 		t.Fatalf("ExpectedClusters after SetExpectedClusters(2) = (%d, %v, %v), want (2, true, nil)", got, found, err)
 	}
-	// An absent tree is no expectation, not an error.
 	other := Open(filepath.Join(t.TempDir(), "gone"))
 	if _, found, err := other.ExpectedClusters(); err != nil || found {
 		t.Fatalf("ExpectedClusters on an absent tree = (%v, %v), want (false, nil)", found, err)
 	}
 }
 
-// The count write never touches the marker: the marker is the
-// ownership proof delete and every walk rely on, so recording an
-// expectation must leave it byte-for-byte as it was (the count lives
-// in its own file), and the sidecar it writes is private.
+// The count write never touches the marker: the marker is the ownership
+// proof, and the sidecar it writes is private.
 func TestSetExpectedClustersDoesNotTouchTheMarker(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
@@ -149,9 +141,8 @@ func TestSetExpectedClustersDoesNotTouchTheMarker(t *testing.T) {
 	}
 }
 
-// A tree whose marker does not identify kind-ocp is never written
-// into: the walk refuses it before the count file is touched, and the
-// marker is left exactly as it was.
+// A tree whose marker does not identify kind-ocp is never written into
+// or read from; the marker is left exactly as it was.
 func TestSetExpectedClustersRefusesAForeignMarker(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
@@ -169,20 +160,15 @@ func TestSetExpectedClustersRefusesAForeignMarker(t *testing.T) {
 	if b, err := os.ReadFile(path); err != nil || string(b) != foreign {
 		t.Errorf("the foreign marker was rewritten: (%q, %v)", b, err)
 	}
-	// The same refusal gates the read: a tree whose marker does not
-	// validate is not kind-ocp's to read an expectation from, and the
-	// error is the marker's own.
+	// The same refusal gates the read.
 	if _, _, err := store.ExpectedClusters(); err == nil || !strings.Contains(err.Error(), "does not identify kind-ocp state") {
 		t.Fatalf("ExpectedClusters on a foreign marker = %v, want the marker's own refusal", err)
 	}
 }
 
 // A present-but-unreadable expectation is corrupt state, not an unsafe
-// tree: ExpectedClusters reports it wrapping ErrCorruptCount (verify
-// degrades to a SKIP naming it), while the marker and the rest of the
-// tree still verify — the ownership proof never depends on the count's
-// shape. The old in-marker shape (a string where an older binary wrote
-// its count) is simply an unknown field: ignored, never fatal.
+// tree: ExpectedClusters wraps ErrCorruptCount while the marker and the
+// rest of the tree still verify.
 func TestExpectedClustersClassifiesCorruptCounts(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -209,9 +195,7 @@ func TestExpectedClustersClassifiesCorruptCounts(t *testing.T) {
 			if err == nil || !errors.Is(err, ErrCorruptCount) {
 				t.Fatalf("ExpectedClusters = %v, want an error wrapping ErrCorruptCount", err)
 			}
-			// The tree is still kind-ocp's: a creating walk (the one
-			// behind verify's kubeconfig check) and a removal (the
-			// one behind delete) both accept it.
+			// The tree is still kind-ocp's: creating walks and removal accept it.
 			if _, err := store.KubeconfigPath("c-1"); err != nil {
 				t.Errorf("a corrupt count must not fail the tree's walks: %v", err)
 			}
@@ -230,8 +214,7 @@ func TestExpectedClustersClassifiesCorruptCounts(t *testing.T) {
 		if _, err := store.EnsureRoot(); err != nil {
 			t.Fatal(err)
 		}
-		// The shape a foreign writer could leave in the marker when
-		// the count lived there: ownership must not depend on it.
+		// Ownership must not depend on a foreign count field's shape.
 		marker := `{"tool":"kind-ocp","expectedClusters":"two"}`
 		if err := os.WriteFile(filepath.Join(root, markerName), []byte(marker), 0o600); err != nil {
 			t.Fatal(err)
@@ -247,13 +230,8 @@ func TestExpectedClustersClassifiesCorruptCounts(t *testing.T) {
 
 // A failed count write preserves the tree exactly: the previous
 // expectation stays readable, the marker is untouched, and the tree
-// still verifies as removable — the failure this pins is the one an
-// in-place truncate produces, where a zero-byte
-// marker makes delete refuse as unsafe. The update goes through a
-// temporary file and a rename, so the live file is never opened for
-// writing; the forced failure here (a read-only state root — the
-// staging file cannot be created, the exact step before any write)
-// fails the update before the target is touched.
+// still verifies as removable. The forced failure (a read-only state
+// root) fails the staging-file creation.
 func TestSetExpectedClustersFailedWritePreservesState(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
@@ -268,10 +246,8 @@ func TestSetExpectedClustersFailedWritePreservesState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The forced failure: the staging file cannot be created in a
-	// directory the owner cannot write. The walk still accepts the
-	// root (0500 carries no group or other bits), so the failure is
-	// the write's own, at the first write step.
+	// 0500 carries no group or other bits, so the walk still accepts the
+	// root; the staging file cannot be created — the first write step.
 	if err := os.Chmod(root, 0o500); err != nil {
 		t.Fatal(err)
 	}
@@ -285,8 +261,7 @@ func TestSetExpectedClustersFailedWritePreservesState(t *testing.T) {
 	if b, err := os.ReadFile(markerPath); err != nil || string(b) != string(markerBefore) {
 		t.Errorf("the marker changed across the failed write: (%q, %v)", b, err)
 	}
-	// Restore writability, then the tree must still verify as
-	// kind-ocp's own: delete would run.
+	// Restore writability; the tree must still verify as removable.
 	if err := os.Chmod(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -300,10 +275,8 @@ func TestSetExpectedClustersFailedWritePreservesState(t *testing.T) {
 }
 
 // A successful update replaces the expectation file rather than
-// truncating it in place: the file's identity changes (the rename
-// installs the fully written temporary file), the root is left
-// holding exactly the state it should (no staging file survives), and
-// the content is exactly the new count.
+// truncating it in place: the file's identity changes and no staging
+// file survives.
 func TestSetExpectedClustersReplacesTheFileAtomically(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
@@ -346,13 +319,8 @@ func TestSetExpectedClustersReplacesTheFileAtomically(t *testing.T) {
 }
 
 // Overlapping updates publish one writer's complete write: each writer
-// stages in its own exclusively created file, so no writer can open,
-// truncate, or rename another's staging file — the published file is
-// always exactly one written count, a concurrent reader never observes
-// a torn value, and no staging file is left behind. The staging name
-// is unique per writer, which is what makes this hold; a shared
-// staging name open with O_TRUNC interleaves writers' bytes and makes
-// the loser's rename fail (observed live by the review).
+// stages in its own exclusively created file, so a concurrent reader
+// never observes a torn value and no staging file is left behind.
 func TestSetExpectedClustersConcurrentUpdates(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
@@ -370,9 +338,7 @@ func TestSetExpectedClustersConcurrentUpdates(t *testing.T) {
 		written[i] = true
 	}
 
-	// A reader running against the concurrent writers: every value it
-	// observes is the seed or some writer's complete write — never a
-	// torn interleave of two.
+	// Every value the concurrent reader observes is a complete write.
 	readStop := make(chan struct{})
 	readErrs := make(chan error, 1)
 	go func() {
@@ -420,8 +386,6 @@ func TestSetExpectedClustersConcurrentUpdates(t *testing.T) {
 	default:
 	}
 
-	// The published result is one writer's complete write, not an
-	// interleave: exactly one integer and one trailing newline.
 	b, err := os.ReadFile(filepath.Join(root, expectedName))
 	if err != nil {
 		t.Fatal(err)
@@ -444,8 +408,8 @@ func TestSetExpectedClustersConcurrentUpdates(t *testing.T) {
 	}
 }
 
-// singleCountPattern matches exactly one decimal integer and one
-// trailing newline — the complete shape one writer publishes.
+// singleCountPattern matches the complete shape one writer publishes:
+// one decimal integer and one trailing newline.
 var singleCountPattern = regexp.MustCompile(`^\d+\n$`)
 
 func TestRecordsSortedAndEmpty(t *testing.T) {
@@ -487,8 +451,6 @@ func TestRemoveRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = removal.Close() }()
-	// t.TempDir paths sit under macOS's /var symlink, so compare
-	// against the resolved root.
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		t.Fatal(err)
@@ -502,7 +464,6 @@ func TestRemoveRoot(t *testing.T) {
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Errorf("state dir still exists after Remove: %v", err)
 	}
-	// Nothing left: no removable root, and removal stays a no-op.
 	again, err := store.RemovableRoot()
 	if err != nil || again.Root() != "" {
 		t.Errorf("RemovableRoot() after removal = (%q, %v), want (\"\", nil)", again.Root(), err)
@@ -513,8 +474,8 @@ func TestRemoveRoot(t *testing.T) {
 	}
 }
 
-// ensureClusterDir must write the state marker into a root it creates:
-// the marker is what later lets RemoveRoot prove the tree is kind-ocp's.
+// A root the store creates must carry the state marker: it is what
+// later lets Remove prove the tree is kind-ocp's.
 func TestEnsureWritesStateMarker(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
@@ -528,7 +489,6 @@ func TestEnsureWritesStateMarker(t *testing.T) {
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Errorf("state marker perms = %o, want 0600", perm)
 	}
-	// A second ensure keeps the marker (adoption is not re-run).
 	if _, err := store.ensureClusterDir("p-2"); err != nil {
 		t.Fatal(err)
 	}
@@ -537,10 +497,10 @@ func TestEnsureWritesStateMarker(t *testing.T) {
 	}
 }
 
-// A pre-existing state root with permissive permissions must be rejected,
-// not silently used: MkdirAll's 0700 only applies to directories it
-// creates, and a restored or shared tree that group/other can read is not
-// a safe home for cluster-admin kubeconfigs.
+// A pre-existing state root with permissive permissions must be
+// rejected: MkdirAll's 0700 only applies to directories it creates,
+// and a group/other-readable tree is not a safe home for
+// cluster-admin kubeconfigs.
 func TestEnsureRejectsPermissiveExistingRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	if err := os.Mkdir(root, 0o755); err != nil {
@@ -551,14 +511,12 @@ func TestEnsureRejectsPermissiveExistingRoot(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "mode") {
 		t.Fatalf("ensureClusterDir() = %v, want a mode rejection (the existing root is world-readable)", err)
 	}
-	// Nothing was created inside the rejected root.
 	if entries, _ := os.ReadDir(root); len(entries) != 0 {
 		t.Errorf("the rejected root must stay untouched, got %d entries", len(entries))
 	}
 }
 
-// An existing unmarked root is adopted only when empty: kind-ocp never
-// writes its state into a directory with foreign content.
+// An existing unmarked root is adopted only when empty.
 func TestEnsureRejectsForeignNonEmptyRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	if err := os.Mkdir(root, 0o700); err != nil {
@@ -573,7 +531,6 @@ func TestEnsureRejectsForeignNonEmptyRoot(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not kind-ocp state") {
 		t.Fatalf("ensureClusterDir() = %v, want a foreign-directory rejection", err)
 	}
-	// The foreign content survives untouched, and no marker appeared.
 	b, err := os.ReadFile(foreign)
 	if err != nil || string(b) != "not kind-ocp's" {
 		t.Errorf("foreign file = (%q, %v), want it preserved", b, err)
@@ -600,9 +557,8 @@ func TestEnsureAdoptsEmptyExistingRoot(t *testing.T) {
 	}
 }
 
-// Symlinks inside the managed region must be rejected outright: a
-// symlinked store root or clusters directory would redirect kubeconfig
-// writes outside the verified boundary.
+// Symlinks inside the managed region are rejected: they would redirect
+// kubeconfig writes outside the verified boundary.
 func TestEnsureRejectsSymlinksInManagedRegion(t *testing.T) {
 	t.Run("store root is a symlink", func(t *testing.T) {
 		dir := t.TempDir()
@@ -624,9 +580,7 @@ func TestEnsureRejectsSymlinksInManagedRegion(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(root, "clusters"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		// Mark the root as kind-ocp state (the documented layout) so
-		// the walk gets past root adoption and inspects the clusters
-		// component itself.
+		// Mark the root so the walk inspects the clusters component.
 		markerContent, err := json.Marshal(marker{Tool: "kind-ocp"})
 		if err != nil {
 			t.Fatal(err)
@@ -634,7 +588,6 @@ func TestEnsureRejectsSymlinksInManagedRegion(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, markerName), markerContent, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// Make clusters a symlink to a private directory.
 		if err := os.Remove(filepath.Join(root, "clusters")); err != nil {
 			t.Fatal(err)
 		}
@@ -653,11 +606,9 @@ func TestEnsureRejectsSymlinksInManagedRegion(t *testing.T) {
 	})
 }
 
-// Symlinked ancestors are resolved and their targets checked: macOS
-// $TMPDIR lives under the /var symlink, so rejecting ancestor symlinks
-// outright would break every temp-dir state root. A symlink to a
-// private directory works; a symlink to a world-writable (non-sticky)
-// one does not.
+// Ancestor symlinks are resolved and their targets checked: macOS $TMPDIR
+// lives under the /var symlink, so rejecting ancestor symlinks outright
+// would break every temp-dir state root.
 func TestAncestorSymlinksAreResolvedAndChecked(t *testing.T) {
 	t.Run("symlink to a private directory works", func(t *testing.T) {
 		dir := t.TempDir()
@@ -699,17 +650,14 @@ func TestAncestorSymlinksAreResolvedAndChecked(t *testing.T) {
 }
 
 // A world-writable ancestor without the sticky bit lets another local
-// user substitute state entries; the walk must reject it. With the sticky
-// bit (the /tmp shape) it is tolerated.
+// user substitute state entries; with the sticky bit it is tolerated.
 func TestAncestorWriteBitsAreRejectedWithoutSticky(t *testing.T) {
 	dir := t.TempDir()
 
 	t.Run("group-writable ancestor", func(t *testing.T) {
 		// 0775 is the real-world shape: other tooling under umask 002
-		// (the Debian usergroups default) leaves ~/.local 0775, and
-		// the default state root lives under it. The refusal must
-		// carry both remedies in one error chain: the chmod fix for
-		// the offending directory, and the state-root alternative.
+		// leaves ~/.local 0775, and the default state root lives under
+		// it. The refusal must carry both remedies.
 		shared := filepath.Join(dir, "groupwritable")
 		if err := os.Mkdir(shared, 0o775); err != nil {
 			t.Fatal(err)
@@ -721,9 +669,7 @@ func TestAncestorWriteBitsAreRejectedWithoutSticky(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "writable") {
 			t.Fatalf("ensureClusterDir() = %v, want a group-writable ancestor rejection", err)
 		}
-		// The walk resolves ancestor symlinks before checking them
-		// (macOS $TMPDIR lives under /var), so the refusal names the
-		// resolved spelling of the offending directory.
+		// The refusal names the resolved spelling.
 		resolved, rerr := filepath.EvalSymlinks(shared)
 		if rerr != nil {
 			t.Fatal(rerr)
@@ -762,8 +708,7 @@ func TestAncestorWriteBitsAreRejectedWithoutSticky(t *testing.T) {
 	})
 }
 
-// Record reads must fail closed on a tree that stops being private: a
-// chmod'ed-open cluster directory is not a trusted source of state.
+// Record reads fail closed on a tree that stops being private.
 func TestRecordReadsRejectUnsafeTree(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
@@ -780,7 +725,6 @@ func TestRecordReadsRejectUnsafeTree(t *testing.T) {
 	if _, err := store.Records(); err == nil || !strings.Contains(err.Error(), "mode") {
 		t.Errorf("Records() through a non-private cluster dir = %v, want a mode rejection", err)
 	}
-	// Restoring the permissions restores the reads.
 	if err := os.Chmod(cluster, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -789,8 +733,8 @@ func TestRecordReadsRejectUnsafeTree(t *testing.T) {
 	}
 }
 
-// CheckKubeconfig guards the cached credential: the file must be a
-// private, caller-owned regular file before anything hands it to kubectl.
+// CheckKubeconfig guards the cached credential before anything hands it
+// to kubectl.
 func TestCheckKubeconfig(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
@@ -843,15 +787,13 @@ func TestCheckKubeconfig(t *testing.T) {
 }
 
 // A symlinked ancestor is only as safe as the entire chain below its
-// target. Checking just the final target would accept a safe leaf that
-// hangs below a permissive directory — a state path through a non-sticky
-// 0777 parent is rejected directly, so it must be rejected through an
-// ancestor symlink too.
+// target: a safe leaf below a permissive directory must be rejected
+// through a symlink too.
 func TestWalkChecksEntireSymlinkTargetChain(t *testing.T) {
 	dir := t.TempDir()
 
 	// mid is world-writable without the sticky bit; target inside it is
-	// a perfectly safe directory on its own.
+	// safe on its own.
 	mid := filepath.Join(dir, "mid")
 	if err := os.Mkdir(mid, 0o777); err != nil {
 		t.Fatal(err)
@@ -864,16 +806,13 @@ func TestWalkChecksEntireSymlinkTargetChain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The direct path is refused at mid.
 	t.Run("direct path through the permissive directory is rejected", func(t *testing.T) {
 		_, err := Open(filepath.Join(target, "p")).ensureClusterDir("p-1")
 		if err == nil || !strings.Contains(err.Error(), "writable") {
 			t.Fatalf("ensureClusterDir() = %v, want a rejection of the world-writable mid directory", err)
 		}
 	})
-	// The aliased path must be refused the same way: the alias's
-	// target runs through the permissive directory, and the walk
-	// checks every component it depends on, not just the leaf.
+	// The aliased path must be refused the same way.
 	t.Run("aliased path through a symlink is rejected too", func(t *testing.T) {
 		link := filepath.Join(dir, "alias")
 		if err := os.Symlink(target, link); err != nil {
@@ -886,11 +825,9 @@ func TestWalkChecksEntireSymlinkTargetChain(t *testing.T) {
 	})
 }
 
-// The paths kind-ocp hands out, writes through, and cleans up are the
-// fully-resolved paths the walk verified — never the symlinked alias it
-// started from. Removing the alias instead of the verified tree would
-// both leave state behind and follow a link that was never checked at
-// removal time.
+// Operations use the fully-resolved verified paths, never the symlinked
+// alias: removing the alias instead of the verified tree would leave
+// state behind.
 func TestOperationsUseTheResolvedVerifiedPath(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "real")
@@ -907,8 +844,8 @@ func TestOperationsUseTheResolvedVerifiedPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// t.TempDir paths sit under macOS's /var symlink, so compare
-	// against the resolved target.
+	// t.TempDir paths sit under macOS's /var symlink; compare against
+	// the resolved target.
 	resolvedTarget, err := filepath.EvalSymlinks(target)
 	if err != nil {
 		t.Fatal(err)
@@ -919,14 +856,11 @@ func TestOperationsUseTheResolvedVerifiedPath(t *testing.T) {
 	if err := store.WriteRecord(Record{Name: "p-1"}); err != nil {
 		t.Fatal(err)
 	}
-	// The state exists under the resolved target, reachable through the
-	// alias only because the alias still points there.
 	if _, err := os.Stat(filepath.Join(target, "p", "clusters", "p-1", "record.json")); err != nil {
 		t.Fatalf("record must exist at the resolved location: %v", err)
 	}
 
-	// Cleanup removes the verified tree; the symlink entry — an
-	// ancestor's, not kind-ocp's — survives.
+	// Cleanup removes the verified tree; the ancestor's symlink survives.
 	removal, err := store.RemovableRoot()
 	if err != nil {
 		t.Fatal(err)
@@ -943,12 +877,10 @@ func TestOperationsUseTheResolvedVerifiedPath(t *testing.T) {
 	}
 }
 
-// An ancestor symlink is followed only when the entry itself belongs to
-// the current user or root: in a sticky directory (the /tmp shape),
-// whoever owns an entry can replace it at any time, so a foreign-owned
-// link could be swapped between the walk's check and the walk's use.
-// The foreign-owned half needs root to fabricate and is covered by the
-// ownership unit tests in fscheck; the caller-owned half is here.
+// An ancestor symlink is followed only when the entry belongs to the
+// current user or root: in a sticky directory, whoever owns an entry
+// can replace it at any time. The foreign-owned half needs root and is
+// covered in fscheck.
 func TestAncestorSymlinkEntryOwnership(t *testing.T) {
 	dir := t.TempDir()
 	sticky := filepath.Join(dir, "sticky")
@@ -972,8 +904,8 @@ func TestAncestorSymlinkEntryOwnership(t *testing.T) {
 	}
 }
 
-// The recognized marker format is the "tool" field; markers written by
-// older kind-ocp versions (with a version number) stay valid.
+// The recognized marker format is the "tool" field; older markers (with
+// a version number) stay valid.
 func TestMarkerFormatIsToolFieldOnly(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -989,14 +921,11 @@ func TestMarkerFormatIsToolFieldOnly(t *testing.T) {
 	_ = removal.Close()
 }
 
-// An ancestor alias is only as trustworthy as every entry its
-// resolution depends on. A link whose target passes through a
-// permissive directory depends on an entry another local user can
-// swap — even though the final target is perfectly safe on its own, and
-// even though the link entry itself is caller-owned. Resolving the
-// whole chain in one go (EvalSymlinks) erases exactly that intermediate
-// hop; the walk resolves hop by hop and policy-checks every component
-// it depends on instead.
+// An alias is only as trustworthy as every entry its resolution depends
+// on: a link whose target passes through a permissive directory depends
+// on a swappable entry even though the link itself and the final target
+// are safe. The walk resolves hop by hop and policy-checks every
+// component.
 func TestWalkChecksEveryAliasHop(t *testing.T) {
 	dir := t.TempDir()
 	safe := filepath.Join(dir, "safe")
@@ -1021,8 +950,7 @@ func TestWalkChecksEveryAliasHop(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Directly, the permissive directory is already refused; the
-		// alias must not launder it.
+		// The alias must not launder the permissive directory.
 		_, err := Open(filepath.Join(inner, "p")).ensureClusterDir("p-1")
 		if err == nil || !strings.Contains(err.Error(), "writable") {
 			t.Fatalf("direct path through the permissive directory = %v, want a writability rejection", err)
@@ -1031,7 +959,6 @@ func TestWalkChecksEveryAliasHop(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "writable") {
 			t.Fatalf("aliased path through the permissive directory = %v, want the same rejection", err)
 		}
-		// Nothing was created behind the refusal.
 		if _, serr := os.Stat(filepath.Join(safe, "p")); !os.IsNotExist(serr) {
 			t.Errorf("state must not be created behind a refused alias: %v", serr)
 		}
@@ -1103,10 +1030,8 @@ func TestWalkChecksEveryAliasHop(t *testing.T) {
 	})
 
 	// The hop budget is one walk's total, not a per-branch depth: an
-	// alias whose target traverses many sibling links — none nested,
-	// so no recursion depth accumulates — must hit the same budget
-	// the kernel's ELOOP would. Before the shared budget, each
-	// sibling restarted the count and a chain of any length resolved.
+	// alias traversing many non-nested sibling links must hit the same
+	// budget the kernel's ELOOP would.
 	t.Run("sibling links share one hop budget", func(t *testing.T) {
 		links := func(t *testing.T, prefix string, n int) []string {
 			t.Helper()
@@ -1130,8 +1055,8 @@ func TestWalkChecksEveryAliasHop(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "symlink hops") {
 			t.Fatalf("alias over %d sibling links = %v, want the shared-budget loop refusal", len(over), err)
 		}
-		// Nothing was created behind the refusal (the chain resolves
-		// to dir itself, so that is where state would have appeared).
+		// The chain resolves to dir itself, so that is where state
+		// would have appeared.
 		if _, serr := os.Stat(filepath.Join(dir, "p")); !os.IsNotExist(serr) {
 			t.Errorf("state must not be created behind the refused alias: %v", serr)
 		}
@@ -1148,16 +1073,12 @@ func TestWalkChecksEveryAliasHop(t *testing.T) {
 	})
 }
 
-// Cleanup removes exactly the tree that was verified when the operation
-// started: if the state root resolves elsewhere by the time removal
-// runs — an ancestor alias re-pointed or removed underneath — removal
-// is refused, and both the verified tree and the new one survive.
-// Only the verified tree itself disappearing makes removal a no-op:
-// there is nothing left to remove then.
+// Cleanup removes exactly the tree verified when the operation started:
+// if the state root resolves elsewhere by removal time, removal is
+// refused.
 func TestRemoveRefusesWhenResolutionChanges(t *testing.T) {
-	// setup builds a store behind an alias and starts a removal from
-	// it, with an equally legitimate decoy tree the alias could be
-	// re-pointed at.
+	// setup builds a store behind an alias, with a decoy tree the alias
+	// could be re-pointed at.
 	setup := func(t *testing.T) (removal *Removal, real, alias, decoyRoot string) {
 		t.Helper()
 		dir := t.TempDir()
@@ -1206,8 +1127,7 @@ func TestRemoveRefusesWhenResolutionChanges(t *testing.T) {
 			t.Errorf("the decoy tree must survive the refusal: %v", serr)
 		}
 
-		// Pointing the alias back lets cleanup finish — and only the
-		// verified tree goes.
+		// Pointing the alias back lets cleanup finish.
 		if err := os.Remove(alias); err != nil {
 			t.Fatal(err)
 		}
@@ -1227,8 +1147,7 @@ func TestRemoveRefusesWhenResolutionChanges(t *testing.T) {
 
 	t.Run("removed alias is a refusal, not success", func(t *testing.T) {
 		removal, real, _, _ := setup(t)
-		// The alias disappears entirely: the verified tree survives,
-		// so removal must not report success and leave it behind.
+		// The verified tree survives, so removal must not report success.
 		if err := os.Remove(filepath.Join(filepath.Dir(real), "alias")); err != nil {
 			t.Fatal(err)
 		}
@@ -1244,8 +1163,6 @@ func TestRemoveRefusesWhenResolutionChanges(t *testing.T) {
 
 	t.Run("verified tree already gone is a no-op", func(t *testing.T) {
 		removal, real, _, _ := setup(t)
-		// The tree itself was removed by something else: there is
-		// nothing left to take, and that is a success, not a refusal.
 		if err := os.RemoveAll(real); err != nil {
 			t.Fatal(err)
 		}
@@ -1255,11 +1172,8 @@ func TestRemoveRefusesWhenResolutionChanges(t *testing.T) {
 	})
 }
 
-// A removal's kubeconfig handoffs are pinned like its cleanup: with a
-// root verified up front, a handoff after the state root moved is a
-// refusal before any write. No cluster directory may appear in the
-// tree the root now points at — kind would modify that tree's
-// kubeconfig otherwise.
+// A removal's handoffs are pinned like its cleanup: after the state root
+// moved, a handoff is a refusal before any write.
 func TestRemovalHandoffsRefuseMovedRoot(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")
@@ -1280,8 +1194,6 @@ func TestRemovalHandoffsRefuseMovedRoot(t *testing.T) {
 	}
 	defer func() { _ = removal.Close() }()
 
-	// A second, equally legitimate tree; the alias moves to it before
-	// the second handoff.
 	decoyRoot := filepath.Join(dir, "decoy", "p")
 	decoy := Open(filepath.Join(dir, "decoy", "p"))
 	if err := decoy.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
@@ -1297,8 +1209,6 @@ func TestRemovalHandoffsRefuseMovedRoot(t *testing.T) {
 	if _, err := removal.KubeconfigPath("p-2"); err == nil || !strings.Contains(err.Error(), "will not act on a tree it did not verify") {
 		t.Fatalf("KubeconfigPath after the alias moved = %v, want the root-switch refusal", err)
 	}
-	// The refusal came before any write: neither tree gained a
-	// p-2 cluster directory.
 	for _, root := range []string{filepath.Join(real, "p"), decoyRoot} {
 		if _, serr := os.Stat(filepath.Join(root, "clusters", "p-2")); !os.IsNotExist(serr) {
 			t.Errorf("no cluster dir for p-2 may be created behind the refusal (root %s): %v", root, serr)
@@ -1307,10 +1217,7 @@ func TestRemovalHandoffsRefuseMovedRoot(t *testing.T) {
 }
 
 // A removal that starts with no state captures the tree its first
-// handoff prepares: later handoffs and the cleanup act on the capture,
-// not on whatever the state root points at by then. The deletion
-// kind-ocp performs is the one it started, and only the state it
-// prepared is removed.
+// handoff prepares: later steps act on the capture, not the state root.
 func TestRemovalCapturesTheTreeItPrepares(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")
@@ -1354,8 +1261,7 @@ func TestRemovalCapturesTheTreeItPrepares(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Later handoffs act on the capture; the decoy is not written
-	// into.
+	// Later handoffs act on the capture.
 	second, err := removal.KubeconfigPath("p-2")
 	if err != nil {
 		t.Fatalf("second KubeconfigPath after the alias moved = %v, want success under the captured tree", err)
@@ -1367,8 +1273,6 @@ func TestRemovalCapturesTheTreeItPrepares(t *testing.T) {
 		t.Errorf("the decoy tree must not be written into: %v", serr)
 	}
 
-	// Cleanup removes the captured tree wherever the alias points by
-	// then; the decoy survives.
 	if err := removal.Remove(); err != nil {
 		t.Fatalf("Remove = %v, want the captured tree removed", err)
 	}
@@ -1380,9 +1284,7 @@ func TestRemovalCapturesTheTreeItPrepares(t *testing.T) {
 	}
 }
 
-// A removal that prepared nothing removes nothing: a tree that appears
-// under the state root after the removal started — a concurrent
-// create, say — is not that removal's to take.
+// A removal that prepared nothing removes nothing.
 func TestRemovalRemovesNothingItDidNotPrepare(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "state", "p")
@@ -1392,8 +1294,7 @@ func TestRemovalRemovesNothingItDidNotPrepare(t *testing.T) {
 	}
 	defer func() { _ = removal.Close() }()
 
-	// State appears after the removal started: a marked, fully
-	// legitimate tree.
+	// A marked, legitimate tree appears after the removal started.
 	late := Open(root)
 	if err := late.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
 		t.Fatal(err)
@@ -1408,11 +1309,7 @@ func TestRemovalRemovesNothingItDidNotPrepare(t *testing.T) {
 }
 
 // The absent-root handoff prepares its tree exclusively: marked state
-// that appears between the preflight and the first handoff — a
-// concurrent create, say — must make the handoff fail without adding a
-// cluster directory, and cleanup afterwards must leave the late state
-// intact. Before the fix the handoff used the ordinary create walk,
-// adopted the late tree as its capture, and Remove deleted it.
+// that appears before the first handoff must fail it.
 func TestRemovalHandoffRefusesLateState(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "state", "p")
@@ -1422,13 +1319,11 @@ func TestRemovalHandoffRefusesLateState(t *testing.T) {
 	}
 	defer func() { _ = removal.Close() }()
 
-	// Marked, legitimate state appears after the removal started.
 	late := Open(root)
 	if err := late.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
 		t.Fatal(err)
 	}
 
-	// The first handoff is a refusal, not an adoption of the late tree.
 	_, err = removal.KubeconfigPath("p-2")
 	if err == nil || !strings.Contains(err.Error(), "state it did not prepare") {
 		t.Fatalf("first handoff after state appeared = %v, want the did-not-prepare refusal", err)
@@ -1436,12 +1331,10 @@ func TestRemovalHandoffRefusesLateState(t *testing.T) {
 	if removal.Root() != "" {
 		t.Errorf("a refused handoff must not capture a root; captured %q", removal.Root())
 	}
-	// No cluster directory was added to the late tree.
 	if _, serr := os.Stat(filepath.Join(root, clustersDir, "p-2")); !os.IsNotExist(serr) {
 		t.Errorf("no cluster directory may be created behind the refusal: %v", serr)
 	}
 
-	// Cleanup afterwards removes nothing; the late state is intact.
 	if err := removal.Remove(); err != nil {
 		t.Fatalf("Remove after the refused handoff = %v, want nil (nothing was captured)", err)
 	}
@@ -1454,21 +1347,14 @@ func TestRemovalHandoffRefusesLateState(t *testing.T) {
 }
 
 // A removal pins the directory it verified or prepared, not the
-// pathname it was reached by: a tree renamed away after a handoff and
-// replaced by new, marked, fully legitimate state at the same path
-// leaves the path indistinguishable — same name, same marker, same
-// policies — while the directory at it is not the one the removal
-// pinned. Later handoffs must refuse the replacement before any write
-// (kind would otherwise strip a context from another tree's
-// kubeconfig), and cleanup must refuse it too: removing the
-// replacement would report success while the original survived,
-// credentials included, unrecognized wherever it was moved to. Both
-// halves of delete are covered — a root the preflight verified, and
-// one the first handoff prepared itself.
+// pathname: a tree renamed away and replaced by new, equally marked
+// state at the same path is indistinguishable by path, marker, and
+// policies while the directory is not the pinned one. Handoffs and
+// cleanup must both refuse the replacement. Both halves of delete are
+// covered: a preverified root and one the first handoff prepared.
 func TestRemovalRefusesReplacedRoot(t *testing.T) {
-	// replace renames the pinned root away and puts new marked state
-	// at the same path, the way a concurrent process or a user script
-	// could between two kind-ocp steps.
+	// replace renames the pinned root away and puts new marked state at
+	// the same path.
 	replace := func(t *testing.T, root string) string {
 		t.Helper()
 		moved := filepath.Join(filepath.Dir(root), "moved")
@@ -1544,19 +1430,16 @@ func TestRemovalRefusesReplacedRoot(t *testing.T) {
 		if _, serr := os.Stat(filepath.Join(removal.Root(), clustersDir, "decoy", recordName)); serr != nil {
 			t.Errorf("the replacement must survive the refusal: %v", serr)
 		}
-		// The prepared tree carries the cluster directory the first
-		// handoff created (no record: the record is a create-side
-		// write).
+		// The prepared tree carries the cluster dir the handoff created;
+		// the record is a create-side write.
 		if _, serr := os.Stat(filepath.Join(moved, clustersDir, "p-1")); serr != nil {
 			t.Errorf("the renamed original must survive the refusal: %v", serr)
 		}
 	})
 
-	// A pinned root that went missing — renamed away with nothing put
-	// in its place — is not rebuilt by a handoff: a fresh tree at the
-	// same path would strand the original, credentials included,
-	// wherever it was moved to. Cleanup on the missing root stays a
-	// no-op.
+	// A pinned root renamed away with nothing put in its place is not
+	// rebuilt: a fresh tree would strand the original, credentials
+	// included, wherever it was moved to.
 	t.Run("missing pinned root is not recreated", func(t *testing.T) {
 		dir := t.TempDir()
 		root := filepath.Join(dir, "state", "p")
@@ -1588,9 +1471,8 @@ func TestRemovalRefusesReplacedRoot(t *testing.T) {
 		}
 	})
 
-	// Renames preserve a directory's identity, so a tree moved away
-	// and restored is still the pinned one: the refusal must target
-	// replacements, not legitimate restores.
+	// Renames preserve identity, so a tree moved away and restored
+	// stays pinned: refusals must target replacements, not restores.
 	t.Run("a tree moved away and restored stays pinned", func(t *testing.T) {
 		dir := t.TempDir()
 		root := filepath.Join(dir, "state", "p")
@@ -1627,25 +1509,14 @@ func TestRemovalRefusesReplacedRoot(t *testing.T) {
 
 // The pin must survive the pinned tree being removed and new state
 // created at the same path — the remove-and-recreate shape of a
-// concurrent create, as opposed to the rename-and-replace one above.
-// What makes this case hard is a filesystem that recycles inode
-// numbers immediately (ext4 does): a pin built on a stat snapshot of
-// device and inode can match the replacement exactly, and the stale
-// operation then writes into the new tree and removes it. A pin built
-// on an open handle cannot: an
-// inode with an open reference is never reassigned, so the replacement
-// differs from the held directory even where its identity is the
-// recycled one, and every handoff and the cleanup refuse it.
-//
-// On filesystems that do not recycle the inode this way (APFS, the
-// macOS development host, hands a new directory a fresh number), the
-// snapshot pin also refuses — the regression is load-bearing on
-// recycling filesystems, and ext4 verification accompanies it; the
-// assertions hold everywhere.
+// concurrent create. A filesystem that recycles inode numbers
+// immediately (ext4) can hand the replacement the freed directory's
+// very identity, so a stat-snapshot pin can match it exactly; a pin
+// built on an open handle cannot. On non-recycling filesystems (APFS)
+// both pins refuse, so the assertions hold everywhere.
 func TestRemovalRefusesRecreatedRoot(t *testing.T) {
-	// recreate removes the pinned tree and writes fresh marked state
-	// at the same path, the way a concurrent create could between two
-	// kind-ocp steps.
+	// recreate removes the pinned tree and writes fresh marked state at
+	// the same path.
 	recreate := func(t *testing.T, root string) {
 		t.Helper()
 		if err := os.RemoveAll(root); err != nil {
@@ -1719,10 +1590,9 @@ func TestRemovalRefusesRecreatedRoot(t *testing.T) {
 	})
 }
 
-// The removal's handle is the caller's to release: Close is a no-op on
-// a removal that never pinned a directory, safe to call again after it
-// ran, and a removal whose handle is closed refuses further steps
-// instead of silently dropping its pin (the path alone is not the pin).
+// Close is a no-op on a removal that never pinned a directory, safe to
+// call again after it ran, and a closed removal refuses further steps
+// instead of silently dropping its pin.
 func TestRemovalCloseReleasesThePin(t *testing.T) {
 	t.Run("rootless removal closes to a no-op", func(t *testing.T) {
 		removal, err := Open(filepath.Join(t.TempDir(), "state", "p")).RemovableRoot()
@@ -1763,9 +1633,7 @@ func TestRemovalCloseReleasesThePin(t *testing.T) {
 	})
 
 	t.Run("retry after a refusal keeps working until Close", func(t *testing.T) {
-		// A refused Remove does not end the operation: the remedy the
-		// refusal names (point the state root back, re-run) must be
-		// able to use the same removal, and only Close retires it.
+		// A refused Remove does not end the operation; only Close retires it.
 		root := filepath.Join(t.TempDir(), "state", "p")
 		store := Open(root)
 		if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
@@ -1782,11 +1650,7 @@ func TestRemovalCloseReleasesThePin(t *testing.T) {
 		if _, serr := os.Stat(root); !os.IsNotExist(serr) {
 			t.Fatalf("the pinned tree must be gone: %v", serr)
 		}
-		// The tree is gone but the pin is not released; a handoff
-		// still refuses rather than recreating the tree — through
-		// either refusal the ordering produces for a preverified
-		// root (the resolution check fires first), the point being
-		// that nothing is rebuilt behind the refusal.
+		// A handoff still refuses rather than recreating the tree.
 		_, err = removal.KubeconfigPath("p-2")
 		if err == nil {
 			t.Fatal("handoff after a successful Remove succeeded, want a refusal that does not recreate the tree")
@@ -1804,7 +1668,7 @@ func TestRemovalCloseReleasesThePin(t *testing.T) {
 // walkResolved re-verifies a resolved root's own chain and refuses to
 // follow aliases in it: the chain was symlink-free when it was
 // resolved, so a symlink component means an entry was substituted
-// since, and a pinned operation must not be redirected through it.
+// since.
 func TestWalkResolvedRefusesSubstitutedComponents(t *testing.T) {
 	dir := t.TempDir()
 	base := filepath.Join(dir, "base")
@@ -1822,10 +1686,8 @@ func TestWalkResolvedRefusesSubstitutedComponents(t *testing.T) {
 	defer func() { _ = removal.Close() }()
 	pinned := removal.Root()
 
-	// While the operation runs, the base directory is replaced by a
-	// symlink: the pinned path's component no longer is what was
-	// verified. A walk through the configured root would follow the
-	// new link; the pinned walk must refuse.
+	// The pinned walk must refuse where a configured-root walk would
+	// follow the new link.
 	moved := filepath.Join(dir, "moved")
 	if err := os.Rename(base, moved); err != nil {
 		t.Fatal(err)
@@ -1838,17 +1700,15 @@ func TestWalkResolvedRefusesSubstitutedComponents(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "an entry was substituted") {
 		t.Fatalf("walkResolved through a substituted component = %v, want the substitution refusal", err)
 	}
-	// Nothing was created behind the refusal.
 	if _, serr := os.Stat(filepath.Join(moved, "state", "p", "clusters", "p-2")); !os.IsNotExist(serr) {
 		t.Errorf("no cluster dir may be created behind the refusal: %v", serr)
 	}
 }
 
-// KubeconfigPath is the write preflight: an absent kubeconfig is fine
-// (the common fresh-create case), but an existing one that is not a
-// private, caller-owned regular file is refused before any provider
-// call — kind merges into an existing destination, so handing it an
-// unsafe path would rewrite or follow that file.
+// KubeconfigPath is the write preflight: an absent kubeconfig is fine,
+// but an existing one that is not a private, caller-owned regular file
+// is refused before any provider call — kind merges into an existing
+// destination.
 func TestKubeconfigPathPreflightsExistingFile(t *testing.T) {
 	newStore := func(t *testing.T) (*Store, string) {
 		t.Helper()
@@ -1887,7 +1747,6 @@ func TestKubeconfigPathPreflightsExistingFile(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("KubeconfigPath(symlink) = %v, want a symlink rejection", err)
 		}
-		// The refusal must not have modified anything outside state.
 		info, statErr := os.Stat(target)
 		if statErr != nil {
 			t.Fatal(statErr)
@@ -1912,8 +1771,7 @@ func TestKubeconfigPathPreflightsExistingFile(t *testing.T) {
 }
 
 // record.json must not be followed through a symlink either way: a read
-// through one trusts state from outside the boundary, and a write
-// through one exports state outside it.
+// trusts outside state, a write exports it.
 func TestRecordSymlinksAreRefused(t *testing.T) {
 	store := Open(filepath.Join(t.TempDir(), "state"))
 	if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
@@ -1937,11 +1795,9 @@ func TestRecordSymlinksAreRefused(t *testing.T) {
 	if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err == nil {
 		t.Error("WriteRecord(symlinked record.json) = nil, want a refusal")
 	}
-	// Nothing leaked through the link.
 	if b, rerr := os.ReadFile(target); rerr != nil || string(b) != "precious" {
 		t.Errorf("target content = (%q, %v), want it preserved", b, rerr)
 	}
-	// Fixing the tree (real file instead of the symlink) restores both.
 	if err := os.Remove(recPath); err != nil {
 		t.Fatal(err)
 	}
@@ -1953,12 +1809,11 @@ func TestRecordSymlinksAreRefused(t *testing.T) {
 	}
 }
 
-// RemoveRoot must never remove a directory kind-ocp cannot prove is its
-// own: unmarked foreign directories survive, and so does a marked state
-// root whose permissions stopped verifying.
+// Remove must never remove a directory kind-ocp cannot prove is its own:
+// unmarked foreign directories survive, and so does a marked state root
+// whose permissions stopped verifying.
 func TestRemoveRootRefusesUnprovenTrees(t *testing.T) {
-	// remove asserts the two-step flow delete uses: resolve the
-	// removable root, then remove exactly that root.
+	// remove asserts the two-step flow delete uses.
 	remove := func(store *Store) error {
 		removal, err := store.RemovableRoot()
 		if err != nil {
@@ -1984,7 +1839,6 @@ func TestRemoveRootRefusesUnprovenTrees(t *testing.T) {
 		if b, rerr := os.ReadFile(foreign); rerr != nil || string(b) != "keep me" {
 			t.Errorf("foreign file = (%q, %v), want it preserved", b, rerr)
 		}
-		// RemovableRoot agrees, and stays a no-op for absent roots.
 		if removal, err := store.RemovableRoot(); err == nil || !strings.Contains(err.Error(), "kind-ocp state") {
 			_ = removal.Close()
 			t.Errorf("RemovableRoot() = %v, want the same refusal", err)
@@ -2011,7 +1865,6 @@ func TestRemoveRootRefusesUnprovenTrees(t *testing.T) {
 		if _, serr := os.Stat(root); serr != nil {
 			t.Errorf("state root must be preserved after the refusal: %v", serr)
 		}
-		// Fixing the permissions lets cleanup proceed.
 		if err := os.Chmod(root, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -2061,9 +1914,8 @@ func TestCacheDirFor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The walk returns the fully-resolved verified path, which on
-		// macOS resolves /var to /private/var; compare the structure,
-		// not the configured string.
+		// The resolved path differs from the configured string on macOS
+		// (/var → /private/var); compare the structure.
 		if !strings.HasSuffix(dir, filepath.Join("cache", "acme-cache")) {
 			t.Errorf("dir = %q, want it under cache/acme-cache", dir)
 		}
@@ -2074,8 +1926,8 @@ func TestCacheDirFor(t *testing.T) {
 		if perm := info.Mode().Perm(); perm != 0o700 {
 			t.Errorf("cache dir perms = %o, want 0700", perm)
 		}
-		// Creating a layer cache is creating state: the root carries the
-		// marker, so a later delete recognizes and removes the tree.
+		// Creating a layer cache is creating state: the root carries
+		// the marker.
 		if _, err := readMarker(root); err != nil {
 			t.Errorf("state marker: %v", err)
 		}
@@ -2088,15 +1940,13 @@ func TestCacheDirFor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Resolved-path caveat as above: assert the structure.
 		if !strings.HasSuffix(dir, filepath.Join("cache", "acme-cache", pin)) {
 			t.Errorf("dir = %q, want it under cache/acme-cache/<pin>", dir)
 		}
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			t.Fatalf("keyed cache dir missing: %v", err)
 		}
-		// The empty pin must not create a phantom component: the layer
-		// directory itself is the cache.
+		// The empty pin is the layer dir, not a phantom component.
 		dir, err = store.CacheDirFor("acme-cache")("")
 		if err != nil {
 			t.Fatal(err)
@@ -2109,26 +1959,22 @@ func TestCacheDirFor(t *testing.T) {
 	t.Run("rejects unsafe identifiers without touching disk", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "state")
 		store := Open(root)
-		// macOS — a supported platform — resolves ACME-cache and
-		// acme-cache to the same directory: two layers (or two pins of
-		// one layer) differing only by case would silently share cache
-		// files. Non-ASCII names can merge the same way through
-		// Unicode normalization, and empty or path-shaped components
-		// are not plain names at all — the safe-name rule (which the
-		// registry enforces on layer names too) refuses every one of
-		// them before the walk, so a refused identifier must not leave
-		// anything on disk either.
+		// macOS resolves case-variant names to one directory and
+		// non-ASCII names can merge through Unicode normalization;
+		// empty or path-shaped components are not plain names at all.
+		// The safe-name rule refuses them before the walk, so a
+		// refused identifier must not leave anything on disk either.
 		const safe = "acme-cache"
 		for _, layer := range []string{
-			"ACME-cache", // case variant of the safe name: the alias itself
-			"Acme-Cache", // mixed case
-			"acme_cache", // underscore
-			"acme.cache", // dot
-			"acmé",       // non-ASCII
-			"",           // nothing
-			".",          // current directory
-			"..",         // parent directory
-			"a/b",        // path separator
+			"ACME-cache",
+			"Acme-Cache",
+			"acme_cache",
+			"acme.cache",
+			"acmé",
+			"",
+			".",
+			"..",
+			"a/b",
 		} {
 			_, err := store.CacheDirFor(layer)("")
 			if err == nil {

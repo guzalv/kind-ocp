@@ -7,17 +7,15 @@ import (
 	"testing"
 )
 
-// The catalog tests pin the committed catalog's contract from three
-// sides: the manifests themselves (nothing floats), the assembly
-// (deterministic, valid, digest-pinned), and the size (the catalog
-// rides a ConfigMap, whose object limit is 1MiB).
+// The catalog tests pin the committed catalog's contract: the
+// manifests themselves (nothing floats), the assembly (deterministic,
+// valid, digest-pinned), and the size (the catalog rides a ConfigMap,
+// whose object limit is 1MiB).
 
 // TestCatalogManifestsCarryNoFloatingTags scans every committed
 // manifest for the floating tags the rewrite exists to remove — the
 // check that reaches fields the CSV parse does not (the
-// must-gather-image annotation among them). A regenerated manifest
-// set that ships a floating reference fails here before it fails a
-// proof.
+// must-gather-image annotation among them).
 func TestCatalogManifestsCarryNoFloatingTags(t *testing.T) {
 	names, err := catalogManifestFiles()
 	if err != nil {
@@ -44,9 +42,8 @@ func TestCatalogManifestsCarryNoFloatingTags(t *testing.T) {
 
 // TestCatalogAssembly pins the assembled catalog's shape: three
 // documents, the package and channel consistent with the CSV, the
-// bundle entry free of any image reference (its manifests are inline),
-// one inline object per committed manifest, and every related image
-// digest-pinned.
+// bundle entry free of any image reference, one inline object per
+// committed manifest, and every related image digest-pinned.
 func TestCatalogAssembly(t *testing.T) {
 	catalog, err := renderCatalog()
 	if err != nil {
@@ -125,8 +122,7 @@ func TestCatalogAssembly(t *testing.T) {
 }
 
 // TestCatalogIsDeterministic pins the assembly's determinism: the same
-// committed manifests render to the same bytes, so the ConfigMap the
-// proof applies is stable across runs and platforms.
+// committed manifests render to the same bytes.
 func TestCatalogIsDeterministic(t *testing.T) {
 	first, err := renderCatalog()
 	if err != nil {
@@ -142,8 +138,7 @@ func TestCatalogIsDeterministic(t *testing.T) {
 }
 
 // TestCatalogFitsItsConfigMap pins the size budget: the catalog rides
-// one ConfigMap, and a ConfigMap object may not exceed 1MiB. The
-// margin keeps room for the object's own metadata.
+// one ConfigMap, and a ConfigMap object may not exceed 1MiB.
 func TestCatalogFitsItsConfigMap(t *testing.T) {
 	catalog, err := renderCatalog()
 	if err != nil {
@@ -158,9 +153,8 @@ func TestCatalogFitsItsConfigMap(t *testing.T) {
 	}
 }
 
-// decodeJSONDocuments splits one concatenated-JSON stream (the format
-// operator tooling reads) into its documents, failing the test on any
-// parse error.
+// decodeJSONDocuments splits one concatenated-JSON stream into its
+// documents, failing the test on any parse error.
 func decodeJSONDocuments(t *testing.T, stream string) []map[string]any {
 	t.Helper()
 	dec := json.NewDecoder(strings.NewReader(stream))

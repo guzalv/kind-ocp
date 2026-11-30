@@ -19,33 +19,25 @@ import (
 	"github.com/guzalv/kind-ocp/layers"
 )
 
-// The CRD cache. Apply needs the same 18 manifests for every cluster it
-// converges and for every re-create after a delete, so they are fetched
-// once per state root into a directory the framework provides
-// (layers.Env.CacheDir → <state root>/cache/<layer>/<commit>) instead of
-// once per cluster. The directory name is the pin — the commit the
-// manifests were fetched from — so a pin bump never reuses another
-// commit's files, and delete removes the whole tree with the rest of
-// the prefix's state.
-//
-// A staged cache is just the manifest files, named by CRD:
+// The CRD cache: the 18 manifests are fetched once per state root into
+// a directory the framework provides (layers.Env.CacheDir → <state
+// root>/cache/<layer>/<commit>), so the prefix's clusters share one
+// fetch and a re-create after delete reuses it. The directory name is
+// the pin — the commit the manifests were fetched from — so a pin bump
+// never reuses another commit's files. A staged cache is just the
+// manifest files, named by CRD:
 //
 //	<dir>/<crd name>.crd.yaml
 //
-// There is no index and no bookkeeping of any kind. The expected
-// SHA-256 of every file is generated from the pinned module at build
-// time (ModuleDigests in pin_gen.go), so a cache entry verifies the
-// same way the download it came from does: against the pin, not against
-// anything the cache records about itself. A file that is missing, does
-// not carry its expected digest, or is larger than every pinned
-// manifest (ModuleMaxManifestBytes — no read allocates for more of a
-// caller-owned file than the pin says an entry can be) is fetched and
-// atomically replaced — only that file, never the whole cache. A file
-// that is a symlink, or not a private caller-owned regular file, is
-// refused: that is the state boundary's rule, and a refusal is never
-// self-healed into a replacement. Two concurrent Applies of the same
-// pin write identical bytes and are safe without locks, at worst
-// duplicating work.
+// There is no index: every entry verifies against the build-time
+// expected digest (ModuleDigests in pin_gen.go) — against the pin, not
+// against anything the cache records about itself. A file that is
+// missing, does not carry its expected digest, or is larger than every
+// pinned manifest is fetched and atomically replaced — only that file.
+// A file that is a symlink, or not a private caller-owned regular
+// file, is refused: the state boundary's rule, never self-healed into
+// a replacement. Two concurrent Applies of the same pin write
+// identical bytes and are safe without locks.
 
 // crdFileSuffix extends a CRD's name into its cache file name, the
 // PoC's staging convention.
@@ -63,12 +55,10 @@ func fileName(crdName string) string { return crdName + crdFileSuffix }
 // every entry verifies, and with only the missing or corrupt entries
 // fetched and replaced otherwise. cached reports whether the cache
 // served them without a fetch. The transport is a parameter so the
-// fetch and the replacement are unit-testable against a replaying
-// transport (production passes http.DefaultTransport; the fetcher,
-// kube.FetchManifest, owns the HTTP client and its https-only redirect
-// policy). The layer refuses to run without a cache directory provider
-// in its environment: fetching without a verified place to stage would
-// refetch per cluster and apply bytes no re-verification ever covers.
+// fetch is unit-testable against a replaying transport. The layer
+// refuses to run without a cache directory provider: fetching without
+// a verified place to stage would refetch per cluster and apply bytes
+// no re-verification ever covers.
 func loadCRDs(ctx context.Context, env layers.Env, transport http.RoundTripper) (objs []*unstructured.Unstructured, cached bool, err error) {
 	if env.CacheDir == nil {
 		return nil, false, errors.New("the layer environment provides no cache directory (kindocp supplies one); refusing to fetch the openshift/api CRDs without a verified place to cache them")
@@ -89,12 +79,10 @@ func loadCRDs(ctx context.Context, env layers.Env, transport http.RoundTripper) 
 	env.Log.Warn("refetching openshift/api CRD cache entries that are missing or do not verify",
 		"dir", dir, "entries", len(missing))
 	// fetch validates every download against the pin and returns the
-	// decoded objects for exactly the missing entries, in order. Those
-	// objects are what Apply applies: cached and fetched bytes carry
-	// the same pinned digest, so re-reading the files the fetch just
-	// wrote would decode the same bytes again for nothing. The set is
-	// complete when fetch succeeds — every gap is an index fetch
-	// filled.
+	// decoded objects for exactly the missing entries, in order —
+	// cached and fetched bytes carry the same pinned digest, so
+	// re-reading the files the fetch just wrote would decode the same
+	// bytes again for nothing.
 	fetched, err := cache.fetch(ctx, transport, missing)
 	if err != nil {
 		return nil, false, err
@@ -108,7 +96,7 @@ func loadCRDs(ctx context.Context, env layers.Env, transport http.RoundTripper) 
 // load reads and classifies every cache file, returning one slot per
 // CRD source in table order — the decoded object where the entry
 // verifies, nil where it is missing or does not — plus the indices of
-// the nil slots. Corruption heals by replacement. A file that cannot
+// the nil slots (corruption heals by replacement). A file that cannot
 // be read safely — a symlink, a shared or foreign file, an unreadable
 // directory entry — is an error, not a gap: the state boundary's
 // refusals are never self-healed.
@@ -118,8 +106,7 @@ func (c crdCache) load() (objs []*unstructured.Unstructured, missing []int, err 
 		want, ok := ModuleDigests[src.Name]
 		if !ok {
 			// The digest table is generated from this very table; a
-			// missing entry means the pin file is stale, not that the
-			// cache is wrong.
+			// missing entry means the pin file is stale.
 			return nil, nil, fmt.Errorf("the pin file records no expected digest for %s — regenerate it (go generate ./internal/layers/openshiftapicrds)", src.Name)
 		}
 		b, err := readCacheFile(c.file(src.Name))
@@ -140,8 +127,8 @@ func (c crdCache) load() (objs []*unstructured.Unstructured, missing []int, err 
 		if err != nil {
 			// The bytes carry the digest the pin generated from the
 			// module, so a decode failure here means the pin file
-			// disagrees with the module it was generated from —
-			// fetching would return the same bytes.
+			// disagrees with the module — fetching would return the
+			// same bytes.
 			return nil, nil, fmt.Errorf("cached %s carries its expected digest but is not the CRD it claims to be: %w — regenerate the pin file (go generate ./internal/layers/openshiftapicrds)", c.file(src.Name), err)
 		}
 		objs[i] = obj
@@ -155,10 +142,7 @@ func (c crdCache) load() (objs []*unstructured.Unstructured, missing []int, err 
 // entry, and returns the decoded objects in index order. A download
 // that does not match its expected digest is refused — the pin, not
 // the response, decides which bytes may be cached and applied — and
-// nothing is written for it. The transport is a parameter so tests can
-// replay canned responses network-free; production passes
-// http.DefaultTransport and the fetcher (kube.FetchManifest) owns the
-// client, its https-only redirect policy, and the download bound.
+// nothing is written for it.
 func (c crdCache) fetch(ctx context.Context, transport http.RoundTripper, indices []int) ([]*unstructured.Unstructured, error) {
 	objs := make([]*unstructured.Unstructured, 0, len(indices))
 	for _, idx := range indices {
@@ -184,10 +168,7 @@ func (c crdCache) fetch(ctx context.Context, transport http.RoundTripper, indice
 }
 
 // validateManifest checks bytes against the build-time expectation for
-// src and returns them decoded as the CRD they claim to be: the digest
-// ModuleDigests records, and the CRD identity. Bytes that pass neither
-// the digest nor the identity check never reach the cache, a cluster,
-// or the objects loadCRDs returns.
+// src and returns them decoded as the CRD they claim to be.
 func validateManifest(b []byte, src CRDSource) (*unstructured.Unstructured, error) {
 	want, ok := ModuleDigests[src.Name]
 	if !ok {
@@ -205,11 +186,10 @@ func validateManifest(b []byte, src CRDSource) (*unstructured.Unstructured, erro
 func (c crdCache) file(crdName string) string { return filepath.Join(c.dir, fileName(crdName)) }
 
 // writeFile atomically installs one cache file: the bytes go to a
-// private temporary file in the cache directory that is renamed over
-// the destination. An existing destination must verify as a private,
-// caller-owned regular file first (fscheck.CheckWriteTarget) — a
-// symlinked or foreign cache file is refused, never written through —
-// and the rename is what makes replacing a corrupt entry converge.
+// private temporary file that is renamed over the destination. An
+// existing destination must verify as a private, caller-owned regular
+// file first (fscheck.CheckWriteTarget) — a symlinked or foreign cache
+// file is refused, never written through.
 func (c crdCache) writeFile(name string, b []byte) error {
 	dst := filepath.Join(c.dir, name)
 	if err := fscheck.CheckWriteTarget(dst); err != nil {
@@ -239,22 +219,17 @@ func (c crdCache) writeFile(name string, b []byte) error {
 }
 
 // errOversizedEntry marks a cache file larger than every pinned
-// manifest: it cannot be one, and the bounded read stopped at the pin's
-// limit instead of its remaining bytes. load classifies it like a
-// digest mismatch — fetched and replaced — never a refusal: the file
-// itself verified as a private, caller-owned regular file, so replacing
-// its directory entry is the same atomic rename a corrupt entry gets.
+// manifest: it cannot be one. load classifies it like a digest
+// mismatch — fetched and replaced — because the file itself verified
+// as a private, caller-owned regular file.
 var errOversizedEntry = errors.New("cache entry is larger than every pinned manifest")
 
 // readCacheFile reads one cache file after verifying it is a private,
-// caller-owned regular file: a cache read through a symlinked or shared
-// file is refused, not trusted. The read itself is bounded by
-// ModuleMaxManifestBytes, the size of the largest manifest the pin
-// describes: the file's length is caller-owned data, so no cache read
-// allocates for more of it than the pin says an entry can be. A file
-// past the bound is reported as errOversizedEntry — corruption to heal
-// by replacement, not a whole file read before its digest could reject
-// it.
+// caller-owned regular file: a cache read through a symlinked or
+// shared file is refused, not trusted. The read is bounded by
+// ModuleMaxManifestBytes: the file's length is caller-owned data, so
+// no cache read allocates for more of it than the pin says an entry
+// can be.
 func readCacheFile(path string) ([]byte, error) {
 	if err := fscheck.CheckPrivateFile(path); err != nil {
 		return nil, err

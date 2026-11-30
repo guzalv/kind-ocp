@@ -15,13 +15,12 @@ import (
 )
 
 // The StackRox charts source: the chart repository's own index — the
-// same document the bump procedure names (chartpins.Repository +
-// /index.yaml), which records every published chart version with the
-// tarball digest Helm verifies installs against. The tarballs
-// themselves are never fetched: the index carries the digests, so the
+// same document the bump procedure names — which records every
+// published chart version with the tarball digest Helm verifies
+// installs against. The tarballs themselves are never fetched: the
 // comparison is the index's digest for the pinned version against the
-// recorded SHA-256 — no hashing needed, the same value the example's
-// fetch verifies the tarball bytes against.
+// recorded SHA-256, the same value the example's fetch verifies the
+// tarball bytes against.
 //
 // Three signals, each reported distinctly:
 //
@@ -36,46 +35,34 @@ import (
 //   - appVersion pair: the two charts are released together per
 //     StackRox version, so the two pinned entries must sit on one
 //     appVersion and the two newest entries must share one too. A
-//     desync is a version mismatch — which side moved is not implied
-//     — and is its own detail: a desynced pinned pair means the
-//     repo's own pins came untied, and a desynced newest pair means a
-//     bump of both charts to their newest would install mismatched
-//     appVersions.
+//     desync is a version mismatch — which side moved is not implied.
 //
 // Newest is determined by semantic comparison across the entry list,
-// never by index order (Helm does not guarantee the index's ordering
-// — the same doctrine the kind/OLM listing walk applies). Entries
-// whose version is not a plain X.Y.Z are skipped for that
-// determination, exactly as the listing walk skips non-release tags;
-// an entry missing the fields the determination reads is not the
-// index's shape and refuses the whole comparison — an incomplete read
-// never classifies. The index document is upstream YAML read under
-// the two-stage bounded parse the platformobjects upstream reader
-// established (see its upstream.go for the full rationale): decoding
-// straight into a map runs gopkg.in/yaml.v3's pairwise duplicate-key
+// never by index order (Helm does not guarantee the index's ordering).
+// Entries whose version is not a plain X.Y.Z are skipped for that
+// determination; an entry missing the fields the determination reads
+// refuses the whole comparison — an incomplete read never classifies.
+// The index document is upstream YAML read under a two-stage bounded
+// parse: decoding straight into a map runs yaml.v3's duplicate-key
 // check and alias expansion inside the decode, where nothing bounds
 // them, so the tree is built first and walked against shape bounds
-// before anything reads it. The bounds here are this reader's own —
-// the index is a different document than the managed configs, an
-// order of magnitude larger, and the platformobjects constants are
-// tied to those files' measurements.
+// before anything reads it (see platformobjects' upstream.go for the
+// full rationale; the bounds here are this reader's own).
 const (
 	// chartsIndexHost is the one host the chart repository index is
 	// read from. The URL builder refuses a pinned repository constant
-	// naming any other host structurally, so the index read can never
-	// ride the client's allowlist to a non-chart destination.
+	// naming any other host structurally.
 	chartsIndexHost = "charts.stackrox.io"
 
 	// chartIndexFile is the index document's name in the repository.
 	chartIndexFile = "index.yaml"
 
 	// centralChartName and securedChartName are the index keys the
-	// example's chart fetches read (examples/stackrox/charts.go) —
-	// the source addressing for the two pinned charts, tool constants
-	// like the Cincinnati channel. The pinned versions and digests
-	// come from chartpins, the enforcing code; if the example ever
-	// renames a chart, the index lookup here reports it as unknown,
-	// visibly.
+	// example's chart fetches read — the source addressing for the
+	// two pinned charts, tool constants like the Cincinnati channel.
+	// The pinned versions and digests come from chartpins, the
+	// enforcing code; if the example ever renames a chart, the index
+	// lookup here reports it as unknown, visibly.
 	centralChartName = "stackrox-central-services"
 	securedChartName = "stackrox-secured-cluster-services"
 )
@@ -110,8 +97,7 @@ var chartsHosts = []string{chartsIndexHost}
 // chartPins is the charts source's pin set — the values the check
 // reads from the enforcing code. checkCharts binds them from
 // chartpins; the tests pass caller-built sets so the structural
-// refusals are testable against broken values (the checkOLMAgainst
-// doctrine).
+// refusals are testable against broken values.
 type chartPins struct {
 	repository     string
 	centralVersion string
@@ -122,11 +108,8 @@ type chartPins struct {
 
 // checkCharts runs the StackRox charts source check over the pins the
 // enforcing code records. It returns an error only for broken
-// repo-side pins — a repository constant that is not an https URL on
-// the reviewed host, a pinned version that is not a plain X.Y.Z, or a
-// recorded SHA-256 that is not a full digest — which fail the run
-// before any request is issued; every upstream problem is an unknown
-// result.
+// repo-side pins, which fail the run before any request is issued;
+// every upstream problem is an unknown result.
 func checkCharts(ctx context.Context, c *boundedClient) (result, error) {
 	return checkChartsAgainst(ctx, c, chartPins{
 		repository:     chartpins.Repository,
@@ -215,10 +198,8 @@ func checkChartsAgainst(ctx context.Context, c *boundedClient, pins chartPins) (
 		})
 	}
 	// The newest-pair signal is its own fact only when at least one
-	// chart's newest entry is not its pinned entry: when both newest
-	// entries are the pinned ones, the pinned-pair detail above
-	// already reports the same two entries, and a second detail
-	// would say nothing new.
+	// chart's newest entry is not its pinned entry; otherwise the
+	// pinned-pair detail above already reports the same two entries.
 	bothNewestArePinned := central.newestVersionString == central.pinnedVersion &&
 		secured.newestVersionString == secured.pinnedVersion
 	if !bothNewestArePinned && central.newestAppVersion != secured.newestAppVersion {
@@ -259,17 +240,15 @@ type chartEntryRecord struct {
 // Every entry must carry a string version — the one field the
 // newest-version determination reads from every entry — and the
 // pinned version must appear exactly once (a Helm index carries one
-// entry per version; two is an index whose own record is ambiguous).
-// Entries whose version is not a plain X.Y.Z are skipped for the
-// newest determination, and a found pinned entry always yields a
-// newest: the pinned version itself is a plain X.Y.Z candidate, which
-// the caller proves before fetching. The pinned entry must carry its
-// digest (a full sha256, bare or sha256:-prefixed — the index's
-// digest field and the recorded pins are the same value in either
-// spelling) and its appVersion, and the newest entry must carry its
-// appVersion: a signal that cannot be read is not checked, and an
-// entry never mixes a classification with an unchecked signal. Every
-// refusal is a fixed reason; no index bytes are echoed into one.
+// entry per version). Entries whose version is not a plain X.Y.Z are
+// skipped for the newest determination, and a found pinned entry
+// always yields a newest: the pinned version itself is a plain X.Y.Z
+// candidate, which the caller proves before fetching. The pinned
+// entry must carry its digest (bare or sha256:-prefixed) and its
+// appVersion, and the newest entry must carry its appVersion: a
+// signal that cannot be read is not checked, and an entry never
+// mixes a classification with an unchecked signal. Every refusal is
+// a fixed reason; no index bytes are echoed into one.
 func chartRecord(entries *yaml.Node, chartName, pinnedVersion string) (chartEntryRecord, error) {
 	list := mappingValue(entries, chartName)
 	if list == nil || list.Kind != yaml.SequenceNode {
@@ -321,10 +300,8 @@ func chartRecord(entries *yaml.Node, chartName, pinnedVersion string) (chartEntr
 	if pinnedSeen == 0 {
 		return chartEntryRecord{}, fmt.Errorf("carries no entry for %s %s — the same-version digest comparison cannot run (the repository may have dropped the version)", chartName, pinnedVersion)
 	}
-	// The pinned entry's own version is a plain X.Y.Z candidate —
-	// the caller proved the pinned version parses — so a found
-	// pinned entry always yields a newest; newestEntry cannot be
-	// nil here.
+	// The pinned entry's own version is a plain X.Y.Z candidate, so
+	// newestEntry cannot be nil here.
 	newestAppVersion, ok := entryAppVersion(newestEntry)
 	if !ok {
 		return chartEntryRecord{}, fmt.Errorf("carries no appVersion for %s %s (the newest version) — the appVersion pair signal cannot run", chartName, record.newestVersionString)
@@ -334,8 +311,7 @@ func chartRecord(entries *yaml.Node, chartName, pinnedVersion string) (chartEntr
 }
 
 // entryAppVersion reads one entry's appVersion: a non-empty scalar
-// string. ok is false when the entry carries none — the appVersion
-// pair signal cannot read it.
+// string. ok is false when the entry carries none.
 func entryAppVersion(entry *yaml.Node) (string, bool) {
 	node := mappingValue(entry, "appVersion")
 	if node == nil || node.Kind != yaml.ScalarNode || node.Tag != "!!str" || node.Value == "" {
@@ -344,10 +320,10 @@ func entryAppVersion(entry *yaml.Node) (string, bool) {
 	return node.Value, true
 }
 
-// chartDigest normalizes one index digest value to its bare hex
-// form: the Helm index digest field and the recorded pins carry the
-// same sha256, with or without the sha256: prefix. ok is false for
-// anything that is not a full sha256 in either spelling.
+// chartDigest normalizes one index digest value to its bare hex form:
+// the index digest field and the recorded pins carry the same sha256,
+// with or without the sha256: prefix. ok is false for anything that
+// is not a full sha256 in either spelling.
 func chartDigest(value string) (string, bool) {
 	hex, prefixed := strings.CutPrefix(value, "sha256:")
 	if !prefixed {
@@ -360,12 +336,10 @@ func chartDigest(value string) (string, bool) {
 }
 
 // chartsIndexURL builds the repository index URL from the pinned
-// repository constant (chartpins.Repository — the enforcing code) and
-// enforces the reviewed host: an https URL on charts.stackrox.io
-// carrying no userinfo, path, query, or fragment. A repository
-// constant naming anything else is a broken pin the caller fails the
-// run on before any request exists to issue — the same structural
-// refusal the OLM checker's registry URL builder applies — so the
+// repository constant and enforces the reviewed host: an https URL on
+// charts.stackrox.io carrying no userinfo, path, query, or fragment.
+// A repository constant naming anything else is a broken pin the
+// caller fails the run on before any request exists to issue, so the
 // index read can never ride the client's allowlist to a non-chart
 // destination.
 func chartsIndexURL(repository string) (string, error) {
@@ -437,8 +411,7 @@ func isNullChartDocument(n *yaml.Node) bool {
 // the walk accepts a tree, reading it is bounded by the node count.
 // The walk recurses at most maxChartIndexDepth levels — it refuses
 // deeper before descending — so its own recursion is bounded too.
-// Every refusal is a fixed reason naming the bound or rule, with the
-// parse position where one exists; no document bytes are echoed.
+// Every refusal is a fixed reason; no document bytes are echoed.
 func boundChartIndexTree(n *yaml.Node, depth int, nodes *int) error {
 	*nodes++
 	if *nodes > maxChartIndexNodes {
@@ -476,8 +449,7 @@ func boundChartIndexTree(n *yaml.Node, depth int, nodes *int) error {
 
 // mappingValue returns the value node of one scalar key inside a
 // mapping node, or nil when the key is absent or the node is not a
-// mapping — the same reader platformobjects' upstream walk uses,
-// local to this tool for the index tree it reads.
+// mapping.
 func mappingValue(n *yaml.Node, key string) *yaml.Node {
 	if n == nil || n.Kind != yaml.MappingNode {
 		return nil

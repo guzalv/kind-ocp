@@ -32,11 +32,7 @@ import (
 //
 // The transport is the GitHub releases API (JSON), not the Atom feed:
 // the API exposes the release body as data, and the bounded client
-// already implements GitHub's rate-limit conventions (403/429 with
-// Retry-After or the X-RateLimit pair). The notes are read for exact
-// image-reference tokens (see nodeImageDigestFromNotes), and the
-// newest-release determination walks the release listing (see
-// newestStableRelease).
+// already implements GitHub's rate-limit conventions.
 const (
 	// kindReleasesAPI is the GitHub releases API base for
 	// kubernetes-sigs/kind: /tags/<tag> serves one release's metadata
@@ -47,35 +43,28 @@ const (
 	// releasesPerPage and maxListingPages bound the release-listing
 	// walk behind the newest-release determination. 100 is the API's
 	// per-page maximum; the consulted repos carry 39 and 47 releases
-	// today, so five pages (500 releases) is an order of magnitude of
-	// headroom while staying bounded. A listing still full at the
-	// bound cannot prove a semantic maximum, so the check reports
-	// unknown rather than comparing against a truncated record.
+	// today, so five pages is an order of magnitude of headroom. A
+	// listing still full at the bound cannot prove a semantic
+	// maximum, so the check reports unknown rather than comparing
+	// against a truncated record.
 	releasesPerPage = 100
 	maxListingPages = 5
 )
 
 // kindHosts lists exactly the hosts the kind check consults: the
 // GitHub releases API. The node image's digest is read out of the
-// release's notes — no registry and no asset download is involved, so
-// no other host is needed. The driver builds the checker's bounded
-// client over this allowlist.
+// release's notes — no registry and no asset download is involved.
 var kindHosts = []string{"api.github.com"}
 
 // checkKind runs the kind source check over the go.mod-read kind
-// library version (the compatible release's tag — the one value a
-// checker needs that lives in a file run() reads, which is why the
-// inventory binds it when the entry is built; see sourceCheck). It
-// returns an error only for broken repo-side pins — a library
-// requirement that is not a plain release tag, or a malformed
-// DefaultKindNodeImage — which fail the run before any request is
-// issued; every upstream problem is an unknown result.
+// library version (the compatible release's tag — bound by the
+// inventory when the entry is built; see sourceCheck). It returns an
+// error only for broken repo-side pins, which fail the run before any
+// request is issued; every upstream problem is an unknown result.
 func checkKind(ctx context.Context, c *boundedClient, library string) (result, error) {
-	// The library pin is parsed exactly once and its refusal is
-	// structural: a requirement that is not a plain vX.Y.Z release tag
-	// (a pseudo-version or a pre-release) cannot name the compatible
-	// release, and the release-notes source consults releases by tag,
-	// so the run fails before any request exists to issue.
+	// A requirement that is not a plain vX.Y.Z release tag cannot
+	// name the compatible release, and the release-notes source
+	// consults releases by tag — a structural refusal.
 	pinnedVersion, ok := releaseTagVersion(library)
 	if !ok {
 		return result{}, fmt.Errorf("the go.mod sigs.k8s.io/kind requirement %q is not a plain vX.Y.Z release tag: the release-notes source consults releases by tag, and a pseudo-version or pre-release pin cannot name the compatible release", library)
@@ -127,12 +116,9 @@ func checkKind(ctx context.Context, c *boundedClient, library string) (result, e
 }
 
 // githubRelease is the subset of a GitHub releases-API payload the
-// checkers read: the release's tag, its body (the notes), and the two
-// flags that keep a listing entry out of the newest-stable-release
-// determination. The flags are pointers so their absence is
-// detectable: the listing walk requires every entry to carry them,
-// because an omitted flag read as false would fabricate a stable
-// release.
+// checkers read. The flags are pointers so their absence is
+// detectable: reading an omitted flag as false would fabricate a
+// stable release.
 type githubRelease struct {
 	TagName    string `json:"tag_name"`
 	Body       string `json:"body"`
@@ -150,8 +136,7 @@ func releasesListingURL(apiBase string, page int) string {
 // fetchGitHubRelease fetches one releases-API payload and reduces it
 // to the subset above. A payload that does not parse as JSON is an
 // error with a fixed reason — never the parser's own diagnostic,
-// which quotes the offending upstream bytes — that the caller
-// classifies as an unknown result, never drift.
+// which quotes upstream bytes.
 func fetchGitHubRelease(ctx context.Context, c *boundedClient, url string) (githubRelease, error) {
 	body, err := c.get(ctx, url)
 	if err != nil {
@@ -171,18 +156,14 @@ func fetchGitHubRelease(ctx context.Context, c *boundedClient, url string) (gith
 // latest-release endpoint — is the record: that endpoint names
 // whatever GitHub's publication order puts first (maintainers can
 // even deselect it with make_latest), so it proves nothing about the
-// semantic maximum, while the complete listing does. The walk is
-// complete by construction: it stops only on a partial page (the
-// listing's own end — the API serves an empty page past it), and a
-// listing still full at the page bound is an error, because a
-// truncated listing cannot prove a maximum. A page that is not a
-// JSON array, or an entry without the fields the determination
-// reads, is an error too — never a record to guess from. Drafts,
-// prereleases, and tags that are not plain vX.Y.Z release tags are
-// skipped — the same discipline the Cincinnati checker applies to
-// non-GA channel nodes — and a listing with no stable release at all
-// is an error too. Every error carries a fixed reason: no upstream
-// tag string is echoed.
+// semantic maximum, while the complete listing does. The walk stops
+// only on a partial page (the listing's own end), and a listing still
+// full at the page bound is an error, because a truncated listing
+// cannot prove a maximum. A page that is not a JSON array, or an
+// entry without the fields the determination reads, is an error too —
+// never a record to guess from. Drafts, prereleases, and tags that
+// are not plain vX.Y.Z release tags are skipped. Every error carries
+// a fixed reason: no upstream tag string is echoed.
 func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) (string, [3]int, error) {
 	var newestTag string
 	var newest [3]int
@@ -193,24 +174,20 @@ func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) 
 			return "", [3]int{}, fmt.Errorf("fetching the release listing: %w", err)
 		}
 		// A listing page is the reviewed API's shape only as a JSON
-		// array of release objects. Decoding the page straight into a
-		// fresh slice rejects every other JSON kind as a decode
-		// error — except the JSON literal null, which decodes into a
-		// nil slice without one and would end the walk early,
-		// returning the pages read so far as a complete record — so
-		// a nil slice is refused too. An empty array stays a valid
-		// end page: [] decodes into a non-nil empty slice.
+		// array of release objects. Decoding into a fresh slice
+		// rejects every other JSON kind — except the JSON literal
+		// null, which decodes into a nil slice without an error and
+		// would end the walk early, so a nil slice is refused too. An
+		// empty array stays a valid end page.
 		var listing []githubRelease
 		if err := json.Unmarshal(body, &listing); err != nil || listing == nil {
 			return "", [3]int{}, fmt.Errorf("the release listing page is not a JSON array")
 		}
 		for _, release := range listing {
-			// Every entry must carry the three fields the
-			// determination reads. The API always serves them; an
-			// entry that omits a flag is not the reviewed listing's
-			// shape (reading the omission as false would fabricate a
-			// stable release), and an entry with no tag cannot be
-			// classified at all.
+			// An entry that omits a flag is not the reviewed
+			// listing's shape (reading the omission as false would
+			// fabricate a stable release), and an entry with no tag
+			// cannot be classified at all.
 			if release.TagName == "" || release.Draft == nil || release.Prerelease == nil {
 				return "", [3]int{}, fmt.Errorf("the release listing carries an entry without the fields the newest-release determination reads (tag_name, draft, prerelease)")
 			}
@@ -238,9 +215,7 @@ func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) 
 // refTokenChars is the character class that can continue an image
 // reference token: registry hosts and ports, repository paths, tags,
 // digest algorithms, and hex digests — plus the separators between
-// them. A maximal run of these characters is a complete token,
-// bounded on both sides by a character that cannot continue an image
-// reference.
+// them.
 const refTokenChars = `A-Za-z0-9._/:@-`
 
 // refTokenPattern finds one maximal run of image-reference token
@@ -248,9 +223,8 @@ const refTokenChars = `A-Za-z0-9._/:@-`
 // into these tokens once and each token is compared against the
 // exact pinned reference, so every occurrence is always visible: a
 // pattern that consumes a delimiter to bound one match would hide a
-// reference sharing that delimiter (two references separated by a
-// single space or newline), and the first of such a pair could be
-// accepted where the record disagrees with itself.
+// reference sharing that delimiter, and the first of such a pair
+// could be accepted where the record disagrees with itself.
 var refTokenPattern = regexp.MustCompile(`[` + refTokenChars + `]+`)
 
 // nodeImageDigestFromNotes reads the digest a kind release's notes
@@ -260,11 +234,10 @@ var refTokenPattern = regexp.MustCompile(`[` + refTokenChars + `]+`)
 // more than once — but every occurrence must agree. A token carries
 // the pin's record only when it is exactly name:tag@sha256: followed
 // by a full 64-hex-character sha256: a digest run that does not end
-// there (a 65th hex character, or any token character glued to the
-// 64th) and a reference nested in a different registry's name
-// (…/kindest/node:v1.36.4@…) are different tokens, not the pin's
-// record. Zero valid tokens, or occurrences that disagree, are
-// shapes the checker refuses to guess from.
+// there, or a reference nested in a different registry's name, is a
+// different token, not the pin's record. Zero valid tokens, or
+// occurrences that disagree, are shapes the checker refuses to guess
+// from.
 func nodeImageDigestFromNotes(notes, name, tag string) (string, error) {
 	prefix := name + ":" + tag + "@sha256:"
 	digest, found := "", false
@@ -300,20 +273,16 @@ func releaseTagVersion(tag string) ([3]int, bool) {
 
 // pinnedTagPattern matches one image tag per the distribution
 // reference grammar's tag rule: word characters, dots, and dashes,
-// not starting with a dot or a dash. Validating the tag before it is
-// interpolated into any URL or pattern is the same discipline the olm
-// layer applies to its version pin.
+// not starting with a dot or a dash.
 var pinnedTagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
 
 // splitPinnedImage splits a digest-pinned image reference
-// name:tag@sha256:<hex> into its name, tag, and bare digest hex. The
-// reference must carry exactly one digest, a full 64-hex-character
-// sha256, one tag separator, and a well-formed tag — a malformed
-// reference is a broken repo-side pin, so callers fail the run on the
-// refusal before any request is issued. The name's shape is not
-// validated here: the kind checker only searches notes text with it,
-// and the OLM checker's registry URL builder applies its own
-// quay.io rule.
+// name:tag@sha256:<hex> into its name, tag, and bare digest hex. A
+// malformed reference is a broken repo-side pin, so callers fail the
+// run on the refusal before any request is issued. The name's shape
+// is not validated here: the kind checker only searches notes text
+// with it, and the OLM checker's registry URL builder applies its
+// own quay.io rule.
 func splitPinnedImage(ref string) (name, tag, digest string, err error) {
 	left, digestPart, found := strings.Cut(ref, "@")
 	if !found {

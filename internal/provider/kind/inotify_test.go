@@ -15,11 +15,9 @@ import (
 )
 
 // raiseSysctl is tested against an ordinary file standing in for the
-// procfs knob, with the direct write and the privileged fallback
-// injected: the read/compare/write semantics (never lower a value,
-// write only when below the floor, fall back to the privileged path)
-// do not depend on procfs itself, and whether the direct write
-// succeeds depends on the caller's UID — unportable to arrange.
+// knob, with both writes injected: whether the direct write works
+// depends on the caller's UID, which a portable test can neither
+// arrange nor assume.
 func TestRaiseSysctl(t *testing.T) {
 	write := func(t *testing.T, path, value string) {
 		t.Helper()
@@ -142,8 +140,8 @@ func TestRaiseSysctl(t *testing.T) {
 	})
 }
 
-// The Linux floor matches the PoC's raise_inotify: 512, and the knob it
-// targets is fs.inotify.max_user_instances.
+// The floor matches the PoC's raise_inotify: 512, targeting
+// fs.inotify.max_user_instances.
 func TestInotifyKnobAndFloor(t *testing.T) {
 	if inotifyInstancesPath != "/proc/sys/fs/inotify/max_user_instances" {
 		t.Errorf("inotifyInstancesPath = %q, want the max_user_instances procfs file", inotifyInstancesPath)
@@ -159,10 +157,10 @@ func TestInotifyKnobAndFloor(t *testing.T) {
 	}
 }
 
-// The sudo fallback must not run when its context is already cancelled:
-// a create run that gives up mid-fallback must not leave a sudo process
-// behind. exec.CommandContext refuses to start under a done context, so
-// this exercises the plumbing without invoking sudo at all.
+// The sudo fallback must not run when its context is already
+// cancelled: a run that gives up mid-fallback must not leave a sudo
+// process behind. exec.CommandContext refuses to start under a done
+// context, so this exercises the plumbing without invoking sudo.
 func TestSudoSysctlRespectsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -176,11 +174,9 @@ func TestSudoSysctlRespectsCancellation(t *testing.T) {
 	}
 }
 
-// RaiseHostLimits on a non-Linux host is the platform note the
-// integration runs observe on macOS: skipped with a note, never an
-// attempt and never an error. On Linux the method attempts the real
-// host knob, so its logic is unit-tested as raiseSysctl instead (and
-// exercised for real by the integration run).
+// On a non-Linux host the raise is skipped with a note, never an
+// error. On Linux it attempts the real host knob, so its logic is
+// unit-tested as raiseSysctl instead.
 func TestRaiseHostLimitsNoteOnNonLinux(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Skip("on Linux the raise attempts the real host knob")

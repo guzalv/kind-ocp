@@ -1,7 +1,7 @@
 // Package cli wires the kind-ocp cobra commands on top of the kindocp
-// façade. The commands are thin: resolve config, build a client, print the
-// result. Output goes through cobra's per-command writers (OutOrStdout /
-// ErrOrStderr), so embedded use and tests can capture it.
+// façade. Commands are thin — resolve config, build a client, print
+// the result — through cobra's per-command writers so tests can
+// capture output.
 package cli
 
 import (
@@ -16,7 +16,7 @@ import (
 	"github.com/guzalv/kind-ocp/kindocp"
 )
 
-// flagValues holds raw flag values shared across the command tree. The
+// flagValues holds raw flag values shared across the command tree; the
 // resolver only sees values whose flag was actually passed.
 type flagValues struct {
 	configPath string
@@ -26,8 +26,8 @@ type flagValues struct {
 	profile    string
 }
 
-// clientBuilder produces the kindocp client for one command run. Tests
-// substitute it; production uses the façade's shipped defaults.
+// clientBuilder produces the kindocp client for one command run; tests
+// substitute it.
 type clientBuilder func(cfg *config.Config, log *slog.Logger) (*kindocp.Client, error)
 
 // defaultClient builds the production client: the façade supplies the
@@ -80,15 +80,10 @@ flag is parsed, on every command.`,
 	return root
 }
 
-// loadConfig resolves the configuration from flags and environment for the
-// command being run.
-//
-// --count and --profile (and their environment counterparts) are read only
-// for create: the other commands ignore them by design, and not reading
-// them means a bad KIND_OCP_COUNT or a create-only mistake can never block
-// cleanup. The config file is shared: it is still parsed strictly for every
-// command, but its create-only values are validated in the create path
-// only (config.Config.ValidateCreate).
+// loadConfig resolves the configuration from flags and environment.
+// --count and --profile are read only for create: not reading them
+// means a bad KIND_OCP_COUNT or a create-only mistake can never block
+// cleanup; the file's create-only values are validated in create only.
 func loadConfig(cmd *cobra.Command, vals *flagValues) (*config.Config, error) {
 	flags := config.Flags{}
 	if cmd.Flags().Changed("config") {
@@ -123,19 +118,16 @@ func newLogger(cmd *cobra.Command) *slog.Logger {
 }
 
 // scopeFlags renders the flags that make a printed kind-ocp command
-// independent of the environment it is pasted into: --config ” disables
-// config-file lookup (a stale or losing KIND_OCP_CONFIG in the paste
-// environment must not break recovery), and the effective prefix and state
-// root are pinned. Every value is POSIX-quoted by internal/shell so state
-// roots containing spaces or quotes survive the copy-paste.
+// paste-safe: --config ” disables file lookup, and the effective
+// prefix and state root are pinned, POSIX-quoted.
 func scopeFlags(cfg *config.Config) string {
 	return fmt.Sprintf("--config %s --prefix %s --state-root %s",
 		shell.Quote(""), shell.Quote(cfg.Prefix), shell.Quote(cfg.StateRoot))
 }
 
 // deleteCommand renders the cleanup command for the effective prefix and
-// state root. It must run verbatim in the same shell the failed create ran
-// in, whatever KIND_OCP_CONFIG that shell carries.
+// state root; it must run verbatim in the same shell the failed create
+// ran in.
 func deleteCommand(cfg *config.Config) string {
 	return "kind-ocp delete " + scopeFlags(cfg)
 }
@@ -147,8 +139,7 @@ func printfErr(cmd *cobra.Command, format string, args ...any) {
 }
 
 // printfOut writes a plain line to the command's output writer. Write
-// errors (for example a closed pipe) are deliberately ignored: the
-// command's exit code is the failure signal, not rendered output.
+// errors are deliberately ignored: the exit code is the failure signal.
 func printfOut(cmd *cobra.Command, format string, args ...any) {
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), format+"\n", args...)
 }

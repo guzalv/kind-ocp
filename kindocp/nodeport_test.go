@@ -38,15 +38,9 @@ type probeCall struct {
 }
 
 // tcpProbeProvisioner is a fakeProvisioner that also implements
-// provider.TCPProber and provider.ControlPlaneAPIEndpointResolver:
-// it records the connects the cross-cluster check requests, can be
-// told to fail the connects of one source cluster, can run a hook per
-// probe (the cancellation regression cancels the verify context from
-// inside one), and answers the endpoint corroboration for each
-// cluster from tables the tests plant — the same relationship the
-// real provisioner has between the node it connects from, the
-// addresses it reports for it, and the port it configured that node's
-// apiserver to listen on.
+// provider.TCPProber and provider.ControlPlaneAPIEndpointResolver: it
+// records connects, can fail one source cluster's, can run a hook per
+// probe, and answers corroboration from tables the tests plant.
 type tcpProbeProvisioner struct {
 	*fakeProvisioner
 	mu           sync.Mutex
@@ -85,8 +79,7 @@ func (p *tcpProbeProvisioner) ProbeTCPFromNode(_ context.Context, cluster string
 
 // ControlPlaneAPIEndpoints implements
 // provider.ControlPlaneAPIEndpointResolver: the endpoints the tests
-// planted for a cluster, or an error where they planted one — the
-// shape of a runtime that cannot reach Docker for the inspect.
+// planted for a cluster, or an error where they planted one.
 func (p *tcpProbeProvisioner) ControlPlaneAPIEndpoints(_ context.Context, cluster string) ([]netip.AddrPort, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -113,12 +106,10 @@ func (p *tcpProbeProvisioner) resolutionList() []string {
 	return append([]string(nil), p.resolved...)
 }
 
-// nodePortClientset builds the fake apiserver one cluster needs for
-// verify and the cross-cluster check: a Ready node, kube-system
-// carrying the instance ID, the kubernetes service's EndpointSlice at
-// nodeIP, and a create-reactor that allocates the node port a real
-// apiserver assigns. extra runs against the clientset after the
-// defaults are in place, so tests can plant hostile or leftover state.
+// nodePortClientset builds the fake apiserver one cluster needs: a
+// Ready node, kube-system with the instance ID, the kubernetes
+// service's EndpointSlice at nodeIP, and a create-reactor that
+// allocates the node port. extra plants hostile or leftover state.
 func nodePortClientset(nodeIP string, nodePort int32, extra func(*fake.Clientset)) *fake.Clientset {
 	cs := clientsetFor(testInstanceID, corev1.ConditionTrue)
 	_ = cs.Tracker().Add(&discoveryv1.EndpointSlice{
@@ -156,10 +147,9 @@ func nodePortClientset(nodeIP string, nodePort int32, extra func(*fake.Clientset
 
 func ptrTo[T any](v T) *T { return &v }
 
-// nodePortTestClient builds a client over count clusters backed by
-// tcpProbeProvisioner, whose clientset function hands each cluster its
-// own fake apiserver. The per-cluster fakes are returned too, keyed by
-// cluster name, so tests can inspect what the check left behind.
+// nodePortTestClient builds a client over two clusters backed by
+// tcpProbeProvisioner, each with its own fake apiserver. The fakes are
+// returned too, keyed by cluster name, so tests can inspect residue.
 func nodePortTestClient(t *testing.T, tweak func(cs *fake.Clientset, cluster string)) (*Client, *tcpProbeProvisioner, map[string]*fake.Clientset) {
 	t.Helper()
 	cfg := testConfig(t, 2, "minimal")
@@ -183,9 +173,8 @@ func nodePortTestClient(t *testing.T, tweak func(cs *fake.Clientset, cluster str
 		}
 		byCluster[name] = nodePortClientset(nodeIP, int32(31000+i), extra)
 		// The corroboration sees exactly what the cluster's own
-		// EndpointSlice reports — the honest relationship; a test
-		// plants a different table (or a different slice) to force
-		// the mismatch.
+		// EndpointSlice reports; a test plants a different table to
+		// force the mismatch.
 		prov.mu.Lock()
 		prov.apiEndpoints[name] = []netip.AddrPort{netip.MustParseAddrPort(nodeIP + ":6443")}
 		prov.mu.Unlock()
@@ -205,8 +194,7 @@ func crossClusterLines(results []CheckResult) []CheckResult {
 }
 
 // probeNamespaces returns the names of every namespace on cs carrying
-// the probe prefix — the check's own residue signature, and the names a
-// foreign lookalike would share.
+// the probe prefix — the check's residue signature.
 func probeNamespaces(t *testing.T, cs *fake.Clientset) []string {
 	t.Helper()
 	list, err := cs.CoreV1().Namespaces().List(context.Background(), metav1.ListOptions{})
@@ -234,15 +222,13 @@ func assertNoProbeResidue(t *testing.T, byCluster map[string]*fake.Clientset) {
 }
 
 // TestVerifyCrossClusterNodePortPassesBothPairs: with two verified
-// clusters, each source reaches the other's NodePort through the
-// TCP-probe capability with the target's real typed endpoint, the
-// probe's objects have the shape kube-proxy needs, and the check leaves
-// no namespace behind on either cluster.
+// clusters, each source reaches the other's NodePort with the target's
+// real typed endpoint, the probe's objects have the shape kube-proxy
+// needs, and no namespace is left behind.
 func TestVerifyCrossClusterNodePortPassesBothPairs(t *testing.T) {
 	// Record the probe namespace the check creates on p-2, so the
 	// Service and EndpointSlice can be inspected after cleanup (the
-	// fake does not cascade namespace deletion, so the objects remain
-	// readable).
+	// fake does not cascade namespace deletion).
 	var mu sync.Mutex
 	var p2Namespace string
 	client, prov, byCluster := nodePortTestClient(t, func(cs *fake.Clientset, cluster string) {
@@ -297,17 +283,15 @@ func TestVerifyCrossClusterNodePortPassesBothPairs(t *testing.T) {
 		t.Errorf("probes = %+v, want one per ordered pair with its target's endpoint %+v", probes, wantProbes)
 	}
 
-	// Every target's endpoint was corroborated against the
-	// provisioner's own record of where its apiserver listens before
-	// anything was created: the PASS rode through the corroboration,
-	// not around it.
+	// Every target's endpoint was corroborated before anything was
+	// created.
 	if resolved := prov.resolutionList(); !reflect.DeepEqual(resolved, []string{"p-1", "p-2"}) {
 		t.Errorf("endpoint corroborations = %v, want one per target cluster [p-1 p-2]", resolved)
 	}
 
 	// The Service the check created is selectorless NodePort and its
-	// EndpointSlice points at the cluster's apiserver endpoint, under
-	// the label kube-proxy resolves slices by.
+	// EndpointSlice points at the apiserver endpoint, under the label
+	// kube-proxy resolves slices by.
 	mu.Lock()
 	nsName := p2Namespace
 	mu.Unlock()
@@ -368,11 +352,9 @@ func TestVerifyCrossClusterNodePortSkipsWithoutTCPProber(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortSkipsWithoutAPIEndpointResolver: a
-// provisioner that can connect from its nodes but cannot report where
-// their apiservers listen leaves the check skipped with that reason —
-// an endpoint read from a cluster's API is writable inside that
-// cluster, so without the corroboration a PASS could have tested an
-// unrelated listener, and the check never runs uncorroborated.
+// provisioner that can connect but cannot report where its apiservers
+// listen leaves the check skipped — the check never runs
+// uncorroborated.
 func TestVerifyCrossClusterNodePortSkipsWithoutAPIEndpointResolver(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := &probeOnlyProvisioner{inner: newTCPProbeProvisioner()}
@@ -404,10 +386,8 @@ func TestVerifyCrossClusterNodePortSkipsWithoutAPIEndpointResolver(t *testing.T)
 }
 
 // probeOnlyProvisioner delegates the lifecycle and the TCP-probe
-// capability and deliberately hides the API-endpoint one — the shape
-// of a runtime that can connect from its nodes but cannot corroborate
-// where their apiservers listen. Each method delegates by name so the
-// wrapper implements exactly the interfaces it means to, never more.
+// capability and deliberately hides the API-endpoint one — a runtime
+// that can connect but not corroborate.
 type probeOnlyProvisioner struct {
 	inner *tcpProbeProvisioner
 }
@@ -465,10 +445,9 @@ func TestVerifyCrossClusterNodePortFailsTheFailingPair(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortTargetPrepFailure: a target whose
-// apiserver endpoint cannot be read fails every source's line with the
-// preparation error — a pass over a peer that was never set up would
-// hide the missing half — no connect runs against the prepared half,
-// and the prepared target's namespace is still cleaned up.
+// apiserver endpoint cannot be read fails every source's line — a pass
+// over a peer that was never set up would hide the missing half — and
+// the prepared target's namespace is still cleaned up.
 func TestVerifyCrossClusterNodePortTargetPrepFailure(t *testing.T) {
 	client, prov, byCluster := nodePortTestClient(t, func(cs *fake.Clientset, cluster string) {
 		if cluster == "p-2" {
@@ -500,8 +479,7 @@ func TestVerifyCrossClusterNodePortTargetPrepFailure(t *testing.T) {
 
 // TestVerifyCrossClusterNodePortRefusesHostileEndpoint: an endpoint
 // address that is not an IP fails the preparation before anything
-// reaches a node — the typed endpoint is the injection boundary, and an
-// unparseable address cannot even be represented in one.
+// reaches a node — the typed endpoint is the injection boundary.
 func TestVerifyCrossClusterNodePortRefusesHostileEndpoint(t *testing.T) {
 	client, prov, byCluster := nodePortTestClient(t, func(cs *fake.Clientset, cluster string) {
 		if cluster == "p-2" {
@@ -540,24 +518,16 @@ func TestVerifyCrossClusterNodePortRefusesHostileEndpoint(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortRefusesUncorroboratedEndpoint: an
-// endpoint that is well-formed — parseable, routable, exactly what a
-// stale or tampered EndpointSlice reports — but is not one of the
-// control-plane API endpoints the provisioner reports for the cluster
-// (neither its node nor its expected API backend) is refused before
-// any probe object is created or any dial happens. The objects
-// reporting the endpoint are writable inside the cluster, so the
-// endpoint alone does not prove a connect would test this cluster's
-// apiserver, and a PASS over it could have tested an unrelated
-// listener.
+// endpoint that is well-formed but not one of the control-plane API
+// endpoints the provisioner reports is refused before any probe object
+// or dial — the reporting objects are writable in-cluster.
 func TestVerifyCrossClusterNodePortRefusesUncorroboratedEndpoint(t *testing.T) {
 	t.Run("an endpoint of another listener is refused before any probe object", func(t *testing.T) {
 		client, prov, byCluster := nodePortTestClient(t, func(cs *fake.Clientset, cluster string) {
 			if cluster == "p-2" {
 				// A well-formed address that is not p-2's node
-				// (10.42.0.2, as the provisioner reports it): the
-				// shape a stale or tampered endpoint has — the
-				// parse and the port read pass, only the
-				// corroboration catches it.
+				// (10.42.0.2): the parse and the port read pass,
+				// only the corroboration catches it.
 				_ = cs.Tracker().Delete(discoveryv1.SchemeGroupVersion.WithResource("endpointslices"), "default", "kubernetes")
 				_ = cs.Tracker().Add(&discoveryv1.EndpointSlice{
 					ObjectMeta: metav1.ObjectMeta{
@@ -598,8 +568,7 @@ func TestVerifyCrossClusterNodePortRefusesUncorroboratedEndpoint(t *testing.T) {
 			}
 		}
 		// The refusal preceded every probe object and every dial: no
-		// connect ran, and p-2 saw no create of any kind — the
-		// mismatch was rejected before the namespace was generated.
+		// connect ran, and p-2 saw no create of any kind.
 		if probes := prov.probeList(); len(probes) != 0 {
 			t.Errorf("probes = %+v, want none when the endpoint was refused", probes)
 		}
@@ -644,26 +613,16 @@ func TestVerifyCrossClusterNodePortRefusesUncorroboratedEndpoint(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortRefusesUnmatchedBackendPort: an
-// endpoint whose address is the node's own — exactly what the
-// provisioner reports — but whose port is a different valid one, the
-// shape a stale or tampered EndpointSlice has when it points at
-// another listener on the right node, is refused before the first
-// write on that target. The check's NodePort backend is bound to the
-// matched, provisioner-owned endpoint; a cluster-reported endpoint
-// that disagrees on either field means the endpoint is not provably
-// the apiserver's, and the old behavior — publishing the reported
-// port as the backend — would have reported PASS against whatever
-// listener answered, because a TCP connect cannot tell the listeners
-// apart.
+// endpoint whose address is the node's own but whose port names a
+// different listener is refused before the first write — a TCP connect
+// cannot tell listeners apart.
 func TestVerifyCrossClusterNodePortRefusesUnmatchedBackendPort(t *testing.T) {
 	t.Run("an endpoint port of another listener is refused before any probe object", func(t *testing.T) {
 		client, prov, byCluster := nodePortTestClient(t, func(cs *fake.Clientset, cluster string) {
 			if cluster == "p-2" {
 				// A well-formed endpoint on exactly the corroborated
-				// node address (10.42.0.2, as the provisioner reports
-				// it) whose port names a different valid listener: the
-				// address half matches, and only the endpoint match
-				// catches it.
+				// node address (10.42.0.2) whose port names a different
+				// valid listener: only the endpoint match catches it.
 				_ = cs.Tracker().Delete(discoveryv1.SchemeGroupVersion.WithResource("endpointslices"), "default", "kubernetes")
 				_ = cs.Tracker().Add(&discoveryv1.EndpointSlice{
 					ObjectMeta: metav1.ObjectMeta{
@@ -703,8 +662,7 @@ func TestVerifyCrossClusterNodePortRefusesUnmatchedBackendPort(t *testing.T) {
 			}
 		}
 		// The refusal preceded every probe object and every dial: no
-		// connect ran, and p-2 saw no create of any kind — the
-		// mismatch was rejected before the namespace was generated.
+		// connect ran, and p-2 saw no create of any kind.
 		if probes := prov.probeList(); len(probes) != 0 {
 			t.Errorf("probes = %+v, want none when the backend port was not the provisioner's", probes)
 		}
@@ -717,23 +675,16 @@ func TestVerifyCrossClusterNodePortRefusesUnmatchedBackendPort(t *testing.T) {
 		assertNoProbeResidue(t, byCluster)
 	})
 
-	// The resolver-failure subtest lives with the endpoint-corroboration
-	// refusal above (TestVerifyCrossClusterNodePortRefusesUncorroboratedEndpoint,
-	// "an endpoint resolution failure fails the preparation"): the two
-	// tests share one resolver capability, and the
-	// duplicated coverage there is the kept one.
+	// The resolver-failure subtest lives with the
+	// endpoint-corroboration refusal above (the two tests share one
+	// resolver capability).
 }
 
-// TestVerifyCrossClusterNodePortRefusesOutOfRangePort: an endpoint
-// port outside 1-65535 — the EndpointSlice's port is an int32, and
-// the check narrows it to the endpoint type (netip.AddrPort's uint16)
-// only after this guard — is refused before the first write on the
-// target. The crafted case is the provisioner's port plus 2^16: a
-// narrowing truncation would turn it into exactly the provisioner's
-// port and corroborate a tampered endpoint, so the guard must refuse
-// the value rather than narrow it. (The resolver's endpoints cannot
-// carry an out-of-range port — an AddrPort's port is a uint16 — so
-// the cluster-reported side is the only one that needs the guard.)
+// TestVerifyCrossClusterNodePortRefusesOutOfRangePort: an endpoint port
+// outside 1-65535 is refused before the first write — the slice's port
+// is an int32, narrowed to a uint16 only after this guard. The crafted
+// case is the provisioner's port plus 2^16: truncation would turn it
+// into a match.
 func TestVerifyCrossClusterNodePortRefusesOutOfRangePort(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -798,8 +749,7 @@ func TestVerifyCrossClusterNodePortRefusesOutOfRangePort(t *testing.T) {
 
 // TestVerifyCrossClusterNodePortReportsLeftBehindNamespace: a namespace
 // that will not go away FAILs the owning cluster's own line, folded
-// into that line's verdict — never a second line after a PASS — while
-// the healthy cluster's line keeps its own verdict.
+// into that line's verdict, never a second line after a PASS.
 func TestVerifyCrossClusterNodePortReportsLeftBehindNamespace(t *testing.T) {
 	// Drive the deletion wait short: the stuck namespace must fail in
 	// milliseconds, not after the production minute.
@@ -812,8 +762,7 @@ func TestVerifyCrossClusterNodePortReportsLeftBehindNamespace(t *testing.T) {
 			// A namespace stuck in Terminating: the delete is accepted,
 			// but the GET keeps answering the instance the check
 			// created (the fake tracker assigns no UIDs, so the
-			// created instance's UID is the empty one answered here —
-			// the read-side identity the confirmation matches on).
+			// created instance's UID is the empty one answered here).
 			cs.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				name := action.(k8stesting.GetAction).GetName()
 				if !strings.HasPrefix(name, checkNamespacePrefix) {
@@ -854,11 +803,8 @@ func TestVerifyCrossClusterNodePortReportsLeftBehindNamespace(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortSparesForeignNamespaces: namespaces
-// that merely look like the check's residue — the previous design's
-// fixed name, and a plausible killed-run leftover — are never adopted
-// or removed. The unique per-probe name makes collision impossible, so
-// the check passes over them and leaves them exactly as it found them;
-// deleting by name or prefix alone would remove state the run cannot
+// that merely look like the check's residue are never adopted or
+// removed — deleting by name alone would remove state the run cannot
 // prove it owns.
 func TestVerifyCrossClusterNodePortSparesForeignNamespaces(t *testing.T) {
 	client, _, byCluster := nodePortTestClient(t, func(cs *fake.Clientset, cluster string) {
@@ -907,8 +853,7 @@ func TestCrossClusterUnverifiedClusterSkips(t *testing.T) {
 
 	// Between create and verify, p-2's cluster is replaced under the
 	// same name: its kube-system namespace answers with a new UID, so
-	// verify's identity check fails for p-2 — the same shape a
-	// deleted-and-recreated cluster has.
+	// verify's identity check fails for p-2.
 	byCluster["p-2"].PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		if action.(k8stesting.GetAction).GetName() != "kube-system" {
 			return false, nil, nil
@@ -944,9 +889,8 @@ func TestCrossClusterUnverifiedClusterSkips(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortCleansPartialTargetOnSetupFailure: a
-// preparation that fails after the namespace exists (here: the Service
-// create is refused) still returns the target, and the cleanup removes
-// the namespace — the check never abandons a namespace it created.
+// preparation that fails after the namespace exists still returns the
+// target — the check never abandons a namespace it created.
 func TestVerifyCrossClusterNodePortCleansPartialTargetOnSetupFailure(t *testing.T) {
 	client, prov, byCluster := nodePortTestClient(t, func(cs *fake.Clientset, cluster string) {
 		if cluster == "p-2" {
@@ -977,9 +921,8 @@ func TestVerifyCrossClusterNodePortCleansPartialTargetOnSetupFailure(t *testing.
 }
 
 // TestVerifyCrossClusterNodePortCleansUpWhenCancelled: cancelling the
-// verify context during the connect phase fails the connects, but the
-// cleanup still runs — it carries its own bounded context, never the
-// check's — so no residue survives the cancellation.
+// verify context fails the connects, but the cleanup still runs under
+// its own bounded context, so no residue survives.
 func TestVerifyCrossClusterNodePortCleansUpWhenCancelled(t *testing.T) {
 	client, prov, byCluster := nodePortTestClient(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1012,10 +955,9 @@ func TestVerifyCrossClusterNodePortCleansUpWhenCancelled(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortRefusesSwappedKubeconfig: a kubeconfig
-// replaced between verify's identity check and the check's target
-// preparation is a refusal, never a mutation of the replacement — the
-// identity is re-read through the very client the mutation would run
-// through. The swap here lands exactly between the two reads.
+// replaced between verify's identity check and the target preparation
+// is a refusal, never a mutation of the replacement — the identity is
+// re-read through the very client the mutation would run through.
 func TestVerifyCrossClusterNodePortRefusesSwappedKubeconfig(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := newTCPProbeProvisioner()
@@ -1024,10 +966,8 @@ func TestVerifyCrossClusterNodePortRefusesSwappedKubeconfig(t *testing.T) {
 		"p-1": nodePortClientset("10.42.0.1", 31001, nil),
 		"p-2": nodePortClientset("10.42.0.2", 31002, nil),
 	}
-	// The honest endpoint tables for both clusters, so p-1's
-	// preparation genuinely completes and the kubeconfig swap is the
-	// only failure: without these, p-1 would fail its own endpoint
-	// corroboration and the pair would never be exercised as written.
+	// The honest endpoint tables for both clusters, so the kubeconfig
+	// swap is the only failure.
 	prov.mu.Lock()
 	prov.apiEndpoints["p-1"] = []netip.AddrPort{netip.MustParseAddrPort("10.42.0.1:6443")}
 	prov.apiEndpoints["p-2"] = []netip.AddrPort{netip.MustParseAddrPort("10.42.0.2:6443")}
@@ -1085,16 +1025,11 @@ func TestVerifyCrossClusterNodePortRefusesSwappedKubeconfig(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortSparesReplacedProbeNamespace: a probe
-// namespace replaced under the check (deleted and re-created under the
-// same name while the check runs) is not the check's to remove: the
-// UID-preconditioned delete is refused by the API and the replacement
-// survives. The UID re-check before each child write refuses to write
-// into the replacement when it can see it, and the child that did land
-// in one — the race between a re-check and the replacement, which no
-// check can close — is removed as this check's own: by its UID when
-// the create answered, and by the attempt marker when its response
-// was lost. The delete reactors enforce the UID preconditions the
-// real apiserver enforces (the fake tracker does not).
+// namespace replaced under the check's name is not the check's to
+// remove: the UID-preconditioned delete is refused and the replacement
+// survives. A child that did land in one — the race no check can close
+// — is removed as this check's own, by UID or by marker. The delete
+// reactors enforce the UID preconditions the real apiserver does.
 func TestVerifyCrossClusterNodePortSparesReplacedProbeNamespace(t *testing.T) {
 	const (
 		replacementUID   = "uid-replaced-probe-namespace"
@@ -1162,10 +1097,9 @@ func TestVerifyCrossClusterNodePortSparesReplacedProbeNamespace(t *testing.T) {
 			enforceDeleteUID(cs, "namespaces")
 			enforceDeleteUID(cs, "services")
 			// The replacement lands while the check creates its
-			// Service (the namespace already exists, the re-check
-			// before the write passed), so the create proceeds into
-			// it — the race — and its UID is what must distinguish
-			// the child at cleanup.
+			// Service, so the create proceeds into it — the race —
+			// and its UID is what must distinguish the child at
+			// cleanup.
 			cs.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				create := action.(k8stesting.CreateAction)
 				svc := create.GetObject().(*corev1.Service)
@@ -1187,9 +1121,8 @@ func TestVerifyCrossClusterNodePortSparesReplacedProbeNamespace(t *testing.T) {
 		}
 		for _, line := range crossClusterLines(results) {
 			// The preparation refused to finish against the
-			// replacement (the re-check before the EndpointSlice) and
-			// its residue was cleaned by UID: the line FAILs on the
-			// preparation, never on state left behind.
+			// replacement and its residue was cleaned by UID: the line
+			// FAILs on the preparation, never on state left behind.
 			if line.Status != StatusFail || !strings.Contains(line.Detail, "replaced while the check ran") {
 				t.Errorf("line for %s = %s (%s), want FAIL naming the replaced namespace", line.Cluster, line.Status, line.Detail)
 			}
@@ -1208,12 +1141,10 @@ func TestVerifyCrossClusterNodePortSparesReplacedProbeNamespace(t *testing.T) {
 			}
 			enforceDeleteUID(cs, "namespaces")
 			enforceDeleteUID(cs, "services")
-			// The same race with the response lost on top: the Service
-			// is persisted — carrying this attempt's marker, the labels
-			// its create sent — but the create returns an error, so
-			// the child's UID is never recorded. The marker is what
-			// must settle the child at cleanup, and the observed UID
-			// is what the removal is preconditioned on.
+			// The same race with the response lost on top: the
+			// Service is persisted with this attempt's marker but
+			// the create errors, so the child's UID is never
+			// recorded — the marker settles it at cleanup.
 			cs.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				create := action.(k8stesting.CreateAction)
 				svc := create.GetObject().(*corev1.Service)
@@ -1260,9 +1191,8 @@ func TestVerifyCrossClusterNodePortSparesReplacedProbeNamespace(t *testing.T) {
 			enforceDeleteUID(cs, "services")
 			// The replacement carries its own service under the very
 			// name the check's child would take, so the child create
-			// is refused with an AlreadyExists and its outcome is
-			// resolved by the marker: the holder carries none, so it
-			// is not this check's and must survive.
+			// is refused with AlreadyExists and resolved by the
+			// marker: the holder carries none, so it must survive.
 			cs.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				create := action.(k8stesting.CreateAction)
 				ns := create.GetNamespace()
@@ -1308,14 +1238,10 @@ func TestVerifyCrossClusterNodePortSparesReplacedProbeNamespace(t *testing.T) {
 	})
 }
 
-// TestVerifyCrossClusterNodePortReportsRefusedNamespaceDelete: a 409
-// on the namespace delete is not proof the name was replaced — the
-// API answers an admission refusal the same way, with the original
-// still served. The cleanup must confirm by reading, and a namespace
-// still serving the check's UID FAILs the owning line instead of
-// passing vacuously. (The old cleanup read every 409 as a replacement:
-// it would have deleted the children out of the check's own live
-// namespace and reported PASS over the leftover.)
+// TestVerifyCrossClusterNodePortReportsRefusedNamespaceDelete: a 409 on
+// the namespace delete is not proof the name was replaced — the API
+// answers an admission refusal the same way. The cleanup must confirm
+// by reading, and a namespace still serving the check's UID FAILs.
 func TestVerifyCrossClusterNodePortReportsRefusedNamespaceDelete(t *testing.T) {
 	// Drive the confirmation wait short: the refused namespace must
 	// fail in milliseconds, not after the production minute.
@@ -1378,10 +1304,8 @@ func TestVerifyCrossClusterNodePortReportsRefusedNamespaceDelete(t *testing.T) {
 
 // TestVerifyCrossClusterNodePortConfirmsChildRemoval: a child delete
 // the API accepts is not proof the child is gone — finalizers hold
-// objects past the call's return — so the cleanup confirms each child
-// by reading it, and a child still serving its UID FAILs the owning
-// line. The second child is still attempted (and here removed) when
-// the first one's confirmation fails.
+// objects past the call's return — so removal is confirmed by reading,
+// and the second child is still attempted regardless.
 func TestVerifyCrossClusterNodePortConfirmsChildRemoval(t *testing.T) {
 	const (
 		replacementUID   = "uid-replaced-probe-namespace"
@@ -1407,10 +1331,8 @@ func TestVerifyCrossClusterNodePortConfirmsChildRemoval(t *testing.T) {
 			action.(k8stesting.CreateAction).GetObject().(*corev1.Service).UID = probeServiceUID
 			return false, nil, nil
 		})
-		// The replacement lands at the last child write: both children
-		// were issued, and the name is then held by an instance the
-		// check did not create — so the cleanup must take the
-		// children path.
+		// The replacement lands at the last child write, so the cleanup
+		// must take the children path.
 		cs.PrependReactor("create", "endpointslices", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			create := action.(k8stesting.CreateAction)
 			create.GetObject().(*discoveryv1.EndpointSlice).UID = probeSliceUID
@@ -1423,8 +1345,8 @@ func TestVerifyCrossClusterNodePortConfirmsChildRemoval(t *testing.T) {
 			return false, nil, nil
 		})
 		// The service delete is accepted — and the object stays: a
-		// finalizer holding it past the call's return. Prepended
-		// before the enforcers, so the UID check still runs first.
+		// finalizer holding it past the call's return. Prepended before
+		// the enforcers, so the UID check still runs first.
 		cs.PrependReactor("delete", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, nil
 		})
@@ -1481,19 +1403,13 @@ func TestVerifyCrossClusterNodePortConfirmsChildRemoval(t *testing.T) {
 }
 
 // TestCleanNodePortTargetIssuesEveryChildDeleteUnderTheDeadline: both
-// children are cleaned at the same time under the one cleanup
-// deadline, because a child's confirmation can consume that whole
-// deadline — a finalizer holding the object past its accepted delete —
-// and a child cleaned second would find the deadline spent: the
-// transport refuses its delete locally, and it never reaches the API.
-// The regression is transport-aware for exactly that reason — the fake
-// clientset ignores an expired context, which is why the fake-based
-// regressions cannot see the starvation — so it drives the real
-// client-go transport against a local HTTP apiserver: the Service
-// delete is accepted while the Service keeps serving its UID, so its
-// confirmation polls to the deadline's end; the EndpointSlice delete
-// must still reach the server under its UID precondition and be
-// confirmed gone, and the Service failure must still be reported.
+// children are cleaned at the same time under the one cleanup deadline,
+// because a child's confirmation can consume that whole deadline, and a
+// child cleaned second would find the deadline spent. The fake
+// clientset ignores an expired context, so this regression drives the
+// real client-go transport against a local HTTP apiserver: the Service
+// delete is accepted while the Service keeps serving its UID, and the
+// EndpointSlice delete must still reach the server.
 func TestCleanNodePortTargetIssuesEveryChildDeleteUnderTheDeadline(t *testing.T) {
 	const (
 		nsName           = checkNamespacePrefix + "-deadbeefcafe"
@@ -1562,8 +1478,8 @@ func TestCleanNodePortTargetIssuesEveryChildDeleteUnderTheDeadline(t *testing.T)
 	t.Cleanup(srv.Close)
 
 	// The clientset speaks JSON for this test's apiserver (the typed
-	// client's default is protobuf, which the assertions would have
-	// to decode); the cleanup passes the same typed calls either way.
+	// client's default is protobuf, which the assertions would have to
+	// decode); the cleanup passes the same typed calls either way.
 	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL, ContentType: "application/json"})
 	if err != nil {
 		t.Fatalf("building the apiserver client: %v", err)
@@ -1591,9 +1507,9 @@ func TestCleanNodePortTargetIssuesEveryChildDeleteUnderTheDeadline(t *testing.T)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	// The exact counts first: each deletion is issued exactly once —
-	// a UID-preconditioned delete re-sent by a retry would appear
-	// here even when the UID assertions below still hold.
+	// Each deletion is issued exactly once — a UID-preconditioned
+	// delete re-sent by a retry would appear here even when the UID
+	// assertions below still hold.
 	if len(nsDeletes) != 1 || len(serviceDeletes) != 1 || len(sliceDeletes) != 1 {
 		t.Errorf("DELETEs reaching the server: namespace=%d service=%d endpointslice=%d, want exactly one of each",
 			len(nsDeletes), len(serviceDeletes), len(sliceDeletes))
@@ -1618,20 +1534,14 @@ func TestCleanNodePortTargetIssuesEveryChildDeleteUnderTheDeadline(t *testing.T)
 	}
 }
 
-// TestCleanNodePortTargetStartsChildrenOnAFreshDeadline: the
-// namespace confirmation can spend most of the cleanup deadline
-// learning the name is held — a read that answers the replacement
-// late — and the children must not inherit the remainder: their
-// deletes would be canceled mid-operation, the server unable to
-// finish them, both objects left behind with the cleanup reporting
-// failure. The child phase starts its own fresh deadline only after
-// the replacement is confirmed. Transport-aware for the same reason
-// as the sibling-starvation regression (the fake clientset ignores an
-// expired context): a real clientset against a local HTTP apiserver
-// whose namespace GET confirms the replacement after 800ms of the 1s
-// cleanup deadline and whose child DELETEs take 350ms server-side —
-// the leftover 200ms cannot cover even one — must remove and confirm
-// both children and report success.
+// TestCleanNodePortTargetStartsChildrenOnAFreshDeadline: the namespace
+// confirmation can spend most of the cleanup deadline, and the children
+// must not inherit the remainder: their deletes would be canceled
+// mid-operation. The child phase starts its own fresh deadline only
+// after the replacement is confirmed. Transport-aware like the
+// sibling-starvation regression: a local HTTP apiserver whose namespace
+// GET answers after 800ms of the 1s deadline and whose child DELETEs
+// take 350ms server-side must still clean both children.
 func TestCleanNodePortTargetStartsChildrenOnAFreshDeadline(t *testing.T) {
 	const (
 		nsName           = checkNamespacePrefix + "-cafebabecafe"
@@ -1642,9 +1552,8 @@ func TestCleanNodePortTargetStartsChildrenOnAFreshDeadline(t *testing.T) {
 
 		// Of the 1s cleanup deadline the namespace confirmation
 		// spends nsConfirmDelay; each child's delete then takes
-		// childOpDelay server-side. Children run under the leftover
-		// 200ms would have their deletes canceled mid-operation; the
-		// fresh child phase covers both children completely.
+		// childOpDelay server-side — the leftover 200ms cannot cover
+		// even one.
 		nsConfirmDelay = 800 * time.Millisecond
 		childOpDelay   = 350 * time.Millisecond
 	)
@@ -1787,11 +1696,10 @@ func TestCleanNodePortTargetStartsChildrenOnAFreshDeadline(t *testing.T) {
 }
 
 // TestVerifyCrossClusterNodePortReportsUndeterminedChild: a child whose
-// create lost its response is resolved at cleanup by one bounded read
-// of its name, and a read that cannot say leaves the outcome honestly
-// undetermined — the owning line FAILs naming the namespace, the child,
-// and the marker a late landing would carry, while the replacement
-// holding the name and the service that did commit survive untouched.
+// create lost its response is resolved at cleanup by one bounded read,
+// and a read that cannot say leaves the outcome honestly undetermined —
+// the owning line FAILs naming the namespace, the child, and the
+// marker; the replacement and the committed service survive.
 func TestVerifyCrossClusterNodePortReportsUndeterminedChild(t *testing.T) {
 	const (
 		replacementUID  = "uid-replaced-probe-namespace"
@@ -1804,9 +1712,9 @@ func TestVerifyCrossClusterNodePortReportsUndeterminedChild(t *testing.T) {
 		}
 		enforceDeleteUID(cs, "namespaces")
 		// The service create commits into a namespace a racing
-		// replacement takes over — and the response is lost: the
-		// child is issued with no UID, the exact ambiguity the
-		// attempt marker is for.
+		// replacement takes over — and the response is lost: the child
+		// is issued with no UID, the exact ambiguity the attempt
+		// marker is for.
 		cs.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			create := action.(k8stesting.CreateAction)
 			svc := create.GetObject().(*corev1.Service)
@@ -1875,8 +1783,7 @@ func TestVerifyCrossClusterNodePortReportsUndeterminedChild(t *testing.T) {
 	}
 	// The service that did commit survives untouched: an undetermined
 	// child is reported for a human, never deleted blind. Read it
-	// through the fake's storage — the read reactor above errors on
-	// purpose.
+	// through the fake's storage — the read reactor errors on purpose.
 	obj, err := byCluster["p-1"].Tracker().Get(corev1.SchemeGroupVersion.WithResource("services"), nsName, nodePortService)
 	if err != nil {
 		t.Fatalf("reading the committed service from the fake's storage: %v", err)
@@ -1891,9 +1798,8 @@ func TestVerifyCrossClusterNodePortReportsUndeterminedChild(t *testing.T) {
 
 // TestVerifyCrossClusterNodePortNamesFailedChildDelete: a child delete
 // that fails with a nameless error — the shape a transport or context
-// failure has — is reported with the child's exact namespace and name,
-// like its confirmation error already was: the line must say what was
-// being deleted, not only what kind it was.
+// failure has — is reported with the child's exact namespace and name:
+// the line must say what was being deleted, not only what kind it was.
 func TestVerifyCrossClusterNodePortNamesFailedChildDelete(t *testing.T) {
 	const (
 		replacementUID  = "uid-replaced-probe-namespace"
@@ -1980,10 +1886,9 @@ func crossClusterDetail(results []CheckResult, cluster string) string {
 
 // TestVerifyCrossClusterNodePortRefusesWritingIntoReplacedNamespace:
 // the UID re-check before each child write catches the replacement the
-// check can see: here the namespace is replaced between its creation
-// and the Service create, so the re-read that precedes the write
-// observes the replacement's UID and refuses — no child is ever
-// created, and the replacement survives untouched.
+// check can see: the namespace is replaced between its creation and
+// the Service create, so the re-read refuses and no child is ever
+// created.
 func TestVerifyCrossClusterNodePortRefusesWritingIntoReplacedNamespace(t *testing.T) {
 	const replacementUID = "uid-replaced-probe-namespace"
 	client, _, byCluster := nodePortTestClient(t, func(cs *fake.Clientset, cluster string) {
@@ -2049,9 +1954,7 @@ func metaOf(obj runtime.Object) (metav1.Object, error) {
 // enforceDeleteUID makes the fake apiserver apply a delete's UID
 // precondition the way the real one does: a live object whose UID
 // differs from the precondition's is a Conflict, never a deletion. The
-// fake tracker ignores preconditions entirely, which is why every
-// ownership-proof regression installs this for the resource its delete
-// targets.
+// fake tracker ignores preconditions entirely.
 func enforceDeleteUID(cs *fake.Clientset, resource string) {
 	cs.PrependReactor("delete", resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
 		del := action.(k8stesting.DeleteAction)
@@ -2078,10 +1981,9 @@ func enforceDeleteUID(cs *fake.Clientset, resource string) {
 
 // TestVerifyCrossClusterNodePortResolvesAmbiguousCreate: a namespace
 // create that errors is not proof nothing was created — the server can
-// persist the namespace and lose the response, and client-go's own
-// retry can commit one attempt and surface the next one's refusal —
-// so the attempt is settled by its marker on a follow-up read, and the
-// failure names the namespace in every branch.
+// persist and lose the response, and client-go's retry can commit one
+// attempt and surface the next one's refusal — so the attempt is
+// settled by its marker on a read-back.
 func TestVerifyCrossClusterNodePortResolvesAmbiguousCreate(t *testing.T) {
 	t.Run("committed despite the lost response", func(t *testing.T) {
 		const committedUID = "uid-committed-probe-namespace"
@@ -2119,9 +2021,8 @@ func TestVerifyCrossClusterNodePortResolvesAmbiguousCreate(t *testing.T) {
 			}
 		}
 		// The committed namespace was removed under the UID the
-		// resolving read observed — the enforcing reactor turns a
-		// delete by any other UID into a Conflict, so a clean board
-		// proves the observed UID was the precondition.
+		// resolving read observed — a clean board proves the observed
+		// UID was the precondition.
 		if left := probeNamespaces(t, byCluster["p-1"]); len(left) != 0 {
 			t.Errorf("probe namespaces left on p-1 = %v, want none (the committed create is cleaned by its observed UID)", left)
 		}
@@ -2138,9 +2039,7 @@ func TestVerifyCrossClusterNodePortResolvesAmbiguousCreate(t *testing.T) {
 				name := action.(k8stesting.CreateAction).GetObject().(*corev1.Namespace).Name
 				// A namespace this check did not create, holding the
 				// very name the attempt generated — the collision the
-				// random name makes vanishingly rare, forced here,
-				// which is also the shape a name held before the
-				// create ever ran has.
+				// random name makes vanishingly rare, forced here.
 				_ = cs.Tracker().Add(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: foreignUID}})
 				return true, nil, apierrors.NewAlreadyExists(corev1.Resource("namespaces"), name)
 			})
@@ -2236,9 +2135,8 @@ func TestVerifyCrossClusterNodePortResolvesAmbiguousCreate(t *testing.T) {
 }
 
 // TestApiserverEndpoint pins the endpoint extraction's validation: both
-// fields the connect needs are optional in discovery/v1, so unusable
-// candidates are skipped and exhaustion is an error, never a panic or a
-// zero-value endpoint handed to a connect.
+// fields are optional in discovery/v1, so unusable candidates are
+// skipped and exhaustion is an error, never a zero-value endpoint.
 func TestApiserverEndpoint(t *testing.T) {
 	slice := func(name string, ports []discoveryv1.EndpointPort, addrs ...string) *discoveryv1.EndpointSlice {
 		return &discoveryv1.EndpointSlice{

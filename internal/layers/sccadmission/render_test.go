@@ -135,8 +135,7 @@ func TestDecodeSettings(t *testing.T) {
 
 // The deployment sets one env variable; the webhook reads it by name.
 // The two live in different packages (the webhook builds standalone),
-// so this pins the contract at the source level: the embedded webhook
-// must reference the name the deployment renders.
+// so this pins the contract at the source level.
 func TestWebhookEnvContract(t *testing.T) {
 	if !strings.Contains(assets.SCCAdmissionWebhookMain, `"`+envRunAsUserName+`"`) {
 		t.Errorf("the embedded webhook source does not read %s; the rendered deployment sets it", envRunAsUserName)
@@ -274,9 +273,7 @@ func TestRenderedObjects(t *testing.T) {
 			t.Errorf("admissionReviewVersions = %v, want [v1]", webhook.AdmissionReviewVersions)
 		}
 		// The scope is the built-in name label matched against the
-		// configured list: a namespace removed from the list stops
-		// being mutated the moment this configuration is applied —
-		// there is no label to go stale.
+		// configured list — there is no label to go stale.
 		selector := webhook.NamespaceSelector
 		if selector == nil || len(selector.MatchLabels) != 0 || len(selector.MatchExpressions) != 1 {
 			t.Fatalf("namespaceSelector = %+v, want one match expression and no match labels", selector)
@@ -292,9 +289,7 @@ func TestRenderedObjects(t *testing.T) {
 		// matchConditions: both are evaluated against the incoming
 		// request before the webhook is called, and either could
 		// narrow which creates reach it in ways a probe in a watched
-		// namespace cannot observe. The stored form may default the
-		// objectSelector to empty; the rendered form leaves both
-		// unset.
+		// namespace cannot observe.
 		if sel := webhook.ObjectSelector; sel != nil && (len(sel.MatchLabels) != 0 || len(sel.MatchExpressions) != 0) {
 			t.Errorf("objectSelector = %+v, want none rendered", sel)
 		}

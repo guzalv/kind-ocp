@@ -19,19 +19,17 @@ import (
 )
 
 // adminPasswordFile and the values file names, all under the work
-// directory. The values files carry the admin password and the cluster
-// registration secret; they are written 0600 and passed to helm with -f,
-// never through argv.
+// directory. The values files carry secrets: written 0600, passed to
+// helm with -f, never through argv.
 const (
 	adminPasswordFile = "admin-password"
 	centralValuesFile = "values-central.yaml"
 	sensorValuesFile  = "values-sensor-%s.yaml"
 )
 
-// helmRunner installs charts through the helm CLI. helm is the one host
-// tool the example adds on top of kind-ocp's Docker requirement: installing
-// these charts by hand-rendered manifests would duplicate the chart and
-// drift, and the charts are the supported deployment surface.
+// helmRunner installs charts through the helm CLI — the one host tool
+// added beyond kind-ocp's Docker requirement (hand-rendered manifests
+// would duplicate the charts and drift).
 type helmRunner struct {
 	binary string
 }
@@ -44,32 +42,22 @@ func newHelmRunner() (helmRunner, error) {
 	return helmRunner{binary: binary}, nil
 }
 
-// valuesOverrides carries the optional user-supplied helm values files:
-// one overlaid on the Central release's generated values, one on every
-// Sensor release's. Both are empty when the flags were not passed.
+// valuesOverrides carries the optional user-supplied helm values files,
+// one for the Central release and one for every Sensor release.
 type valuesOverrides struct {
 	central string
 	sensor  string
 }
 
 // checkValuesOverrides validates the optional values files before
-// anything runs. They ride the example's privacy rule for files it
-// reads: a helm values file can carry secrets (image pull credentials,
-// proxy passwords), so a file that is not a private, caller-owned
-// regular file is refused, not handed to helm — the same refusal the
-// admin password gets. The parent directory is resolved through the
-// same ancestor policy the workspace uses (see resolveValuesPath), and
-// only the resolved absolute path helm is handed survives the check.
-// A resolved path inside either tree the run rewrites is refused too
-// (see refuseValuesOverrideInTree): the example's work directory
-// (generated values files, extracted charts) and this prefix's kind-ocp
-// state directory (the expected cluster count, cluster records,
-// kubeconfigs — the tree `kind-ocp delete` removes). A values file
-// carrying more than one name is refused as well (see
-// checkIndependentValuesFile): a hard link's other name can be a file
-// the run rewrites in place, and the check cannot see the other names.
-// Validating up front fails a bad path before the clusters are
-// touched; only the paths, never the contents, reach argv or the log.
+// anything runs. A helm values file can carry secrets (image pull
+// credentials, proxy passwords), so one must be a private,
+// caller-owned regular file before helm is pointed at it. A resolved
+// path inside either tree the run rewrites — the work directory, the
+// prefix's kind-ocp state directory — is refused (see
+// refuseValuesOverrideInTree), as is a multiply-linked file (see
+// checkIndependentValuesFile). Only the paths, never the contents,
+// reach argv or the log.
 func checkValuesOverrides(central, sensor, stateRoot, prefix string) (valuesOverrides, error) {
 	workspace := workspaceBase(stateRoot)
 	stateTree := stateTreePath(stateRoot, prefix)
@@ -110,25 +98,17 @@ func checkValuesOverrides(central, sensor, stateRoot, prefix string) (valuesOver
 // absolute, checked path helm is handed.
 //
 // The parent directory is resolved with fscheck.ResolveDir — every
-// component of the chain, aliases included, must pass kind-ocp's
-// ancestor policy — because a private leaf check alone does not
-// protect a path through a writable ancestor: whoever can write the
-// parent can swap the entry between the check and the moment helm
-// opens it. A permissive directory in the chain is therefore a
-// refusal, before the clusters are touched.
+// component, aliases included, must pass the ancestor policy — because
+// a private leaf check alone does not protect a path through a
+// writable ancestor: whoever can write the parent can swap the entry
+// between the check and the moment helm opens it.
 //
-// The leaf is then checked private at the resolved path, and that it
-// is one independent file — a hard link's other name can be an
-// in-place write target of this run (see checkIndependentValuesFile).
-// Only that absolute path crosses into argv. A relative operand — or a
-// bare "-", which helm v4.3.1 reads as stdin, silently ignoring a
-// local file of that name — would make helm open whatever its own
-// resolution picks, not the file that was checked; the absolute
-// spelling of the same file loads normally (verified against helm
-// v4.3.1).
-//
-// Last, the resolved path must be one helm loads as exactly that file:
-// see checkHelmValuesPath.
+// The leaf is then checked private and that it is one independent
+// file. Only the absolute path crosses into argv: a relative operand
+// — or a bare "-", which helm v4.3.1 reads as stdin — would make helm
+// open whatever its own resolution picks, not the file that was
+// checked. Last, the path must be one helm loads as exactly that file
+// (see checkHelmValuesPath).
 func resolveValuesPath(path string) (string, error) {
 	parent, err := fscheck.ResolveDir(filepath.Dir(path))
 	if err != nil {
@@ -147,14 +127,10 @@ func resolveValuesPath(path string) (string, error) {
 	return resolved, nil
 }
 
-// checkIndependentValuesFile refuses a values file whose inode carries
-// more than one name (checkValuesLinkCount reads the count): the run
-// rewrites several files in place — kind-ocp's cluster records and
-// exported kubeconfigs among them — and a hard link makes the checked
-// file and such a target one inode, so the write would replace the
-// contents after the check accepted them. The check cannot enumerate a
-// file's other names, so every multiply-linked values file is refused;
-// an independent copy (cp, not ln) is the remedy the refusal names.
+// checkIndependentValuesFile refuses a values file with more than one
+// name: a hard link makes the checked file and an in-place write
+// target of this run one inode, and the other names cannot be
+// enumerated. See checkValuesLinkCount for the remedy.
 func checkIndependentValuesFile(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -168,10 +144,8 @@ func checkIndependentValuesFile(path string) error {
 // as a CSV record, so a comma splits it into several file names
 // (verified: "a,b" loads the two files a and b), a double quote breaks
 // the CSV field parsing, and a newline or carriage return ends the
-// record early — leaving helm reading a different, shorter path than
-// the one that was checked. The example checks exactly one private
-// file per values flag; refusing the ambiguous pathname is what keeps
-// that check meaningful all the way into helm.
+// record early — leaving helm reading a shorter path than the one that
+// was checked.
 func checkHelmValuesPath(path string) error {
 	for _, bad := range ",\"\n\r" {
 		if strings.ContainsRune(path, bad) {
@@ -182,30 +156,21 @@ func checkHelmValuesPath(path string) error {
 	return nil
 }
 
-// upgradeInstall runs `helm upgrade --install` for one release against one
-// cluster's kubeconfig. It is idempotent: re-running the example converges
-// the releases.
+// upgradeInstall runs `helm upgrade --install` for one release against
+// one cluster's kubeconfig. It is idempotent: re-running the example
+// converges the releases. helm merges the later values file over the
+// earlier one, so the override (already resolved to its absolute
+// checked path) wins where it disagrees with the generated values;
+// each is passed as its own -f so one flag always means one checked
+// file, and only the paths cross into argv.
 //
-// generatedValues is the values file the example wrote for this release;
-// overrideValues is the optional user-supplied file (--central-values /
-// --sensor-values), already resolved to its absolute checked path by
-// checkValuesOverrides — helm merges the later file over the earlier one,
-// so the override wins where the two disagree. Both are validated before
-// anything runs (the generated files by construction, the override by
-// checkValuesOverrides), and each is passed as its own -f so one flag
-// always means one checked file. Only the paths cross into argv; file
-// contents never reach the command line or the log.
-//
-// helm's own stdout and stderr are discarded, never forwarded: its
-// diagnostics quote values-file content verbatim (a malformed YAML line
-// is echoed back in the error), and the values files carry the admin
-// password and the cluster registration secret. A failure reports the
-// exit status and the full command line — every argument and the helm
-// binary itself shell-quoted, so copying it into a shell reproduces
-// the run even across paths containing spaces or shell
-// metacharacters. The warning stands both ways: helm's output is
-// suppressed here because it can quote the values files, so re-running
-// the command by hand prints that content to your terminal only.
+// helm's stdout and stderr are discarded, never forwarded: its
+// diagnostics quote values-file content verbatim, and the values files
+// carry the admin password and the cluster registration secret. A
+// failure reports the exit status and the full command line — every
+// argument and the helm binary itself shell-quoted, so a pasted re-run
+// reproduces the run even across paths containing spaces or shell
+// metacharacters (and prints that content to your terminal only).
 func (h helmRunner) upgradeInstall(ctx context.Context, chartDir, kubeconfigPath, generatedValues, overrideValues string, timeout time.Duration) error {
 	args := []string{
 		"upgrade", "--install", releaseName(chartDir), chartDir,
@@ -232,9 +197,8 @@ func (h helmRunner) upgradeInstall(ctx context.Context, chartDir, kubeconfigPath
 	return nil
 }
 
-// releaseName maps a chart directory to the release name the chart mandates
-// (the charts refuse nonstandard release names). Both charts install into
-// the fixed `stackrox` namespace under their own default release names.
+// releaseName maps a chart directory to the release name the chart
+// mandates (the charts refuse nonstandard release names).
 func releaseName(chartDir string) string {
 	if filepath.Base(chartDir) == "stackrox-secured-cluster-services" {
 		return "stackrox-secured-cluster-services"
@@ -242,13 +206,13 @@ func releaseName(chartDir string) string {
 	return "stackrox-central-services"
 }
 
-// loadOrCreateAdminPassword returns the Central admin password, generating
-// and persisting one on first use. The password is reused across runs so a
-// re-run's helm upgrade never invalidates the credentials the example (and
-// the user, through the UI) already has. An existing password file is a
+// loadOrCreateAdminPassword returns the Central admin password,
+// generating and persisting one on first use. The password is reused
+// across runs so a re-run never invalidates the credentials the
+// example and the user already have. An existing password file is a
 // credential: it must verify as a private, caller-owned regular file
-// before it is read — a symlinked or shared file is refused, not followed
-// (a substituted file could hand the run a password someone else knows).
+// before it is read — a symlinked or shared file is refused, not
+// followed.
 func loadOrCreateAdminPassword(work string) (string, error) {
 	path := filepath.Join(work, adminPasswordFile)
 	if err := fscheck.CheckWriteTarget(path); err != nil {
@@ -273,18 +237,15 @@ func loadOrCreateAdminPassword(work string) (string, error) {
 }
 
 // writeCentralValues renders the Central values document: NodePort
-// exposure, no scanner, no OpenShift monitoring, no telemetry, and resource
-// requests shrunk so Central, Central DB, and its sidecar deployments
-// co-schedule on a single kind node (kind advertises the host's CPU; the
-// chart defaults request 4 CPU for Central DB alone).
+// exposure, no scanner, no OpenShift monitoring, no telemetry, and
+// resource requests shrunk so Central, Central DB, and its sidecars
+// co-schedule on a single kind node.
 func writeCentralValues(work, adminPassword string) (string, error) {
 	values := map[string]any{
-		// Sensor deploys in vanilla-Kubernetes mode on purpose: the
-		// OpenShift-ness of these clusters exists for the workloads'
-		// API surface (the Compliance Operator's ProfileBundles and
-		// the api-resource-collector), not for StackRox's own
-		// deployment plumbing, which would try to build OpenShift
-		// shapes (SCCs, Routes) these clusters do not serve.
+		// Vanilla-Kubernetes mode on purpose: the clusters' OpenShift-ness
+		// exists for the workloads' API surface, and StackRox's own
+		// deployment plumbing would build OpenShift shapes (SCCs, Routes)
+		// these clusters do not serve.
 		"env": map[string]any{"openshift": false},
 		"imagePullSecrets": map[string]any{
 			"allowNone": true,
@@ -323,11 +284,10 @@ func writeCentralValues(work, adminPassword string) (string, error) {
 }
 
 // writeSensorValues renders one secured cluster's values document: the
-// cluster's own name, the shared Central endpoint, the collector off (the
-// compliance container stays — it is the piece that serves the Compliance
-// Operator integration), admission control scaled to one replica, and the
-// cluster registration secret that bootstraps the cluster's identity with
-// Central.
+// cluster's own name, the shared Central endpoint, the collector off
+// (the compliance container stays), admission control scaled to one
+// replica, and the cluster registration secret that bootstraps the
+// cluster's identity.
 func writeSensorValues(work, clusterName, endpoint, crsManifest string) (string, error) {
 	values := map[string]any{
 		"clusterName":     clusterName,
@@ -354,17 +314,15 @@ func writeSensorValues(work, clusterName, endpoint, crsManifest string) (string,
 				"requests": map[string]any{"cpu": "200m", "memory": "512Mi"},
 			},
 		},
-		// crs.file is the cluster registration secret manifest Central
-		// generated, embedded verbatim; the chart creates the secret in
-		// the cluster and the Sensor uses it to register.
+		// crs.file is the generated secret manifest, embedded
+		// verbatim; the chart creates the secret from it.
 		"crs": map[string]any{"file": crsManifest},
 	}
 	return writeValuesFile(work, fmt.Sprintf(sensorValuesFile, clusterName), values)
 }
 
-// writeValuesFile marshals a values document to a 0600 file under the work
-// directory (values carry secrets: the admin password and the registration
-// secret) and returns its path.
+// writeValuesFile marshals a values document to a 0600 file under the
+// work directory and returns its path.
 func writeValuesFile(work, name string, values map[string]any) (string, error) {
 	b, err := yaml.Marshal(values)
 	if err != nil {
@@ -375,20 +333,13 @@ func writeValuesFile(work, name string, values map[string]any) (string, error) {
 }
 
 // writeSecretFile writes bytes to a 0600 file, refusing an existing
-// file that is not a private, caller-owned regular file (a symlinked or
-// shared file is refused, not written through — kind-ocp's own boundary
-// policy, reused from internal/fscheck). What passes the preflight is
-// then replaced, never written through: the bytes go to a private
-// staging file os.CreateTemp names uniquely in the same directory, and
-// a rename publishes them over the target. A rename replaces the
-// directory entry itself, so nothing is ever written through the inode
-// at path — a symlink parked at the target between the preflight and
-// the write is replaced, not followed, and a hard link to the target
-// keeps its bytes when the run regenerates the file. The override
-// flags refuse a multiply-linked values file at startup (see
-// checkIndependentValuesFile), so the links this protects are the ones
-// no flag ever names — a user file linked to a generated one for
-// inspection survives the run that regenerates it.
+// file that is not a private, caller-owned regular file. What passes
+// the preflight is then replaced, never written through: the bytes go
+// to a private staging file in the same directory, and a rename
+// publishes them over the target. A rename replaces the directory
+// entry itself, so a symlink parked at the target is replaced, not
+// followed, and a hard link to the target keeps its bytes when the
+// run regenerates the file.
 func writeSecretFile(path string, b []byte) error {
 	if err := fscheck.CheckWriteTarget(path); err != nil {
 		return err
@@ -397,10 +348,8 @@ func writeSecretFile(path string, b []byte) error {
 	if err != nil {
 		return err
 	}
-	// Unconditional and deferred: after a successful rename the staging
-	// name is already gone and removing it is a no-op, while any
-	// failure — write, close, or the rename itself — never leaves this
-	// writer's staging file behind.
+	// Unconditional and deferred: after a successful rename it is a
+	// no-op, and any failure never leaves the staging file behind.
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
@@ -412,11 +361,9 @@ func writeSecretFile(path string, b []byte) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// shellQuote renders one argument for POSIX shells, the way kind-ocp's own
-// printed commands do: wrap in single quotes, escaping embedded quotes.
-// The example re-implements the five-line rule rather than importing
-// kind-ocp's internal helper, because an example shows the public surface
-// only.
+// shellQuote renders one argument for POSIX shells: wrap in single
+// quotes, escaping embedded quotes. Re-implemented (not imported from
+// kind-ocp's internals) because an example shows the public surface.
 func shellQuote(arg string) string {
 	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
 }
@@ -430,10 +377,9 @@ func joinQuoted(items []string) string {
 	return strings.Join(quoted, " ")
 }
 
-// deleteCommand renders the cleanup command for the run's prefix and state
-// root, quoted so a state root containing spaces survives a copy-paste. The
-// empty --config pins it against an ambient KIND_OCP_CONFIG, exactly like
-// the commands kind-ocp itself prints.
+// deleteCommand renders the cleanup command for the run's prefix and
+// state root, shell-quoted so a copy-paste survives spaces. The empty
+// --config pins it against an ambient KIND_OCP_CONFIG.
 func deleteCommand(cfg *config.Config) string {
 	return fmt.Sprintf("kind-ocp delete --config '' --prefix %s --state-root %s",
 		shellQuote(cfg.Prefix), shellQuote(cfg.StateRoot))

@@ -21,29 +21,18 @@ import (
 // SHA-pinned actions — and nothing in it may depend on where it
 // lives, so the move stays a pure git mv.
 //
-// Two network-free tests hold that contract (only committed files
-// are read):
-//
-//   - TestPinsStaleWorkflowContract is the one real-file comparison:
-//     it checks the workflow, at whichever path it occupies, against
-//     the repository's real ci.yaml, read at test time the same way
-//     actionpins_test.go reads the real consumer actions (reading
-//     .github is allowed; writing it is what these sessions must
-//     not do).
-//   - TestPinsStaleWorkflowContractMutations proves every invariant
-//     the check asserts actually bites, by breaking a fixed valid
-//     fixture of the workflow and requiring the check to refuse each
-//     break naming the broken invariant. The breaks anchor to the
-//     fixture's constant text, never to the live files' current
-//     spellings, so valid maintenance edits of the real files — a
-//     timeout increase, a coordinated action-pin bump alongside
-//     ci.yaml — leave the table green.
+// TestPinsStaleWorkflowContract checks the real workflow, at
+// whichever path it occupies, against the repository's real ci.yaml
+// (reading .github is allowed; writing it is what these sessions must
+// not do). TestPinsStaleWorkflowContractMutations proves every
+// invariant the check asserts actually bites, by breaking a fixed
+// valid fixture of the workflow and requiring the check to refuse
+// each break naming the broken invariant.
 
 // workflowCandidates are the two paths the pins-stale workflow can
 // occupy: staged beside the tool before the authorized move, at its
 // operative filename under .github/workflows after. Holding both
-// keeps the contract check valid across the move with no test edit —
-// the "nothing" MOVE.md records under post-move touch-ups.
+// keeps the contract check valid across the move with no test edit.
 var workflowCandidates = []string{
 	"workflow.yaml",
 	"../../.github/workflows/pins-stale.yaml",
@@ -188,11 +177,9 @@ func parseLiteralInt(field string, lo, hi int) (int, bool) {
 
 // resolveWorkflow returns the path and bytes of the one existing
 // pins-stale workflow. Both candidates existing means the authorized
-// move left a copy behind: the staged copy is inert — GitHub
-// schedules only .github/workflows — but it is dead text that would
-// drift from the live file, and the move was to be a pure git mv.
-// Neither existing means the workflow is gone and the contract is
-// vacuous.
+// move left a copy behind — dead text that would drift from the live
+// file, and the move was to be a pure git mv. Neither existing means
+// the workflow is gone and the contract is vacuous.
 func resolveWorkflow(t *testing.T) (string, []byte) {
 	t.Helper()
 	var found []string

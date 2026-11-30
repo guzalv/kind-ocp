@@ -20,13 +20,10 @@ import (
 // on every cluster the default configuration builds. The proofs run
 // concurrently, like the create wave they follow: the clusters are
 // independent, and the wall time is dominated by per-cluster image
-// pulls no sequencing would share. Each cluster's lines carry its
-// name (the proof logs with it), so interleaved output stays
-// attributable.
+// pulls no sequencing would share.
 //
-// The proof mutates the clusters it runs on (it deploys an operator
-// and runs scans); the clusters are this test's own, deleted in
-// cleanup, which is the disposal path.
+// The proof mutates the clusters it runs on; the clusters are this
+// test's own, deleted in cleanup, which is the disposal path.
 func TestComplianceOperatorFitness(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
@@ -46,10 +43,8 @@ func TestComplianceOperatorFitness(t *testing.T) {
 		t.Fatalf("records = %d, want the default count %d", len(records), config.DefaultCount)
 	}
 
-	// One proof per cluster, concurrently. Each failure is kept with
-	// its cluster's name; all proofs run to completion so one bad
-	// cluster never hides another's outcome — the same contract the
-	// create wave's error aggregation follows.
+	// One proof per cluster, concurrently: all proofs run to
+	// completion so one bad cluster never hides another's outcome.
 	errs := make([]error, len(records))
 	var wg sync.WaitGroup
 	for i, rec := range records {

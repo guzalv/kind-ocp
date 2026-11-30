@@ -35,8 +35,7 @@ PASS/FAIL/SKIP line per check and exits non-zero when any check fails.`,
 
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 3, ' ', 0)
 			render := func(format string, args ...any) {
-				// Rendering errors on a broken pipe are not actionable; the
-				// exit code is the failure signal.
+				// Rendering errors on a broken pipe are not actionable.
 				_, _ = fmt.Fprintf(w, format+"\n", args...)
 			}
 			render("CLUSTER\tCHECK\tSTATUS\tDETAIL")

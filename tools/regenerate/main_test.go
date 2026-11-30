@@ -15,8 +15,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 )
 
-// committedAssetsDir locates the committed assets relative to this test
-// file, wherever the module is checked out.
+// committedAssetsDir locates the committed assets relative to this test file.
 func committedAssetsDir(t *testing.T) string {
 	t.Helper()
 	_, thisFile, _, ok := runtime.Caller(0)
@@ -50,9 +49,8 @@ func recordedFixtures(t *testing.T) map[string][]byte {
 	return fetched
 }
 
-// fixtureTransport serves recorded fixture bytes at the exact URLs the
-// pins address — the offline stand-in for raw.githubusercontent.com the
-// run-level tests drive run through.
+// fixtureTransport serves recorded bytes at the exact URLs the pins
+// address — the offline stand-in for raw.githubusercontent.com.
 type fixtureTransport struct {
 	responses map[string][]byte
 }
@@ -73,8 +71,7 @@ func (t fixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-// replayFixtures builds the transport serving the recorded fixtures at
-// the URLs the pins address.
+// replayFixtures builds the transport serving the recorded fixtures.
 func replayFixtures(t *testing.T) http.RoundTripper {
 	t.Helper()
 	return fixtureTransportFor(recordedFixtures(t))
@@ -95,8 +92,6 @@ func fixtureTransportFor(fetched map[string][]byte) http.RoundTripper {
 // TestRun drives the command path end to end, offline: the recorded
 // fixtures stand in for the pinned upstream fetches.
 func TestRun(t *testing.T) {
-	// copyCommittedAssets copies the committed assets into a fresh root
-	// and returns it.
 	copyCommittedAssets := func(t *testing.T) string {
 		t.Helper()
 		root := t.TempDir()
@@ -139,12 +134,10 @@ func TestRun(t *testing.T) {
 			t.Fatalf("reading the fixtures directory: %v", err)
 		}
 	}
-	// moveKASMarkersToAPIServerConfig lifts the KAS marker pair out of
-	// the openshift-kube-apiserver/config ConfigMap and drops it
-	// around the hand-maintained openshift-apiserver/config blob: the
-	// misplaced-marker mutation, applied to the committed objects.yaml
-	// bytes. The pair stays well-formed, so only the splice's
-	// destination binding can refuse it.
+	// moveKASMarkersToAPIServerConfig lifts the KAS marker pair whole and
+	// drops it around the hand-maintained openshift-apiserver/config
+	// blob. The pair stays well-formed, so only the destination binding
+	// can refuse it.
 	moveKASMarkersToAPIServerConfig := func(t *testing.T, b []byte) []byte {
 		t.Helper()
 		lines := strings.SplitAfter(string(b), "\n")
@@ -184,7 +177,7 @@ func TestRun(t *testing.T) {
 		var out []string
 		for i, line := range lines {
 			if i == kasBegin || i == kasEnd {
-				continue // lifted; re-inserted around the OA blob
+				continue
 			}
 			out = append(out, line)
 			if i == oaData {
@@ -207,7 +200,6 @@ func TestRun(t *testing.T) {
 				t.Errorf("run rewrote %s on in-sync pins; the committed file is not what the pins produce — run `make regenerate`", name)
 			}
 		}
-		// The fetched bytes are recorded as the offline fixtures.
 		for _, name := range fixtureNames {
 			b, err := os.ReadFile(filepath.Join(root, "tools", "regenerate", "testdata", name))
 			if err != nil {
@@ -221,12 +213,9 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("a root whose objects.yaml lacks the final newline is a no-op", func(t *testing.T) {
-		// The splice replaces byte ranges; the run may not normalize
-		// the untouched bytes — including appending the newline the
-		// file does not end with. The command path, not only the
-		// splice, is pinned here: the candidate it builds over
-		// in-sync pins must equal the stripped file byte for byte,
-		// so nothing is written at all.
+		// The splice replaces byte ranges, so the run may not normalize
+		// the untouched bytes — the command path, not only the splice,
+		// must leave a newline-less file byte for byte.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -252,9 +241,7 @@ func TestRun(t *testing.T) {
 		root := copyCommittedAssets(t)
 		// Corrupt the BEGIN markers so the objects.yaml splice — the
 		// last thing run validates — fails after the SCC candidate has
-		// already built and validated. Under the ordering this pins,
-		// that late failure must not touch the assets or record any
-		// fixtures.
+		// already built; the late failure must not touch anything.
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
 		if err != nil {
@@ -275,13 +262,10 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("markers moved to another ConfigMap change and create no files", func(t *testing.T) {
-		// The misplaced-marker probe: the KAS pair, dropped around the
-		// hand-maintained openshift-apiserver/config blob. The pair
-		// parses and manages the right field, and that blob carries a
-		// replaceable apiServerArguments key — without the destination
-		// binding this run splices the KAS map into the wrong
-		// ConfigMap and exits 0. The binding must refuse it before
-		// anything is written.
+		// The pair parses, manages the right field, and the OA blob
+		// carries a replaceable apiServerArguments key — without the
+		// destination binding this run splices into the wrong
+		// ConfigMap and exits 0.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -305,10 +289,8 @@ func TestRun(t *testing.T) {
 	})
 
 	// kasBlockLines locates the KAS marker pair and the config.yaml
-	// block it bounds in objects.yaml bytes: the BEGIN line, the
-	// config.yaml header, the payload line, and the END line, as
-	// indexes into lines (lines from strings.SplitAfter, terminators
-	// kept).
+	// block it bounds, as indexes into lines (strings.SplitAfter,
+	// terminators kept).
 	kasBlockLines := func(t *testing.T, lines []string) (begin, header, payload, end int) {
 		t.Helper()
 		begin = -1
@@ -332,9 +314,8 @@ func TestRun(t *testing.T) {
 	}
 
 	// quoteAsYAMLDoubleQuoted renders one JSON line as a YAML
-	// double-quoted scalar with four escaped leading newlines: still
-	// the same JSON after unescaping (a newline is JSON whitespace),
-	// but one physical line decoded with five.
+	// double-quoted scalar with escaped leading newlines: same JSON
+	// after unescaping, but one logical line on several physical ones.
 	quoteAsYAMLDoubleQuoted := func(json string) string {
 		escaped := strings.ReplaceAll(json, `\`, `\\`)
 		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
@@ -342,17 +323,10 @@ func TestRun(t *testing.T) {
 	}
 
 	t.Run("markers around a sibling over a quoted config.yaml change and create no files", func(t *testing.T) {
-		// The quoted-sibling probe: the in-sync config.yaml rewritten
-		// as a double-quoted scalar (one physical line, escaped
-		// newlines), its markers dropped around a hand-maintained
-		// maintainer.yaml block carrying a stale apiServerArguments
-		// map. The old span arithmetic counted the decoded scalar's
-		// newlines as physical lines, over-claimed past the quoted
-		// line onto the sibling, and spliced the pinned map into the
-		// sibling's content with exit 0 — the post-validation read the
-		// still-in-sync quoted config.yaml and passed. The exact
-		// layout binding must refuse the shape before anything is
-		// written.
+		// Pins the old span-arithmetic bug: decoded newlines counted
+		// as physical lines over-claimed past the quoted config.yaml
+		// onto the sibling and spliced into it with exit 0. The exact
+		// layout binding must refuse the shape.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -389,15 +363,10 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("a BEGIN marker swallowed into a sibling block changes and creates no files", func(t *testing.T) {
-		// The swallowed-BEGIN probe: a maintainer.yaml block inserted
-		// above the destination, the KAS BEGIN marker (carrying a
-		// stale pin) indented into that block's content — still the
-		// line above the config.yaml header, so it parses and pairs
-		// with the END below the payload. Without the indentation
-		// binding the run rewrites the marker line, silently changing
-		// the hand-maintained maintainer block's data, and exits 0.
-		// A marker inside a sibling block's content is not a comment
-		// outside the destination; the binding must refuse it.
+		// The KAS BEGIN marker, indented into a sibling block's
+		// content, still parses and pairs with the END below the
+		// payload — but a marker inside a sibling block's content is
+		// not a comment outside the destination.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -434,14 +403,9 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("a duplicated config.yaml key changes and creates no files", func(t *testing.T) {
-		// The duplicate-key probe: a second config.yaml entry under
-		// the same data mapping, the marker pair bounding the first
-		// (stale) copy while the last copy stays in sync. The managed
-		// lookup path picked the first — the splice rewrote it — and
-		// the post-validation read the last, so the run exited 0
-		// having committed a duplicate key with one copy rewritten.
-		// The lookup must refuse the ambiguity before anything is
-		// written.
+		// The pair bounds the first (stale) copy while the last stays
+		// in sync; a managed lookup that picked the first would let
+		// the splice rewrite one copy and the validation read another.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -473,14 +437,10 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("an alias to the managed config.yaml changes and creates no files", func(t *testing.T) {
-		// The alias probe: an anchor on the destination's config.yaml
-		// block, a sibling maintainer.yaml key aliasing it, and a stale
-		// payload. The splice rewrites only the payload line — the
-		// alias's own bytes never move — but the sibling decodes from
-		// the spliced block, so its data changes with the splice. The
-		// old validation read only the destination's config.yaml and
-		// exited 0. The decoded before/after comparison must refuse:
-		// a changed sibling is a change outside the managed field.
+		// The alias's own bytes never move, but the sibling decodes
+		// from the spliced block — a changed sibling is a change
+		// outside the managed field, which the before/after decode
+		// must refuse.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -528,15 +488,10 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("a second ConfigMap under a destination name changes and creates no files", func(t *testing.T) {
-		// The duplicate-destination probe: an appended core/v1
-		// ConfigMap under the same namespace and name as the KAS
-		// destination, carrying a data map without config.yaml. The
-		// old destination walk only counted copies that carried a
-		// config.yaml, so the appended copy slipped past the duplicate
-		// check and the run exited 0 — leaving two objects the layer
-		// applies in order under one field manager. The destination
-		// identity must be unique whether or not a copy carries
-		// config.yaml.
+		// The appended copy carries no config.yaml, so a duplicate
+		// check that only counted copies with one would miss it — but
+		// the layer applies both in order under one field manager, so
+		// the destination identity must be unique either way.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -570,13 +525,9 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("a duplicated managed key in the blob changes and creates no files", func(t *testing.T) {
-		// The duplicate-JSON-key probe: the destination's payload line
-		// carrying the managed key twice — a stale copy first, the
-		// in-sync one last. JSON decoding into a map keeps the last of
-		// two same-named keys, so the old splice rewrote the shadowed
-		// first copy while its post-validation read the last: the run
-		// exited 0 having rewritten bytes no reader sees. The managed
-		// key must occur exactly once before the splice rewrites it.
+		// JSON decoding into a map keeps the last of two same-named
+		// keys, so a splice that rewrote the shadowed first copy would
+		// rewrite bytes no reader sees.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -606,14 +557,10 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("is a no-op over a valid untouched number outside float64 range", func(t *testing.T) {
-		// The float64 probe: a hand-maintained sibling key in the
-		// marked payload carrying 1e309 — valid JSON that no Go
-		// float64 can represent. The managed field stays in sync, so
-		// the run is a no-op; the validation must not decode the
-		// blob's unmanaged values into Go values to compare them,
-		// because that decoding alone calls this file invalid JSON
-		// and refuses a run that changes nothing. Unmanaged blob
-		// keys are compared as raw bytes, never decoded.
+		// 1e309 is valid JSON no Go float64 can represent; decoding
+		// the blob's unmanaged values to compare them would refuse a
+		// run that changes nothing. Unmanaged blob keys are compared
+		// as raw bytes.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -641,13 +588,9 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("a config.yaml in another shape on an unmanaged ConfigMap is left alone", func(t *testing.T) {
-		// The unmanaged-layout probe: the hand-maintained
-		// openshift-apiserver/config config.yaml re-rendered as a
-		// double-quoted scalar — same decoded JSON, a shape the splice
-		// does not support. The old destination walk imposed its
-		// layout on every ConfigMap in the file and refused. The exact
-		// layout is the two splice destinations' business alone; the
-		// run must stay a no-op over in-sync pins.
+		// The exact layout is the two splice destinations' business
+		// alone; a hand-maintained config.yaml in another shape must
+		// not make the run refuse.
 		root := copyCommittedAssets(t)
 		path := filepath.Join(root, "assets", "platform-objects", objectsFile)
 		b, err := os.ReadFile(path)
@@ -689,12 +632,9 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("an in-sync sccs.yaml missing a CRD-required field changes and creates no files", func(t *testing.T) {
-		// Remove a non-nullable required key from BOTH the committed
-		// sccs.yaml copy and the served restricted-v2 fixture: the
-		// assembled candidate then matches the on-disk file — a run
-		// with no required-field check would be a write-free no-op
-		// and exit 0. The CRD-required validation must refuse it
-		// whatever the committed asset says.
+		// Both the committed copy and the served fixture are stripped,
+		// so the assembled candidate matches the on-disk file — the
+		// CRD-required validation must refuse whatever the asset says.
 		root := copyCommittedAssets(t)
 		strip := func(b []byte) []byte {
 			return []byte(strings.Replace(string(b), "allowHostIPC: false\n", "", 1))
@@ -728,10 +668,8 @@ func fixtureBytesOrCommitted(t *testing.T, name string) []byte {
 }
 
 // Synthetic upstream fixtures shaped like the real ones, small enough
-// to read: one SCC manifest per file, one default config per operator.
-// The synthetic SCCs carry every field the pinned CRD marks required
-// (the real manifests do too), so the assembled stream passes the
-// required-field validation the command path enforces.
+// to read. The synthetic SCCs carry every field the pinned CRD marks
+// required, so the assembled stream passes the command's validation.
 const (
 	syntheticRestricted = `allowHostDirVolumePlugin: false
 allowHostIPC: false
@@ -788,8 +726,7 @@ extendedArguments:
 `
 )
 
-// syntheticFetched mirrors the real fetch set with the synthetic
-// fixtures above.
+// syntheticFetched mirrors the real fetch set with the synthetic fixtures.
 func syntheticFetched() map[string][]byte {
 	return map[string][]byte{
 		"scc-restricted-v2.yaml": []byte(syntheticRestricted),
@@ -800,12 +737,10 @@ func syntheticFetched() map[string][]byte {
 }
 
 // syntheticObjects is an objects.yaml stand-in carrying both marker
-// pairs, one spaced blob and one compact, with sibling keys around the
-// spliced fields that must survive byte-identical. Between the two
-// marked ConfigMaps sits the hand-maintained openshift-apiserver/config
-// one — no markers of its own, a config.yaml blob that happens to carry
-// an apiServerArguments key — the shape a misplaced marker pair lands
-// on.
+// pairs, one spaced blob and one compact, with sibling keys that must
+// survive byte-identical. The hand-maintained openshift-apiserver/config
+// ConfigMap between them carries an apiServerArguments key — the shape
+// a misplaced marker pair lands on.
 const syntheticObjects = `apiVersion: v1
 kind: Namespace
 metadata:
@@ -844,9 +779,8 @@ data:
 `
 
 // syntheticObjectsMovedMarkers is syntheticObjects with the KAS marker
-// pair lifted whole and dropped around the hand-maintained
-// openshift-apiserver/config blob: the misplaced-marker shape. The pair
-// stays a well-formed BEGIN/END pair, so only the destination binding
+// pair dropped around the hand-maintained openshift-apiserver/config
+// blob; the pair stays well-formed, so only the destination binding
 // can refuse it.
 const syntheticObjectsMovedMarkers = `apiVersion: v1
 kind: Namespace
@@ -918,13 +852,9 @@ func TestAssembleSCCs(t *testing.T) {
 	})
 
 	t.Run("refuses a manifest that breaks the assembled stream", func(t *testing.T) {
-		// The review round's probe: a restricted-v2 manifest missing
-		// its terminal newline passes the per-manifest identity gate,
-		// but the assembly merges the document separator into the
-		// manifest's last line and produces one document instead of
-		// two. The writer refuses it here — and tools/check-pins goes
-		// through the same shared assembly, so it reports unknown
-		// instead of drift claiming this tool would rewrite the asset.
+		// A manifest missing its terminal newline passes the
+		// per-manifest identity gate but merges the document
+		// separator into its last line — one document instead of two.
 		fetched := syntheticFetched()
 		fetched["scc-restricted-v2.yaml"] = []byte(strings.TrimSuffix(syntheticRestricted, "\n"))
 		_, err := assembleSCCs(fetched)
@@ -935,9 +865,7 @@ func TestAssembleSCCs(t *testing.T) {
 
 	t.Run("refuses an assembled stream that lost a CRD-required field", func(t *testing.T) {
 		// Upstream dropping a required key must fail at regeneration
-		// time, not in every later create run — nullable or not: the
-		// check reads the pinned CRD's required set, not just the
-		// keys the null-preserving write path is about.
+		// time, not in every later create run — nullable or not.
 		for name, removed := range map[string]string{
 			"nullable field":     "priority:\n",
 			"non-nullable field": "readOnlyRootFilesystem: false\n",
@@ -954,7 +882,6 @@ func TestAssembleSCCs(t *testing.T) {
 }
 
 func TestUpdateObjects(t *testing.T) {
-	// writeSynthetic copies the synthetic objects.yaml into dir.
 	writeSynthetic := func(t *testing.T, content string) string {
 		t.Helper()
 		dir := t.TempDir()
@@ -972,9 +899,8 @@ func TestUpdateObjects(t *testing.T) {
 		}
 		got := string(updated)
 
-		// The spaced blob: the new field in place, rendered by the
-		// standard encoder (compact); the sibling keys before and after
-		// it, and the separator style around the value, byte-identical.
+		// The spaced blob: the new field rendered by the standard
+		// encoder, siblings and separator style byte-identical.
 		wantKAS := `    {"apiVersion": "kubecontrolplane.config.openshift.io/v1", "kind": "KubeAPIServerConfig", "admission": {"pluginConfig": {}}, "apiServerArguments": {"allow-privileged":["true"],"audit-log-format":["json"]}, "servingInfo": {"minTLSVersion": "VersionTLS12"}}`
 		if !strings.Contains(got, wantKAS) {
 			t.Errorf("the spliced KAS blob =\n%s\nwant\n%s", got, wantKAS)
@@ -984,17 +910,14 @@ func TestUpdateObjects(t *testing.T) {
 		if !strings.Contains(got, wantKCM) {
 			t.Errorf("the spliced KCM blob =\n%s\nwant\n%s", got, wantKCM)
 		}
-		// The markers carry the pins.
 		if !strings.Contains(got, "cluster-kube-apiserver-operator@"+kasCommit) ||
 			!strings.Contains(got, "cluster-kube-controller-manager-operator@"+kcmCommit) {
 			t.Error("the BEGIN markers do not carry the pinned commits")
 		}
-		// Nothing else moved: the namespace document is verbatim.
 		if !strings.Contains(got, "  name: openshift-kube-apiserver\n") {
 			t.Error("the splice disturbed content outside the markers")
 		}
 
-		// Re-splicing the result is a no-op.
 		if err := os.WriteFile(filepath.Join(dir, objectsFile), updated, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1008,9 +931,7 @@ func TestUpdateObjects(t *testing.T) {
 	})
 
 	t.Run("a file without a final newline keeps it that way", func(t *testing.T) {
-		// The splice replaces byte ranges; it may not normalize the
-		// untouched bytes — including appending the newline the file
-		// does not end with.
+		// The splice may not normalize the untouched bytes.
 		dir := writeSynthetic(t, strings.TrimSuffix(syntheticObjects, "\n"))
 		updated, err := updateObjects(syntheticFetched(), dir)
 		if err != nil {
@@ -1045,13 +966,9 @@ func TestUpdateObjects(t *testing.T) {
 	})
 
 	t.Run("refuses markers that bound another ConfigMap's content", func(t *testing.T) {
-		// The misplaced-marker shape: a well-formed pair dropped
-		// around the hand-maintained openshift-apiserver/config blob,
-		// which carries an apiServerArguments key of its own. Only
-		// the destination binding can tell it from a real splice —
-		// the pair parses, manages the right field, and the blob
-		// holds a replaceable key — so this is the pin that the
-		// binding, not some incidental error, refuses it.
+		// The pair parses, manages the right field, and the blob holds
+		// a replaceable key — only the destination binding can tell it
+		// from a real splice, so this pins that the binding refuses it.
 		dir := writeSynthetic(t, syntheticObjectsMovedMarkers)
 		_, err := updateObjects(syntheticFetched(), dir)
 		if err == nil {
@@ -1065,12 +982,8 @@ func TestUpdateObjects(t *testing.T) {
 	})
 
 	t.Run("refuses a sibling key aliasing the managed config.yaml", func(t *testing.T) {
-		// The alias shape over the synthetic stream: an anchor on the
-		// KAS config.yaml, a maintainer.yaml sibling aliasing it. The
-		// splice rewrites the payload line — the alias's bytes never
-		// move — but the decoded sibling follows the spliced block.
-		// The before/after decode must refuse the change outside the
-		// managed field.
+		// The alias's bytes never move, but the decoded sibling follows
+		// the spliced block — a change outside the managed field.
 		mutated := strings.Replace(syntheticObjects, "  config.yaml: |-\n", "  config.yaml: &kasConfig |-\n", 1)
 		mutated = strings.Replace(mutated, "  # END UPSTREAM\n", "  # END UPSTREAM\n  maintainer.yaml: *kasConfig\n", 1)
 		dir := writeSynthetic(t, mutated)
@@ -1086,12 +999,9 @@ func TestUpdateObjects(t *testing.T) {
 	})
 
 	t.Run("splices past a valid number no float64 can represent", func(t *testing.T) {
-		// The blob's unmanaged fields are hand-maintained and may
-		// carry any valid JSON. A number outside float64 range is
-		// valid JSON; comparing it as decoded Go values would call
-		// the blob invalid and refuse the splice. The managed field
-		// here is stale, so the splice must rewrite it and leave the
-		// number's bytes verbatim.
+		// Unmanaged blob fields may carry any valid JSON; comparing
+		// them as decoded Go values would refuse the splice. The
+		// number's bytes must stay verbatim.
 		bigNumber := strings.Replace(syntheticObjects,
 			`"kind": "KubeAPIServerConfig"`,
 			`"maintainerNumber": 1e309, "kind": "KubeAPIServerConfig"`, 1)
@@ -1211,8 +1121,7 @@ func TestReplaceTopLevelField(t *testing.T) {
 
 	t.Run("a duplicated managed key is an error, not a rewrite of the shadowed copy", func(t *testing.T) {
 		// Decoding a JSON object into a map keeps the last of two
-		// same-named keys; the splice must refuse the duplication
-		// rather than rewrite the copy every reader ignores.
+		// same-named keys; the splice must refuse the duplication.
 		line := `{"apiServerArguments": ["stale"], "kind": "K", "apiServerArguments": ["pinned"]}`
 		_, err := replaceTopLevelField(line, "apiServerArguments", map[string][]string{"pinned": {"1"}})
 		if err == nil || !strings.Contains(err.Error(), "appears twice") {

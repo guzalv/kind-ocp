@@ -20,8 +20,7 @@ import (
 )
 
 // mustStateRoot returns an existing state root in its own temp
-// directory, so the work directory checkValuesOverrides derives from it
-// sits in a different tree than any override file the test places.
+// directory.
 func mustStateRoot(t *testing.T) string {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "kind-ocp")
@@ -139,8 +138,7 @@ func TestLoadOrCreateAdminPasswordCreatesThenReuses(t *testing.T) {
 }
 
 // An existing credential file that is not private is refused before it
-// is read: a shared password file could have been written — or read — by
-// another local user.
+// is read: another local user could have written — or read — it.
 func TestLoadOrCreateAdminPasswordRefusesAPermissiveExistingFile(t *testing.T) {
 	work := t.TempDir()
 	path := filepath.Join(work, adminPasswordFile)
@@ -150,16 +148,14 @@ func TestLoadOrCreateAdminPasswordRefusesAPermissiveExistingFile(t *testing.T) {
 	if _, err := loadOrCreateAdminPassword(work); err == nil || !strings.Contains(err.Error(), "mode") {
 		t.Fatalf("loadOrCreateAdminPassword = %v, want a mode rejection", err)
 	}
-	// The refusal must not have replaced the file's contents either.
 	if b, err := os.ReadFile(path); err != nil || string(b) != "known-password" {
 		t.Errorf("the refused file was rewritten: (%q, %v)", b, err)
 	}
 }
 
-// A symlinked credential file is refused, not followed — even when the
-// target is a private file this user owns: whatever left the link could
-// repoint it, and the run would write the password through it (or read
-// a password someone else chose).
+// A symlinked credential file is refused, not followed, even when the
+// target is a private file this user owns: whatever left the link
+// could repoint it.
 func TestLoadOrCreateAdminPasswordRefusesASymlinkedFile(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
@@ -210,13 +206,10 @@ func TestWriteSecretFileRefusesASymlinkedFile(t *testing.T) {
 }
 
 // A generated values file is replaced, never written through: a user
-// file hard-linked to it (one inode, two names — the shape a previous
-// run's generated file linked from the user's own tree has) keeps its
-// bytes, and the generated path takes the fresh document on a new
-// inode. The in-place write this regression pins against replaced the
-// user's custom image through the shared inode, and helm — handed the
-// generated path and the user's file as two -f operands — read the
-// generated content twice.
+// file hard-linked to it (one inode, two names) keeps its bytes, and
+// the generated path takes the fresh document on a new inode. The
+// in-place write this regression pins against made helm read the
+// generated content twice through the shared inode.
 func TestWriteValuesFilesPreserveAHardLinkedFile(t *testing.T) {
 	work := t.TempDir()
 	user := filepath.Join(t.TempDir(), "my-sensor.yaml")
@@ -236,7 +229,6 @@ func TestWriteValuesFilesPreserveAHardLinkedFile(t *testing.T) {
 	if path != generated {
 		t.Fatalf("writeSensorValues returned %q, want the generated path %q", path, generated)
 	}
-	// The original bytes must survive the run.
 	if b, err := os.ReadFile(user); err != nil || !bytes.Equal(b, original) {
 		t.Fatalf("the hard-linked user file was rewritten: (%q, %v), want the original bytes untouched", b, err)
 	}
@@ -262,7 +254,6 @@ func TestWriteValuesFilesPreserveAHardLinkedFile(t *testing.T) {
 	if os.SameFile(userInfo, generatedInfo) {
 		t.Fatal("the generated path still names the user's inode — helm would read one file twice")
 	}
-	// The staging file never survives the write.
 	if entries, err := os.ReadDir(work); err != nil || len(entries) != 1 {
 		t.Errorf("the work directory holds %v (%v) after the write, want the values file alone", entries, err)
 	}
@@ -270,8 +261,7 @@ func TestWriteValuesFilesPreserveAHardLinkedFile(t *testing.T) {
 
 // The values overrides ride the same privacy rule as the credentials:
 // a values file can carry secrets, so it must be a private,
-// caller-owned regular file before helm is pointed at it, and a file
-// that is not is refused with the flag that named it.
+// caller-owned regular file before helm is pointed at it.
 func TestCheckValuesOverrides(t *testing.T) {
 	t.Run("no flags, no overrides", func(t *testing.T) {
 		o, err := checkValuesOverrides("", "", mustStateRoot(t), "p")
@@ -330,9 +320,9 @@ func TestCheckValuesOverrides(t *testing.T) {
 		if err := os.WriteFile(path, []byte("image: {}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// The leaf stays private; only the parent becomes permissive —
-		// whoever can write the parent can swap the entry between the
-		// check and the moment helm opens it.
+		// The leaf stays private; only the parent is permissive —
+		// whoever can write the parent can swap the entry between
+		// the check and the moment helm opens it.
 		if err := os.Chmod(writable, 0o0777); err != nil {
 			t.Fatal(err)
 		}
@@ -376,9 +366,9 @@ func TestCheckValuesOverrides(t *testing.T) {
 	})
 	t.Run("path containing a comma is refused", func(t *testing.T) {
 		dir := t.TempDir()
-		// A directory whose name carries the comma, so the file itself
-		// is a perfectly private regular file and only the path is
-		// ambiguous — exactly the shape helm would split.
+		// A directory whose name carries the comma, so the file is a
+		// private regular file and only the path is ambiguous — the
+		// shape helm would split.
 		amb := filepath.Join(dir, "weird,name")
 		if err := os.Mkdir(amb, 0o700); err != nil {
 			t.Fatal(err)
@@ -404,10 +394,7 @@ func TestCheckValuesOverrides(t *testing.T) {
 		}{
 			// helm v4.3.1 parses each -f operand as a CSV record: a
 			// double quote breaks the field parsing, and a newline or
-			// carriage return ends the record early (verified live:
-			// the quote fails with "bare \" in non-quoted-field", the
-			// newline leaves helm reading only the first line, the
-			// carriage return fails URL parsing).
+			// carriage return ends the record early (verified live).
 			{"quote", `qu"ote.yaml`, '"'},
 			{"newline", "ba\nd.yaml", '\n'},
 			{"carriage return", "cr\rd.yaml", '\r'},
@@ -430,13 +417,9 @@ func TestCheckValuesOverrides(t *testing.T) {
 }
 
 // An override may not point into the example's own work directory: the
-// run rewrites that tree — the generated values files on every run,
-// each chart's extraction directory on every fetch — so an override
-// there would be overwritten or removed by the run that accepted it,
-// and helm would receive the generated file and the override as two
-// operands naming one file. Every shape here must be refused at
-// startup, with the refused input left exactly as it was and the work
-// directory holding nothing the run would have written.
+// run rewrites that tree, so an override there would not survive the
+// run that accepted it. Every shape here must be refused at startup,
+// with the refused input left unchanged.
 func TestCheckValuesOverridesRefusesTheWorkDirectory(t *testing.T) {
 	assertRefused := func(t *testing.T, flag string, cfg *config.Config, override string, content []byte) {
 		var central, sensor string
@@ -453,9 +436,7 @@ func TestCheckValuesOverridesRefusesTheWorkDirectory(t *testing.T) {
 			t.Fatalf("the refusal must name the flag: %v", err)
 		}
 		// The refused input stays unchanged, and the refusal itself
-		// writes nothing: the work directory holds the user's file and
-		// nothing else — no generated values, no admin password, no
-		// charts.
+		// writes nothing.
 		if b, err := os.ReadFile(override); err != nil || !bytes.Equal(b, content) {
 			t.Errorf("the refused override changed: (%q, %v), want the original bytes untouched", b, err)
 		}
@@ -463,8 +444,8 @@ func TestCheckValuesOverridesRefusesTheWorkDirectory(t *testing.T) {
 			t.Errorf("the work directory holds %v (%v) after the refusal, want only the user's file", entries, err)
 		}
 	}
-	// The stale-values shape: the generated Sensor values name a previous
-	// run left behind, carrying the user's own image edits.
+	// The stale-values shape: the generated Sensor values name a
+	// previous run left behind, carrying the user's own image edits.
 	userValues := []byte("image:\n  main:\n    fullRef: my-registry.example.com/stackrox/main:my-branch\n")
 	setup := func(t *testing.T, prefix string) (*config.Config, string) {
 		base := t.TempDir()
@@ -523,8 +504,7 @@ func TestCheckValuesOverridesRefusesTheWorkDirectory(t *testing.T) {
 		// removes its own tree only). With the state root gone, the
 		// derivation falls back to the state root's absolute spelling,
 		// and the identity comparison follows the alias spellings
-		// between it and the resolved workspace the previous run
-		// created (macOS temp dirs live under the /var symlink).
+		// (macOS temp dirs live under the /var symlink).
 		cfg, override := setup(t, "survive")
 		if err := os.RemoveAll(cfg.StateRoot); err != nil {
 			t.Fatal(err)
@@ -542,9 +522,8 @@ func TestCheckValuesOverridesRefusesTheWorkDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Spell the workspace's own base directory in the other case:
-		// on this volume both spellings denote the one directory while
-		// remaining two strings — exactly the shape a string prefix
-		// comparison would pass.
+		// both spellings denote the one directory while remaining two
+		// strings.
 		spelled := filepath.Join(
 			filepath.Dir(filepath.Dir(work)),
 			strings.ToUpper(filepath.Base(filepath.Dir(work))),
@@ -556,13 +535,10 @@ func TestCheckValuesOverridesRefusesTheWorkDirectory(t *testing.T) {
 	})
 	t.Run("a workspace candidate that cannot be checked fails closed", func(t *testing.T) {
 		// A stat failure on the candidate that is not "does not exist"
-		// must be a startup error naming the path, never a silent
-		// pass: the check cannot see the tree, so it cannot say the
-		// override is outside it. The state root is spelled under a
-		// regular file, so the workspace candidate's stat fails with
-		// ENOTDIR — a deterministic failure for every caller,
-		// including a privileged one a mode-000 directory would not
-		// stop.
+		// must be a startup error, never a silent pass: the check
+		// cannot see the tree, so it cannot say the override is
+		// outside it. The state root is spelled under a regular file,
+		// so the candidate's stat fails with ENOTDIR.
 		dir := t.TempDir()
 		plain := filepath.Join(dir, "plainfile")
 		if err := os.WriteFile(plain, []byte("not a directory\n"), 0o600); err != nil {
@@ -582,10 +558,8 @@ func TestCheckValuesOverridesRefusesTheWorkDirectory(t *testing.T) {
 		}
 	})
 	t.Run("a file beside the work directory is not refused", func(t *testing.T) {
-		// The negative control: the workspace's own parent holds the
-		// state root and the workspace side by side, and a user file
-		// there is outside both — refusing it would be a false
-		// positive.
+		// The negative control: a user file in the workspace's parent
+		// is outside both trees.
 		base := t.TempDir()
 		cfg := mustWorkConfig(t, base, "outside")
 		if _, err := openWorkDir(cfg); err != nil {
@@ -603,15 +577,12 @@ func TestCheckValuesOverridesRefusesTheWorkDirectory(t *testing.T) {
 }
 
 // An override may not point into this prefix's kind-ocp state
-// directory either: the run rewrites that tree (the expected-cluster
-// count on every create, the cluster records, the exported
-// kubeconfigs), and `kind-ocp delete` removes it outright. Every shape
-// here must be refused at startup with the file left exactly as it
-// was.
+// directory either: the run rewrites that tree and `kind-ocp delete`
+// removes it outright. Every shape here must be refused at startup
+// with the file left unchanged.
 func TestCheckValuesOverridesRefusesTheStateDirectory(t *testing.T) {
 	// A marked per-prefix state tree, the shape a real create leaves
-	// behind — the walk SetExpectedClusters and every record write go
-	// through accepts it.
+	// behind.
 	newStateTree := func(t *testing.T, prefix string) (*config.Config, string) {
 		base := t.TempDir()
 		cfg := mustWorkConfig(t, base, prefix)
@@ -625,8 +596,7 @@ func TestCheckValuesOverridesRefusesTheStateDirectory(t *testing.T) {
 		return cfg, tree
 	}
 	// The parked-file shape: valid custom image values parked at the
-	// expected-clusters path — the file SetExpectedClusters replaces
-	// with the count before the first cluster is provisioned.
+	// expected-clusters path — the file SetExpectedClusters replaces.
 	userValues := []byte("image:\n  main:\n    fullRef: my-registry.example.com/stackrox/main:my-branch\n")
 
 	t.Run("the expected-clusters path inside a marked state tree", func(t *testing.T) {
@@ -675,9 +645,8 @@ func TestCheckValuesOverridesRefusesTheStateDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Spell the state tree's own prefix directory in the other
-		// case: on this volume both spellings denote the one directory
-		// while remaining two strings — the shape only an identity
-		// comparison catches.
+		// case: both spellings denote the one directory while
+		// remaining two strings.
 		spelled := filepath.Join(cfg.StateRoot, strings.ToUpper(cfg.Prefix), "my-sensor.yaml")
 		if err := os.WriteFile(spelled, userValues, 0o600); err != nil {
 			t.Fatal(err)
@@ -688,10 +657,8 @@ func TestCheckValuesOverridesRefusesTheStateDirectory(t *testing.T) {
 		}
 	})
 	t.Run("a file beside the per-prefix state directory is not refused", func(t *testing.T) {
-		// The negative control: the state base holds this prefix's
-		// tree (and other prefixes' trees) below it, and a user file
-		// in the base itself is outside this run's tree — the run
-		// rewrites only its own prefix's directory.
+		// The negative control: a user file in the state base itself
+		// is outside this run's tree.
 		cfg, _ := newStateTree(t, "outside")
 		path := filepath.Join(cfg.StateRoot, "my-sensor.yaml")
 		if err := os.WriteFile(path, userValues, 0o600); err != nil {
@@ -719,13 +686,9 @@ func TestCheckValuesOverridesRefusesTheStateDirectory(t *testing.T) {
 		}
 	})
 	t.Run("a state-tree candidate that cannot be checked fails closed", func(t *testing.T) {
-		// The same shared branch on the state-tree side, pinned beside
-		// the workspace side: the state root itself is a regular file,
-		// so the per-prefix candidate's stat fails with ENOTDIR while
-		// the workspace candidate — a sibling of the file — simply
-		// does not exist. The failure is deterministic for every
-		// caller, unlike a mode-000 directory a privileged process
-		// can still stat through.
+		// The same fail-closed branch on the state-tree side: the state
+		// root itself is a regular file, so the per-prefix candidate's
+		// stat fails with ENOTDIR.
 		dir := t.TempDir()
 		plain := filepath.Join(dir, "plainfile")
 		if err := os.WriteFile(plain, []byte("not a directory\n"), 0o600); err != nil {
@@ -746,25 +709,18 @@ func TestCheckValuesOverridesRefusesTheStateDirectory(t *testing.T) {
 }
 
 // A values override must be one independent file: a hard link's other
-// name can be a file the run rewrites in place — a cluster record or a
-// kubeconfig in the state directory, whose writer replaces the shared
-// inode's contents — and the startup check cannot enumerate a file's
-// other names to tell the safe links from the clobbering ones. Every
-// multiply-linked values file is therefore refused before the clusters
-// are touched, with the file left exactly as it was; the refusal names
-// the remedy, an independent copy (cp, not ln). Directory-identity
-// containment cannot see this shape: the override's own name sits
-// outside both trees while its inode sits inside one through the link.
+// name can be a file the run rewrites in place, and the startup check
+// cannot enumerate a file's other names. Every multiply-linked values
+// file is refused, the refusal naming the remedy, an independent copy
+// (cp, not ln).
 func TestCheckValuesOverridesRefusesAHardLinkedFile(t *testing.T) {
 	userValues := []byte("image:\n  main:\n    fullRef: my-registry.example.com/stackrox/main:my-branch\n")
 
 	t.Run("hard-linked to a cluster record, outside both trees", func(t *testing.T) {
-		// The probe shape: a marked per-prefix state tree holding
-		// one cluster record — a file Store.WriteRecord rewrites in
-		// place on every run — and a private user file outside both
-		// trees hard-linked to it. The tree checks pass (the
-		// override's own name is outside), so only the link count can
-		// refuse it.
+		// The probe shape: a state tree holding one cluster record — a
+		// file rewritten in place on every run — and a private user
+		// file outside both trees hard-linked to it. The tree checks
+		// pass, so only the link count can refuse it.
 		base := t.TempDir()
 		cfg := mustWorkConfig(t, base, "hardlink")
 		recordDir := filepath.Join(cfg.StateRoot, cfg.Prefix, "clusters", cfg.Prefix+"-1")
@@ -786,8 +742,8 @@ func TestCheckValuesOverridesRefusesAHardLinkedFile(t *testing.T) {
 		if !strings.Contains(err.Error(), "--sensor-values") {
 			t.Fatalf("the refusal must name the flag: %v", err)
 		}
-		// Both names still read the original bytes: the refusal is a
-		// startup error, never a write.
+		// Both names still read the original bytes: the refusal is
+		// never a write.
 		for _, p := range []string{user, record} {
 			if b, err := os.ReadFile(p); err != nil || !bytes.Equal(b, userValues) {
 				t.Errorf("the hard-linked file changed through %s: (%q, %v), want the original bytes untouched", p, b, err)
@@ -795,14 +751,9 @@ func TestCheckValuesOverridesRefusesAHardLinkedFile(t *testing.T) {
 		}
 	})
 	t.Run("hard-linked to a generated values file, named by --central-values", func(t *testing.T) {
-		// The workspace side rides the same refusal: the generated
-		// values files are replaced atomically, but the other names a
-		// link can carry are not all so kind, and the check cannot
-		// tell — so the generated-values shape is refused like any
-		// other. This pins a deliberate
-		// choice: no acceptance criterion requires hard-link
-		// support, and a future acceptance would be a deliberate
-		// change, not drift.
+		// The workspace side rides the same refusal: no acceptance
+		// criterion requires hard-link support, and a future acceptance
+		// would be a deliberate change, not drift.
 		work := t.TempDir()
 		generated := filepath.Join(work, centralValuesFile)
 		if err := os.WriteFile(generated, []byte("central: {}\n"), 0o600); err != nil {
@@ -825,8 +776,7 @@ func TestCheckValuesOverridesRefusesAHardLinkedFile(t *testing.T) {
 	})
 	t.Run("a single-link values file outside both trees is not refused", func(t *testing.T) {
 		// The negative control: the refusal is scoped to files with
-		// more than one name — a plain private file outside both
-		// trees still passes.
+		// more than one name.
 		path := filepath.Join(t.TempDir(), "my-sensor.yaml")
 		if err := os.WriteFile(path, userValues, 0o600); err != nil {
 			t.Fatal(err)
@@ -839,10 +789,9 @@ func TestCheckValuesOverridesRefusesAHardLinkedFile(t *testing.T) {
 }
 
 // helmRunner hands helm one -f per values file, in order: the generated
-// values first, the user's override after — helm merges later files over
-// earlier ones, so the override wins where the two disagree. The test
-// runs a stub helm that records its argv, so the assertion is about the
-// real command line, not a rendered string.
+// values first, the user's override after — helm merges later files
+// over earlier ones, so the override wins where the two disagree. The
+// stub records its argv.
 func TestUpgradeInstallOrdersValuesFiles(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX sh available")
@@ -860,9 +809,9 @@ func TestUpgradeInstallOrdersValuesFiles(t *testing.T) {
 	if err := os.WriteFile(override, []byte("image: {}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The override goes through the flag validation first: what the
-	// runner receives — and what argv must carry — is the resolved
-	// absolute path, never the raw spelling the user typed.
+	// The override goes through the flag validation first: what argv
+	// must carry is the resolved absolute path, never the raw spelling
+	// the user typed.
 	overrides, err := checkValuesOverrides("", override, mustStateRoot(t), "p")
 	if err != nil {
 		t.Fatalf("checkValuesOverrides = %v", err)
@@ -896,12 +845,9 @@ func TestUpgradeInstallOrdersValuesFiles(t *testing.T) {
 
 // A values path containing a comma is refused before helm runs: helm
 // parses each -f argument as a comma-separated list (verified against
-// helm v4.3.1), so a single checked pathname like "/tmp/weird,name/x"
-// would make helm load the different, unchecked files "/tmp/weird" and
-// "name/x" — or fail on fragments that do not exist. The guard is what
-// makes the private-file check meaningful inside helm, and the stub
-// never executing is what proves the refusal happened before the
-// handoff, not inside a failed helm run.
+// helm v4.3.1), so a checked pathname like "/tmp/weird,name/x" would
+// make helm load the different, unchecked files "/tmp/weird" and
+// "name/x".
 func TestUpgradeInstallRefusesACommaInAValuesPath(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX sh available")
@@ -928,11 +874,10 @@ func TestUpgradeInstallRefusesACommaInAValuesPath(t *testing.T) {
 }
 
 // helm's own output is never surfaced: its diagnostics quote
-// values-file content verbatim (a malformed YAML line is echoed back in
-// the error), and the values files carry the admin password and the
-// cluster registration secret. The stub prints a marker that stands for
-// that content on both streams and fails; the returned error must
-// carry the command and the exit, never the marker.
+// values-file content verbatim, and the values files carry the admin
+// password and the registration secret. The stub prints a marker on
+// both streams and fails; the error must carry the command and the
+// exit, never the marker.
 func TestUpgradeInstallDoesNotSurfaceHelmOutput(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX sh available")

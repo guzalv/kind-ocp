@@ -59,10 +59,8 @@ type driftDetail struct {
 
 // result is one entry's outcome against its upstream. A checker
 // never fails: a source that cannot be checked reports unknown with
-// the reason in reason — an outage is not drift, and never fails the
-// run. A current result may carry a reason naming what was verified
-// (the channel and release consulted); an excluded entry carries the
-// recorded reason.
+// the reason in reason. A current result may carry a reason naming
+// what was verified; an excluded entry carries the recorded reason.
 type result struct {
 	state   state
 	reason  string        // current: what was verified; unknown: why; excluded: the recorded reason
@@ -71,32 +69,26 @@ type result struct {
 
 // checkFunc runs one entry's source check over the bounded client the
 // driver builds for it. It returns an error only for a broken tool
-// constant — a refusal that must fail the run before any request is
-// issued; every upstream problem is an unknown result, never an
-// error.
+// constant; every upstream problem is an unknown result.
 type checkFunc func(ctx context.Context, c *boundedClient) (result, error)
 
 // sourceCheck is one landed source check: the checker function and
-// the reviewed hosts its client is built from, named once beside the
-// checker it belongs to. The driver builds the bounded client over
-// the injected transport and the entry's allowlist, so the inventory
-// wires plain checker functions — no per-source forwarding closures —
-// and a checker's allowlist never widens another's. The one
+// the reviewed hosts its client is built from. The driver builds the
+// bounded client over the injected transport and the entry's
+// allowlist, so a checker's allowlist never widens another's. The one
 // exception: a checker whose pin lives in a file run() reads (the
 // kind library version, from go.mod) binds that one pin value when
-// the inventory is built — the client is still the driver's, and the
-// binding is a pin value, never a transport or an allowlist.
+// the inventory is built — a pin value, never a transport or an
+// allowlist.
 type sourceCheck struct {
 	check checkFunc
 	hosts []string
 }
 
 // entry is one pinned external input with its outcome. An entry whose
-// source checker has landed carries it in check, and the driver's
-// result replaces the placeholder outcome; entries whose checker has
-// not landed (increment 4 of this roadmap item) carry the
-// pending-checker note instead, and excluded entries carry the
-// recorded reason.
+// source checker has landed carries it in check; entries whose
+// checker has not landed carry the pending-checker note instead, and
+// excluded entries carry the recorded reason.
 type entry struct {
 	name      string   // report heading
 	pins      []string // the pinned values, read from the enforcing code
@@ -110,9 +102,7 @@ type entry struct {
 // inventory is the full pin inventory, in report order. Every pin
 // value is read from the code that enforces it — the single source —
 // so a bump lands here without this tool noticing anything but the
-// report text. kindLibrary is the sigs.k8s.io/kind requirement read
-// from go.mod; actions holds the consumer actions' pins read from
-// their YAML.
+// report text.
 func inventory(kindLibrary string, actions consumerActionPins) []entry {
 	olmReviewed := make([]string, 0, len(olm.ReviewedReleaseDigests()))
 	for file, digest := range olm.ReviewedReleaseDigests() {

@@ -8,15 +8,12 @@ import (
 	"syscall"
 )
 
-// checkValuesLinkCount refuses a values file whose inode carries more
-// than one name (its link count). The run rewrites several files in
-// place — kind-ocp's cluster records and exported kubeconfigs among
-// them — and a hard link makes the checked file and such a target one
-// inode, so the write would replace the contents the startup check
-// accepted. The check cannot enumerate a file's other names to tell
-// the safe links from the clobbering ones, so every multiply-linked
-// values file is refused; the remedy is an independent copy, which
-// `cp` makes and `ln` (or `cp -l`) does not.
+// checkValuesLinkCount refuses a values file with more than one name
+// (hard link): one of its names may be a file this run rewrites in
+// place (a cluster record, a kubeconfig), and the write would replace
+// contents the startup check accepted. A file's other names cannot be
+// enumerated, so every multiply-linked values file is refused; the
+// remedy is an independent copy (cp, not ln).
 func checkValuesLinkCount(path string, info os.FileInfo) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {

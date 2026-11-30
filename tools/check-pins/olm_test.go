@@ -32,15 +32,11 @@ func checkOLMResult(t *testing.T, tr *fakeTransport, table map[string]string) re
 	return res
 }
 
-// TestCheckOLMCurrent pins the all-clear: the pinned release's two
-// assets matching the (caller-built) reviewed digests, no OLM release
-// newer than the pin existing (the listing's newest stable release
-// being the pin), the release's go.mod naming the operator-registry
-// version the pinned image carries, and the recorded quay.io manifest
-// for the pinned tag still hashing to the pinned digest — every URL
-// derived from the enforcing constants. The asset downloads go
-// through GitHub's signed release-asset redirect, which is followed
-// to the CDN with no Referer sent.
+// The all-clear: assets matching the reviewed digests, no newer
+// release, the release's go.mod matching the pinned image's tag, and
+// the recorded quay.io manifest still hashing to the pinned digest —
+// asset downloads through GitHub's signed release-asset redirect,
+// with no Referer sent.
 func TestCheckOLMCurrent(t *testing.T) {
 	files := olmCurrentFiles(t, nil)
 	tr := &fakeTransport{files: files}
@@ -96,14 +92,9 @@ func TestCheckOLMCurrent(t *testing.T) {
 	}
 }
 
-// TestCheckOLMAssetDigestDrift pins the same-release digest change:
-// a release asset whose bytes no longer hash to its reviewed digest
-// is a same-tag digest change naming the file and both digests — per
-// changed asset, so one changed asset reports one detail. The served
-// bodies decode as the release's manifest (recognizable YAML), so the
-// drift classification is a completed comparison — the coverage that
-// keeps a real re-publication of the assets reportable as drift while
-// unrecognizable bodies report unknown.
+// The same-release digest change: an asset whose bytes no longer
+// hash to its reviewed digest is a same-tag digest change naming the
+// file and both digests, per changed asset.
 func TestCheckOLMAssetDigestDrift(t *testing.T) {
 	t.Run("one changed asset", func(t *testing.T) {
 		table := map[string]string{
@@ -171,13 +162,10 @@ func TestCheckOLMNewerReleaseDrift(t *testing.T) {
 	}
 }
 
-// TestCheckOLMVersionSignalDrift pins the configmap registry image's
-// tie to its release: the release's go.mod naming an operator-registry
-// version the pinned image does not carry is drift of its own kind —
-// a version mismatch, not a newer release, because which pin moved is
-// not implied — telling the maintainer to retie the image pin. The
-// signal comes from the release's go.mod at the tag, never from
-// quay.io's tag listings (no registry tag-list URL is ever consulted).
+// The configmap registry image's tie to its release: the release's
+// go.mod naming an operator-registry version the pinned image does
+// not carry is a version mismatch, not a newer release — and the
+// signal never consults quay.io's tag listings.
 func TestCheckOLMVersionSignalDrift(t *testing.T) {
 	_, tag, _ := pinnedConfigmapRegistry(t)
 	files := olmCurrentFiles(t, func(url string, resp fakeResponse) fakeResponse {
@@ -206,19 +194,15 @@ func TestCheckOLMVersionSignalDrift(t *testing.T) {
 }
 
 // republishedManifestBody stands in for a re-published image: a
-// well-formed image manifest (the shape validation accepts — a config
-// descriptor and at least one layer descriptor, every digest a full
-// sha256) whose bytes hash to something other than the recorded
-// manifest's digest.
+// well-formed image manifest whose bytes hash to something other than
+// the recorded manifest's digest.
 func republishedManifestBody() string {
 	return manifestWithLayers(baseLayerBody)
 }
 
-// TestCheckOLMQuayTagDigestDrift pins the same-tag rule on the
-// configmap registry image: the pinned tag's manifest on the registry
-// — a well-formed manifest, its shape proven before the hash —
-// hashing to anything but the pinned digest is a same-tag digest
-// change naming both digests.
+// The same-tag rule on the configmap registry image: the pinned tag's
+// manifest hashing to anything but the pinned digest is a same-tag
+// digest change naming both digests.
 func TestCheckOLMQuayTagDigestDrift(t *testing.T) {
 	name, tag, digest := pinnedConfigmapRegistry(t)
 	manifestURL, err := registryManifestURL(name, tag)
@@ -283,11 +267,10 @@ func TestCheckOLMAllDriftKindsTogether(t *testing.T) {
 	}
 }
 
-// TestCheckOLMUnknownOnOutage pins the outage rule on the real
-// redirect flow: a release asset whose CDN fetch fails after its
-// bounded retries is an unknown result naming the reviewed download
-// URL and the status — never the CDN target or its signed query
-// values — and never drift.
+// The outage rule on the real redirect flow: a release asset whose
+// CDN fetch fails after its bounded retries is an unknown result
+// naming the reviewed download URL and the status — never the CDN
+// target or its signed query values — and never drift.
 func TestCheckOLMUnknownOnOutage(t *testing.T) {
 	files := olmCurrentFiles(t, func(url string, resp fakeResponse) fakeResponse {
 		if url == olmAssetCDNURL(olmCrdsFile) {
@@ -329,19 +312,12 @@ const cdnMaintenancePage = "<!DOCTYPE html>\n<html>\n<head><title>Maintenance</t
 
 // TestCheckOLMUnknownOnUnexpectedShapes pins the shape rule: a
 // payload the checker cannot reduce to the reviewed source's shape is
-// unknown, never a guess — never drift. Every new refusal path is
-// covered: a release asset answering 200 with a body that does not
-// decode as the release's manifest (the asset CDN's maintenance page,
-// or an empty body — the bytes are not the release's, so the digest
-// comparison is not a completed comparison), a listing page that is
-// not a JSON array, a go.mod naming a version that is not a plain
-// release tag, and a registry body that is not a manifest or manifest
-// index (not JSON, not schemaVersion 2, neither shape, or recognizable
-// only with invalid descriptors — a digest-less or empty descriptor,
-// or a valid digest on a descriptor missing its mediaType or size or
-// carrying a negative size, is not the tag's record) — the shape is
-// proven before the same-tag hash, so a registry error page behind a
-// 200 can never read as a digest change.
+// unknown, never a guess. Every refusal path is covered: an asset
+// body that does not decode as the release's manifest, a listing page
+// that is not a JSON array, a go.mod naming a non-release version,
+// and a registry body that is not a manifest or manifest index — the
+// shape is proven before the same-tag hash, so an error page behind
+// a 200 can never read as a digest change.
 func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 	registryName, registryTag, _ := pinnedConfigmapRegistry(t)
 	manifestURL, err := registryManifestURL(registryName, registryTag)
@@ -578,12 +554,11 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 	}
 }
 
-// TestValidateRegistryManifest pins the registry shape guard's
-// positive side directly: the recorded real quay.io manifest, a
-// well-formed image manifest, and a well-formed manifest index are
-// the tag's record — a zero size is a present size, distinct from a
-// missing one. The refusal paths are covered through-check
-// (TestCheckOLMUnknownOnUnexpectedShapes), one case per fixed reason.
+// The registry shape guard's positive side directly: the recorded
+// real quay.io manifest, a well-formed image manifest, and a
+// well-formed manifest index are the tag's record — a zero size is a
+// present size, distinct from a missing one. The refusal paths are
+// covered through-check in TestCheckOLMUnknownOnUnexpectedShapes.
 func TestValidateRegistryManifest(t *testing.T) {
 	hex64 := strings.Repeat("f", 64)
 	const manifestMediaType = "application/vnd.oci.image.manifest.v1+json"
@@ -635,12 +610,10 @@ func TestCheckOLMRefusesATableMissingAFile(t *testing.T) {
 	}
 }
 
-// TestOperatorRegistryVersion pins the version signal's reader
-// directly: a go.mod naming exactly one operator-registry requirement
-// yields it, and an unparseable file, a missing requirement,
-// conflicting requirements, or a named version that is not a plain
-// vX.Y.Z release tag (the shape the pinned image's tag carries) are
-// errors naming the shape.
+// The version signal's reader directly: a go.mod naming exactly one
+// operator-registry requirement yields it; an unparseable file, a
+// missing requirement, conflicting requirements, or a named version
+// that is not a plain release tag are errors naming the shape.
 func TestOperatorRegistryVersion(t *testing.T) {
 	if got, err := operatorRegistryVersion([]byte(olmReleaseGoMod("v1.73.0"))); err != nil || got != "v1.73.0" {
 		t.Errorf("operatorRegistryVersion(synthetic go.mod) = %q, %v, want v1.73.0, nil", got, err)
@@ -680,11 +653,10 @@ func TestOperatorRegistryVersion(t *testing.T) {
 	}
 }
 
-// TestRegistryManifestURL pins the registry URL builder directly: the
-// real pinned image's name yields the quay.io manifests URL for its
-// tag, and a name on any other host (the quay.io-only rule — a pin
-// elsewhere is a source-policy change, not a bump), a hostless name,
-// or a path with empty, ".", or ".." segments is refused.
+// The registry URL builder directly: the real pinned image's name
+// yields the quay.io manifests URL for its tag, and a name on any
+// other host, a hostless name, or a path with empty, ".", or ".."
+// segments is refused.
 func TestRegistryManifestURL(t *testing.T) {
 	name, tag, _ := pinnedConfigmapRegistry(t)
 	got, err := registryManifestURL(name, tag)

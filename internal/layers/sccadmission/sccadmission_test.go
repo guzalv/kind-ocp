@@ -30,12 +30,10 @@ import (
 )
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the
-// layer touches. It stores what applies and creates write, answers the
-// deployment reads with a rolled-out status (the rollout wait's
-// condition), simulates the two actors the layer depends on — the
-// admission webhook (mutating pod creates in a watched namespace) and
-// the kubelet (running the mutated pod) — and records every request so
-// the tests can assert the layer's cluster behavior without Docker.
+// layer touches: it stores applies and creates, answers deployment
+// reads as rolled out, simulates the admission webhook (mutating pod
+// creates in a watched namespace) and the kubelet (running the mutated
+// pod), and records every request.
 type fakeAPIServer struct {
 	server *httptest.Server
 
@@ -52,56 +50,42 @@ type fakeAPIServer struct {
 	stallPodCreates   bool  // when set, pod creates hang until the caller gives up (a stalled apiserver)
 	failPodDeletes    bool  // when set, individual pod deletes fail with a 500
 	// persistThenFailCreates, when > 0, persists the next that many
-	// pod creates and then answers them with a 502: the client cannot
-	// know whether its create landed — the ambiguous outcome the
-	// probe must resolve by the name it retained.
+	// pod creates and then answers them with a 502: the ambiguous
+	// outcome the probe must resolve by the name it retained.
 	persistThenFailCreates int
 	// delayedCommitCreates, when > 0, answers that many pod creates
 	// with a 502 while holding the pod back: the object commits only
 	// when its name is next read, so the resolving read finds the
-	// name free and the create lands behind it — the shape of an
-	// in-flight create committing after its own failure response.
+	// name free and the create lands behind it.
 	delayedCommitCreates int
 	// pendingDelayedCommits holds the pods delayedCommitCreates held
-	// back, keyed by their object path, until the read that commits
-	// them.
+	// back, keyed by their object path.
 	pendingDelayedCommits map[string]*unstructured.Unstructured
 	// conflictCreatesWithDecoy, when > 0, plants a decoy under the
-	// next that many creates' attempted name — a pod carrying the
-	// probe's static app label but another attempt's ownership token,
-	// the shape of an earlier run's leftover — and lets the held name
-	// answer the create with AlreadyExists, the way a real apiserver
-	// refuses a create onto a held name.
+	// next that many creates' attempted name — probe-shaped, but
+	// carrying another attempt's ownership token — and lets the held
+	// name answer the create with AlreadyExists.
 	conflictCreatesWithDecoy int
 	// foreignSwapCreates, when > 0, answers that many pod creates
 	// with a 502 while planting a foreign, probe-shaped pod under
 	// the attempted name; the first read of that name answers with
-	// the foreign holder and then swaps in the create's own pod —
-	// the shape of a foreign holder going away between the read and
-	// a still-pending create's commit.
+	// the foreign holder and then swaps in the create's own pod.
 	foreignSwapCreates int
 	foreignSwaps       map[string]*unstructured.Unstructured
 	// retryAfterCreates, when > 0, answers that many pod creates
 	// with a 502 carrying Retry-After: 0 — the response client-go's
-	// default retry policy replays, which would make one typed
-	// Create call two wire POSTs under one name. The create is not
-	// persisted: what the probe must do is surface the failure as
-	// one POST and resolve the attempt it never saw answered.
+	// default retry policy replays. The create is not persisted: the
+	// probe must surface the failure as one POST.
 	retryAfterCreates int
 	// redirectPodCreates, when > 0, answers that many pod creates
-	// with a 307 pointing at redirectTargetPath: Go's http.Client
-	// follows such an answer by re-sending the original POST and
-	// body to the target, no retry policy consulted. Nothing is
-	// persisted by the redirect itself: what the probe must do is
-	// refuse the redirect — one POST, nothing sent to the target,
-	// the attempt resolved like any other unanswered create.
+	// with a 307 pointing at redirectTargetPath — which Go's
+	// http.Client follows by re-sending the original POST. Nothing is
+	// persisted by the redirect itself.
 	redirectPodCreates int
 	// redirectTargetHits counts the requests that reached the
-	// redirect target: any hit at all means some client followed
-	// the 307, which the probe's create must never.
+	// redirect target: any hit means some client followed the 307.
 	redirectTargetHits int
-	// failPodReads, when set, fails pod reads with a 500 — an
-	// apiserver too broken to resolve an ambiguous attempt.
+	// failPodReads, when set, fails pod reads with a 500.
 	failPodReads bool
 	// acceptWithoutDeleting, when set, answers pod deletes with an
 	// accepted 202 while the object stays: deletion requested is not
@@ -109,20 +93,16 @@ type fakeAPIServer struct {
 	acceptWithoutDeleting bool
 	// onDeploymentGet, when set, runs when the webhook Deployment is
 	// read — the seam the kubeconfig-swap regressions use to rewrite
-	// the kubeconfig file under a run that has already loaded it (the
-	// rollout wait in converge and the first read in verify both land
-	// here). It is set before the run starts, runs without the fake's
-	// lock, and must not touch the fake's state.
+	// the kubeconfig file under a run that has already loaded it. It
+	// runs without the fake's lock and must not touch the fake's
+	// state.
 	onDeploymentGet func()
 	// mwcForeignConditions, when set, is the matchConditions list a
-	// foreign field manager owns on the stored registration. The
-	// layer's manifest carries no matchConditions, so a real
-	// apiserver's server-side apply preserves that list across the
-	// layer's re-apply; the fake's PATCH handler re-attaches it to the
-	// registration's one webhook, which is the single SSA behavior the
-	// fake models — scoped to this one object, because only the drift
-	// regression needs a foreign field to outlive an apply. The
-	// real-cluster integration test exercises the actual semantics.
+	// foreign field manager owns on the stored registration; the
+	// fake's PATCH handler re-attaches it to the registration's one
+	// webhook, modeling the one server-side-apply behavior the drift
+	// regression needs (the real-cluster integration test exercises
+	// the actual semantics).
 	mwcForeignConditions []any
 }
 
@@ -172,9 +152,8 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
 		api.handleObject(w, r)
 	})
-	// The redirect target: a 307 from the pods endpoint points here.
-	// Reaching it at all means some client followed the redirect,
-	// which the probe's create must never.
+	// The redirect target: reaching it at all means some client
+	// followed the redirect, which the probe's create must never.
 	mux.HandleFunc(redirectTargetPath+"/", api.handleRedirectTarget)
 
 	api.server = httptest.NewServer(mux)
@@ -183,15 +162,13 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 }
 
 // redirectTargetPath is where redirectPodCreates points a followed
-// POST. It is served the way the pods endpoint would serve the create
-// — mutated, UID stamped, stored, 201 — which is what makes following
-// the redirect dangerous: a client that re-sends the create lands the
-// pod and passes the probe.
+// POST. It serves the create the way the pods endpoint would —
+// mutated, UID stamped, stored, 201 — which is what makes following
+// the redirect dangerous.
 const redirectTargetPath = "/redirected-pod-create"
 
-// handleRedirectTarget completes a create whose POST followed the 307.
-// The regression counts hits (redirectTargetHits): the probe's create
-// must never send this request.
+// handleRedirectTarget completes a create whose POST followed the 307;
+// the regression counts hits (redirectTargetHits).
 func (a *fakeAPIServer) handleRedirectTarget(w http.ResponseWriter, r *http.Request) {
 	var obj unstructured.Unstructured
 	if err := json.NewDecoder(r.Body).Decode(&obj); err != nil {
@@ -214,10 +191,9 @@ func (a *fakeAPIServer) handleRedirectTarget(w http.ResponseWriter, r *http.Requ
 }
 
 // admitPodCreate applies the two actors to one pod create: the
-// webhook's mutation (in a namespace the stored configuration
-// selects, once the configuration has loaded — mutateFromAttempt
-// models that delay, and on an object the stored objectSelector
-// selects) and the apiserver's UID stamping. The caller holds a.mu.
+// webhook's mutation (in a namespace the stored configuration selects,
+// once the configuration has loaded) and the apiserver's UID stamping.
+// The caller holds a.mu.
 func (a *fakeAPIServer) admitPodCreate(key string, obj *unstructured.Unstructured) {
 	loaded := a.mutateFromAttempt == 0 || a.podCreates >= a.mutateFromAttempt
 	if a.mutatePods && loaded && a.mwcSelectsNamespace(podNamespace(key)) && a.objectSelectsPod(obj) {
@@ -254,12 +230,10 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		// A patch stores what was applied, wholesale. The fake does
-		// not model server-side apply's field-manager merge; the one
-		// SSA behavior a regression needs — a foreign manager's field
+		// A patch stores what was applied, wholesale. The one SSA
+		// behavior a regression needs — a foreign manager's field
 		// surviving the layer's apply — is carried by
-		// mwcForeignConditions on the registration alone, and the
-		// real-cluster integration test covers the actual semantics.
+		// mwcForeignConditions on the registration alone.
 		if len(a.mwcForeignConditions) > 0 && key == mwcKey {
 			// The raw map walk, like the test tampers:
 			// unstructured's Nested* helpers hand back copies, and
@@ -273,11 +247,9 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		if a.stallPodCreates && strings.HasSuffix(key, "/pods") {
 			// A stalled apiserver: the create answers only when the
 			// caller disconnects, which the probe's deadline context
-			// forces — this is the regression for calls that must not
-			// outlive the probe's budget. The body is drained first
-			// so the server's background read can see the client go
-			// and cancel the request context; an unread body would
-			// leave the handler blocked past the test's cleanup.
+			// forces. The body is drained first so the server's
+			// background read can see the client go and cancel the
+			// request context.
 			_, _ = io.Copy(io.Discard, r.Body)
 			<-r.Context().Done()
 			return
@@ -294,17 +266,14 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.HasSuffix(key, "/pods") {
 			// The simulated admission path: the create response is
-			// the object after admission, carrying the injected UID.
-			// The apiserver evaluates the MutatingWebhookConfiguration's
-			// namespaceSelector against the pod's namespace (In on the
-			// built-in name label); admitPodCreate models its delay
-			// in loading a fresh configuration: below that attempt
-			// number, creates pass through unmutated.
+			// the object after admission, carrying the injected UID;
+			// admitPodCreate models the apiserver's delay in loading
+			// a fresh configuration.
 			a.podCreates++
 			a.admitPodCreate(key, obj)
 			if a.persistThenFailCreates > 0 {
 				// Persisted, then answered with a 502 the client
-				// cannot interpret: the create's outcome is unknown.
+				// cannot interpret: the outcome is unknown.
 				a.persistThenFailCreates--
 				a.store[key+"/"+obj.GetName()] = obj
 				http.Error(w, "injected ambiguous failure", http.StatusBadGateway)
@@ -312,8 +281,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			}
 			if a.delayedCommitCreates > 0 {
 				// Held back, then answered with the same 502: the pod
-				// commits only when its name is next read — behind the
-				// resolving read that finds the name free.
+				// commits only when its name is next read.
 				a.delayedCommitCreates--
 				a.pendingDelayedCommits[key+"/"+obj.GetName()] = obj
 				http.Error(w, "injected ambiguous failure", http.StatusBadGateway)
@@ -321,11 +289,9 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			}
 			if a.foreignSwapCreates > 0 {
 				// The ambiguous create is held back while a foreign,
-				// probe-shaped pod holds the attempted name: the read
+				// probe-shaped pod holds the attempted name; the read
 				// that would resolve the attempt observes the holder,
-				// and the create commits behind it — the shape of a
-				// holder going away between the read and a pending
-				// create's commit.
+				// and the create commits behind it.
 				a.foreignSwapCreates--
 				foreign := obj.DeepCopy()
 				labels := foreign.GetLabels()
@@ -338,19 +304,17 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if a.retryAfterCreates > 0 {
-				// The failure client-go's default retry policy replays:
-				// 5xx plus a Retry-After header. The probe's create
-				// must surface it as one wire POST.
+				// 5xx plus a Retry-After header: the failure
+				// client-go's default retry policy replays.
 				a.retryAfterCreates--
 				w.Header().Set("Retry-After", "0")
 				http.Error(w, "injected retryable failure", http.StatusBadGateway)
 				return
 			}
 			if a.redirectPodCreates > 0 {
-				// The apiserver-shaped redirect: the POST's answer
-				// points elsewhere. A client that follows it re-sends
-				// the same create body to the target — the replay the
-				// probe's create must refuse.
+				// The apiserver-shaped redirect: a client that
+				// follows it re-sends the same create body to the
+				// target.
 				a.redirectPodCreates--
 				w.Header().Set("Location", redirectTargetPath+"/"+podNamespace(key))
 				w.WriteHeader(http.StatusTemporaryRedirect)
@@ -358,7 +322,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			}
 			if a.conflictCreatesWithDecoy > 0 {
 				// The decoy: probe-shaped, down to the static app
-				// label, but carrying another attempt's token. The
+				// label, but carrying another attempt's token; the
 				// exists-check below answers the create with the
 				// conflict the held name earns.
 				a.conflictCreatesWithDecoy--
@@ -427,8 +391,8 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case strings.Contains(key, "/deployments/"):
-			// The rollout wait's and Verify's condition: a deployment
-			// the controller has fully rolled out and made available.
+			// The rollout wait's and Verify's condition: a fully
+			// rolled-out, available deployment.
 			synthesized := stored.DeepCopy()
 			_ = unstructured.SetNestedField(synthesized.Object, synthesized.GetGeneration(), "status", "observedGeneration")
 			for _, field := range []string{"updatedReplicas", "availableReplicas", "replicas"} {
@@ -478,9 +442,8 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if strings.HasSuffix(key, "/pods") {
-			// A pod-collection delete: nothing in the layer issues one
-			// anymore (the deployment template's fingerprint rolls the
-			// pods), but the handler keeps the shape honest.
+			// A pod-collection delete: nothing in the layer issues
+			// one anymore, but the handler keeps the shape honest.
 			for k := range a.store {
 				if strings.HasPrefix(k, key+"/") {
 					delete(a.store, k)
@@ -505,8 +468,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if a.acceptWithoutDeleting && strings.Contains(key, "/pods/") {
-			// The delete was accepted (202) and the object stays:
-			// whatever holds it has not let go.
+			// The delete was accepted (202) and the object stays.
 			a.podDeletes++
 			w.WriteHeader(http.StatusAccepted)
 			a.write(w, `{"kind":"Status","apiVersion":"v1","status":"Success"}`)
@@ -523,12 +485,10 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 }
 
 // mwcSelectsNamespace models the apiserver's evaluation of the stored
-// MutatingWebhookConfiguration's namespaceSelector: the built-in
+// registration's namespaceSelector: the built-in
 // kubernetes.io/metadata.name label matched with In against the
-// configured list. Reading the selector from the stored object — what
-// the layer applied — is what makes the namespace-switch regressions
-// meaningful: the fake admits by what the configuration actually says,
-// not by what the test believes it says. The caller holds a.mu.
+// configured list, read from the stored object — what the layer
+// applied. The caller holds a.mu.
 func (a *fakeAPIServer) mwcSelectsNamespace(namespace string) bool {
 	mwc, ok := a.store[mwcKey]
 	if !ok {
@@ -565,13 +525,10 @@ func (a *fakeAPIServer) mwcSelectsNamespace(namespace string) bool {
 }
 
 // objectSelectsPod models the apiserver's evaluation of the stored
-// registration's objectSelector, which runs against the created
-// object before the webhook is called: a missing or empty selector
-// matches every object (the API defaults to the empty selector), while
-// a nonempty one requires every matchLabel on the object — the shape a
-// drifted registration can use to select the probe's own pods while
-// ordinary pods pass unmutated. Only matchLabels is modeled; nothing
-// the tests plant needs expressions. The caller holds a.mu.
+// registration's objectSelector, which runs against the created object
+// before the webhook is called: a missing or empty selector matches
+// every object, a nonempty one requires every matchLabel on the
+// object. Only matchLabels is modeled. The caller holds a.mu.
 func (a *fakeAPIServer) objectSelectsPod(obj *unstructured.Unstructured) bool {
 	mwc, ok := a.store[mwcKey]
 	if !ok {
@@ -713,8 +670,7 @@ func testEnv(kubeconfig string) layers.Env {
 }
 
 // plantKubeSystem stores a kube-system namespace carrying the given
-// instance UID in the fake apiserver — the cluster identity the
-// instance binding reads (kube.ClusterInstanceID).
+// instance UID — the cluster identity the instance binding reads.
 func plantKubeSystem(t *testing.T, api *fakeAPIServer, uid string) {
 	t.Helper()
 	api.replaceStored("/api/v1/namespaces/kube-system", mustUnstructured(&corev1.Namespace{
@@ -725,8 +681,7 @@ func plantKubeSystem(t *testing.T, api *fakeAPIServer, uid string) {
 
 // rewriteKubeconfig points an existing kubeconfig file at serverURL —
 // the same file, atomically replaced: the shape of a same-name cluster
-// replacement re-exporting a different cluster's credential over the
-// state path mid-run.
+// replacement mid-run.
 func rewriteKubeconfig(t *testing.T, path, serverURL string) {
 	t.Helper()
 	content := fmt.Sprintf(`apiVersion: v1
@@ -754,12 +709,11 @@ users:
 // with a probe budget short enough for a failing test but long enough
 // for the probe's one-second retry interval to elapse once — the
 // propagation-delay regression needs two attempts. It returns the
-// number of recorded requests before the run, so the caller can look
-// at only this run's requests.
+// number of recorded requests before the run.
 func convergeLayer(t *testing.T, api *fakeAPIServer, s settings) (callsBefore int, err error) {
 	t.Helper()
 	kubeconfig := writeKubeconfig(t, api.server.URL)
-	// The production shape: one load of the kubeconfig builds the one
+	// The production shape: one kubeconfig load builds the one
 	// no-redirect client set the run uses.
 	cfg, err := kube.RESTConfig(kubeconfig)
 	if err != nil {
@@ -854,10 +808,8 @@ func TestConverge(t *testing.T) {
 }
 
 // A re-run keeps a still-valid secret: no update, no template change
-// (so no rollout), no webhook pod churn. This is the PoC bug the layer
-// exists not to have — the PoC regenerated the certificate on every
-// run, leaving the running webhook serving a key the configuration no
-// longer trusted.
+// (so no rollout), no webhook pod churn — the PoC bug the layer exists
+// not to have.
 func TestConvergeKeepsAValidSecret(t *testing.T) {
 	api := newFakeAPIServer(t)
 	s := defaultSettings()
@@ -883,9 +835,8 @@ func TestConvergeKeepsAValidSecret(t *testing.T) {
 }
 
 // An unusable secret is regenerated, and the regeneration reaches the
-// cluster only through the deployment template's fingerprint: the layer
-// never deletes the webhook's pods itself — the Deployment controller
-// rolls them onto the changed template.
+// cluster only through the deployment template's fingerprint — the
+// layer never deletes the webhook's pods itself.
 func TestConvergeRegeneratesAnUnusableSecret(t *testing.T) {
 	api := newFakeAPIServer(t)
 	s := defaultSettings()
@@ -927,12 +878,10 @@ func TestConvergeRegeneratesAnUnusableSecret(t *testing.T) {
 	}
 }
 
-// A valid replacement secret written by an interrupted run — the secret
-// was rewritten but the rollout never happened, so the pod template
-// still carries the old fingerprint while the running pod serves the
-// old material — is adopted on retry: not rewritten again, and the
-// template now carries its fingerprint, which is exactly what rolls the
-// still-serving-old-material pod in a real cluster.
+// A valid replacement secret written by an interrupted run — the
+// secret was rewritten but the rollout never happened — is adopted on
+// retry: not rewritten again, and the template now carries its
+// fingerprint, which is what rolls the still-serving-old-material pod.
 func TestConvergeAdoptsAReplacementSecret(t *testing.T) {
 	api := newFakeAPIServer(t)
 	s := defaultSettings()
@@ -1024,13 +973,11 @@ func TestConvergeSwitchesWatchedNamespaces(t *testing.T) {
 	}
 }
 
-// A registration field another field manager owns survives the
-// layer's apply — server-side apply preserves it, because the layer's
-// manifest does not carry it — so Apply must not report convergence
-// from a passing probe alone: the stored registration is read back
-// after the apply, and any drift fails the create before a probe pod
-// exists. The field is left in place (the layer never removes fields
-// it does not own), and the error names the drift and the recovery.
+// A registration field another field manager owns survives the layer's
+// apply — server-side apply preserves it, because the layer's manifest
+// does not carry it — so Apply must not report convergence from a
+// passing probe alone: the stored registration is read back after the
+// apply, and any drift fails the create before a probe pod exists.
 func TestConvergeFailsWhenTheApplyCannotConvergeTheRegistration(t *testing.T) {
 	api := newFakeAPIServer(t)
 	s := defaultSettings()
@@ -1038,11 +985,10 @@ func TestConvergeFailsWhenTheApplyCannotConvergeTheRegistration(t *testing.T) {
 		t.Fatalf("first converge: %v", err)
 	}
 	// A separately managed matchCondition, the shape a foreign field
-	// manager leaves: absent from the layer's manifest, so the apply
-	// that follows preserves it — the fake models exactly that for
-	// this object (mwcForeignConditions re-attaches the list at the
-	// apply), and the real-cluster integration test exercises the
-	// actual server-side-apply semantics.
+	// manager leaves: the fake models exactly that for this object
+	// (mwcForeignConditions re-attaches the list at the apply), and
+	// the real-cluster integration test exercises the actual
+	// server-side-apply semantics.
 	api.mu.Lock()
 	api.mwcForeignConditions = []any{map[string]any{"name": "foreign.example", "expression": "true"}}
 	api.mu.Unlock()
@@ -1073,11 +1019,9 @@ func TestConvergeFailsWhenTheApplyCannotConvergeTheRegistration(t *testing.T) {
 
 	// The drift is invisible to the probe — the demonstration that the
 	// gate is load-bearing: under the drifted registration a
-	// probe-shaped pod in the watched namespace is still mutated (the
-	// fake does not evaluate CEL, and an expression of true narrows
-	// nothing on a real apiserver either), so without the gate the
-	// create would have reported success and left the drift for Verify
-	// to find.
+	// probe-shaped pod in the watched namespace is still mutated, so
+	// without the gate the create would have reported success and left
+	// the drift for Verify to find.
 	if pod := createPodThrough(t, api, "openshift-compliance", "foreign-condition-probe-shaped"); pod.Spec.SecurityContext == nil ||
 		pod.Spec.SecurityContext.RunAsUser == nil || *pod.Spec.SecurityContext.RunAsUser != defaultRunAsUser {
 		t.Fatal("the fixture lost the false-pass shape: a probe-shaped pod under the drifted registration must still be mutated")
@@ -1088,16 +1032,10 @@ func TestConvergeFailsWhenTheApplyCannotConvergeTheRegistration(t *testing.T) {
 	api.mu.Unlock()
 }
 
-// The drift failure's recovery must be scoped to the failed cluster.
-// A prefix can carry several clusters, and the operator's ambient
-// KUBECONFIG can point at any of them: an unscoped "kubectl delete
-// mutatingwebhookconfiguration" pasted into that shell deletes a
-// healthy cluster's registration while the drifted cluster keeps its
-// foreign field. The error therefore names the failed cluster and
-// renders the delete against the kubeconfig that run used — the
-// credential of exactly that cluster, the one the drift was read
-// through — and prints no kubectl command that would follow the
-// ambient context.
+// The drift failure's recovery must be scoped to the failed cluster:
+// the operator's ambient KUBECONFIG can point at any of several
+// clusters under one prefix, and an unscoped delete pasted into that
+// shell removes a healthy cluster's registration.
 func TestConvergeDriftErrorIsScopedToTheFailedCluster(t *testing.T) {
 	// The healthy cluster the ambient KUBECONFIG points at: converged,
 	// carrying the layer's own registration.
@@ -1133,8 +1071,8 @@ func TestConvergeDriftErrorIsScopedToTheFailedCluster(t *testing.T) {
 		t.Fatal("converge succeeded over a registration another field manager had drifted, want the drift to fail it")
 	}
 	// The failed cluster is named, and the delete the error renders
-	// runs through that cluster's kubeconfig — the one kubeconfig the
-	// run resolved, never the ambient one the shell carries.
+	// runs through that cluster's kubeconfig — never the ambient one
+	// the shell carries.
 	scoped := "kubectl --kubeconfig " + shell.Quote(kubeconfig) + " delete mutatingwebhookconfiguration " + webhookConfig
 	for _, want := range []string{"on cluster " + env.ClusterName, scoped} {
 		if !strings.Contains(err.Error(), want) {
@@ -1149,11 +1087,11 @@ func TestConvergeDriftErrorIsScopedToTheFailedCluster(t *testing.T) {
 	}
 }
 
-// TestConvergeDriftErrorIsScopedToTheFailedClusterWithQuotingRequiringPath
-// re-runs the scoped-recovery regression with a kubeconfig path that
-// contains a space and an apostrophe: the error's recovery command
-// interpolates the path through POSIX shell quoting, and a shell-safe
-// fixture would not notice the quoting being removed.
+// TestConvergeDriftErrorQuotesAPathNeedingIt re-runs the
+// scoped-recovery regression with a kubeconfig path that contains a
+// space and an apostrophe: the error's recovery command interpolates
+// the path through POSIX shell quoting, and a shell-safe fixture
+// would not notice the quoting being removed.
 func TestConvergeDriftErrorQuotesAPathNeedingIt(t *testing.T) {
 	// The healthy cluster the ambient KUBECONFIG points at.
 	healthy := newFakeAPIServer(t)
@@ -1228,9 +1166,8 @@ func storedTemplateFingerprint(t *testing.T, api *fakeAPIServer) string {
 }
 
 // createPodThrough drives one probe-shaped pod create straight through
-// the fake's simulated admission path — the way the real apiserver
-// evaluates the MutatingWebhookConfiguration's namespaceSelector — and
-// returns the created object as the API answered it.
+// the fake's simulated admission path and returns the created object
+// as the API answered it.
 func createPodThrough(t *testing.T, api *fakeAPIServer, namespace, name string) *corev1.Pod {
 	t.Helper()
 	client, err := kube.NewClient(writeKubeconfig(t, api.server.URL))
@@ -1246,8 +1183,7 @@ func createPodThrough(t *testing.T, api *fakeAPIServer, namespace, name string) 
 }
 
 // A probe pod the webhook does not mutate fails the converge with the
-// cause named — the admission path is part of Apply's contract, not
-// something Verify alone discovers.
+// cause named — the admission path is part of Apply's contract.
 func TestConvergeFailsWhenTheWebhookDoesNotMutate(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1263,8 +1199,7 @@ func TestConvergeFailsWhenTheWebhookDoesNotMutate(t *testing.T) {
 // enforces: Done never closes and Err stays nil. This is the state
 // the probe's context is in at the budget boundary — the deadline
 // passed by the clock while the context's timer goroutine has not
-// landed yet — held still, so the boundary behaves deterministically
-// instead of racing.
+// landed yet — held still, so the boundary behaves deterministically.
 type laggingDeadlineCtx struct{ deadline time.Time }
 
 func (c laggingDeadlineCtx) Deadline() (time.Time, bool) { return c.deadline, true }
@@ -1275,14 +1210,10 @@ func (c laggingDeadlineCtx) Value(any) any               { return nil }
 // The budget's boundary, made deterministic: the deadline passes by
 // the clock while the context has not reported it, and the probe's
 // next create fails there — client-go's rate limiter refuses a
-// request that would wait past the deadline, as an ordinary request
-// error, not a context one. That artifact must not displace the
-// observation the probe recorded before the boundary (the live
-// flake: "admitted without a runAsUser" replaced by the rate
-// limiter's text). The first attempt lands inside the budget and
-// records the observation; the retry pause is clamped to the
-// remaining budget, so the second attempt starts exactly at the
-// deadline, where the create fails while ctx.Err() is still nil.
+// past-deadline request as an ordinary error, not a context one. That
+// artifact must not displace the observation the probe recorded
+// before the boundary (the live flake: "admitted without a runAsUser"
+// replaced by the rate limiter's text).
 func TestAwaitMutationKeepsTheObservationAtTheBudgetBoundary(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1305,10 +1236,9 @@ func TestAwaitMutationKeepsTheObservationAtTheBudgetBoundary(t *testing.T) {
 
 // The apiserver loads a fresh MutatingWebhookConfiguration on a delay
 // of its own; the probe retries the admission path within its budget
-// instead of failing on the first unmutated create. This is the race
-// seen live: the rollout was complete, the configuration applied
-// seconds earlier, and the first probe still passed through
-// unmutated.
+// instead of failing on the first unmutated create (the race seen
+// live: the rollout was complete and the first probe still passed
+// through unmutated).
 func TestConvergeRetriesUntilAdmissionIntercepts(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1326,10 +1256,9 @@ func TestConvergeRetriesUntilAdmissionIntercepts(t *testing.T) {
 }
 
 // A stalled apiserver costs the probe its budget, not the run: the
-// create attempt itself runs under the probe's deadline context, so it
-// is cancelled at the budget instead of hanging the create. The
-// cancelled create's outcome is unknown — it may still commit — so the
-// probe fails resolving it, naming the pod, within the resolve budget.
+// create attempt runs under the probe's deadline context. The
+// cancelled create's outcome is unknown, so the probe fails resolving
+// it, naming the pod, within the resolve budget.
 func TestConvergeProbeIsBoundedAgainstAStalledAPI(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1371,8 +1300,7 @@ func TestConvergeFailsWhenTheProbePodCannotBeCleanedUp(t *testing.T) {
 // A create that fails ambiguously — the apiserver persisted the pod,
 // but the client saw a proxy's 502 — must not leak the pod: the
 // attempt is resolved by the name it retained, and the persisted pod,
-// mutated, is adopted as the probe's own and cleaned up with the rest
-// of the probe. One create, one delete, nothing left.
+// mutated, is adopted as the probe's own and cleaned up.
 func TestConvergeAdoptsAPodFromAnAmbiguousCreate(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1395,10 +1323,9 @@ func TestConvergeAdoptsAPodFromAnAmbiguousCreate(t *testing.T) {
 
 // The ambiguous create may also have persisted an unmutated pod (the
 // webhook had not loaded yet): the attempt is resolved by its name,
-// the unmutated pod is deleted — only after its ownership is
-// confirmed — and only then is the next attempt made. The order of
-// the probe's calls pins that: no second create before the first
-// attempt's pod is read and gone.
+// the unmutated pod deleted — only after its ownership is confirmed —
+// and only then is the next attempt made. The order of the probe's
+// calls pins that.
 func TestConvergeResolvesAndRetriesAnAmbiguousCreate(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1449,8 +1376,7 @@ func TestConvergeResolvesAndRetriesAnAmbiguousCreate(t *testing.T) {
 
 // An ambiguous create whose attempt cannot be resolved — every read
 // that would decide it fails — fails the probe naming the pod that may
-// exist, instead of retrying under a fresh name and leaving the
-// attempt behind. One attempt, ever.
+// exist, instead of retrying under a fresh name.
 func TestConvergeFailsAnUnresolvableCreate(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1483,7 +1409,7 @@ func TestConvergeFailsAnUnresolvableCreate(t *testing.T) {
 // would resolve the attempt sees the name free, and the pod lands
 // behind it — must fail the probe naming the pod: absence does not
 // prove the create did not persist, so nothing is retried under a
-// fresh name and no PASS is returned with the leftover behind.
+// fresh name.
 func TestConvergeFailsWhenTheCreateCommitsBehindTheResolvingRead(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1516,11 +1442,8 @@ func TestConvergeFailsWhenTheCreateCommitsBehindTheResolvingRead(t *testing.T) {
 // A create answered 502 whose attempted name is held by a foreign,
 // probe-shaped pod — and whose pod commits behind the read that
 // observed the holder — must fail the probe naming the pod: a holder
-// that goes away proves nothing about a create still in flight, so
-// nothing is retried under a fresh name and no PASS is returned with
-// the leftover behind. One create, no delete: the foreign pod is
-// never touched, and the committed pod is not provably this
-// attempt's to remove.
+// that goes away proves nothing about a create still in flight. One
+// create, no delete: nothing is provably this attempt's to remove.
 func TestConvergeFailsWhenTheCreateCommitsBehindAForeignHolder(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1557,12 +1480,9 @@ func TestConvergeFailsWhenTheCreateCommitsBehindAForeignHolder(t *testing.T) {
 
 // A 502 answered with a Retry-After header is the response
 // client-go's default retry policy replays — one typed Create call
-// would be two wire POSTs under one name, and the second could
-// succeed and be cleaned up while the first is still pending,
-// committing after the deletion-confirming read. The probe's create
-// disables those retries: the failure surfaces as exactly one POST,
-// and the unresolved attempt — absence settles nothing — fails the
-// probe naming the pod.
+// would be two wire POSTs under one name. The probe's create disables
+// those retries, and the unresolved attempt fails the probe naming
+// the pod.
 func TestConvergeSendsTheProbeCreateAsOneWirePOST(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1584,11 +1504,9 @@ func TestConvergeSendsTheProbeCreateAsOneWirePOST(t *testing.T) {
 }
 
 // The probe's create is one wire POST even when the answer invites a
-// replay: a 502 with Retry-After is what client-go's default retry
-// policy re-sends, and a second POST under the same name is a second
-// create the probe did not ask for — the first can still commit
-// behind the second's outcome. The probe's POST alone disables those
-// retries; the failure is surfaced as-is.
+// replay: a second POST under the same name is a second create the
+// probe did not ask for — the first can still commit behind the
+// second's outcome.
 func TestCreateProbePodIssuesOneWirePOST(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1611,10 +1529,9 @@ func TestCreateProbePodIssuesOneWirePOST(t *testing.T) {
 
 // The probe's create refuses redirects: Go's http.Client follows a
 // 307 by re-sending the original POST and body to the Location, so
-// one create call would be two wire POSTs under one name — the second
-// can succeed and be cleaned up while the first is still pending.
-// The redirect is surfaced as the create's answer, one POST is sent,
-// and nothing reaches the target.
+// one create call would be two wire POSTs under one name. The
+// redirect is surfaced as the create's answer, one POST is sent, and
+// nothing reaches the target.
 func TestCreateProbePodDoesNotFollowARedirect(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1644,8 +1561,7 @@ func TestCreateProbePodDoesNotFollowARedirect(t *testing.T) {
 // probe's own static app label — another run's leftover under the
 // attempted name — must not adopt or delete it: ownership is the
 // per-attempt token, not the label every probe pod shares. The probe
-// retries under a fresh name and passes; the same-label pod survives
-// without receiving a delete.
+// retries under a fresh name and passes.
 func TestConvergeDoesNotTouchASameLabelPodUnderTheAttemptedName(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1712,12 +1628,10 @@ func podNameFromPath(key string) string {
 
 // resolveCreate never treats a pod it cannot prove foreign as
 // settling the attempt, and never touches it: the attempted name can
-// be held by someone else's pod — a collision, an earlier run's
-// leftover under the same probe-shaped label — whose holder can go
-// away and let a create still in flight commit after the read, or by
-// the pod this attempt did persist with its token stripped by
-// admission. Either way the attempt is unresolved: an error naming
-// the pod, no delete, no adoption.
+// be held by someone else's pod whose holder can go away and let a
+// create still in flight commit after the read, or by the pod this
+// attempt did persist with its token stripped by admission. Either
+// way: an error naming the pod, no delete, no adoption.
 func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 	api := newFakeAPIServer(t)
 	const foreignPath = "/api/v1/namespaces/openshift-compliance/pods/foreign-pod"
@@ -1733,11 +1647,9 @@ func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 		t.Errorf("resolveCreate = %v, want the pod named in the error", err)
 	}
 	// The hand-removal guidance must be conditional on ownership, not
-	// on the name: the holder is not provably foreign (its token can
-	// have been stripped by admission), so the error names the pod for
-	// inspection with the token and the label that decides ownership —
-	// advising an unconditional removal would delete a pod whose
-	// owner is unknown.
+	// on the name: the holder is not provably foreign, so the error
+	// names the pod for inspection with the token and the label that
+	// decides ownership.
 	for _, want := range []string{
 		"this-attempts-token",
 		probeAttemptLabelKey,
@@ -1750,8 +1662,7 @@ func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 	}
 
 	// The adversarial shape: a pod carrying the probe's static app
-	// label but another attempt's token — a leftover from an earlier
-	// run under a colliding name.
+	// label but another attempt's token.
 	const decoyPath = "/api/v1/namespaces/openshift-compliance/pods/same-label-pod"
 	api.replaceStored(decoyPath, mustUnstructured(&corev1.Pod{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
@@ -1765,10 +1676,9 @@ func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 		t.Fatalf("resolveCreate against the same-label pod = (%v, %v), want the attempt unresolved", pod, err)
 	}
 
-	// The admission shape: a pod this attempt could have persisted —
-	// the static label is there — stripped of the ownership token, so
-	// nothing distinguishes it from a foreign pod but a token it does
-	// not carry.
+	// The admission shape: a pod this attempt could have persisted,
+	// stripped of the ownership token, so nothing distinguishes it
+	// from a foreign pod but a token it does not carry.
 	const strippedPath = "/api/v1/namespaces/openshift-compliance/pods/token-stripped-pod"
 	api.replaceStored(strippedPath, mustUnstructured(&corev1.Pod{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
@@ -1793,9 +1703,7 @@ func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 
 // deleteProbePod deletes only the object it observed: the UID
 // precondition makes the apiserver refuse the delete when the name is
-// held by a different object, so a cleanup can never remove what it
-// did not read — the pod the probe created stays when the UID sent
-// with the delete is not its own.
+// held by a different object.
 func TestDeleteProbePodIsUIDPreconditioned(t *testing.T) {
 	api := newFakeAPIServer(t)
 	pod := createPodThrough(t, api, "openshift-compliance", "precondition-check")
@@ -1809,9 +1717,8 @@ func TestDeleteProbePodIsUIDPreconditioned(t *testing.T) {
 }
 
 // A delete the API accepts is not a deletion: with the object still
-// present afterwards — a 202 while whatever holds the pod has not let
-// go — the cleanup fails naming the leftover instead of passing. A
-// PASS that leaves a pod behind proves nothing it can be trusted on.
+// present afterwards, the cleanup fails naming the leftover instead
+// of passing.
 func TestDeleteProbePodRequiresConfirmedDeletion(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1839,10 +1746,9 @@ func fakeClientset(t *testing.T, api *fakeAPIServer) kubernetes.Interface {
 	return client.Clientset
 }
 
-// fakeNoRedirectClientset returns the layer's clientset pointed at the
-// fake apiserver — the production shape: one load of the kubeconfig
-// builds the one no-redirect client set whose typed clientset serves
-// the probe's reads, deletes, and exactly-once create.
+// fakeNoRedirectClientset returns the layer's clientset pointed at
+// the fake apiserver — the production shape, whose typed clientset
+// serves the probe's reads, deletes, and exactly-once create.
 func fakeNoRedirectClientset(t *testing.T, api *fakeAPIServer) kubernetes.Interface {
 	t.Helper()
 	cfg, err := kube.RESTConfig(writeKubeconfig(t, api.server.URL))
@@ -1856,8 +1762,7 @@ func fakeNoRedirectClientset(t *testing.T, api *fakeAPIServer) kubernetes.Interf
 	return client.Clientset
 }
 
-// assertNoPodsStored fails when any pod remains in the fake's store —
-// the no-leak assertion every probe regression ends with.
+// assertNoPodsStored fails when any pod remains in the fake's store.
 func assertNoPodsStored(t *testing.T, api *fakeAPIServer) {
 	t.Helper()
 	api.mu.Lock()
@@ -1918,8 +1823,7 @@ func TestVerify(t *testing.T) {
 	t.Run("a tampered caBundle fails with the desync named", func(t *testing.T) {
 		mwc := api.mustStored(t, mwcKey).DeepCopy()
 		// Walk the raw map: unstructured's Nested* helpers hand back
-		// copies in this apimachinery, and the tamper must reach the
-		// stored object.
+		// copies, and the tamper must reach the stored object.
 		webhook := mwc.Object["webhooks"].([]any)[0].(map[string]any)
 		clientConfig := webhook["clientConfig"].(map[string]any)
 		original := clientConfig["caBundle"]
@@ -1937,13 +1841,10 @@ func TestVerify(t *testing.T) {
 
 	t.Run("an empty namespaceSelector fails without probing", func(t *testing.T) {
 		// A removed namespaceSelector matches every namespace — the
-		// widest admission-scope drift there is: pod creates anywhere
-		// would receive the injected UID while every probe in the
-		// watched namespaces still passes. The check must fail on the
-		// registration's shape, before any probe pod is created.
-		// (The raw map walk, like the caBundle tamper:
-		// unstructured's Nested* helpers hand back copies, and the
-		// tamper must reach the stored object.)
+		// widest admission-scope drift there is — while every probe in
+		// the watched namespaces still passes; the check must fail on
+		// the registration's shape, before any probe pod is created.
+		// (Raw map walk, like the caBundle tamper.)
 		mwc := api.mustStored(t, mwcKey).DeepCopy()
 		webhook := mwc.Object["webhooks"].([]any)[0].(map[string]any)
 		original, had := webhook["namespaceSelector"]
@@ -2012,12 +1913,7 @@ func TestVerify(t *testing.T) {
 		// creates while ordinary pods in the same watched namespace
 		// pass unmutated — every probe would pass, the false PASS
 		// this gate exists to catch. The fake evaluates the stored
-		// selector, so the hazard is demonstrated below, not assumed:
-		// a probe-shaped pod is still mutated under the drifted
-		// selector while an ordinary pod in the same namespace is
-		// not. (The raw map walk, like the caBundle tamper:
-		// unstructured's Nested* helpers hand back copies, and the
-		// tamper must reach the stored object.)
+		// selector, so the hazard is demonstrated below, not assumed.
 		mwc := api.mustStored(t, mwcKey).DeepCopy()
 		webhook := mwc.Object["webhooks"].([]any)[0].(map[string]any)
 		original, had := webhook["objectSelector"]
@@ -2073,11 +1969,10 @@ func TestVerify(t *testing.T) {
 
 	t.Run("an API-defaulted empty objectSelector passes and probes", func(t *testing.T) {
 		// The API defaults a missing objectSelector to the empty
-		// selector — present but empty — which matches every object,
-		// exactly like nil. The gate accepts both forms; only a
-		// nonempty selector is drift. The fake never defaults the
-		// field (it stores what is sent), so this plants the stored
-		// form a real apiserver answers with.
+		// selector, which matches every object, exactly like nil; only
+		// a nonempty selector is drift. The fake never defaults the
+		// field, so this plants the stored form a real apiserver
+		// answers with.
 		mwc := api.mustStored(t, mwcKey).DeepCopy()
 		webhook := mwc.Object["webhooks"].([]any)[0].(map[string]any)
 		if _, had := webhook["objectSelector"]; had {
@@ -2108,9 +2003,7 @@ func TestVerify(t *testing.T) {
 		// before calling the webhook; the layer renders none, so any
 		// condition is drift — one can admit the probe's creates
 		// while refusing ordinary ones, the same false PASS an
-		// objectSelector produces. The fake does not evaluate CEL;
-		// the check must fail on the registration's shape, before
-		// any probe pod is created.
+		// objectSelector produces. The fake does not evaluate CEL.
 		mwc := api.mustStored(t, mwcKey).DeepCopy()
 		webhook := mwc.Object["webhooks"].([]any)[0].(map[string]any)
 		original, had := webhook["matchConditions"]
@@ -2208,8 +2101,7 @@ func TestVerify(t *testing.T) {
 	t.Run("an ambiguous probe create leaves nothing behind", func(t *testing.T) {
 		// The create's response is lost to a 502 while the pod was
 		// persisted: Verify still passes — the attempt is resolved by
-		// its name and the pod adopted — and no pod is left in the
-		// watched namespace afterwards.
+		// its name and the pod adopted — and no pod is left behind.
 		api.mu.Lock()
 		api.persistThenFailCreates = 1
 		api.mu.Unlock()
@@ -2223,8 +2115,7 @@ func TestVerify(t *testing.T) {
 		// The create's response is lost to a 502 while the pod commits
 		// only after the read that would resolve the attempt has seen
 		// the name free: Verify must not treat that absence as proof
-		// nothing was created — it fails naming the pod, and no fresh
-		// name is tried while the attempt is unresolved.
+		// nothing was created.
 		api.mu.Lock()
 		createsBefore := api.podCreates
 		api.delayedCommitCreates = 1
@@ -2259,10 +2150,8 @@ func TestVerify(t *testing.T) {
 		// The create's response is lost to a 502 while a foreign,
 		// probe-shaped pod holds the attempted name; the resolving
 		// read observes the holder, and the create commits behind
-		// it. Verify must not treat the held name as proof the
-		// create failed — the holder can go away and let a create
-		// still in flight land after the read: it fails naming the
-		// pod, issues no delete, and tries no fresh name.
+		// it. Verify must not treat the held name as proof the create
+		// failed.
 		api.mu.Lock()
 		createsBefore := api.podCreates
 		api.foreignSwapCreates = 1
@@ -2302,12 +2191,10 @@ func TestVerify(t *testing.T) {
 	})
 
 	t.Run("a retryable 502 costs exactly one wire POST", func(t *testing.T) {
-		// A 502 answered with Retry-After is the response
-		// client-go's default retry policy replays: one typed
-		// Create call would be two wire POSTs under one name. The
-		// probe's create disables those retries — the failure
-		// surfaces as one POST, and the unresolved attempt fails
-		// the check naming the pod.
+		// A 502 answered with Retry-After is the response client-go's
+		// default retry policy replays: one typed Create call would
+		// be two wire POSTs under one name. The probe's create
+		// disables those retries.
 		api.mu.Lock()
 		api.retryAfterCreates = 1
 		api.mu.Unlock()
@@ -2329,12 +2216,9 @@ func TestVerify(t *testing.T) {
 
 	t.Run("a redirected create is not re-sent to the target", func(t *testing.T) {
 		// A 307 with a Location is followed by Go's http client —
-		// the original POST and body re-sent to the target — under
-		// no retry policy's control: one create call would be two
-		// wire POSTs under one name. The probe's create refuses
-		// redirects: the refusal surfaces as one POST, nothing
-		// reaches the target, and the unresolved attempt fails the
-		// check naming the pod.
+		// the original POST and body re-sent to the target, under no
+		// retry policy's control. The probe's create refuses
+		// redirects: one POST, nothing reaches the target.
 		api.mu.Lock()
 		api.redirectPodCreates = 1
 		api.mu.Unlock()
@@ -2431,8 +2315,7 @@ func TestVerify(t *testing.T) {
 	t.Run("a probe failure and a cleanup failure are both reported", func(t *testing.T) {
 		// The probe fails on its own terms (the wrong UID injected)
 		// while its cleanup also fails (the delete refused): both
-		// failures surface, and the leftover pod is named — a probe
-		// error must not hide the pod it left behind.
+		// failures surface, and the leftover pod is named.
 		api.mu.Lock()
 		api.mutatePods = true // the previous subtest stopped the webhook
 		api.injectUID = 4242
@@ -2476,10 +2359,8 @@ func TestVerify(t *testing.T) {
 }
 
 // The mutating check is bound to the cluster instance its environment
-// names: a kubeconfig replaced before the check runs — the same-name
-// replacement — must fail the check before any pod is created, not
-// probe the replacement. The binding is what kindocp's verify path
-// hands the layer after the record's instance-id check passed.
+// names: a kubeconfig replaced before the check runs must fail the
+// check before any pod is created, not probe the replacement.
 func TestVerifyRefusesToProbeAReplacedCluster(t *testing.T) {
 	api := newFakeAPIServer(t)
 	s := defaultSettings()
@@ -2497,7 +2378,6 @@ func TestVerifyRefusesToProbeAReplacedCluster(t *testing.T) {
 	// The replacement lands after the embedding validated the recorded
 	// instance but before the layer loads the kubeconfig.
 	rewriteKubeconfig(t, kubeconfig, replacement.server.URL)
-
 	err := (Layer{}).Verify(context.Background(), env)
 	if err == nil {
 		t.Fatal("verify succeeded against a replaced cluster, want the instance binding to fail it")
@@ -2523,12 +2403,9 @@ func TestVerifyRefusesToProbeAReplacedCluster(t *testing.T) {
 }
 
 // Every client the check builds comes from the one kubeconfig load:
-// the file can be rewritten under the run — here between the reads and
-// the probe, on the deployment read — and the probe still talks to the
-// cluster that one load resolved. A second load (the pre-fix shape)
-// would point the probe's POST at the replacement while its reads, its
-// ambiguity resolution, and its UID-preconditioned cleanup stayed on
-// the recorded cluster.
+// the file can be rewritten under the run — here between the reads
+// and the probe — and the probe still talks to the cluster that one
+// load resolved.
 func TestVerifyKeepsEveryProbeClientOnTheOneLoadedKubeconfig(t *testing.T) {
 	api := newFakeAPIServer(t)
 	s := defaultSettings()
@@ -2564,9 +2441,8 @@ func TestVerifyKeepsEveryProbeClientOnTheOneLoadedKubeconfig(t *testing.T) {
 }
 
 // The apply path builds its probe from the same one load: the file
-// rewritten during the rollout wait — the stage of converge between
-// the applies and the probe — does not re-point the probe's POST at
-// the replacement.
+// rewritten during the rollout wait does not re-point the probe's POST
+// at the replacement.
 func TestConvergeKeepsTheProbeOnTheOneLoadedKubeconfig(t *testing.T) {
 	api := newFakeAPIServer(t)
 	s := defaultSettings()
@@ -2602,8 +2478,7 @@ func TestConvergeKeepsTheProbeOnTheOneLoadedKubeconfig(t *testing.T) {
 }
 
 // storedSecretData returns the secret's data as PEM bytes: the fake
-// stores the wire representation, where the data values are base64 of
-// what the typed client sent.
+// stores the wire representation, where the data values are base64.
 func storedSecretData(t *testing.T, api *fakeAPIServer) map[string][]byte {
 	t.Helper()
 	secret := api.mustStored(t, secretKey)
@@ -2707,9 +2582,6 @@ func nestedValue(t *testing.T, obj map[string]any, fields ...string) any {
 // TestApplyRefusesWithoutImageServices: the layer builds and loads a
 // local image, so an embedding that binds neither service is refused
 // before anything else runs — no kubeconfig load, no cluster call.
-// The build service is the provider capability the image build moved
-// behind (no layer invokes a container-runtime CLI directly); the
-// load service is the older one. Each is refused on its own.
 func TestApplyRefusesWithoutImageServices(t *testing.T) {
 	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
 	noopBuild := func(context.Context, string, string) error { return nil }

@@ -26,16 +26,14 @@ import (
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
-// Shared fixtures for the source-checker tests and the run-level
-// tests: canned upstream responses, network-free, served through the
-// fake transport under the checkers' production host allowlists. The
-// platform-objects and CRD content comes from the repository's own
-// recorded fixtures and module cache, so the canned bytes are the real
-// pinned bytes and the checks classify against the real committed
-// assets. The registry-facing fixtures are digest-self-consistent by
-// construction: every manifest and blob body hashes to the digest it
-// is addressed by, exactly what the checker verifies of the real
-// registry — so the canned flows exercise the verification instead of
+// Shared fixtures for the source-checker tests: canned upstream
+// responses, network-free, served through the fake transport under the
+// checkers' production host allowlists. The platform-objects and CRD
+// content comes from the repository's own recorded fixtures and module
+// cache, so the checks classify against the real pinned bytes. The
+// registry-facing fixtures are digest-self-consistent by construction:
+// every manifest and blob body hashes to the digest it is addressed
+// by, so the canned flows exercise the verification instead of
 // tripping it.
 var (
 	// testOlderPayloadHex stands in for the older node's payload in
@@ -271,8 +269,7 @@ func cincinnatiQueues(apiCommit string) map[string][]fakeResponse {
 // moduleCRDFiles serves every consumed CRD manifest's real pinned
 // bytes (from the module cache — the same source the pin file's
 // digests were generated from) at the given commit, keyed by the
-// exact fetch URL the comparison uses. A mutation function lets a test
-// flip specific manifests' content.
+// exact fetch URL the comparison uses.
 func moduleCRDFiles(t *testing.T, commit string, mutate func(src openshiftapicrds.CRDSource, body []byte) []byte) map[string]fakeResponse {
 	t.Helper()
 	dir := moduleCacheDir(t)
@@ -311,11 +308,9 @@ func moduleCacheDir(t *testing.T) string {
 }
 
 // platformUpstreamFiles serves the repository's recorded upstream
-// fixtures (tools/regenerate/testdata — the pinned commits' real
-// bytes) at the pinned commits and at HEAD, keyed by exact URL. A
-// mutation function sees every served file with its path and whether
-// it is the HEAD copy, so a test can flip exactly one side of one
-// file.
+// fixtures (the pinned commits' real bytes) at the pinned commits and
+// at HEAD, keyed by exact URL. A mutation function sees every served
+// file with its path and whether it is the HEAD copy.
 func platformUpstreamFiles(t *testing.T, mutate func(path string, atHead bool, body []byte) []byte) map[string]fakeResponse {
 	t.Helper()
 	fixture := func(name string) []byte {
@@ -440,9 +435,8 @@ func kindNotes(images ...string) string {
 
 // kindFiles serves the kind checker's sources: the given notes as the
 // library release's payload, and the given release-listing pages (a
-// single partial page is the common shape; a full page must be
-// followed by the next page's files, exactly as the walk requests
-// them — the API serves an empty page past the listing's end).
+// full page must be followed by the next page's files, exactly as
+// the walk requests them).
 func kindFiles(notes, library string, pages ...[]githubRelease) map[string]fakeResponse {
 	files := map[string]fakeResponse{
 		kindReleasesAPI + "/tags/" + library: {status: 200, body: githubReleaseJSON(library, notes)},
@@ -454,11 +448,10 @@ func kindFiles(notes, library string, pages ...[]githubRelease) map[string]fakeR
 }
 
 // kindCurrentListing is the canned release listing behind the kind
-// current path: the pinned release is the newest stable one; a draft
-// and a prerelease above it must be filtered by their flags; and an
-// older patch published after the pin (the listing orders by creation
-// date) must not read as newer. Every decoy is derived from the pin,
-// so the proof survives a pin bump.
+// current path: the pin is the newest stable release, with a draft
+// and a prerelease above it filtered by their flags and an older late
+// published patch not reading as newer — every decoy derived from the
+// pin, so the proof survives a pin bump.
 func kindCurrentListing(pin string) []githubRelease {
 	v, ok := releaseTagVersion(pin)
 	if !ok {
@@ -473,12 +466,11 @@ func kindCurrentListing(pin string) []githubRelease {
 	}
 }
 
-// kindCurrentNotes lists the real pinned node image (read from
-// config.DefaultKindNodeImage, its enforcing location) twice — the
-// default-image line and a list bullet, the two places the real notes
-// name an image — alongside a fabricated other-version image, so the
-// parser must find the pinned line among others and agree with its
-// second mention.
+// kindCurrentNotes lists the real pinned node image (read from its
+// enforcing location) twice — the two places the real notes name an
+// image — alongside a fabricated other-version image, so the parser
+// must find the pinned line among others and agree with its second
+// mention.
 func kindCurrentNotes() string {
 	decoy := "kindest/node:v0.0.1-decoy@sha256:" + strings.Repeat("a", 64)
 	return kindNotes(config.DefaultKindNodeImage, decoy, config.DefaultKindNodeImage)
@@ -554,13 +546,9 @@ func pinnedConfigmapRegistry(t *testing.T) (name, tag, digest string) {
 
 // recordedConfigmapRegistryManifest reads the manifest quay.io serves
 // for the pinned configmap registry image's tag — recorded from the
-// live registry as testdata/configmap-registry-manifest.json (1.6 KB;
-// re-record together with a pin bump). The unit suite does not embed
-// the OLM release's manifest assets — the olm package's own doctrine,
-// and crds.yaml alone is 1.2 MB — but this one small recorded object
-// is what makes the registry digest read's current path classifiable:
-// its bytes hash to the pinned digest, which the loader asserts, so
-// the fixture and the pin cannot silently drift apart.
+// live registry as testdata/configmap-registry-manifest.json
+// (re-record together with a pin bump). Its bytes hash to the pinned
+// digest, which the loader asserts.
 func recordedConfigmapRegistryManifest(t *testing.T) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "configmap-registry-manifest.json"))
@@ -589,13 +577,9 @@ func olmCurrentListing() []githubRelease {
 
 // olmCurrentFiles serves every source the OLM check consults, with
 // every pin-side value read from the enforcing constants: the two
-// release assets (synthetic bodies — the current path compares them
-// against a caller-built digest table), the release listing naming
-// the pinned version as the newest stable release, the release's
-// go.mod naming the operator-registry version the pinned image
-// carries, and the recorded quay.io manifest for the pinned tag. A
-// mutation function sees every served file's URL, so a test can flip
-// exactly one source.
+// release assets (synthetic bodies), the release listing, the
+// release's go.mod, and the recorded quay.io manifest. A mutation
+// function sees every served file's URL.
 func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fakeResponse) map[string]fakeResponse {
 	t.Helper()
 	files := map[string]fakeResponse{}
@@ -622,20 +606,10 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 
 // cannedSourcesTransport serves canned sources under which every
 // landed check completes a real comparison against the real pins:
-// openshift/api, platform-objects, kind, charts, and crane classify
-// current (the tracked channel's newest payload ships the pinned
-// module's commit; the platform-objects upstreams serve the recorded
-// fixture bytes at both refs; the kind release's notes list the
-// pinned node image at its pinned digest, and the listing's newest
-// stable release is the pin; the chart index carries the pinned
-// versions at their recorded digests as the newest entries; the
-// go-containerregistry listing's newest stable release is the crane
-// pin). OLM and the Quay :master pins classify drifted: their canned
-// bodies are synthetic and cannot hash to the production reviewed
-// digests (the unit suites do not embed the real release assets or
-// registry manifests; the current paths are covered per-checker
-// against caller-built tables) — so the run-level tests also pin the
-// contract that a drifted entry still completes the report, exit 0.
+// five checkers classify current; OLM and the Quay :master pins
+// classify drifted (synthetic bodies cannot hash to the production
+// reviewed digests), pinning the contract that a drifted entry still
+// completes the report, exit 0.
 func cannedSourcesTransport(t *testing.T) *fakeTransport {
 	return &fakeTransport{
 		queues: cincinnatiQueues(openshiftapicrds.ModuleCommit),
@@ -670,9 +644,7 @@ const chartsFixtureAppVersion = "9.9.9-fixture"
 // chartIndexYAML renders one synthetic Helm repository index over the
 // given charts' entry lists, with every scalar quoted so arbitrary
 // test values cannot re-shape the document, and one unrelated chart
-// alongside the pinned ones so the entry lookup must find its charts
-// among others. Chart order is the map's sorted key order,
-// deterministic whatever the iteration order is.
+// alongside the pinned ones.
 func chartIndexYAML(charts map[string][]chartIndexEntry) string {
 	var b strings.Builder
 	b.WriteString("apiVersion: v1\nentries:\n")
@@ -713,12 +685,10 @@ func olderChartVersion(pinned string) string {
 
 // chartsCurrentEntries builds the two pinned charts' entry lists from
 // the enforcing constants: the pinned version carrying its recorded
-// digest, a pre-release-shaped version above the pin that the newest
-// determination must skip (it is listed first, like the real
-// date-descended index, proving the determination never trusts index
-// order), and an older published version below the pin. Every value
-// is derived from the chartpins constants, so the fixture classifies
-// current against the real pins and a pin bump re-derives it.
+// digest, a pre-release above the pin the newest determination must
+// skip (listed first, like the real date-descended index), and an
+// older version below the pin — every value derived from the
+// chartpins constants, so a pin bump re-derives the fixture.
 func chartsCurrentEntries() map[string][]chartIndexEntry {
 	entry := func(version, digest string) chartIndexEntry {
 		return chartIndexEntry{version: version, digest: digest, appVersion: chartsFixtureAppVersion}
@@ -781,7 +751,7 @@ var testQuayManifests = []string{
 // testQuayPins builds one caller-built pin per synthetic manifest,
 // each pin's digest the real sha256 of its manifest — the current
 // path classifies against synthetic bytes without embedding any live
-// registry manifest, the OLM checker's caller-table doctrine.
+// registry manifest.
 func testQuayPins() []compliance.ImagePin {
 	pins := make([]compliance.ImagePin, len(testQuayManifests))
 	for i, body := range testQuayManifests {
@@ -833,8 +803,7 @@ func quayPinsFiles(t *testing.T, pins []compliance.ImagePin, bodies []string, mu
 // quayPinsCannedFiles serves the production pins' manifest URLs with
 // synthetic manifest bodies: like the OLM release assets, the
 // synthetic bytes cannot hash to the production pins' digests, so the
-// run-level canned report carries the Quay entry as drifted (the
-// current path is covered per-checker against caller-built pins).
+// run-level canned report carries the Quay entry as drifted.
 func quayPinsCannedFiles(t *testing.T) map[string]fakeResponse {
 	t.Helper()
 	files := map[string]fakeResponse{}
@@ -845,11 +814,9 @@ func quayPinsCannedFiles(t *testing.T) map[string]fakeResponse {
 }
 
 // craneCurrentListing is the crane canned release listing, derived
-// from the crane pin: the pinned release is the newest stable one; a
-// draft and a prerelease above it must be filtered by their flags; a
-// stable tag above it that is not a plain vX.Y.Z must be skipped by
-// the tag discipline; and an older patch published after the pin (the
-// listing orders by creation date) must not read as newer.
+// from the crane pin: the pin is the newest stable release, with a
+// draft, a prerelease, and a stable non-plain tag above it excluded
+// by their own disciplines.
 func craneCurrentListing() []githubRelease {
 	pin := compliance.CraneVersion
 	v, ok := releaseTagVersion(pin)

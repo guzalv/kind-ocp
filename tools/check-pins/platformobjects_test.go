@@ -51,9 +51,7 @@ func TestCheckPlatformObjectsCurrent(t *testing.T) {
 // the pinned commits' upstream bytes differing from the committed
 // assets' managed content is drift — make regenerate would rewrite the
 // asset. Both refs serve the same mutated bytes, so only the integrity
-// comparison can fire (the mutation probe for this checker: flipping
-// the upstream content flips the classification from current to
-// drifted).
+// comparison can fire.
 func TestCheckPlatformObjectsIntegrityDrift(t *testing.T) {
 	tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
 		if path == platformobjects.UpstreamDefaultConfigPath &&
@@ -88,8 +86,7 @@ func TestCheckPlatformObjectsIntegrityDrift(t *testing.T) {
 // TestCheckPlatformObjectsStalenessDrift pins the staleness direction:
 // upstream HEAD's managed content differing from the pinned commits'
 // is drift — a pin bump would pick it up. Only the HEAD copy is
-// mutated, so only the staleness comparison can fire (the mutation
-// probe for the other direction).
+// mutated, so only the staleness comparison can fire.
 func TestCheckPlatformObjectsStalenessDrift(t *testing.T) {
 	tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
 		if atHead && path == platformobjects.UpstreamDefaultConfigPath &&
@@ -195,14 +192,11 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 		}
 	})
 	t.Run("integrity: the last document's terminal newline is content, not a broken stream", func(t *testing.T) {
-		// The boundary the assembly rule draws: only the FIRST
-		// document's lost terminal newline breaks the stream (the
-		// separator merges into its last line and the pair reports
-		// unknown); the LAST document's newline is genuine content —
-		// the pair still assembles, so a difference in it is drift,
-		// and the drift claims are true: regeneration would rewrite
-		// the asset without the newline, and a pin bump would pick
-		// the changed bytes up.
+		// Only the FIRST document's lost terminal newline breaks the
+		// stream (the separator merges into its last line and the
+		// pair reports unknown); the LAST document's newline is
+		// genuine content — the pair still assembles, so a
+		// difference in it is drift.
 		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
 			if strings.HasSuffix(path, "scc-privileged.yaml") {
 				return bytes.TrimSuffix(body, []byte("\n"))
@@ -254,8 +248,7 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 // against the real committed asset and the recorded fixture bytes:
 // the comparison is the writer's own validated assembly, whole-file,
 // so a document prepended to the managed stream is drift — the suffix
-// the old comparison read still matched — and the unchanged stream is
-// not.
+// the old comparison read still matched.
 func TestSCCsIntegrityComparesTheWholeStream(t *testing.T) {
 	pinned := pinnedSCCFixtures(t)
 	pinnedAsset, err := platformobjects.AssembleSCCsAsset(pinned["restricted-v2"], pinned["privileged"])
@@ -308,11 +301,10 @@ func TestCheckPlatformObjectsUnknownOnOutage(t *testing.T) {
 // TestCheckPlatformObjectsUnknownOnRejectedBodies pins the
 // rejected-input rule end to end: a 200 body that is not the bounded
 // YAML the reader accepts, or not the manifest it claims to be, is an
-// unknown result naming the refusal — never drift (an unparseable or
-// misshapen payload is not a completed comparison), and never a failed
+// unknown result naming the refusal — never drift, never a failed
 // run. The wrong-name SCC body is valid YAML and a real
 // SecurityContextConstraints — only the identity gate catches it,
-// which is exactly why the gate runs before the byte comparison.
+// which is why the gate runs before the byte comparison.
 func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 	t.Run("an oversized defaultconfig", func(t *testing.T) {
 		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
@@ -334,12 +326,9 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 		}
 	})
 	t.Run("an over-broad mapping at the size cap", func(t *testing.T) {
-		// The availability shape, built to fail safely even unguarded:
-		// an over-broad mapping of DISTINCT keys (an identical-key
-		// body handed to an unguarded map decode would retain one
-		// diagnostic per key pair and exhaust memory before any
-		// assertion could fail), refused at the breadth bound — never
-		// handed to the map decode whose duplicate check is quadratic.
+		// An over-broad mapping of DISTINCT keys, refused at the
+		// breadth bound — never handed to the map decode whose
+		// duplicate check is quadratic.
 		bomb := &bytes.Buffer{}
 		for i := 0; i < 1030; i++ {
 			fmt.Fprintf(bomb, "k%d: 1\n", i)
@@ -402,13 +391,12 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 		}
 	})
 	t.Run("the pinned restricted-v2 manifest missing its terminal newline", func(t *testing.T) {
-		// The review round's probe: the manifest alone passes the
-		// identity gate, but the writer's assembly merges the
-		// document separator into its last line and produces one
-		// document instead of two — regeneration refuses it. The
-		// checker must classify unknown, never drift: reporting
-		// "make regenerate would rewrite it" here would claim
-		// regeneration does something it would refuse to do.
+		// The manifest alone passes the identity gate, but the
+		// writer's assembly merges the document separator into its
+		// last line and produces one document instead of two —
+		// regeneration refuses it. Reporting "make regenerate would
+		// rewrite it" here would claim regeneration does something it
+		// would refuse to do.
 		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
 			if strings.HasSuffix(path, "scc-restricted-v2.yaml") {
 				return bytes.TrimSuffix(body, []byte("\n"))
@@ -437,9 +425,9 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 		// through the same validated assembly, so a HEAD pair that
 		// does not assemble is unknown too — never "a pin bump would
 		// pick it up", which a bump would refuse to do. The first
-		// document's terminal newline is what breaks the assembly
-		// (the separator merges into its last line); the last
-		// document's is only content, and stays ordinary drift.
+		// document's terminal newline is what breaks the assembly;
+		// the last document's is only content, and stays ordinary
+		// drift.
 		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
 			if atHead && strings.HasSuffix(path, "scc-restricted-v2.yaml") {
 				return bytes.TrimSuffix(body, []byte("\n"))

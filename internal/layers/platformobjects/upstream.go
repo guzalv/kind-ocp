@@ -13,81 +13,45 @@ import (
 	"github.com/guzalv/kind-ocp/internal/kube"
 )
 
-// Bounds on one upstream YAML document this package reads. The read is
-// shared by tools/regenerate (fetched at the pinned commits) and
-// tools/check-pins (also fetched at upstream HEAD, whatever a 200
-// response there carries), so the bounds live with it. The managed
-// files are small rendered configurations — the largest recorded today
-// is the 7 KB kube-apiserver defaultconfig (254 parse nodes, 8 levels
-// deep, at most 46 keys in one mapping) — and every bound below keeps
-// at least an order of magnitude of headroom over those measurements
-// while making the parse-and-decode work a function of the bounds, not
-// of what an endpoint serves:
-//
-//   - the size cap bounds the parse itself (linear time, and
-//     gopkg.in/yaml.v3 refuses nesting past 10,000 levels on its own,
-//     which the cap keeps comfortably stack-safe);
-//   - the tree walk below bounds what the map decode may be asked to
-//     do: gopkg.in/yaml.v3 checks duplicate mapping keys pairwise when
-//     decoding into a map — quadratic in the mapping's breadth, with
-//     one retained diagnostic per matching pair — and expands anchor
-//     aliases by multiplication, so the walk refuses duplicates,
-//     aliases, non-scalar keys, and over-broad or over-deep shapes
-//     before the decode runs. A body of repeated keys under these
-//     bounds costs at most ~500k string comparisons at the decode;
-//     without them, a 40 KB body of repeated keys already costs
-//     billions (measured: 3.6 s and ~32M retained diagnostics), and
-//     the 16 MiB HTTP cap alone never stops it.
-//
-// A document a bound refuses is an error like any other unreadable
-// input: regenerate refuses it, and check-pins classifies it unknown —
-// never drift, and never a failed run. The bounds also make the decode
-// cheap enough (single-digit milliseconds at the caps) that
-// interrupting it from the run context is unnecessary.
+// Bounds on one upstream YAML document this package reads, shared by
+// tools/regenerate and tools/check-pins. The bounds make the parse and
+// decode a function of the bounds, not of what an endpoint serves:
+// the size cap bounds the parse, and the tree walk below refuses
+// duplicates, aliases, non-scalar keys, and over-broad or over-deep
+// shapes before the decode runs — gopkg.in/yaml.v3 checks duplicate
+// mapping keys pairwise (quadratic in breadth, one retained
+// diagnostic per pair) and expands aliases by multiplication, so a
+// small body of repeated keys already costs billions without them. A
+// refused document is an error like any unreadable input: regenerate
+// refuses it, and check-pins classifies unknown.
 const (
 	// maxUpstreamYAMLBytes caps one upstream YAML document before it
-	// is parsed. 256 KiB is ~37× the largest managed file today.
+	// is parsed.
 	maxUpstreamYAMLBytes = 256 << 10
 
-	// maxUpstreamYAMLDepth caps document nesting. Real depth is at
-	// most 8 today.
+	// maxUpstreamYAMLDepth caps document nesting.
 	maxUpstreamYAMLDepth = 64
 
-	// maxUpstreamYAMLKeys caps one mapping's key count. The largest
-	// real mapping carries 46 keys today.
+	// maxUpstreamYAMLKeys caps one mapping's key count.
 	maxUpstreamYAMLKeys = 1024
 
-	// maxUpstreamYAMLNodes caps the whole document tree. The largest
-	// real document parses to 254 nodes today.
+	// maxUpstreamYAMLNodes caps the whole document tree.
 	maxUpstreamYAMLNodes = 8192
 )
 
 // UpstreamArguments reads one managed argument field
 // (apiServerArguments, extendedArguments) from an operator's rendered
 // default configuration and returns it as the map of argument name to
-// its values that the platform-objects ConfigMap blobs embed.
-//
-// The values are coerced to the strings the real types use — "true" for
-// booleans, decimals for numbers — and anything else (a null, a nested
-// object) is refused: it is not the shape the ConfigMap carries, and
-// guessing a rendering for it would silently change what the layer
-// applies.
-//
-// The function lives here, next to the pins it interprets, because two
-// tools need the exact same reading of an upstream defaultconfig:
-// tools/regenerate splices the field's value into the committed asset,
-// and tools/check-pins compares the committed value against the
-// upstream one. One implementation, so the two can never disagree about
-// what the upstream content is — a checker with its own coercion would
-// report false drift (or miss real drift) the moment the two readings
-// diverged.
-//
-// The document is read through parseBoundedYAML, so the bounds above
-// apply to both consumers.
-//
+// its values that the platform-objects ConfigMap blobs embed. The
+// values are coerced to the strings the real types use — "true" for
+// booleans, decimals for numbers — and anything else is refused: it is
+// not the shape the ConfigMap carries, and guessing a rendering for it
+// would silently change what the layer applies. The function lives
+// here because tools/regenerate and tools/check-pins need the exact
+// same reading — a checker with its own coercion would report false
+// drift (or miss real drift) the moment the two readings diverged.
 // repo, commit, and sourcePath name the provenance in error messages
-// only; callers pass their own addressing (regenerate the pinned commit,
-// check-pins also the HEAD fetch).
+// only.
 func UpstreamArguments(config []byte, repo, commit, sourcePath, field string) (map[string][]string, error) {
 	root, err := parseBoundedYAML(config)
 	if err != nil {
@@ -145,15 +109,13 @@ func coerceArgumentValue(v any) (string, error) {
 
 // parseBoundedYAML reads one YAML document under the bounds documented
 // on the constants above and returns the document's root node, its map
-// decode left to the caller. The parse happens in two stages on
-// purpose: decoding straight into a map (yaml.Unmarshal with a map
-// target) runs gopkg.in/yaml.v3's pairwise duplicate-key check and its
-// alias expansion inside the decode, where nothing bounds them, while
-// decoding into a yaml.Node builds only the tree — which the walk then
-// checks against the shape bounds before any map decode runs. Exactly
-// one non-null document is accepted: a second document that carries
-// content is refused, and null trailing documents (a stream ending in
-// a bare separator) are tolerated, the same convention manifest
+// decode left to the caller. The parse is two-stage on purpose:
+// decoding straight into a map runs yaml.v3's pairwise duplicate-key
+// check and alias expansion inside the decode, where nothing bounds
+// them, while decoding into a yaml.Node builds only the tree — which
+// the walk then bounds before any map decode runs. Exactly one
+// non-null document is accepted; null trailing documents (a stream
+// ending in a bare separator) are tolerated, the convention manifest
 // decoding uses.
 func parseBoundedYAML(doc []byte) (*yaml.Node, error) {
 	if len(doc) > maxUpstreamYAMLBytes {
@@ -203,13 +165,10 @@ func isNullDocument(n *yaml.Node) bool {
 // maxUpstreamYAMLDepth, a mapping broader than maxUpstreamYAMLKeys, a
 // tree larger than maxUpstreamYAMLNodes, anchor aliases (which decode
 // by expansion), non-scalar mapping keys, and duplicate keys (which
-// gopkg.in/yaml.v3 checks pairwise during a map decode, retaining one
+// yaml.v3 checks pairwise during a map decode, retaining one
 // diagnostic per matching pair). Once the walk accepts a tree, the
-// decode that follows does bounded work: at most
-// maxUpstreamYAMLNodes decodes, and at most maxUpstreamYAMLKeys squared
-// string comparisons per mapping. The walk recurses at most
-// maxUpstreamYAMLDepth levels — it refuses deeper before descending —
-// so its own recursion is bounded too.
+// decode that follows does bounded work, and the walk's own recursion
+// is bounded too.
 func boundYAMLTree(n *yaml.Node, depth int, nodes *int) error {
 	*nodes++
 	if *nodes > maxUpstreamYAMLNodes {
@@ -258,15 +217,12 @@ func valueExcerpt(s string) string {
 // ValidateSCCManifest validates one fetched SCC manifest the way the
 // writer does: exactly one YAML document, a
 // security.openshift.io/v1 SecurityContextConstraints carrying the
-// expected name, and every top-level field the pinned CRD marks
-// required (the same set the layer's Verify reads live, so an upstream
-// manifest that drops one fails here instead of in every later create
-// run). tools/regenerate refuses a manifest that fails this check, so
-// tools/check-pins validates every fetched copy with it before
-// comparing bytes: an upstream body that is not the manifest it claims
-// to be is an unknown result, never drift, and never a claim that
-// regeneration would rewrite the committed asset — regeneration would
-// refuse it instead. The read is bounded like UpstreamArguments'.
+// expected name and every CRD-required field (the same set the
+// layer's Verify reads live, so an upstream manifest that drops one
+// fails here instead of in every later create run). tools/check-pins
+// validates every fetched copy with it before comparing bytes: an
+// upstream body that is not the manifest it claims to be is unknown,
+// never drift.
 func ValidateSCCManifest(manifest []byte, wantName string) error {
 	root, err := parseBoundedYAML(manifest)
 	if err != nil {
@@ -341,11 +297,8 @@ func nodeKindName(k yaml.Kind) string {
 // sccsAsset renders the full sccs.yaml content from the two pinned SCC
 // manifests: the hand-authored header, then restricted-v2 and
 // privileged verbatim, in that fixed order, separated by one document
-// separator. It is the rendering half of AssembleSCCsAsset and stays
-// private to it: both consumers of the layout (tools/regenerate, which
-// writes the asset, and tools/check-pins, which compares the committed
-// asset against it) go through the validated assembly, so nothing can
-// compute an unvalidated product the writer would refuse to write.
+// separator. Private to AssembleSCCsAsset, so both consumers of the
+// layout go through the validated assembly.
 func sccsAsset(restricted, privileged []byte) []byte {
 	return []byte(sccsHeader() + string(restricted) + "---\n" + string(privileged))
 }
@@ -377,18 +330,12 @@ func sccsHeader() string {
 
 // AssembleSCCsAsset builds the sccs.yaml content from the two pinned
 // SCC manifests exactly the way tools/regenerate writes it: each
-// manifest validated (ValidateSCCManifest), assembled through
-// sccsAsset, and the assembled stream validated in full. It is the
-// writer's own procedure, shared with tools/check-pins, so the weekly
-// checker computes the same product — and refuses the same inputs —
-// as regeneration itself. Without the stream-level validation a
-// manifest that passes the per-manifest gate alone can still break
-// the assembled asset (a lost terminal newline merges the document
-// separator into the manifest's last line and produces one
-// SecurityContextConstraints instead of two), and a checker comparing
-// only raw assembly bytes would then report drift for content
-// regeneration refuses to write. Going through this one procedure is
-// what makes the checker's claims about regeneration true.
+// manifest validated, assembled, and the assembled stream validated in
+// full — a manifest that passes the per-manifest gate alone can still
+// break the assembled asset (a lost terminal newline merges the
+// document separator into the last line and produces one SCC instead
+// of two), and a checker comparing only raw bytes would then report
+// drift for content regeneration refuses to write.
 func AssembleSCCsAsset(restricted, privileged []byte) ([]byte, error) {
 	if err := ValidateSCCManifest(restricted, "restricted-v2"); err != nil {
 		return nil, fmt.Errorf("the restricted-v2 SCC manifest: %w", err)
@@ -404,12 +351,9 @@ func AssembleSCCsAsset(restricted, privileged []byte) ([]byte, error) {
 }
 
 // validateSCCStream checks the assembled sccs.yaml content — the bytes
-// that would be committed, not just the fetched inputs: exactly the two
-// expected SecurityContextConstraints, in order, each carrying every
-// top-level field the pinned CRD marks required (the same set the
-// layer's Verify reads live, so an upstream manifest that drops one —
-// nullable or not — fails here, at regeneration time, instead of in
-// every later create run).
+// that would be committed, not just the fetched inputs: exactly the
+// two expected SecurityContextConstraints, in order, each carrying
+// every CRD-required field.
 func validateSCCStream(content []byte) error {
 	objs, err := kube.DecodeManifests(bytes.NewReader(content))
 	if err != nil {

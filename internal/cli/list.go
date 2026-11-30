@@ -28,8 +28,7 @@ func newListCmd(vals *flagValues, build clientBuilder) *cobra.Command {
 			}
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 3, ' ', 0)
 			render := func(format string, args ...any) {
-				// Rendering errors on a broken pipe are not actionable; the
-				// exit code is the failure signal.
+				// Rendering errors on a broken pipe are not actionable.
 				_, _ = fmt.Fprintf(w, format+"\n", args...)
 			}
 			render("NAME\tCONTEXT\tSTATE\tRECORD\tPROFILE\tLAYERS")

@@ -22,14 +22,12 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
-// newFakeDiscovery builds a discovery client serving the given resource
-// lists.
 func newFakeDiscovery(resources []*metav1.APIResourceList) *fakediscovery.FakeDiscovery {
 	return &fakediscovery.FakeDiscovery{Fake: &k8stesting.Fake{Resources: resources}}
 }
 
-// crdObject builds an unstructured CRD carrying an Established condition
-// of the given status (none when empty).
+// crdObject builds a CRD carrying an Established condition of the given
+// status (none when empty).
 func crdObject(name, established string) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "apiextensions.k8s.io/v1",
@@ -57,7 +55,6 @@ func (r *fakeResource) Get(ctx context.Context, name string, _ metav1.GetOptions
 	return r.get(ctx, name)
 }
 
-// fakeDynamic routes every GVR to one fake resource.
 type fakeDynamic struct {
 	dynamic.Interface
 	resource dynamic.NamespaceableResourceInterface
@@ -145,7 +142,6 @@ func TestWaitForCRDsEstablished(t *testing.T) {
 			return crdObject(name, status), nil
 		}}}
 		go func() {
-			// The CRD flips to Established shortly after the first poll.
 			time.Sleep(1500 * time.Millisecond)
 			established.Store(true)
 		}()
@@ -169,17 +165,14 @@ func TestWaitForCRDsEstablished(t *testing.T) {
 	})
 }
 
-// TestWaitForUIDGone pins the deletion-confirmation primitive directly
-// (the nodeport regressions exercise it only through the check's
-// cleanup): the two proofs of absence, the timeout's last observation,
-// the retry of read errors, the immediate first read, and the two ways
-// the wait refuses to be fooled — a cancelled caller context and an
-// answer that arrives after the wait was over.
+// TestWaitForUIDGone pins the deletion-confirmation primitive directly:
+// the two proofs of absence, the timeout's last observation, read-error
+// retry, and the two ways the wait refuses to be fooled — a cancelled
+// caller context and a post-deadline answer.
 func TestWaitForUIDGone(t *testing.T) {
 	const deletedUID = types.UID("uid-deleted")
-	// goneObject is the object the caller deleted, optionally with the
-	// deletion timestamp a finalizer-holding object serves past its
-	// accepted delete.
+	// goneObject is the deleted object, optionally with the deletion
+	// timestamp a finalizer-holding object serves past its delete.
 	goneObject := func(uid types.UID, deleting bool) *corev1.Namespace {
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gone-check", UID: uid}}
 		if deleting {
@@ -254,9 +247,8 @@ func TestWaitForUIDGone(t *testing.T) {
 	})
 
 	t.Run("an answer racing past the deadline is not accepted", func(t *testing.T) {
-		// The read lands after the wait was over — a response that
-		// raced cancellation. The success it reports must be rejected,
-		// which is pollCondition's guard, not a second loop's.
+		// The read lands after the wait was over; the success it
+		// reports must be rejected.
 		late := func(ctx context.Context) (metav1.Object, error) {
 			time.Sleep(200 * time.Millisecond)
 			return nil, apierrors.NewNotFound(corev1.Resource("namespaces"), "gone-check")
@@ -400,12 +392,9 @@ func TestDeploymentRolledOut(t *testing.T) {
 		}
 	})
 
-	// A Recreate-strategy Deployment whose pod template changed
-	// reports generation=2,
-	// observedGeneration=2, replicas=1, updatedReplicas=0,
-	// availableReplicas=1, and Available=True while the old replica is
-	// still the only one running — the replacement has not started.
-	// Availability alone must not call this rollout complete.
+	// A Recreate-strategy Deployment whose template changed reports
+	// Available=True from the old replica while the replacement has not
+	// started. Availability alone must not call this rolled out.
 	t.Run("available from the old replica is not rolled out", func(t *testing.T) {
 		d := deployment(func(d *appsv1.Deployment) {
 			d.Generation = 2
@@ -468,9 +457,8 @@ func TestWaitForDeploymentRolledOut(t *testing.T) {
 		}
 	})
 
-	// The waiter must keep polling through the mid-rollout status that
-	// is simultaneously Available: returning nil here would accept a
-	// rollout whose replacement has not started.
+	// The waiter must poll through a mid-rollout status that is
+	// simultaneously Available.
 	t.Run("available old replica is polled through, not accepted", func(t *testing.T) {
 		cs := fake.NewSimpleClientset(deployment(func(d *appsv1.Deployment) {
 			d.Generation = 2

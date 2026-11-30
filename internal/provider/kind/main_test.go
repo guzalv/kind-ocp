@@ -7,8 +7,7 @@ import (
 )
 
 // TestMain keeps this suite hermetic against the ambient scratch
-// environment (umask 002, a policy-refused TMPDIR chain). See
-// internal/testscratch.
+// environment. See internal/testscratch.
 func TestMain(m *testing.M) {
 	testscratch.Main(m)
 }

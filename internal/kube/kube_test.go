@@ -37,9 +37,8 @@ func node(name string, ready corev1.ConditionStatus) *corev1.Node {
 	}
 }
 
-// kubeconfigYAML is a minimal but valid kubeconfig pointing at a fake
-// server; RESTConfig only builds the client config, so the server never
-// needs to answer.
+// kubeconfigYAML is a minimal valid kubeconfig; RESTConfig only builds
+// the client config, so the server never answers.
 const kubeconfigYAML = `apiVersion: v1
 kind: Config
 clusters:
@@ -57,9 +56,6 @@ users:
   user: {}
 `
 
-// RESTConfig must refuse a kubeconfig that is not a private,
-// caller-owned regular file (a cluster-admin credential in a shared or
-// restored state tree), and accept the private ones kind-ocp writes.
 func TestRESTConfigRequiresPrivateKubeconfig(t *testing.T) {
 	writeKubeconfig := func(mode os.FileMode) string {
 		path := filepath.Join(t.TempDir(), "kubeconfig")
@@ -191,7 +187,6 @@ func TestWaitForNodesReady(t *testing.T) {
 		notReady := node("a", corev1.ConditionFalse)
 		cs := fake.NewSimpleClientset(notReady)
 		go func() {
-			// The node flips to Ready shortly after the first poll.
 			time.Sleep(1500 * time.Millisecond)
 			if _, err := cs.CoreV1().Nodes().UpdateStatus(context.Background(), node("a", corev1.ConditionTrue), metav1.UpdateOptions{}); err != nil {
 				t.Error(err)
@@ -214,9 +209,8 @@ func TestWaitForNodesReady(t *testing.T) {
 				t.Errorf("error %q does not mention %q", err, substr)
 			}
 		}
-		// The timeout must bound the wait: the poll wakes at the deadline,
-		// not at the next poll interval (a prior revision waited a full
-		// second past a 50 ms timeout).
+		// The poll must wake at the deadline, not the next interval
+		// (a prior revision waited a full second past a 50 ms timeout).
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
 			t.Errorf("50 ms timeout took %s; the wait is not bounded by its deadline", elapsed)
 		}
@@ -241,10 +235,8 @@ func TestWaitForNodesReady(t *testing.T) {
 	})
 }
 
-// A stalled apiserver response must not outlive the timeout, and a late "all
-// Ready" answer must not turn the wait into a success. The server below
-// holds the node list until the client cancels the request, then answers
-// with every node Ready anyway; the wait must fail within its deadline.
+// A stalled apiserver response must not outlive the timeout, and a
+// late "all Ready" answer must not turn the wait into a success.
 func TestWaitForNodesReadyStalledResponseIsBounded(t *testing.T) {
 	lateResponse := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -275,20 +267,16 @@ func TestWaitForNodesReadyStalledResponseIsBounded(t *testing.T) {
 	}
 	select {
 	case <-lateResponse:
-		// The server saw the cancellation and its late answer arrived
-		// after the wait had already failed.
 	case <-time.After(5 * time.Second):
 		t.Error("the server never observed the request cancellation; the client did not bound the request")
 	}
 }
 
-// The no-redirect client bundle refuses redirects: a 307 answered
-// with a Location is surfaced as an error instead of being followed —
-// Go's http.Client would re-send the original POST and body to the
-// target — so a request that must be sent exactly once is never
-// re-sent to a target it did not choose. The POST goes through the
-// bundle's clientset CoreV1 REST client, the same path the probe's
-// create takes.
+// The no-redirect client bundle refuses redirects: a 307 with a
+// Location surfaces as an error instead of being followed — Go's
+// http.Client would re-send the original POST and body to the target —
+// so a request that must be sent exactly once is never re-sent to a
+// target it did not choose.
 func TestNewNoRedirectClientFromConfigRefusesRedirects(t *testing.T) {
 	var targetHits atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -341,17 +329,10 @@ func TestNewNoRedirectClientFromConfigRefusesRedirects(t *testing.T) {
 	}
 }
 
-// The refusal discloses nothing about the redirect target. A Location
-// can carry credentials in its userinfo or its query, and Go's own
-// error paths would echo it: the url.Error http.Client returns for a
-// followed redirect embeds the target URL, and the CheckRedirect error
-// is its cause. Refusing inside the transport — before http.Client
-// ever builds a target request — leaves the Location nowhere to
-// surface: the refusal names the original request and the status, and
-// neither the userinfo nor the query of the target appears anywhere in
-// the reported error.
+// The refusal discloses nothing about the redirect target: a Location
+// can carry credentials in its userinfo or query, and Go's url.Error
+// for a followed redirect would embed the target URL.
 func TestNewNoRedirectClientFromConfigRefusalDisclosesNoTarget(t *testing.T) {
-	// Distinctive secrets the assertion can look for verbatim.
 	const (
 		targetUser     = "token-mount-user"
 		targetPassword = "hunter2-password"
@@ -395,10 +376,9 @@ func TestNewNoRedirectClientFromConfigRefusalDisclosesNoTarget(t *testing.T) {
 			t.Errorf("error = %v, want %q named in the refusal (the status is not secret)", err, want)
 		}
 	}
-	// The target's userinfo, query credential, host, and path: the
-	// refusal names the original request's method and path only, so
-	// none of these can appear. (/collect is the target's path; the
-	// original request's path is /api/v1/namespaces/default/pods.)
+	// The refusal names the original request's method and path only
+	// (/collect is the target's path; the original request's is
+	// /api/v1/namespaces/default/pods).
 	for _, secret := range []string{targetUser, targetPassword, targetQuery, "redirect-target.example", "serviceaccount_token", "/collect"} {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("error = %v, want no trace of the redirect target (%q found)", err, secret)
@@ -409,20 +389,11 @@ func TestNewNoRedirectClientFromConfigRefusalDisclosesNoTarget(t *testing.T) {
 	}
 }
 
-// The clientset kindocp's own paths call (New wires it as the Client's
-// clientset field; the lifecycle waits, the identity reads, and the
-// cross-cluster check's creates and UID-preconditioned cleanup deletes
-// all go through it) refuses redirects: a 307 answered with a Location
-// is surfaced as an error instead of being followed. Go's http.Client
-// would re-send a replayable POST or DELETE body to the 307/308
-// target, so a redirected UID-preconditioned delete could act on an
-// endpoint the caller never chose, and a redirected read can report
-// another endpoint's answer (an absence included) as this cluster's.
-// The regression drives the two call shapes kindocp issues — the
-// identity read and the UID-preconditioned cleanup delete — through
-// the constructor against a local apiserver that answers with a
-// redirect: the refusal must surface as an error, exactly one request
-// may reach the original endpoint, and none may reach the target.
+// The clientset kind-ocp's own paths call refuses redirects: Go's
+// http.Client would re-send a replayable POST or DELETE body to the
+// 307/308 target, so a redirected UID-preconditioned delete could act
+// on an endpoint the caller never chose. The regression drives the
+// two call shapes kind-ocp issues through the constructor.
 func TestNewClientsetRefusesRedirects(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -487,19 +458,11 @@ func TestNewClientsetRefusesRedirects(t *testing.T) {
 	}
 }
 
-// TestNewClientsetRefusalDisclosesNoTarget: the clientset
-// constructor's refusal discloses nothing about the redirect target —
-// the same guarantee the bundle variant pins, proven through the
-// constructor kindocp actually calls. A Location can carry
-// credentials in its userinfo or its query, and Go's own error paths
-// would echo it: the url.Error http.Client returns for a followed
-// redirect embeds the target URL. Refusing inside the transport —
-// before http.Client ever builds a target request — leaves the
-// Location nowhere to surface. The 308 is deliberate: it is the other
-// status whose redirect re-sends a DELETE's body, so the refusal is
-// proven on the body-carrying request shape.
+// The clientset constructor's refusal discloses nothing about the
+// redirect target — the same guarantee the bundle variant pins. The
+// 308 is deliberate: it is the other status whose redirect re-sends a
+// DELETE's body.
 func TestNewClientsetRefusalDisclosesNoTarget(t *testing.T) {
-	// Distinctive secrets the assertion can look for verbatim.
 	const (
 		targetUser     = "token-mount-user"
 		targetPassword = "hunter2-password"
@@ -535,10 +498,9 @@ func TestNewClientsetRefusalDisclosesNoTarget(t *testing.T) {
 			t.Errorf("error = %v, want %q named in the refusal (the status is not secret)", err, want)
 		}
 	}
-	// The target's userinfo, query credential, host, and path: the
-	// refusal names the original request's method and path only, so
-	// none of these can appear. (/collect is the target's path; the
-	// original request's path is /api/v1/namespaces/<namespace>.)
+	// The refusal names the original request's method and path only
+	// (/collect is the target's path; the original request's is
+	// /api/v1/namespaces/<namespace>).
 	for _, secret := range []string{targetUser, targetPassword, targetQuery, "redirect-target.example", "serviceaccount_token", "/collect"} {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("error = %v, want no trace of the redirect target (%q found)", err, secret)
@@ -550,26 +512,14 @@ func TestNewClientsetRefusalDisclosesNoTarget(t *testing.T) {
 }
 
 // The no-redirect bundle's clientset must issue the identical wire
-// request a client-go clientset's Create does. The probe's create
-// borrows that clientset's CoreV1 REST client — the same generated
-// construction the typed create goes through, from a bundle whose
-// http.Client is built separately — so the identity is pinned here:
-// method, path, query, every header (User-Agent and Content-Length
-// included), and the serialized body, against a baseline clientset
-// constructed straight from the same config with
-// kubernetes.NewForConfig (redirect-following, client-go's own
-// construction — exactly the wire the bundle must not drift from).
-// User-Agent is the header the construction order decides: the UA
-// round-tripper installs only for a non-empty UserAgent at
-// transport-build time, so the default must be applied before the
-// transport is built, exactly as kubernetes.NewForConfig does —
-// otherwise the raw POST carries Go's Go-http-client/1.1 where every
-// other kind-ocp request carries the client-go User-Agent. The two
-// pods differ the way two probe attempts differ — in name and attempt
-// token, nothing else — with same-length values, so a Content-Length
-// difference is a real defect, not a fixture-length confound.
+// request a client-go clientset's Create does — method, path, query,
+// every header, and the serialized body — against a baseline built
+// straight from the same config with kubernetes.NewForConfig.
+// User-Agent is the header the construction order decides (see
+// noRedirectHTTPClient). The two pods differ only in name and attempt
+// token, with same-length values, so a Content-Length difference is a
+// real defect, not a fixture-length confound.
 func TestNewNoRedirectClientFromConfigWireMatchesTheTypedCreate(t *testing.T) {
-	// wireReq is one recorded wire request.
 	type wireReq struct {
 		method        string
 		path          string
@@ -629,8 +579,7 @@ func TestNewNoRedirectClientFromConfigWireMatchesTheTypedCreate(t *testing.T) {
 	}
 	raw := bundle.Clientset.CoreV1().RESTClient()
 
-	// wirePod builds the probe-shaped pod; a name and an attempt token
-	// are the only fields two attempts differ in.
+	// wirePod builds the probe-shaped pod.
 	wirePod := func(name, token string) *corev1.Pod {
 		runAsNonRoot := true
 		return &corev1.Pod{
@@ -685,9 +634,8 @@ func TestNewNoRedirectClientFromConfigWireMatchesTheTypedCreate(t *testing.T) {
 		t.Errorf("query strings differ: typed %q, raw %q", typed.rawQuery, rawReq.rawQuery)
 	}
 
-	// Content-Length is tied to the recorded body on each request and
-	// equal across the two: the same-length fixtures leave a real
-	// difference observable.
+	// Same-length fixtures leave a real Content-Length difference
+	// observable.
 	for _, req := range []wireReq{typed, rawReq} {
 		if req.contentLength != int64(len(req.body)) {
 			t.Errorf("Content-Length %d does not match the %d-byte body of %s %s",
@@ -698,15 +646,15 @@ func TestNewNoRedirectClientFromConfigWireMatchesTheTypedCreate(t *testing.T) {
 		t.Errorf("Content-Length differs: typed %d, raw %d", typed.contentLength, rawReq.contentLength)
 	}
 
-	// The bodies must serialize identically modulo the two values that
-	// identify an attempt.
+	// The bodies must serialize identically modulo the attempt's own
+	// values.
 	if normTyped, normRaw := normalizeWireBody(t, typed.body), normalizeWireBody(t, rawReq.body); normTyped != normRaw {
 		t.Errorf("bodies differ beyond the attempt's own values:\ntyped: %s\nraw:   %s", normTyped, normRaw)
 	}
 
 	// User-Agent gets its own assertion with the exact expected value,
-	// so a future construction change cannot pass by making both
-	// requests wrong the same way.
+	// so a construction change cannot pass by making both requests
+	// wrong the same way.
 	wantUA := rest.DefaultKubernetesUserAgent()
 	if got := typed.headers.Get("User-Agent"); got != wantUA {
 		t.Errorf("the typed create's User-Agent = %q, want the clientset default %q", got, wantUA)
@@ -717,9 +665,8 @@ func TestNewNoRedirectClientFromConfigWireMatchesTheTypedCreate(t *testing.T) {
 	diffWireHeaders(t, typed.headers, rawReq.headers)
 }
 
-// normalizeWireBody blanks the pod's name and attempt token — the two
-// values that differ between two probe attempts — so the two creates'
-// bodies compare byte for byte.
+// normalizeWireBody blanks the pod's name and attempt token so the two
+// creates' bodies compare byte for byte.
 func normalizeWireBody(t *testing.T, body string) string {
 	t.Helper()
 	var obj unstructured.Unstructured
@@ -741,10 +688,8 @@ func normalizeWireBody(t *testing.T, body string) string {
 }
 
 // diffWireHeaders reports every header the two recorded requests do not
-// carry identically (values compared in order as slices — joining them
-// into a string could make distinct repeated values compare equal; Go
-// canonicalizes header names, so the maps are directly comparable key
-// for key).
+// carry identically; values compare as slices, since joining them into a
+// string could make distinct repeated values compare equal.
 func diffWireHeaders(t *testing.T, a, b http.Header) {
 	t.Helper()
 	keys := map[string]bool{}
@@ -761,16 +706,14 @@ func diffWireHeaders(t *testing.T, a, b http.Header) {
 	}
 }
 
-// roundTripperFunc adapts a function to http.RoundTripper.
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-// A successful List that races cancellation must not become success either:
-// the poll helper accepts the callback's "done" even when the context ended
-// during the callback, so the callback itself must refuse a post-deadline
-// answer. The transport below ignores the request context, holds the node
-// list until the deadline has fired, and then answers with every node Ready.
+// A successful List that races cancellation must not become success
+// either: the poll helper accepts the callback's "done" even when the
+// context ended during the callback, so the callback itself must
+// refuse a post-deadline answer.
 func TestWaitForNodesReadyLateReadyAnswerAfterDeadlineRejected(t *testing.T) {
 	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		<-req.Context().Done() // the deadline fires while the List is in flight

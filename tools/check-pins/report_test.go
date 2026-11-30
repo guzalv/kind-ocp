@@ -138,8 +138,7 @@ excluded entry
 // — a forged line break, a carriage return, a terminal escape — or a
 // runner workflow-command introducer renders with every control
 // character escaped and every # doubled, so no line of the report is
-// forged and no command sequence survives whole (the security
-// precondition for wiring the network checkers; the runner parses
+// forged and no command sequence survives whole (the runner parses
 // ::name:: at a line start and ##[name] anywhere on a line).
 func TestReportEscapesControlCharacters(t *testing.T) {
 	entries := []entry{

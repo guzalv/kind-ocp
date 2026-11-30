@@ -1,36 +1,21 @@
 // Package nodelabels implements the node-labels layer: it labels every
-// control-plane node with node-role.kubernetes.io/master, the node-role
-// label that operator Deployments created through OLM — OpenShift's own
-// operators and the Compliance Operator among them — schedule against.
-//
-// Ported from one line of the PoC's install_co_olm (stackrox PR
-// #23841): `kubectl label node -l node-role.kubernetes.io/control-plane
-// node-role.kubernetes.io/master=""`. OpenShift's control-plane nodes
-// carry both role labels; kind's control-plane node carries only the
-// control-plane one (kubeadm dropped the master label), so an OLM
-// operator whose CSV selects the master role has nowhere to schedule.
-// The layer bridges that gap, which is why it runs before olm in the
-// registration order.
+// control-plane node with node-role.kubernetes.io/master, the
+// node-role label that operator Deployments created through OLM —
+// OpenShift's own operators and the Compliance Operator among them —
+// schedule against. OpenShift's control-plane nodes carry both role
+// labels; kind's carries only the control-plane one (kubeadm dropped
+// the master label), so an OLM operator whose CSV selects the master
+// role has nowhere to schedule.
 //
 // The desired state is the label with the empty-string value — the
-// exact pair the CSV nodeSelectors that schedule OpenShift's operators
-// (the Compliance Operator among them) match. A node carrying a
-// non-empty value schedules those Deployments as little as an
-// unlabeled one, so Apply and Verify enforce the value, not just the
-// key's presence.
-//
-// The label is applied as a server-side apply through client-go's
-// typed Node apply: a partial Node configuration carrying only the
-// name and the label, so the apply claims exactly the
-// metadata.labels master key under kind-ocp's field manager (with
-// force, the same apply identity kube.Client.Apply uses) and touches
-// nothing else on the node. The typed path needs no discovery or REST
-// mapping — Node is a built-in kind with a fixed resource path.
-//
-// The layer has no settings: the two label keys and the value are
-// fixed by the OpenShift compatibility contract, and no documented
-// use case overrides them. Verify's read is bounded by the fixed
-// readTimeout.
+// exact pair the CSV nodeSelectors match; a node carrying a non-empty
+// value schedules those Deployments as little as an unlabeled one, so
+// Apply and Verify enforce the value, not just the key's presence.
+// The label is applied as a server-side apply of a partial Node
+// carrying only the name and the label, so it claims exactly the
+// metadata.labels master key and touches nothing else. The layer has
+// no settings: the two keys and the value are fixed by the OpenShift
+// compatibility contract.
 package nodelabels
 
 import (
@@ -48,8 +33,7 @@ import (
 	"github.com/guzalv/kind-ocp/layers"
 )
 
-// Name is the layer's stable identifier, as referenced by profiles and
-// the config file.
+// Name is the layer's stable identifier.
 const Name = "node-labels"
 
 // The two node-role labels: the selector that finds kind's
@@ -60,9 +44,8 @@ const (
 	masterLabel       = "node-role.kubernetes.io/master"
 )
 
-// readTimeout bounds Verify's node read. A fixed constant, not a
-// setting: AC-3.1 requires bounded waits, and no documented use case
-// overrides a budget.
+// readTimeout bounds Verify's node read: a fixed constant, not a
+// setting (AC-3.1).
 const readTimeout = 2 * time.Minute
 
 // Layer labels control-plane nodes with the master role. It is
@@ -74,9 +57,7 @@ func (Layer) Name() string { return Name }
 
 // Apply converges the cluster to the layer's desired state: every
 // control-plane node carries the master role label with the
-// empty-string value. Nodes that already carry it are left alone — a
-// re-run after a partial failure converges only what deviates, and the
-// server-side apply of an unchanged label would be a no-op anyway.
+// empty-string value. Nodes that already carry it are left alone.
 func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	client, err := kube.NewClient(env.KubeconfigPath)
 	if err != nil {
@@ -92,8 +73,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	var unlabeled []string
 	for i := range nodes {
 		// The same presence-and-value check Verify enforces: a missing
-		// label and a non-empty one are both deviations from the
-		// converged master="" pair.
+		// label and a non-empty one are both deviations.
 		if value, ok := nodes[i].Labels[masterLabel]; !ok || value != "" {
 			unlabeled = append(unlabeled, nodes[i].Name)
 		}
@@ -114,23 +94,20 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 
 // Verify checks the layer's postconditions and mutates nothing: every
 // control-plane node carries the master role label with the
-// empty-string value. The read is bounded by readTimeout.
+// empty-string value.
 func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	return l.verify(ctx, env, readTimeout)
 }
 
-// verify is Verify with an explicit read budget. Verify passes the
-// production bound (readTimeout); the bounded-read regression test
-// drives this helper with a short budget, which is why the budget is a
-// parameter and not a setting.
+// verify is Verify with an explicit read budget, so the bounded-read
+// regression test can drive it short.
 func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Duration) error {
 	client, err := kube.NewClient(env.KubeconfigPath)
 	if err != nil {
 		return fmt.Errorf("building Kubernetes clients: %w", err)
 	}
 	// The read runs under a deadline context: the caller's context can
-	// be unbounded (the CLI passes context.Background), so an
-	// apiserver that wedges the response must not outlive the budget.
+	// be unbounded (the CLI passes context.Background).
 	readCtx, cancel := context.WithTimeout(ctx, readBudget)
 	nodes, err := controlPlaneNodes(readCtx, client)
 	cancel()

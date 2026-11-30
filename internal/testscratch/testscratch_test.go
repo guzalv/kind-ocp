@@ -10,9 +10,8 @@ import (
 )
 
 // restoreEnv snapshots the scratch-related environment and restores it
-// when the test ends: hermetic() writes through os.Setenv (it runs from
-// TestMain in real packages, where there is nothing to restore), so
-// the tests here clean up after it themselves.
+// when the test ends: hermetic() writes through os.Setenv, so the tests
+// here clean up after it themselves.
 func restoreEnv(t *testing.T) {
 	t.Helper()
 	gotmpdir, hadGotmpdir := os.LookupEnv("GOTMPDIR")
@@ -32,9 +31,8 @@ func restoreEnv(t *testing.T) {
 }
 
 // makeBadChain builds the cold-machine TMPDIR shape: a user-owned,
-// group-writable, non-sticky directory (umask 002 leaves other
-// tooling's directories this way). chmod applies the exact mode, so
-// the ambient umask cannot soften it.
+// group-writable, non-sticky directory. chmod applies the exact mode,
+// so the ambient umask cannot soften it.
 func makeBadChain(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "testscratch-badchain-")
@@ -49,9 +47,9 @@ func makeBadChain(t *testing.T) string {
 }
 
 // A TMPDIR chain the ancestor policy refuses must be re-pointed: the
-// replacement is a 0700 directory directly under the system /tmp (the
-// sticky bit is what the policy tolerates there), and every scratch
-// base the tests can use is pointed at it.
+// replacement is a 0700 directory directly under /tmp (the sticky bit
+// is what the policy tolerates there), and every scratch base the
+// tests can use is pointed at it.
 func TestHermeticRepointsAPolicyRefusedChain(t *testing.T) {
 	restoreEnv(t)
 	bad := makeBadChain(t)
@@ -80,16 +78,14 @@ func TestHermeticRepointsAPolicyRefusedChain(t *testing.T) {
 	if perm := info.Mode().Perm(); perm != 0o700 {
 		t.Errorf("scratch mode = %04o, want 0700", perm)
 	}
-	// The replacement itself must satisfy the policy the ambient chain
-	// failed — otherwise the re-point is theater.
+	// The replacement itself must satisfy the policy — otherwise the
+	// re-point is theater.
 	if _, err := fscheck.ResolveDir(scratch); err != nil {
 		t.Errorf("ResolveDir(scratch) = %v, want the replacement chain accepted", err)
 	}
-	// And the re-point must not weaken what the policy refuses: a
-	// directory under the chain that triggered it still fails
-	// ResolveDir afterwards. The helper fixes where tests scratch,
-	// not what the boundary refuses — the wired packages' own
-	// refusal regressions pin that end to end.
+	// And the re-point fixes where tests scratch, not what the boundary
+	// refuses: a directory under the refused chain still fails
+	// ResolveDir afterwards.
 	refused := filepath.Join(bad, "p")
 	if err := os.Mkdir(refused, 0o700); err != nil {
 		t.Fatal(err)
@@ -104,8 +100,8 @@ func TestHermeticRepointsAPolicyRefusedChain(t *testing.T) {
 func TestHermeticLeavesAHealthyChainAlone(t *testing.T) {
 	restoreEnv(t)
 	// A 0700 base directly under /tmp is accepted whatever the ambient
-	// TMPDIR looks like (under a bad ambient TMPDIR, a fixture created
-	// there would inherit the refused chain).
+	// TMPDIR looks like (a fixture created under a bad ambient TMPDIR
+	// would inherit the refused chain).
 	base, err := os.MkdirTemp("/tmp", "testscratch-healthy-")
 	if err != nil {
 		t.Fatal(err)

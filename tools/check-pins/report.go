@@ -11,13 +11,10 @@ import (
 // every entry appears, whatever its state; nothing is silently
 // absent. The format is pinned by TestReportRendering. Every
 // interpolated field passes through sanitizeForReport: reason and
-// drift-detail text carry upstream-derived strings (versions, commits,
-// error excerpts), and the report is pasted into CI job logs, so no
-// control character — a line break that would forge report lines, a
-// terminal escape, a runner workflow-command sequence — can survive
-// in them. The pin, enforcing, and bump lines are local constants
-// today, but they flow through the same chokepoint so the guarantee
-// does not depend on where each field came from.
+// drift-detail text carry upstream-derived strings, and the report is
+// pasted into CI job logs, so no control character — a line break
+// that would forge report lines, a terminal escape, a runner
+// workflow-command sequence — can survive in them.
 func render(w io.Writer, generated time.Time, entries []entry) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "kind-ocp pins staleness report — %s\n\n", generated.Format(time.RFC3339))
@@ -72,17 +69,13 @@ func render(w io.Writer, generated time.Time, entries []entry) error {
 
 // sanitizeForReport renders s safe for a CI job log: every control
 // character is escaped as its \u00XX form, and every # is doubled.
-// Reasons and drift details carry upstream-derived text; without
-// this, a response body or header value containing CR, LF, ESC, or
+// Without this, upstream-derived text containing CR, LF, ESC, or
 // another control character could forge report lines, and a literal
 // ::name:: or ##[name] could surface as a runner workflow command —
 // the modern parser fires on a line-leading :: after whitespace
 // trimming (a forged line needs a forged newline, which the control
 // escaping prevents), and the legacy parser matches ##[ anywhere on a
-// line (which the # doubling prevents: no two # can stay adjacent).
-// Multi-line input collapses onto one report line with its breaks
-// visible, and legitimate # characters render as \# — visible, inert,
-// and unambiguous.
+// line (which the # doubling prevents).
 func sanitizeForReport(s string) string {
 	var b strings.Builder
 	for _, r := range s {

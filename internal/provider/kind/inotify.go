@@ -12,55 +12,39 @@ import (
 	"time"
 )
 
-// The host inotify raise, ported from the PoC's raise_inotify. Running
-// several kind clusters on one host multiplies the processes that hold
-// inotify watches (every node's containerd, kubelet, and apiserver
-// watch files), and the default fs.inotify.max_user_instances (often
-// 128) can run out. The PoC raised it to 512 before creating anything;
-// kind-ocp does the same, best-effort: a host kind-ocp cannot tune (no
-// root, no sudo) must still get its clusters — the symptom of a short
-// limit is a kube-apiserver that fails to start, which surfaces on its
-// own — so the raise only ever logs.
+// The host inotify raise: several kind clusters on one host multiply
+// the processes holding inotify watches (every node's containerd,
+// kubelet, and apiserver), and the default
+// fs.inotify.max_user_instances (often 128) can run out — the symptom
+// is a kube-apiserver that fails to start. Best-effort only: a host
+// kind-ocp cannot tune must still get its clusters, so the raise only
+// ever logs.
 const (
 	// inotifyInstancesPath is the procfs file behind
 	// fs.inotify.max_user_instances.
 	inotifyInstancesPath = "/proc/sys/fs/inotify/max_user_instances"
 
 	// inotifyInstancesKey is the same knob as a sysctl key, for the
-	// sudo fallback (CI runners are non-root with passwordless sudo,
-	// where the direct procfs write cannot work).
+	// sudo fallback on non-root CI runners.
 	inotifyInstancesKey = "fs.inotify.max_user_instances"
 
-	// wantedInotifyInstances is the value the PoC settled on for a
-	// Central cluster plus one secured cluster; it is a floor, never a
-	// reduction: a host already above it is left alone.
+	// wantedInotifyInstances is a floor, never a reduction: a host
+	// already above it is left alone.
 	wantedInotifyInstances = 512
 )
 
-// sudoTimeout bounds the privileged fallback. sudo -n never prompts, but
-// a slow or wedged sudo must not stall a create run on a hidden hang;
-// the bound is the whole attempt's deadline. A variable, not a constant,
-// so a regression test can observe it as the production bound.
+// sudoTimeout bounds the privileged fallback: a wedged sudo must not
+// stall a create run. A variable so a regression can observe it.
 var sudoTimeout = 10 * time.Second
 
-// RaiseHostLimits implements provider.HostLimitRaiser: the inotify raise
-// kind's node containers need before several clusters run on one host.
-// On non-Linux platforms (macOS, a supported platform) the knob does not
-// exist and the raise is skipped with a note; on Linux a host that
-// cannot be raised (the direct procfs write and the sudo fallback both
-// refused) is a warning, never a failure. create calls this once per
-// run, before the first cluster is provisioned; a provisioner without
-// the capability is never asked, so nothing but this real runtime ever
-// changes host settings.
-//
-// The host it changes is the machine kind-ocp itself runs on — the CLI
-// host — not necessarily the host the Docker daemon runs on: the
-// platform check reads the CLI's own runtime.GOOS and the writes are
-// local (procfs, sudo). With a remote Docker context (DOCKER_HOST
-// pointing elsewhere) the node containers read the daemon host's
-// fs.inotify.max_user_instances, while this raise tunes the CLI host's
-// — harmless there, useless for the nodes, and the honest symptom (a
-// kube-apiserver failing to start) still surfaces on its own.
+// RaiseHostLimits implements provider.HostLimitRaiser: the inotify
+// raise kind's node containers need before several clusters run on
+// one host. On non-Linux platforms the knob does not exist and the
+// raise is skipped with a note; on Linux a host that cannot be raised
+// is a warning, never a failure. The host tuned is the CLI host
+// (runtime.GOOS, local writes), not necessarily the Docker daemon
+// host under a remote DOCKER_HOST — harmless there, and the honest
+// symptom still surfaces on its own.
 func (p *Provisioner) RaiseHostLimits(ctx context.Context) {
 	if runtime.GOOS != "linux" {
 		p.log.Info("inotify raise skipped: fs.inotify.max_user_instances is a Linux knob and this host runs " + runtime.GOOS)
@@ -77,19 +61,16 @@ func (p *Provisioner) RaiseHostLimits(ctx context.Context) {
 	}
 }
 
-// errSysctlSufficient reports a value that already meets the floor, so
-// the caller can report the raise as a no-op instead of silence.
+// errSysctlSufficient reports a value already meeting the floor.
 var errSysctlSufficient = errors.New("current value already meets the wanted floor")
 
 // raiseSysctl raises the integer knob at path to at least
-// wantedInotifyInstances. It reads the current value first (never
-// lowering a higher setting), then tries the direct write (the caller
-// is root), then the privileged fallback (the caller is a sudoer on a
-// CI runner). path, key, the direct write, and the fallback are
-// parameters so the logic is unit-testable against an ordinary file
-// with injected failures: whether the direct write works depends on the
-// caller's UID and the file's permissions, which a portable test can
-// neither arrange nor assume (a root runner writes through 0444).
+// wantedInotifyInstances, never lowering a higher setting: direct
+// write first (the caller is root), then the privileged fallback.
+// path, key, and both writes are parameters so the logic is testable
+// against an ordinary file — whether the direct write works depends
+// on the caller's UID, which a portable test can neither arrange nor
+// assume.
 func raiseSysctl(ctx context.Context, path, key string,
 	write func(path string, value int) error,
 	trySudo func(ctx context.Context, key string, value int) error,
@@ -106,16 +87,13 @@ func raiseSysctl(ctx context.Context, path, key string,
 	if cur >= want {
 		return errSysctlSufficient
 	}
-	// Cancellation before any write: the tune changes host state, and
-	// a run that has given up — or whose deadline passed while the
-	// current value was being read — must not change host settings on
-	// its way out. This covers the direct write, which cannot carry
-	// the context itself; the sudo fallback runs under it too.
+	// No write after cancellation: a run that has given up must not
+	// change host settings on its way out.
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("raising %s: %w", key, err)
 	}
-	// The direct write works when kind-ocp already runs as root. The
-	// mode is irrelevant on procfs, which ignores it.
+	// The direct write works when kind-ocp already runs as root; the
+	// mode is irrelevant on procfs.
 	if err := write(path, want); err == nil {
 		return nil
 	}
@@ -125,16 +103,12 @@ func raiseSysctl(ctx context.Context, path, key string,
 	return nil
 }
 
-// writeProcfs is the direct write used in production: root writes the
-// procfs knob regardless of its mode.
 func writeProcfs(path string, value int) error {
 	return os.WriteFile(path, []byte(strconv.Itoa(value)+"\n"), 0o644)
 }
 
-// sudoSysctl raises a sysctl through sudo's non-interactive mode. -n
-// never prompts: a sudo that would ask for a password fails fast
-// instead of hanging a create run on a hidden prompt, and the whole
-// attempt carries its own deadline for the same reason.
+// sudoSysctl raises a sysctl through sudo's non-interactive mode: -n
+// fails fast rather than hanging on a password prompt.
 func sudoSysctl(ctx context.Context, key string, value int) error {
 	ctx, cancel := context.WithTimeout(ctx, sudoTimeout)
 	defer cancel()

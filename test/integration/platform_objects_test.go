@@ -57,20 +57,19 @@ var wantConfigMaps = []struct {
 }
 
 // TestCreateWithPlatformObjectsLayer exercises the platform-objects
-// layer end
-// to end on a real Docker daemon: create with the five-layer profile,
-// verify passes every layer check, and the layer's postconditions hold
-// independently of its own Verify — both SCCs installed with every
-// field the CRD requires, the nullable ones still null-valued (the
-// create-semantics gotcha: an apply path would strip them), the four
-// control-plane ConfigMaps with
-// their data, and the status-bearing singletons carrying the statuses
-// the PoC's inline applies silently lost (infrastructures,
+// layer end to end on a real Docker daemon: create with the
+// five-layer profile, verify passes every layer check, and the
+// layer's postconditions hold independently of its own Verify — both
+// SCCs installed with every field the CRD requires, the nullable
+// ones still null-valued (the create-semantics gotcha: an apply path
+// would strip them), the four control-plane ConfigMaps with their
+// data, and the status-bearing singletons carrying the statuses the
+// PoC's inline applies silently lost (infrastructures,
 // clusteroperators, and images serve a status subresource; networks
 // carries its status in the main resource). A re-run of create
 // reconciles — the SCC delete+recreate path included — and a deleted
-// SCC plus a cleared Network status FAIL verify naming both, converging
-// back on the next create.
+// SCC plus a cleared Network status FAIL verify naming both,
+// converging back on the next create.
 func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
@@ -88,7 +87,6 @@ func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = client.Delete(ctx) })
 
-	// 1. Create with the five layers applied.
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -103,15 +101,12 @@ func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 		t.Fatalf("record layers = %v, want %v in registration order", records[0].Layers, platformObjectsProfileLayers)
 	}
 
-	// 2. Verify passes, including every layer check.
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
 	requireAllPassAndLayerChecks(t, results, platformObjectsProfileLayers, "after create")
 
-	// 3. The layer's postconditions hold independently of its own
-	// Verify, read through the exported kubeconfig.
 	kcPath, err := client.Kubeconfig(ctx, cluster)
 	if err != nil {
 		t.Fatalf("kubeconfig: %v", err)
@@ -136,8 +131,6 @@ func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 		}
 	}
 
-	// The four control-plane ConfigMaps with the data the ocp4 checks
-	// read.
 	for _, cm := range wantConfigMaps {
 		live, err := kubeClient.Dynamic.Resource(schema.GroupVersionResource{
 			Group: "", Version: "v1", Resource: "configmaps",
@@ -176,9 +169,9 @@ func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 		t.Errorf("Network status.clusterNetworkMTU = %d, want 1400 (the status the main apply carries for the subresource-less kind)", mtu)
 	}
 
-	// 4. Re-running create reconciles. This is the run that exercises
-	// the SCC delete+recreate path live: both SCCs exist, the creates
-	// report AlreadyExists, and the layer deletes and re-creates them.
+	// 4. Re-running create reconciles, exercising the SCC delete+recreate
+	// path live: both SCCs exist, the creates report AlreadyExists, and
+	// the layer deletes and re-creates them.
 	retryRecords, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("reconcile create: %v", err)
@@ -194,7 +187,6 @@ func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 		t.Fatalf("verify after reconcile: %v", err)
 	}
 	requireAllPassAndLayerChecks(t, results, platformObjectsProfileLayers, "after reconcile")
-	// The re-created SCC still carries its nulls.
 	scc, err := kubeClient.Dynamic.Resource(sccGVR).Get(ctx, "restricted-v2", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("re-reading the restricted-v2 SCC: %v", err)

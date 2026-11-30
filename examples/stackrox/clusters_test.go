@@ -62,11 +62,9 @@ func TestResolveConfigAppliesOverrides(t *testing.T) {
 
 func intPtr(i int) *int { return &i }
 
-// mustWorkConfig resolves a config whose state root sits under dir, so
-// the workspace openWorkDir derives from it lands under dir too and the
-// test cleans up with the temp dir. The state root is created the way
-// ensureClusters leaves it — openWorkDir resolves it before deriving the
-// workspace, and a path that does not exist cannot be resolved.
+// mustWorkConfig resolves a config whose state root sits under dir and
+// creates it (openWorkDir resolves the state root before deriving the
+// workspace).
 func mustWorkConfig(t *testing.T, dir, prefix string) *config.Config {
 	t.Helper()
 	cfg := mustConfig(t, prefix, filepath.Join(dir, "kind-ocp"))
@@ -77,8 +75,7 @@ func mustWorkConfig(t *testing.T, dir, prefix string) *config.Config {
 }
 
 // workDirPath is the workspace path a test expects for a state root
-// named kind-ocp under dir: the resolved state base's sibling, named
-// after it with the work directory suffix.
+// named kind-ocp under dir.
 func workDirPath(dir, prefix string) string {
 	return filepath.Join(dir, "kind-ocp"+workDirSuffix, prefix)
 }
@@ -93,8 +90,7 @@ func TestOpenWorkDirCreatesAPrivatePerPrefixDirectory(t *testing.T) {
 	if want := workDirPath(base, "quote-test"); dir != want {
 		// The walk resolves ancestor aliases (macOS temp dirs live
 		// under the /var symlink), so compare against the resolved
-		// form of the expected path — the run writes through exactly
-		// what the walk verified.
+		// form of the expected path.
 		resolved, err := filepath.EvalSymlinks(want)
 		if err != nil || dir != resolved {
 			t.Errorf("the work dir %q is not the per-prefix sibling of the state root, want %q (resolved %q)", dir, want, resolved)
@@ -105,8 +101,7 @@ func TestOpenWorkDirCreatesAPrivatePerPrefixDirectory(t *testing.T) {
 		t.Errorf("the work dir mode = (%v, %v), want 0700", info, err)
 	}
 	// The second open adopts the directory the first run left behind —
-	// the admin password is reused across runs, so this is the path a
-	// re-run takes.
+	// the re-run path.
 	again, err := openWorkDir(cfg)
 	if err != nil || again != dir {
 		t.Errorf("re-open = (%q, %v), want (%q, nil)", again, err, dir)
@@ -147,11 +142,9 @@ func TestOpenWorkDirRefusesASymlinkedWorkspace(t *testing.T) {
 }
 
 // The workspace's ancestors are the state root's ancestors — the
-// workspace is derived from the *resolved* state base, so the chain is
-// verified during that resolution, before the workspace is derived at
-// all. A directory another local user can write (group- or
-// world-writable, no sticky bit) can substitute everything below it,
-// so a substitutable ancestor refuses the run at the resolution step.
+// workspace is derived from the resolved state base, so the chain is
+// verified during that resolution. A directory another local user can
+// write can substitute everything below it.
 func TestOpenWorkDirRefusesASubstitutableAncestor(t *testing.T) {
 	base := t.TempDir()
 	cfg := mustWorkConfig(t, base, "substituted-test")
@@ -164,15 +157,15 @@ func TestOpenWorkDirRefusesASubstitutableAncestor(t *testing.T) {
 	}
 }
 
-// The colliding basename: a state root that ends in the workspace's own
-// name used to make the workspace exactly the per-prefix state
-// directory, and `kind-ocp delete` would have removed the credentials
-// with the state. The workspace is derived from the resolved state base,
-// so it is a distinct sibling whatever the state root is called.
+// The colliding basename: a state root that ends in the workspace's
+// own name must not make the workspace the per-prefix state directory,
+// which `kind-ocp delete` would remove with the credentials. The
+// derived sibling makes the two distinct whatever the state root is
+// called.
 func TestOpenWorkDirStaysOutsideAStateRootNamedLikeTheWorkspace(t *testing.T) {
 	base := t.TempDir()
 	// A state root whose basename is the workspace name the default
-	// state root derives (kind-ocp-stackrox-example).
+	// state root derives.
 	stateRoot := filepath.Join(base, "kind-ocp"+workDirSuffix)
 	cfg := mustConfig(t, "collide-test", stateRoot)
 	if err := os.MkdirAll(stateRoot, 0o700); err != nil {
@@ -197,11 +190,10 @@ func TestOpenWorkDirStaysOutsideAStateRootNamedLikeTheWorkspace(t *testing.T) {
 }
 
 // A workspace base that aliases into the state tree: the derivation
-// itself cannot nest the trees (the workspace is a sibling of the
-// resolved state base), but a symlink at the workspace's name could
+// cannot nest the trees, but a symlink at the workspace's name could
 // point anywhere. The derived chain follows no aliases, so the symlink
-// is refused at the base whatever its target — and the refusal leaves
-// no directory behind inside the state tree.
+// is refused whatever its target — and the refusal leaves nothing
+// behind inside the state tree.
 func TestOpenWorkDirRefusesAWorkspaceAliasedIntoTheStateTree(t *testing.T) {
 	base := t.TempDir()
 	cfg := mustWorkConfig(t, base, "alias-test")
@@ -216,20 +208,18 @@ func TestOpenWorkDirRefusesAWorkspaceAliasedIntoTheStateTree(t *testing.T) {
 	if _, err := openWorkDir(cfg); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("openWorkDir through a workspace aliased into the state tree = %v, want a symlink rejection", err)
 	}
-	// The refusal happened before any write: nothing was created inside
-	// the state tree.
+	// The refusal happened before any write: nothing was created
+	// inside the state tree.
 	if entries, err := os.ReadDir(resolvedState); err != nil || len(entries) != 0 {
 		t.Errorf("the state root holds %v (%v) after the refusal, want nothing — refusals do not write", entries, err)
 	}
 }
 
-// The other direction: an alias at the workspace base that points above
-// the state root would make the per-prefix workspace contain the state
-// tree — kind-ocp's removals would then sweep through the credential
-// directory's own tree. The derivation alone cannot produce this shape
-// (the workspace base is a sibling of the resolved state root), so what
-// produces it is an alias, and the derived chain refuses the alias
-// itself rather than comparing where it resolves.
+// The other direction: an alias at the workspace base that points
+// above the state root would make the per-prefix workspace contain the
+// state tree, and kind-ocp's removals would sweep through the
+// credential directory's own tree. The chain refuses the alias itself
+// rather than comparing where it resolves.
 func TestOpenWorkDirRefusesAStateRootInsideTheWorkspace(t *testing.T) {
 	base := t.TempDir()
 	resolved, err := filepath.EvalSymlinks(base)
@@ -241,8 +231,7 @@ func TestOpenWorkDirRefusesAStateRootInsideTheWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	// … whose derived workspace base is an alias to the temp dir itself:
-	// the per-prefix workspace would then resolve to <base>/nested, which
-	// contains the state root.
+	// the per-prefix workspace would then contain the state root.
 	if err := os.Symlink(resolved, filepath.Join(base, "nested", "kind-ocp"+workDirSuffix)); err != nil {
 		t.Fatal(err)
 	}
@@ -255,9 +244,8 @@ func TestOpenWorkDirRefusesAStateRootInsideTheWorkspace(t *testing.T) {
 
 // caseInsensitiveVolume reports whether dir's filesystem resolves names
 // that differ only by case to the same entry — macOS's default APFS and
-// HFS+ do. On such a volume a state base named State and a path naming
-// state are one directory while remaining two strings, which is exactly
-// the shape no lexical comparison can tell apart.
+// HFS+ do. On such a volume two spellings that differ by case are one
+// directory while remaining two strings.
 func caseInsensitiveVolume(t *testing.T, dir string) bool {
 	t.Helper()
 	if err := os.Mkdir(filepath.Join(dir, "CaseProbe"), 0o700); err != nil {
@@ -267,16 +255,11 @@ func caseInsensitiveVolume(t *testing.T, dir string) bool {
 	return err == nil
 }
 
-// The spelling collision on a case-insensitive volume: an alias planted
-// at the derived workspace base that names the state root in the other
-// case points the credentials at the very tree `kind-ocp delete`
-// removes, while every lexical comparison of the two spellings says
-// they differ. The derived chain never follows the alias — it is
-// refused at the base before anything is created — so the case
-// collision never gets the chance to matter. The fixture only denotes
-// one directory on a case-insensitive volume; elsewhere it is a
-// dangling alias, and the same refusal is already pinned by the
-// exact-spelling tests above.
+// The spelling collision on a case-insensitive volume: an alias
+// planted at the derived workspace base that names the state root in
+// the other case points the credentials at the very tree `kind-ocp
+// delete` removes, while every lexical comparison of the two spellings
+// says they differ. The derived chain never follows the alias.
 func TestOpenWorkDirRefusesAWorkspaceAliasedByCase(t *testing.T) {
 	base := t.TempDir()
 	if !caseInsensitiveVolume(t, base) {
@@ -302,9 +285,8 @@ func TestOpenWorkDirRefusesAWorkspaceAliasedByCase(t *testing.T) {
 }
 
 // The pre-check's candidate must be the workspace the run actually
-// uses: workspaceBase, without creating anything, names (by directory
-// identity) the base openWorkDir derives and rewrites. The override
-// refusal rides on this agreement.
+// uses: workspaceBase names (by directory identity) the base
+// openWorkDir derives and rewrites.
 func TestWorkspaceBaseNamesTheDerivedWorkspace(t *testing.T) {
 	base := t.TempDir()
 	cfg := mustWorkConfig(t, base, "base-test")
@@ -338,9 +320,8 @@ func (stubProvisioner) List(context.Context) ([]string, error)                 {
 func (stubProvisioner) ExportKubeconfig(context.Context, string, string) error { return nil }
 
 // The state-tree candidate must name the directory kind-ocp itself
-// opens for this prefix: the façade derives its store from
-// cfg.StateRoot and cfg.Prefix (kindocp.New), and the startup override
-// refusal rides on that agreement.
+// opens for this prefix (kindocp.New derives its store from
+// cfg.StateRoot and cfg.Prefix).
 func TestStateTreePathNamesTheKindOCPStateDirectory(t *testing.T) {
 	base := t.TempDir()
 	cfg := mustWorkConfig(t, base, "agree")
@@ -349,7 +330,7 @@ func TestStateTreePathNamesTheKindOCPStateDirectory(t *testing.T) {
 		t.Fatalf("kindocp.New = %v", err)
 	}
 	// The tree kind-ocp owns for this prefix, created the way the
-	// store's first write does: 0700 under the state base.
+	// store's first write does.
 	root := client.StateRoot()
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)

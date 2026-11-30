@@ -103,8 +103,7 @@ metadata:
 }
 
 // replayTransport answers every request with one canned response and
-// records the requests it saw, so manifest fetching is tested without
-// network: it is the Transport of an otherwise ordinary http.Client.
+// records the requests, so manifest fetching is tested without network.
 type replayTransport struct {
 	status int
 	body   io.Reader
@@ -134,8 +133,8 @@ func (t *replayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // namespaceManifest is a minimal decodable manifest body.
 const namespaceManifest = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
 
-// testFetchTimeout bounds unit-test fetches. No unit test stalls long
-// enough to hit it; only the timeout subtest passes a real bound.
+// testFetchTimeout bounds unit-test fetches; only the timeout subtest
+// passes a real bound.
 const testFetchTimeout = 30 * time.Second
 
 func TestFetchManifest(t *testing.T) {
@@ -218,9 +217,7 @@ func TestFetchManifest(t *testing.T) {
 
 	t.Run("the timeout bounds a stalled fetch", func(t *testing.T) {
 		// A transport that never answers must not outlive the fetch's
-		// timeout: the fetcher wires Client.Timeout into the request,
-		// so the stall ends at the deadline, not at the transport's
-		// leisure.
+		// timeout.
 		tr := stallingTransport{stall: 3 * time.Second}
 		start := time.Now()
 		_, err := FetchManifest(context.Background(), tr, 50*time.Millisecond, url)
@@ -233,8 +230,6 @@ func TestFetchManifest(t *testing.T) {
 	})
 }
 
-// cannedResponse is one scripted transport answer: a status, an
-// optional redirect Location, and a body.
 type cannedResponse struct {
 	status   int
 	location string
@@ -242,10 +237,8 @@ type cannedResponse struct {
 }
 
 // scriptedTransport answers request i with responses[i-1] and repeats
-// the last response beyond the script, recording every request it
-// saw, so redirect handling is tested without network. The repeated
-// response doubles as a poison pill: a redirect the policy should
-// have refused still gets an answer, and the request log shows it.
+// the last response beyond the script, so redirect handling is tested
+// without network; the repeated response doubles as a poison pill.
 type scriptedTransport struct {
 	responses []cannedResponse
 	requests  []*http.Request
@@ -274,14 +267,10 @@ func (t *scriptedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 const releaseURL = "https://github.example.test/olm/releases/download/v0.46.0/crds.yaml"
 
 // The fetch must validate https on every hop, not only the initial
-// URL: net/http's default redirect
-// policy counts hops but never checks their scheme — so one
-// HTTP Location header away, unauthenticated content could reach the
-// cluster-admin apply path. The redirect policy must refuse a non-https
-// hop before the request is issued, on every hop (the second-hop case
-// below pins the per-hop invariant), follow https hops across hosts
-// (GitHub serves release assets from release-assets.githubusercontent.com),
-// and keep the chain bounded.
+// URL: net/http's default redirect policy counts hops but never checks
+// their scheme. The policy must refuse a non-https hop before the
+// request is issued, follow https hops across hosts, and keep the
+// chain bounded.
 func TestFetchManifestRedirects(t *testing.T) {
 	t.Run("rejects a redirect to http before it reaches the transport", func(t *testing.T) {
 		tr := &scriptedTransport{responses: []cannedResponse{
@@ -323,9 +312,8 @@ func TestFetchManifestRedirects(t *testing.T) {
 	})
 
 	t.Run("refuses an http hop after a followed https hop", func(t *testing.T) {
-		// The per-hop invariant, not just a first-hop one: the first
-		// redirect is a legal https hop and must be followed before the
-		// second, http hop is refused.
+		// The per-hop invariant, not just a first-hop one: the legal
+		// https hop is followed before the http hop is refused.
 		tr := &scriptedTransport{responses: []cannedResponse{
 			{status: http.StatusFound, location: "https://cdn.example.test/a"},
 			{status: http.StatusFound, location: "http://release-assets.example.test/b"},
@@ -361,8 +349,7 @@ func TestFetchManifestRedirects(t *testing.T) {
 
 	t.Run("resolves a protocol-relative Location to https", func(t *testing.T) {
 		// "//host/path" inherits the request's scheme, resolving to
-		// cross-host https — allowed by design. It must not be parsed
-		// naively as an http URL (a classic downgrade confusion).
+		// https; it must not be parsed naively as http.
 		tr := &scriptedTransport{responses: []cannedResponse{
 			{status: http.StatusFound, location: "//release-assets.example.test/asset/crds.yaml"},
 			{status: http.StatusOK, body: namespaceManifest},
@@ -412,7 +399,6 @@ func TestFetchManifestRedirects(t *testing.T) {
 	})
 }
 
-// reqURLs renders a request log for failure messages.
 func reqURLs(reqs []*http.Request) []string {
 	urls := make([]string, 0, len(reqs))
 	for _, r := range reqs {
@@ -421,9 +407,8 @@ func reqURLs(reqs []*http.Request) []string {
 	return urls
 }
 
-// stallingTransport never answers: it holds the request until its
-// context is cancelled (or a long stall elapses), to prove the fetch
-// timeout bounds a transport that would otherwise hang forever.
+// stallingTransport never answers, to prove the fetch timeout bounds a
+// transport that would otherwise hang forever.
 type stallingTransport struct{ stall time.Duration }
 
 func (t stallingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -435,8 +420,7 @@ func (t stallingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 }
 
-// endlessReader produces an unbounded body of 'x' bytes without
-// allocating them, to exercise the size cap.
+// endlessReader produces an unbounded body without allocating it.
 type endlessReader struct{}
 
 func (endlessReader) Read(p []byte) (int, error) {

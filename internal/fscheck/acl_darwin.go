@@ -10,15 +10,12 @@ package fscheck
 // acl_check inspects path's macOS extended ACL against one of kind-ocp's
 // boundary policies.
 //
-// managed != 0: the managed-entry policy. kind-ocp creates its state
-// entries without ACL entries, so any entry at all — granting, denying,
-// or inherited — is a modification from outside and fails.
+// managed != 0: kind-ocp creates its state entries without ACL entries,
+// so any entry at all — granting, denying, or inherited — fails.
 //
-// managed == 0: the ancestor policy. An ALLOW entry that grants a
-// permission capable of overriding the mode checks fails: writing or
-// removing entries (write/append/delete/delete-child), or rewriting the
-// ACL itself (write-security/change-owner). DENY entries only restrict,
-// and read-only grants are equivalent to what the mode bits already
+// managed == 0: an ALLOW entry granting write-class rights (writing or
+// removing entries, rewriting the ACL itself) fails. DENY entries only
+// restrict, and read-only grants match what the mode bits already
 // permit on shared system directories — macOS home directories carry a
 // "group:everyone deny delete" entry — so both are tolerated.
 //
@@ -80,11 +77,10 @@ import (
 	"unsafe"
 )
 
-// checkManagedACL enforces the managed-entry ACL policy on macOS: an
-// extended ACL entry on a file or directory kind-ocp manages is a
-// modification from outside its own writes and fails closed, because an
-// entry can grant access the mode bits do not show (a 0600 kubeconfig
-// with an "everyone allow read,write" entry is world-readable in fact).
+// checkManagedACL enforces the managed-entry ACL policy on macOS: any
+// extended ACL entry fails closed, because an entry can grant access
+// the mode bits do not show (a 0600 kubeconfig with an "everyone allow
+// read,write" entry is world-readable in fact).
 func checkManagedACL(path string) error {
 	return aclCheck(path, true)
 }

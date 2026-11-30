@@ -13,12 +13,13 @@ import (
 // generator's constant.
 const modulePath = "github.com/openshift/api"
 
-// TestModulePin pins the generated pin file against the module graph the
-// test binary was built from: the version go.mod requires must be the
-// one embedded, and the embedded commit must be a full SHA that extends
-// the version's own pseudo-version commit prefix. A go.mod bump without
-// a regeneration fails here, at build time, instead of fetching one
-// commit's CRDs under another commit's name at create time.
+// TestModulePin pins the generated pin file against the module graph
+// the test binary was built from: the version go.mod requires must be
+// the one embedded, and the embedded commit must be a full SHA that
+// extends the version's own pseudo-version commit prefix. A go.mod
+// bump without a regeneration fails here, at build time, instead of
+// fetching one commit's CRDs under another commit's name at create
+// time.
 func TestModulePin(t *testing.T) {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {
@@ -73,21 +74,14 @@ func isHex(s string) bool {
 // TestCRDSourcesAgainstModule pins the CRD path map against the pinned
 // openshift/api module in the local module cache: every entry's path
 // must exist there, every file must be exactly the CRD its entry
-// claims — one object, a CustomResourceDefinition, with the expected
-// metadata.name — and every file's SHA-256 must be the one
-// ModuleDigests records (a go.mod bump without a regeneration fails
-// here, at build time, not as a create-run digest refusal). Every
-// manifest must also pass realCRDSchema, Verify's realness check — the
-// check's structural assumption (root properties, no root
-// preserve-unknown) holds for every real manifest and fails for every
-// config-openshift placeholder, and a module bump that broke it would
-// otherwise turn every real cluster's verify FAIL. And no manifest may
-// exceed ModuleMaxManifestBytes, the bound cache reads stop at. The
-// module and the repository at the pinned commit carry the same bytes,
-// so this validates the runtime fetch's paths and expectations without
-// the network. A module bump that reshapes the
-// zz_generated.crd-manifests layout fails here, at build time, instead
-// of as a create-run fetch error.
+// claims, every file's SHA-256 must be the one ModuleDigests records,
+// every manifest must pass realCRDSchema (Verify's realness check —
+// a module bump that broke its structural assumption would otherwise
+// turn every real cluster's verify FAIL), and no manifest may exceed
+// ModuleMaxManifestBytes, the bound cache reads stop at. The module
+// and the repository at the pinned commit carry the same bytes, so
+// this validates the runtime fetch's paths and expectations without
+// the network.
 func TestCRDSourcesAgainstModule(t *testing.T) {
 	if len(CRDSources) != 18 {
 		t.Errorf("CRDSources has %d entries, want the 18 platform CRDs", len(CRDSources))
@@ -134,9 +128,7 @@ func TestCRDSourcesAgainstModule(t *testing.T) {
 				src.Name, ModuleDigests[src.Name], src.Path, got)
 		}
 		// The traits Verify's realness check reads, pinned by running
-		// the check itself over the module's manifests: a real CRD
-		// that failed its own layer's check would FAIL every honest
-		// verify.
+		// the check itself over the module's manifests.
 		if real, why := realCRDSchema(obj); !real {
 			t.Errorf("CRD %s: the pinned module's manifest fails Verify's realness check (%s) — the check's traits no longer fit the module; revisit them with the check", src.Name, why)
 		}
@@ -159,10 +151,9 @@ func TestCRDSourcesAgainstModule(t *testing.T) {
 }
 
 // moduleDir resolves the pinned module's directory in the local module
-// cache with `go list -m`, the same resolution the generator and the
-// PoC's staging step use. It runs from this package's directory, inside
-// the module, and needs no network: the module is in the build graph
-// (the anchor import in pin.go), so it is already downloaded.
+// cache with `go list -m`. It runs from this package's directory,
+// inside the module, and needs no network: the module is in the build
+// graph (the anchor import in pin.go), so it is already downloaded.
 func moduleDir(t *testing.T) string {
 	t.Helper()
 	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", modulePath)

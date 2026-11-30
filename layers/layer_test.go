@@ -50,13 +50,10 @@ func TestRegistry(t *testing.T) {
 	}
 }
 
-// Layer names become cache directories under the state root
-// (state.Store.CacheDirFor). The registry distinguishes layers by exact
-// string, so two names differing only by case would be two layers
-// sharing one directory on a case-insensitive filesystem (macOS
-// resolves ACME-cache and acme-cache to the same directory). The
-// registry must refuse such names at registration — before any layer
-// runs — and must not store a layer it refused.
+// Layer names become cache directories; on a case-insensitive
+// filesystem two names differing only by case are one directory, so
+// the registry must refuse such names at registration — and not store
+// the layer it refused.
 func TestRegistryRejectsUnsafeNames(t *testing.T) {
 	for _, name := range []string{
 		"ACME-cache", // case variant of a valid name: the alias itself

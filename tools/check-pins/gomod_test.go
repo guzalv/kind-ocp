@@ -166,14 +166,11 @@ func TestKindLibraryVersionRefusesAMalformedRequirement(t *testing.T) {
 	}
 }
 
-// TestKindLibraryVersionRefusesConflictingRequirements pins the
-// ambiguity refusal: requirements naming different versions do not
-// resolve to a pin by file order — the inventory is ambiguous and
-// the run fails (the review round's probe: the first version in
-// document order was silently reported as the pin, while the go
-// command's readonly mode refuses the file outright). A version
-// listed more than once is not ambiguous — see the same-version
-// cases above.
+// The ambiguity refusal: requirements naming different versions do
+// not resolve to a pin by file order — the inventory is ambiguous and
+// the run fails (a review round found the first version in document
+// order silently reported as the pin). A version listed more than
+// once is not ambiguous.
 func TestKindLibraryVersionRefusesConflictingRequirements(t *testing.T) {
 	cases := []struct {
 		name  string

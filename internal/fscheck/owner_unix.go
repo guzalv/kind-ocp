@@ -8,9 +8,9 @@ import (
 	"syscall"
 )
 
-// ownedByCurrentUser reports whether info's entry belongs to the invoking
-// user. A state entry owned by anyone else (a tree restored with different
-// ownership, a directory another user pre-created) is not trusted.
+// ownedByCurrentUser requires that the entry belong to the invoking user:
+// entries owned by anyone else (a tree restored with different
+// ownership, a directory another user pre-created) are not trusted.
 func ownedByCurrentUser(path string, info os.FileInfo) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -22,8 +22,8 @@ func ownedByCurrentUser(path string, info os.FileInfo) error {
 	return nil
 }
 
-// ownedByUserOrRoot reports whether info's entry belongs to the invoking
-// user or to root (system directories such as /, /usr, or /tmp).
+// ownedByUserOrRoot requires that the entry belong to the invoking user
+// or root (system directories such as /, /usr, or /tmp).
 func ownedByUserOrRoot(path string, info os.FileInfo) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {

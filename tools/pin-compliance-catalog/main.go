@@ -1,100 +1,26 @@
 // Command pin-compliance-catalog regenerates the Compliance Operator
 // fitness proof's committed catalog manifests
 // (internal/verify/compliance/catalog/manifests) from pinned image
-// digests.
+// digests: the bundle image's /manifests content with every floating
+// image reference rewritten to an immutable digest, so what OLM
+// installs is exactly what is committed here.
 //
-// The proof does not install from an upstream catalog. Upstream's
-// catalog — the digest the PoC carried — names a bundle by the floating
-// tag :latest, and the bundle's ClusterServiceVersion pins nothing: its
-// Deployment image and RELATED_IMAGE_OPERATOR, RELATED_IMAGE_OPENSCAP,
-// and RELATED_IMAGE_PROFILE all carry :master tags, so a registry tag
-// change could change which code OLM installs without any change to
-// this repo. Instead, the proof carries its own catalog: the bundle
-// manifests below are the pinned bundle image's /manifests content with
-// every image reference rewritten to an immutable digest, and the proof
-// assembles them into a file-based catalog whose bundle entry embeds
-// the manifests inline (no bundle image is pulled at proof time at
-// all). What OLM installs is exactly what is committed here.
+// The registry reads go through a pinned crane, built per run into a
+// private directory. Every index the tool trusts is bound to its pin
+// by the tool's own hash of the exact bytes `crane manifest` printed,
+// because the pinned crane's fetcher substitutes the registry's
+// Docker-Content-Digest header for its own computation on signed
+// schema-1 responses. Blobs are read as pull-then-export so their
+// digest check cannot be skipped, and no tag is ever resolved. The
+// crane subprocess runs in a private, explicitly empty credential
+// environment (craneChildEnv). What the tool vouches for is its own
+// hashes on the content that matters, not every byte crane exchanges.
 //
-// The registry reads go through a pinned crane
-// (github.com/google/go-containerregistry/cmd/crane, built once per
-// run into a private temporary directory at the version below, so the
-// version is fixed and the module's checksums are verified on
-// download — nothing joins this repo's module graph). Every index the
-// tool trusts is bound to its pin by the tool's own hash: the exact
-// bytes `crane manifest` printed are hashed against the requested
-// digest before they are parsed, because the pinned crane's fetcher
-// substitutes the registry's Docker-Content-Digest header for its own
-// computation when a response is a signed schema-1 manifest, and
-// `crane manifest` prints those bytes without a media-type check.
-// The bundle's two platform images are then pulled by the concrete
-// child digests that verified index names. A direct pull applies
-// crane's schema-1 rejection to the fetched child; the --platform
-// resolution path does not, because it fetches the child through the
-// index entry's media type and never sees the response's own. Blobs
-// are read in two steps so their digest check cannot be skipped:
-// `crane pull` first writes each platform's image to a local archive
-// — its writer copies every compressed layer through EOF, which is
-// exactly when crane checks the blob digest — and `crane export - -`
-// then unpacks that archive from stdin without contacting a registry
-// again. (Exporting straight from the registry would stop reading
-// each layer at the tar end marker inside it, before the checksum is
-// checked.) The tool requests digests only — no tag is ever
-// resolved — and its own code is limited to comparing the two
-// platform exports, rewriting the known floating image references,
-// validating, and writing.
-//
-// The crane subprocess runs in a private, explicitly empty credential
-// environment (craneChildEnv): a fresh HOME and XDG_RUNTIME_DIR, an
-// empty Docker config in a private DOCKER_CONFIG, and nothing
-// inherited but the system PATH, the temporary directory, proxy
-// settings, and CA bundle locations. The maintainer's registry
-// credentials and custom Docker HTTP headers cannot reach a registry's
-// auth challenge, so a compromised registry that names a token realm
-// cannot be answered with one. Crane sends no inherited registry
-// credentials or Docker HTTP headers — it can still obtain and send
-// anonymous bearer tokens, and its requests travel through any
-// configured proxy, proxy credentials included. What the tool vouches
-// for is its own hashes on the content that matters — the manifests
-// it hashes itself and the layers whose pulls crane digest-verifies —
-// not every byte crane exchanges.
-//
-// Pins, all immutable and all verified for both linux/amd64 and
-// linux/arm64 before anything is written:
-//
-//   - compliance.BundleImage: the bundle image the manifests are
-//     extracted from.
-//     The extraction requires the /manifests content to be byte-identical
-//     across the two platforms, so the committed catalog is
-//     platform-independent.
-//   - compliance.ImagePins: the floating reference each workload image
-//     is known by
-//     in the bundle's CSV, and the digest that reference must be
-//     rewritten to.
-//   - the proof's catalog server image, read from the proof's own
-//     compliance.DefaultCatalogServerImage so the tool's verification
-//     and the proof's deployment cannot drift apart.
-//
-// Beyond the pin table, the tool verifies the effective image
-// references the rewritten CSV carries — what the proof will actually
-// pull — the same way: every reference must be a manifest list carrying
-// both platforms, so the proof works unchanged on amd64 and arm64
-// hosts.
-//
-// To bump the Compliance Operator: resolve the new bundle digest and
-// the digests its CSV's floating references currently point at (for
-// both platforms), edit the pins in internal/verify/compliance, run
-// `make pin-compliance-catalog`, commit the regenerated manifests, and
-// re-run the live proof (the tagged integration test) on both default
-// clusters. The tool refuses to write anything unless every check
-// passes: a pin that stops resolving, loses a platform, or yields a
-// bundle whose platforms disagree leaves the working tree alone.
-//
-// Run via `make pin-compliance-catalog` or
-// `go run ./tools/pin-compliance-catalog`; the result is committed, so
-// builds, tests, and the proof itself need no network. Regeneration
-// does: the registries, and on first use the pinned crane's module
-// download.
+// To bump the Compliance Operator: resolve the new digests, edit the
+// pins in internal/verify/compliance, run `make
+// pin-compliance-catalog`, commit the regenerated manifests, and
+// re-run the live proof. The tool refuses to write anything unless
+// every check passes.
 package main
 
 import (
@@ -122,37 +48,29 @@ import (
 )
 
 // The crane pin and the bundle and image pins live in
-// internal/verify/compliance (next to the proof's own server-image
-// pin), so the tool, the proof, and tools/check-pins read one source.
+// internal/verify/compliance, so the tool, the proof, and
+// tools/check-pins read one source.
 //
 // runTimeout bounds one whole regeneration: the registry reads, and on
 // first use the module download and build of the pinned crane.
 const runTimeout = 30 * time.Minute
 
-// outputDir is the committed directory the manifests are written to,
-// relative to the repository root (the tool is run from there).
 const outputDir = "internal/verify/compliance/catalog/manifests"
 
-// platforms is the platform set every pin, the server image, and the
-// bundle extraction is verified against: kind-ocp runs on amd64 and
-// arm64 developer machines and CI runners, and a manifest list missing
-// either platform would make the proof work on one and fail on the
-// other.
+// platforms is the platform set every pin and the bundle extraction is
+// verified against: kind-ocp runs on amd64 and arm64 developer
+// machines and CI runners, and a manifest list missing either platform
+// would make the proof work on one and fail on the other.
 var platforms = [][2]string{{"linux", "amd64"}, {"linux", "arm64"}}
 
-// digestPattern matches an exact sha256 digest.
 var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// digestRefPattern matches a whole digest-pinned image reference —
-// registry and repository plus an exact sha256 digest — the only shape
-// the tool ever asks a registry for.
 var digestRefPattern = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 
 // manifestNamePattern matches the file names the committed catalog can
-// carry: one flat .yaml file name. The assembly embeds
-// catalog/manifests/*.yaml exactly, so a subdirectory, a path escape,
-// or a non-YAML file would be silently dropped by the proof — the
-// writer refuses those names before touching anything.
+// carry: the assembly embeds catalog/manifests/*.yaml exactly, so a
+// subdirectory, a path escape, or a non-YAML file would be silently
+// dropped by the proof — the writer refuses those names.
 var manifestNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*\.yaml$`)
 
 func main() {
@@ -163,11 +81,8 @@ func main() {
 }
 
 // run is one whole regeneration: it owns the pinned crane's private
-// workspace for the run — created first, removed by a deferred cleanup
-// registered the moment the directory exists, so every path out of the
-// run (a failed build, a refused pin, a completed regeneration)
-// removes it. A hard kill of the process leaves it behind like any
-// other temporary file the operating system reclaims.
+// workspace for the run — created first, removed by a deferred cleanup,
+// so every path out of the run removes it.
 func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()
@@ -181,8 +96,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// Built once per run; every invocation below goes through the one
-	// bound runner.
+	// Built once per run; every invocation goes through the one bound
+	// runner.
 	if err := buildCrane(ctx, ws); err != nil {
 		return err
 	}
@@ -199,8 +114,7 @@ func run() error {
 	}
 
 	// The proof's catalog server image, verified through the proof's
-	// own pin: the tool and the proof read the same constant, so they
-	// cannot drift apart.
+	// own pin so the tool and the proof cannot drift apart.
 	if err := verifyManifestList(ctx, crane, compliance.DefaultCatalogServerImage); err != nil {
 		return err
 	}
@@ -225,10 +139,9 @@ func run() error {
 	fmt.Printf("validated the CSV %s (version %s): every image reference carries a digest\n", csv.Name, csv.Version)
 
 	// The effective workload references — what the rewritten CSV
-	// actually carries, not what the pin table says — verified the
-	// same way as the pins: a reference the CSV already pins by digest
-	// outside the rewrite table must fail here, not on a
-	// single-platform host at proof time.
+	// carries, not what the pin table says — verified the same way: a
+	// reference the CSV pins outside the rewrite table must fail here,
+	// not on a single-platform host at proof time.
 	for _, ref := range dedupe(csv.Images) {
 		if err := verifyManifestList(ctx, crane, ref); err != nil {
 			return err
@@ -246,20 +159,14 @@ func run() error {
 }
 
 // craneRunner runs the pinned crane with the given arguments and
-// returns its stdout. stdin, when not nil, is piped to the command —
-// `crane export - -` reads the docker archive to unpack from there.
-// stderr is kept for the error path only. The read-path helpers take
-// it as a parameter so the tests can supply a fake and pin their
-// sequencing without a network; run supplies the one bound to its
-// workspace.
+// returns its stdout. The read-path helpers take it as a parameter so
+// the tests can supply a fake without a network.
 type craneRunner func(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error)
 
 // craneRunnerFor binds one workspace into a crane runner: every
-// invocation is the workspace's built binary, by absolute path,
-// executed directly — not through `go run` — so an expired context
-// kills crane itself rather than a wrapper whose child keeps the
-// output pipes open, and every invocation carries the isolated
-// credential environment newCraneCmd builds.
+// invocation is the built binary, executed directly — not through
+// `go run` — so an expired context kills crane itself rather than a
+// wrapper whose child keeps the output pipes open.
 func craneRunnerFor(ws *craneWorkspace) craneRunner {
 	return func(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
 		cmd := newCraneCmd(ctx, ws, args...)
@@ -274,11 +181,6 @@ func craneRunnerFor(ws *craneWorkspace) craneRunner {
 	}
 }
 
-// newCraneCmd builds one crane invocation from the workspace: the
-// built binary, by absolute path, carrying the isolated credential
-// environment. It is its own function so the wiring is pinnable
-// without building crane: the command the runner executes must never
-// inherit the process's environment (see craneChildEnv).
 func newCraneCmd(ctx context.Context, ws *craneWorkspace, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, ws.bin, args...)
 	cmd.Env = craneChildEnv(os.Environ(), ws)
@@ -287,28 +189,14 @@ func newCraneCmd(ctx context.Context, ws *craneWorkspace, args ...string) *exec.
 
 // craneWorkspace is the pinned crane's private per-run world: the
 // built binary and the isolated credential environment every crane
-// invocation runs in. run creates it, and its deferred cleanup removes
-// the tree it was laid out in when the run ends, on success and failure
-// alike.
+// invocation runs in.
 type craneWorkspace struct {
-	// bin is the built crane binary, <root>/bin/crane.
-	bin string
-
-	// dockerConfig is a private DOCKER_CONFIG directory whose
-	// config.json is an explicitly empty Docker config: no
-	// credentials, no credential store, no HTTP headers.
+	bin          string
 	dockerConfig string
-
-	// home and xdgRuntime are private, empty replacements for HOME
-	// and XDG_RUNTIME_DIR.
-	home       string
-	xdgRuntime string
+	home         string
+	xdgRuntime   string
 }
 
-// newCraneWorkspace lays out the private directory tree the pinned
-// crane is built into and run from: the binary's directory, the
-// explicitly empty Docker config, and the empty HOME and
-// XDG_RUNTIME_DIR replacements.
 func newCraneWorkspace(root string) (*craneWorkspace, error) {
 	ws := &craneWorkspace{
 		bin:          filepath.Join(root, "bin", "crane"),
@@ -323,8 +211,7 @@ func newCraneWorkspace(root string) (*craneWorkspace, error) {
 	}
 	// The Docker config must exist and be valid, not merely be pointed
 	// at: the pinned keychain treats an absent config as "look
-	// somewhere else" (the home config, then the Podman files), so the
-	// empty config has to be found for the isolation to hold.
+	// somewhere else" (the home config, then the Podman files).
 	if err := os.WriteFile(filepath.Join(ws.dockerConfig, "config.json"), []byte("{}\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("writing the empty Docker config: %w", err)
 	}
@@ -346,10 +233,9 @@ func buildCrane(ctx context.Context, ws *craneWorkspace) error {
 }
 
 // craneEnvPassthrough is the allowlist of environment variables the
-// crane subprocess inherits from the maintainer's environment: what
-// it needs to reach the registries — the system PATH, the temporary
-// directory, the proxy configuration, and custom CA bundle locations
-// — and nothing else.
+// crane subprocess inherits: what it needs to reach the registries —
+// PATH, the temporary directory, proxy configuration, and CA bundle
+// locations — and nothing else.
 var craneEnvPassthrough = []string{
 	"PATH",
 	"TMPDIR",
@@ -358,37 +244,18 @@ var craneEnvPassthrough = []string{
 	"SSL_CERT_FILE", "SSL_CERT_DIR",
 }
 
-// craneChildEnv builds the environment the crane subprocess runs in
-// from the maintainer's environment parent: the passthrough allowlist
-// above, with every variable the pinned crane's credential lookup
-// reads replaced by a private, explicitly empty counterpart. The
-// pinned crane's default keychain (pkg/authn/keychain.go) reads, in
-// order, $HOME/.docker/config.json, $DOCKER_CONFIG/config.json,
+// craneChildEnv builds the environment the crane subprocess runs in:
+// the passthrough allowlist, with every variable the pinned crane's
+// credential lookup reads replaced by a private, empty counterpart.
+// The keychain reads $HOME/.docker/config.json, $DOCKER_CONFIG,
 // $REGISTRY_AUTH_FILE, and $XDG_RUNTIME_DIR/containers/auth.json, and
-// its root command adds the Docker config's HTTPHeaders to every
-// request. The replacements leave every one of those sources empty or
-// absent:
-//
-//   - HOME and XDG_RUNTIME_DIR point at empty private directories, so
-//     the home config and the Podman auth file resolve to paths that
-//     do not exist. HOME is replaced rather than dropped because the
-//     keychain's home lookup falls back to querying the operating
-//     system for the user's home directory when the variable is
-//     empty; XDG_RUNTIME_DIR because an unset variable would turn the
-//     Podman auth path into one relative to the working directory.
-//   - DOCKER_CONFIG points at a directory whose config.json is an
-//     explicitly empty Docker config, so the keychain resolves
-//     anonymous for every registry and the root command adds no
-//     headers.
-//   - REGISTRY_AUTH_FILE is simply not passed through.
-//
-// A registry that answers a read with an auth challenge naming a token
-// realm therefore cannot be answered with the maintainer's
-// credentials: crane sends no inherited registry credentials or Docker
-// HTTP headers. It can still obtain and send anonymous bearer tokens,
-// and its requests can use a passed-through proxy's credentials; what
-// the tool trusts is its own hashes on the verified manifests and
-// layers, not the anonymous fetch itself.
+// the root command adds the Docker config's HTTPHeaders to every
+// request. HOME is replaced rather than dropped because the keychain's
+// home lookup falls back to querying the operating system when the
+// variable is empty. A registry's auth challenge therefore cannot be
+// answered with the maintainer's credentials — though crane can still
+// obtain anonymous bearer tokens, so what the tool trusts is its own
+// hashes on the verified manifests and layers.
 func craneChildEnv(parent []string, ws *craneWorkspace) []string {
 	var env []string
 	for _, entry := range parent {
@@ -407,11 +274,7 @@ func craneChildEnv(parent []string, ws *craneWorkspace) []string {
 // verifyManifestList asks the pinned crane for one reference's
 // manifest, hashes the exact bytes it printed against the requested
 // digest, and refuses anything that is not a manifest list carrying
-// every platform the proof runs on. The reference must be
-// digest-pinned: the tool never resolves a tag. This check reads the
-// index alone — the entries it advertises, not the children: only the
-// bundle's child manifests and layers are ever pulled during
-// regeneration.
+// every platform the proof runs on. The tool never resolves a tag.
 func verifyManifestList(ctx context.Context, crane craneRunner, ref string) error {
 	if !digestRefPattern.MatchString(ref) {
 		return fmt.Errorf("%q is not an exact digest-pinned image reference — the tool never resolves a tag", ref)
@@ -425,12 +288,10 @@ func verifyManifestList(ctx context.Context, crane craneRunner, ref string) erro
 // reference carries — the tool's own hash, not crane's. The pinned
 // crane's fetcher substitutes the registry's Docker-Content-Digest
 // header for its own computation when a response is a signed schema-1
-// manifest (pkg/v1/remote/fetcher.go), and `crane manifest` prints
-// those bytes without a media-type check, so a lying registry can
-// hand crane bytes that do not hash to the requested digest at all.
-// Nothing downstream — the platform coverage check, the child
-// selection, the pulls — runs before this hash has bound the bytes to
-// the pin.
+// manifest, and `crane manifest` prints those bytes without a
+// media-type check, so a lying registry can hand crane bytes that do
+// not hash to the requested digest at all. Nothing downstream runs
+// before this hash has bound the bytes to the pin.
 func fetchVerifiedIndex(ctx context.Context, crane craneRunner, ref string) (imageIndex, error) {
 	manifest, err := crane(ctx, nil, "manifest", ref)
 	if err != nil {
@@ -442,8 +303,6 @@ func fetchVerifiedIndex(ctx context.Context, crane craneRunner, ref string) (ima
 	return parseManifestList(manifest, ref)
 }
 
-// verifyFetchedDigest hashes the exact bytes a `crane manifest` call
-// returned against the digest the reference asked for.
 func verifyFetchedDigest(manifest []byte, ref string) error {
 	_, want, _ := strings.Cut(ref, "@")
 	sum := sha256.Sum256(manifest)
@@ -454,8 +313,6 @@ func verifyFetchedDigest(manifest []byte, ref string) error {
 	return nil
 }
 
-// parseManifestList decodes one manifest and refuses it unless it is
-// a manifest list carrying every platform the proof runs on.
 func parseManifestList(manifest []byte, ref string) (imageIndex, error) {
 	var index imageIndex
 	if err := json.Unmarshal(manifest, &index); err != nil {
@@ -470,16 +327,13 @@ func parseManifestList(manifest []byte, ref string) (imageIndex, error) {
 	return index, nil
 }
 
-// imageIndex is the manifest-list shape the verification and the
-// child selection read: the child entries and their digests, media
-// types, and platforms.
 type imageIndex struct {
 	Manifests []indexEntry `json:"manifests"`
 }
 
 // indexEntry is one child of a manifest list. An attestation entry
 // carries the unknown/unknown platform or none; entries without an
-// exact platform match are simply not matches.
+// exact platform match are not matches.
 type indexEntry struct {
 	MediaType string         `json:"mediaType"`
 	Digest    string         `json:"digest"`
@@ -489,21 +343,18 @@ type indexEntry struct {
 // imageManifestMediaTypes are the concrete image-manifest media types
 // the tool is willing to pull: an OCI image manifest or a Docker v2
 // image manifest. A nested index is not a concrete image, and the
-// schema-1 shapes are exactly the compatibility path whose digest
-// handling this tool does not rely on — neither is ever selected.
+// schema-1 shapes are the compatibility path whose digest handling
+// this tool does not rely on.
 var imageManifestMediaTypes = map[string]bool{
 	"application/vnd.oci.image.manifest.v1+json":           true,
 	"application/vnd.docker.distribution.manifest.v2+json": true,
 }
 
 // concreteImageChild returns the child the verified index names for
-// one platform: the first entry, in index order, whose platform
-// matches the required one exactly and whose media type is a concrete
-// image manifest with a well-formed digest, rendered as a
-// digest-pinned reference in the index's own repository. An entry
-// that matches the platform but carries another media type — a nested
-// index, a schema-1 manifest — is not a candidate; a platform with no
-// concrete image child is a refusal naming the platform.
+// one platform, as a digest-pinned reference in the index's own
+// repository. An entry that matches the platform but carries another
+// media type — a nested index, a schema-1 manifest — is not a
+// candidate.
 func concreteImageChild(index imageIndex, ref, os, arch string) (string, error) {
 	repo, _, _ := strings.Cut(ref, "@")
 	for _, m := range index.Manifests {
@@ -523,11 +374,6 @@ type indexPlatform struct {
 	Architecture string `json:"architecture"`
 }
 
-// missingPlatforms returns the platforms the proof requires that a
-// manifest list's entries do not cover. For the pins, the server
-// image, and the CSV's references this is the whole check: what is
-// verified is the pinned index's advertised entries, and only the
-// bundle's child manifests and layers are pulled.
 func missingPlatforms(manifests []indexEntry) []string {
 	var missing []string
 	for _, platform := range platforms {
@@ -549,23 +395,12 @@ func missingPlatforms(manifests []indexEntry) []string {
 // exportBundleManifests returns the bundle image's /manifests files,
 // read separately for both required platforms and returned only when
 // the two carry byte-identical content: the committed catalog is
-// platform-independent by construction, not by assumption.
-//
-// The bundle's index is fetched once and bound to the pin by the
-// tool's own hash (fetchVerifiedIndex), and each platform's image is
-// then pulled by the concrete child digest that verified index names
-// for it — never through crane's --platform resolution. The direct
-// pull applies crane's schema-1 rejection to the fetched child and
-// must hash the child's bytes to the digest the verified index
-// carries; the --platform path fetches the child through the index
-// entry's media type instead of the response's own, so a signed
-// schema-1 child response naming the right header digest would pass
-// that fetch unhashed. A digest that pointed at a plain
-// single-platform manifest is still refused before any pull: the
-// child selection reads the index, and a manifest with no list of
-// children is not one — crane would return a plain manifest unchanged
-// for either --platform value, and the comparison below would agree
-// trivially.
+// platform-independent by construction. Each platform's image is
+// pulled by the concrete child digest the verified index names for it
+// — never through crane's --platform resolution, which fetches the
+// child through the index entry's media type instead of the
+// response's own and so skips the schema-1 rejection a direct pull
+// applies.
 func exportBundleManifests(ctx context.Context, crane craneRunner, image string) (map[string][]byte, error) {
 	if !digestRefPattern.MatchString(image) {
 		return nil, fmt.Errorf("%q is not an exact digest-pinned image reference — the tool never resolves a tag", image)
@@ -610,27 +445,14 @@ func exportBundleManifests(ctx context.Context, crane craneRunner, image string)
 
 // pullAndExportBundle reads one platform image's /manifests files in
 // two steps, so every blob byte is digest-verified before anything is
-// parsed:
-//
-//   - `crane pull` writes the image to a local archive first. The
-//     archive writer copies each compressed layer through EOF, and
-//     crane checks the blob digest exactly then, so a pull that
-//     succeeds has verified every byte it wrote against the
-//     manifest's digests. The reference is the concrete child digest
-//     the verified index named — pulled directly, not through
-//     --platform resolution — so the fetch is bound to that digest
-//     from the response's own media type: any response that is not a
-//     signed schema-1 manifest must hash to the requested digest, and
-//     a signed schema-1 one is rejected by crane's Image() outright.
-//   - `crane export - -` then unpacks that local archive from stdin
-//     and writes the filesystem tarball to stdout. It contacts no
-//     registry, so what it unpacks is exactly what the pull verified.
-//
-// Reading the export straight from the registry instead
-// (`crane export --platform`) would stop at the tar end marker inside
-// each layer — before the checksum check — so the exported bytes
-// would be trusted without verification. A failed pull, a checksum
-// mismatch included, fails here before the export runs.
+// parsed: `crane pull` writes a local archive first (its writer copies
+// each compressed layer through EOF, which is exactly when crane
+// checks the blob digest), and `crane export - -` then unpacks that
+// archive without contacting a registry again. Reading the export
+// straight from the registry instead (`crane export --platform`)
+// would stop at the tar end marker inside each layer — before the
+// checksum check — so the exported bytes would be trusted without
+// verification.
 func pullAndExportBundle(ctx context.Context, crane craneRunner, image string) (map[string][]byte, error) {
 	dir, err := os.MkdirTemp("", "pin-compliance-catalog-")
 	if err != nil {
@@ -662,11 +484,9 @@ func pullAndExportBundle(ctx context.Context, crane craneRunner, image string) (
 // stripped. The read is strict: a corrupt archive, an unreadable
 // entry, two entries claiming the same name, or a missing tar end
 // marker fail instead of yielding a partial file set. The end-marker
-// check covers the truncations Go's own tar reader accepts — an
-// archive cut at a header boundary, or after a single zero block. It
-// does not try to tell a real marker from zero-filled entry data: the
-// bytes are indistinguishable, and the digest-verified pull is what
-// bounds that ambiguity.
+// check covers the truncations Go's own tar reader accepts; it does
+// not try to tell a real marker from zero-filled entry data, which
+// the digest-verified pull is what bounds.
 func readBundleFiles(tarball []byte) (map[string][]byte, error) {
 	files := map[string][]byte{}
 	source := bytes.NewReader(tarball)
@@ -678,7 +498,7 @@ func readBundleFiles(tarball []byte) (map[string][]byte, error) {
 			// blocks in a complete archive, after one, or at a header
 			// boundary when the archive is cut short. Require the full
 			// two-block marker: the last 1024 bytes the reader
-			// consumed — and anything after them — must be zero.
+			// consumed must be zero.
 			consumed := len(tarball) - source.Len()
 			if consumed < 1024 || !allZeros(tarball[consumed-1024:]) {
 				return nil, errors.New("the export's two-block tar end marker is missing — the archive is truncated or corrupt")
@@ -704,7 +524,6 @@ func readBundleFiles(tarball []byte) (map[string][]byte, error) {
 	}
 }
 
-// allZeros reports whether b is entirely zero bytes.
 func allZeros(b []byte) bool {
 	for _, v := range b {
 		if v != 0 {
@@ -714,8 +533,6 @@ func allZeros(b []byte) bool {
 	return true
 }
 
-// compareManifestSets fails when two platforms' file sets or file
-// contents differ, naming the first difference.
 func compareManifestSets(a, b map[string][]byte, aPlatform, bPlatform [2]string) error {
 	aName := aPlatform[0] + "/" + aPlatform[1]
 	bName := bPlatform[0] + "/" + bPlatform[1]
@@ -737,8 +554,6 @@ func compareManifestSets(a, b map[string][]byte, aPlatform, bPlatform [2]string)
 	return nil
 }
 
-// csvSummary is the shape of the bundle's ClusterServiceVersion the
-// tool validates: its identity and its image references.
 type csvSummary struct {
 	Name    string
 	Version string
@@ -836,9 +651,8 @@ func validateCSV(manifests map[string][]byte) (*csvSummary, error) {
 }
 
 // rewriteManifests applies every pin to every manifest file, and
-// refuses the result when any file still mentions a floating :master or
-// :latest reference — an unknown floating reference must fail the bump,
-// not ship.
+// refuses the result when any file still mentions a floating :master
+// or :latest reference.
 func rewriteManifests(manifests map[string][]byte, pins []compliance.ImagePin) (map[string][]byte, error) {
 	rewritten := make(map[string][]byte, len(manifests))
 	for name, content := range manifests {
@@ -883,14 +697,10 @@ func dedupe(refs []string) []string {
 	return out
 }
 
-// writeManifests writes the manifest set to dir, and removes stale
-// .yaml files the new set no longer carries, so the directory mirrors
-// the bundle exactly. Every output name must be a flat .yaml file
-// name — what the committed catalog's embed and assembly read — and
-// every name is validated before anything is written, created, or
-// removed, so a bad input leaves the working tree alone. Non-YAML
-// files (the README) are left alone. A file whose content would not
-// change is not rewritten.
+// writeManifests writes the manifest set to dir and removes stale
+// .yaml files the new set no longer carries. Every output name is
+// validated before anything is written, created, or removed, so a bad
+// input leaves the working tree alone.
 type writeSummary struct {
 	files int
 	bytes int

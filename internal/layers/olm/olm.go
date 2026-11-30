@@ -1,48 +1,21 @@
 // Package olm implements the olm layer: it installs upstream OLM
 // (operator-framework) from a pinned release onto the cluster.
 //
-// Ported from the PoC's install_olm (stackrox PR #23841): server-side
-// apply for the CRDs — the ClusterServiceVersion CRD exceeds the
-// client-side last-applied-configuration annotation limit — a CRD
-// Established wait before any object of the new kinds is applied, and
-// rollout-complete waits (kubectl rollout status semantics) for the
-// olm-operator and catalog-operator Deployments.
+// The release fetch is pinned twice: the version selects the release,
+// and the default release's two manifest files are verified against
+// reviewed SHA-256 digests before anything is decoded or applied —
+// GitHub release assets are mutable under a tag, and these are the
+// bytes applied with cluster-admin credentials. An overridden version
+// has no reviewed digest and is trusted as pinned. The release ships
+// two floating image references, which Apply closes: the
+// catalog-operator's --configmapServerImage is replaced with the
+// pinned configmapRegistryImage setting, and the operatorhubio-catalog
+// CatalogSource (the public community catalog, which nothing kind-ocp
+// targets consumes) is dropped rather than pinned.
 //
-// The release fetch is pinned twice. The version selects the release
-// (AC-4.1), and the default release's two manifest files are verified
-// against reviewed SHA-256 digests before anything is decoded or
-// applied: GitHub release assets are mutable — an asset can be
-// replaced without touching its tag — and these are the bytes that get
-// applied with cluster-admin credentials. An overridden version has no
-// reviewed digest; whoever pins it trusts the release publisher, with
-// the fetch still TLS-authenticated and https-only across redirects
-// (see DefaultVersion).
-//
-// The release manifest ships two floating image references. Apply
-// closes both (AC-4.2), handling exactly these two known fields rather
-// than rewriting the manifest generically:
-//
-//   - the catalog-operator's --configmapServerImage argument names the
-//     image ConfigMap-based CatalogSources are served from at :latest;
-//     Apply replaces it with the pinned configmapRegistryImage setting.
-//   - the operatorhubio-catalog CatalogSource points the cluster at
-//     the public community catalog at :latest and re-polls it every 60
-//     minutes. Nothing kind-ocp targets consumes it (the Compliance
-//     Operator proof installs its own digest-pinned CatalogSource in
-//     the olm namespace), so Apply drops it rather than pinning it. A
-//     cluster that wants the public catalog applies its own
-//     CatalogSource; kind-ocp never removes one already present.
-//
-// Settings (config file, `layers.olm` section; both optional, both
-// pins overridable per AC-4.3):
-//
-//	version: v0.46.0                  # the pinned OLM release to install
-//	configmapRegistryImage: <ref>     # pin for --configmapServerImage
-//
-// Waits are bounded by fixed budgets, not settings: AC-3.1 requires
-// bounded waits, and no documented use case overrides a budget. The
-// CRD Established wait is bounded by crdEstablishedTimeout; each
-// Deployment rollout wait and each Verify read by rolloutTimeout.
+// Settings (`layers.olm`, both optional): version (default v0.46.0)
+// and configmapRegistryImage. Waits are bounded by fixed budgets, not
+// settings (AC-3.1).
 package olm
 
 import (
@@ -65,35 +38,26 @@ import (
 	"github.com/guzalv/kind-ocp/layers"
 )
 
-// Name is the layer's stable identifier, as referenced by profiles and
-// the config file.
+// Name is the layer's stable identifier.
 const Name = "olm"
 
-// The pinned release and the manifests that make it up. The version is
-// the pin (AC-4.1); the manifest names are fixed by the release layout.
+// The pinned release and the manifests that make it up; the manifest
+// names are fixed by the release layout.
 const (
 	// DefaultVersion is the OLM release kind-ocp installs by default,
 	// overridable through the layer's config section. The default's two
 	// manifest files are verified against reviewed SHA-256 digests
-	// (ReviewedReleaseDigests). An override has no reviewed digest, so
-	// whoever sets it trusts the release publisher's bytes: the fetch
-	// stays TLS-authenticated github.com with https-only redirects, but
-	// nothing checks the content against a review.
+	// (ReviewedReleaseDigests); an override has no reviewed digest, so
+	// whoever sets it trusts the release publisher's bytes.
 	DefaultVersion = "v0.46.0"
 
 	// DefaultConfigmapRegistryImage is the pin for the one image
 	// reference the OLM release leaves floating: the catalog-operator's
-	// --configmapServerImage, which the release manifest sets to
-	// quay.io/operator-framework/configmap-operator-registry:latest.
-	// The tag is the operator-registry version this OLM release pins in
-	// its go.mod (v1.73.0 for v0.46.0); the digest is that tag's
-	// manifest on quay.io. Overridable through the layer's
-	// configmapRegistryImage setting (AC-4.3), e.g. for a mirror.
-	//
-	// Upstream publishes no arm64 build of this image at any tag, so
-	// ConfigMap-based CatalogSources cannot run on arm64 clusters
-	// regardless of this pin; image-backed (grpc) CatalogSources —
-	// which everything kind-ocp targets uses — never pull it.
+	// --configmapServerImage. The tag is the operator-registry version
+	// this OLM release pins in its go.mod; overridable through the
+	// configmapRegistryImage setting, e.g. for a mirror. Upstream
+	// publishes no arm64 build of this image at any tag, but nothing
+	// kind-ocp targets uses ConfigMap-based CatalogSources.
 	DefaultConfigmapRegistryImage = "quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709eaadcb33651b7753399532cc636788394023383b54dffc166631627f54"
 
 	crdsManifest = "crds.yaml"
@@ -108,9 +72,8 @@ const defaultCatalogSource = "operatorhubio-catalog"
 // is fetched from.
 const releaseBaseURL = "https://github.com/operator-framework/operator-lifecycle-manager/releases/download"
 
-// The release's operator Deployments, in the olm namespace: the rollouts
-// Apply waits for and Verify asserts. Facts of the release, not
-// configuration.
+// The release's operator Deployments, in the olm namespace: facts of
+// the release, not configuration.
 const (
 	operatorNamespace     = "olm"
 	olmOperatorDeployment = "olm-operator"
@@ -124,31 +87,26 @@ const operatorsAPI = "operators.coreos.com/v1alpha1"
 // fetchTimeout bounds one manifest download.
 const fetchTimeout = 2 * time.Minute
 
-// Wait budgets. Fixed constants, not settings: AC-3.1 requires the
-// waits to be bounded, and no documented use case overrides a budget.
+// Wait budgets: fixed constants, not settings (AC-3.1).
 const (
 	// crdEstablishedTimeout bounds the wait for the release's CRDs to
 	// reach Established after they are applied.
 	crdEstablishedTimeout = 2 * time.Minute
 
 	// rolloutTimeout bounds each operator Deployment's rollout wait in
-	// Apply and, with the same budget, each of Verify's reads. The
-	// PoC's TIMEOUT_ROLLOUT (600 s) covered image pulls on CI runners;
-	// keep that headroom.
+	// Apply and each of Verify's reads.
 	rolloutTimeout = 10 * time.Minute
 )
 
 // versionPattern matches an OLM release tag: v-prefixed semver with an
-// optional pre-release suffix. Anything else — a floating "latest", an
-// unprefixed "0.46.0", a path-injecting "../x" — is rejected when the
-// URL is built, instead of surfacing as a 404 (or a URL pointing
-// somewhere else) at fetch time.
+// optional pre-release suffix. Anything else — a floating "latest", a
+// path-injecting "../x" — is rejected when the URL is built, instead
+// of surfacing as a 404 or a URL pointing somewhere else at fetch
+// time.
 var versionPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
-// settings is the olm layer's resolved configuration: the two pins
-// AC-4.3 makes overridable. DecodeSettings overlays the config file
-// onto defaultSettings, so only explicitly set keys override the
-// defaults.
+// settings is the olm layer's resolved configuration: the two pins.
+// Unset keys keep the defaults.
 type settings struct {
 	Version                string `yaml:"version"`
 	ConfigmapRegistryImage string `yaml:"configmapRegistryImage"`
@@ -191,15 +149,12 @@ type Layer struct{}
 func (Layer) Name() string { return Name }
 
 // Apply converges the cluster to the pinned OLM release: fetch both
-// release manifests, close the release's floating image references
-// (pinReleaseImages), server-side apply the CRDs, wait for them to be
-// Established, apply the remaining objects, then wait for both operator
-// Deployments' rollouts to complete. Re-running is a converge:
-// server-side apply of the same content under the same field manager is
-// a no-op, so a retry after a partial failure completes what is
-// missing. This drops the PoC's "already installed, skip" shortcut —
-// the shortcut could not recover a partial install, and the converge
-// does not need it.
+// release manifests, close the release's floating image references,
+// server-side apply the CRDs, wait for them to be Established, apply
+// the remaining objects, then wait for both operator Deployments'
+// rollouts. Re-running is a converge: server-side apply of the same
+// content under the same field manager is a no-op, so a retry after a
+// partial failure completes what is missing.
 func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	s, err := decodeSettings(env)
 	if err != nil {
@@ -248,10 +203,8 @@ func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	return l.verify(ctx, env, rolloutTimeout)
 }
 
-// verify is Verify with an explicit read budget. Verify passes the
-// production bound (rolloutTimeout); the bounded-read regression test
-// drives this helper with a short budget, which is why the budget is a
-// parameter and not a setting.
+// verify is Verify with an explicit read budget, so the bounded-read
+// regression test can drive it short.
 func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Duration) error {
 	// Validate the same settings Apply does, so a configuration
 	// mistake fails Verify with the mistake, not a cluster error.
@@ -273,10 +226,8 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Dura
 			return fmt.Errorf("deployment %s/%s is not Available: %s", operatorNamespace, deployment, why)
 		}
 	}
-	// The discovery read gets the same bound as the deployment reads
-	// above: an apiserver that wedges discovery must not outlive the
-	// timeout (the caller's context can be unbounded — the CLI passes
-	// context.Background).
+	// The discovery read gets the same bound: the caller's context can
+	// be unbounded (the CLI passes context.Background).
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	served, err := kube.GroupVersionServed(readCtx, client.Discovery, operatorsAPI)
 	cancel()
@@ -290,12 +241,10 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Dura
 }
 
 // fetchRelease downloads both manifests of the pinned release,
-// verifies them against the reviewed digests before decoding (see
-// ReviewedReleaseDigests), and decodes them into objects, CRD manifest
-// first. The transport is a parameter so the fetch, its verification,
-// and the decode are unit-testable against a replaying transport; the
-// fetcher (kube.FetchManifest) owns the HTTP client, its https-only
-// redirect policy, and the download bound (fetchTimeout).
+// verifies them against the reviewed digests before decoding, and
+// decodes them into objects, CRD manifest first. The transport is a
+// parameter so the fetch and verification are unit-testable against a
+// replaying transport.
 func fetchRelease(ctx context.Context, transport http.RoundTripper, version string) ([]*unstructured.Unstructured, error) {
 	var objs []*unstructured.Unstructured
 	for _, file := range []string{crdsManifest, olmManifest} {
@@ -320,35 +269,27 @@ func fetchRelease(ctx context.Context, transport http.RoundTripper, version stri
 }
 
 // reviewedReleaseDigests maps the default release's manifest files to
-// their reviewed SHA-256 digests. GitHub release assets are mutable —
-// a maintainer can replace an asset without touching its tag — so the
-// version pin alone does not bind the bytes, and these are the bytes
-// that get applied with cluster-admin credentials. Only the default
-// release is reviewed; an overridden version is trusted as pinned (see
-// DefaultVersion). Bump these together with DefaultVersion. The table
-// is fixed package data: nothing writes it, at runtime or in tests.
+// their reviewed SHA-256 digests — the table the fetched bytes are
+// verified against, and tools/check-pins reads to compare the live
+// assets against the review. Bump together with DefaultVersion. The
+// table is fixed package data.
 var reviewedReleaseDigests = map[string]string{
 	crdsManifest: "2ecd51a33dfa00a5abcae7bf47bcc4eea6c6d6b4212bb36d6b887aa6ef6d63c5",
 	olmManifest:  "3a6cd5caea67bedc11464ad443fa0826d3777d7f1b4f2dfa00766a739f2ab44c",
 }
 
 // ReviewedReleaseDigests returns a copy of the default release's
-// reviewed manifest digests — the table the default release's fetched
-// bytes are verified against, and the table tools/check-pins reads to
-// compare the live assets against the review. A copy, so an advisory
-// reader cannot modify the verification table.
+// reviewed manifest digests. A copy, so an advisory reader cannot
+// modify the verification table.
 func ReviewedReleaseDigests() map[string]string {
 	return maps.Clone(reviewedReleaseDigests)
 }
 
 // verifyReviewedDigest refuses manifest bytes that are not the reviewed
-// ones. It runs only for reviewed releases — the default; an
-// overridden version is trusted as pinned and skips the check. A
-// default-release file with no recorded digest fails closed: a
-// changed release layout must not silently skip verification. The pin
-// table is a parameter, so the comparison is tested with the caller's
-// own table instead of swapping the production pins, which stay fixed
-// package data.
+// ones. It runs only for the default release; an overridden version is
+// trusted as pinned and skips the check. A default-release file with
+// no recorded digest fails closed: a changed release layout must not
+// silently skip verification.
 func verifyReviewedDigest(digests map[string]string, version, file string, body []byte) error {
 	if version != DefaultVersion {
 		return nil
@@ -372,10 +313,8 @@ func sha256Hex(b []byte) string {
 }
 
 // partitionCRDs splits objects into CustomResourceDefinitions and
-// everything else, preserving order in both. The CRDs must be applied
-// and Established before any object of their kinds is applied: the olm
-// manifest contains CatalogSource, OperatorGroup, ClusterServiceVersion,
-// and OLMConfig objects alongside the core kinds.
+// everything else, preserving order in both: the CRDs must be applied
+// and Established before any object of their kinds is applied.
 func partitionCRDs(objs []*unstructured.Unstructured) (crds, rest []*unstructured.Unstructured) {
 	for _, obj := range objs {
 		if obj.GetKind() == "CustomResourceDefinition" {
@@ -388,7 +327,7 @@ func partitionCRDs(objs []*unstructured.Unstructured) (crds, rest []*unstructure
 }
 
 // crdNames returns the CRD object names — what the Established wait
-// polls, in the same order the CRDs were applied.
+// polls, in apply order.
 func crdNames(crds []*unstructured.Unstructured) []string {
 	names := make([]string, 0, len(crds))
 	for _, obj := range crds {
@@ -402,19 +341,13 @@ func crdNames(crds []*unstructured.Unstructured) []string {
 const configmapServerImageArg = "--configmapServerImage="
 
 // pinReleaseImages closes the two floating image references the OLM
-// release manifest ships (see the package doc), touching nothing else:
-// it drops the operatorhubio-catalog CatalogSource and replaces the
-// catalog-operator's --configmapServerImage argument with
-// configmapRegistryImage, preserving argument order and neighbors.
-//
-// Dropping the catalog is idempotent: a release without it needs no
-// change. The argument rewrite fails closed — a release whose
-// catalog-operator Deployment is missing, or carries no
-// --configmapServerImage argument, is an error rather than a silent
-// pass-through, because the layer would otherwise configure an image
-// reference it never pinned. Only an explicit version bump reaches a
-// changed release layout, and that bump should hit this error, not a
-// floating default.
+// release manifest ships (see the package doc), touching nothing else.
+// The argument rewrite fails closed — a release whose catalog-operator
+// Deployment is missing, or carries no --configmapServerImage
+// argument, is an error rather than a silent pass-through, because the
+// layer would otherwise configure an image reference it never pinned;
+// only an explicit version bump reaches a changed release layout, and
+// that bump should hit this error, not a floating default.
 func pinReleaseImages(objs []*unstructured.Unstructured, configmapRegistryImage string) ([]*unstructured.Unstructured, error) {
 	pinned := make([]*unstructured.Unstructured, 0, len(objs))
 	for _, obj := range objs {

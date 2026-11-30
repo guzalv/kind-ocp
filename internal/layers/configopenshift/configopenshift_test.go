@@ -21,9 +21,9 @@ import (
 	"github.com/guzalv/kind-ocp/layers"
 )
 
-// The ported asset sets, pinned. These are the exact contents reviewed
-// in the PoC (stackrox PR #23841); if an edit changes either set, the
-// change must be deliberate — revisit the layer docs with it.
+// The ported asset sets, pinned: the exact contents reviewed in the
+// PoC (stackrox PR #23841); if an edit changes either set, the change
+// must be deliberate — revisit the layer docs with it.
 var wantCRDNames = []string{
 	"apiservers.config.openshift.io",
 	"infrastructures.config.openshift.io",
@@ -70,10 +70,8 @@ func TestLoadAssets(t *testing.T) {
 	})
 
 	// The structural contract the apply order and the Established wait
-	// depend on: every object in the CRD manifest is a CustomResourceDefinition
-	// of the config.openshift.io group, so a stray object or a foreign
-	// group fails here instead of surfacing as a two-minute wait for a
-	// CRD that does not exist.
+	// depend on: every object in the CRD manifest is a
+	// CustomResourceDefinition of the config.openshift.io group.
 	t.Run("every CRD is a cluster-scoped served v1 with the status subresource and a schema-less root", func(t *testing.T) {
 		// The status subresource is what the Infrastructure status
 		// write goes through, and the preserve-unknown-fields root is
@@ -116,9 +114,6 @@ func TestLoadAssets(t *testing.T) {
 	})
 
 	t.Run("decodes the three ported singletons in document order", func(t *testing.T) {
-		// The exact set pins the Infrastructure/cluster object the
-		// status subresource write targets: the equality cannot pass
-		// without it.
 		var got []string
 		for _, obj := range singletons {
 			got = append(got, obj.GetKind()+"/"+obj.GetName())
@@ -141,10 +136,9 @@ func TestLoadAssets(t *testing.T) {
 	})
 }
 
-// The status payload is ported verbatim from the PoC's
-// `kubectl patch infrastructure cluster --subresource=status`; Sensor's
-// OpenShift detection reads status.platformStatus, so every field here
-// is load-bearing and none may drift silently.
+// The status payload is ported verbatim from the PoC; Sensor's
+// OpenShift detection reads status.platformStatus, so every field
+// here is load-bearing and none may drift silently.
 func TestInfrastructureStatusObject(t *testing.T) {
 	obj := infrastructureStatusObject()
 	if obj.GetAPIVersion() != configAPIVersion || obj.GetKind() != "Infrastructure" || obj.GetName() != "cluster" {
@@ -304,10 +298,10 @@ func TestVerify(t *testing.T) {
 }
 
 // Verify's read must be bounded: under the caller's unbounded context,
-// a wedged apiserver would hang
-// `kind-ocp verify` indefinitely (the CLI hands it
-// context.Background). The fake apiserver stalls the Infrastructure
-// read far beyond the read budget; the read must fail within the bound.
+// a wedged apiserver would hang `kind-ocp verify` indefinitely (the
+// CLI hands it context.Background). The fake apiserver stalls the
+// Infrastructure read far beyond the read budget; the read must fail
+// within the bound.
 func TestVerifyReadIsBounded(t *testing.T) {
 	const readBudget = 200 * time.Millisecond
 	const stall = 3 * time.Second
@@ -340,9 +334,8 @@ func TestVerifyReadIsBounded(t *testing.T) {
 // reads (Established), the singleton applies, and the status
 // subresource apply. It records every call in order, answers creates
 // for CRD names in existing with 409 AlreadyExists (a cluster that
-// already has those CRDs — the layer's bootstrap must skip them, not
-// overwrite them), echoes applied and created bodies back, the way a
-// real apiserver returns the stored object.
+// already has those CRDs — the bootstrap must skip them), and echoes
+// applied and created bodies back.
 type fakeClusterAPIServer struct {
 	server *httptest.Server
 
@@ -388,12 +381,12 @@ func newFakeClusterAPIServer(t *testing.T) *fakeClusterAPIServer {
 		{"name":"clusterversions","singularName":"clusterversion","namespaced":false,"kind":"ClusterVersion","verbs":["get","patch"]}]}`)
 	})
 
-	// CRD endpoints: creates go to the collection and are echoed back
-	// (201) or refused with 409 AlreadyExists for names in existing;
-	// per-name gets answer the Established wait with an Established
-	// condition. There is deliberately no per-name patch or put handler:
-	// the bootstrap must never overwrite an existing CRD, and a request
-	// of that shape fails the test with a 404.
+	// CRD endpoints: creates are echoed back (201) or refused with
+	// 409 AlreadyExists for names in existing; per-name gets answer
+	// the Established wait with an Established condition. There is
+	// deliberately no per-name patch or put handler: the bootstrap
+	// must never overwrite an existing CRD, and a request of that
+	// shape fails the test with a 404.
 	crdCollection := "/apis/apiextensions.k8s.io/v1/customresourcedefinitions"
 	mux.HandleFunc(crdCollection, func(w http.ResponseWriter, r *http.Request) {
 		api.record(r)
@@ -493,8 +486,8 @@ func applyAssertions(t *testing.T, api *fakeClusterAPIServer) {
 	api.mu.Lock()
 	defer api.mu.Unlock()
 
-	// The Established wait ran, and ran before the singletons: every
-	// CRD was read, and no singleton apply precedes the last CRD read.
+	// The Established wait ran, and ran before the singletons: no
+	// singleton apply precedes the last CRD read.
 	if api.established < len(wantCRDNames) {
 		t.Errorf("Established wait read %d CRDs, want at least %d", api.established, len(wantCRDNames))
 	}
@@ -511,7 +504,7 @@ func applyAssertions(t *testing.T, api *fakeClusterAPIServer) {
 	}
 
 	// The status apply carried the ported payload, under kind-ocp's
-	// field manager (the query the dynamic client sends with applies).
+	// field manager.
 	var statusObj map[string]any
 	if err := json.Unmarshal([]byte(api.statusBody), &statusObj); err != nil {
 		t.Fatalf("status apply body is not the JSON the client sends: %v (body: %s)", err, api.statusBody)
@@ -544,7 +537,8 @@ func TestApply(t *testing.T) {
 	}
 	// No CRD was patched or put: the bootstrap creates, it never
 	// overwrites. (The fake answers those with 405, so their presence
-	// would already have failed Apply; this makes the contract explicit.)
+	// would already have failed Apply; this makes the contract
+	// explicit.)
 	for _, call := range calls {
 		if strings.Contains(call, "/customresourcedefinitions/") &&
 			!strings.HasPrefix(call, http.MethodGet) {
@@ -575,10 +569,9 @@ func TestApply(t *testing.T) {
 	applyAssertions(t, api)
 }
 
-// A cluster that already has CRDs under these names — the real openshift/api CRDs the
-// openshift-api-crds layer installs, or any foreign form — must not be
-// overwritten by the placeholder bootstrap. Existing CRDs are skipped,
-// the missing ones are created, and the singletons still converge.
+// A cluster that already has CRDs under these names — the real
+// openshift/api CRDs the openshift-api-crds layer installs, or any
+// foreign form — must not be overwritten by the placeholder bootstrap.
 func TestApplyDoesNotOverwriteExistingCRDs(t *testing.T) {
 	api := newFakeClusterAPIServer(t)
 	// Half the placeholder names already exist on the cluster, in the

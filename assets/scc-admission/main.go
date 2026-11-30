@@ -1,24 +1,15 @@
 // Command scc-admission-webhook is the mutating admission webhook behind
 // kind-ocp's scc-admission layer: it gives a plain kind cluster the one
 // OpenShift SCC behavior the Compliance Operator's scanner pods need —
-// a UID assigned to pods that run non-root without one. OpenShift's
-// SecurityContextConstraints admission does this inside the apiserver;
-// kind has no SCCs, so the kubelet rejects such pods instead.
+// a UID assigned to pods that run non-root without one (kind has no
+// SCCs, so the kubelet rejects such pods instead).
 //
 // The source lives under assets/ because the container image is built
-// at create time from these exact bytes (a digest-pinned multi-stage
-// docker build; see internal/layers/sccadmission). In place the files
-// are a normal package of this repo, so `go test ./...` unit-tests the
-// patch logic against the source that ships (AC-6.2); copied into the
-// build context with the go.mod the layer writes, they are a standalone
-// stdlib-only module, which is what keeps the webhook image free of
-// third-party code — the builder image is the only pinned input.
-//
-// The server is a plain net/http server, so it handles admission calls
-// concurrently (the PoC's python webhook served one request at a time).
-// Started with an argument, the binary idles instead of serving: the
-// layer's verify probe runs it as its container image, so the probe
-// needs no second image and no registry pull.
+// at create time from these exact bytes: in place a normal, tested
+// package of this repo; copied into the build context, a standalone
+// stdlib-only module, keeping the image free of third-party code.
+// Started with an argument, the binary idles: the verify probe runs it
+// as its container image.
 package main
 
 import (
@@ -34,12 +25,10 @@ import (
 	"time"
 )
 
-// The wiring the layer's Deployment provides; see internal/layers/
-// sccadmission (render.go), which pins these names against this file
-// by test.
+// The wiring the layer's Deployment provides; internal/layers/
+// sccadmission (render.go) pins these names by test.
 const (
-	// envRunAsUser carries the UID the layer configured for injection
-	// (the scc-admission layer's runAsUser setting).
+	// envRunAsUser carries the UID the layer configured for injection.
 	envRunAsUser = "SCC_RUN_AS_USER"
 	// The TLS secret is mounted at /tls by the Deployment.
 	tlsCertPath = "/tls/tls.crt"
@@ -80,10 +69,9 @@ func main() {
 	}
 }
 
-// runProbeMode idles until the process is stopped. The layer's probe
-// starts the binary with an argument precisely so the image the cluster
-// already carries can be the probe's container image: no shell in the
-// scratch image, no second image, no pull.
+// runProbeMode idles until stopped. The probe starts the binary with an
+// argument so the image the cluster already carries is the probe's
+// image: no second image, no pull.
 func runProbeMode() {
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
@@ -91,8 +79,8 @@ func runProbeMode() {
 }
 
 // runAsUserFromEnv reads and validates the UID to inject. A missing,
-// non-numeric, or root UID is a configuration error worth dying for:
-// silently injecting 0 would defeat the layer's whole purpose.
+// non-numeric, or root UID is fatal: silently injecting 0 would
+// defeat the layer's purpose.
 func runAsUserFromEnv() (int64, error) {
 	raw := os.Getenv(envRunAsUser)
 	if raw == "" {

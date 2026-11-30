@@ -23,31 +23,27 @@ func PathNames(path string) []string {
 // WalkOptions configures WalkDirNames.
 type WalkOptions struct {
 	// Create makes the walk create missing components as 0700
-	// directories, re-inspecting whatever a lost creation race leaves
-	// (only what passes the checks is used). Without it, a missing
-	// component fails the walk with an error wrapping fs.ErrNotExist.
+	// directories, re-inspecting whatever a lost creation race leaves;
+	// only what passes the checks is used. Without it, a missing
+	// component fails with an error wrapping fs.ErrNotExist.
 	Create bool
 
 	// FollowAliases lets the walk follow ancestor symlinks that pass
-	// CheckAncestorSymlink, resolving them hop by hop (see the package
-	// doc). Without it, any symlink in the chain is a refusal: a
-	// previous walk returned a symlink-free resolved path, so a symlink
-	// there now means an entry was substituted since.
+	// CheckAncestorSymlink, resolving them hop by hop. Without it, any
+	// symlink in the chain is a refusal: a previous walk returned a
+	// symlink-free resolved path, so a symlink there now means an entry
+	// was substituted since.
 	FollowAliases bool
 
 	// ExclusiveRoot (with Create) creates the component at managedFrom
-	// exclusively: a directory that already exists there — or that wins
-	// the Mkdir race — is a refusal, so the walk proceeds only on a tree
-	// it created itself. The refusal is final — no retry, no adoption
-	// after a failed inspection — and the Mkdir rules out pre-existing
-	// state only: a directory substituted after the Mkdir, before the
-	// walk's subsequent checks on the new tree, is not caught here.
+	// exclusively: a directory that already exists there — or wins the
+	// Mkdir race — is a final refusal, so the walk proceeds only on a
+	// tree it created itself. It rules out pre-existing state only.
 	ExclusiveRoot bool
 
 	// OnManagedRoot, when set, runs right after the component at
-	// managedFrom passes the managed policy — before the walk descends
-	// below it. The state store uses it to mark its root; a walk without
-	// a marker leaves it nil.
+	// managedFrom passes the managed policy, before the walk descends
+	// below it. The state store uses it to mark its root.
 	OnManagedRoot func(path string) error
 }
 
@@ -55,31 +51,20 @@ type WalkOptions struct {
 // walks names from the filesystem root down, applying the ancestor policy
 // (CheckAncestorDir) to components above managedFrom and the managed
 // policy (CheckManagedDir) from managedFrom on, and returns the
-// fully-resolved path it verified.
+// fully-resolved path it verified — the path later operations must use.
+// It contains no symlinks, and its entries are not substitutable by
+// another local user: every component is caller- or root-owned,
+// non-sticky ancestors are writable by their owner alone, and sticky
+// ancestors protect their entries.
 //
-// The returned path is what later operations must use. It contains no
-// symlinks — ancestor components were resolved away and managed
-// components reject them — so writers, readers, and recursive cleanup act
-// on exactly the chain that was verified. The entries that chain is built
-// from are not substitutable by another local user: every component is
-// caller- or root-owned, non-sticky ancestors are writable by their owner
-// alone, and sticky ancestors protect their entries.
-//
-// With Create, missing components are created 0700. Creation races fail
-// closed: a component that appears between the not-exist check and Mkdir
-// makes Mkdir fail or gets re-inspected, and a directory another user
-// slipped in does not pass the policy checks. Callers that create
-// concurrently below one root must ensure the root once before fanning
-// out, so per-name walks only ever find it already verified.
-//
-// The inspections are sequential, not one atomic snapshot: this loop
-// Lstats each component for its own symlink check, and each policy check
-// performs its own Lstat of the same path afterwards. The walk therefore
-// verifies the chain as a sequence of observations; it does not detect a
+// With Create, missing components are created 0700 and creation races
+// fail closed. Callers that create concurrently below one root must
+// ensure the root once before fanning out. The inspections are
+// sequential, not one atomic snapshot: the walk does not detect a
 // substitution that happens between two of its inspections within one
 // call. Cross-call substitution is what the callers guard: operations
-// that must stay pinned to one tree hold the verified directory open and
-// compare (see the state store's Removal).
+// that must stay pinned to one tree hold the verified directory open
+// and compare (see the state store's Removal).
 func WalkDirNames(names []string, managedFrom int, o WalkOptions) (string, error) {
 	if err := validateNames(names); err != nil {
 		return "", err
@@ -93,10 +78,8 @@ func WalkDirNames(names []string, managedFrom int, o WalkOptions) (string, error
 		var info fs.FileInfo
 		var err error
 		if o.ExclusiveRoot && i == managedFrom {
-			// The Mkdir is both the check and the create: an
-			// existing directory — pre-existing or race-won — is
-			// refused, never adopted. A separate existence check
-			// followed by a create would race with whatever
+			// The Mkdir is both check and create: a separate existence
+			// check followed by a create would race with whatever
 			// appears in between.
 			if mkErr := os.Mkdir(next, 0o700); mkErr != nil {
 				if os.IsExist(mkErr) {
@@ -106,13 +89,11 @@ func WalkDirNames(names []string, managedFrom int, o WalkOptions) (string, error
 				}
 				return "", fmt.Errorf("creating directory %s: %w", next, mkErr)
 			}
-			// next exists because this walk just created it, and it is
-			// inspected exactly once: whatever that inspection reports
-			// — including that next is suddenly gone — is final, with
-			// no retry and no adoption. A directory substituted after
-			// the inspection passes is not caught by this walk (the
-			// checks are sequential, not atomic); a caller that must
-			// stay pinned to one tree holds it open and compares.
+			// next was just created by this walk and is inspected
+			// exactly once, with no retry and no adoption. A
+			// directory substituted after the inspection passes is
+			// not caught here; a caller that must stay pinned holds
+			// the tree open and compares.
 			if info, err = os.Lstat(next); err != nil {
 				return "", fmt.Errorf("checking directory %s: %w", next, err)
 			}
@@ -144,9 +125,8 @@ func WalkDirNames(names []string, managedFrom int, o WalkOptions) (string, error
 					"%s is a symlink, but the verified path is symlink-free — an entry was substituted; refusing to follow it",
 					next)
 			}
-			// Trust the entry, then resolve it: an untrusted entry
-			// (foreign-owned, swappable in a sticky parent) is
-			// refused before anything follows it.
+			// An untrusted entry (foreign-owned, swappable in a sticky
+			// parent) is refused before anything follows it.
 			if err := CheckAncestorSymlink(next); err != nil {
 				return "", err
 			}
@@ -198,26 +178,16 @@ func validateNames(names []string) error {
 
 // ResolveDir resolves an existing directory through the ancestor policy:
 // trusted aliases are followed hop by hop, every component of the chain
-// (the target's included) is checked, and nothing is created or written.
-// It returns the fully-resolved path — where the directory really sits,
-// not the alias it was named by.
-//
-// It is the look-before-you-manage companion to a creating walk, for
-// callers that must keep two trees apart by their resolved locations:
-// the StackRox example resolves the kind-ocp state root before deriving
-// its credential workspace beside it, so no alias of either path can
-// nest one tree inside the other unnoticed. A missing component fails
-// with an error wrapping fs.ErrNotExist; the walk requires existence
-// because a path that does not resolve cannot be compared. A relative
-// path is resolved against the working directory first.
-//
-// The resolution preserves spelling, not identity: two names that a
-// case-insensitive filesystem resolves to one directory stay two names
-// after the walk, so callers that must keep the resolved location apart
-// from another tree cannot compare paths as strings — they derive the
-// other tree from the resolved location instead, through a WalkDirNames
-// call that follows no alias and therefore never lands on a spelling
-// the derivation did not choose.
+// (the target's included) is checked, nothing is created or written, and
+// the fully-resolved path is returned. It is the look-before-you-manage
+// companion to a creating walk, for callers that must keep two trees
+// apart by their resolved locations. A missing component fails with an
+// error wrapping fs.ErrNotExist, because a path that does not resolve
+// cannot be compared; a relative path is resolved against the working
+// directory first. The resolution preserves spelling, not identity: a
+// case-insensitive filesystem can resolve two names to one directory,
+// so callers that must keep trees apart cannot compare paths as
+// strings.
 func ResolveDir(path string) (string, error) {
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
@@ -229,21 +199,17 @@ func ResolveDir(path string) (string, error) {
 	return WalkDirNames(names, len(names), WalkOptions{FollowAliases: true})
 }
 
-// MaxAliasHops is the walk's own work limit: the total number of
-// symlink expansions one walk may perform. It is a bound kind-ocp
-// chose for itself — the walk resolves every hop itself with Lstat and
-// Readlink, so the kernel's ELOOP limit never applies — and reaching
-// it is not proof of a loop: the walk refuses work no legitimate state
-// path needs, loop or not. Forty sits comfortably above any real alias
-// chain, platform aliases included (macOS $TMPDIR costs one hop for
-// /var).
+// MaxAliasHops is the total number of symlink expansions one walk may
+// perform. The walk resolves every hop itself, so the kernel's ELOOP
+// limit never applies; reaching the budget is not proof of a loop — the
+// walk refuses work no legitimate state path needs. Forty sits above
+// any real alias chain.
 const MaxAliasHops = 40
 
-// hopBudget is one walk's share of symlink expansions. Every link the
-// walk follows — the ancestor aliases in the path itself and every
-// nested link their targets traverse — spends from the same budget, so
-// sibling links cannot each restart it: one walk resolves at most
-// maxAliasHops links in total, not per branch.
+// hopBudget is one walk's share of symlink expansions: every link the
+// walk follows — the aliases in the path itself and every nested link
+// their targets traverse — spends from the same budget, so sibling
+// links cannot each restart it.
 type hopBudget struct{ remaining int }
 
 func newHopBudget() *hopBudget { return &hopBudget{remaining: MaxAliasHops} }
@@ -261,25 +227,16 @@ func (h *hopBudget) charge(link string) error {
 // resolveAncestorTarget resolves target — the readlink result of the
 // symlink at link, whose containing directory base has already been
 // verified — to a symlink-free directory, checking every entry the
-// resolution depends on:
-//
-//   - each directory component of the target must pass the ancestor
-//     policy (CheckAncestorDir): a target hanging below a permissive
-//     directory is refused, not just a permissive leaf;
-//   - a target component that is itself a symlink must be a trusted
-//     entry (CheckAncestorSymlink — whoever can replace an entry must
-//     be trusted) and is then resolved the same way, recursively.
-//
-// The resolution follows the kernel's rules: components are handled in
-// order, ".." climbs from the position the previous components resolved
-// to, and a relative target is relative to base. Every position is
-// policy-checked before the resolution descends into it, so the
-// returned path depends only on entries the walk has verified — an
-// alias whose way runs through a swappable entry in an untrusted
-// directory cannot pass, and every walk of the same path verifies the
-// same chain. Every link followed spends from the walk's shared hop
-// budget, so the total number of expansions — not just the nesting
-// depth — is bounded.
+// resolution depends on: each directory component of the target must
+// pass the ancestor policy (a target hanging below a permissive
+// directory is refused, not just a permissive leaf), and a target
+// component that is itself a symlink must be a trusted entry
+// (CheckAncestorSymlink) and is resolved the same way, recursively.
+// The resolution follows the kernel's rules (".." climbs from the
+// position the previous components resolved to; a relative target is
+// relative to base), every position is policy-checked before the
+// resolution descends into it, and every link followed spends from the
+// walk's shared hop budget.
 func resolveAncestorTarget(link, target, base string, budget *hopBudget) (string, error) {
 	cur := "/"
 	if !filepath.IsAbs(target) {

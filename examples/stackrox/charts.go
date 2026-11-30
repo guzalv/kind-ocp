@@ -20,11 +20,10 @@ import (
 )
 
 // The StackRox chart pins live in examples/stackrox/chartpins (an
-// importable package — this one is a command), which documents the
-// pinning model and the bump procedure.
+// importable package — this one is a command).
 
-// maxChartBytes bounds the archive download. The pinned charts are a
-// few hundred kilobytes; a gigabyte-sized answer is not a chart.
+// maxChartBytes bounds the archive download: a gigabyte-sized answer
+// is not a chart.
 const maxChartBytes = 64 << 20
 
 // chartPin names one pinned chart and where it was extracted.
@@ -33,17 +32,14 @@ type chartPin struct {
 	version string
 	sha256  string
 
-	// dir is the chart's root directory — the archive's single top-level
-	// directory, the one carrying Chart.yaml — ready for helm.
+	// dir is the chart's root directory (the archive's single top-level
+	// directory, the one carrying Chart.yaml), ready for helm.
 	dir string
 }
 
 // fetchCharts fetches and verifies both pinned charts into the work
-// directory and returns their extracted directories. Nothing is extracted
-// unless the downloaded bytes hash to the recorded digest. The charts
-// directory is verified against kind-ocp's boundary policy (the work
-// directory is opened verified; this keeps the check on the entry the
-// extraction actually writes through).
+// directory and returns their extracted directories. Nothing is
+// extracted unless the downloaded bytes hash to the recorded digest.
 func fetchCharts(ctx context.Context, work string) (central, secured *chartPin, err error) {
 	chartsDir := filepath.Join(work, "charts")
 	if err := os.MkdirAll(chartsDir, 0o700); err != nil {
@@ -66,11 +62,9 @@ func fetchCharts(ctx context.Context, work string) (central, secured *chartPin, 
 	return central, secured, nil
 }
 
-// fetchChart downloads one pinned chart, verifies it, and extracts it under
-// chartsDir/<name>. An existing extracted directory from an earlier run is
-// replaced, so the extracted tree always matches the verified archive. The
-// HTTP client is a parameter so tests can substitute its transport;
-// production callers pass a plain client with the https-only redirect rule.
+// fetchChart downloads one pinned chart, verifies it, and extracts it
+// under chartsDir/<name>. An extraction from an earlier run is
+// replaced, so the extracted tree always matches the verified archive.
 func fetchChart(ctx context.Context, client *http.Client, chartsDir, name, version, digest string) (*chartPin, error) {
 	extractDir := filepath.Join(chartsDir, name)
 	url := fmt.Sprintf("%s/%s-%s.tgz", chartpins.Repository, name, version)
@@ -91,10 +85,9 @@ func fetchChart(ctx context.Context, client *http.Client, chartsDir, name, versi
 	return &chartPin{name: name, version: version, sha256: digest, dir: root}, nil
 }
 
-// chartRootDir resolves the directory helm must be pointed at. Helm chart
-// archives carry the chart in exactly one top-level directory; anything
-// else is not a chart package, and refusing it here beats a helm error
-// later with less context.
+// chartRootDir resolves the directory helm must be pointed at: a chart
+// archive carries exactly one top-level directory. Refusing anything
+// else here beats a context-free helm error later.
 func chartRootDir(extractDir string) (string, error) {
 	entries, err := os.ReadDir(extractDir)
 	if err != nil {
@@ -110,11 +103,9 @@ func chartRootDir(extractDir string) (string, error) {
 	return root, nil
 }
 
-// fetchVerified downloads url and returns its bytes only if they hash to
-// the recorded SHA-256 digest. Only https URLs are requested, redirects
-// must stay https, and the body is bounded. The client is a parameter so
-// tests can substitute its transport; production callers pass a plain
-// client with the https-only redirect rule.
+// fetchVerified downloads url and returns its bytes only if they hash
+// to the recorded SHA-256 digest. Only https URLs are requested,
+// redirects must stay https, and the body is bounded.
 func fetchVerified(ctx context.Context, client *http.Client, url, digest string) ([]byte, error) {
 	if err := requireHTTPS(url); err != nil {
 		return nil, err
@@ -152,10 +143,11 @@ func requireHTTPS(url string) error {
 	return nil
 }
 
-// extractChart unpacks a gzipped chart tarball into dir. Only plain files
-// and directories are accepted — no symlinks, no devices, no hardlinks —
-// and every entry must stay inside dir: a chart archive is upstream
-// content, and this is the boundary between it and the filesystem.
+// extractChart unpacks a gzipped chart tarball into dir. Only plain
+// files and directories are accepted — no symlinks, devices, or hard
+// links — and every entry must stay inside dir: a chart archive is
+// upstream content, and this is the boundary between it and the
+// filesystem.
 func extractChart(dir string, archive []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -209,8 +201,8 @@ func writeFileBounded(target string, r io.Reader, size int64) error {
 	if err != nil {
 		return err
 	}
-	// io.Copy with a LimitReader of size+1: one byte past the declared
-	// size means the archive lied, and the entry is refused.
+	// io.Copy with a LimitReader of size+1: one byte past the
+	// declared size means the archive lied.
 	n, err := io.Copy(f, io.LimitReader(r, size+1))
 	if err != nil {
 		_ = f.Close()
@@ -220,9 +212,8 @@ func writeFileBounded(target string, r io.Reader, size int64) error {
 		_ = f.Close()
 		return fmt.Errorf("archive entry %s declared %d bytes but carried %d", target, size, n)
 	}
-	// Close is checked, not deferred: a short write surfaces here as a
-	// close error, and a file whose contents were not flushed must not
-	// count as extracted.
+	// Close is checked, not deferred: an unflushed file must not count
+	// as extracted.
 	if err := f.Close(); err != nil {
 		return err
 	}

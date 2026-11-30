@@ -181,8 +181,7 @@ func (l *loaderOnlyProvisioner) LoadImage(ctx context.Context, cluster string, i
 
 // lifecycleOnlyProvisioner delegates exactly the required Provisioner
 // lifecycle and deliberately implements nothing else — a provider with
-// no optional capabilities, the shape an external runtime plugs in
-// when it cannot import images.
+// no optional capabilities.
 type lifecycleOnlyProvisioner struct {
 	inner *fakeProvisioner
 }
@@ -269,9 +268,7 @@ func (l *recordingLayer) Verify(_ context.Context, env layers.Env) error {
 
 // exportHookProvisioner wraps a provisioner and runs hook during
 // ExportKubeconfig — the seam for interference between two of verify's
-// reads (cluster selection by list, then the record read). exported
-// records every path the wrapper saw, so tests can assert how many
-// exports actually happened.
+// reads (cluster selection by list, then the record read).
 type exportHookProvisioner struct {
 	provider.Provisioner
 	hook     func(name string)
@@ -342,8 +339,7 @@ func notReadyClientset() kubernetes.Interface {
 
 // clientsetFor builds a fake clientset serving one control-plane node with
 // the given readiness and a kube-system namespace with the given instance
-// ID. It returns the concrete fake type so tests can assert which actions
-// were really issued against it.
+// ID. It returns the concrete fake type so tests can assert actions.
 func clientsetFor(instanceID string, ready corev1.ConditionStatus) *fake.Clientset {
 	return fake.NewSimpleClientset(
 		&corev1.Node{
@@ -408,8 +404,7 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	if len(records) != 2 {
 		t.Fatalf("got %d records, want 2", len(records))
 	}
-	// Layer apply order: cluster 1 fully, then cluster 2, each layer in
-	// registration order.
+	// Layer apply order: cluster 1 fully, then cluster 2.
 	if !slices.Equal(l1.applied, []string{"p-1", "p-2"}) || !slices.Equal(l2.applied, []string{"p-1", "p-2"}) {
 		t.Errorf("apply order: l1=%v l2=%v, want p-1,p-2 each", l1.applied, l2.applied)
 	}
@@ -430,7 +425,6 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	if records[0].KindNodeImage != "kindest/node:test" || records[0].CreatedAt.IsZero() {
 		t.Errorf("record = %+v, want the configured node image and a creation time", records[0])
 	}
-	// Records in state.
 	rec, found, err := client.store.Record("p-2")
 	if err != nil || !found || rec.Profile != "full" || rec.Status != state.StatusComplete {
 		t.Errorf("state record for p-2 = (%v, %v, %v)", rec, found, err)
@@ -447,20 +441,10 @@ func findResult(results []CheckResult, cluster, check string) *CheckResult {
 	return nil
 }
 
-// The image-loading service follows the provisioner's optional
-// capability (provider.ImageLoader), not the required interface: a
-// lifecycle-only provider leaves the service unset and a layer that
-// needs it refuses to run — create fails naming the service, not a
-// stubbed method — while a provider that implements the capability
-// gets the per-cluster binding and the layer's load reaches exactly
-// that cluster. Verify's environments carry no loader either way.
-// TestCreateBindsImageServicesByProvisionerCapability: the
-// image-building and image-loading services ride the same binding
-// rule — present exactly when the provisioner implements the matching
-// optional capability, never in Verify's environments — because a
-// layer that builds a local image needs both halves (the build on the
-// daemon, the load into the cluster) and a runtime that offers one
-// but not the other must fail the layer, not half-run it.
+// The image-building and image-loading services are present exactly when
+// the provisioner implements the matching optional capability, never in
+// Verify's environments: a layer that needs both halves must fail
+// rather than half-run.
 func TestCreateBindsImageServicesByProvisionerCapability(t *testing.T) {
 	ctx := context.Background()
 
@@ -517,10 +501,9 @@ func TestCreateBindsImageServicesByProvisionerCapability(t *testing.T) {
 		if !reflect.DeepEqual(prov.built, wantBuilds) {
 			t.Errorf("provisioner builds = %v, want the layer's image built once per cluster env %v", prov.built, wantBuilds)
 		}
-		// Verify's environments carry neither service. A layer refusal
-		// there is a FAIL result, not a returned error (Verify reports
-		// per check), so assert the layer's check passed on both
-		// clusters — discarding the results would let a refusal hide.
+		// Verify's environments carry neither service; assert the
+		// layer's check passed, since a refusal there is a FAIL result,
+		// not a returned error.
 		results, err := client.Verify(ctx, nil)
 		if err != nil {
 			t.Fatalf("verify: %v", err)
@@ -582,7 +565,6 @@ func TestCreateFailureNamesClusterAndLayer(t *testing.T) {
 			t.Errorf("error %q does not mention %q", err, substr)
 		}
 	}
-	// Cluster 1 succeeded and is complete; cluster 2 is marked pending.
 	if rec, found, _ := client.store.Record("p-1"); !found || rec.Status != state.StatusComplete {
 		t.Errorf("p-1 record = (%v, %v), want complete", rec, found)
 	}
@@ -648,8 +630,7 @@ func TestCreateEagerValidation(t *testing.T) {
 	})
 
 	// A profile's layer list naming an unknown layer fails create up
-	// front, selected (the long-standing behavior) or not: a typo in an
-	// unselected profile otherwise
+	// front, selected or not: a typo in an unselected profile otherwise
 	// creates fine and surfaces only on the run that selects it.
 	t.Run("unknown layer in a selected profile", func(t *testing.T) {
 		cfg := testConfig(t, 1, "typoed")
@@ -803,10 +784,9 @@ func TestCreateRejectsIncompatibleReuse(t *testing.T) {
 }
 
 // A readiness timeout must leave the cluster in place for debugging and
-// mark the record pending. Because the run died before the cluster identity
-// was recorded, the pending record is unbound — and an unbound record is
-// never adopted: the name alone proves nothing, so the retry is rejected
-// with the delete-and-re-create recovery, and delete does recover.
+// mark the record pending and unbound — and an unbound record is never
+// adopted: the retry is rejected with the delete-and-re-create
+// recovery, and delete recovers.
 func TestCreateReadinessTimeoutKeepsCluster(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	cfg.Timeouts.NodeReady = 100 * time.Millisecond
@@ -832,8 +812,8 @@ func TestCreateReadinessTimeoutKeepsCluster(t *testing.T) {
 		t.Errorf("record instanceID = %q, want empty (identity is bound only once the API answers)", rec.InstanceID)
 	}
 
-	// Retry with a healthy API: rejected, because the record cannot prove
-	// the live cluster is the one it describes.
+	// Retry with a healthy API: rejected, because the record cannot
+	// prove the live cluster is the one it describes.
 	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	_, err = client.Create(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "not bound to a cluster instance") {
@@ -927,9 +907,9 @@ func TestCreateRejectsReplacementAfterInterruptedCreate(t *testing.T) {
 			t.Fatalf("precondition: record = %+v, want unbound", rec)
 		}
 
-		// The name now fronts a different cluster (deleted and re-created
-		// out of band). The retry must reject regardless: even the
-		// original instance cannot be proven from an unbound record.
+		// The name now fronts a different cluster. The retry must reject
+		// regardless: even the original instance cannot be proven from an
+		// unbound record.
 		client.clientset = func(string) (kubernetes.Interface, error) {
 			return clientsetFor("uid-replacement", corev1.ConditionTrue), nil
 		}
@@ -1043,7 +1023,6 @@ func TestDeleteExactGeneratedShapeOnly(t *testing.T) {
 		t.Error("state dir must be removed")
 	}
 
-	// Second delete: nothing left, no error.
 	deleted, err = client.Delete(context.Background())
 	if err != nil || len(deleted) != 0 {
 		t.Errorf("second Delete() = (%v, %v), want (empty, nil)", deleted, err)
@@ -1094,9 +1073,8 @@ func TestKubeconfigRejectsNonGeneratedNames(t *testing.T) {
 		t.Errorf("Kubeconfig(p-2) error = %v, want unknown-cluster", err)
 	}
 	// A live cluster exports fine even without a record. The returned
-	// path is the symlink-resolved verified one, so compare against the
-	// resolved state root (t.TempDir paths sit under macOS's /var
-	// symlink).
+	// path is symlink-resolved, so compare against the resolved state
+	// root (t.TempDir paths sit under macOS's /var symlink).
 	path, err := client.Kubeconfig(context.Background(), "p-1")
 	if err != nil {
 		t.Fatalf("Kubeconfig(p-1) = %v, want success", err)
@@ -1120,10 +1098,9 @@ func TestVerifyUnknownClusterName(t *testing.T) {
 	}
 }
 
-// A repeated name in the selection would reach the cross-cluster check
-// as two peers that are one cluster: the two-peer requirement would be
-// satisfied with nothing to connect to, and the check would report a
-// vacuous PASS. Verify rejects the repetition up front.
+// A repeated name would reach the cross-cluster check as two peers that
+// are one cluster — a vacuous PASS — so Verify rejects the repetition
+// up front.
 func TestVerifyRejectsRepeatedNames(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := newFakeProvisioner("p-1", "p-2")
@@ -1179,10 +1156,8 @@ func TestVerifyReportsMissingAndUnmanagedClusters(t *testing.T) {
 }
 
 // vanishCluster removes a cluster without a trace: the container and
-// the state record both go, so the cluster
-// is invisible to list and to every per-cluster check — exactly the
-// shape that let a lone survivor report all-PASS before the count
-// assertion existed.
+// the state record both go — exactly the shape that let a lone survivor
+// report all-PASS before the count assertion existed.
 func vanishCluster(t *testing.T, client *Client, prov *fakeProvisioner, name string) {
 	t.Helper()
 	prov.mu.Lock()
@@ -1197,11 +1172,9 @@ func vanishCluster(t *testing.T, client *Client, prov *fakeProvisioner, name str
 	}
 }
 
-// A cluster whose container and state record
-// both vanish produces no verify line at all; the survivors alone
-// would report all-PASS. The whole-prefix count assertion must FAIL
-// naming the vanished cluster and the remedy, while the survivor's
-// checks still run.
+// A cluster whose container and state record both vanish produces no
+// verify line at all; the count assertion must FAIL naming the vanished
+// cluster while the survivor's checks still run.
 func TestVerifyFailsWhenAVanishedClusterLeavesNoTrace(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := newFakeProvisioner()
@@ -1229,7 +1202,6 @@ func TestVerifyFailsWhenAVanishedClusterLeavesNoTrace(t *testing.T) {
 			t.Errorf("cluster-count detail %q does not name %q", count.Detail, want)
 		}
 	}
-	// The survivor is still checked.
 	if r := findResult(results, "p-1", "nodes-ready"); r == nil || r.Status != StatusPass {
 		t.Errorf("p-1 nodes-ready = %+v, want PASS — the vanished sibling must not stop the survivor's checks", r)
 	}
@@ -1244,10 +1216,7 @@ func TestVerifyFailsWhenAVanishedClusterLeavesNoTrace(t *testing.T) {
 
 // The count assertion reads what create persisted, never a count a
 // verify-time client would resolve: a prefix created with --count 3 and
-// verified through a client that resolves count 2 (the default) must
-// not FAIL. This is §3.3's paste-safety property standing — the CLI
-// reads no create-only values outside create, and the façade's verify
-// path reads none either.
+// verified under count 2 must not FAIL.
 func TestVerifyCountAssertionUsesThePersistedExpectationNotTheConfig(t *testing.T) {
 	createCfg := testConfig(t, 3, "minimal")
 	prov := newFakeProvisioner()
@@ -1281,21 +1250,14 @@ func TestVerifyCountAssertionUsesThePersistedExpectationNotTheConfig(t *testing.
 }
 
 // Old and corrupt state degrade to a SKIP, never a false FAIL and never
-// a blocked verify: a state root written by an older binary carries no
-// expectation at all, an expectation carrying a value no create could
-// have written is corrupt — below 1, above create's safety cap
-// (including a huge value whose names would exhaust memory), or not an
-// integer at all (a string, a fraction, an overflow) — and so is a
-// marker that does not parse. In every case the clusters that exist
-// are still checked. The marker that does not parse is the one
-// genuinely invalid ownership marker: it fails the boundary walk
-// behind the kubeconfig check (the tree is refused, never silently
-// skipped over), while every corrupt-expectation shape leaves the
-// tree's ownership intact.
+// a blocked verify: no expectation (older binary), a value no create
+// could have written, or a marker that does not parse — which fails the
+// boundary walk while every corrupt-expectation shape leaves the tree
+// usable. The clusters that exist are still checked.
 func TestVerifyCountAssertionDegradesOnOldOrCorruptState(t *testing.T) {
 	// The first count no create could write, derived from the
-	// classifier create validates with, so a cap bump moves this
-	// probe with it.
+	// classifier create validates with, so a cap bump moves this probe
+	// with it.
 	firstNonCreatable := 1
 	for config.IsCreatableCount(firstNonCreatable) {
 		firstNonCreatable++
@@ -1303,11 +1265,9 @@ func TestVerifyCountAssertionDegradesOnOldOrCorruptState(t *testing.T) {
 	cases := []struct {
 		name     string
 		expected string // the sidecar's content; "" writes no sidecar
-		// readyCheck is the check that must have run for p-1: the
-		// first shapes leave a verifiable tree (nodes-ready runs and
-		// passes); a marker that does not parse fails the boundary
-		// walk behind the kubeconfig check — the cluster is still
-		// checked, with that failure, never dropped.
+		// readyCheck is the check that must have run for p-1: a marker
+		// that does not parse fails the boundary walk behind the
+		// kubeconfig check; every other shape leaves a verifiable tree.
 		readyCheck string
 		readyWant  CheckStatus
 	}{
@@ -1332,18 +1292,16 @@ func TestVerifyCountAssertionDegradesOnOldOrCorruptState(t *testing.T) {
 		{
 			// The corruption the cap classification exists for:
 			// before it, this value reached name generation and its
-			// sized allocation (observed past 3.5 GB of RSS before a
-			// kill) — the row must return promptly.
+			// sized allocation (observed past 3.5 GB of RSS).
 			name:       "huge count never reaches name generation",
 			expected:   "999999999\n",
 			readyCheck: "nodes-ready",
 			readyWant:  StatusPass,
 		},
 		{
-			// A non-integer
-			// expectation must classify as corrupt state (SKIP with
-			// the remedy) while the tree stays fully usable — the
-			// marker's ownership never depends on the count's shape.
+			// A non-integer expectation must classify as corrupt
+			// state (SKIP with the remedy) while the tree stays fully
+			// usable.
 			name:       "count is a string",
 			expected:   "two\n",
 			readyCheck: "nodes-ready",
@@ -1391,7 +1349,6 @@ func TestVerifyCountAssertionDegradesOnOldOrCorruptState(t *testing.T) {
 			if count.Status != StatusSkipped {
 				t.Fatalf("cluster-count = %s (%s), want SKIP", count.Status, count.Detail)
 			}
-			// The cluster that exists is still checked.
 			r := findResult(results, "p-1", tc.readyCheck)
 			if r == nil || r.Status != tc.readyWant {
 				t.Errorf("p-1 %s = %+v, want %s — a degraded expectation must not stop the cluster's own checks",
@@ -1433,11 +1390,9 @@ func TestVerifyCountAssertionDegradesOnOldOrCorruptState(t *testing.T) {
 	})
 }
 
-// The empty-inventory case: with a valid
-// expectation of 2 and every cluster vanished (no containers, no
-// records), verify must return the count FAIL naming what is missing —
-// not the bare "no clusters with prefix" structural error, which is
-// reserved for a prefix create never wrote an expectation for.
+// The empty-inventory case: with a valid expectation of 2 and every
+// cluster vanished, verify must return the count FAIL naming what is
+// missing — not the bare "no clusters with prefix" structural error.
 func TestVerifyFailsWhenEveryClusterVanished(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := newFakeProvisioner()
@@ -1470,8 +1425,7 @@ func TestVerifyFailsWhenEveryClusterVanished(t *testing.T) {
 
 // Extra prefix-scoped clusters beyond the expectation are not a count
 // FAIL: leftovers from a larger count are supported state (create never
-// removes them), so the count line PASSes and the leftover is reported
-// by its own per-cluster lines.
+// removes them), reported by their own per-cluster lines.
 func TestVerifyCountAssertionPassesOnLeftoversBeyondTheExpectation(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner()
@@ -1481,8 +1435,7 @@ func TestVerifyCountAssertionPassesOnLeftoversBeyondTheExpectation(t *testing.T)
 		t.Fatal(err)
 	}
 	// A leftover from a larger count: still in the provisioner with a
-	// complete, bound record — the state an earlier create --count 2
-	// leaves behind when a later create runs with a smaller count.
+	// complete, bound record.
 	prov.mu.Lock()
 	prov.clusters["p-2"] = true
 	prov.mu.Unlock()
@@ -1521,7 +1474,7 @@ func TestVerifyCountAssertionPassesOnLeftoversBeyondTheExpectation(t *testing.T)
 
 // The named form keeps its targeted semantics: verifying one cluster
 // during recovery must not fail on a vanished sibling — the count
-// assertion is a property of the whole-prefix audit form only.
+// assertion is a whole-prefix audit property only.
 func TestVerifyNamedSelectionRunsNoCountAssertion(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := newFakeProvisioner()
@@ -1546,9 +1499,9 @@ func TestVerifyNamedSelectionRunsNoCountAssertion(t *testing.T) {
 	}
 }
 
-// A pending record fails create-status but its layer checks still run (the
-// run may be a legitimate same-instance retry away from complete) — as long
-// as the record is bound to the live instance.
+// A pending record fails create-status but its layer checks still run
+// (the run may be a legitimate same-instance retry away from complete) —
+// as long as the record is bound to the live instance.
 func TestVerifyPendingRecordFails(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner("p-1")
@@ -1589,9 +1542,9 @@ func TestVerifyPendingRecordFails(t *testing.T) {
 	}
 }
 
-// An unbound record (its create run was interrupted before the identity was
-// recorded) cannot be verified against the live cluster: instance-id FAILs
-// and stops the layer checks, with delete and re-create as the recovery.
+// An unbound record cannot be verified against the live cluster:
+// instance-id FAILs and stops the layer checks, with delete and
+// re-create as the recovery.
 func TestVerifyUnboundRecordFails(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner("p-1")
@@ -1633,11 +1586,9 @@ func TestVerifyUnboundRecordFails(t *testing.T) {
 	}
 }
 
-// A state record removed after verify selected the cluster (here: during
-// the kubeconfig export, between selection and the record read) must FAIL
-// managed-state and stop there. Selection alone must never stand in for
-// the record: without the fresh read, a record that vanishes mid-verify
-// left only the global checks, all PASS, and no identity question at all.
+// A state record removed after verify selected the cluster must FAIL
+// managed-state and stop there — selection alone must never stand in
+// for the record.
 func TestVerifyRecordRemovedAfterSelectionFails(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner("p-1")
@@ -1691,11 +1642,9 @@ func TestVerifyRecordRemovedAfterSelectionFails(t *testing.T) {
 		t.Errorf("layer checks = %d; a cluster with no current record must stop at managed-state (results: %v)",
 			layerChecks, results)
 	}
-	// The identity query succeeds silently — it emits no check result — so
-	// "no instance-id result" proves nothing. Assert the fake client's
-	// actions instead: verify must touch the API only for nodes-ready, and
-	// must never read the kube-system namespace (the identity query) for a
-	// cluster whose record is gone.
+	// The identity query succeeds silently, so assert the fake client's
+	// actions instead: verify must never read kube-system for a cluster
+	// whose record is gone.
 	var nodeLists, namespaceGets int
 	for _, a := range cs.Actions() {
 		switch {
@@ -1717,7 +1666,7 @@ func TestVerifyRecordRemovedAfterSelectionFails(t *testing.T) {
 
 // A record replaced after selection is verified as it is now: the
 // replacement's identity is checked and its layer list and context run —
-// not the ones list captured from the record the replacement overwrote.
+// not the ones captured from the record the replacement overwrote.
 func TestVerifyRecordReplacedAfterSelectionUsesCurrentRecord(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner("p-1")
@@ -1783,8 +1732,7 @@ func TestVerifyRecordReplacedAfterSelectionUsesCurrentRecord(t *testing.T) {
 }
 
 // A cluster deleted and re-created under the same name is a different
-// instance. A complete record bound to the old instance must not be reused
-// (the replacement's layers say nothing about the record), must not be
+// instance. A record bound to the old instance must not be reused or
 // rewritten by the rejection, and verify must fail it explicitly.
 func TestSameNameReplacementRejected(t *testing.T) {
 	seedRecord := state.Record{
@@ -1904,8 +1852,9 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		}
 		for _, r := range results {
 			if r.Check == crossClusterCheck {
-				// Single-cluster prefix: the cross-cluster check
-				// SKIPs with that reason, asserted below the loop.
+				// Single-cluster prefix: the cross-cluster
+				// check SKIPs with that reason, asserted below
+				// the loop.
 				continue
 			}
 			if r.Check == expectedClustersCheck {
@@ -1929,11 +1878,9 @@ func TestSameNameReplacementRejected(t *testing.T) {
 			r.Status != StatusSkipped || !strings.Contains(r.Detail, "older kind-ocp") {
 			t.Errorf("cluster-count = %+v, want SKIP with the old-state reason", r)
 		}
-		// The layer checks are bound to the instance the identity
-		// check just confirmed: a layer whose Verify mutates the
-		// cluster refuses any other instance, so a kubeconfig
-		// replaced between the two cannot turn its mutation onto an
-		// unverified replacement.
+		// The layer checks are bound to the instance the identity check
+		// just confirmed: a kubeconfig replaced between the two cannot
+		// turn its mutation onto an unverified replacement.
 		if len(layer.verified) != 1 || layer.verified[0].ClusterInstanceID != testInstanceID {
 			t.Errorf("layer verify environments = %+v, want one carrying the validated instance %s", layer.verified, testInstanceID)
 		}
@@ -2003,10 +1950,9 @@ func TestRecordMirrorsStateRecord(t *testing.T) {
 }
 
 // kindLockProvisioner mimics the part of kind's cluster deletion that
-// bit the boundary checks: kind strips the cluster's context from the
-// kubeconfig at the given path, and its file locking creates a missing
-// parent directory 0755 (sigs.k8s.io/kind lockFile). Delete must hand
-// the provisioner a path whose directory already exists.
+// bit the boundary checks: kind's file locking creates a missing parent
+// directory 0755 (sigs.k8s.io/kind lockFile). Delete must hand the
+// provisioner a path whose directory already exists.
 type kindLockProvisioner struct {
 	provider.Provisioner
 }
@@ -2029,12 +1975,9 @@ func (k *kindLockProvisioner) Delete(ctx context.Context, name string, kubeconfi
 	return k.Provisioner.Delete(ctx, name, kubeconfigPath)
 }
 
-// Deleting clusters by generated name through a state root that does not
-// exist yet (the foreign-root delete) must still succeed: the state dir
-// is ensured 0700 before the kubeconfig path reaches the provisioner, so
-// kind's 0755 parent creation never fires, and RemoveAll clears what the
-// ensure created. Before the fix, kind's 0755 directory made RemoveAll
-// refuse and delete failed outright.
+// Deleting through a state root that does not exist yet must still
+// succeed: the state dir is ensured 0700 before the kubeconfig path
+// reaches the provisioner, so kind's 0755 parent creation never fires.
 func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := &kindLockProvisioner{Provisioner: newFakeProvisioner("p-1")}
@@ -2061,10 +2004,8 @@ func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 }
 
 // An unrelated pre-existing directory under a custom state root must
-// survive delete: the configurable root plus a valid prefix is enough to
-// name the directory, but only a verified, marked kind-ocp state tree is
-// ever removed — and the check happens before any cluster is deleted, so
-// a refusal leaves everything in place.
+// survive delete: only a verified, marked kind-ocp state tree is ever
+// removed, and the check happens before any cluster is deleted.
 func TestDeletePreservesUnrecognizedStateDirectory(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := newFakeProvisioner("p-1")
@@ -2113,11 +2054,9 @@ func TestDeletePreservesUnrecognizedStateDirectory(t *testing.T) {
 	}
 }
 
-// Create must refuse to provision anything when the state root it would
-// write credentials into already exists with permissive permissions —
-// MkdirAll's 0700 only applies to directories it creates. The refusal
-// happens while the store root is being ensured, before the first
-// cluster exists, so the error names the state root, not a cluster.
+// Create must refuse to provision anything when the state root already
+// exists with permissive permissions — MkdirAll's 0700 only applies to
+// directories it creates.
 func TestCreateRefusesPermissiveStateRoot(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner()
@@ -2148,8 +2087,7 @@ func TestKubeconfigRefusesUnsafeCachedKubeconfig(t *testing.T) {
 
 	// The helper writes the on-disk state directly: the store's own
 	// KubeconfigPath would preflight (and refuse) exactly the unsafe
-	// files these subtests are about to plant. The state root it builds
-	// is a legitimate one (marked, 0700), as a real create would leave.
+	// files these subtests are about to plant.
 	stateRoot := client.StateRoot()
 	if err := os.MkdirAll(stateRoot, 0o700); err != nil {
 		t.Fatal(err)
@@ -2192,7 +2130,6 @@ func TestKubeconfigRefusesUnsafeCachedKubeconfig(t *testing.T) {
 		if path != want {
 			t.Errorf("path = %q, want the state path", path)
 		}
-		// The export path was not taken: nothing was re-exported.
 		if slices.Contains(prov.exported, "p-1") {
 			t.Error("a verified cache must be returned without re-exporting")
 		}
@@ -2216,10 +2153,9 @@ func TestKubeconfigRefusesUnsafeCachedKubeconfig(t *testing.T) {
 	})
 }
 
-// plantKubeconfig builds a legitimate marked state root (as a real create
-// would leave) and puts an arbitrary kubeconfig entry into it. The store's
-// own KubeconfigPath would preflight — and refuse — exactly the unsafe
-// entries these tests are about to plant, so the seeding bypasses it.
+// plantKubeconfig builds a legitimate marked state root and puts an
+// arbitrary kubeconfig entry into it, bypassing the store's preflight —
+// which would refuse exactly the unsafe entries these tests plant.
 func plantKubeconfig(t *testing.T, client *Client, name string, plant func(path string)) {
 	t.Helper()
 	stateRoot := client.StateRoot()
@@ -2237,11 +2173,9 @@ func plantKubeconfig(t *testing.T, client *Client, name string, plant func(path 
 	plant(path)
 }
 
-// Create hands the provisioner a kubeconfig path kind already verified
-// (the store's preflight). An unsafe cached kubeconfig must refuse the
-// create before any provider call — kind merges into an existing
-// destination, so provisioning would rewrite the unsafe file — and must
-// not touch anything outside state on the way out.
+// An unsafe cached kubeconfig must refuse the create before any provider
+// call — kind merges into an existing destination, so provisioning would
+// rewrite the unsafe file.
 func TestCreateRefusesUnsafeKubeconfigBeforeProvisioning(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner()
@@ -2273,8 +2207,7 @@ func TestCreateRefusesUnsafeKubeconfigBeforeProvisioning(t *testing.T) {
 
 // Delete hands kind the kubeconfig path so it can strip the cluster's
 // context from the file; an unsafe cached kubeconfig must refuse the
-// delete before kind reads and rewrites it. The refusal keeps the
-// cluster and the state tree in place.
+// delete before kind reads and rewrites it.
 func TestDeleteRefusesUnsafeKubeconfigBeforeProviderCall(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner("p-1")
@@ -2346,11 +2279,10 @@ func TestVerifyReportsUnsafeKubeconfigWithoutExport(t *testing.T) {
 	}
 }
 
-// Delete resolves the removable state root once, before any lifecycle
-// side effect, and removes exactly that tree afterwards: an ancestor
-// alias re-pointed while the clusters are being deleted must not
-// redirect cleanup onto a different tree — it is a refusal that leaves
-// both trees alone, and pointing the alias back lets delete finish.
+// An ancestor alias re-pointed while the clusters are being deleted must
+// not redirect cleanup onto a different tree — it is a refusal that
+// leaves both trees alone, and pointing the alias back lets delete
+// finish.
 func TestDeleteRefusesRootSwitchMidDelete(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")
@@ -2428,11 +2360,9 @@ func TestDeleteRefusesRootSwitchMidDelete(t *testing.T) {
 	}
 }
 
-// The façade-level companion of the state-level remove-and-recreate
-// regression: while delete is deleting the clusters, the verified state
-// tree is renamed away and a fresh, marked tree is put in its place.
-// Cleanup must refuse the replacement — reporting success would erase a
-// tree this delete never verified — and both trees must survive.
+// While delete is deleting the clusters, the verified state tree is
+// renamed away and a fresh, marked tree is put in its place. Cleanup
+// must refuse the replacement, and both trees must survive.
 func TestDeleteRefusesReplacedStateRootMidDelete(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, 1, "minimal")
@@ -2474,12 +2404,9 @@ func TestDeleteRefusesReplacedStateRootMidDelete(t *testing.T) {
 	}
 }
 
-// A finished delete retires its removal (the handle is released on
-// return), so state that appears at the same path afterwards is judged
-// by a fresh verification, never by the retired removal: a marked tree
-// is removable as new state, and a foreign one is refused on its own
-// lack of a marker — not trusted for sharing the path, not rejected for
-// a removal that no longer exists.
+// A finished delete retires its removal, so state that appears at the
+// same path afterwards is judged by a fresh verification: a marked tree
+// is removable as new state, and a foreign one is refused.
 func TestDeleteJudgesStateAfterARetiredRemovalAnew(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, 1, "minimal")
@@ -2533,12 +2460,10 @@ func TestDeleteJudgesStateAfterARetiredRemovalAnew(t *testing.T) {
 	})
 }
 
-// The re-export must return the kubeconfig it exported: when the state
-// root moves underneath the export (an ancestor alias re-pointed), the
-// post-check verifies a different tree's pre-existing cache — not what
-// was just written — and the answer is a refusal naming both trees,
-// never the other tree's file. There is no repair: re-exporting into
-// the new tree would follow the moved root.
+// When the state root moves underneath the export (an ancestor alias
+// re-pointed), the post-check verifies a different tree's pre-existing
+// cache, and the answer is a refusal naming both trees, never the
+// other tree's file.
 func TestKubeconfigExportRefusesStateRootMovedMidExport(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")

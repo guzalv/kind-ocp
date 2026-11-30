@@ -24,78 +24,52 @@ import (
 	"k8s.io/client-go/transport/spdy"
 )
 
-// centralPortForward is a localhost tunnel to the Central pod, used for the
-// run's own API calls (generating the cluster registration secret, watching
-// cluster health). The Sensors reach Central over the shared kind network's
-// NodePort; that address is not reachable from the host on every platform
-// (Docker Desktop's bridge is host-invisible on macOS), so the example
-// talks to the pod the way `kubectl port-forward` does — through the same
-// client-go machinery.
+// centralPortForward is a localhost tunnel to the Central pod, used for
+// the run's own API calls. The Sensors reach Central over the shared
+// kind network's NodePort; that address is not host-reachable on every
+// platform, so the example talks to the pod the way `kubectl
+// port-forward` does.
 type centralPortForward struct {
 	// fw is client-go's forwarder; awaitReady reads the local port it
-	// bound from it once it is ready.
+	// bound once it is ready.
 	fw *portforward.PortForwarder
-	// caller is the context the forward was started under. The lifetime
-	// below is derived from it, and telling the two apart is what lets
-	// the startup report whose cancellation it saw.
+	// caller is the context the forward was started under, so startup
+	// can report whose cancellation it saw.
 	caller context.Context
 	// lifetime is the forward's whole lifetime, one cause-carrying
-	// context: ForwardPorts stops when it is cancelled, every
-	// authenticated API call runs under it, and the tunnel's goroutine
-	// cancels it the moment ForwardPorts returns — so the tunnel's
-	// death, its close, and the caller's cancellation all fail the
-	// calls instead of letting them dial a port the forward no longer
-	// owns.
+	// context: every authenticated API call runs under it, and the
+	// tunnel's goroutine cancels it the moment ForwardPorts returns,
+	// so the tunnel's death, its close, and the caller's cancellation
+	// all fail the calls.
 	lifetime context.Context
 	cancel   context.CancelCauseFunc
 	// ready is closed by client-go once the local listener answers.
 	ready <-chan struct{}
-	// done is closed when the tunnel's goroutine has exited — after any
-	// failure of its own was published as the lifetime's cause. It is
-	// the forward's completion signal: waiting on it observes the
-	// publication without going through the startup's own result.
+	// done is closed when the goroutine has exited, after any failure
+	// of its own was published as the lifetime's cause.
 	done chan struct{}
 }
 
 // close tears the tunnel down and fails every call running under its
-// context. It is safe to call more than once: context cancellation is
-// idempotent. It cancels without a cause — a deliberate close is not a
-// failure, so the context reports plain cancellation, not an error.
+// context. Safe to call more than once. It cancels without a cause —
+// a deliberate close is not a failure.
 func (p *centralPortForward) close() {
 	p.cancel(nil)
 }
 
-// startCentralPortForward locates the running Central pod on the Central
-// cluster and starts a forward of a local port to the pod's API port
-// (the service's 443 behind it). It returns once the tunnel is STARTING
-// — awaitReady, on the returned forward, reports whether it ever came
-// up and hands back the https base URL and the lifetime context to use
-// below it.
-//
-// The listener is bound by client-go itself, on 127.0.0.1 only, with
-// local port 0: the kernel picks the port and the forwarder reports the
-// one it bound after readiness. There is no listen-close-use window (the
-// example never picks a port on the forwarder's behalf), and a ready
-// forward always means an IPv4 loopback listener — client-go's
-// "localhost" default also binds ::1 and reports ready when only that
-// side came up, while this client dials 127.0.0.1 and would reach
-// whatever holds the IPv4 port instead.
-//
-// The lifetime is cause-carrying (context.WithCancelCause): the tunnel's
-// own failure is published as the context's cause in the same
-// synchronized step that closes it, so a caller cancellation racing the
-// startup reads either the fully published cause or none — never a
-// half-written shared variable. The tunnel's goroutine closes the
-// handle's done channel after that publication, which is what makes the
-// tunnel's exit observable without synchronizing on its outcome.
-//
-// The context being the lifetime closes the intent, not the wire: inside
-// client-go, ForwardPorts closes its listeners in a defer before it
-// returns, so a few instructions can pass between the port's release and
-// this side's cancellation. What actually keeps the admin password off
-// whatever rebinds the port in that window is the client's own
-// authentication of Central (see centralAPI): a request is only sent to
-// a peer that presented the certificate the chart's CA issued.
+// startCentralPortForward locates the running Central pod and starts a
+// local port-forward to the pod's API port, returning once the tunnel
+// is STARTING; awaitReady reports the outcome. client-go binds the
+// listener on 127.0.0.1 with local port 0 (its "localhost" default
+// also binds ::1, which this client does not dial). The lifetime is
+// cause-carrying: the tunnel's failure is published as the context's
+// cause in the same synchronized step that closes it, so a racing
+// caller cancellation reads the full cause or none; the goroutine
+// closes done after that publication. The context closes the intent,
+// not the wire — ForwardPorts releases its listeners before the
+// cancellation lands, and what keeps the admin password off whatever
+// rebinds the port in that window is the client's TLS verification
+// (see centralAPI).
 func startCentralPortForward(ctx context.Context, kubeconfigPath string) (*centralPortForward, error) {
 	cs, restConfig, err := clientsetFor(kubeconfigPath)
 	if err != nil {
@@ -123,10 +97,8 @@ func startCentralPortForward(ctx context.Context, kubeconfigPath string) (*centr
 	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: roundTripper}, http.MethodPost, forwardURL)
 
 	ready := make(chan struct{})
-	// The forwarder's own progress messages go to the run's stderr: they
-	// are part of the evidence, and a tunnel that never comes up should
-	// say so where the run can see it. Ports are "local:remote" pairs;
-	// local 0 makes the forwarder bind and report the port itself.
+	// The forwarder's progress messages go to stderr, so a tunnel that
+	// never comes up says so where the run can see it.
 	pfCtx, cancel := context.WithCancelCause(ctx)
 	fw, err := portforward.NewOnAddressesWithContext(pfCtx, dialer, []string{"127.0.0.1"},
 		[]string{fmt.Sprintf("0:%d", centralPodPort)}, ready, os.Stderr, os.Stderr)
@@ -144,13 +116,10 @@ func startCentralPortForward(ctx context.Context, kubeconfigPath string) (*centr
 		done:     make(chan struct{}),
 	}
 	go func() {
-		// close(done) is deferred first so it runs last: the completion
-		// signal fires only after the cause publication — and the panic
-		// safety net below it — has landed.
+		// close(done) runs last, after the cause publication; the
+		// deferred cancel keeps the lifetime bounded even if
+		// ForwardPorts panics (the first cause wins).
 		defer close(pf.done)
-		// The deferred cancel keeps the lifetime bounded even if
-		// ForwardPorts panics; the first cause wins, so a failure
-		// published in the body survives the deferred nil.
 		defer cancel(nil)
 		if err := fw.ForwardPorts(); err != nil {
 			cancel(err)
@@ -159,13 +128,10 @@ func startCentralPortForward(ctx context.Context, kubeconfigPath string) (*centr
 	return pf, nil
 }
 
-// awaitReady reports the forward's startup outcome: the https base URL
-// to talk to and the lifetime context every authenticated call must run
-// under, once the tunnel answers — or why it never got there. The cause
-// of the lifetime's end says which side ended it: the tunnel's goroutine
-// published its failure as the cause, while a plain Canceled means no
-// failure was published — the caller cancelled, or the forward stopped
-// without reporting why.
+// awaitReady reports the forward's startup outcome: the base URL and
+// lifetime context once the tunnel answers, or why it never got there.
+// A cause other than plain Canceled is the tunnel's own failure; plain
+// Canceled means the caller cancelled or the forward stopped silently.
 func (p *centralPortForward) awaitReady() (string, context.Context, error) {
 	select {
 	case <-p.ready:
@@ -193,26 +159,20 @@ func (p *centralPortForward) awaitReady() (string, context.Context, error) {
 	}
 }
 
-// centralAPI is a minimal Central REST client: basic auth with the admin
-// password, over a TLS connection verified against the CA the chart's
-// install hook wrote into the central-tls secret — read through the
-// authenticated Kubernetes API, not through the tunnel. The client dials
-// the forwarded loopback address but verifies the certificate as
-// central.stackrox.svc, the DNS name the chart's generated certificate
-// carries, so the admin password only ever travels to a peer that
-// presented a certificate the chart's CA issued.
-//
-// That verification is what makes the tunnel's small teardown window
-// harmless: inside client-go, ForwardPorts releases its listener before
-// the lifetime context is cancelled, and a local process that rebinds
-// the port in that window cannot present Central's certificate, so the
+// centralAPI is a minimal Central REST client: basic auth with the
+// admin password, over TLS verified against the CA the chart's install
+// hook wrote into the central-tls secret (read through the
+// authenticated Kubernetes API, not the tunnel). The client dials the
+// forwarded loopback address but verifies the certificate as
+// central.stackrox.svc, the name the chart's certificate carries, so
+// the admin password only reaches a peer the chart's CA issued — which
+// also makes the tunnel's teardown window harmless: a process that
+// rebinds the port cannot present Central's certificate, so the
 // handshake fails before any credential is sent. Redirects are refused
-// for the same reason — Go's default client follows them and preserves
-// the Authorization header across port changes on the same hostname, so
-// a redirect answer would be a second, unverified destination for the
-// password. The Sensors' own connection is different in both respects —
-// mTLS with their registration identity over the shared network — and
-// is verified by the readiness wait, not by this client.
+// because Go's default client preserves the Authorization header
+// across them — a redirect answer would be a second, unverified
+// destination for the password. The Sensors' own connection is mTLS
+// with their registration identity, verified by the readiness wait.
 type centralAPI struct {
 	base     string
 	password string
@@ -220,9 +180,8 @@ type centralAPI struct {
 }
 
 // newCentralAPI builds the client for one Central base URL. caPEM is
-// the CA that roots Central's serving certificate (see centralCAPEM); a
-// base that is not https is refused outright — credentials do not
-// travel in the clear.
+// the CA that roots Central's serving certificate; a base that is not
+// https is refused — credentials do not travel in the clear.
 func newCentralAPI(base, password string, caPEM []byte) (*centralAPI, error) {
 	if u, err := url.Parse(base); err != nil || u.Scheme != "https" {
 		return nil, fmt.Errorf("the Central API base %q is not an https URL", base)
@@ -242,9 +201,8 @@ func newCentralAPI(base, password string, caPEM []byte) (*centralAPI, error) {
 					MinVersion: tls.VersionTLS12,
 				},
 			},
-			// Credentials reach the peer that was verified, never a
-			// location it named: a redirect answer fails the call
-			// instead of being followed.
+			// Credentials reach the verified peer, never a location it
+			// named: a redirect fails the call instead of being followed.
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return fmt.Errorf("central answered with a redirect to %s; refusing to follow it", req.URL)
 			},
@@ -313,7 +271,7 @@ func isUnauthorized(err error) bool {
 }
 
 // isConflict reports whether err is Central refusing a name it already
-// holds — its answer to a second CRS under a name that exists.
+// holds.
 func isConflict(err error) bool {
 	var apiErr *apiError
 	return errors.As(err, &apiErr) && apiErr.status == http.StatusConflict
@@ -331,9 +289,8 @@ func truncateForError(s string) string {
 // retry tests can drive it short.
 var pollInterval = 5 * time.Second
 
-// waitUntil sleeps for the poll interval or the remaining budget, whichever
-// is shorter, so a wait whose deadline is near fires on time instead of one
-// full interval late.
+// waitUntil sleeps for the poll interval or the remaining budget,
+// whichever is shorter, so a near deadline fires on time.
 func waitUntil(ctx context.Context, deadline time.Time) error {
 	wait := pollInterval
 	if remaining := time.Until(deadline); remaining < wait {
@@ -388,25 +345,19 @@ func (a *centralAPI) ping(ctx context.Context) error {
 }
 
 // generateCRS creates one cluster registration secret — the modern
-// replacement for init bundles, which Central 5.0 deprecates — and returns
-// its secret manifest. The manifest is the value the secured-cluster chart
-// expects under crs.file; the chart validates it (the embedded CAs) and
-// creates the secret in each sensor cluster.
+// replacement for init bundles, deprecated by Central 5.0 — and returns
+// its manifest, the value the secured-cluster chart expects under
+// crs.file.
 //
-// The name is deterministic, so a re-run collides with the secret the
-// previous run generated: Central refuses a name held by a non-revoked
-// init bundle or CRS. The collision converges — the existing secret is
-// revoked and a fresh one generated. Revocation removes only the
-// bootstrap credential (Central enforces it for the registration
-// certificates only; registered Sensors authenticate with separately
-// issued identities), and the helm upgrade that follows re-applies the
-// fresh manifest to every Sensor cluster, so a cluster without an
-// identity can register.
+// The name is deterministic, so a re-run collides with the previous
+// run's secret (Central refuses a name held by a non-revoked init
+// bundle or CRS). The collision converges: the existing secret is
+// revoked, a fresh one generated, and the following helm upgrade
+// re-applies the fresh manifest to every Sensor cluster.
 //
-// A 401 is retried within a bounded window: an upgrade that changed the
-// admin password rewrites central-htpasswd through a helm hook, and
-// Central applies the new file on its own watcher's schedule — requests
-// inside that window authenticate against the previous credentials.
+// A 401 is retried within a bounded window: an upgrade that changed
+// the admin password rewrites central-htpasswd through a helm hook,
+// and Central applies the new file on its own watcher's schedule.
 func (a *centralAPI) generateCRS(ctx context.Context, name string, log *slog.Logger) (string, error) {
 	deadline := time.Now().Add(credentialApplyTimeout)
 	for {
@@ -424,10 +375,10 @@ func (a *centralAPI) generateCRS(ctx context.Context, name string, log *slog.Log
 	}
 }
 
-// generateCRSConverging performs one generation attempt: generate, and
-// when Central already holds a secret under the name — every re-run does —
-// revoke it and generate a fresh one. A second conflict is returned, not
-// looped: it means something outside this flow holds the name.
+// generateCRSConverging performs one attempt: generate, and when
+// Central already holds a secret under the name, revoke it and generate
+// a fresh one. A second conflict is returned, not looped: something
+// outside this flow holds the name.
 func (a *centralAPI) generateCRSConverging(ctx context.Context, name string, log *slog.Logger) (string, error) {
 	manifest, err := a.generateCRSOnce(ctx, name)
 	if err == nil {
@@ -470,8 +421,8 @@ func (a *centralAPI) generateCRSOnce(ctx context.Context, name string) (string, 
 }
 
 // validateCRSManifest checks that what Central returned is the secret
-// manifest shape the chart consumes, so a malformed or truncated response
-// fails here instead of inside helm's template rendering.
+// manifest shape the chart consumes, so a malformed response fails here
+// instead of inside helm's template rendering.
 func validateCRSManifest(manifest string) error {
 	var doc struct {
 		APIVersion string `yaml:"apiVersion"`
@@ -490,14 +441,14 @@ func validateCRSManifest(manifest string) error {
 }
 
 // crsSummary is one cluster registration secret's metadata as Central
-// lists it. The secret material itself is only ever issued, never listed.
+// lists it; the secret material itself is never listed.
 type crsSummary struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
 
-// listCRSs lists the cluster registration secrets Central holds (revoked
-// ones are not listed).
+// listCRSs lists the cluster registration secrets Central holds
+// (revoked ones are not listed).
 func (a *centralAPI) listCRSs(ctx context.Context) ([]crsSummary, error) {
 	var resp struct {
 		Items []crsSummary `json:"items"`
@@ -508,20 +459,15 @@ func (a *centralAPI) listCRSs(ctx context.Context) ([]crsSummary, error) {
 	return resp.Items, nil
 }
 
-// revokeCRSNamed revokes the one cluster registration secret Central holds
-// under the name, so the name is free for a fresh one (Central refuses a
-// name held by a non-revoked init bundle or CRS). Central reports a
-// failing revocation inside a 200 answer, not through the status code, so
-// the reported errors and the coverage of the revoked id are both
-// checked.
+// revokeCRSNamed revokes the one cluster registration secret Central
+// holds under the name, freeing it for a fresh one. Central reports a
+// failing revocation inside a 200 answer, so the reported errors and
+// the coverage of the revoked id are both checked.
 //
 // The listing must hold exactly one entry under the name: Central's
-// cluster-init store (central/clusterinit/store) rejects adding a second
-// non-revoked init bundle or CRS under a name it already holds, and the
-// listing omits revoked entries — so a consistent Central lists at most
-// one active CRS per name. An ambiguous listing means a state this recipe
-// does not understand; the ambiguity is refused instead of revoking on a
-// guess.
+// store rejects a second non-revoked bundle or CRS under a held name
+// and the listing omits revoked entries. An ambiguous listing is
+// refused rather than revoked on a guess.
 func (a *centralAPI) revokeCRSNamed(ctx context.Context, name string) error {
 	summaries, err := a.listCRSs(ctx)
 	if err != nil {
@@ -562,14 +508,15 @@ func (a *centralAPI) revokeCRSNamed(ctx context.Context, name string) error {
 	return nil
 }
 
-// clusterHealth is one cluster's registration state as Central reports it.
+// clusterHealth is one cluster's registration state as Central reports
+// it.
 type clusterHealth struct {
 	Name   string
 	Status string // overall health status label: HEALTHY, DEGRADED, …
 }
 
-// clusters lists the clusters Central knows about and their overall health
-// status (assigned by Central from the Sensors' connections).
+// clusters lists the clusters Central knows about and their overall
+// health status.
 func (a *centralAPI) clusters(ctx context.Context) ([]clusterHealth, error) {
 	var resp struct {
 		Clusters []struct {
@@ -589,10 +536,9 @@ func (a *centralAPI) clusters(ctx context.Context) ([]clusterHealth, error) {
 	return out, nil
 }
 
-// waitForHealthyClusters polls Central until every named Sensor cluster is
-// registered and reports HEALTHY. This is the example's proof: a HEALTHY
-// Sensor is a workload pod on one cluster that reached Central's NodePort
-// on another and stays connected.
+// waitForHealthyClusters polls Central until every named Sensor cluster
+// is registered and reports HEALTHY — the example's proof that a pod on
+// one cluster reached Central's NodePort on another and stays connected.
 func waitForHealthyClusters(ctx context.Context, a *centralAPI, names []string, timeout time.Duration, log *slog.Logger) error {
 	deadline := time.Now().Add(timeout)
 	last := ""
@@ -627,8 +573,8 @@ func waitForHealthyClusters(ctx context.Context, a *centralAPI, names []string, 
 	}
 }
 
-// classify splits the expected cluster names into those Central does not
-// know yet and those it knows but does not report HEALTHY.
+// classify splits the expected names into those Central does not know
+// yet and those it knows but does not report HEALTHY.
 func classify(clusters []clusterHealth, names []string) (missing, unhealthy []string) {
 	byName := make(map[string]string, len(clusters))
 	for _, c := range clusters {

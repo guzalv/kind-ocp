@@ -31,8 +31,6 @@ func TestCreateWithOLMLayer(t *testing.T) {
 	cluster := prefix + "-1"
 	stateRoot := filepath.Join(t.TempDir(), "state")
 
-	// olmOnly selects exactly the olm layer, keeping the test stable
-	// as more layers register.
 	olmOnly := func(cfg *config.Config) {
 		cfg.Profiles = map[string]config.Profile{"olm-only": {Layers: []string{"olm"}}}
 		cfg.Profile = "olm-only"
@@ -43,7 +41,6 @@ func TestCreateWithOLMLayer(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = client.Delete(ctx) })
 
-	// 1. Create with the olm layer applied.
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -58,16 +55,12 @@ func TestCreateWithOLMLayer(t *testing.T) {
 		t.Fatalf("record layers = %v, want [olm]", records[0].Layers)
 	}
 
-	// 2. Verify passes, including the layer check.
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
 	requireAllPassAndOLMLayerCheck(t, results, "after create")
 
-	// 3. The layer's postconditions hold independently of its own Verify:
-	// the CRDs are established and the API is served, read through the
-	// exported kubeconfig.
 	kcPath, err := client.Kubeconfig(ctx, cluster)
 	if err != nil {
 		t.Fatalf("kubeconfig: %v", err)
@@ -82,14 +75,10 @@ func TestCreateWithOLMLayer(t *testing.T) {
 		"operatorgroups.operators.coreos.com",
 		"subscriptions.operators.coreos.com",
 	}
-	// A short bound: the CRDs are already established (Apply waited for
-	// them), so this is an immediate read through the public helper.
 	if err := kube.WaitForCRDsEstablished(ctx, kubeClient.Dynamic, 30*time.Second, crdNames); err != nil {
 		t.Errorf("OLM CRDs not established: %v", err)
 	}
 
-	// 4. Re-running create reconciles: same cluster instance, layer
-	// re-applied (server-side apply no-op), record complete.
 	retryRecords, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("reconcile create: %v", err)
@@ -102,7 +91,6 @@ func TestCreateWithOLMLayer(t *testing.T) {
 			records[0].InstanceID, retryRecords[0].InstanceID)
 	}
 
-	// 5. Verify still passes after the reconcile, layer check included.
 	results, err = client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify after reconcile: %v", err)

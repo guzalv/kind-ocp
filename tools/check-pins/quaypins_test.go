@@ -32,13 +32,11 @@ func quayTokenJSON(token string) string {
 	return string(b)
 }
 
-// TestCheckQuayPinsCurrent pins the all-clear: every pinned tag's
-// manifest on the registry hashing to its pinned digest — each read
-// through its real manifest URL, with the shape proven before the
-// hash — classifies current with a reason naming what was verified.
-// The pins and manifests are caller-built (the synthetic bodies hash
-// to the caller-built digests), so the current path is classifiable
-// without embedding any live registry bytes.
+// The all-clear: every pinned tag's manifest hashing to its pinned
+// digest — each read through its real manifest URL, with the shape
+// proven before the hash. The pins and manifests are caller-built, so
+// the current path is classifiable without embedding any live
+// registry bytes.
 func TestCheckQuayPinsCurrent(t *testing.T) {
 	pins := testQuayPins()
 	tr := &fakeTransport{files: quayPinsFiles(t, pins, testQuayManifests, nil)}
@@ -71,12 +69,10 @@ func TestCheckQuayPinsCurrent(t *testing.T) {
 	}
 }
 
-// TestCheckQuayPinsDigestDrift pins the same-tag rule: one pin's tag
-// resolving to different bytes — a well-formed manifest, its shape
-// proven before the hash — is a same-tag digest change naming that
-// pin and both digests, and only that pin. A floating development
-// feed has no newer-release concept, so digest change is the only
-// drift kind the checker reports.
+// The same-tag rule: one pin's tag resolving to different bytes is a
+// same-tag digest change naming that pin and both digests, and only
+// that pin. A floating development feed has no newer-release concept,
+// so digest change is the only drift kind reported.
 func TestCheckQuayPinsDigestDrift(t *testing.T) {
 	pins := testQuayPins()
 	bodies := append([]string(nil), testQuayManifests...)
@@ -104,15 +100,10 @@ func TestCheckQuayPinsDigestDrift(t *testing.T) {
 	}
 }
 
-// TestCheckQuayPinsTokenHandshake pins the registry's anonymous
-// bearer handshake: a direct manifest read refused with 401 is the
-// challenge; the checker obtains one token per repository from the
-// auth endpoint and re-reads the manifest with it — the retry carries
-// the bearer token, the first read and the token request carry no
-// Authorization header, and the classification is the same as a
-// direct read (current against matching digests, drifted against
-// mismatching ones). One token per pin: the scope names the pin's own
-// repository.
+// The registry's anonymous bearer handshake: a 401 on the direct
+// read is the challenge; the retry carries a per-repository token
+// from the auth endpoint, while the first read and the token request
+// carry no Authorization header.
 func TestCheckQuayPinsTokenHandshake(t *testing.T) {
 	t.Run("all pins challenged and served after the handshake", func(t *testing.T) {
 		pins := testQuayPins()
@@ -224,13 +215,12 @@ func TestCheckQuayPinsTokenHandshake(t *testing.T) {
 
 // TestCheckQuayPinsUnknownOnUnexpectedShapes pins the outage and
 // shape rules: any pin unreadable — a manifest read failing after its
-// bounded retries, a read still refused after the token handshake
-// (a rate-limited or flapping auth service is an outage), the token
-// endpoint itself failing or answering an unusable token — makes the
-// whole entry unknown, because an incomplete comparison never
-// classifies; and a 200 body that is not the tag's record (a registry
-// error page behind a 200) is unknown too, never digest drift. The
-// token value never appears in any reason.
+// bounded retries, a read still refused after the token handshake,
+// the token endpoint itself failing or answering an unusable token —
+// makes the whole entry unknown, because an incomplete comparison
+// never classifies; and a 200 body that is not the tag's record is
+// unknown too, never digest drift. The token value never appears in
+// any reason.
 func TestCheckQuayPinsUnknownOnUnexpectedShapes(t *testing.T) {
 	pins := testQuayPins()
 	direct := func(mutate func(url string, resp fakeResponse) fakeResponse) *fakeTransport {

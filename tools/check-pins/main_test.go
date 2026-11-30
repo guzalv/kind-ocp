@@ -19,17 +19,12 @@ func realRepoFiles() repoFiles {
 
 // TestRunProducesACompleteReport is the run-level contract: the real
 // inventory, rendered end to end against the real go.mod, the real
-// consumer-action YAML, and canned upstream responses for every
-// landed source check, produces the report header and exits nil —
-// whatever the classifications (AC-5.3's exit-0 side). The canned
-// sources classify openshift/api, kind, platform-objects, charts, and
-// crane current against the real pinned bytes; OLM and the Quay
-// :master pins classify drifted (their synthetic canned bodies
-// cannot hash to the production reviewed digests), which pins the
-// other half of the exit-0 contract: drifted entries still complete
-// the report. The catalog server image is excluded with its recorded
-// reason, so the summary carries no unknown: every entry classifies
-// or is excluded — the increment-4 completion goal.
+// consumer-action YAML, and canned upstream responses, produces the
+// report header and exits nil — whatever the classifications. The
+// canned sources mix current and drifted entries (which pins the
+// exit-0 contract: drifted entries still complete the report), and
+// the exclusions carry their recorded reasons, so the summary
+// carries no unknown.
 func TestRunProducesACompleteReport(t *testing.T) {
 	var b strings.Builder
 	if err := run(context.Background(), &b, nil, realRepoFiles(), cannedSourcesTransport(t)); err != nil {

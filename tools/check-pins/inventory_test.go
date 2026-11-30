@@ -110,16 +110,11 @@ func TestInventoryRecordsTheCatalogServerExclusion(t *testing.T) {
 
 // TestInventoryWiresTheLandedCheckers pins the checker wiring: the
 // seven landed source checks are attached to their entries with their
-// own host allowlists, and only those (an excluded or pending entry
-// wires no checker). Each wired checker runs through the driver's own
-// construction — the bounded client built over the entry's allowlist —
-// against the canned sources, and classifies: openshift/api, kind,
-// platform-objects, charts, and crane current against the real pinned
-// bytes, and OLM and the Quay :master pins drifted — their synthetic
-// canned bodies cannot hash to the production reviewed digests (the
-// unit suites do not embed the real release assets or registry
-// manifests; the current paths are covered per-checker against
-// caller-built tables).
+// own host allowlists, and only those. Each wired checker runs
+// through the driver's own construction against the canned sources,
+// and classifies: five current against the real pinned bytes, and OLM
+// and the Quay :master pins drifted — their synthetic canned bodies
+// cannot hash to the production reviewed digests.
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
@@ -199,12 +194,11 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 	}
 }
 
-// TestInventoryAttributesCRDSourcesToItsFile pins the split the
-// openshift/api enforcing line must keep: the generated pin file
-// carries ModuleVersion, ModuleCommit, and ModuleDigests, while the
-// CRDSources path table is hand-maintained in openshiftapicrds.go. A
+// The split the openshift/api enforcing line must keep: the generated
+// pin file carries ModuleVersion, ModuleCommit, and ModuleDigests,
+// while CRDSources is hand-maintained in openshiftapicrds.go — a
 // review round found the line attributing CRDSources to pin_gen.go,
-// sending the maintainer to a file no regeneration writes it to.
+// sending the maintainer to the wrong file.
 func TestInventoryAttributesCRDSourcesToItsFile(t *testing.T) {
 	var enforcing string
 	for _, e := range fixtureInventory(t) {

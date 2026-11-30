@@ -26,10 +26,8 @@ type actionUse struct {
 
 // consumerActionPins are the pin values read from the consumer
 // GitHub Actions' YAML — the enforcing locations of the two excluded
-// inventory entries' pins (the kind-ocp release both actions install,
-// the Go toolchain, and the SHA-pinned third-party actions). Read,
-// never duplicated, so a bump in the YAML reaches the report without
-// a tool change.
+// inventory entries' pins. Read, never duplicated, so a bump in the
+// YAML reaches the report without a tool change.
 type consumerActionPins struct {
 	// kindOCPRelease and goVersion carry one entry per composite
 	// action, in the order the files were read.
@@ -67,8 +65,7 @@ type workflowYAML struct {
 // readConsumerActionPins reads the two composite actions' input
 // defaults and the remote action references of all three files. A
 // missing file, an unparseable YAML document, or an action without
-// the pinned input defaults is a structural failure: the enforcing
-// location of a reported pin is gone or reshaped, and the report
+// the pinned input defaults is a structural failure: the report
 // cannot be produced honestly.
 func readConsumerActionPins(create, delete, selfTest string) (consumerActionPins, error) {
 	var pins consumerActionPins

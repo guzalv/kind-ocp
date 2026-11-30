@@ -29,16 +29,14 @@ func removeACLs(t *testing.T, path string) {
 
 // A mode-0600 file with an "everyone allow read,write" ACE is
 // world-readable in fact: mode bits alone do not describe access on
-// macOS. The managed-file policy must refuse it (the mode check passes,
-// so the refusal can only come from the ACL check).
+// macOS.
 func TestCheckPrivateFileRefusesACLEntries(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "kubeconfig")
 	makeFile(t, path, 0o600)
 	addACL(t, path, "everyone allow read,write")
 	wantErr(t, CheckPrivateFile(path), "ACL")
 
-	// Stripping the entries restores the pass, so the refusal is about
-	// the ACL, not an unusable file.
+	// Stripping the entries restores the pass.
 	removeACLs(t, path)
 	if err := CheckPrivateFile(path); err != nil {
 		t.Errorf("CheckPrivateFile after chmod -N = %v, want nil", err)
@@ -56,16 +54,14 @@ func TestCheckManagedDirRefusesACLEntries(t *testing.T) {
 }
 
 // The ancestor policy tolerates the entries ordinary macOS system
-// directories carry — home directories ship a "group:everyone deny
-// delete" entry — and refuses an entry that grants write access beyond
-// the mode bits.
+// directories carry (homes ship a "group:everyone deny delete" entry)
+// and refuses an entry that grants write access beyond the mode bits.
 func TestCheckAncestorDirACLs(t *testing.T) {
 	t.Run("deny-only entry is tolerated", func(t *testing.T) {
 		d := makeDir(t, filepath.Join(t.TempDir(), "home-like"), 0o750)
 		addACL(t, d, "everyone deny delete")
-		// The deny-delete entry also blocks the temp-dir cleanup from
-		// removing d — itself proof the entry took effect — so strip it
-		// once the assertion is done.
+		// The deny-delete entry also blocks temp-dir cleanup — proof
+		// it took effect — so strip it once the assertion is done.
 		defer removeACLs(t, d)
 		if err := CheckAncestorDir(d); err != nil {
 			t.Errorf("CheckAncestorDir(deny-delete entry) = %v, want nil (the macOS home shape)", err)
@@ -91,8 +87,7 @@ func TestCheckAncestorDirACLs(t *testing.T) {
 }
 
 // Ordinary system ancestors keep passing with the ACL checks in place:
-// the real home directory (which carries the deny-delete entry on a
-// default macOS installation) and the temp-dir chain used by tests.
+// the real home directory and the temp-dir chain used by tests.
 func TestSystemAncestorsPassACLChecks(t *testing.T) {
 	if home, err := os.UserHomeDir(); err == nil {
 		if err := CheckAncestorDir(home); err != nil {

@@ -64,14 +64,13 @@ var crdGVR = schema.GroupVersionResource{
 }
 
 // TestCreateWithOpenshiftAPICRDsLayer exercises the openshift-api-crds
-// layer end
-// to end on a real Docker daemon: create with the four-layer profile,
-// fetch-and-stage the 18 real CRDs from the pinned openshift/api commit
-// into the state root's cache, supersede the config-openshift
-// placeholders under the same field manager, verify passes every layer
-// check, the singletons survive the supersede, and a re-run of create
-// reconciles. Delete then removes the cache with the rest of the
-// prefix's state.
+// layer end to end on a real Docker daemon: create with the
+// four-layer profile, fetch-and-stage the 18 real CRDs from the
+// pinned openshift/api commit into the state root's cache, supersede
+// the config-openshift placeholders under the same field manager,
+// verify passes every layer check, the singletons survive the
+// supersede, and a re-run of create reconciles. Delete then removes
+// the cache with the rest of the prefix's state.
 func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
@@ -89,9 +88,8 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = client.Delete(ctx) })
 
-	// 1. Create with the four layers applied. This is the first run
-	// against a cold cache: the 18 manifests are fetched from the
-	// pinned commit over the network.
+	// 1. First run against a cold cache: the 18 manifests are fetched
+	// from the pinned commit over the network.
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -106,15 +104,12 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 		t.Fatalf("record layers = %v, want %v in registration order", records[0].Layers, crdProfileLayers)
 	}
 
-	// 2. Verify passes, including every layer check.
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
 	requireAllPassAndLayerChecks(t, results, crdProfileLayers, "after create")
 
-	// 3. The layer's postconditions hold independently of its own
-	// Verify, read through the exported kubeconfig.
 	kcPath, err := client.Kubeconfig(ctx, cluster)
 	if err != nil {
 		t.Fatalf("kubeconfig: %v", err)
@@ -124,8 +119,6 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 		t.Fatalf("building kube client: %v", err)
 	}
 
-	// A short bound: the CRDs are already established (Apply waited for
-	// them), so this is an immediate read through the public helper.
 	if err := kube.WaitForCRDsEstablished(ctx, kubeClient.Dynamic, 30*time.Second, openshiftAPICRDNames); err != nil {
 		t.Errorf("openshift/api CRDs not established: %v", err)
 	}
@@ -160,8 +153,6 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	cacheDir := filepath.Join(client.StateRoot(), "cache", openshiftapicrds.Name, openshiftapicrds.ModuleCommit)
 	requireStagedCache(t, cacheDir)
 
-	// 5. Re-running create reconciles: same cluster instance, the layer
-	// re-applied from the now-warm cache, record complete.
 	retryRecords, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("reconcile create: %v", err)
@@ -178,10 +169,9 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	}
 	requireAllPassAndLayerChecks(t, results, crdProfileLayers, "after reconcile")
 
-	// 6. The downgrade regression: a real CRD
-	// replaced by its placeholder — the exact substitution an
-	// unrestrained config-openshift re-apply makes on a converged
-	// cluster — passes
+	// 6. The downgrade regression: a real CRD replaced by its
+	// placeholder — the exact substitution an unrestrained
+	// config-openshift re-apply makes on a converged cluster — passes
 	// an Established-only check but must FAIL this layer's Verify,
 	// naming the CRD. A re-run of create then converges the real CRD
 	// back and Verify passes again.
@@ -207,8 +197,6 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 		t.Errorf("layer:openshift-api-crds FAIL detail = %q, want it to name the downgraded CRD and the placeholder schema it now serves", crdCheck.Detail)
 	}
 
-	// The re-run converges the real CRD back (server-side apply of the
-	// pinned manifest over the placeholder) and Verify passes again.
 	if _, err := client.Create(ctx); err != nil {
 		t.Fatalf("reconcile create after the CRD downgrade: %v", err)
 	}
@@ -223,8 +211,8 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	}
 	requireAllPassAndLayerChecks(t, results, crdProfileLayers, "after the downgrade recovery")
 
-	// 7. Delete removes the cache with the rest of the prefix's state:
-	// a later create starts from zero, the PoC's stale-state lesson.
+	// 7. Delete removes the cache with the rest of the prefix's state
+	// (the PoC's stale-state lesson).
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
@@ -322,7 +310,6 @@ func requireStagedCache(t *testing.T, dir string) {
 			t.Errorf("cached file %s: %v", path, err)
 		}
 	}
-	// Nothing else is staged: no index, no bookkeeping.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)

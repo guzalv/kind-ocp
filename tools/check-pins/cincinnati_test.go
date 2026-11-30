@@ -9,12 +9,10 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 )
 
-// TestStableChannelDiscipline pins the channel rule — the reviewed
-// source policy's core: only a stable-<minor> channel is ever
-// consultable. Candidate and fast channels (unreleased content), EUS
-// channels, branch-shaped names, and malformed channels are refused
-// before any request exists to issue, and the tracked channel
-// constant itself passes the rule.
+// TestStableChannelDiscipline pins the channel rule: only a
+// stable-<minor> channel is ever consultable — candidate, fast, EUS,
+// branch-shaped, and malformed names are refused before any request
+// exists to issue.
 func TestStableChannelDiscipline(t *testing.T) {
 	for _, channel := range []string{
 		"candidate-4.23",
@@ -45,11 +43,9 @@ func TestStableChannelDiscipline(t *testing.T) {
 	}
 }
 
-// TestCheckOpenShiftAPICurrentWhenThePayloadShipsThePinnedCommit pins
-// the fast path: the tracked channel's newest payload ships exactly
-// the pinned module's openshift/api commit, so the entry is current —
-// and the CRD comparison is never consulted, because there is nothing
-// to compare.
+// The fast path: the newest payload ships exactly the pinned
+// module's commit, so the entry is current and the CRD comparison is
+// never consulted.
 func TestCheckOpenShiftAPICurrentWhenThePayloadShipsThePinnedCommit(t *testing.T) {
 	tr := &fakeTransport{queues: cincinnatiQueues(openshiftapicrds.ModuleCommit)}
 	c, _ := apiTestClient(tr)
@@ -99,12 +95,10 @@ func TestCheckOpenShiftAPICurrentWhenOnlyTheCommitMoved(t *testing.T) {
 	}
 }
 
-// TestCheckOpenShiftAPIDriftedNamesTheChangedManifests pins the drift
-// report: with a payload commit whose consumed manifests differ, the
-// entry drifts and the detail names exactly the manifests that
-// changed — the mutation probe for this checker: flipping two of the
-// eighteen manifests' bytes flips the classification from current to
-// drifted naming those two.
+// The drift report: a payload commit whose consumed manifests differ
+// drifts naming exactly the changed manifests — flipping two
+// manifests' bytes flips the classification to drifted naming those
+// two.
 func TestCheckOpenShiftAPIDriftedNamesTheChangedManifests(t *testing.T) {
 	changed := map[string]bool{
 		"consoles.config.openshift.io": true,
@@ -206,12 +200,11 @@ func TestCheckOpenShiftAPIUnknownOnOutage(t *testing.T) {
 	}
 }
 
-// TestCheckOpenShiftAPIUnknownOnUnexpectedShapes pins the shape rule:
-// a graph or payload the checker cannot reduce to the reviewed
-// source's shape is unknown, never a guess — never drift. The
-// registry-facing cases are built from digest-self-consistent
-// fixtures, so each reaches the refusal it names instead of tripping
-// the digest verification first.
+// The shape rule: a graph or payload the checker cannot reduce to the
+// reviewed source's shape is unknown, never a guess. The
+// registry-facing cases are digest-self-consistent, so each reaches
+// the refusal it names instead of tripping the digest verification
+// first.
 func TestCheckOpenShiftAPIUnknownOnUnexpectedShapes(t *testing.T) {
 	// fabricatedHex is a shaped digest for graphs that are refused
 	// before any fetch exists to verify.
@@ -322,11 +315,10 @@ func TestCheckOpenShiftAPIUnknownOnUnexpectedShapes(t *testing.T) {
 	}
 }
 
-// TestNewestStablePayload pins the graph reduction directly: the
-// newest plain X.Y.Z node wins across mixed minors, non-release
-// version shapes are skipped, and a payload that is not the public
-// OCP release image by digest is refused. The digests are fabricated
-// here: the reduction runs before any fetch, so nothing verifies them.
+// The graph reduction directly: the newest plain X.Y.Z node wins
+// across mixed minors, non-release shapes are skipped, and a foreign
+// payload is refused. The digests are fabricated — the reduction runs
+// before any fetch.
 func TestNewestStablePayload(t *testing.T) {
 	newest, older := strings.Repeat("a", 64), strings.Repeat("c", 64)
 	t.Run("mixed minors and skipped shapes", func(t *testing.T) {
@@ -419,9 +411,7 @@ func TestCheckOpenShiftAPIReadsOnlyTheLastLayer(t *testing.T) {
 	})
 }
 
-// TestCheckOpenShiftAPIAllAbsentIsUnknown pins the conservative side
-// of the absence rule: 404s count as content drift only once another
-// manifest from the same commit was served. An all-404 batch is
+// The conservative side of the absence rule: an all-404 batch is
 // indistinguishable from an unreadable commit, so it is unknown —
 // never eighteen absences reported as drift.
 func TestCheckOpenShiftAPIAllAbsentIsUnknown(t *testing.T) {
@@ -448,9 +438,7 @@ func TestCheckOpenShiftAPIAllAbsentIsUnknown(t *testing.T) {
 
 // TestCheckOpenShiftAPIMostlyAbsentIsDrift pins the absence rule's
 // other boundary: one manifest served plus seventeen 404s is drift
-// naming every absence. The conservative unknown is reserved for the
-// batch no manifest survived, where an unreadable commit and a removed
-// layout look the same — a commit that renamed many paths is exactly
+// naming every absence — a commit that renamed many paths is exactly
 // this shape, and it must classify, not stall.
 func TestCheckOpenShiftAPIMostlyAbsentIsDrift(t *testing.T) {
 	files := moduleCRDFiles(t, testMovedCommitHex, nil)
@@ -490,11 +478,9 @@ func TestCheckOpenShiftAPIMostlyAbsentIsDrift(t *testing.T) {
 	}
 }
 
-// TestCheckOpenShiftAPIUnknownOnACRDFetchFailure pins the
-// incomplete-comparison rule at the CRD stage: a manifest fetch that
-// fails non-404, after its bounded retries, makes the whole entry
-// unknown naming the manifest — an incomplete comparison never
-// classifies as current or drifted.
+// The incomplete-comparison rule at the CRD stage: a non-404 fetch
+// failure makes the whole entry unknown — an incomplete comparison
+// never classifies.
 func TestCheckOpenShiftAPIUnknownOnACRDFetchFailure(t *testing.T) {
 	files := moduleCRDFiles(t, testMovedCommitHex, nil)
 	victim := openshiftapicrds.CRDSources[3]
@@ -525,11 +511,9 @@ func TestCheckOpenShiftAPIUnknownOnACRDFetchFailure(t *testing.T) {
 	}
 }
 
-// TestCheckOpenShiftAPIUnknownOnAnOversizedGraph pins the size cap's
-// classification: a source response past the body cap fails the fetch
-// — an unknown result, never drift. The production cap is exercised at
-// a test-friendly bound; the classification is the cap size's, not a
-// specific number's.
+// The size cap's classification: a response past the body cap is an
+// unknown result, never drift (exercised at a test-friendly bound;
+// the classification is the cap size's).
 func TestCheckOpenShiftAPIUnknownOnAnOversizedGraph(t *testing.T) {
 	tr := &fakeTransport{
 		queues: map[string][]fakeResponse{
@@ -564,13 +548,11 @@ func TestImageReferencesScanIsBounded(t *testing.T) {
 		}
 	})
 	t.Run("a cut exactly at a block boundary is the bound, not a missing file", func(t *testing.T) {
-		// One entry whose header and content fill the budget exactly:
-		// the archive's next block — the trailer's first zero block —
-		// starts exactly at the bound, so io.LimitedReader hands tar
-		// an io.EOF where a header would be and tar reports a clean
+		// One entry fills the budget exactly, so the archive's next
+		// block starts exactly at the bound and io.LimitedReader hands
+		// tar an io.EOF where a header would be — tar reports a clean
 		// archive end. The remaining count, not that clean end, must
-		// classify the scan: the bound ended it, and the file was
-		// never shown absent.
+		// classify the scan.
 		sized := gzippedTar(map[string]string{"release-manifests/blob": strings.Repeat("\x00", maxLayerDecodedBytes-512)})
 		body, found, err := imageReferencesFromLayer([]byte(sized))
 		if err == nil || !strings.Contains(err.Error(), "decoded content exceeds") {

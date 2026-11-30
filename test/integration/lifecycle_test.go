@@ -1,9 +1,8 @@
 //go:build integration
 
-// Package integration holds kind-ocp's Docker-gated integration tests. They
-// are excluded from `make test` (which must run without Docker) and run via
-// `make integration`. Every test skips with a clear message when Docker is
-// unavailable (AC-6.3).
+// Package integration holds kind-ocp's Docker-gated integration tests:
+// excluded from `make test` (which must run without Docker), run via
+// `make integration`.
 package integration
 
 import (
@@ -40,12 +39,11 @@ func dockerAvailable() bool {
 
 // requireDocker is the suite's Docker gate, and the split is the
 // point. Locally, an unavailable daemon skips the test with a clear
-// message (AC-6.3). In CI — every GitHub Actions runner sets CI=true —
-// an unavailable daemon fails it instead: this suite, and the CO
-// fitness proof inside it, is what the integration job exists to run
-// (AC-5.2), so a green run that skipped every test would be a false
-// pass, indistinguishable in the job log from a real one. A skipped
-// CI run is a red run.
+// message. In CI — every GitHub Actions runner sets CI=true — an
+// unavailable daemon fails it instead: this suite is what the
+// integration job exists to run, so a green run that skipped every
+// test would be a false pass, indistinguishable in the job log from
+// a real one. A skipped CI run is a red run.
 func requireDocker(t *testing.T) {
 	t.Helper()
 	if dockerAvailable() {
@@ -94,7 +92,6 @@ func testClientAt(t *testing.T, prefix, stateRoot string, tweak func(*config.Con
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Keep test state out of the user's state root.
 	cfg.StateRoot = stateRoot
 	if tweak != nil {
 		tweak(cfg)
@@ -130,8 +127,6 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 	client, _ := testClient(t, prefix)
 	cluster := prefix + "-1"
 
-	// Clean slate for this run's random prefix (a no-op unless a previous
-	// run crashed mid-test with the same random name).
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
@@ -139,7 +134,6 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		_, _ = client.Delete(ctx)
 	})
 
-	// 1. Create one minimal-profile cluster.
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -154,7 +148,6 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Errorf("record = %+v, want minimal profile with no layers", records[0])
 	}
 
-	// 2. Kubeconfig exists in state with restrictive permissions.
 	kcPath, err := client.Kubeconfig(ctx, cluster)
 	if err != nil {
 		t.Fatalf("kubeconfig: %v", err)
@@ -167,7 +160,6 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Errorf("kubeconfig perms = %o, want 0600", perm)
 	}
 
-	// 3. List shows the cluster as running and managed.
 	infos, err := client.List(ctx)
 	if err != nil {
 		t.Fatalf("list: %v", err)
@@ -177,8 +169,6 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Fatalf("list = %+v, want one running managed %s", infos, cluster)
 	}
 
-	// 4. Verify passes (nodes Ready; no layers to verify with minimal;
-	// the cross-cluster check skips on a single-cluster prefix).
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
@@ -192,7 +182,6 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Fatal("verify produced no results")
 	}
 
-	// 5. Delete removes the cluster and all state; idempotent.
 	deleted, err := client.Delete(ctx)
 	if err != nil {
 		t.Fatalf("delete: %v", err)
@@ -207,7 +196,7 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Errorf("second delete = (%v, %v), want (none, nil)", deleted, err)
 	}
 
-	// 6. A create after delete succeeds from zero state (stale-state guard).
+	// 6. The PoC's stale-state bug: a create after delete starts clean.
 	records, err = client.Create(ctx)
 	if err != nil {
 		t.Fatalf("re-create after delete: %v", err)
@@ -216,8 +205,6 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Fatalf("re-create records = %+v, want one", records)
 	}
 
-	// 7. Re-running create reconciles: the matching record is reused, the
-	// kubeconfig re-exported, no new cluster.
 	records, err = client.Create(ctx)
 	if err != nil {
 		t.Fatalf("reconcile create: %v", err)
@@ -229,7 +216,6 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Error("reconcile must carry the original CreatedAt, not zero it")
 	}
 
-	// The kubeconfig must actually work against the live cluster.
 	cs, err := kube.NewClientset(kcPath)
 	if err != nil {
 		t.Fatalf("building clientset from %s: %v", kcPath, err)
@@ -242,9 +228,8 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Error("no nodes visible through the exported kubeconfig")
 	}
 
-	// 8. A cluster that exists without a matching state record is rejected:
-	// a second client over the same prefix but a different state root must
-	// refuse to reuse it.
+	// 8. A cluster without a matching state record is rejected: a second
+	// client over a different state root must refuse to reuse it.
 	otherClient, otherCfg := testClient(t, prefix)
 	if _, err := otherClient.Create(ctx); err == nil ||
 		!strings.Contains(err.Error(), "not managed by kind-ocp") {
@@ -259,18 +244,17 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 }
 
 // TestSameNameReplacementRejected exercises the same-name replacement
-// hazard on a real
-// daemon: a cluster deleted through one state root and re-created under the
-// same name through another must not be trusted by the first root's record.
-// The record is bound to the cluster instance (kube-system UID); verify
-// fails it explicitly and create refuses to reuse it.
+// hazard on a real daemon: a cluster deleted through one state root
+// and re-created under the same name through another must not be
+// trusted by the first root's record. The record is bound to the
+// cluster instance (kube-system UID); verify fails it explicitly and
+// create refuses to reuse it.
 func TestSameNameReplacementRejected(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
 
-	// Root A: create the original cluster and complete its record.
 	clientA, _ := testClient(t, prefix)
 	if _, err := clientA.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
@@ -282,8 +266,8 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		t.Fatalf("create under root A: %v", err)
 	}
 
-	// The replacement path: delete the cluster through a foreign root B,
-	// then re-create the same name under B. Root A's state is untouched.
+	// Delete the cluster through a foreign root B, then re-create the
+	// same name under it; root A's state is untouched.
 	clientB, _ := testClient(t, prefix)
 	if _, err := clientB.Delete(ctx); err != nil {
 		t.Fatalf("delete through root B: %v", err)
@@ -295,8 +279,6 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		_, _ = clientB.Delete(ctx)
 	})
 
-	// Verify through root A must fail the replacement explicitly, not pass
-	// the original record's checks against it.
 	results, err := clientA.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
@@ -318,26 +300,25 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		t.Fatalf("instance-id FAIL count = %d, want 1 (results: %v)", instanceFail, results)
 	}
 
-	// Create through root A must refuse to reuse the replacement.
 	if _, err := clientA.Create(ctx); err == nil ||
 		!strings.Contains(err.Error(), "different instance") {
 		t.Fatalf("create through root A = %v, want a different-instance rejection", err)
 	}
 
-	// Delete through A still recovers everything by generated name.
 	if deleted, err := clientA.Delete(ctx); err != nil ||
 		!slices.Equal(deleted, []string{cluster}) {
 		t.Fatalf("delete through root A = (%v, %v), want ([%s], nil)", deleted, err, cluster)
 	}
 }
 
-// TestInterruptedCreateReplacementRejected exercises the interrupted-create
-// replacement hazard on
-// a real daemon: a create that dies before the cluster identity is recorded
-// (here: a readiness timeout that fires before the first poll can answer)
-// leaves an unbound pending record. A same-named replacement cluster —
-// deleted and re-created through another state root — must not be adopted
-// by the retry, verify must fail the record explicitly, and delete recovers.
+// TestInterruptedCreateReplacementRejected exercises the
+// interrupted-create replacement hazard on a real daemon: a create
+// that dies before the cluster identity is recorded (here: a
+// readiness timeout that fires before the first poll can answer)
+// leaves an unbound pending record. A same-named replacement cluster
+// — deleted and re-created through another state root — must not be
+// adopted by the retry, verify must fail the record explicitly, and
+// delete recovers.
 func TestInterruptedCreateReplacementRejected(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
@@ -359,8 +340,8 @@ func TestInterruptedCreateReplacementRejected(t *testing.T) {
 		t.Fatalf("create under root A = %v, want a readiness timeout", err)
 	}
 
-	// The replacement path: delete the cluster through a foreign root B and
-	// re-create the same name under it. Root A's state is untouched.
+	// Delete the cluster through a foreign root B and re-create the same
+	// name under it; root A's state is untouched.
 	clientB, _ := testClient(t, prefix)
 	if _, err := clientB.Delete(ctx); err != nil {
 		t.Fatalf("delete through root B: %v", err)
@@ -370,8 +351,8 @@ func TestInterruptedCreateReplacementRejected(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = clientB.Delete(ctx) })
 
-	// Retry through root A, now with a sane timeout: the unbound record
-	// must not adopt the replacement — nor anything else carrying the name.
+	// The retry must not adopt the replacement — nor anything else
+	// carrying the name.
 	retryA, _ := testClientAt(t, prefix, stateRootA, nil, nil)
 	_, err := retryA.Create(ctx)
 	if err == nil || !strings.Contains(err.Error(), "not bound to a cluster instance") {
@@ -381,7 +362,6 @@ func TestInterruptedCreateReplacementRejected(t *testing.T) {
 		t.Errorf("error %q must point at the recovery path", err)
 	}
 
-	// Verify through root A fails the record explicitly and stops there.
 	results, err := retryA.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
@@ -452,13 +432,11 @@ func TestLayerFailureRetryConvergesSameInstance(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = client.Delete(ctx) })
 
-	// First create: the layer fails, the run stops, the cluster is kept.
 	if _, err := client.Create(ctx); err == nil ||
 		!strings.Contains(err.Error(), "layer it-flaky") {
 		t.Fatalf("create = %v, want the layer failure", err)
 	}
 
-	// Capture the live instance before the retry, through the public API.
 	kc, err := client.Kubeconfig(ctx, cluster)
 	if err != nil {
 		t.Fatalf("kubeconfig: %v", err)
@@ -472,7 +450,6 @@ func TestLayerFailureRetryConvergesSameInstance(t *testing.T) {
 		t.Fatalf("reading the live instance: %v", err)
 	}
 
-	// Same instance, failure spent: the retry converges.
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("retry: %v", err)
@@ -487,7 +464,6 @@ func TestLayerFailureRetryConvergesSameInstance(t *testing.T) {
 		t.Errorf("layer applied %d times, want 2 (failed apply + retry)", flaky.applied)
 	}
 
-	// Verify passes end to end after the retry.
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)

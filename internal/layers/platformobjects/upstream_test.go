@@ -25,20 +25,13 @@ func upstreamFixture(t *testing.T, name string) []byte {
 // TestUpstreamArgumentsBounds pins the bounded read: every shape whose
 // map decoding would not be bounded work is refused with the bound
 // named, and the one tolerated oddity — a stream ending in a bare
-// separator, an empty trailing document — still reads. A refusal is an
-// error like any unreadable input: regenerate stops, and check-pins
-// classifies unknown.
-//
-// The over-breadth fixture uses distinct keys and the duplicate
-// fixtures stay small on purpose. An earlier round built the
-// over-breadth case as tens of thousands of repeated keys at the size
-// cap: if the bounds ever stop refusing it, the decode's pairwise
-// duplicate-key check — one retained diagnostic per key pair, quadratic
-// in the mapping's breadth — exhausts memory before any assertion can
-// fail. The shapes here fail safely even unguarded: distinct keys
-// decode into a plain map, and a small duplicate set retains a small
-// diagnostic set, so removing a bound fails the test with a message
-// instead of an out-of-memory kill.
+// separator — still reads. The over-breadth fixture uses distinct keys
+// and the duplicate fixtures stay small on purpose: if the bounds ever
+// stop refusing, the decode's pairwise duplicate-key check — one
+// retained diagnostic per key pair, quadratic in the mapping's
+// breadth — exhausts memory before any assertion can fail, so the
+// shapes here fail safely with a message instead of an
+// out-of-memory kill.
 func TestUpstreamArgumentsBounds(t *testing.T) {
 	depthBomb := strings.Repeat("{a: ", maxUpstreamYAMLDepth+1) + "1" + strings.Repeat("}", maxUpstreamYAMLDepth+1)
 	breadthBomb := &bytes.Buffer{}
@@ -99,9 +92,8 @@ func TestUpstreamArgumentsBounds(t *testing.T) {
 
 // TestUpstreamArgumentsDeepNestingIsBounded pins the other adversarial
 // shape at the cap: maximal flow nesting (two bytes per level). The
-// parse itself stays stack-safe — gopkg.in/yaml.v3 refuses nesting
-// past 10,000 levels on its own — and the read refuses the document
-// quickly instead of spinning on it.
+// parse stays stack-safe — yaml.v3 refuses nesting past 10,000 levels
+// on its own — and the read refuses the document quickly.
 func TestUpstreamArgumentsDeepNestingIsBounded(t *testing.T) {
 	n := maxUpstreamYAMLBytes / 2
 	doc := strings.Repeat("[", n) + strings.Repeat("]", n)
@@ -117,12 +109,10 @@ func TestUpstreamArgumentsDeepNestingIsBounded(t *testing.T) {
 }
 
 // TestUpstreamArgumentsRecordedFixturesPass pins the other direction:
-// the pinned commits' real bytes — the largest managed files there are
-// — read whole under the bounds, so regeneration output is preserved
-// and the weekly check's current/drifted classifications for real
-// upstream content are unchanged. A fixture that ever trips a bound
-// fails here naming it, at development time rather than in the weekly
-// report.
+// the pinned commits' real bytes read whole under the bounds, so
+// regeneration output is preserved and the weekly check's
+// current/drifted classifications for real upstream content are
+// unchanged.
 func TestUpstreamArgumentsRecordedFixturesPass(t *testing.T) {
 	for name, field := range map[string]string{
 		"kas-defaultconfig.yaml": "apiServerArguments",
@@ -141,11 +131,9 @@ func TestUpstreamArgumentsRecordedFixturesPass(t *testing.T) {
 
 // TestValidateSCCManifest pins the shared SCC identity gate: the
 // pinned commits' real manifests pass, and a body that is not the one
-// SecurityContextConstraints it claims to be — wrong kind, wrong
-// apiVersion, wrong name, a lost CRD-required field, a second
-// document, or garbage — is refused naming the culprit. The writer
-// refuses every one of these at regeneration time, so the checker
-// must not report them as drift either.
+// SecurityContextConstraints it claims to be is refused naming the
+// culprit. The writer refuses every one of these at regeneration
+// time, so the checker must not report them as drift either.
 func TestValidateSCCManifest(t *testing.T) {
 	restricted := string(upstreamFixture(t, "scc-restricted-v2.yaml"))
 	privileged := string(upstreamFixture(t, "scc-privileged.yaml"))

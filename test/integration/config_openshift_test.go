@@ -53,17 +53,16 @@ var (
 
 // TestCreateWithConfigOpenshiftAndNodeLabels exercises the
 // config-openshift and node-labels layers end to end on a real Docker
-// daemon: create with a profile of exactly those two layers (full grows
-// as more layers register), verify passes both layer checks, the layers'
-// postconditions
-// hold independently of their own Verify — the 13 CRDs established, the
-// three singletons present, Infrastructure/cluster carrying the
-// platformStatus status, every control-plane node master-labeled with
-// the empty-string value — and a re-run of create reconciles: the
-// server-side applies (labels and the status subresource included) are
-// no-ops against a live cluster. A corrupted non-empty master label
-// FAILs verify naming the node and converges back to "" on the next
-// create.
+// daemon: create with a profile of exactly those two layers (full
+// grows as more layers register), verify passes both layer checks,
+// the layers' postconditions hold independently of their own Verify —
+// the 13 CRDs established, the three singletons present,
+// Infrastructure/cluster carrying the platformStatus status, every
+// control-plane node master-labeled with the empty-string value — and
+// a re-run of create reconciles: the server-side applies (labels and
+// the status subresource included) are no-ops against a live cluster.
+// A corrupted non-empty master label FAILs verify naming the node and
+// converges back to "" on the next create.
 func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
@@ -81,7 +80,6 @@ func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = client.Delete(ctx) })
 
-	// 1. Create with the two layers applied.
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -96,15 +94,12 @@ func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 		t.Fatalf("record layers = %v, want %v in registration order", records[0].Layers, configOpenshiftProfileLayers)
 	}
 
-	// 2. Verify passes, including both layer checks.
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
 	requireAllPassAndLayerChecks(t, results, configOpenshiftProfileLayers, "after create")
 
-	// 3. The layers' postconditions hold independently of their own
-	// Verify, read through the exported kubeconfig.
 	kcPath, err := client.Kubeconfig(ctx, cluster)
 	if err != nil {
 		t.Fatalf("kubeconfig: %v", err)
@@ -114,14 +109,10 @@ func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 		t.Fatalf("building kube client: %v", err)
 	}
 
-	// A short bound: the CRDs are already established (Apply waited for
-	// them), so this is an immediate read through the public helper.
 	if err := kube.WaitForCRDsEstablished(ctx, kubeClient.Dynamic, 30*time.Second, configOpenshiftCRDs); err != nil {
 		t.Errorf("config.openshift.io CRDs not established: %v", err)
 	}
 
-	// The three singletons, with Infrastructure/cluster carrying the
-	// platformStatus Sensor's OpenShift detection reads.
 	infra, err := kubeClient.Dynamic.Resource(configGVR).Get(ctx, "cluster", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("reading Infrastructure/cluster: %v", err)
@@ -163,8 +154,7 @@ func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 		}
 	}
 
-	// 4. Re-running create reconciles: same cluster instance, both
-	// layers re-applied as server-side-apply no-ops.
+	// 4. Re-running create reconciles: the server-side applies are no-ops.
 	retryRecords, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("reconcile create: %v", err)
@@ -177,20 +167,18 @@ func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 			records[0].InstanceID, retryRecords[0].InstanceID)
 	}
 
-	// 5. Verify still passes after the reconcile, layer checks included.
 	results, err = client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify after reconcile: %v", err)
 	}
 	requireAllPassAndLayerChecks(t, results, configOpenshiftProfileLayers, "after reconcile")
 
-	// 6. The label-tamper regression: a master
-	// label with a non-empty value — which nothing in kind sets, but a
-	// stray `kubectl label node` produces — schedules master-selected
-	// Deployments nowhere while a presence-only check would report
-	// PASS. Verify must FAIL naming the node and its value, and a
-	// re-run of create must converge the value back to the empty
-	// string.
+	// 6. The label-tamper regression: a master label with a non-empty
+	// value — which a stray `kubectl label node` produces — schedules
+	// master-selected Deployments nowhere while a presence-only check
+	// would report PASS. Verify must FAIL naming the node and its
+	// value, and a re-run of create must converge the value back to
+	// the empty string.
 	corrupted := nodes.Items[0].Name
 	patch := []byte(fmt.Sprintf(`{"metadata":{"labels":{%q:"weird"}}}`, masterLabel))
 	if _, err := kubeClient.Clientset.CoreV1().Nodes().Patch(ctx, corrupted,
@@ -215,7 +203,6 @@ func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 		t.Errorf("layer:node-labels FAIL detail = %q, want it to name %s and the value weird", nodeLabels.Detail, corrupted)
 	}
 
-	// The reconcile converges the corrupted label back to "".
 	if _, err := client.Create(ctx); err != nil {
 		t.Fatalf("reconcile create after label corruption: %v", err)
 	}

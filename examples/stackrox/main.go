@@ -1,45 +1,23 @@
-// Command stackrox deploys StackRox Central and Sensor across a kind-ocp
-// prefix: Central on cluster 1, Sensor on clusters 2..N, connected over a
-// NodePort service on the shared kind network. It is the recipe-shaped
-// counterpart of the Compliance Operator proof — where that proof shows a
-// cluster is OpenShift-like enough for an operator, this one shows the
-// multi-cluster topology those clusters exist to host, end to end: a
-// workload pod on one cluster (Sensor) reaching a NodePort service on
-// another (Central) through the network kind gives every cluster in the
-// prefix.
+// Command stackrox deploys StackRox Central on cluster 1 of a kind-ocp
+// prefix and Sensor on clusters 2..N, connected over a NodePort service
+// on the shared kind network — the multi-cluster counterpart of the
+// Compliance Operator proof. It is deliberately not product
+// functionality (BRIEF §6): kind-ocp creates clusters, this deploys
+// third-party software on top, driving kind-ocp through its public
+// surface exactly as an outside consumer would (a package main, so
+// nothing can import it; only internal/fscheck comes from inside the
+// module, for the credential workspace).
 //
-// The example is deliberately not product functionality (BRIEF §6): kind-ocp
-// creates clusters and applies layers; everything here deploys third-party
-// software on top of them. It lives as a package main so nothing can import
-// it — the create path can never reach it — and it drives kind-ocp through
-// its public surface (config, kindocp) plus the standard Kubernetes Go
-// clients, exactly as an outside consumer would. One thing it takes from
-// inside the module: its credential workspace is verified with kind-ocp's
-// internal filesystem boundary (internal/fscheck), the same policy the
-// state tree walks — an outside consumer would keep its credentials under
-// a caller-owned directory it verifies itself.
-//
-// Host requirements beyond kind-ocp's own (Docker): the helm CLI (v3 or
-// newer) for chart installation, and network access to the StackRox chart
-// repository and image registry. The charts are fetched once per run and
-// verified against recorded SHA-256 digests; the images are the released
-// public tags the chart itself references (quay.io/stackrox-io, appVersion
-// 5.0.0), so a chart bump is an image bump — see the pins in charts.go.
-// Values overrides (--central-values, --sensor-values) let an engineer
-// point the releases at their own images without editing the repo; the
-// pinned released charts stay the default path and their digest
-// verification is unchanged. An override inside a tree the run
-// rewrites — the example's work directory, or this prefix's kind-ocp
-// state directory — is refused: the file would not survive the run
-// that accepted it. A values file carrying more than one name (a hard
-// link) is refused for the same reason: one of its names may be such a
-// write target, and the check cannot see the other names.
-//
-// Secrets handling: the generated Central admin password and the cluster
-// registration secret are written only to 0600 files (checked private
-// before every read and write) under a verified 0700 work directory that
-// sits beside kind-ocp's state root, passed to helm via values files
-// (never argv, which other local users could read), and never logged.
+// Beyond Docker it needs the helm CLI (v3+) and network access to the
+// StackRox chart repository and registry. Charts are verified against
+// recorded SHA-256 digests, so a chart bump is an image bump (see
+// charts.go). Values overrides (--central-values, --sensor-values)
+// may point the releases at other images; an override inside a tree
+// the run rewrites or on a multiply-linked file is refused — it would
+// not survive the run that accepted it. Secrets (the admin password,
+// the cluster registration secret) live only in 0600 files under a
+// verified 0700 work directory beside the state root, reach helm
+// through values files (never argv), and are never logged.
 package main
 
 import (
@@ -55,19 +33,19 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 )
 
-// Phase timeouts. Each is a fixed budget like the Compliance Operator
-// proof's, so a stalled phase fails with a clear error instead of hanging.
+// Phase timeouts: fixed budgets, so a stalled phase fails with a clear
+// error instead of hanging.
 const (
-	// helmTimeout bounds one helm upgrade --install, which waits for the
-	// release's workloads to roll out. Cold Central image pulls land here.
+	// helmTimeout bounds one helm upgrade --install, including the
+	// rollout wait; cold Central image pulls land here.
 	helmTimeout = 15 * time.Minute
 
-	// centralReadyTimeout bounds the wait for Central's API to answer
-	// after its deployment reported Available.
+	// centralReadyTimeout bounds the wait for Central's API after the
+	// deployment reported Available.
 	centralReadyTimeout = 5 * time.Minute
 
-	// clustersHealthyTimeout bounds the wait for every Sensor cluster to
-	// register in Central and report HEALTHY.
+	// clustersHealthyTimeout bounds the wait for every Sensor cluster
+	// to report HEALTHY.
 	clustersHealthyTimeout = 10 * time.Minute
 )
 
@@ -79,9 +57,9 @@ func main() {
 	sensorValues := flag.String("sensor-values", "", "optional helm values file overlaid on every cluster's generated Sensor values (later files win)")
 	flag.Parse()
 
-	// The recipe controls the profile (full): the OpenShift layers are the
-	// point of the exercise. Only the prefix, count, and state root are
-	// exposed, and they resolve through kind-ocp's own precedence chain.
+	// The recipe always uses the full profile (the OpenShift layers are
+	// the point); only prefix, count, and state root are exposed, through
+	// kind-ocp's own precedence chain.
 	cfg, err := resolveConfig(prefix, stateRoot, count)
 	if err != nil {
 		fail(err)
@@ -89,15 +67,10 @@ func main() {
 	if cfg.Count < 2 {
 		fail(fmt.Errorf("--count must be at least 2: the example puts Central on cluster 1 and Sensor on clusters 2..N (got %d)", cfg.Count))
 	}
-	// The values overrides are validated before the clusters are
-	// touched: a bad path is a startup error, not a mid-deploy one.
-	// That includes a path inside either tree the run rewrites — the
-	// example's work directory (generated values files, extracted
-	// charts) and this prefix's kind-ocp state directory (the expected
-	// cluster count, cluster records, kubeconfigs) — and a values file
-	// carrying more than one name, a hard link whose other name may be
-	// one of the in-place write targets: all are refused before
-	// anything runs.
+	// The values overrides are validated before the clusters are touched
+	// (a bad path is a startup error, not a mid-deploy one), including a
+	// path inside either tree the run rewrites and a multiply-linked
+	// (hard-linked) file: all refused before anything runs.
 	overrides, err := checkValuesOverrides(*centralValues, *sensorValues, cfg.StateRoot, cfg.Prefix)
 	if err != nil {
 		fail(err)
@@ -118,11 +91,10 @@ func fail(err error) {
 }
 
 // deploy runs the whole recipe. Each phase's errors name the phase; the
-// clusters are kind-ocp clusters and stay in place on failure, so the
-// standard cleanup (kind-ocp delete) applies to every failure path.
-// overrides (optional, from --central-values/--sensor-values) are
-// passed to helm after the generated values files, so the user's keys
-// win where the two disagree.
+// clusters are kind-ocp clusters and stay in place on failure (kind-ocp
+// delete cleans up every failure path). overrides are passed to helm
+// after the generated values files, so the user's keys win where the
+// two disagree.
 func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides valuesOverrides) error {
 	records, kubeconfigs, err := ensureClusters(ctx, cfg, log)
 	if err != nil {
@@ -167,8 +139,8 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides
 	}
 	log.Info("Central deployed", "cluster", centralCluster)
 
-	// Phase 2: the endpoint the Sensors use — the central cluster's node
-	// address on the shared kind network plus Central's NodePort.
+	// Phase 2: the Sensors' endpoint — the central cluster's node address
+	// on the shared kind network plus Central's NodePort.
 	centralCS, _, err := clientsetFor(centralKubeconfig)
 	if err != nil {
 		return err
@@ -179,19 +151,12 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides
 	}
 	log.Info("Central endpoint for Sensors", "endpoint", endpoint)
 
-	// Phase 3: a cluster registration secret from Central's own API, via a
-	// localhost port-forward (the Docker network's node addresses are not
-	// reachable from the host on every platform; the Sensors, running in
-	// containers on the shared network, use the endpoint above). Every
-	// authenticated call runs under the forward's own context: one
-	// context is the forward's lifetime, so the tunnel's death or close
-	// fails the calls instead of letting them dial a local port the
-	// forward no longer owns. And the calls authenticate Central itself
-	// before any credential is sent: the client verifies the TLS peer
-	// against the CA read from the central-tls secret through this
-	// cluster's own Kubernetes API, and refuses to follow redirects, so
-	// the admin password only ever reaches a peer that presented the
-	// certificate the chart's CA issued.
+	// Phase 3: a cluster registration secret from Central's own API,
+	// via a localhost port-forward (the Docker network's node addresses
+	// are not host-reachable on every platform). The calls run under
+	// the forward's context and verify Central's TLS (see central.go),
+	// so the admin password only reaches the peer the chart's CA
+	// issued.
 	caPEM, err := centralCAPEM(ctx, centralCS)
 	if err != nil {
 		return fmt.Errorf("reading Central's serving CA on %s: %w", centralCluster, err)
@@ -220,7 +185,7 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides
 	}
 	log.Info("generated cluster registration secret", "name", crsName)
 
-	// Phase 4: Sensor on every remaining cluster, each registered under its
+	// Phase 4: Sensor on every remaining cluster, registered under its
 	// cluster name against the shared endpoint.
 	for _, name := range sensorClusters {
 		log.Info("deploying Sensor", "cluster", name)
@@ -234,9 +199,9 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides
 		log.Info("Sensor deployed", "cluster", name)
 	}
 
-	// Phase 5: the proof — Central reports every Sensor cluster registered
-	// and HEALTHY. A HEALTHY Sensor is a workload pod on cluster N that
-	// reached Central's NodePort on cluster 1 and stays connected.
+	// Phase 5: the proof — every Sensor cluster registered and HEALTHY in
+	// Central: a workload pod on cluster N reached Central's NodePort on
+	// cluster 1 and stays connected.
 	if err := waitForHealthyClusters(apiCtx, api, sensorClusters, clustersHealthyTimeout, log); err != nil {
 		return err
 	}

@@ -248,8 +248,7 @@ func TestLoadCRDs(t *testing.T) {
 		if _, _, err := loadCRDs(ctx, env, moduleTransport(t)); err != nil {
 			t.Fatal(err)
 		}
-		// Corrupt one cached byte — same shape, different bytes — the
-		// tester's adversarial probe.
+		// Corrupt one cached byte — same shape, different bytes.
 		victim := CRDSources[0]
 		path := filepath.Join(cacheDir(t, env), fileName(victim.Name))
 		b, err := os.ReadFile(path)
@@ -296,9 +295,8 @@ func TestLoadCRDs(t *testing.T) {
 		}
 		// Replace one cached file with a private, caller-owned regular
 		// file well past the pin's bound: no legitimate entry is larger
-		// than the largest pinned manifest, so this cannot be one, and
-		// the bounded read must not allocate for the whole planted
-		// file before rejecting it.
+		// than the largest pinned manifest, and the bounded read must
+		// not allocate for the whole planted file before rejecting it.
 		victim := CRDSources[0]
 		path := filepath.Join(cacheDir(t, env), fileName(victim.Name))
 		junk := bytes.Repeat([]byte("# planted\n"), ModuleMaxManifestBytes/10+2)
@@ -419,9 +417,9 @@ func TestLoadCRDs(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Replace one cached file with a symlink to a private,
-		// caller-owned file outside the cache — the tester's adversarial
-		// probe. The read must refuse it, and the replacement fetch must
-		// not write through the link.
+		// caller-owned file outside the cache. The read must refuse
+		// it, and the replacement fetch must not write through the
+		// link.
 		victim := CRDSources[0]
 		path := filepath.Join(cacheDir(t, env), fileName(victim.Name))
 		outside := filepath.Join(t.TempDir(), "outside.yaml")
@@ -574,12 +572,12 @@ func TestCacheLoadClassification(t *testing.T) {
 	})
 }
 
-// The downgrade regression at unit level: Established is not enough — a CRD
-// replaced by its placeholder (established, with a schema that defines
-// nothing and preserves everything) FAILs the check naming the CRD,
-// while the real one passes. The fixtures carry live schemas because
-// the schema is the check: the api-approved marker alone would pass a
-// schema-less CRD.
+// The downgrade regression at unit level: Established is not enough —
+// a CRD replaced by its placeholder (established, with a schema that
+// defines nothing and preserves everything) FAILs the check naming the
+// CRD, while the real one passes. The fixtures carry live schemas
+// because the schema is the check: the api-approved marker alone would
+// pass a schema-less CRD.
 func TestVerifyDistinguishesRealCRDsFromPlaceholders(t *testing.T) {
 	// The two live root schemas the check distinguishes: the real
 	// openshift/api one defines properties and preserves nothing; the
@@ -706,9 +704,9 @@ users:
 	})
 
 	t.Run("a placeholder carrying the real-CRD marker still fails", func(t *testing.T) {
-		// The marker is metadata
-		// a schema-only change leaves untouched, so a placeholder that
-		// carries it must fail exactly like one without it.
+		// The marker is metadata a schema-only change leaves
+		// untouched, so a placeholder that carries it must fail
+		// exactly like one without it.
 		env := envFor(t, allRealExcept(map[string]string{
 			"infrastructures.config.openshift.io": crdBody("infrastructures.config.openshift.io", placeholderSchema, true),
 		}))
@@ -729,7 +727,7 @@ users:
 	t.Run("a schema-less CRD carrying the marker fails", func(t *testing.T) {
 		// The pre-fix positive fixture's exact shape — spec with no
 		// schema at all, marker present — passed the annotation check
-		// while serving nothing. The schema check must reject it.
+		// while serving nothing.
 		env := envFor(t, allRealExcept(map[string]string{
 			"infrastructures.config.openshift.io": crdBody("infrastructures.config.openshift.io", "", true),
 		}))
@@ -754,12 +752,12 @@ users:
 	})
 }
 
-// The same regression discipline the other layers' Verify reads follow:
-// the CLI hands Verify an unbounded context (context.Background), so a
-// wedged apiserver must not outlive the read budget. The fake apiserver
-// answers nothing — every CRD GET stalls far beyond the budget — and
-// the verify helper must return within the budget with an error, not
-// after the stall.
+// The same regression discipline the other layers' Verify reads
+// follow: the CLI hands Verify an unbounded context
+// (context.Background), so a wedged apiserver must not outlive the
+// read budget. The fake apiserver answers nothing — every CRD GET
+// stalls far beyond the budget — and the verify helper must return
+// within the budget with an error.
 func TestVerifyReadIsBounded(t *testing.T) {
 	const readBudget = 200 * time.Millisecond
 	const stall = 3 * time.Second

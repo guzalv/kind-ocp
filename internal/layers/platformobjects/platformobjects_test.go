@@ -25,10 +25,10 @@ import (
 	"github.com/guzalv/kind-ocp/layers"
 )
 
-// The ported object set, pinned. These are the exact contents reviewed
-// in the PoC (stackrox PR #23841) with the two upstream fields
-// regenerated at its pinned commits; if an edit changes the set, the
-// change must be deliberate — revisit the layer docs with it.
+// The ported object set, pinned: the exact contents reviewed in the
+// PoC (stackrox PR #23841) with the two upstream fields regenerated at
+// its pinned commits; if an edit changes the set, the change must be
+// deliberate — revisit the layer docs with it.
 var wantObjectRefs = []string{
 	"Namespace openshift-kube-apiserver",
 	"Namespace openshift-apiserver",
@@ -204,13 +204,11 @@ func TestGVRForUnknownKind(t *testing.T) {
 }
 
 // TestRequiredSCCFieldsAgainstPinnedCRD pins RequiredSCCFields against
-// the pinned openshift/api module's SecurityContextConstraints CRD —
-// the module in the local cache, the same resolution the
-// openshiftapicrds pin tests use. The list must be exactly the CRD's
+// the pinned openshift/api module's SecurityContextConstraints CRD
+// (the module in the local cache). The list must be exactly the CRD's
 // v1 required set, in the CRD's own order: a module bump that adds,
 // removes, or reorders a required key fails here, at build time,
-// instead of as a create-run CRD validation failure — or, worse, a
-// field nothing checks.
+// instead of as a create-run CRD validation failure.
 func TestRequiredSCCFieldsAgainstPinnedCRD(t *testing.T) {
 	var manifest string
 	for _, src := range openshiftapicrds.CRDSources {
@@ -259,9 +257,8 @@ func TestRequiredSCCFieldsAgainstPinnedCRD(t *testing.T) {
 }
 
 // goListModuleDir resolves one module's directory in the local module
-// cache with `go list -m`. It runs from inside this module and needs
-// no network: the module is in the build graph, so it is already
-// downloaded.
+// cache with `go list -m`: the module is in the build graph, so it is
+// already downloaded and no network is needed.
 func goListModuleDir(path string) (string, error) {
 	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", path).CombinedOutput()
 	if err != nil {
@@ -305,13 +302,12 @@ func TestStatusObject(t *testing.T) {
 }
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the
-// layer touches. It stores what applies and creates write, serves the
+// layer touches: it stores what applies and creates write, serves the
 // stores on get, refuses creates of existing names with 409
-// AlreadyExists (the re-run the layer's SCC semantics must handle), and
-// models the one real-CRD fact the status writes depend on:
+// AlreadyExists (the re-run the layer's SCC semantics must handle),
+// and models the one real-CRD fact the status writes depend on:
 // config.openshift.io networks serves no status subresource, so a
-// status patch on it is a 404, exactly as the pinned openshift/api CRD
-// behaves.
+// status patch on it is a 404.
 type fakeAPIServer struct {
 	server *httptest.Server
 
@@ -412,10 +408,9 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		if subresource == "status" {
 			// The one real-CRD fact the status writes depend on: the
 			// config.openshift.io networks CRD serves no status
-			// subresource, so the subresource path does not exist.
-			// statusNotFound simulates the same 404 for another kind,
-			// which the layer must treat as an error, not the
-			// no-subresource exception.
+			// subresource. statusNotFound simulates the same 404 for
+			// another kind, which the layer must treat as an error,
+			// not the no-subresource exception.
 			if key == "/apis/config.openshift.io/v1/networks/cluster" || key == a.statusNotFound {
 				a.notFound(w, "the server could not find the requested resource")
 				return
@@ -666,8 +661,8 @@ func TestApply(t *testing.T) {
 
 // A 404 on a status write is the no-subresource exception for exactly
 // one known kind (networks.config.openshift.io). For any other kind it
-// must stay an error: the object or its subresource is missing, and
-// treating that as convergence would leave Verify to discover it.
+// must stay an error: treating a missing object or subresource as
+// convergence would leave Verify to discover it.
 func TestApplyRefusesAStatus404OutsideTheKnownException(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.statusNotFound = "/apis/config.openshift.io/v1/infrastructures/cluster"
@@ -824,11 +819,11 @@ func TestVerify(t *testing.T) {
 	})
 }
 
-// The same regression class the earlier gates found in other layers:
-// Verify's reads ran under the caller's unbounded context, so a wedged
-// apiserver hung `kind-ocp verify` indefinitely (the CLI hands it
-// context.Background). The fake apiserver stalls every object read far
-// beyond the read budget; Verify must fail within the bound.
+// Verify's reads must be bounded: the CLI hands Verify an unbounded
+// context (context.Background), so a wedged apiserver would hang
+// `kind-ocp verify` indefinitely. The fake apiserver stalls every
+// object read far beyond the read budget; Verify must fail within the
+// bound.
 func TestVerifyReadIsBounded(t *testing.T) {
 	const readBudget = 200 * time.Millisecond
 	const stall = 3 * time.Second

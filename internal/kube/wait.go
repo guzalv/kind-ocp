@@ -19,9 +19,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// crdGVR identifies CustomResourceDefinition objects in the API. The
-// dynamic client reads them without a dependency on the
-// apiextensions-apiserver module.
+// crdGVR identifies CustomResourceDefinition objects without a
+// dependency on the apiextensions-apiserver module.
 var crdGVR = schema.GroupVersionResource{
 	Group:    "apiextensions.k8s.io",
 	Version:  "v1",
@@ -29,19 +28,12 @@ var crdGVR = schema.GroupVersionResource{
 }
 
 // pollCondition polls observe every pollInterval until it reports the
-// condition met, the timeout elapses, or ctx is done. observe runs under
-// the poll context and returns whether the condition holds plus an
-// observation for the failure message; an empty observation ("this call
-// was aborted before it could observe anything") keeps the previous
-// one.
-//
-// The timeout bounds the whole wait, not just the polling (the poll runs
-// under a deadline context), and a condition reported met after the
-// deadline — a response that raced cancellation — is rejected, never
-// accepted as success. The caller's context ending before the timeout
-// reports that cause with the last observation. waitingFor and notMet
-// name the condition in the two failure messages: "giving up on
-// <waitingFor>: <cause>" and "<notMet> within <timeout>: <observation>".
+// condition met, the timeout elapses, or ctx is done; an empty
+// observation keeps the previous one. The timeout bounds the whole
+// wait (the poll runs under a deadline context), and a condition
+// reported met after the deadline — a response that raced
+// cancellation — is rejected, never accepted as success. waitingFor
+// and notMet name the condition in the two failure messages.
 func pollCondition(
 	ctx context.Context,
 	timeout time.Duration,
@@ -51,29 +43,24 @@ func pollCondition(
 	var last string
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true,
 		func(ctx context.Context) (bool, error) {
-			// A tick that lands on or past the deadline must not issue
-			// a doomed call: the rate limiter and the transport refuse
-			// it with their own cancellation text, which would
-			// overwrite the last real observation. The deadline is
-			// checked by timestamp, not by ctx.Err() — the runtime's
-			// timer may not have fired yet when a deadline-aligned
-			// tick runs.
+			// A tick on or past the deadline must not issue a doomed
+			// call whose cancellation text would overwrite the last
+			// real observation. The deadline is checked by timestamp,
+			// not ctx.Err(): the runtime's timer may not have fired
+			// yet on a deadline-aligned tick.
 			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 				return false, context.DeadlineExceeded
 			}
 			met, observation := observe(ctx)
 			if observation != "" && ctx.Err() == nil {
-				// An observation from a call the wait's own deadline
-				// aborted ("context deadline exceeded") says nothing
-				// about the condition; keeping it would overwrite the
-				// last real one with cancellation text.
+				// Cancellation text says nothing about the condition;
+				// keeping it would overwrite the last real one.
 				last = observation
 			}
 			if met && ctx.Err() != nil {
-				// The poll helper returns as soon as the callback reports
-				// the condition met — even when the context ended during
-				// the callback — so an answer that arrives after the
-				// deadline is recorded as late and rejected.
+				// The poll helper accepts "done" even when the context
+				// ended during the callback; a post-deadline answer is
+				// recorded as late and rejected.
 				if observation == "" {
 					observation = "condition met"
 				}
@@ -86,7 +73,6 @@ func pollCondition(
 		return nil
 	}
 	if cause := ctx.Err(); cause != nil {
-		// The caller's context ended before the wait's timeout did.
 		if last != "" {
 			return fmt.Errorf("giving up on %s: %w (last observation: %s)", waitingFor, cause, last)
 		}
@@ -98,13 +84,9 @@ func pollCondition(
 	return fmt.Errorf("%s within %s: %s", notMet, timeout, last)
 }
 
-// WaitForCondition is the exported face of the one poll loop kind-ocp's
-// waits share: the layer waits below and the CO fitness proof
-// (internal/verify/compliance) both poll cluster state on it, so their
-// deadline handling — a condition met after the deadline is rejected,
-// a caller's cancellation outranks the timeout, and the last real
-// observation survives as the failure message — cannot drift between
-// consumers. See pollCondition for the contract.
+// WaitForCondition is the exported face of pollCondition, shared by
+// the layer waits and the CO fitness proof so deadline handling cannot
+// drift between consumers.
 func WaitForCondition(
 	ctx context.Context,
 	timeout time.Duration,
@@ -115,12 +97,9 @@ func WaitForCondition(
 }
 
 // WaitForCRDsEstablished polls the named CustomResourceDefinitions until
-// every one reports its Established condition True — the apiserver's
-// signal that the kind is served — or the timeout elapses. Objects of
-// the kinds these CRDs define must not be applied before this passes
-// (a ported PoC gotcha): the apiserver rejects them until the CRD is
-// established. Transient read errors are retried within the timeout and
-// surface as the last observation on failure.
+// every one reports its Established condition True: the apiserver
+// rejects objects of their kinds until the CRD is established.
+// Transient read errors are retried within the timeout.
 func WaitForCRDsEstablished(ctx context.Context, dyn dynamic.Interface, timeout time.Duration, names []string) error {
 	if len(names) == 0 {
 		return nil
@@ -135,12 +114,8 @@ func WaitForCRDsEstablished(ctx context.Context, dyn dynamic.Interface, timeout 
 		})
 }
 
-// crdsNotEstablished reads the named CustomResourceDefinitions once and
-// returns the ones that do not report Established — the single-read
-// observation WaitForCRDsEstablished polls. Each returned entry names
-// the CRD and why it is not Established, a missing CRD and a failed
-// read included: within the wait they all mean "keep waiting", and on
-// timeout the last observation becomes the failure message.
+// crdsNotEstablished reads the named CRDs once, returning those not
+// Established; a missing CRD or a failed read means "keep waiting".
 func crdsNotEstablished(ctx context.Context, dyn dynamic.Interface, names []string) []string {
 	var pending []string
 	for _, name := range names {
@@ -156,16 +131,13 @@ func crdsNotEstablished(ctx context.Context, dyn dynamic.Interface, names []stri
 	return pending
 }
 
-// ReadCRD reads one CustomResourceDefinition by name — the read behind
-// the Established waits and the verify checks that need the CRD object
-// itself, not just its condition.
+// ReadCRD reads one CustomResourceDefinition by name.
 func ReadCRD(ctx context.Context, dyn dynamic.Interface, name string) (*unstructured.Unstructured, error) {
 	return dyn.Resource(crdGVR).Get(ctx, name, metav1.GetOptions{})
 }
 
 // CRDEstablished reads a CRD's Established condition, reporting whether
-// it is True and, when it is not, why (the condition's status, or that
-// the controller has not set it yet).
+// it is True and why not when it is not.
 func CRDEstablished(crd *unstructured.Unstructured) (established bool, why string) {
 	conditions, _, err := unstructured.NestedSlice(crd.Object, "status", "conditions")
 	if err != nil {
@@ -185,14 +157,11 @@ func CRDEstablished(crd *unstructured.Unstructured) (established bool, why strin
 }
 
 // WaitForDeploymentRolledOut polls a Deployment until its current
-// generation's rollout is complete — what `kubectl rollout status`
-// waits for. Transient read errors are retried within the timeout.
-//
-// Availability alone is not rollout completion: a Recreate-strategy
-// Deployment (OLM's operators use it) reports Available=True from its
-// old replica while the replacement has not started, so a waiter that
-// stops at the Available condition returns mid-rollout. This wait
-// requires the full rollout-complete condition (DeploymentRolledOut).
+// generation's rollout is complete. Availability alone is not rollout
+// completion: a Recreate-strategy Deployment (OLM's operators use it)
+// reports Available=True from its old replica while the replacement
+// has not started, so this requires the full rollout-complete
+// condition (DeploymentRolledOut).
 func WaitForDeploymentRolledOut(ctx context.Context, cs kubernetes.Interface, namespace, name string, timeout time.Duration) error {
 	return pollCondition(ctx, timeout,
 		fmt.Sprintf("rollout of deployment %s/%s", namespace, name),
@@ -207,13 +176,9 @@ func WaitForDeploymentRolledOut(ctx context.Context, cs kubernetes.Interface, na
 }
 
 // DeploymentRolledOut reports whether a Deployment's current
-// generation has finished rolling out, and why not when it has not. It
-// mirrors kubectl's rollout-status condition: the generation observed,
-// every desired replica updated and available, and no replica left
-// outside the updated set — a still-running old replica under Recreate,
-// or a terminating one under RollingUpdate's surge. The generation
-// guard matters: status fields set for an older generation describe a
-// previous rollout, not this one.
+// generation has finished rolling out, mirroring kubectl's
+// rollout-status condition. The generation guard matters: status
+// fields set for an older generation describe a previous rollout.
 func DeploymentRolledOut(d *appsv1.Deployment) (rolledOut bool, why string) {
 	if d.Generation > d.Status.ObservedGeneration {
 		return false, fmt.Sprintf("waiting for generation %d to be observed (observed %d)",
@@ -239,11 +204,10 @@ func DeploymentRolledOut(d *appsv1.Deployment) (rolledOut bool, why string) {
 }
 
 // DeploymentAvailable reports whether a Deployment is Available at its
-// current generation, and why not when it is not. The generation guard
-// matters: a condition set for an older generation describes a previous
-// rollout, not this one. This is the availability assertion for Verify
-// checks; rollout waits use DeploymentRolledOut, the stronger
-// rollout-complete condition.
+// current generation — the availability assertion for Verify checks;
+// rollout waits use the stronger DeploymentRolledOut. The generation
+// guard matters: a condition set for an older generation describes a
+// previous rollout.
 func DeploymentAvailable(d *appsv1.Deployment) (available bool, why string) {
 	if d.Generation > d.Status.ObservedGeneration {
 		return false, fmt.Sprintf("waiting for generation %d to be observed (observed %d)",
@@ -272,13 +236,9 @@ func DeploymentAvailable(d *appsv1.Deployment) (available bool, why string) {
 	return false, "no Available condition yet" + replicas
 }
 
-// WaitForPodRunning polls one pod until it is Running — the condition
-// the scc-admission layer's probe asserts: a pod the kubelet accepts
-// runs, one it refuses stays Pending with the refusal named in its
-// container statuses. Transient read errors are retried within the
-// timeout and surface as the last observation, which includes the
-// waiting containers' reasons (CreateContainerError names the
-// runAsNonRoot refusal an unmutated probe pod gets).
+// WaitForPodRunning polls one pod until it is Running: a pod the
+// kubelet accepts runs; one it refuses stays Pending with the refusal
+// named in its container statuses.
 func WaitForPodRunning(ctx context.Context, cs kubernetes.Interface, namespace, name string, timeout time.Duration) error {
 	return pollCondition(ctx, timeout,
 		fmt.Sprintf("pod %s/%s running", namespace, name),
@@ -292,9 +252,6 @@ func WaitForPodRunning(ctx context.Context, cs kubernetes.Interface, namespace, 
 		})
 }
 
-// podRunning reports whether a pod is Running and, when it is not, the
-// most useful observation: the phase plus every waiting container's
-// reason and message.
 func podRunning(pod *corev1.Pod) (running bool, observation string) {
 	if pod.Status.Phase == corev1.PodRunning {
 		return true, ""
@@ -315,20 +272,13 @@ func podRunning(pod *corev1.Pod) (running bool, observation string) {
 }
 
 // WaitForUIDGone polls one object until the UID the caller deleted no
-// longer serves under its name, and reports what the deciding read
-// saw. A DELETE call's return is a request, not a result — finalizers
-// hold objects past it — and a 409 on the delete answers an admission
-// refusal with the original still live as well as a replacement
-// holding the name, so the proof of a deletion is a read: NotFound or
-// a different UID proves the original instance gone (which is also
-// why this wait, unlike a name-only one, does not fail when the
-// original was deleted and a replacement now holds the name). read
-// fetches the object by its name; held reports, once the original is
-// gone, whether another instance holds the name (true) or the name is
-// free (false). Transient read errors are retried within the timeout
-// and surface as the last observation. The polling is pollCondition's
-// — the one loop every wait shares, including its guard that rejects
-// an answer arriving after the wait was over.
+// longer serves under its name. A DELETE call's return is a request,
+// not a result — finalizers hold objects past it — so the proof of a
+// deletion is a read: NotFound or a different UID proves the original
+// instance gone (which is why this does not fail when a replacement
+// holds the name). held reports, once the original is gone, whether
+// another instance holds the name. Transient read errors are retried
+// within the timeout.
 func WaitForUIDGone(
 	ctx context.Context,
 	read func(ctx context.Context) (metav1.Object, error),
@@ -364,8 +314,7 @@ func WaitForUIDGone(
 }
 
 // GroupVersionServed reports whether the API server serves the given
-// group/version (for example "operators.coreos.com/v1alpha1"), by asking
-// discovery for the served groups.
+// group/version (for example "operators.coreos.com/v1alpha1").
 func GroupVersionServed(ctx context.Context, disc discovery.DiscoveryInterface, groupVersion string) (bool, error) {
 	gv, err := schema.ParseGroupVersion(groupVersion)
 	if err != nil {

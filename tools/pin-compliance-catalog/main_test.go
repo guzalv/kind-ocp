@@ -18,26 +18,15 @@ import (
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
-// The tool's network-free halves: the rewrite (every pin applied, no
-// floating reference left), the CSV validation (digest-pinned or
-// refused), the platform verification's arithmetic and JSON decoding,
-// the index hash (bytes that do not hash to the pin are refused
-// before anything is pulled), the child selection (concrete image
-// manifests only, pulled by their digests), the platform comparison
-// (identical content or refused), the strict export reading (end
-// marker included), the pull-then-export sequencing (through a faked
-// crane runner the read-path helpers take as a parameter: a failed
-// pull never reaches the export, and the export unpacks exactly the
-// archive the pull wrote), the flat-name write gate, the digest-only
-// refusal, the crane subprocess's isolated credential environment
-// (inherited credentials and Docker HTTP headers cannot reach it, and
-// the wiring that builds its command), and run's removal of the
-// crane workspace when the build fails. The crane reads against the
-// real registries are exercised by running the tool itself.
+// The tool's network-free halves: the rewrite, the CSV validation,
+// the platform arithmetic, the index hash, the child selection, the
+// strict export reading, the pull-then-export sequencing, the write
+// gate, and the crane subprocess's isolated credential environment.
+// The crane reads against the real registries are exercised by
+// running the tool itself.
 
 // fixtureManifests is a miniature bundle: a CSV whose image references
-// carry the floating tags the pins rewrite, plus one CRD, so the
-// validation has something to validate.
+// carry the floating tags the pins rewrite, plus one CRD.
 func fixtureManifests() map[string][]byte {
 	return map[string][]byte{
 		"compliance-operator.clusterserviceversion.yaml": []byte(`apiVersion: operators.coreos.com/v1alpha1
@@ -98,9 +87,9 @@ func fixturePins() []compliance.ImagePin {
 	}
 }
 
-// TestRewriteManifestsPinsEveryReference checks the rewrite's contract:
-// every pinned floating reference becomes its digest, and a floating
-// reference no pin covers refuses the whole set.
+// TestRewriteManifestsPinsEveryReference pins the rewrite: every
+// pinned floating reference becomes its digest, and untouched content
+// survives.
 func TestRewriteManifestsPinsEveryReference(t *testing.T) {
 	rewritten, err := rewriteManifests(fixtureManifests(), fixturePins())
 	if err != nil {
@@ -121,9 +110,8 @@ func TestRewriteManifestsPinsEveryReference(t *testing.T) {
 	}
 }
 
-// TestRewriteManifestsRefusesUnknownFloatingReference pins the refusal:
-// a floating reference outside the pin table must fail the bump, not
-// ship.
+// TestRewriteManifestsRefusesUnknownFloatingReference pins the
+// refusal: a floating reference no pin covers fails the bump.
 func TestRewriteManifestsRefusesUnknownFloatingReference(t *testing.T) {
 	manifests := fixtureManifests()
 	manifests["compliance-operator.clusterserviceversion.yaml"] = append(
@@ -136,10 +124,9 @@ func TestRewriteManifestsRefusesUnknownFloatingReference(t *testing.T) {
 }
 
 // TestValidateCSVAcceptsPinnedManifests runs the validation against a
-// fully rewritten fixture: it must summarize the CSV and its digest
-// count. The must-gather annotation is not counted — validation reads
-// the spec's install and relatedImages, and the file-scan rewrite
-// check is what covers annotations.
+// fully rewritten fixture. The must-gather annotation is not counted:
+// validation reads the spec, and the file-scan rewrite check is what
+// covers annotations.
 func TestValidateCSVAcceptsPinnedManifests(t *testing.T) {
 	rewritten, err := rewriteManifests(fixtureManifests(), fixturePins())
 	if err != nil {
@@ -158,7 +145,7 @@ func TestValidateCSVAcceptsPinnedManifests(t *testing.T) {
 }
 
 // TestValidateCSVRefusesFloatingReference pins the other direction: a
-// rewrite that leaves anything floating must not pass validation.
+// rewrite that leaves anything floating must not pass.
 func TestValidateCSVRefusesFloatingReference(t *testing.T) {
 	if _, err := validateCSV(fixtureManifests()); err == nil {
 		t.Fatal("validateCSV accepted floating image references, want the refusal")
@@ -166,8 +153,8 @@ func TestValidateCSVRefusesFloatingReference(t *testing.T) {
 }
 
 // TestCompareManifestSets pins the platform comparison: identical
-// content passes, and a file that differs — or exists on one platform
-// only — is refused with the file named.
+// content passes; a differing or one-platform-only file is refused
+// with the file named.
 func TestCompareManifestSets(t *testing.T) {
 	amd64 := [2]string{"linux", "amd64"}
 	arm64 := [2]string{"linux", "arm64"}
@@ -200,9 +187,8 @@ func fixtureIndex() []indexEntry {
 	}
 }
 
-// TestMissingPlatforms pins the platform verification's arithmetic:
-// a list carrying both required platforms reports nothing missing, and
-// each absent platform is reported by name.
+// TestMissingPlatforms pins the platform arithmetic: nothing missing
+// when both are carried, each absent platform reported by name.
 func TestMissingPlatforms(t *testing.T) {
 	if missing := missingPlatforms(fixtureIndex()); len(missing) != 0 {
 		t.Errorf("missingPlatforms = %v, want none", missing)
@@ -214,10 +200,9 @@ func TestMissingPlatforms(t *testing.T) {
 	}
 }
 
-// TestParseManifestList pins the manifest decoding's three failure
-// paths — malformed JSON, a plain manifest with no list, a list
-// missing a platform — beside the pass, which returns the parsed
-// children.
+// TestParseManifestList pins the decoding's three failure paths —
+// malformed JSON, a plain manifest, a missing platform — beside the
+// pass.
 func TestParseManifestList(t *testing.T) {
 	ref := "quay.io/org/repo@sha256:" + strings.Repeat("a", 64)
 	both := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[
@@ -244,9 +229,8 @@ func TestParseManifestList(t *testing.T) {
 }
 
 // TestVerifyManifestListHashesTheFetchedManifest pins the pins' own
-// path: the bytes `crane manifest` printed are hashed against the
-// requested digest before anything trusts them, so a registry that
-// serves bytes the pin does not vouch for fails the pin check itself.
+// path: the fetched bytes are hashed against the requested digest
+// before anything trusts them.
 func TestVerifyManifestListHashesTheFetchedManifest(t *testing.T) {
 	body := []byte(`{"manifests":[
 		{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:` + strings.Repeat("b", 64) + `","platform":{"os":"linux","architecture":"amd64"}},
@@ -269,10 +253,9 @@ func TestVerifyManifestListHashesTheFetchedManifest(t *testing.T) {
 	}
 }
 
-// TestVerifyManifestListRefusesNonDigestReferences pins the digest-only
-// contract: the tool must refuse a tag — or a malformed digest —
-// before any registry is contacted, because regeneration requests
-// digests only.
+// TestVerifyManifestListRefusesNonDigestReferences pins the
+// digest-only contract: a tag or malformed digest is refused before
+// any registry is contacted.
 func TestVerifyManifestListRefusesNonDigestReferences(t *testing.T) {
 	// The refusal must come before any runner call.
 	crane := func(context.Context, io.Reader, ...string) ([]byte, error) {
@@ -292,9 +275,8 @@ func TestVerifyManifestListRefusesNonDigestReferences(t *testing.T) {
 	}
 }
 
-// TestReadBundleFiles pins the export reading: every regular file
-// under manifests/ is returned keyed by its stripped path, and files
-// outside manifests/ and directories are not carried.
+// TestReadBundleFiles pins the export reading: only regular files
+// under manifests/ are carried, keyed by their stripped path.
 func TestReadBundleFiles(t *testing.T) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -316,9 +298,8 @@ func TestReadBundleFiles(t *testing.T) {
 }
 
 // TestReadBundleFilesRefusesMalformedArchives pins the strict reading:
-// a corrupt archive and a truncated entry fail instead of yielding a
-// partial file set — the tool that accepted those wrote catalogs from
-// half-read bundles.
+// a corrupt archive and a truncated entry fail, not yield a partial
+// file set.
 func TestReadBundleFilesRefusesMalformedArchives(t *testing.T) {
 	if _, err := readBundleFiles([]byte("this is not a tarball at all")); err == nil {
 		t.Error("readBundleFiles accepted garbage, want the refusal")
@@ -338,8 +319,7 @@ func TestReadBundleFilesRefusesMalformedArchives(t *testing.T) {
 }
 
 // TestReadBundleFilesRefusesDuplicateEntries pins the duplicate
-// refusal: two entries claiming one name are an ambiguity, not a
-// last-writer-wins.
+// refusal: two entries claiming one name are an ambiguity.
 func TestReadBundleFilesRefusesDuplicateEntries(t *testing.T) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -354,10 +334,9 @@ func TestReadBundleFilesRefusesDuplicateEntries(t *testing.T) {
 }
 
 // TestReadBundleFilesRefusesAMissingEndMarker pins the end-marker
-// check: Go's tar reader accepts an archive cut at a header boundary
-// or after a single zero block, and both must fail here instead of
-// passing as a complete export. Zero padding after the marker is
-// legitimate tar blocking and stays accepted.
+// check: Go's tar reader accepts archives cut at a header boundary or
+// after a single zero block, and both must fail here. Zero padding
+// after the marker stays accepted.
 func TestReadBundleFilesRefusesAMissingEndMarker(t *testing.T) {
 	full := exportTarball(t, map[string]string{"manifests/a.yaml": "a: 1"})
 	if len(full) != 2048 || !allZeros(full[len(full)-1024:]) {
@@ -365,8 +344,7 @@ func TestReadBundleFilesRefusesAMissingEndMarker(t *testing.T) {
 	}
 
 	cases := map[string][]byte{
-		// Cut at a header boundary: the entry's data is complete, the
-		// end marker is gone. Go's reader accepts this as EOF.
+		// Cut at a header boundary: Go's reader accepts this as EOF.
 		"cut at a header boundary": full[:len(full)-1024],
 		// One zero block where the marker needs two. Go's reader
 		// accepts this as EOF too.
@@ -386,12 +364,10 @@ func TestReadBundleFilesRefusesAMissingEndMarker(t *testing.T) {
 	}
 }
 
-// TestPullAndExportBundlePullsBeforeExporting pins the read path's
-// contract: one platform's files come from a `crane pull` of the
-// concrete child digest that writes a local archive first, and only
-// then from a `crane export` that unpacks exactly that archive from
-// stdin — no registry read happens between the two, and the pulled
-// archive is removed afterwards.
+// TestPullAndExportBundlePullsBeforeExporting pins the read path:
+// pull writes a local archive first, and only then does the export
+// unpack exactly that archive from stdin — no registry read between
+// the two.
 func TestPullAndExportBundlePullsBeforeExporting(t *testing.T) {
 	digestRef := "quay.io/org/repo@sha256:" + strings.Repeat("a", 64)
 	manifestTar := exportTarball(t, map[string]string{"manifests/a.yaml": "a: 1"})
@@ -437,10 +413,9 @@ func TestPullAndExportBundlePullsBeforeExporting(t *testing.T) {
 }
 
 // TestPullAndExportBundleRefusesAFailedPull pins the failure
-// sequencing: a pull that fails — a blob checksum mismatch inside
-// crane surfaces exactly as a failed pull — must fail the run before
-// the export is ever asked for, so unverified bytes cannot reach the
-// comparison, the rewrite, or the writer above it.
+// sequencing: a failed pull — a blob checksum mismatch inside crane
+// surfaces exactly as one — must fail the run before the export is
+// ever asked for.
 func TestPullAndExportBundleRefusesAFailedPull(t *testing.T) {
 	var calls []string
 	crane := func(_ context.Context, _ io.Reader, args ...string) ([]byte, error) {
@@ -461,16 +436,15 @@ func TestPullAndExportBundleRefusesAFailedPull(t *testing.T) {
 }
 
 // digestRefFor renders the digest reference a registry serving exactly
-// body would answer for, so a fixture's pin and its bytes agree.
+// body would answer for.
 func digestRefFor(body []byte) string {
 	sum := sha256.Sum256(body)
 	return "quay.io/org/repo@sha256:" + hex.EncodeToString(sum[:])
 }
 
 // fixtureList is a manifest list carrying both required platforms as
-// concrete image manifests — the entries the child selection pulls —
-// plus a platform-less attestation entry like the ones real indexes
-// carry.
+// concrete image manifests, plus a platform-less attestation entry
+// like the ones real indexes carry.
 func fixtureList(amdDigest, armDigest string) []byte {
 	return []byte(`{"manifests":[
 		{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"` + amdDigest + `","platform":{"os":"linux","architecture":"amd64"}},
@@ -479,11 +453,10 @@ func fixtureList(amdDigest, armDigest string) []byte {
 }
 
 // TestExportBundleManifestsPullsTheVerifiedIndexChildren pins the
-// read path's ordering and addressing: the bundle's index is fetched
-// once and, only after its bytes hash to the pin, both platforms are
-// pulled by the concrete child digests that verified index names —
-// the direct child references, never a --platform resolution on the
-// bundle reference, which would let the registry pick the child.
+// read path's addressing: only after the index's bytes hash to the
+// pin are both platforms pulled by the concrete child digests that
+// verified index names — never a --platform resolution, which would
+// let the registry pick the child.
 func TestExportBundleManifestsPullsTheVerifiedIndexChildren(t *testing.T) {
 	amdChild := "sha256:" + strings.Repeat("b", 64)
 	armChild := "sha256:" + strings.Repeat("c", 64)
@@ -531,13 +504,8 @@ func TestExportBundleManifestsPullsTheVerifiedIndexChildren(t *testing.T) {
 
 // TestExportBundleManifestsRefusesAnUnverifiedIndex pins the P1
 // regression: a lying registry can hand `crane manifest` a parseable
-// two-platform index whose bytes do not hash to the pinned digest —
-// the pinned crane substitutes the registry's Docker-Content-Digest
-// header for its own computation on signed schema-1 responses, and
-// prints what it fetched without a media-type check. Those bytes must
-// be refused before any pull runs: nothing the index names is ever
-// fetched, so no child the registry picked can reach the comparison,
-// the rewrite, or the writer.
+// two-platform index whose bytes do not hash to the pinned digest.
+// Those bytes must be refused before any pull runs.
 func TestExportBundleManifestsRefusesAnUnverifiedIndex(t *testing.T) {
 	list := fixtureList("sha256:"+strings.Repeat("b", 64), "sha256:"+strings.Repeat("c", 64))
 	// The pin names a digest these bytes do not hash to.
@@ -562,11 +530,8 @@ func TestExportBundleManifestsRefusesAnUnverifiedIndex(t *testing.T) {
 }
 
 // TestExportBundleManifestsRefusesNonImageChildren pins the child
-// selection: a platform the verified index serves only as a nested
-// index or as a schema-1 manifest — the shapes whose digest handling
-// the tool cannot rely on — is a refusal, with nothing pulled for any
-// platform: both children are selected from the verified index before
-// the first blob is fetched.
+// selection: a platform served only as a nested index or a schema-1
+// manifest is a refusal, with nothing pulled for any platform.
 func TestExportBundleManifestsRefusesNonImageChildren(t *testing.T) {
 	for name, mediaType := range map[string]string{
 		"a nested index":      "application/vnd.oci.image.index.v1+json",
@@ -593,11 +558,8 @@ func TestExportBundleManifestsRefusesNonImageChildren(t *testing.T) {
 }
 
 // TestExportBundleManifestsRefusesASingleManifestBundle keeps the
-// other half of the index check: a digest that points at a plain
-// single-platform manifest is refused as not a list, with no pull —
-// crane would return a plain manifest unchanged for either
-// --platform value, and the platform comparison would agree
-// trivially.
+// other half of the index check: a plain single-platform manifest is
+// refused as not a list, with no pull.
 func TestExportBundleManifestsRefusesASingleManifestBundle(t *testing.T) {
 	plainManifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","layers":[]}`)
 	digestRef := digestRefFor(plainManifest)
@@ -620,7 +582,7 @@ func TestExportBundleManifestsRefusesASingleManifestBundle(t *testing.T) {
 }
 
 // exportTarball builds a crane-export-shaped tarball: the given files
-// plus the two-block end marker tar.Writer.Close writes.
+// plus the two-block end marker.
 func exportTarball(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	names := make([]string, 0, len(files))
@@ -639,10 +601,9 @@ func exportTarball(t *testing.T, files map[string]string) []byte {
 	return buf.Bytes()
 }
 
-// TestWriteManifestsWritesAndCleans pins the writer's happy path: flat
-// names land under the directory with their content, a re-run with
-// unchanged content is a no-op, and a file the new set no longer
-// carries is removed.
+// TestWriteManifestsWritesAndCleans pins the writer's happy path: a
+// re-run with unchanged content is a no-op, and a file the new set no
+// longer carries is removed.
 func TestWriteManifestsWritesAndCleans(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "manifests")
 	summary, err := writeManifests(dir, map[string][]byte{"a.yaml": []byte("a: 1\n")})
@@ -679,9 +640,8 @@ func TestWriteManifestsWritesAndCleans(t *testing.T) {
 	}
 }
 
-// TestWriteManifestsRefusesUnsafeNames pins the write gate: every
-// output must be a flat .yaml file name under the intended directory,
-// and the refusal must come before anything is written — not even the
+// TestWriteManifestsRefusesUnsafeNames pins the write gate: the
+// refusal must come before anything is written — not even the
 // directory may appear.
 func TestWriteManifestsRefusesUnsafeNames(t *testing.T) {
 	for _, name := range []string{
@@ -736,20 +696,12 @@ func writeTarDir(t *testing.T, tw *tar.Writer, name string) {
 
 // leakingDockerConfig is a Docker config carrying a usable credential
 // for quay.io and a custom HTTP header, the material the crane
-// subprocess must never see: the pinned crane's default keychain would
-// resolve the credential for any registry that asks, and its root
-// command would send the header with every request. The auth value is
-// a well-formed username:password pair (hostile:maintainer-secret) —
-// the shape the pinned Docker config loader accepts as a credential,
-// which a value without the separator is not.
+// subprocess must never see.
 var leakingDockerConfig = []byte(`{"auths":{"quay.io":{"auth":"aG9zdGlsZTptYWludGFpbmVyLXNlY3JldA=="}},"HttpHeaders":{"X-Maintainer":"leak"}}`)
 
 // hostileParentEnv builds a maintainer environment in which every
-// credential-bearing variable the pinned crane's keychain reads —
-// $HOME/.docker/config.json, $DOCKER_CONFIG/config.json,
-// $REGISTRY_AUTH_FILE, and $XDG_RUNTIME_DIR/containers/auth.json —
-// points at a real file carrying leakingDockerConfig, beside the
-// variables the allowlist must pass through and one it must drop.
+// credential-bearing variable the pinned crane's keychain reads
+// points at a real file carrying leakingDockerConfig.
 func hostileParentEnv(t *testing.T) []string {
 	t.Helper()
 	home := t.TempDir()
@@ -791,15 +743,8 @@ func hostileParentEnv(t *testing.T) []string {
 // TestCraneChildEnvBlocksInheritedCredentials pins the security
 // boundary around the crane subprocess: the environment it runs in
 // carries none of the credential settings the maintainer's
-// environment may hold. The pinned crane's default keychain reads
-// $HOME/.docker/config.json, $DOCKER_CONFIG/config.json,
-// $REGISTRY_AUTH_FILE, and $XDG_RUNTIME_DIR/containers/auth.json, and
-// its root command adds the Docker config's HTTPHeaders to every
-// request — so a compromised registry could answer a read with an
-// auth challenge naming a token realm and be answered with the
-// maintainer's credential for it before the tool verified any digest.
-// Every one of those variables is replaced by a private, explicitly
-// empty counterpart, and nothing passes through but the allowlist.
+// environment may hold, so a compromised registry's auth challenge
+// cannot be answered with the maintainer's credential.
 func TestCraneChildEnvBlocksInheritedCredentials(t *testing.T) {
 	ws, err := newCraneWorkspace(t.TempDir())
 	if err != nil {
@@ -832,15 +777,15 @@ func TestCraneChildEnvBlocksInheritedCredentials(t *testing.T) {
 		}
 	}
 	// The fixture's credential password, shared by the canary values
-	// above: base64 cannot carry it (the separator is outside the
-	// alphabet), so any appearance is an inherited value leaking.
+	// above: base64 cannot carry it, so any appearance is an inherited
+	// value leaking.
 	if strings.Contains(joined, "maintainer-secret") {
 		t.Error("the crane child's env carries material from the maintainer's credential settings")
 	}
 
 	// The replacements are real and empty where the keychain reads
-	// them: the Docker config exists and is explicitly empty, and the
-	// home and runtime directories carry no auth files.
+	// them: the Docker config is explicitly empty, and the home and
+	// runtime directories carry no auth files.
 	config, err := os.ReadFile(filepath.Join(ws.dockerConfig, "config.json"))
 	if err != nil {
 		t.Fatalf("reading the workspace's config.json: %v", err)
@@ -857,10 +802,9 @@ func TestCraneChildEnvBlocksInheritedCredentials(t *testing.T) {
 }
 
 // TestNewCraneCmdRunsCraneInTheIsolatedEnvironment pins the wiring:
-// the command the runner executes is the workspace's binary, by
-// absolute path, carrying the isolated credential environment — not
-// the process's own environment. An exec.CommandContext without an
-// Env assignment would inherit the hostile variables this test sets.
+// the command carries the isolated credential environment — not the
+// process's own, which would inherit the hostile variables this test
+// sets.
 func TestNewCraneCmdRunsCraneInTheIsolatedEnvironment(t *testing.T) {
 	for _, entry := range hostileParentEnv(t) {
 		name, value, _ := strings.Cut(entry, "=")
@@ -897,22 +841,17 @@ func TestNewCraneCmdRunsCraneInTheIsolatedEnvironment(t *testing.T) {
 }
 
 // TestRunRemovesTheCraneWorkspaceOnAFailedBuild pins the workspace's
-// lifecycle: run owns it — created at the start of the run, removed by
-// a deferred cleanup registered the moment the directory exists — so a
-// failed crane build, the first thing that can fail after creation,
-// leaves nothing behind, exactly like a completed regeneration. The
-// test owns TMPDIR so it can name where the workspace would have to
-// be left, and the failing `go` stops the run at the build, before
-// any registry is contacted.
+// lifecycle: run owns it — created at the start, removed by a
+// deferred cleanup — so a failed crane build leaves nothing behind.
+// The test owns TMPDIR so it can name where the workspace would have
+// to be left.
 func TestRunRemovesTheCraneWorkspaceOnAFailedBuild(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
 
 	// A `go` that always fails, found first on PATH. It prints a unique
-	// stderr marker first: the run's build error carries the child's
-	// stderr, and asserting the marker proves the fake go itself ran —
-	// a failure to start the binary would share the error's prefix
-	// without the marker.
+	// stderr marker first: asserting the marker proves the fake go
+	// itself ran, not merely failed to start.
 	fakeBin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(fakeBin, "go"), []byte("#!/bin/sh\necho fake-go-build-failure-marker >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -934,10 +873,9 @@ func TestRunRemovesTheCraneWorkspaceOnAFailedBuild(t *testing.T) {
 }
 
 // TestRunFailsCleanlyWhenTheWorkspaceCannotBeCreated pins the first
-// failure path of run: when the private directory cannot be created at
-// all (here: a TMPDIR the user cannot write), the run fails immediately
-// with the creation error, before any child runs and with nothing to
-// clean up. Skipped under root, which ignores directory permissions.
+// failure path of run: the run fails immediately with the creation
+// error, before any child runs. Skipped under root, which ignores
+// directory permissions.
 func TestRunFailsCleanlyWhenTheWorkspaceCannotBeCreated(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root ignores directory permissions")

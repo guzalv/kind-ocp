@@ -36,9 +36,8 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// testCRSManifest is the secret-manifest shape Central's cluster-init API
-// returns: a Kubernetes Secret whose data.crs carries the opaque
-// registration secret.
+// testCRSManifest is the secret-manifest shape Central's cluster-init
+// API returns.
 const testCRSManifest = `# This is a StackRox Cluster Registration Secret (CRS).
 apiVersion: v1
 kind: Secret
@@ -48,8 +47,8 @@ data:
   crs: RklYTUU=
 `
 
-// mintCentralCA mints the CA half of the chart-shaped pair: the CA
-// PEM is what a centralAPI trusts.
+// mintCentralCA mints the CA half of the chart-shaped pair: the CA PEM
+// is what a centralAPI trusts.
 func mintCentralCA(t *testing.T) (caPEM []byte, ca *x509.Certificate, caKey *ecdsa.PrivateKey) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -77,9 +76,7 @@ func mintCentralCA(t *testing.T) (caPEM []byte, ca *x509.Certificate, caKey *ecd
 }
 
 // mintCentralLeafUnder mints a serving certificate carrying the chart's
-// SAN (central.stackrox.svc) under the given CA — the shape the chart's
-// install hook writes into the central-tls secret. The certificate is
-// what a test Central serves.
+// SAN under the given CA.
 func mintCentralLeafUnder(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey) tls.Certificate {
 	t.Helper()
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -102,9 +99,9 @@ func mintCentralLeafUnder(t *testing.T, ca *x509.Certificate, caKey *ecdsa.Priva
 	return tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
 }
 
-// mintCentralCert mints a CA and a serving certificate under it. Minting
-// a second, independent pair is how a test builds a peer the client
-// must not trust: same name, different issuer.
+// mintCentralCert mints a CA and a serving certificate under it. A
+// second, independent pair is a peer the client must not trust: same
+// name, different issuer.
 func mintCentralCert(t *testing.T) (caPEM []byte, cert tls.Certificate) {
 	t.Helper()
 	caPEM, ca, caKey := mintCentralCA(t)
@@ -112,9 +109,8 @@ func mintCentralCert(t *testing.T) (caPEM []byte, cert tls.Certificate) {
 }
 
 // startCentralTLSServer serves h over TLS with a freshly minted
-// chart-shaped certificate. It returns the https base URL and the CA a
-// client must trust to verify the server — the pair the production flow
-// gets from the central-tls secret and the forwarded pod.
+// chart-shaped certificate, returning the base URL and the CA a client
+// must trust.
 func startCentralTLSServer(t *testing.T, h http.Handler) (baseURL string, caPEM []byte) {
 	t.Helper()
 	caPEM, ca, caKey := mintCentralCA(t)
@@ -123,8 +119,7 @@ func startCentralTLSServer(t *testing.T, h http.Handler) (baseURL string, caPEM 
 
 // startCentralTLSServerUnderCA serves h over TLS with a certificate the
 // given CA issued — a peer a client trusting that CA fully verifies, so
-// a test can prove the client never dialed it (rather than dialed it
-// and failed the handshake).
+// a test can prove the client never dialed it.
 func startCentralTLSServerUnderCA(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, h http.Handler) string {
 	t.Helper()
 	server := httptest.NewUnstartedServer(h)
@@ -135,8 +130,7 @@ func startCentralTLSServerUnderCA(t *testing.T, ca *x509.Certificate, caKey *ecd
 }
 
 // newTestCentralAPI builds a centralAPI a test can drive: verified TLS
-// against the CA the test server was minted with, exactly the production
-// configuration.
+// against the CA the test server was minted with.
 func newTestCentralAPI(t *testing.T, baseURL, password string, caPEM []byte) *centralAPI {
 	t.Helper()
 	api, err := newCentralAPI(baseURL, password, caPEM)
@@ -345,19 +339,17 @@ func TestGenerateCRSFailsAfterTheCredentialWindowWithTheLastError(t *testing.T) 
 }
 
 // crsCalls records what a re-run test drove through Central's CRS
-// endpoints: the POST count and the bodies sent to the revoke endpoint.
+// endpoints.
 type crsCalls struct {
 	posts        int
 	revokeBodies []string
 }
 
-// newCRSConflictServer serves Central's CRS surface as a re-run of the
-// recipe meets it: a CRS with the requested name already exists, so
-// POST /v1/cluster-init/crs answers 409 until that CRS is revoked through
-// PATCH /v1/cluster-init/crs/revoke. The default listing also carries an
-// unrelated CRS, so the revoke selection is pinned to the name, not to
-// being the only listed entry. listBody and revokeBody override the
-// default listing and revoke answers, so tests can break the flow.
+// newCRSConflictServer serves Central's CRS surface as a re-run meets
+// it: a CRS with the requested name already exists, so POST answers
+// 409 until that CRS is revoked through PATCH. The default listing
+// carries an unrelated CRS, so the revoke selection is pinned to the
+// name. listBody and revokeBody override the default answers.
 func newCRSConflictServer(t *testing.T, listBody, revokeBody string) (*centralAPI, *crsCalls) {
 	t.Helper()
 	if listBody == "" {
@@ -473,9 +465,9 @@ func TestRevokeSurfacesACentralRefusal(t *testing.T) {
 			if !strings.Contains(err.Error(), "crs-1") {
 				t.Errorf("the error %q does not name the CRS Central failed to revoke", err.Error())
 			}
-			// The per-ID refusal must be pinned by its own words: the
-			// ID alone would not tell it apart from the missing
-			// revoked-id coverage, which names the ID too.
+			// The per-ID refusal must be pinned by its own words:
+			// the ID alone would not tell it apart from the missing
+			// revoked-id coverage.
 			if name == "refused" && !strings.Contains(err.Error(), "impacted by policy") {
 				t.Errorf("the error %q does not carry Central's refusal text", err.Error())
 			}
@@ -483,14 +475,13 @@ func TestRevokeSurfacesACentralRefusal(t *testing.T) {
 	}
 }
 
-// The port-forward's teardown releases its listener a few instructions
-// before the lifetime context is cancelled, so a local process can hold
-// the port when a call dials it. That peer must never see the admin
-// password: the client authenticates Central before any credential is
-// sent, and a peer whose certificate chains to a different CA fails the
-// handshake. The attacking server here serves a perfectly formed
-// certificate for the right name — only the issuer differs, which is
-// everything a local squatter can forge.
+// The port-forward's teardown releases its listener before the
+// lifetime context is cancelled, so a local squatter can hold the port
+// when a call dials it. That peer must never see the admin password:
+// the client authenticates Central before any credential is sent. The
+// attacking server serves a perfectly formed certificate for the right
+// name — only the issuer differs, which is everything a local squatter
+// can forge.
 func TestCentralClientSendsNoAuthenticatedRequestToAnUnexpectedTLSPeer(t *testing.T) {
 	var requests atomic.Int64
 	rec := &authRecorder{}
@@ -522,12 +513,10 @@ func TestCentralClientSendsNoAuthenticatedRequestToAnUnexpectedTLSPeer(t *testin
 
 // Go's default redirect handling preserves the Authorization header
 // across port changes on the same hostname — a redirect answer would be
-// a second, unverified destination for the admin password. The client
-// refuses to follow one, so the redirect target never sees a request.
-// The target here is signed by the same trusted CA as the redirecting
-// server, so its TLS would verify if dialed: zero requests on it prove
-// the client never dialed it (the redirect refusal), not that a dial
-// happened to fail the handshake.
+// a second, unverified destination for the admin password. The target
+// here is signed by the same trusted CA as the redirecting server, so
+// zero requests on it prove the client refused the redirect rather
+// than failed the handshake.
 func TestCentralClientRefusesToFollowARedirect(t *testing.T) {
 	var redirectedTo atomic.Int64
 	rec := &authRecorder{}
@@ -566,9 +555,8 @@ func TestNewCentralAPIRefusesABaseThatIsNotHTTPS(t *testing.T) {
 	}
 }
 
-// awaitForward runs the forward's readiness await in the background and
-// delivers its outcome, so a test can act on the forward — release the
-// dial, cancel the caller — while the startup is being awaited.
+// awaitForward runs the forward's readiness await in the background,
+// so a test can act on the forward while the startup is awaited.
 func awaitForward(pf *centralPortForward) <-chan error {
 	ch := make(chan error, 1)
 	go func() {
@@ -579,10 +567,7 @@ func awaitForward(pf *centralPortForward) <-chan error {
 }
 
 // waitArrived waits, bounded, for the forward's dial to reach the fake
-// API server — the point from which the startup is observably in
-// flight. Without the bound, a fixture that never serves the request
-// would wait out the whole package timeout instead of failing with the
-// thing that never happened named.
+// API server.
 func waitArrived(t *testing.T, arrived <-chan struct{}) {
 	t.Helper()
 	select {
@@ -592,9 +577,8 @@ func waitArrived(t *testing.T, arrived <-chan struct{}) {
 	}
 }
 
-// waitForwardExit waits, bounded, for the tunnel's goroutine to exit:
-// the forward's completion signal, which fires only after any failure
-// of its own was published as the lifetime's cause.
+// waitForwardExit waits, bounded, for the tunnel's goroutine to exit —
+// after any failure of its own was published as the lifetime's cause.
 func waitForwardExit(t *testing.T, pf *centralPortForward) {
 	t.Helper()
 	select {
@@ -604,22 +588,14 @@ func waitForwardExit(t *testing.T, pf *centralPortForward) {
 	}
 }
 
-// portForwardAPIServer serves the two requests the forward makes around
-// the tunnel: the Central pod list that finds the pod, and the pod's
-// portforward endpoint the SPDY dialer POSTs to. The portforward
-// request is held from the moment it arrives until the returned release
-// function runs, and is then answered with a plain 404 — never an
-// upgrade — so ForwardPorts fails while starting. Holding the request
-// is what makes the forward observably "starting": the dial is in
-// flight, ForwardPorts has not returned, and the test can act in that
-// window. The returned kubeconfig points at the server the way a kind
-// kubeconfig points at a cluster.
-//
-// release is idempotent and registered for cleanup: the server's Close
-// waits for outstanding handlers, so a test that ends while the request
-// is still held — a failed assertion, a bounded wait that fired — would
-// otherwise hang the binary at cleanup instead of failing. Cleanups run
-// last-registered-first, so the release runs before that Close.
+// portForwardAPIServer serves the two requests the forward makes: the
+// Central pod list that finds the pod, and the portforward endpoint
+// the SPDY dialer POSTs to. The portforward request is held until the
+// returned release function runs, then answered with a plain 404 —
+// never an upgrade — so ForwardPorts fails while starting; holding it
+// is what makes the forward observably "starting". release is
+// idempotent and registered for cleanup (cleanups run
+// last-registered-first, before the server's Close).
 func portForwardAPIServer(t *testing.T) (kubeconfigPath string, arrived <-chan struct{}, release func()) {
 	t.Helper()
 	var arrivedOnce sync.Once
@@ -670,11 +646,7 @@ users:
 }
 
 // A tunnel that dies on its own while starting reports its failure as
-// the startup result: the failure is published as the lifetime
-// context's cause, and the readiness await reads it back from there.
-// Receiving the result proves the publication completed — the answer is
-// ordered after the cause by the context's own synchronization, so no
-// further signal is needed here.
+// the startup result, read back from the lifetime context's cause.
 func TestAwaitReadyReportsATunnelThatDiesWhileStarting(t *testing.T) {
 	kubeconfig, arrived, release := portForwardAPIServer(t)
 	pf, err := startCentralPortForward(context.Background(), kubeconfig)
@@ -704,22 +676,14 @@ func TestAwaitReadyReportsATunnelThatDiesWhileStarting(t *testing.T) {
 
 // The caller's cancellation while the forward is starting must surface
 // as the startup result with no synchronization on the tunnel's own
-// outcome: the tunnel's goroutine publishes its error through the
-// context cause (WithCancelCause), never through shared state the
-// readiness await could read while it is still being written.
-//
-// The interleaving under test: the caller cancels while the dial is
-// still parked in the server, the await answers context.Canceled, and
-// the goroutine's publication only lands afterwards — the exact
-// read-and-write pair that, as a shared variable, the cause mechanism
-// replaced. The test releases the dial before receiving the startup
-// result, so the scenario stays the one being pinned: the publication
-// lands while the answer is already decided. That it landed is observed
-// through the forward's own completion signal — the goroutine's exit,
-// which happens only after the publication — and not through the
-// startup result, so nothing about the receive orders the two. Under
-// -race the pair above is the unsynchronized read-and-write the cause
-// mechanism removed.
+// outcome: the goroutine publishes its error through the context cause
+// (WithCancelCause), never through shared state the readiness await
+// could read while it is still being written. The interleaving: the
+// caller cancels while the dial is parked, the await answers
+// context.Canceled, and the publication lands afterwards — the
+// unsynchronized read-and-write pair that, as a shared variable, the
+// cause mechanism replaced. The test observes the publication through
+// the goroutine's exit, not the startup result.
 func TestAwaitReadyReportsParentCancellationWhileStarting(t *testing.T) {
 	kubeconfig, arrived, release := portForwardAPIServer(t)
 	parent, cancelParent := context.WithCancel(context.Background())
@@ -731,20 +695,18 @@ func TestAwaitReadyReportsParentCancellationWhileStarting(t *testing.T) {
 	defer pf.close()
 	startup := awaitForward(pf)
 
-	// The dial is parked in the server: the startup is observably in
-	// flight, and the caller's cancellation closes the lifetime while it
-	// stays parked — the await answers with the caller's cancellation.
+	// The dial is parked in the server: the caller's cancellation
+	// closes the lifetime while it stays parked.
 	waitArrived(t, arrived)
 	cancelParent()
 
 	// The dial fails on purpose with the await's answer already
-	// decided: the goroutine publishes its failure (a no-op — the first
-	// cause, the caller's cancellation, won) and exits.
+	// decided: the goroutine's publication is a no-op (the first cause
+	// won) and it exits.
 	release()
 
 	// The completion signal, observed before the startup result is
-	// received: the publication is guaranteed to have landed while the
-	// already-decided answer sits buffered in the channel.
+	// received: the publication landed while the answer sits buffered.
 	waitForwardExit(t, pf)
 
 	select {

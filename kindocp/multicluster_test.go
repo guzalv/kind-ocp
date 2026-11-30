@@ -19,8 +19,8 @@ import (
 )
 
 // concurrentLayer is a recording layer safe for the concurrent wave:
-// clusters 2..N apply their layers at the same time, so everything the
-// layer touches is mutex-guarded.
+// clusters 2..N apply their layers at the same time, so everything it
+// touches is mutex-guarded.
 type concurrentLayer struct {
 	name string
 
@@ -52,9 +52,8 @@ func (l *concurrentLayer) appliedClusters() []string {
 
 // rendezvousLayer proves the wave concurrent: the first Apply passes
 // straight through (cluster 1 runs alone), and every later Apply blocks
-// until two of them are inside Apply at the same time. A sequential
-// wave deadlocks the second Apply against its timeout and fails the
-// create — the regression the layer exists to catch.
+// until two are inside Apply at once. A sequential wave deadlocks the
+// second Apply against its timeout and fails the create.
 type rendezvousLayer struct {
 	name string
 
@@ -118,9 +117,8 @@ func newConcurrentClient(t *testing.T, count int, layer layers.Layer) *Client {
 
 // TestCreateConcurrentClustersCompleteStateIsolated is the N=3
 // acceptance: cluster 1 runs alone, clusters 2 and 3 run concurrently,
-// and no per-cluster state corrupts — every record completes, every
-// kubeconfig lands under its own cluster directory, and the records
-// come back in name order regardless of completion order.
+// and no per-cluster state corrupts — every record completes and the
+// kubeconfigs land under their own cluster directories.
 func TestCreateConcurrentClustersCompleteStateIsolated(t *testing.T) {
 	layer := &concurrentLayer{name: "one"}
 	client := newConcurrentClient(t, 3, layer)
@@ -147,9 +145,9 @@ func TestCreateConcurrentClustersCompleteStateIsolated(t *testing.T) {
 	}
 
 	// Per-cluster state isolation: each cluster's kubeconfig is its own
-	// file under its own directory, and each record is complete.
-	// (CheckKubeconfig returns the walk-resolved path — on macOS the
-	// state root's /var ancestor is a symlink the walk resolves away.)
+	// file under its own directory. (CheckKubeconfig returns the
+	// walk-resolved path — on macOS /var is a symlink the walk
+	// resolves away.)
 	for _, name := range []string{"p-1", "p-2", "p-3"} {
 		kc, err := client.store.CheckKubeconfig(name)
 		if err != nil {
@@ -167,9 +165,8 @@ func TestCreateConcurrentClustersCompleteStateIsolated(t *testing.T) {
 }
 
 // TestCreateClustersTwoThroughNRunConcurrently pins the concurrency
-// itself: the Applies for clusters 2 and 3 must overlap in time. The
-// rendezvous layer fails the create when the second wave cluster finds
-// no partner within its timeout, so a sequential wave fails this test.
+// itself: the Applies for clusters 2 and 3 must overlap in time — the
+// rendezvous layer fails the create when they do not.
 func TestCreateClustersTwoThroughNRunConcurrently(t *testing.T) {
 	client := newConcurrentClient(t, 3, newRendezvousLayer())
 
@@ -180,8 +177,8 @@ func TestCreateClustersTwoThroughNRunConcurrently(t *testing.T) {
 
 // TestCreateConcurrentFailuresAreAggregated: failures in the concurrent
 // wave neither cancel the other clusters mid-layer nor hide behind the
-// first failure — the error names every failing cluster, the successful
-// cluster's record completes, and the failing ones stay pending.
+// first failure — the error names every failing cluster, and the
+// successful cluster's record completes.
 func TestCreateConcurrentFailuresAreAggregated(t *testing.T) {
 	layer := &concurrentLayer{
 		name: "one",
@@ -243,11 +240,8 @@ func TestCreateClusterOneFailureStopsTheWave(t *testing.T) {
 
 // TestCreateRaisesHostLimitsOncePerRun: create asks a provisioner
 // implementing the host-limit capability to raise the host's limits
-// exactly once per run (the inotify raise kind's node containers need);
-// a provisioner without the capability — a remote runtime, a test
-// double — is never asked, so nothing but a real container runtime
-// ever changes host settings. What the kind implementation does with
-// the call is unit-tested in its own package.
+// exactly once per run; one without the capability is never asked, so
+// nothing but a real runtime changes host settings.
 func TestCreateRaisesHostLimitsOncePerRun(t *testing.T) {
 	prov := &hostRaisingProvisioner{fakeProvisioner: newFakeProvisioner()}
 	cfg := testConfig(t, 3, "full")
@@ -275,8 +269,8 @@ type hostRaisingProvisioner struct {
 func (p *hostRaisingProvisioner) RaiseHostLimits(context.Context) { p.raised++ }
 
 // TestCreateSkipsHostLimitsOnCancelledContext: the host tune changes
-// real host state, so a run that never started — its context already
-// cancelled — must not tune anything on its way out.
+// real host state, so a run whose context is already cancelled must not
+// tune anything on its way out.
 func TestCreateSkipsHostLimitsOnCancelledContext(t *testing.T) {
 	prov := &hostRaisingProvisioner{fakeProvisioner: newFakeProvisioner()}
 	client := newTestClient(t, testConfig(t, 2, "minimal"), layers.NewRegistry(), prov)
@@ -291,9 +285,8 @@ func TestCreateSkipsHostLimitsOnCancelledContext(t *testing.T) {
 }
 
 // TestCreateSkipsHostLimitsOnUnsafeStateRoot: the state boundary is
-// verified before the tune runs, so a create whose state root is
-// refused — here an unmarked, non-empty directory at the prefix path,
-// which is never adopted — fails without having touched host settings.
+// verified before the tune runs, so a create whose state root is refused
+// fails without having touched host settings.
 func TestCreateSkipsHostLimitsOnUnsafeStateRoot(t *testing.T) {
 	prov := &hostRaisingProvisioner{fakeProvisioner: newFakeProvisioner()}
 	cfg := testConfig(t, 2, "minimal")

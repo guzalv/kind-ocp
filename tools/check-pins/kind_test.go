@@ -37,12 +37,10 @@ func checkKindResult(t *testing.T, tr *fakeTransport) result {
 	return res
 }
 
-// TestCheckKindCurrent pins the fast path: the compatible release's
-// notes list the real pinned node image (read from its enforcing
-// constant) at its pinned digest — twice, the two places the real
+// The fast path: the compatible release's notes list the real pinned
+// node image at its pinned digest — twice, the two places the real
 // notes name an image — and that release is the listing's newest
-// stable release, so the entry is current with a reason naming what
-// was verified. Exactly the two releases-API requests run.
+// stable release. Exactly the two releases-API requests run.
 func TestCheckKindCurrent(t *testing.T) {
 	tr := kindTestTransport(kindCurrentNotes(), kindCurrentListing(testKindLibrary))
 	res := checkKindResult(t, tr)
@@ -226,16 +224,12 @@ func TestCheckKindUnknownOnAListingFailure(t *testing.T) {
 }
 
 // TestCheckKindListingWalk pins the walk behind the newest-release
-// determination. A full first page is followed to the next, and an
-// empty page is the listing's end (the API serves one past the end),
-// so the newest stable release is found wherever it lives; a null
-// page after a full first page is refused — JSON null also
-// unmarshals into a nil slice, which would end the walk and return
-// the pages read so far as a complete record; a listing still full
-// at the page bound cannot prove a semantic maximum, so the check
-// reports unknown rather than comparing against a truncated record;
-// and a listing with no stable release at all is unknown too — never
-// a vacuous current.
+// determination: a full page is followed to the next and an empty
+// page ends the walk; a null page is refused (JSON null unmarshals
+// into a nil slice, which would end the walk early); a listing still
+// full at the page bound cannot prove a semantic maximum, so it is
+// unknown — and a listing with no stable release is unknown too,
+// never a vacuous current.
 func TestCheckKindListingWalk(t *testing.T) {
 	v, ok := releaseTagVersion(testKindLibrary)
 	if !ok {
@@ -330,12 +324,10 @@ func TestCheckKindListingWalk(t *testing.T) {
 	})
 }
 
-// fullListingPage builds one full release-listing page — the API's
-// per-page maximum — of stable releases on the minor line below the
-// given version, so every entry is semantically below the pin: the
-// shape a walk must continue past. The pin must carry a positive
-// minor version (the real kind library pin's shape); the panic keeps
-// a future pin shape that breaks the derivation loud, not silent.
+// fullListingPage builds one full release-listing page of stable
+// releases on the minor line below the given version — the shape a
+// walk must continue past. The panic keeps a future pin shape that
+// breaks the derivation loud, not silent.
 func fullListingPage(v [3]int) []githubRelease {
 	if v[1] < 1 {
 		panic("test bug: fullListingPage needs a pin with a positive minor version")
@@ -349,16 +341,11 @@ func fullListingPage(v [3]int) []githubRelease {
 
 // TestCheckKindUnknownOnUnexpectedShapes pins the shape rule: a
 // payload or notes body the checker cannot reduce to the reviewed
-// source's shape is unknown, never a guess — never drift. The notes
-// cases pin the token read: a reference glued into a longer token, a
-// digest run that does not end at exactly 64 hex characters, and two
-// conflicting references sharing a single separator (the parser must
-// see both, not only the first), are no record at all. The listing
-// cases pin the walk's own shape rule: a page that is not a JSON
-// array — unparseable, or another JSON kind — and an entry that omits
-// the fields the determination reads — whose absent flags would
-// default to false and fabricate a stable release — are refused,
-// never classified.
+// source's shape is unknown, never a guess. The notes cases pin the
+// token read (glued references, short digest runs, conflicting
+// references sharing a separator); the listing cases pin the walk's
+// own shape rule (a page that is not a JSON array, an entry omitting
+// the fields the determination reads).
 func TestCheckKindUnknownOnUnexpectedShapes(t *testing.T) {
 	_, tag, _, err := splitPinnedImage(config.DefaultKindNodeImage)
 	if err != nil {
