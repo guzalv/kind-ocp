@@ -167,7 +167,9 @@ func TestCatalogIsDeterministic(t *testing.T) {
 // one ConfigMap (subPath-mounted as the single served file, the CO
 // proof's shape), a ConfigMap object may not exceed 1MiB, and a bump
 // that lands within the headroom margin must redesign the delivery —
-// the failure belongs to the bump, not to a run on a cluster.
+// the failure belongs to the bump, not to a run on a cluster. The
+// assembly itself refuses an oversize stream, so this test proves the
+// committed content stays inside the bound.
 func TestCatalogFitsItsConfigMap(t *testing.T) {
 	catalog, err := renderCatalog()
 	if err != nil {
@@ -175,6 +177,21 @@ func TestCatalogFitsItsConfigMap(t *testing.T) {
 	}
 	if err := catalogFitsItsConfigMap(catalog); err != nil {
 		t.Fatal(err)
+	}
+	// The refusal itself: a stream at and past the limit, and one
+	// inside the headroom margin, all fail.
+	for _, size := range []int{
+		catalogConfigMapLimit,
+		catalogConfigMapLimit + 1,
+		catalogConfigMapLimit - catalogSizeHeadroom,
+		catalogConfigMapLimit - catalogSizeHeadroom + 1,
+	} {
+		if err := catalogFitsItsConfigMap(strings.Repeat("x", size)); err == nil {
+			t.Errorf("catalogFitsItsConfigMap accepted a %d-byte stream, want the refusal", size)
+		}
+	}
+	if err := catalogFitsItsConfigMap(strings.Repeat("x", catalogConfigMapLimit-catalogSizeHeadroom-1)); err != nil {
+		t.Errorf("catalogFitsItsConfigMap refused a stream inside the bound and headroom: %v", err)
 	}
 }
 

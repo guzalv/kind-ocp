@@ -212,7 +212,14 @@ func renderCatalog() (string, error) {
 			return "", fmt.Errorf("encoding the catalog's %s document: %w", doc.Schema, err)
 		}
 	}
-	return b.String(), nil
+	stream := b.String()
+	// The delivery bound is part of the assembly, not only the tests:
+	// a stream that cannot ride its ConfigMap fails here, before
+	// anything is applied to a cluster.
+	if err := catalogFitsItsConfigMap(stream); err != nil {
+		return "", err
+	}
+	return stream, nil
 }
 
 // catalogManifestFiles returns the committed manifest file names in a
