@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"flag"
+	"io"
 	"strings"
 	"testing"
 
@@ -20,7 +24,7 @@ func TestMain(m *testing.M) {
 // an explicit zero is a real zero the guard refuses — never the
 // unset-default sentinel in disguise.
 func TestParseFlagsCountPath(t *testing.T) {
-	cfg, err := parseFlags(nil)
+	cfg, err := parseFlags(nil, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags with no flags = %v", err)
 	}
@@ -37,7 +41,7 @@ func TestParseFlagsCountPath(t *testing.T) {
 		{args: []string{"--count", "2"}, want: ""},
 		{args: []string{"--count=2"}, want: ""},
 	} {
-		cfg, err := parseFlags(tc.args)
+		cfg, err := parseFlags(tc.args, io.Discard)
 		switch {
 		case tc.want == "" && err != nil:
 			t.Errorf("parseFlags %v: unexpected refusal: %v", tc.args, err)
@@ -54,7 +58,30 @@ func TestParseFlagsCountPath(t *testing.T) {
 // TestParseFlagsRejectsUnknownFlags pins the flag-set's own refusal:
 // an unknown flag is a parse error, not a silently ignored one.
 func TestParseFlagsRejectsUnknownFlags(t *testing.T) {
-	if _, err := parseFlags([]string{"--nope"}); err == nil {
+	if _, err := parseFlags([]string{"--nope"}, io.Discard); err == nil {
 		t.Error("parseFlags accepted an unknown flag")
+	}
+}
+
+// TestParseFlagsHelpPrintsUsageAndReturnsHelp pins the restored help
+// path: -h prints the usage to the writer the caller chooses and
+// returns flag.ErrHelp — which main turns into a successful exit
+// before anything deploys. The regression it pins: a discarded
+// flag-set output turned the same request into "flag: help requested"
+// and exit 1.
+func TestParseFlagsHelpPrintsUsageAndReturnsHelp(t *testing.T) {
+	var usage bytes.Buffer
+	cfg, err := parseFlags([]string{"-h"}, &usage)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("parseFlags -h = %v, want flag.ErrHelp (the signal main exits 0 on)", err)
+	}
+	if cfg != nil {
+		t.Error("parseFlags -h returned a config — a help request must not reach deployment")
+	}
+	if !strings.Contains(usage.String(), "-count") || !strings.Contains(usage.String(), "-state-root") {
+		t.Errorf("parseFlags -h printed no usage (got %q)", usage.String())
+	}
+	if strings.Contains(usage.String(), "flag: help requested") {
+		t.Errorf("the help path leaked the flag set's error text: %q", usage.String())
 	}
 }

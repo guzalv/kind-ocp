@@ -344,6 +344,20 @@ func callIndex(calls []string, want string) int {
 	return -1
 }
 
+// lastCallIndex returns the position of the last recorded call that
+// is exactly want, or -1 — for reads a wait repeats until it observes
+// its condition, where the first occurrence establishes existence and
+// only the last is known to have observed the condition itself.
+func lastCallIndex(calls []string, want string) int {
+	at := -1
+	for i, call := range calls {
+		if call == want {
+			at = i
+		}
+	}
+	return at
+}
+
 // TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst is the
 // install's happy path: the objects the install applied (the
 // gotchas: CatalogSource in olm addressing the serving Service, the
@@ -362,26 +376,37 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 	calls := api.recordedCalls()
 	// The install's own order, applies and reads interleaved: each
 	// read proves the install waited on exactly that state before the
-	// step that depends on it.
-	sequence := []struct{ name, call string }{
-		{"the operator namespace apply", "PATCH " + namespacePath(OperatorNamespace)},
-		{"the catalog ConfigMap apply", "PATCH " + corePath(catalogNamespace, "configmaps", catalogServerName)},
-		{"the catalog server pod apply", "PATCH " + podPath()},
-		{"the catalog server Ready read", "GET " + podPath()},
-		{"the CatalogSource apply", "PATCH " + catalogSourcePath()},
-		{"the Subscription apply", "PATCH " + subscriptionPath()},
-		{"the Subscription resolution read", "GET " + subscriptionPath()},
-		{"the committed CSV read", "GET " + csvPath(committedCSVName)},
-		{"the committed CSV's Deployment rollout read", "GET " + deploymentPath(committedDeployments[0])},
+	// step that depends on it. A read a wait repeats is matched at its
+	// last occurrence — the read that observed the condition — so the
+	// phase read is proven to sit between the resolution's existence
+	// read and the rollout read, never moved after it.
+	sequence := []struct {
+		name string
+		call string
+		last bool
+	}{
+		{"the operator namespace apply", "PATCH " + namespacePath(OperatorNamespace), false},
+		{"the catalog ConfigMap apply", "PATCH " + corePath(catalogNamespace, "configmaps", catalogServerName), false},
+		{"the catalog server pod apply", "PATCH " + podPath(), false},
+		{"the catalog server Ready read", "GET " + podPath(), true},
+		{"the CatalogSource apply", "PATCH " + catalogSourcePath(), false},
+		{"the Subscription apply", "PATCH " + subscriptionPath(), false},
+		{"the Subscription resolution read", "GET " + subscriptionPath(), false},
+		{"the committed CSV existence read", "GET " + csvPath(committedCSVName), false},
+		{"the committed CSV phase read", "GET " + csvPath(committedCSVName), true},
+		{"the committed CSV's Deployment rollout read", "GET " + deploymentPath(committedDeployments[0]), false},
 	}
 	last := -1
 	for _, step := range sequence {
 		at := callIndex(calls, step.call)
+		if step.last {
+			at = lastCallIndex(calls, step.call)
+		}
 		if at < 0 {
 			t.Fatalf("no %s was recorded (calls = %v)", step.name, calls)
 		}
 		if at <= last {
-			t.Errorf("the %s (call %d) did not follow the step before it (call %d) — the catalog must be staged and read Ready before the install that resolves against it, and the install applied before the reads that prove it (calls = %v)",
+			t.Errorf("the %s (call %d) did not follow the step before it (call %d) — the catalog must be staged and read Ready before the install that resolves against it, the CSV's existence and phase read before the rollout that proves them, and the install applied before the reads that prove it (calls = %v)",
 				step.name, at, last, calls)
 		}
 		last = at

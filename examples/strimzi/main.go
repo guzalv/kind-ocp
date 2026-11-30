@@ -28,6 +28,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -42,8 +43,14 @@ import (
 )
 
 func main() {
-	cfg, err := parseFlags(os.Args[1:])
+	cfg, err := parseFlags(os.Args[1:], os.Stderr)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			// A help request is a successful exit that prints
+			// nothing but the usage: the usage is the answer, and
+			// nothing deploys.
+			return
+		}
 		fail(err)
 	}
 
@@ -58,14 +65,21 @@ func main() {
 
 // parseFlags parses the command line into the run's configuration,
 // through the ≥2 guard: one parse-to-validation path, so an explicit
-// --count 0 cannot hide behind the unset default.
-func parseFlags(args []string) (*config.Config, error) {
+// --count 0 cannot hide behind the unset default. A help request
+// writes the usage to helpOutput and returns flag.ErrHelp, which main
+// turns into a successful exit — the flag set's own error output is
+// discarded so failures report through one path.
+func parseFlags(args []string, helpOutput io.Writer) (*config.Config, error) {
 	flags := flag.NewFlagSet("strimzi-example", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	prefix := flags.String("prefix", "", "cluster name prefix (default kind-ocp)")
 	count := flags.Int("count", config.DefaultCount, "number of clusters; the operator installs on every one")
 	stateRoot := flags.String("state-root", "", "kind-ocp state root (default $XDG_STATE_HOME/kind-ocp)")
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			flags.SetOutput(helpOutput)
+			flags.Usage()
+		}
 		return nil, err
 	}
 	cfg, err := resolveConfig(*prefix, *stateRoot, *count)
