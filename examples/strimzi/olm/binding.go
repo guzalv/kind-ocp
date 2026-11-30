@@ -7,9 +7,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/dynamic"
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
+	"github.com/guzalv/kind-ocp/internal/kube"
 )
 
 // catalogIdentityEnv is the env name that carries the catalog content
@@ -19,7 +20,7 @@ import (
 const catalogIdentityEnv = "KIND_OCP_CATALOG_SHA256"
 
 // verifyCatalogBinding is the install's supply-chain gate: a reused
-// catalog server must be verifiably bound to the bytes this run
+// catalog delivery must be verifiably bound to the bytes this run
 // assembled, before anything is applied. Readiness alone proves
 // nothing about the bytes being served — a subPath mount is a
 // snapshot the kubelet never refreshes, and a same-version bundle
@@ -29,12 +30,16 @@ const catalogIdentityEnv = "KIND_OCP_CATALOG_SHA256"
 // change under a running server, and the stream's SHA-256 in the
 // pod's immutable spec. A pod carrying no identity or a foreign one,
 // a mutable ConfigMap, different bytes, or a pod whose ConfigMap is
-// gone is refused with the one remedy that is always safe. The gate
-// runs before the first apply, so a refusal changes nothing on the
-// cluster and an apply can never relabel an old snapshot as the
-// current catalog (security round, 2026-11-30; PLAN §10).
-func verifyCatalogBinding(ctx context.Context, cs kubernetes.Interface, assembled *catalog.Assembled) error {
-	pod, podErr := cs.CoreV1().Pods(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
+// gone is refused with the one remedy that is always safe. When both
+// catalog objects are gone, that shape alone is not a fresh install:
+// the gate reads the install's own OLM objects and refuses a
+// surviving one, because an install whose catalog vanished can no
+// longer be traced to the bytes it resolved from. The gate runs
+// before the first apply, so a refusal changes nothing on the cluster
+// and an apply can never relabel an old snapshot as the current
+// catalog (PLAN §10).
+func verifyCatalogBinding(ctx context.Context, client *kube.Client, assembled *catalog.Assembled) error {
+	pod, podErr := client.Clientset.CoreV1().Pods(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
 	if podErr != nil && !apierrors.IsNotFound(podErr) {
 		return fmt.Errorf("reading the catalog server pod %s/%s: %w", catalogNamespace, catalogServerName, podErr)
 	}
@@ -46,7 +51,7 @@ func verifyCatalogBinding(ctx context.Context, cs kubernetes.Interface, assemble
 			return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s carries the catalog identity %s, but this run assembled %s", catalogNamespace, catalogServerName, identity, assembled.StreamSHA256))
 		}
 	}
-	configMap, cmErr := cs.CoreV1().ConfigMaps(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
+	configMap, cmErr := client.Clientset.CoreV1().ConfigMaps(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
 	if cmErr != nil && !apierrors.IsNotFound(cmErr) {
 		return fmt.Errorf("reading the catalog ConfigMap %s/%s: %w", catalogNamespace, catalogServerName, cmErr)
 	}
@@ -55,6 +60,7 @@ func verifyCatalogBinding(ctx context.Context, cs kubernetes.Interface, assemble
 		if podErr == nil {
 			return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s exists, but its catalog ConfigMap is gone — what the pod serves can no longer be traced to any bytes", catalogNamespace, catalogServerName))
 		}
+		return requireNoSurvivingInstall(ctx, client.Dynamic, assembled)
 	case configMap.Immutable == nil || !*configMap.Immutable:
 		return bindingRefusal(fmt.Sprintf("the catalog ConfigMap %s/%s is mutable — its content could have changed under the running server, so the bytes the pod serves cannot be verified", catalogNamespace, catalogServerName))
 	case configMap.Data[catalogDataKey] != assembled.Stream:
@@ -63,12 +69,44 @@ func verifyCatalogBinding(ctx context.Context, cs kubernetes.Interface, assemble
 	return nil
 }
 
+// requireNoSurvivingInstall settles the one shape the catalog pair
+// cannot speak to: both catalog objects gone. That is what a fresh
+// cluster looks like — and also what a cluster looks like whose
+// catalog was deleted out from under a live install, whose
+// Subscription stayed resolved, whose CSV stayed Succeeded, and whose
+// Deployment stayed rolled out: every later wait would be satisfied
+// by the old objects on names alone, and a run that staged a fresh
+// catalog beside them would report the old install as converged. The
+// install's own OLM objects are therefore read as the evidence before
+// the fresh-install shape is allowed: the Subscription this example
+// renders and the CSV the committed catalog publishes are exactly the
+// objects a surviving install leaves behind, so either one existing
+// is the delete-and-recreate refusal. Both absent is the fresh
+// install, and passes.
+func requireNoSurvivingInstall(ctx context.Context, dyn dynamic.Interface, assembled *catalog.Assembled) error {
+	_, subErr := dyn.Resource(subscriptionGVR).Namespace(OperatorNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
+	if subErr != nil && !apierrors.IsNotFound(subErr) {
+		return fmt.Errorf("reading the %s Subscription: %w", subscriptionName, subErr)
+	}
+	if subErr == nil {
+		return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s and its ConfigMap are gone, but the Strimzi install survives: the %s Subscription exists in %s — with its catalog gone, that install can no longer be traced to the bytes it resolved from", catalogNamespace, catalogServerName, subscriptionName, OperatorNamespace))
+	}
+	_, csvErr := dyn.Resource(csvGVR).Namespace(OperatorNamespace).Get(ctx, assembled.CSV.Name, metav1.GetOptions{})
+	if csvErr != nil && !apierrors.IsNotFound(csvErr) {
+		return fmt.Errorf("reading the %s CSV: %w", assembled.CSV.Name, csvErr)
+	}
+	if csvErr == nil {
+		return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s and its ConfigMap are gone, but the Strimzi install survives: the %s CSV exists in %s — with its catalog gone, that install can no longer be traced to the bytes it resolved from", catalogNamespace, catalogServerName, assembled.CSV.Name, OperatorNamespace))
+	}
+	return nil
+}
+
 // bindingRefusal renders the gate's one remedy: delete and re-create.
-// No in-place upgrade exists on purpose — the operator already on the
-// cluster keeps serving whatever bytes its catalog server snapshotted
-// until the cluster itself is rebuilt.
+// No in-place upgrade exists on purpose — an install this run cannot
+// verifiably bind keeps serving whatever bytes its catalog server
+// snapshotted until the cluster itself is rebuilt.
 func bindingRefusal(finding string) error {
-	return fmt.Errorf("%s — a reused catalog server must be verifiably bound to the bytes this run assembled; a changed or unverifiable catalog is delete-and-recreate, not an in-place upgrade (kind-ocp delete the prefix, re-create the clusters, and re-run the example)", finding)
+	return fmt.Errorf("%s — the install must be verifiably bound to the bytes this run assembled; what it cannot bind is delete-and-recreate, not an in-place upgrade (kind-ocp delete the prefix, re-create the clusters, and re-run the example)", finding)
 }
 
 // catalogIdentity reads the content identity from a catalog server

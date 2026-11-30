@@ -32,6 +32,14 @@ type fakeAPIServer struct {
 	responses map[string]map[string]any // object path → fixed GET response
 	calls     []string                  // "METHOD path" of every object request, in order
 
+	// postApply fixes a GET body a path serves only once the install
+	// has PATCHed it: the shape of an object the run re-created and
+	// the cluster then reported Ready, which a fixed response cannot
+	// model (a fixed response would answer the gate's pre-apply read
+	// too). Before the apply the path answers as it otherwise would.
+	postApply map[string]map[string]any
+	patched   map[string]bool
+
 	// serveOLM lists operators.coreos.com in discovery; clearing it
 	// models a cluster without the olm layer.
 	serveOLM bool
@@ -42,6 +50,8 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	api := &fakeAPIServer{
 		store:     map[string]map[string]any{},
 		responses: map[string]map[string]any{},
+		postApply: map[string]map[string]any{},
+		patched:   map[string]bool{},
 		serveOLM:  true,
 	}
 	mux := http.NewServeMux()
@@ -94,18 +104,21 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 // recorded calls share.
 func namespacePath(name string) string { return "/api/v1/namespaces/" + name }
 
-func corePath(namespace, resource, name string) string {
-	return "/api/v1/namespaces/" + namespace + "/" + resource + "/" + name
+// corePath is the path of one of the catalog server's core objects:
+// every core object the install touches in the catalog namespace is
+// the catalog server itself, under one of its resource kinds.
+func corePath(resource string) string {
+	return "/api/v1/namespaces/" + catalogNamespace + "/" + resource + "/" + catalogServerName
 }
 
 func groupPath(groupVersion, namespace, resource, name string) string {
 	return "/apis/" + groupVersion + "/namespaces/" + namespace + "/" + resource + "/" + name
 }
 
-func podPath() string { return corePath(catalogNamespace, "pods", catalogServerName) }
+func podPath() string { return corePath("pods") }
 
 func configMapPath() string {
-	return corePath(catalogNamespace, "configmaps", catalogServerName)
+	return corePath("configmaps")
 }
 
 func catalogSourcePath() string {
@@ -142,10 +155,15 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.store[key] = obj
+		a.patched[key] = true
 		a.write(w, rawJSON(obj))
 	case http.MethodGet:
 		if fixed, ok := a.responses[key]; ok {
 			a.write(w, rawJSON(fixed))
+			return
+		}
+		if post, ok := a.postApply[key]; ok && a.patched[key] {
+			a.write(w, rawJSON(post))
 			return
 		}
 		if stored, ok := a.store[key]; ok {
@@ -163,6 +181,17 @@ func (a *fakeAPIServer) respond(path string, obj map[string]any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.responses[path] = obj
+}
+
+// respondAfterApply fixes the GET body one path serves once the
+// install has PATCHed it, and leaves the path answering as it
+// otherwise would until then. Independent of respond and respondAbsent
+// on purpose: a scenario deletes the pre-existing object and then
+// models what its re-creation became.
+func (a *fakeAPIServer) respondAfterApply(path string, obj map[string]any) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.postApply[path] = obj
 }
 
 func (a *fakeAPIServer) notFound(w http.ResponseWriter, key string) {
@@ -428,7 +457,7 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 		{"the binding gate's pod read", "GET " + podPath(), false},
 		{"the binding gate's ConfigMap read", "GET " + configMapPath(), false},
 		{"the operator namespace apply", "PATCH " + namespacePath(OperatorNamespace), false},
-		{"the catalog ConfigMap apply", "PATCH " + corePath(catalogNamespace, "configmaps", catalogServerName), false},
+		{"the catalog ConfigMap apply", "PATCH " + corePath("configmaps"), false},
 		{"the catalog server pod apply", "PATCH " + podPath(), false},
 		{"the catalog server Ready read", "GET " + podPath(), true},
 		{"the CatalogSource apply", "PATCH " + catalogSourcePath(), false},
@@ -628,11 +657,11 @@ func TestInstallFailsWhenTheDeploymentNeverRollsOut(t *testing.T) {
 }
 
 // TestInstallRefusesACatalogServerItCannotBind is the binding gate's
-// regression matrix (security round, 2026-11-30): a reused catalog
+// regression matrix: a reused catalog
 // server the run cannot verifiably bind to the bytes it assembled is
 // refused with the delete-and-recreate remedy, before anything is
-// applied. The first case is the finding's exact shape — a
-// same-version bundle respin whose catalog bytes changed while the
+// applied. The first case is the same-version respin shape — catalog
+// bytes changed while the
 // CSV name, the Deployment name, and every wait's observable state
 // stayed those of the committed pin: a Ready server, a resolved
 // Subscription, a Succeeded CSV, and a rolled-out Deployment all
@@ -714,26 +743,150 @@ func TestInstallRefusesACatalogServerItCannotBind(t *testing.T) {
 	}
 }
 
-// TestInstallPassesTheBindingGateOnAMatchingWorld proves the gate's
-// pass side is exactly the verifiable binding: a pod whose identity
-// matches and an immutable ConfigMap carrying the same bytes let the
-// install proceed (here it then dies at the catalog server's Ready
-// wait — the pod response models a deleted pod, and the fake
-// apiserver serves no status for the applied one — which proves the
-// gate itself passed and the pod was re-applied).
-func TestInstallPassesTheBindingGateOnAMatchingWorld(t *testing.T) {
+// TestInstallConvergesADeletedCatalogServerPod is the missing-pod
+// recovery: the catalog server pod alone was deleted while its
+// matching immutable ConfigMap remains, so the binding is still
+// verifiable from the ConfigMap's bytes. The gate passes, the run
+// re-applies the pod — which the fake reports Ready once applied,
+// what a real cluster does once the server passes its probe — and the
+// install converges over the surviving OLM objects: the Subscription
+// stays resolved, the CSV Succeeded, the Deployment rolled out. The
+// regression it pins: a deleted pod beside a verifiable ConfigMap
+// must converge the delivery, not refuse it.
+func TestInstallConvergesADeletedCatalogServerPod(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld()
 	api.respondAbsent(podPath())
+	api.respondAfterApply(podPath(), fakePod(true, committedDigest))
+	if err := runInstall(t, api); err != nil {
+		t.Fatalf("install with a deleted catalog server pod: %v", err)
+	}
+	calls := api.recordedCalls()
+	podRead, podApply := callIndex(calls, "GET "+podPath()), callIndex(calls, "PATCH "+podPath())
+	if podApply < 0 {
+		t.Fatal("the catalog server pod was never re-applied — a matching binding must converge the delivery, not refuse it")
+	}
+	if podRead < 0 || podRead > podApply {
+		t.Errorf("the gate's pod read (call %d) did not precede the pod re-apply (call %d) — the gate must observe the pod absent before the run recreates it (calls = %v)", podRead, podApply, calls)
+	}
+}
+
+// TestInstallRefusesASurvivingInstallWhoseCatalogIsGone is the
+// both-absent regression: a cluster whose catalog server pod and
+// ConfigMap were both deleted while the install they staged survives —
+// Subscription resolved to the committed CSV, that CSV Succeeded, its
+// Deployment rolled out — must be refused before any apply. Every
+// later wait is already satisfied by the old objects on names alone,
+// so without the surviving-install read this world is a false
+// success: the run would stage a fresh catalog beside the old install
+// and report it converged. The pod's post-apply response models the
+// re-created server becoming Ready, so that false success is real and
+// not an artifact of the fake's missing status — with the
+// surviving-install read compiled out, this exact world installs
+// successfully.
+func TestInstallRefusesASurvivingInstallWhoseCatalogIsGone(t *testing.T) {
+	cases := []struct {
+		name string
+		// dropSubscription: the Subscription is deleted too — the
+		// half-cleaned cluster whose only survivor is the CSV.
+		dropSubscription bool
+		want             string
+	}{
+		{
+			name: "the Subscription survives, resolved to the committed CSV — every later wait already satisfied",
+			want: subscriptionName,
+		},
+		{
+			name:             "only the committed CSV survives — the Subscription was cleaned too",
+			dropSubscription: true,
+			want:             committedCSVName,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPIServer(t)
+			api.convergedWorld()
+			api.respondAbsent(podPath())
+			api.respondAbsent(configMapPath())
+			api.respondAfterApply(podPath(), fakePod(true, committedDigest))
+			if tc.dropSubscription {
+				api.respondAbsent(subscriptionPath())
+			}
+			err := runInstall(t, api)
+			if err == nil {
+				t.Fatal("install with a surviving install whose catalog is gone: unexpected success")
+			}
+			for _, want := range []string{tc.want, "delete-and-recreate"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not name %q: %v", want, err)
+				}
+			}
+			if applied := api.appliedPaths(); len(applied) != 0 {
+				t.Errorf("a refused binding still applied objects: %v — the gate must fail closed before the first apply", applied)
+			}
+		})
+	}
+}
+
+// TestInstallProceedsOnAFreshCluster pins the both-absent pass side:
+// with no catalog objects and no surviving OLM state, the gate's
+// surviving-install reads find nothing and the install proceeds — the
+// fresh path. The fake reports the applied catalog pod Ready once it
+// is applied, so the install drives through staging and the install
+// applies, up to the resolution wait — the boundary of what the fake
+// models, since OLM's controllers, not the apiserver, write
+// status.currentCSV, and a fresh Subscription never resolves on it.
+func TestInstallProceedsOnAFreshCluster(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.respondAfterApply(podPath(), fakePod(true, committedDigest))
 	err := runInstall(t, api)
 	if err == nil {
-		t.Fatal("install with a deleted catalog server pod: unexpected success")
+		t.Fatal("install on a fresh cluster: unexpected success — the fake models the apiserver, not OLM's resolution")
 	}
-	if !strings.Contains(err.Error(), "did not become Ready") {
-		t.Fatalf("the install did not reach the catalog server wait (the gate refused instead): %v", err)
+	if !strings.Contains(err.Error(), "did not resolve") {
+		t.Fatalf("the install did not reach the resolution wait (the gate refused instead): %v", err)
 	}
-	if callIndex(api.recordedCalls(), "PATCH "+podPath()) < 0 {
-		t.Error("the catalog server pod was never re-applied — a matching binding must converge the delivery, not refuse it")
+
+	calls := api.recordedCalls()
+	firstApply := -1
+	for i, call := range calls {
+		if strings.HasPrefix(call, "PATCH ") && (firstApply < 0 || i < firstApply) {
+			firstApply = i
+		}
+	}
+	if firstApply < 0 {
+		t.Fatal("the fresh install applied nothing")
+	}
+	// The gate's reads, including the surviving-install reads, all
+	// before the first apply.
+	for _, read := range []string{
+		"GET " + podPath(),
+		"GET " + configMapPath(),
+		"GET " + subscriptionPath(),
+		"GET " + csvPath(committedCSVName),
+	} {
+		at := callIndex(calls, read)
+		if at < 0 {
+			t.Fatalf("the gate never read %s (calls = %v)", read, calls)
+		}
+		if at >= firstApply {
+			t.Errorf("the gate's read %s (call %d) did not precede the first apply (call %d) — the surviving-install check must run before anything is applied", read, at, firstApply)
+		}
+	}
+	// The fresh install applies everything it owns.
+	for _, path := range []string{
+		namespacePath(OperatorNamespace),
+		namespacePath(catalogNamespace),
+		corePath("configmaps"),
+		corePath("services"),
+		podPath(),
+		catalogSourcePath(),
+		groupPath("operators.coreos.com/v1", OperatorNamespace, "operatorgroups", operatorGroupName),
+		subscriptionPath(),
+	} {
+		if callIndex(calls, "PATCH "+path) < 0 {
+			t.Errorf("the fresh install never applied %s (calls = %v)", path, calls)
+		}
 	}
 }
 

@@ -9,12 +9,12 @@
 //
 // A reused cluster passes a binding gate before anything is applied:
 // the catalog ConfigMap is immutable and the server pod's immutable
-// spec carries the stream's SHA-256, so a catalog server this run
+// spec carries the stream's SHA-256, so a catalog delivery this run
 // cannot verifiably bind to the bytes it assembled — a pin bump, a
-// same-version respin that keeps every name the waits check, or a
-// delivery staged by an older shape — is refused with the
-// delete-and-recreate remedy instead of reported as converged
-// (security round, 2026-11-30).
+// same-version respin that keeps every name the waits check, a
+// delivery staged by an older shape, or a surviving install whose
+// catalog is gone — is refused with the delete-and-recreate remedy
+// instead of reported as converged.
 //
 // The catalog server carries the CO proof's gotchas whole
 // (internal/verify/compliance, PLAN §10): the ConfigMap subPath-mounted
@@ -81,7 +81,8 @@ const operatorsAPI = "operators.coreos.com/v1alpha1"
 // drive the install through the budgets struct below instead.
 const (
 	// preflightTimeout bounds the pre-apply cluster reads — the
-	// discovery check and the binding gate's pod and ConfigMap reads:
+	// discovery check and the binding gate's catalog-pair and
+	// surviving-install reads:
 	// a cluster without the olm layer must fail here in seconds, not
 	// at a wait's timeout, and a stalled apiserver must not stall the
 	// run past the same budget.
@@ -178,13 +179,15 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	}
 
 	// The binding gate, before anything is applied: a reused catalog
-	// server must be verifiably bound to the bytes this run assembled.
-	// A refusal applies nothing at all, and the catalog ConfigMap's
-	// immutability means no apply can ever relabel an old snapshot as
-	// the current catalog — the two properties together are what make
-	// the waits below a proof rather than an observation of names.
+	// delivery must be verifiably bound to the bytes this run
+	// assembled, and a delivery that is gone entirely must have no
+	// install surviving beside it. A refusal applies nothing at all,
+	// and the catalog ConfigMap's immutability means no apply can
+	// ever relabel an old snapshot as the current catalog — the two
+	// properties together are what make the waits below a proof
+	// rather than an observation of names.
 	bindingCtx, cancel := context.WithTimeout(ctx, b.preflight)
-	bindingErr := verifyCatalogBinding(bindingCtx, client.Clientset, assembled)
+	bindingErr := verifyCatalogBinding(bindingCtx, client, assembled)
 	cancel()
 	if bindingErr != nil {
 		return bindingErr

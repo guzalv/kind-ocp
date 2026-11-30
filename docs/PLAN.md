@@ -1634,6 +1634,44 @@ every claim was read from the named source, not assumed.
   Subscription, a Succeeded same-named CSV, and a rolled-out
   same-named Deployment, installs "successfully").
 
+- The delivery's both-absent shape — catalog pod and ConfigMap both
+  gone — is settled by the install's own OLM objects, not by the
+  catalog pair (review round, 2026-11-30). That shape is a fresh
+  cluster, and also a cluster whose catalog was deleted out from
+  under a live install: the Subscription stays resolved, the CSV
+  Succeeded, the Deployment rolled out, and every later wait would
+  be satisfied by the old objects on names alone — a run that staged
+  a fresh catalog beside them would report the old install as
+  converged. The gate therefore reads the Subscription this example
+  renders and the CSV the committed catalog publishes — exactly the
+  objects a surviving install leaves behind — before allowing the
+  fresh-install shape, and either one existing is the
+  delete-and-recreate refusal: an install whose catalog is gone can
+  no longer be traced to the bytes it resolved from, and no upgrade
+  mechanism is built to re-bind it. Both absent is the fresh install
+  and passes; the namespaces, CatalogSource, Service, and
+  OperatorGroup a half-cleaned cluster still carries are converged by
+  the applies and prove nothing either way, and a foreign-named CSV
+  beside a fresh install is not adoption — the run's CSV is created
+  by OLM from this run's catalog, and the resolution wait already
+  refuses a Subscription resolved to any other name. Hermetic proof:
+  the both-absent refusals (Subscription surviving; only the CSV
+  surviving, a half-cleaned cluster) apply nothing, and the
+  fresh-cluster world drives through staging and the install applies
+  to the resolution wait with every gate read recorded before the
+  first apply; with the surviving-install read compiled out, the
+  Subscription-surviving world — whose re-created server the fake
+  reports Ready post-apply — installs successfully, the exact false
+  success the read refuses. Live proof 2026-11-30, on the converged
+  two-cluster prefix: cluster 2's catalog pod and ConfigMap deleted
+  under the surviving install, the run refused on cluster 2 naming
+  the Subscription with every resourceVersion unchanged (nothing
+  applied) and exit 1; deleting the Subscription and CSV (OLM
+  garbage-collects the Deployment with it) put the cluster into the
+  fresh shape, and the next run passed the gate, reinstalled, and
+  converged (exit 0), leaving the delivery bound again on both
+  clusters with a no-op re-run in 7.9 s.
+
 ### The OLM install (increment 2)
 
 - The operator namespace is `strimzi`, OwnNamespace mode: the

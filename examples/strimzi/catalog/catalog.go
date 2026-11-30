@@ -264,7 +264,7 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 // validated independently; single-image envs are validated as whole
 // references, never cut at `=` — the operands read those values whole,
 // so map syntax in one of them runs a reference the digest rule never
-// saw (security round, 2026-11-30).
+// saw.
 func deploymentImages(parsed csv) (images []string, kafkaImages map[string]string, err error) {
 	kafkaImages = map[string]string{}
 	for _, d := range parsed.Spec.Install.Spec.Deployments {

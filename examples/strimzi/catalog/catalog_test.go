@@ -277,7 +277,7 @@ const mm2Block = `- name: STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES
 // the STRIMZI_*_IMAGES envs on commas and whitespace alike, so the
 // same entries the committed CSV separates with newlines validate
 // comma-separated too — the shape a whitespace-only tokenizer read as
-// one combined literal (security round, 2026-11-30).
+// one combined literal.
 func TestValidateManifestsAcceptsCommaSeparatedImageMaps(t *testing.T) {
 	comma := fixtureManifests()
 	mutateCSV(comma, mm2Block+strings.Repeat("c", 64),
@@ -303,7 +303,7 @@ func TestValidateManifestsAcceptsCommaSeparatedImageMaps(t *testing.T) {
 }
 
 // TestValidateManifestsRefusesAMapTheOperatorReadsDifferently pins the
-// security round's P1: the map envs are validated record by record on
+// map envs' record-by-record validation on
 // Strimzi's own delimiters, so the comma-joined value whose first
 // record floats while its last carries the digest — one combined
 // literal the whitespace-only tokenizer accepted — is refused, and so
