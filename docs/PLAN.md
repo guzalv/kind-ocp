@@ -1321,7 +1321,7 @@ Decisions beyond the sources:
     fails the bump, not a run. Hermetic unit tests cover the pin
     table, the assembly, the digest refusal, and the size budget; no
     cluster is touched.
-  - [ ] 2. **OLM install and operator readiness.** The recipe's
+  - [x] 2. **OLM install and operator readiness.** The recipe's
     cluster driving (kindocp façade, `--prefix`/`--count`
     ≥ 2/`--state-root` through `config.Resolve` with an empty Env,
     profile always full), the catalog server pod in the `olm`
@@ -1569,6 +1569,65 @@ every claim was read from the named source, not assumed.
   64 KiB headroom margin, so a bundle bump that approaches the 1 MiB
   ConfigMap cap fails the bump — the moment to split the delivery —
   instead of failing a run on a cluster.
+
+### The OLM install (increment 2)
+
+- The operator namespace is `strimzi`, OwnNamespace mode: the
+  OperatorGroup, Subscription, and CSV live where the example's Kafka
+  workloads will land, and the CSV's STRIMZI_NAMESPACE (which reads
+  `olm.targetNamespaces` through a fieldRef) then watches exactly the
+  namespace the example shapes. The install's field manager is its
+  own (`kind-ocp/strimzi-example`), distinct from every layer's, so
+  its applies own exactly the fields they render.
+- The catalog server pod is the CO proof's shape with its binaries
+  addressed by absolute path: the pinned opm image carries
+  `/usr/bin/opm` and `/usr/bin/grpc_health_probe` (read from the
+  image, live-probed 2026-11-30), so the pod's command and probe name
+  them exactly rather than trusting a PATH. `opm serve` needs no
+  `--cache-dir` in v1.73.0 (the flag's own help: "if set, sync and
+  persist server cache directory" — unset, the file-based catalog is
+  served from memory), so the pod needs no writable cache volume.
+- The Subscription resolution wait carries no fallback. The CO
+  proof's fallback exists for an upstream catalog whose channel head
+  named a CSV the catalog never created; this catalog is
+  self-assembled — its single channel entry names exactly the CSV the
+  assembly embeds — so a `currentCSV` that names nothing is this
+  repo's own assembly defect, and the wait times out naming it rather
+  than installing something adjacent. The wait does see the
+  currentCSV-before-CSV-object arrival order (OLM sets
+  `status.currentCSV` when it resolves, then creates the CSV), so it
+  requires the named CSV to exist before it returns.
+- The rollout wait polls Deployment names derived from the validated
+  CSV's install strategy (`catalog.Validated.Deployments`), never a
+  hardcoded name: OLM creates the CSV's deployments under their
+  CSV-declared names, which carry the operator version
+  (`strimzi-cluster-operator.v1.3.2` today), so a hardcoded name
+  would break on every bundle bump. An install whose CSV declares no
+  deployments, or one with an empty name, is refused before the
+  cluster is touched.
+- The recipe's cluster driving goes through the public kindocp façade
+  — `config.Resolve` with an empty Env (no ambient config can change
+  what it deploys; the full profile is the package default it
+  resolves), `kindocp.New`/`Create`/`Kubeconfig`, with reuse as the
+  façade's own reconcile — while the install itself reuses
+  internal/kube's hardened client, apply, and wait machinery, the
+  stackrox example's precedent (it imports internal/fscheck for the
+  credential workspace): reimplementing redirect-refusing clients,
+  server-side apply, and deadline-correct polls inside the example
+  would duplicate hardened code the module already tests. The
+  per-cluster installs are sequential (the stackrox Sensor-loop
+  shape), so a failure's attribution — cluster, phase, cause — stays
+  trivial and the clusters stay in place.
+- Live proof 2026-11-30, on a verified full-profile two-cluster
+  prefix (arm64 — the Apple-Silicon gate): first run staged the
+  catalog server (pod Ready in ~15s per cluster), resolved the
+  Subscription, drove the CSV to Succeeded and the Deployment to 1/1
+  on both clusters, with the operator pod running the pinned
+  `quay.io/strimzi/operator@sha256:…` digest; the CatalogSource's
+  connectionState reported READY (OLM's catalog-operator connected
+  through the `olm.catalogSource`-labeled pod). A second run
+  converged in 9.8s wall clock: every apply a no-op, every wait
+  already satisfied.
 
 ### Topology decisions (increments 3–4 will carry them)
 

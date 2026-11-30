@@ -491,9 +491,9 @@ func TestValidateManifestsRefusesAShapelessSet(t *testing.T) {
 // shared validator — the same call the regeneration tool makes on the
 // bundle it fetched.
 func TestValidateManifestsAcceptsTheCommittedCatalog(t *testing.T) {
-	names, err := catalogManifestFiles()
+	names, _, err := committedManifests()
 	if err != nil {
-		t.Fatalf("catalogManifestFiles: %v", err)
+		t.Fatalf("committedManifests: %v", err)
 	}
 	if len(names) < 10 {
 		t.Fatalf("committed manifests = %d files, want the full bundle", len(names))
@@ -533,11 +533,11 @@ func TestCatalogAssembly(t *testing.T) {
 	}
 	pkg, channel, bundle := docs[0], docs[1], docs[2]
 
-	if pkg["schema"] != "olm.package" || pkg["name"] != catalogPackageName || pkg["defaultChannel"] != catalogChannel {
-		t.Errorf("package document = %v, want %s on channel %s", pkg, catalogPackageName, catalogChannel)
+	if pkg["schema"] != "olm.package" || pkg["name"] != Package || pkg["defaultChannel"] != DefaultChannel {
+		t.Errorf("package document = %v, want %s on channel %s", pkg, Package, DefaultChannel)
 	}
-	if channel["schema"] != "olm.channel" || channel["package"] != catalogPackageName || channel["name"] != catalogChannel {
-		t.Errorf("channel document = %v, want the %s channel of %s", channel, catalogChannel, catalogPackageName)
+	if channel["schema"] != "olm.channel" || channel["package"] != Package || channel["name"] != DefaultChannel {
+		t.Errorf("channel document = %v, want the %s channel of %s", channel, DefaultChannel, Package)
 	}
 	entries, _ := channel["entries"].([]any)
 	if len(entries) != 1 {
@@ -545,8 +545,8 @@ func TestCatalogAssembly(t *testing.T) {
 	}
 	entry, _ := entries[0].(map[string]any)
 
-	if bundle["schema"] != "olm.bundle" || bundle["package"] != catalogPackageName {
-		t.Errorf("bundle document = %v, want the %s bundle", bundle, catalogPackageName)
+	if bundle["schema"] != "olm.bundle" || bundle["package"] != Package {
+		t.Errorf("bundle document = %v, want the %s bundle", bundle, Package)
 	}
 	if _, carries := bundle["image"]; carries {
 		t.Error("the bundle entry carries an image reference — the committed catalog's manifests are inline and nothing should be pulled for the resolution")
@@ -555,9 +555,9 @@ func TestCatalogAssembly(t *testing.T) {
 		t.Errorf("the channel entry names %v but the bundle is %v — a Subscription resolving the channel head would find nothing", entry["name"], bundle["name"])
 	}
 
-	names, err := catalogManifestFiles()
+	names, _, err := committedManifests()
 	if err != nil {
-		t.Fatalf("catalogManifestFiles: %v", err)
+		t.Fatalf("committedManifests: %v", err)
 	}
 	var gvk, objects int
 	properties, _ := bundle["properties"].([]any)

@@ -1,0 +1,227 @@
+// Package olm installs the Strimzi operator on one kind-ocp cluster
+// through OLM, from the example's own committed catalog: it stages the
+// catalog server in the olm namespace (OLM's global catalog namespace,
+// the only one besides the Subscription's own that OLM resolves
+// against), applies the CatalogSource, OperatorGroup, and Subscription,
+// and waits for the operator's ClusterServiceVersion to resolve and
+// succeed and for its Deployment to roll out.
+//
+// The catalog server carries the CO proof's gotchas whole
+// (internal/verify/compliance, PLAN §10): the ConfigMap subPath-mounted
+// as a single file inside an otherwise-empty served directory (a whole
+// ConfigMap volume's kubelet-managed layout reads as duplicate content
+// to opm's walker), the olm.catalogSource pod label against OLM's
+// default-deny ingress policy for the olm namespace, and the gRPC
+// health probe as the readiness the install waits on. The example's
+// catalog is self-assembled — its single channel entry names exactly
+// the CSV it embeds — so the Subscription resolution needs none of the
+// CO proof's channel-head fallback: a currentCSV that names nothing is
+// this repo's own assembly defect, and the wait fails naming it.
+//
+// Every wait is bounded by a fixed budget; a failure names the phase it
+// died in and leaves the cluster exactly as it is (kind-ocp delete
+// cleans up).
+package olm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
+	"github.com/guzalv/kind-ocp/internal/kube"
+)
+
+// The names of everything the install owns. Fixed, not options: they
+// are the install's identity inside one cluster.
+const (
+	// OperatorNamespace is where the operator's OperatorGroup,
+	// Subscription, and CSV live, and where the example's Kafka
+	// workloads land (OwnNamespace mode: the operator watches what it
+	// installs beside). Exported because the recipe's summary and its
+	// Kafka workloads name it.
+	OperatorNamespace = "strimzi"
+
+	// catalogNamespace is OLM's global catalog namespace; the layers'
+	// olm layer creates it, and the apply here is a converge.
+	catalogNamespace = "olm"
+
+	catalogServerName = "strimzi-kafka-operator-catalog"
+
+	// catalogSourceName names the CatalogSource and the pod label that
+	// admits it through OLM's ingress policy; it is the catalog's
+	// published package name, so the two cannot drift.
+	catalogSourceName = catalog.Package
+
+	operatorGroupName = "strimzi-operators"
+	subscriptionName  = "strimzi-kafka-operator-sub"
+)
+
+// operatorsAPI is the API group/version the OLM objects live in; the
+// preflight asks for it, so a cluster without the olm layer fails in
+// seconds instead of at the CSV wait's timeout.
+const operatorsAPI = "operators.coreos.com/v1alpha1"
+
+// Wait budgets. Fixed constants, not options: bounded waits (AC-3.1),
+// with headroom for cold image pulls on CI runners. The unit tests
+// drive the install through the budgets struct below instead.
+const (
+	preflightTimeout = 2 * time.Minute
+
+	// catalogServerTimeout covers the pinned opm image's pull on a
+	// cold node plus opm loading the committed catalog.
+	catalogServerTimeout = 10 * time.Minute
+
+	// csvResolveTimeout and csvSucceededTimeout are two waits under
+	// two fresh deadlines: the second starts only after the first
+	// returned, so it can never inherit a spent budget.
+	csvResolveTimeout   = 10 * time.Minute
+	csvSucceededTimeout = 10 * time.Minute
+
+	rolloutTimeout = 10 * time.Minute
+)
+
+// budgets carries every wait's bound, so the unit tests can drive the
+// install against a fake apiserver with budgets the test can out-live.
+type budgets struct {
+	preflight, catalogServer, csvResolve, csvSucceeded, rollout time.Duration
+}
+
+func defaultBudgets() budgets {
+	return budgets{
+		preflight:     preflightTimeout,
+		catalogServer: catalogServerTimeout,
+		csvResolve:    csvResolveTimeout,
+		csvSucceeded:  csvSucceededTimeout,
+		rollout:       rolloutTimeout,
+	}
+}
+
+// Options configures one install run.
+type Options struct {
+	// KubeconfigPath is the cluster-admin kubeconfig of the cluster to
+	// install on. Required.
+	KubeconfigPath string
+
+	// Log receives the install's progress lines. Nil means slog.Default.
+	Log *slog.Logger
+}
+
+// Install installs the Strimzi operator on the cluster behind
+// opts.KubeconfigPath through OLM and waits until it runs: the CSV
+// Succeeded and every Deployment the CSV declares rolled out. The
+// operator and its objects stay on the cluster; the caller owns the
+// cluster's lifecycle around it. Re-running is a converge: the applies
+// are server-side applies of the same content under the same field
+// manager, and the waits are already satisfied.
+func Install(ctx context.Context, opts Options) error {
+	return install(ctx, opts, defaultBudgets())
+}
+
+func install(ctx context.Context, opts Options, b budgets) error {
+	if opts.KubeconfigPath == "" {
+		return errors.New("strimzi install: KubeconfigPath is required")
+	}
+	log := opts.Log
+	if log == nil {
+		log = slog.Default()
+	}
+
+	// The local inputs assemble and validate before the cluster is
+	// touched: a run that fails on bad local content must not leave a
+	// half-staged catalog behind.
+	stream, err := catalog.Stream()
+	if err != nil {
+		return fmt.Errorf("assembling the example's catalog: %w", err)
+	}
+	deployments, err := operatorDeployments()
+	if err != nil {
+		return err
+	}
+
+	// One kubeconfig load builds the one client set the whole install
+	// uses: every request resolves exactly the cluster that load
+	// resolved, and the shared transport refuses redirects.
+	cfg, err := kube.RESTConfig(opts.KubeconfigPath)
+	if err != nil {
+		return fmt.Errorf("loading the kubeconfig: %w", err)
+	}
+	client, err := kube.NewNoRedirectClientFromConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("building Kubernetes clients: %w", err)
+	}
+
+	// Preflight: a cluster without the olm layer fails here, in
+	// seconds with the reason, not at the CSV wait's timeout.
+	preflightCtx, cancel := context.WithTimeout(ctx, b.preflight)
+	served, err := kube.GroupVersionServed(preflightCtx, client.Discovery, operatorsAPI)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("checking for OLM: %w", err)
+	}
+	if !served {
+		return fmt.Errorf("API %s is not served: the Strimzi example installs through OLM — was the olm layer applied? (run create with the full profile first)", operatorsAPI)
+	}
+
+	// The namespaces before anything that lives in them: the olm
+	// namespace is a converge on clusters the layers built, the
+	// operator namespace is a create — either way the applies that
+	// follow keep their failure modes in the waits, not in a
+	// REST-mapping error.
+	if err := client.Apply(ctx, fieldManager, namespaceObjects()); err != nil {
+		return fmt.Errorf("applying the example's namespaces: %w", err)
+	}
+
+	// The catalog before the install that resolves against it: a
+	// catalog opm refuses to load, or an image the node cannot pull,
+	// fails at the wait below with the pod's own state as the reason.
+	log.Info("staging the example's catalog", "server", catalogServerName, "namespace", catalogNamespace)
+	if err := client.Apply(ctx, fieldManager, catalogObjects(stream)); err != nil {
+		return fmt.Errorf("applying the example's catalog server: %w", err)
+	}
+	if err := waitForCatalogServer(ctx, client.Clientset, b.catalogServer); err != nil {
+		return err
+	}
+
+	log.Info("installing the Strimzi operator through OLM", "catalog", catalogAddress(), "namespace", OperatorNamespace)
+	if err := client.Apply(ctx, fieldManager, installObjects()); err != nil {
+		return fmt.Errorf("applying the Strimzi operator install objects: %w", err)
+	}
+
+	csv, err := waitForResolvedCSV(ctx, client.Dynamic, b.csvResolve)
+	if err != nil {
+		return err
+	}
+	if err := waitForCSVSucceeded(ctx, client.Dynamic, csv, b.csvSucceeded); err != nil {
+		return err
+	}
+	for _, deployment := range deployments {
+		if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, deployment, b.rollout); err != nil {
+			return fmt.Errorf("the Strimzi operator's Deployment %s did not roll out: %w", deployment, err)
+		}
+	}
+	log.Info("the Strimzi operator is running", "csv", csv)
+	return nil
+}
+
+// operatorDeployments returns the Deployment names OLM creates from
+// the committed CSV's install strategy — the objects the rollout wait
+// polls, derived from the same validated content the catalog serves so
+// a bundle bump cannot desynchronize the wait from the install.
+func operatorDeployments() ([]string, error) {
+	validated, err := catalog.ValidatedCSV()
+	if err != nil {
+		return nil, fmt.Errorf("reading the committed catalog's CSV: %w", err)
+	}
+	if len(validated.Deployments) == 0 {
+		return nil, fmt.Errorf("the pinned CSV %s declares no deployments — the operator would install nothing and no rollout could ever complete", validated.Name)
+	}
+	for _, name := range validated.Deployments {
+		if name == "" {
+			return nil, fmt.Errorf("the pinned CSV %s declares a deployment with no name — the rollout wait would poll nothing", validated.Name)
+		}
+	}
+	return validated.Deployments, nil
+}

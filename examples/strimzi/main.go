@@ -1,0 +1,113 @@
+// Command strimzi installs the Strimzi Kafka operator on every cluster
+// of a kind-ocp prefix, through OLM, from the example's own pinned
+// community catalog — a recipe for a workload unrelated to StackRox
+// and the Compliance Operator, proving the substrate serves the
+// general OCP-reliant audience. It is deliberately not product
+// functionality: kind-ocp creates clusters, this deploys third-party
+// software on top, driving kind-ocp through its public surface
+// exactly as an outside consumer would (a package main, so nothing
+// can import it).
+//
+// The catalog is this repo's committed content: the digest-pinned
+// OperatorHub community-operators bundle's manifests, served by a
+// digest-pinned opm image the run stages in the olm namespace, so OLM
+// resolves the Subscription against exactly the bytes committed here.
+// The run waits until the operator's ClusterServiceVersion Succeeded
+// and its Deployment rolled out, then prints what is running and the
+// cleanup command. The Kafka and MirrorMaker 2 workloads that ride on
+// this operator — the source on cluster 1, the replicating targets on
+// 2..N, and the cross-cluster readiness proof — are the recipe's
+// workload layer; this command is its operator layer.
+//
+// Beyond Docker it needs network access to the image registries the
+// pins name. The example creates no credentials at all — the transport
+// is the clusters' own shared kind network. Failures exit non-zero
+// naming the cluster, the phase, and the cause; the clusters are left
+// in place for debugging (kind-ocp delete cleans up).
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+
+	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
+	"github.com/guzalv/kind-ocp/kindocp"
+)
+
+func main() {
+	prefix := flag.String("prefix", "", "cluster name prefix (default kind-ocp)")
+	count := flag.Int("count", 0, "number of clusters; the operator installs on every one (default 2)")
+	stateRoot := flag.String("state-root", "", "kind-ocp state root (default $XDG_STATE_HOME/kind-ocp)")
+	flag.Parse()
+
+	// The recipe always uses the full profile (the OpenShift layers are
+	// the point); only prefix, count, and state root are exposed, through
+	// kind-ocp's own precedence chain.
+	cfg, err := resolveConfig(prefix, stateRoot, count)
+	if err != nil {
+		fail(err)
+	}
+	if err := requireEveryCluster(cfg); err != nil {
+		fail(err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if err := deploy(ctx, cfg, log); err != nil {
+		fail(err)
+	}
+}
+
+func fail(err error) {
+	fmt.Fprintf(os.Stderr, "strimzi example: %v\n", err)
+	os.Exit(1)
+}
+
+// requireEveryCluster refuses a count below two: the example's
+// topology replicates from a source Kafka on cluster 1 to target
+// clusters 2..N, so a single cluster cannot carry it.
+func requireEveryCluster(cfg *config.Config) error {
+	if cfg.Count < 2 {
+		return fmt.Errorf("--count must be at least 2: the example puts the source Kafka on cluster 1 and replicates to clusters 2..N (got %d)", cfg.Count)
+	}
+	return nil
+}
+
+// deploy runs the whole recipe. Each phase's errors name the phase and
+// the cluster; the clusters are kind-ocp clusters and stay in place on
+// failure (kind-ocp delete cleans up every failure path).
+func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
+	records, kubeconfigs, err := ensureClusters(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+
+	// The operator on every cluster: the source Kafka runs on cluster
+	// 1, the targets and MirrorMaker 2 on 2..N, and neither runs
+	// without its operator.
+	for _, rec := range records {
+		log.Info("installing the Strimzi operator", "cluster", rec.Name)
+		if err := olm.Install(ctx, olm.Options{KubeconfigPath: kubeconfigs[rec.Name], Log: log}); err != nil {
+			return fmt.Errorf("installing the Strimzi operator on %s: %w", rec.Name, err)
+		}
+	}
+
+	printSummary(cfg, records, kubeconfigs)
+	return nil
+}
+
+func printSummary(cfg *config.Config, records []kindocp.Record, kubeconfigs map[string]string) {
+	fmt.Fprintf(os.Stderr, "\nThe Strimzi operator is running on every cluster (%s), installed through OLM from the example's pinned catalog\n", joinNames(records))
+	for _, rec := range records {
+		fmt.Fprintf(os.Stderr, "  %s: kubectl --kubeconfig %s -n %s get csv\n",
+			rec.Name, shellQuote(kubeconfigs[rec.Name]), olm.OperatorNamespace)
+	}
+	fmt.Fprintf(os.Stderr, "Cleanup: %s\n", deleteCommand(cfg))
+}

@@ -34,10 +34,12 @@ var catalogManifests embed.FS
 
 // The names of the catalog's published package and channel — the
 // pinned bundle's own annotations, so the Subscription cannot drift
-// from the catalog.
+// from the catalog. Exported because the example's OLM install names
+// them in its CatalogSource and Subscription; the assembly and the
+// install read the same constants.
 const (
-	catalogPackageName = "strimzi-kafka-operator"
-	catalogChannel     = "strimzi-1.x"
+	Package        = "strimzi-kafka-operator"
+	DefaultChannel = "strimzi-1.x"
 )
 
 // digestRefPattern matches an exact digest-pinned image reference, the
@@ -99,6 +101,7 @@ type csv struct {
 
 // csvDeployment is one install-strategy deployment.
 type csvDeployment struct {
+	Name string `yaml:"name"`
 	Spec struct {
 		Template struct {
 			Spec struct {
@@ -148,13 +151,15 @@ type RelatedImage struct {
 
 // Validated is a manifest set's single ClusterServiceVersion after
 // validation: the identity and image references the regeneration tool
-// verifies multi-arch, and the owned APIs and related images the
-// catalog assembly renders. Every image reference it carries is an
-// exact digest reference.
+// verifies multi-arch, the owned APIs and related images the
+// catalog assembly renders, and the Deployment names OLM creates from
+// the install strategy — what the example's rollout wait polls. Every
+// image reference it carries is an exact digest reference.
 type Validated struct {
 	Name          string
 	Version       string
 	Images        []string
+	Deployments   []string
 	OwnedCRDs     []CRD
 	RelatedImages []RelatedImage
 }
@@ -231,10 +236,16 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		return nil, fmt.Errorf("%s maps Kafka %s to %s, but the pins package records %s — move the Kafka image pin with the bundle", csvName, strimizipins.KafkaVersion, pinnedKafka, strimizipins.KafkaImage)
 	}
 
+	var deployments []string
+	for _, d := range parsed.Spec.Install.Spec.Deployments {
+		deployments = append(deployments, d.Name)
+	}
+
 	return &Validated{
 		Name:          parsed.Metadata.Name,
 		Version:       parsed.Spec.Version,
 		Images:        images,
+		Deployments:   deployments,
 		OwnedCRDs:     parsed.Spec.CustomResourceDefinitions.Owned,
 		RelatedImages: parsed.Spec.RelatedImages,
 	}, nil
@@ -320,17 +331,9 @@ func relatedImageRefs(parsed csv) []string {
 // a regenerated manifest set that ships a floating reference fails
 // the example at assembly, before anything is applied to a cluster.
 func renderCatalog() (string, error) {
-	names, err := catalogManifestFiles()
+	names, raw, err := committedManifests()
 	if err != nil {
 		return "", err
-	}
-	raw := make(map[string][]byte, len(names))
-	for _, name := range names {
-		content, err := catalogManifests.ReadFile(name)
-		if err != nil {
-			return "", fmt.Errorf("reading the committed manifest %s: %w", name, err)
-		}
-		raw[name] = content
 	}
 	validated, err := ValidateManifests(raw)
 	if err != nil {
@@ -343,7 +346,7 @@ func renderCatalog() (string, error) {
 	// embeds.
 	properties := []catalogProperty{
 		{Type: "olm.package", Value: map[string]any{
-			"packageName": catalogPackageName,
+			"packageName": Package,
 			"version":     validated.Version,
 		}},
 	}
@@ -375,13 +378,13 @@ func renderCatalog() (string, error) {
 	catalog := []catalogDocument{
 		{
 			Schema:         "olm.package",
-			Name:           catalogPackageName,
-			DefaultChannel: catalogChannel,
+			Name:           Package,
+			DefaultChannel: DefaultChannel,
 		},
 		{
 			Schema:  "olm.channel",
-			Name:    catalogChannel,
-			Package: catalogPackageName,
+			Name:    DefaultChannel,
+			Package: Package,
 			// One entry, no replaces: the entry is the channel's head
 			// by construction, and a fresh resolution installs it.
 			Entries: []catalogChannelEntry{{Name: validated.Name}},
@@ -389,7 +392,7 @@ func renderCatalog() (string, error) {
 		{
 			Schema:        "olm.bundle",
 			Name:          validated.Name,
-			Package:       catalogPackageName,
+			Package:       Package,
 			Properties:    properties,
 			RelatedImages: validated.RelatedImages,
 		},
@@ -411,14 +414,34 @@ func renderCatalog() (string, error) {
 	return stream, nil
 }
 
-// catalogManifestFiles returns the committed manifest file names in a
-// stable order.
-func catalogManifestFiles() ([]string, error) {
+// Stream returns the assembled file-based-catalog stream the example's
+// catalog server serves: the same deterministic, validated, size-bound
+// bytes the assembly renders. The example's OLM install delivers
+// exactly this content through its catalog ConfigMap, so what OLM
+// resolves against is what this repo committed.
+func Stream() (string, error) { return renderCatalog() }
+
+// ValidatedCSV returns the committed catalog's single
+// ClusterServiceVersion after validation: the identity, image
+// references, owned APIs, and Deployment names the example's OLM
+// install drives from. The same validation the assembly and the
+// regeneration tool run, so the install cannot drift from the
+// committed content.
+func ValidatedCSV() (*Validated, error) {
+	_, raw, err := committedManifests()
+	if err != nil {
+		return nil, err
+	}
+	return ValidateManifests(raw)
+}
+
+// committedManifests reads every committed manifest file and its
+// bytes, keyed by file name in a stable order.
+func committedManifests() (names []string, raw map[string][]byte, err error) {
 	entries, err := catalogManifests.ReadDir("manifests")
 	if err != nil {
-		return nil, fmt.Errorf("listing the committed catalog manifests: %w", err)
+		return nil, nil, fmt.Errorf("listing the committed catalog manifests: %w", err)
 	}
-	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
 			continue
@@ -426,10 +449,18 @@ func catalogManifestFiles() ([]string, error) {
 		names = append(names, "manifests/"+entry.Name())
 	}
 	if len(names) == 0 {
-		return nil, errors.New("the committed catalog carries no manifests")
+		return nil, nil, errors.New("the committed catalog carries no manifests")
 	}
 	sort.Strings(names)
-	return names, nil
+	raw = make(map[string][]byte, len(names))
+	for _, name := range names {
+		content, err := catalogManifests.ReadFile(name)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading the committed manifest %s: %w", name, err)
+		}
+		raw[name] = content
+	}
+	return names, raw, nil
 }
 
 // catalogConfigMapLimit is the delivery bound for the assembled
