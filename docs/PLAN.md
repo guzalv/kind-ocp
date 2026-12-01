@@ -3849,3 +3849,71 @@ One P1, fixed in `install.sh` and `tools/release/install_test.go`:
   above. The third-round bullet's sequence clause was also corrected
   when the guard moved — staging no longer follows the
   directory-target refusal.
+
+### The security round on the README's CI install example (increment 2)
+
+One medium, in the README's documentation rather than the script:
+
+- **The pinned CI example could exit 0 without installing the pin.**
+  The example piped the fetch:
+  `curl -fsSL …/install.sh | sh -s -- --version v0.2.0`. A POSIX
+  pipeline reports the last process's status, so a failed script
+  fetch left the whole line at 0 — and a CI job then runs a
+  previously installed binary instead of the pin. Security observed
+  it live against the real URL (404 while this branch is unserved);
+  reproduced in this round: the pipe line against the same real 404
+  exits 0. The fix keeps the interactive quickstart pipe (explicitly
+  requested) and changes only the CI example: fetch to a private
+  `mktemp` file, run the script only after curl succeeds (`&&`
+  gate), and an EXIT `trap` removes the file on either path. The
+  prose now also states the pin's boundary, which the round asked to
+  clarify: `--version` pins the release the script installs — the
+  binary and its `SHA256SUMS` — while the script itself is always
+  whatever `main` serves at the moment.
+- **Why the test asserts curl's own status, not just nonzero.**
+  Measured on this machine (curl 8.7.1): with `-f`, a direct
+  localhost 404 exits 22 and writes no body — but `mktemp` has
+  already created the output file, so every ungated variant exits 0:
+  the pipe form reports the empty-reading shell's status, and an
+  ungated `sh "$tmp"` runs the empty file as a no-op script. Only
+  curl's own status proves the gate held. Live against the real URL
+  the documented block exits nonzero (56 on this machine — the
+  egress path's 404 shape; the property is "curl's own status", not
+  a specific code), installs nothing under the isolated HOME, and
+  the trap leaves the isolated TMPDIR empty.
+- **The test.** `TestReadmeCIInstallExampleFailsClosed` (in
+  `tools/release/install_test.go`, beside the script's own contract
+  suite) extracts the README's CI block — the first fenced `sh`
+  block carrying both `install.sh` and `--version`; the quickstart
+  block has no `--version`, so document order alone disambiguates —
+  so the tested text cannot drift from the documented one. It
+  statically refuses `| sh`/`| bash` inside the block, proves the
+  documented URL is present, rewrites only that URL onto a localhost
+  fixture that 404s the script path, and runs the exact block text
+  under `sh` with isolated `HOME`/`CURL_HOME`/`XDG_CONFIG_HOME` and
+  `KIND_OCP_INSTALL_BASE` pointed at the fixture (a regression that
+  executes the installer stays hermetic). Assertions: exit 22, the
+  failed fetch is the only request the fixture serves, and nothing
+  lands under the isolated `~/.local/bin`. Mutations, each restored
+  bit-exact: the pipe form fails the static refusal; deleting the
+  `&&` gate fails the status assertion with exit 0 (the empty
+  mktemp file executed as a no-op; a backslash-joined variant failed
+  the same assertion through curl's own `--version` flag exiting 0 —
+  every shape that stops gating on curl's success is caught).
+- **The review round's P2, fixed in passing.** The consumer-actions
+  caveat claimed the actions "install a released binary at
+  `kind_ocp_version`". They build the pinned tag from source —
+  create's install step runs
+  `GOBIN=… go install github.com/guzalv/kind-ocp/cmd/kind-ocp@<kind_ocp_version>`
+  (default `v0.1.1`) — so the caveat now says that, distinguishing
+  the actions from the release-asset installer the quickstart and
+  Release-binaries sections document.
+
+Suite at the fix: `go vet` clean, `go test -count=1 ./...` all 33
+packages ok, `go test -race -count=1 ./tools/release` ok,
+golangci-lint 0 issues. Residuals unchanged: the quickstart's
+interactive pipe is the trust-statemented pattern the requester
+kept, the quickstart URL 404s until this branch lands on `main`, and
+the released v0.2.0 binary still carries the old scc-admission
+default and old CLI framing — all ship with the next release.
+

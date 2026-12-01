@@ -58,12 +58,24 @@ through GitHub's `releases/latest` redirect, downloads that release's
 binary and `SHA256SUMS`, and installs only after the checksum verifies
 (to `~/.local/bin` by default, created non-group-writable if missing,
 with the PATH hint above when it is not on PATH; it never uses sudo
-and refuses unknown platforms). `--version <tag>` pins a release and
-`--bin-dir <dir>` overrides the destination, so CI can pin both:
+and refuses unknown platforms). `--version <tag>` pins the release
+the script installs — the binary and its `SHA256SUMS` — not the
+script itself: that is always whatever `main` serves at the moment.
+`--bin-dir <dir>` overrides the destination. In CI, do not pipe the
+fetch. A pipeline reports only the last process's status, so a
+failed download can exit 0 with nothing installed — and a binary
+already on the runner then runs instead of the pin. Fetch the script
+to a private file and run it only after curl succeeds:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | sh -s -- --version v0.2.0
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+curl -fsSL -o "$tmp" https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh \
+  && sh "$tmp" --version v0.2.0
 ```
+
+A failed fetch exits with curl's own status, the installer never
+runs, and the trap removes the file either way.
 
 Piping the script executes repository-controlled code — whatever
 `main` serves at that moment — and that code chooses both what to
@@ -393,9 +405,10 @@ create-side counterparts.
   above feeds create's outputs to delete and needs nothing else.
 - Keep `kind_ocp_version` and `go_version` aligned between create and
   delete (the defaults are).
-- The actions install a released binary at `kind_ocp_version` (default
-  `v0.1.1`), and a released binary carries its tag's defaults — which
-  can lag the checkout's (see the note under
+- The actions do not install a release asset: they build the
+  `kind_ocp_version` tag from source with `go install` (default
+  `v0.1.1`), and the built binary carries that tag's defaults —
+  which can lag the checkout's (see the note under
   [Defaults and pins](#defaults-and-pins)); the input pin, not the
   checkout, decides what runs.
 - N > 2 clusters needs larger runners; the standard runner's CPU and

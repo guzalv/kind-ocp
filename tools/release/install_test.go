@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +34,13 @@ import (
 // from localhost; the only knob they need is KIND_OCP_INSTALL_BASE,
 // the script's documented test hook.
 const installScript = "../../install.sh"
+
+// readmeFile and readmeScriptURL locate the README's install examples:
+// the quickstart's interactive pipe and the CI example beside it.
+const (
+	readmeFile      = "../../README.md"
+	readmeScriptURL = "https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh"
+)
 
 // fixtureAssets are the four published artifact names, in the
 // release's manifest order.
@@ -355,6 +364,98 @@ func TestInstallScriptStaticContract(t *testing.T) {
 	}
 	if strings.Contains(string(body), "sudo") {
 		t.Fatal("install.sh carries a privilege-escalation command")
+	}
+}
+
+// readmeShBlocks returns the contents of every fenced sh block in
+// the README, in document order.
+func readmeShBlocks(t *testing.T) []string {
+	t.Helper()
+	body, err := os.ReadFile(readmeFile)
+	if err != nil {
+		t.Fatalf("reading README.md: %v", err)
+	}
+	var blocks []string
+	var cur []string
+	inBlock := false
+	for _, line := range strings.Split(string(body), "\n") {
+		switch {
+		case strings.HasPrefix(line, "```sh"):
+			inBlock, cur = true, nil
+		case inBlock && strings.HasPrefix(line, "```"):
+			inBlock = false
+			blocks = append(blocks, strings.Join(cur, "\n")+"\n")
+		case inBlock:
+			cur = append(cur, line)
+		}
+	}
+	return blocks
+}
+
+// TestReadmeCIInstallExampleFailsClosed runs the README's pinned CI
+// install example against a fixture that refuses the script fetch —
+// the failure the round observed live: the script URL 404s until the
+// branch serving it lands on main. The example must fail closed. A
+// POSIX pipeline reports only the last process's status, so piping
+// the fetch can exit 0 with nothing installed, and a CI job then
+// runs a previously installed binary instead of the pin. The block
+// is extracted from the README so the test cannot drift from the
+// documented text, and its URL is rewritten onto the fixture only
+// after the test proves the documented URL is the one rewritten.
+// With -f, curl exits 22 on a 404 and writes no body, but mktemp has
+// already created the output file — so every regression that stops
+// gating the invocation on curl's success exits 0: the pipe form
+// reports the empty-reading shell's status, and an ungated sh runs
+// the empty file as a no-op script. Only curl's own 22 proves the
+// gate held.
+func TestReadmeCIInstallExampleFailsClosed(t *testing.T) {
+	f := newFixtureRelease()
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+
+	var block string
+	for _, b := range readmeShBlocks(t) {
+		if strings.Contains(b, "install.sh") && strings.Contains(b, "--version") {
+			block = b
+			break
+		}
+	}
+	if block == "" {
+		t.Fatal("README.md carries no sh block pinning a release through install.sh --version")
+	}
+	for _, pipe := range []string{"| sh", "| bash"} {
+		if strings.Contains(block, pipe) {
+			t.Fatalf("the CI install example pipes the fetch into a shell (%q); a failed fetch could then exit 0 with nothing installed", pipe)
+		}
+	}
+	if !strings.Contains(block, readmeScriptURL) {
+		t.Fatalf("the CI install example does not fetch %s; update the test constant to the documented URL", readmeScriptURL)
+	}
+	block = strings.ReplaceAll(block, readmeScriptURL, srv.URL+"/main/install.sh")
+
+	home := t.TempDir()
+	var out, errOut strings.Builder
+	cmd := exec.Command("sh", "-c", block)
+	// Same isolation as installRun, plus KIND_OCP_INSTALL_BASE so even
+	// a regression that executes the installer stays on the fixture.
+	cmd.Env = append(cmd.Environ(),
+		"HOME="+home,
+		"CURL_HOME="+home,
+		"XDG_CONFIG_HOME="+home,
+		"KIND_OCP_INSTALL_BASE="+srv.URL+"/releases",
+	)
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 22 {
+		t.Fatalf("the CI install example must fail with curl's own status (22) when the script fetch fails; got %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errOut.String())
+	}
+	if len(f.requests) != 1 || f.requests[0] != "/main/install.sh" {
+		t.Fatalf("the failed fetch must be the example's only request; served: %v", f.requests)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".local", "bin", "kind-ocp")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a failed fetch must install nothing; stat: %v", err)
 	}
 }
 
