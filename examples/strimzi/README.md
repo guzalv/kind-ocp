@@ -177,9 +177,10 @@ and credentials management are all outside it).
 
 ## Why `type: route` listeners are out of scope
 
-The Route API is absent from these clusters by design — no `Route`
-CRD is applied and no router exists to serve one — so Strimzi's
-`type: route` listeners cannot work here. The cross-cluster listener
+The Route API is applied on these clusters (the real CRD), but no
+router exists to serve one — nothing programs reachability behind a
+Route — so Strimzi's `type: route` listeners cannot work here. The
+cross-cluster listener
 is `nodeport` instead: the source's brokers advertise the cluster-1
 node's address on the shared kind network, which is exactly the
 reachability the replication proves. `type: ingress` and

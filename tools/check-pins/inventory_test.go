@@ -31,7 +31,7 @@ func fixtureInventory(t *testing.T) []entry {
 // entry fails here (AC-1.1, AC-1.4).
 func TestInventoryEntrySet(t *testing.T) {
 	want := []string{
-		"openshift/api CRDs (18 consumed manifests)",
+		"openshift/api CRDs (19 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
@@ -155,7 +155,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
 	wantState := map[string]state{
-		"openshift/api CRDs (18 consumed manifests)":       stateCurrent,
+		"openshift/api CRDs (19 consumed manifests)":       stateCurrent,
 		"kind node image and kind library":                 stateCurrent,
 		"OLM release and its configmap registry image":     stateDrifted,
 		"platform-objects managed content":                 stateCurrent,
@@ -185,7 +185,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		}
 	}
 	want := []string{
-		"openshift/api CRDs (18 consumed manifests)",
+		"openshift/api CRDs (19 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
@@ -206,8 +206,8 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 // lives in, not the package directory around it.
 func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 	cases := []struct{ entry, file string }{
-		{"openshift/api CRDs (18 consumed manifests)", "internal/layers/openshiftapicrds/pin_gen.go"},
-		{"openshift/api CRDs (18 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
+		{"openshift/api CRDs (19 consumed manifests)", "internal/layers/openshiftapicrds/pin_gen.go"},
+		{"openshift/api CRDs (19 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
 		{"OLM release and its configmap registry image", "internal/layers/olm/olm.go"},
 		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
 		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
@@ -248,13 +248,13 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 func TestInventoryAttributesCRDSourcesToItsFile(t *testing.T) {
 	var enforcing string
 	for _, e := range fixtureInventory(t) {
-		if e.name == "openshift/api CRDs (18 consumed manifests)" {
+		if e.name == "openshift/api CRDs (19 consumed manifests)" {
 			enforcing = e.enforcing
 			break
 		}
 	}
 	if enforcing == "" {
-		t.Fatal("no inventory entry named \"openshift/api CRDs (18 consumed manifests)\"")
+		t.Fatal("no inventory entry named \"openshift/api CRDs (19 consumed manifests)\"")
 	}
 	if !strings.Contains(enforcing, "openshiftapicrds.go (CRDSources)") {
 		t.Errorf("the enforcing line does not attribute CRDSources to openshiftapicrds.go: %q", enforcing)
@@ -331,9 +331,9 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 		}
 	}
 
-	assertContains("openshift/api CRDs (18 consumed manifests)",
+	assertContains("openshift/api CRDs (19 consumed manifests)",
 		openshiftapicrds.ModuleVersion+" (commit "+openshiftapicrds.ModuleCommit+")")
-	assertContains("openshift/api CRDs (18 consumed manifests)",
+	assertContains("openshift/api CRDs (19 consumed manifests)",
 		strconv.Itoa(len(openshiftapicrds.ModuleDigests))+" CRD manifest digests")
 	assertContains("kind node image and kind library", config.DefaultKindNodeImage)
 	assertContains("kind node image and kind library", "sigs.k8s.io/kind v0.33.0")

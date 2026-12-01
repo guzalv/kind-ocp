@@ -32,9 +32,9 @@ var ConfigOpenshiftObjects string
 var PlatformObjectsObjects string
 
 // PlatformObjectsSCCs is the platform-objects layer's
-// SecurityContextConstraints manifest: the real restricted-v2 and
-// privileged SCCs, verbatim from the pinned upstream commit;
-// tools/regenerate rewrites the whole file.
+// SecurityContextConstraints manifest: the standard SCC set the pinned
+// upstream commit ships (13 manifests, nonroot-v2 and restricted-v2
+// included), verbatim; tools/regenerate rewrites the whole file.
 //
 //go:embed platform-objects/sccs.yaml
 var PlatformObjectsSCCs string

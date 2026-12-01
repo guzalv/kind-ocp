@@ -22,7 +22,7 @@ clusters; it deploys nothing.
 | kind provisioning | **kind as a library** (`sigs.k8s.io/kind` v0.33.0, pinned in go.mod) behind `provider.Provisioner` | no kind binary on the host; version pinned by go.mod; programmatic kubeconfig export into the state dir (no `~/.kube/config` pollution); programmatic node access for cross-cluster checks. Risk (less stable library API) is contained by the thin wrapper and the version pin. |
 | k8s access | `k8s.io/client-go` typed clientset (nodes, deployments) + dynamic client with server-side apply for arbitrary manifests | layers apply CRDs and schema-less CRs; SSA is also a ported gotcha (OLM CRDs exceed the client-side annotation limit) |
 | SCC-UID webhook | **Go implementation**; image built at `create` time via digest-pinned multi-stage `docker build` (golang builder → `FROM scratch`), loaded into each cluster the same way `kind load` does | patch logic is plain Go and unit-testable; no python runtime in the cluster; no third-party webhook image at all, which closes the PoC's floating `python:3.12-slim` gap more strongly than digest-pinning a foreign image. The builder image is the pinned external input. Trade-off recorded in the layer docs. |
-| openshift/api CRD sourcing | **Pinned runtime fetch over HTTPS**: the module's version/commit is embedded at build time from go.mod (a generated pin file — no committed CRD copies), and `create` fetches the 18 CRDs from that exact commit into a per-state-root cache with Go's net/http | The design requires only Docker at runtime (no Go toolchain, no module cache on the host), and go.mod stays the single source of truth with no committed copies. Reading the module cache at runtime would tie the binary to a Go checkout; the pinned fetch keeps `go install` usable. Cluster creation already requires network (node-image pulls), so this adds no new environmental dependency. |
+| openshift/api CRD sourcing | **Pinned runtime fetch over HTTPS**: the module's version/commit is embedded at build time from go.mod (a generated pin file — no committed CRD copies), and `create` fetches the 19 CRDs from that exact commit into a per-state-root cache with Go's net/http | The design requires only Docker at runtime (no Go toolchain, no module cache on the host), and go.mod stays the single source of truth with no committed copies. Reading the module cache at runtime would tie the binary to a Go checkout; the pinned fetch keeps `go install` usable. Cluster creation already requires network (node-image pulls), so this adds no new environmental dependency. |
 | Regeneration tool | ported to Go (`tools/regenerate`), fetches SHA-pinned upstream files over HTTPS, splices between `BEGIN/END UPSTREAM` markers | repo stays single-language; no python/PyYAML dependency |
 | Module path | `github.com/guzalv/kind-ocp` | final |
 | License | Apache-2.0 | org standard |
@@ -1048,7 +1048,7 @@ Contract decisions:
   (stable-4.X channel) for the newest stable payload, resolving the
   payload's openshift/api component commit for exact provenance —
   never `release-4.X` branch heads, which are not stable releases —
-  reporting drift in the 18 consumed CRDs, not unrelated commits;
+  reporting drift in the 19 consumed CRDs, not unrelated commits;
   kind node image from the compatible kubernetes-sigs/kind release
   notes (never Docker Hub's newest tag), tracking the kind library
   alongside; OLM releases with the configmap registry image tracked
@@ -1108,7 +1108,7 @@ Contract decisions:
     fakes. openshift/api via the Cincinnati stable-4.X graph: resolve
     the newest stable payload's openshift/api component commit (never
     `release-4.X` branch heads, never candidate/fast channels); on a
-    commit difference, compare the 18 consumed CRD manifests' content
+    commit difference, compare the 19 consumed CRD manifests' content
     and report which changed — bare commit movement is noise.
     platform-objects by managed-content comparison against both pinned
     operator commits: committed asset bytes vs the pinned commits'
@@ -1203,7 +1203,7 @@ Per-source choices, as built (one report entry each):
   newest stable payload; the payload's image-references resolve its
   openshift/api component commit for exact provenance — never
   `release-4.X` branch heads, which are not stable releases, and
-  never candidate or fast channels. On a commit difference the 18
+  never candidate or fast channels. On a commit difference the 19
   consumed CRD manifests' content is compared, and only a manifest
   whose bytes differ is drift — bare commit movement is noise.
 - **kind node image and library** — the compatible
@@ -1451,7 +1451,7 @@ Decisions beyond the sources:
     assembles the whole ordered set, so the writer, the weekly check,
     and the layer's fixture tests share one reading. Create semantics
     unchanged. The regenerated asset and fixtures are committed.
-  - [ ] 2. **Route CRD.** `routes.route.openshift.io` joins the
+  - [x] 2. **Route CRD.** `routes.route.openshift.io` joins the
     openshift-api-crds layer's `CRDSources` (the manifest exists in
     the pinned openshift/api module at
     `route/v1/zz_generated.crd-manifests/routes.crd.yaml`); the pin
@@ -1472,6 +1472,13 @@ Decisions beyond the sources:
     subresource, host taken from `spec.host` when set and otherwise
     `<name>-<namespace>.<domain>` with the domain read from the
     `IngressController default` the platform-objects layer applies.
+    That domain read is this layer's dependency alone — the CRD layer
+    stays CRD-only — so a custom profile running route-shim without
+    platform-objects gets a defined refusal, not an invented domain:
+    a Route with no `spec.host` and no `IngressController default`
+    to read is admitted with the Admitted condition False, the reason
+    naming the missing domain source (the same refusal shape as the
+    no-selector one), and that path is unit-tested.
     Apply and Verify end in a live self-test probe (a throwaway
     Route over a serving pod; a client pod fetches the workload's
     response through the NodePort; everything cleaned up), and the
@@ -1502,8 +1509,9 @@ Decisions beyond the sources:
     monitoring bundle and its images, the route-shim and monitoring
     builder images), the entry-set tests updated; README pins-table
     rows and the "where real OpenShift remains necessary" lines (root
-    and Strimzi — its "Route API is absent" claim becomes false the
-    moment increment 3 lands, fixed with it); docs/maintenance.md
+    and Strimzi — their Route-API-absent claims were reworded to the
+    CRD-applied/no-router truth when increment 2 landed; increment 3
+    reworks them for the shim's NodePort reachability); docs/maintenance.md
     bump procedures; §5.2's create-cost budget re-measured with the
     new layers; the roadmap checkbox once every increment above has
     landed.
@@ -3302,3 +3310,73 @@ Per-increment sections land below as the increments land.
   (~100 ms for 13 creates and status writes); §5.2's re-measure
   stays with increment 5, where the layers that actually cost
   (two image builds, an OLM install) land.
+
+### The Route CRD (increment 2)
+
+- `routes.route.openshift.io` is the 19th row of the
+  openshift-api-crds layer's `CRDSources` — the route group last,
+  after config, operator, and security, matching the table's
+  group-ordered comment. The pinned openshift/api module carries the
+  real manifest at
+  `route/v1/zz_generated.crd-manifests/routes.crd.yaml`, so the
+  existing machinery covers it with no new sourcing code: the
+  regenerated pin file records its digest, the per-commit cache
+  stages it, the Established wait polls it, Verify's real-schema
+  check reads it, and the weekly Cincinnati comparison fetches it
+  with the rest. The size bound is unchanged (196809 bytes — the
+  Route manifest is 39673, well under the largest).
+- The layer stays CRD-only. It reads nothing from platform-objects
+  and creates no objects; the IngressController-domain dependency
+  the route-shim layer (increment 3) has lives in that layer alone,
+  so a custom profile running openshift-api-crds without
+  platform-objects keeps working. The increment-3 checklist now
+  defines the no-domain case (a Route with no `spec.host` and no
+  `IngressController default` to read: Admitted=False naming the
+  missing domain source — the shim never invents a domain).
+- The Route CRD supersedes no placeholder — config-openshift serves
+  no Route API — so it installs fresh over nothing. The
+  downgrade-realness regression keeps covering the config group's
+  CRDs; the Route entry's realness rides the same per-version schema
+  check (TestCRDSourcesAgainstModule runs realCRDSchema over the
+  module's Route manifest).
+- Every "18 CRDs" reference in code, comments, and docs is now 19:
+  the layer's doc comments, the cache's, the pin tool's, check-pins'
+  inventory entry name ("openshift/api CRDs (19 consumed
+  manifests)") and its test fixtures, the integration test's
+  independent name list, README (network endpoints, layer table,
+  pins table), and this plan. README's "no Route API is applied"
+  limitation claim became false the moment this landed, so it is
+  rewritten to the true claim (the API is applied, no router serves
+  it — reachability is increment 3's); the Strimzi example's
+  equivalent claim got the same rewording — increment 3 reworks both
+  again for the shim's NodePort reachability, per increment 5.
+- The integration test grew one live use beyond the table: a
+  passthrough Route of the shape a deploying consumer's OpenShift
+  mode creates round-trips through the served schema (spec.host
+  preserved, `status.ingress` empty — nothing serves Routes yet),
+  then is deleted. The route-shim layer's self-test probe (a Route
+  reached through its NodePort) is the increment-3 proof.
+- Folded in from the increment-1 gates: `AssembleSCCsAsset`'s two
+  drift refusals (a missing set member, a manifest outside the set)
+  now have direct subtests naming the culprit; the SCC membership
+  assertion in the layer's asset tests is anchored independently of
+  `UpstreamSCCNames` (the recorded `scc-*.yaml` fixture inventory on
+  disk — a name dropped from the list and regenerated leaves a
+  stale fixture behind, which now fails the test); the stale
+  two-SCC embed comment on `assets.PlatformObjectsSCCs` names the
+  13-manifest set it actually embeds.
+- Verified live (2026-12-01, Docker Desktop 28.1.1): `go generate`
+  rewrote the pin file (19 digests, largest manifest 196809 bytes)
+  with the Route digest matching an independent hash of the module's
+  manifest bytes; the hermetic suite passes (`go test ./...`,
+  golangci-lint 0 issues); the Docker-gated integration test
+  `TestCreateWithOpenshiftAPICRDsLayer` passed (44.5 s) — the cold
+  run fetches and applies `crds=19` from the pinned commit, the
+  reconcile run serves them `fromCache=true`, the smoke Route
+  round-trips, and the downgrade regression still FAILs Verify and
+  recovers; `go run ./tools/check-pins` exits 0 with the
+  openshift/api entry reporting "19 CRD manifest digests, verified
+  at fetch" over a live 19-manifest comparison (its drift verdict —
+  5 changed manifests at the newest stable payload's commit — is
+  the same signal the 18-manifest comparison already reported, with
+  the Route manifest among the unchanged).

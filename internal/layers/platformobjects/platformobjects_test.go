@@ -100,6 +100,31 @@ func TestLoadAssets(t *testing.T) {
 		if !slices.Equal(refs(sccs), wantSCCRefs) {
 			t.Errorf("SCC refs = %v, want %v", refs(sccs), wantSCCRefs)
 		}
+		// An independent membership anchor: the recorded upstream
+		// fixtures on disk, not the shared name list. Dropping a name
+		// from UpstreamSCCNames and regenerating shrinks the asset and
+		// wantSCCRefs above together; the stale scc-*.yaml fixture the
+		// omission leaves behind (tools/regenerate never deletes one)
+		// fails here.
+		entries, err := os.ReadDir(filepath.Join("..", "..", "..", "tools", "regenerate", "testdata"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fixtureNames []string
+		for _, e := range entries {
+			if name, ok := strings.CutPrefix(e.Name(), "scc-"); ok && strings.HasSuffix(name, ".yaml") {
+				fixtureNames = append(fixtureNames, strings.TrimSuffix(name, ".yaml"))
+			}
+		}
+		assetNames := make([]string, 0, len(sccs))
+		for _, scc := range sccs {
+			assetNames = append(assetNames, scc.GetName())
+		}
+		slices.Sort(fixtureNames)
+		slices.Sort(assetNames)
+		if !slices.Equal(assetNames, fixtureNames) {
+			t.Errorf("the SCC asset carries %v, but the recorded fixture inventory is %v — one side drifted", assetNames, fixtureNames)
+		}
 		for _, scc := range sccs {
 			if scc.GetAPIVersion() != "security.openshift.io/v1" {
 				t.Errorf("SCC %s apiVersion = %q, want security.openshift.io/v1", scc.GetName(), scc.GetAPIVersion())

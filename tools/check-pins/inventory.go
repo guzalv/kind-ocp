@@ -118,7 +118,7 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 
 	return []entry{
 		{
-			name: "openshift/api CRDs (18 consumed manifests)",
+			name: "openshift/api CRDs (19 consumed manifests)",
 			pins: []string{
 				fmt.Sprintf("module github.com/openshift/api %s (commit %s)", openshiftapicrds.ModuleVersion, openshiftapicrds.ModuleCommit),
 				fmt.Sprintf("%d CRD manifest digests, verified at fetch", len(openshiftapicrds.ModuleDigests)),
