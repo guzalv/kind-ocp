@@ -3486,14 +3486,17 @@ Per-increment sections land below as the increments land.
   gate: one run's objects live at most its budget plus the GC wait,
   so only older labeled objects are swept, and a concurrent run's
   fresh objects are never touched; a missing creation timestamp is
-  never stale), and a cleanup that lacks a create-returned UID
-  (a failed or conflicting create) deletes by name only after a
-  read proves the object carries its own run's token — anything
-  else under the probe's names is foreign and is left entirely
-  alone, deletion and wait both, so a crashed probe can neither
-  wedge the next one nor leak an exposure, and two overlapping
-  probes (Verify against a running Apply, say) cannot delete each
-  other's objects. Verify also reads
+  never stale), and a cleanup deletes an object only under the UID
+  its create returned, as the delete's precondition — a create
+  that failed (an AlreadyExists names a name collision) or was
+  never attempted leaves the name entirely alone, deletion and
+  wait both, however it is labeled: the token derives the object
+  names as well as the labels, so a read of the label cannot tell
+  another run under the same token from this one. A crashed probe
+  can therefore neither wedge the next one nor leak an exposure,
+  and two overlapping probes (Verify against a running Apply,
+  say) cannot delete each other's objects even on a token
+  collision. Verify also reads
   the stored RBAC back and fails on drift from the rendered shape
   (the scc-admission registration precedent: server-side apply
   preserves a foreign manager's fields, and a broadened Role is a
@@ -3677,3 +3680,75 @@ Per-increment sections land below as the increments land.
   refusal in the table), `TestRouteShimWithoutPlatformObjects` PASS
   (61.4 s), and `TestCreateDefaultCountFullProfileAndVerify` PASS
   (151.9 s) with all seven layers on both clusters.
+- Re-review round 2026-12-01 (one P1, one simplicity finding, one
+  P2, all fixed):
+
+  1. *The token proved the wrong thing.* The same 32-bit token
+     supplied the probe's object names and its ownership proof, so
+     two runs that minted the same token were indistinguishable to
+     the cleanup: the second run's serving-pod create failed with
+     AlreadyExists, and its cleanup then read the first run's
+     label, matched its own token, and deleted the first run's
+     objects — including names the second run had never attempted
+     to create. The UID precondition protected against replacement,
+     not mistaken ownership. Fix: the create-returned UID is the
+     cleanup's whole authority. An object is deleted only under
+     the UID its own create returned (the delete preconditioned on
+     it, the removal confirmed by read); a create that failed or
+     was never attempted leaves the name entirely alone, however
+     it is labeled — the crashed-run leftovers those names may
+     hold are the next run's age-gated sweep's business,
+     unchanged. The token now only names and labels. The fake
+     apiserver honors the apiserver's UID precondition on deletes,
+     so the preserved mechanism is pinned at the fake level too.
+     Regressions, each proven to bite by mutation (the pre-fix
+     token proof restored in a scratch copy): the same-token
+     collision end to end — a planted concurrent run under the
+     probe's pinned token survives the failed probe, no delete
+     issued — and the cleanup's three cases: no create-returned UID
+     deletes nothing and attempts nothing, create-returned UIDs
+     delete, and a create-returned UID the stored object no longer
+     carries is rejected by the precondition (with the
+     precondition removed from deletePod, the replaced object is
+     silently deleted and the cleanup reports success — the exact
+     hole the mechanism closes).
+  2. *Simplicity gate: one delete path, one cancellation detach.*
+     `resolveUID`/`deleteIfOurs` needed their own set of
+     resource-specific GET closures although the delete helpers
+     already carried the same GETs; the create-returned-UID rule
+     removes the read-based ownership proof entirely, and with it
+     both layers — the cleanup is now four guarded,
+     UID-preconditioned deletes plus the owned-Service wait.
+     `deleteNamed` no longer detaches from its parent's
+     cancellation: the sweep's deletes run under the probe's own
+     deadline and stop with its cancellation (previously a sweep
+     delete outlived both the probe's deadline and the cleanup's
+     enclosing one, contradicting the age gate's lifetime bound),
+     while the cleanup path still detaches — once, at its entry.
+     Regression, proven to bite by mutation (`WithoutCancel`
+     restored in `deleteNamed`): a sweep cancelled mid-delete
+     aborts the in-flight delete and names it — the mutated sweep
+     finishes the delete and dies on the next list instead, which
+     the test distinguishes by requiring the failure to be the
+     delete's, not the list's.
+  3. *P2: the drift recovery named the wrong object.* The message
+     named both RBAC pairs but the sample delete command always
+     selected the watched pair's name — for drift on the domain
+     pair it was a command for the wrong object. The command now
+     carries a placeholder for the drifted object's name, as the
+     failing lines name it. Regression: the drift test asserts the
+     message never embeds one pair's name in the command (it fails
+     against the old text).
+
+  Verified live (2026-12-01, Docker Desktop 28.1.1, the daemon
+  idle — the prior verify round's note about concurrent sessions
+  checked first): the hermetic suite fresh (`-count=1`) passes,
+  golangci-lint reports 0 issues, `go vet` is clean including the
+  integration tag, and check-pins exits 0.
+  `TestCreateWithRouteShimLayer` PASS (68.2 s),
+  `TestRouteShimWithoutPlatformObjects` PASS (60.8 s), and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (141.3 s) with
+  all seven layers on both clusters. The controller image's
+  content hash is unchanged (`sha256-7b5094361ab8214c`): the round
+  touches the host-side probe and an error message, not the
+  controller source.

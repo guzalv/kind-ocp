@@ -168,10 +168,10 @@ func (l Layer) converge(ctx context.Context, env layers.Env, client *kube.Client
 		return fmt.Errorf(
 			"the route-shim controller's stored RBAC on cluster %s is not the shape the layer applies: %s — "+
 				"server-side apply preserves the fields another field manager owns, and the layer never removes fields it does not own; "+
-				"to recover, remove the foreign fields or delete the drifted Roles and RoleBindings (named %s or %s, in the namespaces the drift lines name) through this cluster's kubeconfig — kubectl --kubeconfig %s delete role,rolebinding %s -n <that namespace> — "+
+				"to recover, remove the foreign fields or delete the drifted Roles and RoleBindings (named %s or %s, in the namespaces the drift lines name) through this cluster's kubeconfig — kubectl --kubeconfig %s delete role,rolebinding <the drifted object's name> -n <its namespace> — "+
 				"never through the ambient KUBECONFIG, which can point at another cluster under the same prefix and would delete the wrong objects — "+
 				"then re-run create, which re-creates them in the layer's shape",
-			env.ClusterName, strings.Join(drift, "; "), controllerName, domainRoleName, shell.Quote(env.KubeconfigPath), controllerName)
+			env.ClusterName, strings.Join(drift, "; "), controllerName, domainRoleName, shell.Quote(env.KubeconfigPath))
 	}
 	for _, ns := range s.WatchedNamespaces {
 		if err := runSelfTestProbe(ctx, client, ref, ns, probeBudget); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -56,6 +57,10 @@ type fakeAPIServer struct {
 	// behavior the drift regression needs (a foreign field manager's
 	// rule survives the layer's apply).
 	foreignRBACRule []any
+	// holdDeletes, when non-nil, parks every DELETE request on this
+	// channel until it closes — the hook that lets the cancellation
+	// regression cancel a sweep mid-delete, deterministically.
+	holdDeletes chan struct{}
 }
 
 func newFakeAPIServer(t *testing.T) *fakeAPIServer {
@@ -241,11 +246,28 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		}
 		a.write(w, rawJSON(synthesized))
 	case http.MethodDelete:
+		if a.holdDeletes != nil {
+			<-a.holdDeletes
+		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		stored, ok := a.store[key]
 		if !ok {
 			a.notFound(w, key)
+			return
+		}
+		// The apiserver's UID precondition: a delete naming a UID the
+		// stored object does not carry is rejected, never applied —
+		// the mechanism that keeps a replaced object safe.
+		var opts metav1.DeleteOptions
+		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil && err != io.EOF {
+			http.Error(w, fmt.Sprintf("decoding delete options: %v", err), http.StatusBadRequest)
+			return
+		}
+		if opts.Preconditions != nil && opts.Preconditions.UID != nil && *opts.Preconditions.UID != stored.GetUID() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","code":409,"message":"the UID precondition does not match the stored object"}`)
 			return
 		}
 		delete(a.store, key)
@@ -436,6 +458,19 @@ func (a *fakeAPIServer) countKind(kind string) int {
 		}
 	}
 	return n
+}
+
+// deleteRequests returns every DELETE recorded so far.
+func (a *fakeAPIServer) deleteRequests() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var dels []string
+	for _, c := range a.calls {
+		if strings.HasPrefix(c, "DELETE ") {
+			dels = append(dels, c)
+		}
+	}
+	return dels
 }
 
 // writeKubeconfig writes a kubeconfig pointing at serverURL, the same
@@ -632,6 +667,12 @@ func TestConvergeFailsOnRBACDrift(t *testing.T) {
 			t.Errorf("error = %v, want it to name %q", err, want)
 		}
 	}
+	// The recovery command must not select one pair's name: the drift
+	// lines name either pair, and a command for the wrong one deletes
+	// the wrong objects.
+	if strings.Contains(err.Error(), "delete role,rolebinding "+controllerName) {
+		t.Errorf("error = %v, the recovery command hardcodes the watched pair's name instead of the drifted object the lines name", err)
+	}
 }
 
 // A watched namespace that is the domain-read namespace itself is a
@@ -810,11 +851,14 @@ func TestConvergeSweepsStaleProbeLeftovers(t *testing.T) {
 	}
 }
 
-// The cleanup deletes by name only what a read proves to be this
-// run's. A foreign object under one of the probe's names — what a
-// create that returned AlreadyExists was racing — survives a failed
-// run untouched; the same names carrying this run's token are removed.
-func TestCleanupOnlyDeletesWhatItCanProveItOwns(t *testing.T) {
+// The cleanup's only authority is the UID each create returned. Under
+// no create-returned UID — the collision case: the names are held by
+// objects carrying this run's own token — nothing is deleted and no
+// delete is even attempted; under the create-returned UIDs the objects
+// go; and a create-returned UID that no longer matches the stored
+// object (the name was reused after the create) is rejected by the
+// apiserver's precondition, never applied.
+func TestCleanupDeletesOnlyUnderItsCreatesUIDs(t *testing.T) {
 	api := newFakeAPIServer(t)
 	kubeconfig := writeKubeconfig(t, api.server.URL)
 	client, err := kube.NewClient(kubeconfig)
@@ -859,27 +903,44 @@ func TestCleanupOnlyDeletesWhatItCanProveItOwns(t *testing.T) {
 		}})
 	}
 
-	// Foreign objects under every one of the probe's names: no probe
-	// token, someone else's.
-	plant(map[string]string{"app": "foreign"})
-	if err := cleanupProbe(context.Background(), client, defaultWatchedNamespace, name, clientName, token, probeUIDs{}); err != nil {
-		t.Fatalf("cleanup against foreign objects: %v", err)
+	// The names carry this run's own token, but no create of this run
+	// returned a UID: nothing is deleted, nothing even attempted.
+	plant(map[string]string{probeLabelKey: token})
+	if err := cleanupProbe(context.Background(), client, defaultWatchedNamespace, name, clientName, probeUIDs{}); err != nil {
+		t.Fatalf("cleanup holding no create-returned UIDs: %v", err)
 	}
 	for _, path := range paths {
 		if api.stored(path) == nil {
-			t.Errorf("the foreign object at %s was deleted by a cleanup that could not prove it owned it", path)
+			t.Errorf("the object at %s was deleted by a cleanup holding no create-returned UID for it", path)
 		}
 	}
+	if dels := api.deleteRequests(); len(dels) != 0 {
+		t.Errorf("a cleanup holding no create-returned UIDs issued deletes: %v", dels)
+	}
 
-	// The same names carrying this run's token: removed.
+	// Under the create-returned UIDs, the same objects go.
 	plant(map[string]string{probeLabelKey: token})
-	if err := cleanupProbe(context.Background(), client, defaultWatchedNamespace, name, clientName, token, probeUIDs{}); err != nil {
-		t.Fatalf("cleanup against this run's objects: %v", err)
+	if err := cleanupProbe(context.Background(), client, defaultWatchedNamespace, name, clientName, probeUIDs{
+		serving: "pod-uid", client: "client-uid", service: "service-uid", route: "route-uid",
+	}); err != nil {
+		t.Fatalf("cleanup under the create-returned UIDs: %v", err)
 	}
 	for _, path := range paths {
 		if api.stored(path) != nil {
-			t.Errorf("the object at %s carries this run's token and should have been removed", path)
+			t.Errorf("the object at %s carried this run's create-returned UID and should have been removed", path)
 		}
+	}
+
+	// A create-returned UID the stored object no longer carries: the
+	// apiserver rejects the delete, and the object — whatever replaced
+	// this run's — survives it.
+	plant(map[string]string{probeLabelKey: token})
+	err = cleanupProbe(context.Background(), client, defaultWatchedNamespace, name, clientName, probeUIDs{serving: "the-create-returned-uid"})
+	if err == nil || !strings.Contains(err.Error(), "cleaning up the probe object") || !strings.Contains(err.Error(), "precondition") {
+		t.Fatalf("cleanup against a replaced object = %v, want the preconditioned delete to fail naming it", err)
+	}
+	if api.stored(paths[0]) == nil {
+		t.Error("the object that replaced this run's was deleted despite the UID precondition")
 	}
 }
 
@@ -910,5 +971,90 @@ func TestProbeLeavesAForeignObjectUnderItsNamesAlone(t *testing.T) {
 	}
 	if api.stored("/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+foreignName) == nil {
 		t.Error("the foreign object under the probe's name was deleted by a failed probe run")
+	}
+	if dels := api.deleteRequests(); len(dels) != 0 {
+		t.Errorf("the failed probe issued deletes: %v", dels)
+	}
+}
+
+// The reviewer's collision, not a foreign label: two runs mint the
+// same token, so the second run's names and labels are the first
+// run's exactly. The second run's serving-pod create fails the way an
+// AlreadyExists fails, and its cleanup must leave every object alone —
+// including the names it never attempted to create — because the
+// token cannot tell the two runs apart. The first run's objects carry
+// fresh timestamps, so the age-gated sweep leaves them too.
+func TestProbeLeavesAnotherRunAtTheSameTokenAlone(t *testing.T) {
+	api := newFakeAPIServer(t)
+	old := newProbeToken
+	newProbeToken = func() string { return "fixedtok" }
+	t.Cleanup(func() { newProbeToken = old })
+
+	plantProbeRun(t, api, "fixedtok", time.Now())
+	kubeconfig := writeKubeconfig(t, api.server.URL)
+	client, err := kube.NewClient(kubeconfig)
+	if err != nil {
+		t.Fatalf("building client: %v", err)
+	}
+
+	err = runSelfTestProbe(context.Background(), client, "localhost/kind-ocp/route-shim:sha256-test", defaultWatchedNamespace, 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "creating the probe's serving pod") {
+		t.Fatalf("probe error = %v, want the conflicting serving-pod create named", err)
+	}
+	pod, service, route := probeRunObjects(t, api, "fixedtok")
+	if !pod || !service || !route {
+		t.Errorf("the same-token run's objects were deleted by a probe that never created them: pod=%v service=%v route=%v, want all left alone", pod, service, route)
+	}
+	if dels := api.deleteRequests(); len(dels) != 0 {
+		t.Errorf("the failed probe issued deletes: %v", dels)
+	}
+}
+
+// The sweep runs under the probe's own deadline and stops with its
+// cancellation: a delete in flight when the probe is cancelled is
+// aborted, the sweep returns naming the cancellation, and the objects
+// it had not reached survive — the next run's age-gated sweep still
+// removes them there.
+func TestTheStaleSweepStopsWhenCancelled(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.holdDeletes = make(chan struct{})
+	plantProbeRun(t, api, "crashed", time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
+	kubeconfig := writeKubeconfig(t, api.server.URL)
+	client, err := kube.NewClient(kubeconfig)
+	if err != nil {
+		t.Fatalf("building client: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- cleanProbeLeftovers(ctx, client, defaultWatchedNamespace, 10*time.Second) }()
+
+	// The sweep's first delete parks in the fake apiserver; cancel the
+	// probe while that delete is in flight, then let it go.
+	sawDelete := func() bool { return len(api.deleteRequests()) > 0 }
+	deadline := time.Now().Add(5 * time.Second)
+	for !sawDelete() {
+		if time.Now().After(deadline) {
+			t.Fatal("the sweep never issued its first delete")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	cancel()
+	close(api.holdDeletes)
+
+	select {
+	case err := <-errCh:
+		// The in-flight delete must be the thing that stopped: a sweep
+		// that finished its delete and died on the next list also
+		// names a cancellation, but only after a delete outlived the
+		// probe's deadline.
+		if err == nil || !strings.Contains(err.Error(), "context canceled") || !strings.Contains(err.Error(), "cleaning up the probe object") {
+			t.Fatalf("sweep error = %v, want the in-flight delete aborted and named", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sweep did not return after its cancellation")
+	}
+	_, service, route := probeRunObjects(t, api, "crashed")
+	if !service || !route {
+		t.Errorf("the cancelled sweep kept going: service=%v route=%v, want the sweep stopped before them", service, route)
 	}
 }
