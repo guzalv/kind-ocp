@@ -38,11 +38,12 @@ Steps for the authorized session (the only one that may edit
    cannot race its listing past the first run's create, and
    `--verify-tag` refuses a tag missing on the remote. The tag must
    also still name the commit the run built when the draft is
-   created: the job resolves the tag on the remote — an annotated
-   tag's ref names the tag object, so the commit it marks is one
-   lookup further — and refuses unless it is the event commit the
-   checkouts verified and built. Release tags must never be moved;
-   fix forward with a new tag.
+   created: the job asks the remote for the tag's exact ref pair
+   through one authenticated `git ls-remote` — the peeled `^{}`
+   ref is the commit an annotated tag marks, and a lightweight
+   tag's own ref is its commit — and refuses unless that is the
+   event commit the checkouts verified and built. Release tags
+   must never be moved; fix forward with a new tag.
 
 4. Validate the draft on the remote before publishing:
 
@@ -61,10 +62,16 @@ Steps for the authorized session (the only one that may edit
      workflow's own darwin smoke is `--help` only).
    - Confirm the tag still names the build commit: the draft's notes
      record the commit the run built, and it must be what the tag on
-     the remote names — `git ls-remote origin "refs/tags/<tag>^{}"`
-     prints it, or the tag's page on the repository does. If the tag
-     names another commit, do not publish: delete the draft and fix
-     forward with a new tag. Never move a release tag.
+     the remote names — `git ls-remote origin "refs/tags/<tag>"
+     "refs/tags/<tag>^{}"` prints the tag's refs: a lightweight tag
+     (what `git tag` creates) prints one line, its ref naming the
+     commit, while an annotated tag prints two, its ref naming the
+     tag object and the peeled `^{}` ref naming the commit — take
+     the peeled line's sha when both appear, otherwise the single
+     line's — or read the commit off the tag's page on the
+     repository. If the tag names another commit, do not publish:
+     delete the draft and fix forward with a new tag. Never move a
+     release tag.
    - Check the draft's release notes and the artifact list on the
      release page: exactly the five files, no more.
 

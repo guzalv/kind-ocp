@@ -12,7 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// The shas the stub gh reports: the event commit the harness pins as
+// The shas the stubs report: the event commit the harness pins as
 // GITHUB_SHA (what the run built), the commit a moved tag is
 // re-pointed to, and the tag object an annotated tag's ref names.
 const (
@@ -23,7 +23,8 @@ const (
 
 // TestReleaseAttachStep executes the release job's attach step — the
 // step that authenticates gh with the ephemeral job token — against a
-// stub gh, proving the draft discipline as behavior, not text:
+// stub gh and a stub git, proving the draft discipline as behavior,
+// not text:
 //
 //   - a release that already exists for the tag, published or draft
 //     (a tag can carry both), is refused, and no write command is
@@ -38,30 +39,39 @@ const (
 //   - a listing that matches the tag exactly — including a tag
 //     containing a double quote, matched literally — is refused,
 //     while near-miss names and an empty list are a missing release;
-//   - before the create, the tag is resolved on the remote and must
-//     still name the event commit the run built: a moved tag, a
-//     failed or missing lookup, a tag pointing at no commit, and an
-//     annotated tag that marks no commit are all refused with
-//     nothing created. A lightweight tag's ref names the commit
-//     directly; an annotated tag's ref names the tag object, and the
-//     commit it marks is one lookup further — both resolve to the
-//     built commit and proceed;
+//   - before the create, the tag is resolved on the remote through
+//     one git ls-remote for the tag's exact ref pair — the direct
+//     ref and the peeled ref (^{}, the commit an annotated tag
+//     marks; a lightweight tag has no peeled ref and its direct ref
+//     names the commit) — and must still name the event commit the
+//     run built: a moved tag (lightweight, or annotated through its
+//     peel), a failed or missing lookup, and a lookup that matched
+//     no exact ref are all refused with nothing created, while a
+//     lightweight and an annotated tag naming the built commit both
+//     proceed. The resolution must ask for the tag's own name: "#"
+//     is legal in a tag name (check-ref-format allows it), and the
+//     stub answers the #-tag's own patterns with another commit but
+//     its prefix tag's patterns with the built one — a step that
+//     stripped or re-interpreted the name (a REST path would read
+//     the "#" as a URL fragment, resolving the prefix tag instead)
+//     would accept the wrong sha and create;
 //   - a missing release becomes exactly one gh release create call
 //     carrying --draft, --verify-tag, the five release files, and
 //     the built commit in its notes;
 //   - a create failure fails the step with gh's own error passing
 //     through.
 //
-// The stub never touches the network; the step script is the real
-// one parsed out of the real workflow file, and the tag matching the
-// script performs is the script's own — the stub only supplies data:
-// the listing shape gh api --paginate --jq '.[].tag_name' prints
-// (one raw tag_name per line), and the "type sha" lines the tag-ref
-// and tag-object lookups resolve to (verified read-only against gh
-// 2.102.1: cli/cli's v2.60.0 is a lightweight tag naming its commit;
-// git/git's v2.45.0 is annotated, its ref naming the tag object and
-// the tag-object lookup resolving the commit git ls-remote ^{}
-// prints).
+// The stubs never touch the network; the step script is the real
+// one parsed out of the real workflow file, and the tag matching
+// the script performs is the script's own — the stubs only supply
+// data: the listing shape gh api --paginate --jq '.[].tag_name'
+// prints (one raw tag_name per line), and the "<sha>\t<ref>" lines
+// git ls-remote prints (verified read-only: cli/cli's v2.60.0 is a
+// lightweight tag whose single ref names its commit; git/git's
+// v2.45.0 is annotated, its direct ref naming the tag object and
+// its peeled ref the commit; a #-tag pattern matches nothing on
+// cli/cli and ls-remote exits 2 — while the same name through gh
+// api's REST path resolves the prefix tag's ref).
 func TestReleaseAttachStep(t *testing.T) {
 	_, body := resolveWorkflow(t)
 	var wf workflowShape
@@ -102,7 +112,7 @@ func TestReleaseAttachStep(t *testing.T) {
 			list:     "match",
 			wantFail: true,
 			wantErr:  "already exists",
-			calls:    1, // the listing only — no tag lookup, no create
+			calls:    1, // the listing only — no tag resolution, no create
 		},
 		{
 			// The regression shape: a listing larger than the pipe
@@ -136,87 +146,98 @@ func TestReleaseAttachStep(t *testing.T) {
 		{
 			name:   "a near-miss list plus a lightweight tag naming the built commit is one draft create",
 			list:   "absent",
-			ref:    "ok-light",
+			git:    "light",
 			create: "ok",
-			calls:  3, // the listing, the tag lookup, the create
+			calls:  2, // the listing, the create
 		},
 		{
 			name:   "an empty release list plus an annotated tag naming the built commit is one draft create",
 			list:   "empty",
-			ref:    "ok-annotated",
-			peel:   "ok",
+			git:    "annotated",
 			create: "ok",
-			calls:  4, // the listing, the tag lookup, the peel, the create
-			peeled: true,
+			calls:  2,
 		},
 		{
-			name:     "a tag that moved — it names another commit now — is refused and nothing is created",
+			name:     "a lightweight tag that names another commit is refused and nothing is created",
 			list:     "absent",
-			ref:      "moved",
+			git:      "moved",
 			wantFail: true,
-			wantErr:  "has moved",
-			calls:    2,
+			wantErr:  "does not name the commit this run built",
+			calls:    1,
 		},
 		{
-			name:     "a failed tag lookup is refused with its error shown",
+			name:     "an annotated tag whose peeled commit is not the built one is refused",
 			list:     "absent",
-			ref:      "fail",
+			git:      "peeled-moved",
 			wantFail: true,
-			wantErr:  "HTTP 500",
-			calls:    2,
+			wantErr:  "does not name the commit this run built",
+			calls:    1,
 		},
 		{
-			name:     "a missing tag is refused by the lookup",
+			name:     "a failed resolution is refused with its exit code shown",
 			list:     "absent",
-			ref:      "missing",
+			git:      "fail",
+			wantFail: true,
+			wantErr:  "git ls-remote exit 128",
+			calls:    1,
+		},
+		{
+			name:     "a missing tag is refused by the resolution",
+			list:     "absent",
+			git:      "missing",
 			wantFail: true,
 			wantErr:  "resolving v9.9.9 on the remote failed",
-			calls:    2,
+			calls:    1,
 		},
 		{
-			name:     "a tag pointing at a tree is refused",
-			list:     "absent",
-			ref:      "tree",
+			// "#" is legal in a tag name, and a REST path would read
+			// it as a URL fragment, resolving the tag's PREFIX tag
+			// instead. The stub answers the #-tag's own patterns
+			// with another commit and the prefix tag's patterns with
+			// the built one, and the listing holds a release for the
+			// prefix tag only: the step must ask for the exact name,
+			// refuse on the #-tag's own resolution, and never
+			// create.
+			name:     "a tag containing a hash is resolved by its own name, never its prefix tag's",
+			refName:  "v9.9.9#x",
+			list:     "prefix",
+			git:      "hashfix",
 			wantFail: true,
-			wantErr:  "points at a tree",
-			calls:    2,
+			wantErr:  "does not name the commit this run built",
+			calls:    1,
 		},
 		{
-			name:     "a failed peel is refused with its error shown",
+			// A ref pattern tail-matches longer ref names too
+			// (verified: the pattern refs/tags/v9.9.9 also matches a
+			// ref named refs/tags/refs/tags/v9.9.9), so a resolution
+			// that took the first line's sha would accept this
+			// answer — the sha is the built commit, but no exact ref
+			// carries it.
+			name:     "a resolution that matched no exact ref is refused even when the sha is the built commit",
 			list:     "absent",
-			ref:      "ok-annotated",
-			peel:     "fail",
+			git:      "tail",
 			wantFail: true,
-			wantErr:  "peeling the tag object of v9.9.9 failed",
-			calls:    3,
-		},
-		{
-			name:     "an annotated tag that does not mark a commit is refused",
-			list:     "absent",
-			ref:      "ok-annotated",
-			peel:     "nested",
-			wantFail: true,
-			wantErr:  "does not mark a commit",
-			calls:    3,
+			wantErr:  "no exact refs/tags/v9.9.9 came back",
+			calls:    1,
 		},
 		{
 			name:     "a failed create fails the step with gh's error visible",
 			list:     "absent",
-			ref:      "ok-light",
+			git:      "light",
 			create:   "fail",
 			wantFail: true,
 			wantErr:  "HTTP 500",
-			calls:    3,
+			calls:    2,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			stderr, log, runErr := runAttachStep(t, attach.Run, tc)
+			stderr, ghLog, gitLog, runErr := runAttachStep(t, attach.Run, tc)
 
-			lines := nonEmpty(strings.Split(strings.TrimSpace(log), "\n"))
+			lines := nonEmpty(strings.Split(strings.TrimSpace(ghLog), "\n"))
 			if len(lines) != tc.calls {
-				t.Fatalf("the step made %d gh calls, want exactly %d:\n%s", len(lines), tc.calls, log)
+				t.Fatalf("the step made %d gh calls, want exactly %d:\n%s", len(lines), tc.calls, ghLog)
 			}
 			if lines[0] != "api --paginate --jq .[].tag_name repos/example/kind-ocp/releases" {
 				t.Fatalf("the first gh call must be the paginated release listing, got %q", lines[0])
@@ -230,14 +251,23 @@ func TestReleaseAttachStep(t *testing.T) {
 			if tag == "" {
 				tag = "v9.9.9"
 			}
-			if tc.calls >= 2 {
-				if lines[1] != `api repos/example/kind-ocp/git/ref/tags/`+tag+` --jq .object.type + " " + .object.sha` {
-					t.Fatalf("the second gh call must be the tag's ref lookup, got %q", lines[1])
+			// Every case that passes the listing resolves the tag
+			// exactly once, through git, asking for the tag's exact
+			// ref pair by its full name — special characters
+			// included. The env config that authenticates the real
+			// request is invisible here on purpose: it must never
+			// reach the arguments.
+			gitLines := nonEmpty(strings.Split(strings.TrimSpace(gitLog), "\n"))
+			if tc.git == "" {
+				if len(gitLines) != 0 {
+					t.Fatalf("a step refused at the listing must not resolve the tag, got git invocations:\n%s", gitLog)
 				}
-			}
-			if tc.peeled {
-				if lines[2] != `api repos/example/kind-ocp/git/tags/`+tagObjSHA+` --jq .object.type + " " + .object.sha` {
-					t.Fatalf("an annotated tag must be peeled through its tag object, got %q", lines[2])
+			} else {
+				if len(gitLines) != 1 {
+					t.Fatalf("the step must resolve the tag through exactly one git call, got:\n%s", gitLog)
+				}
+				if want := "ls-remote --exit-code origin refs/tags/" + tag + " refs/tags/" + tag + "^{}"; gitLines[0] != want {
+					t.Fatalf("the resolution must ask for the tag's exact ref pair by its full name, got %q", gitLines[0])
 				}
 			}
 			if tc.create != "" {
@@ -261,7 +291,7 @@ func TestReleaseAttachStep(t *testing.T) {
 
 			if tc.wantFail {
 				if runErr == nil {
-					t.Fatalf("the step must fail, but it exited 0 (log:\n%s)", log)
+					t.Fatalf("the step must fail, but it exited 0 (log:\n%s)", ghLog)
 				}
 				if !strings.Contains(stderr, tc.wantErr) {
 					t.Fatalf("the step's failure must surface %q, got stderr:\n%s", tc.wantErr, stderr)
@@ -276,27 +306,27 @@ func TestReleaseAttachStep(t *testing.T) {
 }
 
 // attachCase is one attach-step scenario: the pushed tag, and the
-// stub gh's behavior for each kind of call the step makes.
+// stub gh's and stub git's behavior for each kind of call the step
+// makes.
 type attachCase struct {
-	name     string
+	name     string // the scenario's name
 	refName  string // the pushed tag; empty means v9.9.9
-	list     string // the stub's release-listing behavior
-	ref      string // the stub's tag-ref lookup behavior
-	peel     string // the stub's tag-object lookup behavior
-	create   string // the stub's gh release create behavior
+	list     string // the stub gh's release-listing behavior
+	git      string // the stub git's tag-resolution behavior; empty means the step must not get that far
+	create   string // the stub gh's gh release create behavior
 	wantFail bool   // the step must exit non-zero
 	wantErr  string // a substring of the step's stderr when it fails
 	calls    int    // the exact number of gh invocations allowed
-	peeled   bool   // the tag resolves through a tag object (annotated)
 }
 
 // runAttachStep runs the attach step's script under bash in a scratch
-// directory that holds the five release files, with a stub gh first
-// on PATH. The stub records every invocation (argv on one line) to
-// the log the test reads, and behaves per the case's list/ref/peel/
-// create modes. It returns the step's stderr, the gh invocation log,
-// and the step's error (nil on success).
-func runAttachStep(t *testing.T, script string, tc attachCase) (string, string, error) {
+// directory that holds the five release files, with a stub gh and a
+// stub git first on PATH. The stubs record every invocation (argv on
+// one line) to the logs the test reads, and behave per the case's
+// list/git/create modes. It returns the step's stderr, the gh
+// invocation log, the git invocation log, and the step's error (nil
+// on success).
+func runAttachStep(t *testing.T, script string, tc attachCase) (string, string, string, error) {
 	t.Helper()
 	refName := tc.refName
 	if refName == "" {
@@ -319,8 +349,14 @@ func runAttachStep(t *testing.T, script string, tc attachCase) (string, string, 
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	logPath := filepath.Join(dir, "gh.log")
-	stub := `#!/bin/sh
+	ghLogPath := filepath.Join(dir, "gh.log")
+	gitLogPath := filepath.Join(dir, "git.log")
+	// The git stub appends on first use; cases refused before the
+	// resolution never invoke it, so the log starts empty here.
+	if err := os.WriteFile(gitLogPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ghStub := `#!/bin/sh
 printf '%s\n' "$*" >> "$GH_STUB_LOG"
 case "$1 $2" in
   "api --paginate")
@@ -329,6 +365,7 @@ case "$1 $2" in
       match)  printf '%s\n' v9.9.9 v9.9.9 v9.9.9-rc.1 v9.9.91 v0.1.0; exit 0 ;;
       quoted) printf '%s\n' v9.9.9-rc.1 'v9.9.9"x'; exit 0 ;;
       absent) printf '%s\n' v9.9.9-rc.1 v9.9.91 v0.1.0; exit 0 ;;
+      prefix) printf '%s\n' v9.9.9 v0.1.0; exit 0 ;;
       empty)  exit 0 ;;
       huge)   awk 'BEGIN{printf "v9.9.9\n"; for(i=0;i<20000;i++) printf "tag%07d-x\n", i}'; exit 0 ;;
     esac
@@ -340,29 +377,50 @@ case "$1 $2" in
     esac
     ;;
 esac
-case "$*" in
-  *"git/ref/tags/"*)
-    case "$GH_STUB_REF" in
-      ok-light)     printf 'commit %s\n' "$GITHUB_SHA"; exit 0 ;;
-      ok-annotated) printf 'tag %s\n' "$GH_STUB_TAGOBJ"; exit 0 ;;
-      moved)        printf 'commit %s\n' "$GH_STUB_OTHER"; exit 0 ;;
-      tree)         printf 'tree %s\n' "$GH_STUB_OTHER"; exit 0 ;;
-      fail)         echo "gh: HTTP 500: server exploded" >&2; exit 1 ;;
-      missing)      echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
-    esac
-    ;;
-  *"git/tags/"*)
-    case "$GH_STUB_PEEL" in
-      ok)     printf 'commit %s\n' "$GITHUB_SHA"; exit 0 ;;
-      nested) printf 'tag %s\n' "$GH_STUB_OTHER"; exit 0 ;;
-      fail)   echo "gh: HTTP 500: server exploded" >&2; exit 1 ;;
-    esac
-    ;;
-esac
 echo "gh stub: unhandled invocation: $*" >&2
 exit 64
 `
-	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(stub), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(ghStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The git stub answers one ls-remote with the "<sha>\t<ref>"
+	// lines a real remote would print for the exact patterns it
+	// receives — the tag is derived from the pattern itself, so a
+	// step that asked for a mangled name gets different data than
+	// one that asked for the real one. The modes are the shapes
+	// verified against real remotes: a lightweight tag prints one
+	// line naming its commit; an annotated tag prints its tag
+	// object plus the peeled commit; a pattern also tail-matches
+	// longer ref names.
+	gitStub := `#!/bin/sh
+printf '%s\n' "$*" >> "$GIT_STUB_LOG"
+case "$1 $2" in
+  "ls-remote --exit-code") ;;
+  *) echo "git stub: unhandled invocation: $*" >&2; exit 64 ;;
+esac
+tag="${4#refs/tags/}"
+case "$GH_STUB_GIT" in
+  light)        printf '%s\t%s\n' "$GITHUB_SHA" "refs/tags/$tag"; exit 0 ;;
+  annotated)    printf '%s\t%s\n' "$GH_STUB_TAGOBJ" "refs/tags/$tag"
+                printf '%s\t%s\n' "$GITHUB_SHA" "refs/tags/$tag^{}"; exit 0 ;;
+  moved)        printf '%s\t%s\n' "$GH_STUB_OTHER" "refs/tags/$tag"; exit 0 ;;
+  peeled-moved) printf '%s\t%s\n' "$GH_STUB_TAGOBJ" "refs/tags/$tag"
+                printf '%s\t%s\n' "$GH_STUB_OTHER" "refs/tags/$tag^{}"; exit 0 ;;
+  fail)         echo "git: fatal: unable to access 'origin': server exploded" >&2; exit 128 ;;
+  missing)      exit 2 ;;
+  tail)         printf '%s\t%s\n' "$GITHUB_SHA" "refs/tags/refs/tags/$tag"; exit 0 ;;
+  hashfix)
+                # The #-tag names another commit; its prefix tag — what a
+                # URL-fragment lookup would resolve — names the built one.
+                case "$tag" in
+                  *#*) printf '%s\t%s\n' "$GH_STUB_OTHER" "refs/tags/$tag"; exit 0 ;;
+                esac
+                printf '%s\t%s\n' "$GITHUB_SHA" "refs/tags/$tag"; exit 0 ;;
+esac
+echo "git stub: unhandled mode $GH_STUB_GIT" >&2
+exit 64
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(gitStub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -377,23 +435,28 @@ exit 64
 		"GITHUB_REF_NAME="+refName,
 		"GITHUB_REPOSITORY=example/kind-ocp",
 		"GITHUB_SHA="+eventSHA,
-		"GH_STUB_LOG="+logPath,
+		"GH_TOKEN=stub-token",
+		"GH_STUB_LOG="+ghLogPath,
 		"GH_STUB_LIST="+tc.list,
-		"GH_STUB_REF="+tc.ref,
-		"GH_STUB_PEEL="+tc.peel,
 		"GH_STUB_CREATE="+tc.create,
+		"GH_STUB_GIT="+tc.git,
 		"GH_STUB_OTHER="+movedSHA,
 		"GH_STUB_TAGOBJ="+tagObjSHA,
+		"GIT_STUB_LOG="+gitLogPath,
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
-	log, err := os.ReadFile(logPath)
+	ghLog, err := os.ReadFile(ghLogPath)
 	if err != nil {
 		t.Fatalf("reading the gh stub log: %v", err)
 	}
-	return stderr.String(), string(log), runErr
+	gitLog, err := os.ReadFile(gitLogPath)
+	if err != nil {
+		t.Fatalf("reading the git stub log: %v", err)
+	}
+	return stderr.String(), string(ghLog), string(gitLog), runErr
 }
 
 func nonEmpty(lines []string) []string {

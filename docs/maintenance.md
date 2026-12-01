@@ -106,7 +106,9 @@ Cutting a release:
 
 1. Land everything the release carries; the default branch's CI is
    green.
-2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z` — a
+   lightweight tag, like every tag this repository carries; the
+   workflow resolves annotated tags too, should one ever be cut.
 3. Watch the `release-binaries` run for the tag (Actions tab). A
    failure there leaves no release behind unless it happened after
    the create (see below).
@@ -119,11 +121,16 @@ Cutting a release:
    the darwin state-walk smoke is the cgo proof (hosted macOS runners
    ship no daemon, which is why the workflow's own darwin smoke is
    `--help` only). Confirm the tag still names the build commit: the
-   draft's notes record the commit the run built, and `git ls-remote
-   origin "refs/tags/vX.Y.Z^{}"` must print it; if the tag names
-   another commit, delete the draft and fix forward with a new tag —
-   never move a release tag. The draft must carry exactly the five
-   files.
+   draft's notes record the commit the run built, and it must be
+   what the tag on the remote names — `git ls-remote origin
+   "refs/tags/vX.Y.Z" "refs/tags/vX.Y.Z^{}"` prints the tag's refs:
+   a lightweight tag (what `git tag` creates) prints one line, its
+   ref naming the commit, while an annotated tag prints two, its
+   ref naming the tag object and the peeled `^{}` ref naming the
+   commit — take the peeled line's sha when both appear, otherwise
+   the single line's. If the tag names another commit, delete the
+   draft and fix forward with a new tag — never move a release
+   tag. The draft must carry exactly the five files.
 5. Publish: `gh release edit vX.Y.Z --draft=false`, or the release
    page's publish button.
 

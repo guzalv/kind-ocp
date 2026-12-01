@@ -232,42 +232,48 @@ jobs:
           # exists. A draft built at one commit under a tag naming
           # another ships binaries that match no source, so resolve
           # the tag as the remote holds it NOW and refuse anything
-          # but the event commit. An annotated tag's ref names the
-          # tag object; the commit it marks is one lookup further.
-          # Release tags must not be moved.
+          # but the event commit. The resolution asks git ls-remote
+          # for the tag's exact refs — never a REST path with the
+          # tag interpolated into it: a tag name may carry "#",
+          # quotes, or percent signs (check-ref-format allows all
+          # three), and a URL would read "#" as a fragment or "%"
+          # as an encoding, resolving the tag's prefix instead,
+          # while a ref pattern matches the name literally (ref
+          # names cannot contain the pattern characters). The
+          # peeled ref (^{}) is the commit an annotated tag marks —
+          # the remote peels recursively — and a lightweight tag
+          # has no peeled ref: its own ref names the commit. The
+          # one request carries the job token through git's
+          # environment config — the same Authorization extraheader
+          # checkout uses, scoped to github.com, in no config file
+          # and no process arguments — because anonymous git from a
+          # runner is rate-limited. Release tags must not be moved.
           rc=0
-          ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha')" || rc=$?
+          lsout="$(GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" \
+            git ls-remote --exit-code origin "refs/tags/$tag" "refs/tags/$tag^{}")" || rc=$?
           if [ "$rc" -ne 0 ]; then
-            echo "resolving $tag on the remote failed — refusing to create anything; gh's error is above" >&2
+            echo "resolving $tag on the remote failed (git ls-remote exit $rc) — refusing to create anything" >&2
             exit 1
           fi
-          ref_type="${ref%% *}"
-          ref_sha="${ref#* }"
-          case "$ref_type" in
-            commit)
-              tag_commit="$ref_sha"
-              ;;
-            tag)
-              rc=0
-              target="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ref_sha}" --jq '.object.type + " " + .object.sha')" || rc=$?
-              if [ "$rc" -ne 0 ]; then
-                echo "peeling the tag object of $tag failed — refusing to create anything; gh's error is above" >&2
-                exit 1
-              fi
-              target_type="${target%% *}"
-              if [ "$target_type" != "commit" ]; then
-                echo "$tag does not mark a commit (its tag object marks a ${target_type:-non-object}) — refusing to create anything" >&2
-                exit 1
-              fi
-              tag_commit="${target#* }"
-              ;;
-            *)
-              echo "$tag points at a ${ref_type:-non-object}, not a commit or a tag object — refusing to create anything" >&2
-              exit 1
-              ;;
-          esac
+          # A ref pattern also tail-matches longer ref names, so
+          # only the exact ref names can be selected, and the peeled
+          # ref wins when the remote reports one. awk drains the
+          # whole answer and prints only at the end — an early exit
+          # is the same SIGPIPE-under-pipefail trap the listing
+          # guard's comment records above.
+          tag_commit="$(printf '%s\n' "$lsout" | awk -v peeled="refs/tags/$tag^{}" -v direct="refs/tags/$tag" '
+            $2 == peeled { commit = $1 }
+            $2 == direct { fallback = $1 }
+            END { print (commit != "" ? commit : fallback) }
+          ')"
+          if [ -z "$tag_commit" ]; then
+            echo "resolving $tag on the remote failed — no exact refs/tags/$tag came back; refusing to create anything" >&2
+            exit 1
+          fi
           if [ "$tag_commit" != "$GITHUB_SHA" ]; then
-            echo "$tag has moved: it now names $tag_commit, but this run built $GITHUB_SHA. Release tags must not be moved — fix forward with a new tag; nothing was created" >&2
+            echo "$tag does not name the commit this run built: it resolves to $tag_commit, but this run built $GITHUB_SHA. Release tags must not be moved — fix forward with a new tag; nothing was created" >&2
             exit 1
           fi
           gh release create "$tag" --draft --verify-tag --title "$tag" \

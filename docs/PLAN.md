@@ -1497,16 +1497,18 @@ Decisions beyond the sources:
     checkout would otherwise attach the old build's files to the new
     commit's tag, and `--verify-tag` checks only that the name
     exists. So before the create, the attach step resolves the tag as
-    the remote holds it then — `git/ref/tags/<tag>` names the ref's
-    object (a lightweight tag's commit, an annotated tag's tag
-    object), and an annotated tag is peeled one lookup further
-    through `git/tags/<sha>` to the commit it marks — refusing a
-    failed or missing lookup, a tag that resolves to no commit, and
-    any commit other than the event SHA; the create's notes record
-    the built commit, and the release procedure has the operator
-    confirm the tag still names it before publishing (closing the
-    instant between the attach step's resolution and its create).
-    Release tags must never be moved — fix forward with a new tag.
+    the remote holds it then, through one authenticated `git
+    ls-remote` for the tag's exact ref pair — the peeled `^{}`
+    ref is the commit an annotated tag marks, and a lightweight
+    tag's own ref is its commit — refusing a failed or missing
+    lookup, a lookup that matched no exact ref, and any resolved
+    sha other than the event SHA (a tag naming a tree or a blob
+    cannot pass it: such a sha is not a commit's); the create's
+    notes record the built commit, and the release procedure has
+    the operator confirm the tag still names it before publishing
+    (closing the instant between the attach step's resolution and
+    its create). Release tags must never be moved — fix forward
+    with a new tag.
     Two
     no-network Go tests hold the workflow to this contract:
     `workflow_contract_test.go` parses the real file at either known
@@ -1518,18 +1520,20 @@ Decisions beyond the sources:
     ci.yaml's pins, compared from the parsed references), with a
     focused mutation table over the real file proving each check
     bites; `attach_step_test.go` executes the attach step's actual
-    script against a stub gh, proving an exact-tag match —
-    published, draft, or both, including a tag containing a double
-    quote — is refused with no write attempted, a listing failure
-    is refused with its error shown, near-miss names and an empty
-    list are a missing release, and the tag resolution holds: a
-    lightweight and an annotated tag both resolve to the built
-    commit and become exactly one draft create carrying `--draft`,
-    `--verify-tag`, the five files, and the built commit in its
-    notes, while a moved tag, a failed or missing lookup, a tag
-    pointing at a tree, an annotated tag marking no commit, and a
-    failed create are all refused with gh's error visible where gh
-    failed.
+    script against a stub gh and a stub git, proving an exact-tag
+    match — published, draft, or both, including a tag containing
+    a double quote — is refused with no write attempted, a listing
+    failure is refused with its error shown, near-miss names and
+    an empty list are a missing release, and the tag resolution
+    holds: a lightweight and an annotated tag both resolve to the
+    built commit and become exactly one draft create carrying
+    `--draft`, `--verify-tag`, the five files, and the built
+    commit in its notes, while a moved tag — lightweight or
+    annotated through its peel — a failed or missing lookup, a
+    lookup that matched no exact ref, a tag resolved by anything
+    but its own name (a tag containing "#", which a REST path
+    would turn into its prefix tag's lookup), and a failed create
+    are all refused with the failing tool's error visible.
   - [x] 3. **Docs and design record.** A README "Release binaries"
     section: the five files a tag's release carries, the static-ELF
     linux / cgo darwin distinction, and the checksum-verify commands
@@ -3237,21 +3241,45 @@ after the workflow was triggered" — read from the action's source
 at the pinned SHA), so a move before any job's checkout never
 builds a draft, and the event commit, `GITHUB_SHA`, is what every
 job builds. Second, the attach step resolves the tag as the remote
-holds it immediately before the create — `gh api
-repos/{owner}/{repo}/git/ref/tags/<tag>` names the ref's object,
-and when that is a tag object (an annotated tag) one further
-`git/tags/<sha>` lookup names the commit it marks — and refuses a
-failed lookup, a missing tag, a tag that resolves to no commit,
-and any commit other than `GITHUB_SHA`. Third, the residual window
+holds it immediately before the create — one authenticated `git
+ls-remote --exit-code origin "refs/tags/<tag>" "refs/tags/<tag>^{}"`
+— taking the peeled ref's sha when the remote reports one, else the
+direct ref's, and refusing a failed lookup (any non-zero exit, the
+missing tag's exit 2 included), a lookup that matched no exact ref,
+and any sha other than `GITHUB_SHA`. The resolution goes through git
+ref patterns rather than gh's REST API because a REST path
+interpolates the raw tag name, and "#", quotes, and percent signs
+are all legal in a tag name — found in review and verified live,
+read-only: `gh api .../git/ref/tags/v2.60.0#not-a-real-tag` against
+cli/cli returns the PREFIX tag v2.60.0's ref (a matching prefix tag
+could satisfy the commit guard while the release tag points
+elsewhere), while `git ls-remote` with the same name matches
+nothing and exits 2, and a "%" could inject an encoding the server
+decodes differently. A ref pattern matches the name literally — ref
+names cannot contain the pattern characters — and one round trip
+replaces the earlier two (ref lookup plus tag-object peel), peeling
+server-side and recursively: a nested annotated tag marking the
+built commit now resolves to it where the earlier type-walk refused
+the shape, and a tag naming a tree or a blob is refused by the
+comparison itself, its sha not being a commit's. Patterns also
+tail-match longer ref names (verified: the pattern refs/tags/v1.0.0
+also matches a ref named refs/tags/refs/tags/v1.0.0), so the
+selection is on the exact ref. The one request authenticates with
+the job token through git's environment config — the same
+Authorization extraheader checkout uses, scoped to github.com, in
+no config file and no process arguments — because anonymous git
+from a hosted runner is rate-limited. Third, the residual window
 — the instant between the attach step's resolution and its create
 — is closed by the operator: the draft's notes record the built
 commit, and the release procedure (MOVE.md step 4,
 docs/maintenance.md) has the operator confirm the remote tag still
-names it before publishing. The endpoint shapes were verified
-read-only against gh 2.102.1 (cli/cli's v2.60.0 is a lightweight
-tag naming its commit directly; git/git's v2.45.0 is annotated,
-its ref naming the tag object and the tag-object lookup resolving
-the commit `git ls-remote 'refs/tags/v2.45.0^{}'` prints), and the
+names it before publishing, querying both of the tag's refs and
+preferring the peeled line when one appears (the repository's own
+tags are lightweight — confirmed against v0.1.2 — for which a
+peeled-only query prints nothing). The ref shapes were verified
+read-only (cli/cli's v2.60.0 is a lightweight tag naming its
+commit directly; git/git's v2.45.0 is annotated, its direct ref
+naming the tag object and its peeled ref the commit), and the
 attach test proves both resolution paths and every refusal offline
 against the stub. Release tags must never be moved; fix forward
 with a new tag.
@@ -3268,20 +3296,23 @@ no-publish/no-secret/location-independence) with a focused mutation
 table over the real file — parsed assertions only, plus byte-level
 bans that fail closed, since substring requirements on script text
 can be satisfied by comments — and the attach-step test executes the
-real attach script against a stub gh, proving the draft discipline
-as behavior: an exact-tag match refused with no write attempted
-(the fixture holds the tag twice — a draft and a published release
-may share one — among near-miss names, and a tag containing a
-double quote is matched literally; a further fixture lists the tag
-first in a listing larger than the pipe buffer, pinning the
-match-grep's no-`-q` drain), a failed listing refused with
-its error shown, near-miss names and an empty list becoming a
+real attach script against a stub gh and a stub git, proving the
+draft discipline as behavior: an exact-tag match refused with no
+write attempted (the fixture holds the tag twice — a draft and a
+published release may share one — among near-miss names, and a tag
+containing a double quote is matched literally; a further fixture
+lists the tag first in a listing larger than the pipe buffer,
+pinning the match-grep's no-`-q` drain), a failed listing refused
+with its error shown, near-miss names and an empty list becoming a
 missing release, the tag resolution holding through both the
 lightweight and the annotated path to exactly one draft create with
 `--draft`, `--verify-tag`, the five files, and the built commit in
-its notes, and a moved tag, a failed or missing lookup, a tag
-resolving to no commit, and a failed create all refused with gh's
-error visible where gh failed. What no local test can prove is
+its notes — the resolution asked for by the tag's full name,
+"#"-carrying names included, never a prefix — and a moved tag, a
+failed or missing lookup, a lookup that matched no exact ref (even
+one whose only line carries the built commit's sha), and a failed
+create all refused with the failing tool's error visible. What no
+local test can prove is
 the workflow's execution on hosted runners; that validation is the
 authorized session's step on the remote draft (MOVE.md steps 3–4),
 including the darwin state-walk cgo proof on a daemon-bearing macOS
