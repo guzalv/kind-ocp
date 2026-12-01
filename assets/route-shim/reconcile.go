@@ -176,18 +176,20 @@ func refuse(reason, message string) verdict {
 // domain.
 type domain string
 
-// decide is the shim's whole routing decision for one Route, given the
-// target Service (nil when it does not exist) and the domain read. It
-// touches nothing else: no I/O, no clock, so every refusal is
-// reproducible in a test.
-func decide(r route, svc *serviceSummary, dom domain) verdict {
+// routeOnlyRefusal returns the refusal the Route's own fields name —
+// every check that needs no cluster input — and refused=false when the
+// Route is not refused on its face. decide runs these same checks as
+// its head, so the loop can resolve a face refusal before it reads
+// anything: no lookup failure can then leave standing an exposure the
+// Route itself already refuses.
+func routeOnlyRefusal(r route) (verdict, bool) {
 	if name := r.Metadata.Name; !validDNS1123Label(name + serviceSuffix) {
 		return refuse(reasonUnsupportedName,
-			fmt.Sprintf("the Route's name %q leaves no room for the owned Service's %q suffix within the 63-byte DNS-label limit: the shim derives the Service name as <route-name>%s and never truncates it, which could collide with another Route", name, serviceSuffix, serviceSuffix))
+			fmt.Sprintf("the Route's name %q leaves no room for the owned Service's %q suffix within the 63-byte DNS-label limit: the shim derives the Service name as <route-name>%s and never truncates it, which could collide with another Route", name, serviceSuffix, serviceSuffix)), true
 	}
 	if kind := r.Spec.To.Kind; kind != "" && kind != "Service" {
 		return refuse(reasonBackendShape,
-			fmt.Sprintf("spec.to.kind %q is not Service: the shim resolves only same-namespace Service backends", kind))
+			fmt.Sprintf("spec.to.kind %q is not Service: the shim resolves only same-namespace Service backends", kind)), true
 	}
 	// The CRD requires only that spec.to.name be nonempty — it is the
 	// one Route field that can carry path metacharacters into the
@@ -195,15 +197,26 @@ func decide(r route, svc *serviceSummary, dom domain) verdict {
 	// name is refused before any request is built.
 	if name := r.Spec.To.Name; !validDNS1123Label(name) {
 		return refuse(reasonBackendShape,
-			fmt.Sprintf("spec.to.name %q is not a Service name (at most 63 bytes of lowercase alphanumeric or '-'): the Route CRD requires only that it be nonempty, and the shim resolves the backend by interpolating that name into its Service lookup — a name that is not a Service name is refused, never fetched", name))
+			fmt.Sprintf("spec.to.name %q is not a Service name (at most 63 bytes of lowercase alphanumeric or '-'): the Route CRD requires only that it be nonempty, and the shim resolves the backend by interpolating that name into its Service lookup — a name that is not a Service name is refused, never fetched", name)), true
 	}
 	if w := r.Spec.To.Weight; w != nil && *w == 0 {
 		return refuse(reasonBackendShape,
-			fmt.Sprintf("spec.to.weight is 0: the Route's contract sends no traffic to the backend %q (the CRD defaults an unset weight to 100), so the shim exposes nothing for it — refusing rather than exposing a backend the Route disabled", r.Spec.To.Name))
+			fmt.Sprintf("spec.to.weight is 0: the Route's contract sends no traffic to the backend %q (the CRD defaults an unset weight to 100), so the shim exposes nothing for it — refusing rather than exposing a backend the Route disabled", r.Spec.To.Name)), true
 	}
 	if tls := r.Spec.TLS; tls != nil && tls.Termination == "edge" {
 		return refuse(reasonUnsupportedTLS,
-			fmt.Sprintf("spec.tls.termination %q asks the router to terminate TLS at the edge and speak plain HTTP to the backend, which the shim does not do: it forwards the backend's own bytes, so the Route's HTTPS contract could not be served — refusing rather than forwarding a broken path (passthrough and reencrypt carry the backend's own TLS and are admitted)", tls.Termination))
+			fmt.Sprintf("spec.tls.termination %q asks the router to terminate TLS at the edge and speak plain HTTP to the backend, which the shim does not do: it forwards the backend's own bytes, so the Route's HTTPS contract could not be served — refusing rather than forwarding a broken path (passthrough and reencrypt carry the backend's own TLS and are admitted)", tls.Termination)), true
+	}
+	return verdict{}, false
+}
+
+// decide is the shim's whole routing decision for one Route, given the
+// target Service (nil when it does not exist) and the domain read. It
+// touches nothing else: no I/O, no clock, so every refusal is
+// reproducible in a test.
+func decide(r route, svc *serviceSummary, dom domain) verdict {
+	if v, refused := routeOnlyRefusal(r); refused {
+		return v
 	}
 	if r.Spec.Host == "" && dom == "" {
 		return refuse(reasonNoDomainSource,

@@ -279,6 +279,17 @@ func TestDecide(t *testing.T) {
 			svc: testService(), wantReason: reasonBackendShape,
 		},
 		{
+			// The Route's own refusal outranks the input-dependent one:
+			// a disabled backend is refused on the Route's face, before
+			// the domain read the loop no longer needs — which is what
+			// lets the loop revoke it without that read.
+			name: "a zero weight outranks a missing domain source",
+			route: testRoute("offhostless", func(r *route) {
+				r.Spec.To.Weight = int64Ptr(0)
+			}),
+			svc: testService(), wantReason: reasonBackendShape,
+		},
+		{
 			// The apiserver stores the CRD's default (100) on every
 			// Route created without a weight; a present nonzero weight
 			// must not refuse.
@@ -406,6 +417,88 @@ func TestBackendShapeRefusalsNameTheirCause(t *testing.T) {
 		if !strings.Contains(bad.message, want) {
 			t.Errorf("message %q does not name %q", bad.message, want)
 		}
+	}
+}
+
+// routeOnlyRefusal is decide's head: exactly the refusals the Route's
+// own fields name, nothing that needs a cluster input. The loop
+// resolves these before any read, so the boundary itself is a pinned
+// contract — an input-dependent refusal (the missing domain source, a
+// missing or shapeless backend) must not become a face refusal, or the
+// loop would refuse without reading the inputs that could yet heal; a
+// face refusal must not become input-dependent, or a failed read could
+// leave its exposure standing.
+func TestRouteOnlyRefusal(t *testing.T) {
+	cases := []struct {
+		name       string
+		route      route
+		wantReason string // empty: not refused on its face
+	}{
+		{
+			name:       "a Route name too long for the derived Service name",
+			route:      testRoute(strings.Repeat("a", 64), nil),
+			wantReason: reasonUnsupportedName,
+		},
+		{
+			name: "a non-Service target kind",
+			route: testRoute("kind", func(r *route) {
+				r.Spec.To.Kind = "Deployment"
+			}),
+			wantReason: reasonBackendShape,
+		},
+		{
+			name: "a traversal-shaped backend name",
+			route: testRoute("badname", func(r *route) {
+				r.Spec.To.Name = "../../secrets/kube-system"
+			}),
+			wantReason: reasonBackendShape,
+		},
+		{
+			name: "an explicit zero weight",
+			route: testRoute("off", func(r *route) {
+				r.Spec.To.Weight = int64Ptr(0)
+			}),
+			wantReason: reasonBackendShape,
+		},
+		{
+			name: "edge termination",
+			route: testRoute("edge", func(r *route) {
+				r.Spec.TLS = &struct {
+					Termination string `json:"termination"`
+				}{Termination: "edge"}
+			}),
+			wantReason: reasonUnsupportedTLS,
+		},
+		{
+			// The domain-source refusal needs the domain read; a
+			// hostless Route with no read yet is not refused on its
+			// face.
+			name:  "a hostless Route with no domain read",
+			route: testRoute("hostless", nil),
+		},
+		{
+			// Backend existence and shape are reads, not the Route's
+			// face.
+			name:  "a plain Route whose backend has yet to be read",
+			route: testRoute("plain", nil),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, refused := routeOnlyRefusal(tc.route)
+			if tc.wantReason == "" {
+				if refused {
+					t.Fatalf("refused on its face with %q (%q), want no face refusal: the verdict needs a cluster input", v.reason, v.message)
+				}
+				return
+			}
+			if !refused {
+				t.Fatalf("not refused on its face, want the %s refusal", tc.wantReason)
+			}
+			if v.reason != tc.wantReason {
+				t.Fatalf("reason = %q, want %q (message %q)", v.reason, tc.wantReason, v.message)
+			}
+		})
 	}
 }
 

@@ -322,8 +322,9 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 	}
 
 	// The refusals are live: an edge-terminated Route, a selectorless
-	// backend, and a UDP backend are not admitted, and none leaves an
-	// owned Service behind.
+	// backend, a UDP backend, an explicitly disabled backend (weight
+	// 0), and a traversal-shaped backend name are not admitted, and
+	// none leaves an owned Service behind.
 	refused := []struct {
 		name       string
 		spec       map[string]any
@@ -375,9 +376,36 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 			},
 			wantReason: "UnsupportedProtocol",
 		},
+		{
+			// The served CRD must store an explicit weight 0 verbatim
+			// (its default 100 applies only when the field is absent):
+			// only a live run proves the apiserver does not normalize
+			// the disabled backend back on.
+			name: "it-route-shim-zeroweight",
+			spec: map[string]any{
+				"host": "zeroweight.it-route-shim.example.com",
+				"to":   map[string]any{"kind": "Service", "name": "it-route-shim", "weight": 0},
+				"port": map[string]any{"targetPort": "http"},
+			},
+			backend:    backendService,
+			wantReason: "UnsupportedBackend",
+		},
+		{
+			// The served CRD must accept a traversal-shaped spec.to.name
+			// (the pinned schema requires only nonempty), and the shim
+			// must refuse it — no request ever carries the name.
+			name: "it-route-shim-badname",
+			spec: map[string]any{
+				"host": "badname.it-route-shim.example.com",
+				"to":   map[string]any{"kind": "Service", "name": "../../secrets/kube-system"},
+				"port": map[string]any{"targetPort": "http"},
+			},
+			backend:    nil, // never read: the name is refused before any lookup
+			wantReason: "UnsupportedBackend",
+		},
 	}
 	for _, r := range refused {
-		if r.backend.Name != backendService.Name {
+		if r.backend != nil && r.backend.Name != backendService.Name {
 			if _, err := cs.CoreV1().Services("stackrox").Create(ctx, r.backend, metav1.CreateOptions{}); err != nil {
 				t.Fatalf("creating the %s backend: %v", r.name, err)
 			}

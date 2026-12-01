@@ -35,6 +35,10 @@ type fakeAPI struct {
 	// processed: the seam the name-reuse race uses to replace the
 	// stored object between the controller's read and its delete.
 	onDeleteSwap func(path string)
+	// failDomainReads makes every IngressController read answer 403 —
+	// the shape a deleted domain-read Role produces live, with the
+	// watched-namespace permissions still working.
+	failDomainReads bool
 }
 
 func newFakeAPI(t *testing.T) (*fakeAPI, *apiClient) {
@@ -64,6 +68,11 @@ func (a *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut && strings.Contains(path, "/routes/") && strings.HasSuffix(path, "/status"):
 		a.putRouteStatus(w, path, body)
 	case r.Method == http.MethodGet && path == ingressControllerPath:
+		if a.failDomainReads {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","message":"forbidden: the domain-read Role is gone"}`))
+			return
+		}
 		obj, ok := a.objects[path]
 		if !ok {
 			a.notFound(w, path)
@@ -616,6 +625,97 @@ func TestLoopZeroWeightRefusalRemovesTheOwnedNodePort(t *testing.T) {
 	}
 	if !strings.Contains(cond.Message, "spec.to.weight") {
 		t.Errorf("message %q does not name the weight", cond.Message)
+	}
+}
+
+// A disabled hostless Route is revoked without consulting the domain
+// read: the verdict names spec.to.weight alone, so a domain read that
+// fails for its own reasons (the Role deleted, a 403 — the Service and
+// Route permissions still working) cannot leave the exposure standing
+// until the read heals.
+func TestLoopDisabledHostlessRouteIsRevokedWhenTheDomainReadFails(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", nil)) // hostless: the pass reads the domain
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created while the Route was admitted")
+	}
+
+	// The domain read starts failing and the Route disables its
+	// backend: the refusal must not wait on the read it no longer
+	// needs.
+	api.failDomainReads = true
+	disabled := testRoute("central", func(r *route) { r.Spec.To.Weight = int64Ptr(0) })
+	disabled.Status = api.routeStatus().Status
+	api.seedRoute(disabled)
+	marker := api.callCount()
+	if err := runPass(ctx, s); err != nil {
+		t.Fatalf("the disabled Route's reconcile failed on the domain read instead of refusing on the Route's face: %v", err)
+	}
+	if api.service() != nil {
+		t.Fatal("the disabled Route kept its NodePort Service while the domain read failed")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonBackendShape {
+		t.Fatalf("condition = %+v, want Admitted/False with the zero-weight refusal", cond)
+	}
+	if !strings.Contains(cond.Message, "spec.to.weight") {
+		t.Errorf("message %q does not name the weight", cond.Message)
+	}
+	for _, call := range api.callsSince(marker) {
+		if call == "GET "+ingressControllerPath {
+			t.Errorf("the disabled Route's refusal consulted the domain read it does not need: %q", call)
+		}
+	}
+}
+
+// A malformed backend name on a hostless Route is likewise refused
+// without the domain read: the name is refused on the Route's face, and
+// a failing read of a source that cannot change the verdict must not
+// keep the Route's old exposure standing.
+func TestLoopMalformedHostlessNameRefusedWhenTheDomainReadFails(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", nil)) // hostless: the pass reads the domain
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created while the Route was admitted")
+	}
+
+	api.failDomainReads = true
+	corrupted := testRoute("central", func(r *route) {
+		r.Spec.To.Name = "../../secrets/kube-system"
+	})
+	corrupted.Status = api.routeStatus().Status
+	api.seedRoute(corrupted)
+	marker := api.callCount()
+	if err := runPass(ctx, s); err != nil {
+		t.Fatalf("the malformed-name reconcile failed on the domain read instead of refusing on the Route's face: %v", err)
+	}
+	if api.service() != nil {
+		t.Fatal("the malformed-name refusal left the owned NodePort Service in place while the domain read failed")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonBackendShape {
+		t.Fatalf("condition = %+v, want Admitted/False with the backend-shape refusal", cond)
+	}
+	for _, call := range api.callsSince(marker) {
+		if strings.Contains(call, "secrets") || strings.Contains(call, "../") || call == "GET "+ingressControllerPath {
+			t.Errorf("the refusal consulted a source it does not need: %q", call)
+		}
 	}
 }
 

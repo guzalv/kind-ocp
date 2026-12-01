@@ -33,7 +33,11 @@ import (
 const (
 	controllerNamespace = "route-shim"
 	controllerName      = "route-shim-controller"
-	domainReadNamespace = "openshift-ingress-operator"
+	// controllerContainerName is the name of the one container the
+	// Deployment runs — the container verify matches the image under,
+	// by name rather than position.
+	controllerContainerName = "controller"
+	domainReadNamespace     = "openshift-ingress-operator"
 
 	// domainRoleName is the domain-read Role's and RoleBinding's
 	// name, distinct from the watched-namespace pair's: watched
@@ -232,7 +236,7 @@ func deployment(s settings, imageRef string) *unstructured.Unstructured {
 						RunAsUser:    &runAsUser,
 					},
 					Containers: []corev1.Container{{
-						Name:            "controller",
+						Name:            controllerContainerName,
 						Image:           imageRef,
 						ImagePullPolicy: corev1.PullNever,
 						Env: []corev1.EnvVar{{

@@ -264,11 +264,27 @@ func ruleSummary(rules []rbacv1.PolicyRule) string {
 	return "[" + strings.Join(parts, "; ") + "]"
 }
 
+// findContainer returns the Deployment's controller container — the
+// one the layer renders under controllerContainerName — or nil when
+// the Deployment carries none (an empty container list included).
+// Matching by name, not position: a sidecar in front of the controller
+// is not the controller.
+func findContainer(containers []corev1.Container) *corev1.Container {
+	for i := range containers {
+		if containers[i].Name == controllerContainerName {
+			return &containers[i]
+		}
+	}
+	return nil
+}
+
 // Verify checks the layer's postconditions: the Deployment Available
 // with exactly the locally built image (the reference this binary's
 // embedded source and builder pin derive — the probe launches pods on
 // it with pull policy Never, so a drifted reference is refused, not
-// probed) and pull policy Never, the stored RBAC exactly the layer's
+// probed) and pull policy Never, both read from the container named
+// controller — never from whichever container happens to be first —
+// the stored RBAC exactly the layer's
 // shape, and — the live proof — the self-test probe's Route served
 // through its NodePort in each watched namespace. The probe is
 // Verify's one transient mutation; with a cluster instance binding,
@@ -307,25 +323,28 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 	}
 
 	var problems []string
+	// One local expected reference serves both the comparison and the
+	// probe: the reference this binary's embedded source and builder
+	// pin derive, never any image merely sharing the local prefix.
+	want := imageRef()
 	image := ""
 	deployment, err := client.Clientset.AppsV1().Deployments(controllerNamespace).Get(readCtx, controllerName, metav1.GetOptions{})
 	if err != nil {
 		problems = append(problems, fmt.Sprintf("reading the %s/%s Deployment: %v (was the %s layer applied?)", controllerNamespace, controllerName, err, Name))
 	} else if available, why := kube.DeploymentAvailable(deployment); !available {
 		problems = append(problems, fmt.Sprintf("the %s/%s Deployment is not Available: %s", controllerNamespace, controllerName, why))
-	} else if containers := deployment.Spec.Template.Spec.Containers; len(containers) == 0 {
-		problems = append(problems, fmt.Sprintf("the %s/%s Deployment declares no containers", controllerNamespace, controllerName))
+	} else if c := findContainer(deployment.Spec.Template.Spec.Containers); c == nil {
+		problems = append(problems, fmt.Sprintf("the %s/%s Deployment declares no container named %q", controllerNamespace, controllerName, controllerContainerName))
 	} else {
-		image = containers[0].Image
+		image = c.Image
 		// The probe launches pods on this reference with pull policy
-		// Never, so whatever the node carries under it runs: only the
-		// reference this binary's own build inputs derive is trusted,
-		// never any image merely sharing the local prefix.
-		if image != imageRef() {
-			problems = append(problems, fmt.Sprintf("the controller image is %q, want exactly the locally built %q — the reference this binary's embedded controller source and builder pin derive: the probe runs whatever image the node carries under the reference it is given, and a drifted reference is not one this build put there", image, imageRef()))
+		// Never, so whatever the node carries under it runs: a drifted
+		// reference is refused, not probed.
+		if image != want {
+			problems = append(problems, fmt.Sprintf("the controller image is %q, want exactly the locally built %q — the reference this binary's embedded controller source and builder pin derive: the probe runs whatever image the node carries under the reference it is given, and a drifted reference is not one this build put there", image, want))
 		}
-		if containers[0].ImagePullPolicy != corev1.PullNever {
-			problems = append(problems, fmt.Sprintf("the controller imagePullPolicy is %q, want Never (the image exists only on the node)", containers[0].ImagePullPolicy))
+		if c.ImagePullPolicy != corev1.PullNever {
+			problems = append(problems, fmt.Sprintf("the controller imagePullPolicy is %q, want Never (the image exists only on the node)", c.ImagePullPolicy))
 		}
 	}
 	if drift := rbacDriftProblems(readCtx, client.Clientset, s); len(drift) > 0 {
@@ -339,14 +358,14 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 	case len(problems) > 0:
 		problems = append(problems, "the self-test probe did not run: the Deployment or the RBAC was not verified to match the layer's configuration, and a probe that passes says nothing about what a drifted setup serves")
 	default:
-		// The probe's image is the trusted local reference, not the
-		// Deployment's field: the check above already requires the two
-		// to be equal, and binding the launch to the local derivation
-		// keeps a future loosening of that check from turning the
-		// probe into a launcher for whatever a drifted Deployment
-		// names.
+		// The probe's image is the trusted local reference `want`, not
+		// the Deployment's field: the check above already requires the
+		// two to be equal, and binding the launch to the local
+		// derivation keeps a future loosening of that check from
+		// turning the probe into a launcher for whatever a drifted
+		// Deployment names.
 		for _, ns := range s.WatchedNamespaces {
-			if err := runSelfTestProbe(ctx, client, imageRef(), ns, budget); err != nil {
+			if err := runSelfTestProbe(ctx, client, want, ns, budget); err != nil {
 				problems = append(problems, err.Error())
 			}
 		}

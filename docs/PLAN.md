@@ -3454,7 +3454,12 @@ Per-increment sections land below as the increments land.
   still owned by a previous Route instance of the same name (the
   garbage collector's to remove, reason `StaleOwnedService`). A
   refusal removes the owned NodePort first — never admitted with an
-  exposure standing. The no-domain refusal leaving no owned NodePort
+  exposure standing. The Route-only refusals (`routeOnlyRefusal`,
+  `decide`'s head — the name, kind, weight, termination, and
+  derived-name checks) are resolved by the loop before any cluster
+  input is read, so a read that fails for its own reasons cannot
+  leave standing an exposure the Route itself already refuses. The
+  no-domain refusal leaving no owned NodePort
   is unit-tested at both levels (the verdict and the loop against
   the fake apiserver).
 - Admitted Routes get the owned Service `<route-name>-route-shim`
@@ -3906,3 +3911,80 @@ Per-increment sections land below as the increments land.
   The controller image's content hash rolled with the controller
   source, as the content-hashed tag is designed to make it:
   `sha256-7a0c44d3be8f45cc` (was `sha256-7b5094361ab8214c`).
+- Review round 3 2026-12-02 (two P1 findings, both fixed, plus the
+  carry-over live-refusal gap closed):
+
+   1. *An unrelated lookup error could leave a disabled Route
+      exposed.* The reconcile read its cluster inputs — the backend
+      Service, and for a hostless Route the IngressController domain
+      source — before deciding, so a Route whose own fields already
+      refused it (an explicit zero weight, a malformed backend name)
+      had its revocation held hostage by reads that cannot change the
+      verdict: with the domain-read Role deleted (a 403, the Service
+      and Route permissions still working), the pass errored out and a
+      previously admitted NodePort stood. Fix: the Route-only checks
+      moved into `routeOnlyRefusal` — `decide`'s head, the same checks
+      and messages, one source of truth — and the loop resolves that
+      refusal before either lookup, through the same removal and
+      status path every refusal takes. The lookup guard at the backend
+      read stays: the decision layer and the request path each carry
+      their own name check, so weakening either cannot open the
+      lookup. Regressions, mutation-checked (the early resolution
+      removed: both tests fail on the 403 domain read exactly as the
+      finding describes; `decide`'s head removed: every face-refusal
+      decide-table entry and both message tests fail; the domain check
+      swapped ahead of the head: the ordering entry fails alone): two
+      loop tests — a disabled hostless Route and a name-corrupted
+      hostless Route, each revoked and marked Admitted=False while the
+      domain read fails, with no request consulting the source the
+      verdict no longer needs — the face/input boundary itself pinned
+      by `TestRouteOnlyRefusal` (an input-dependent refusal must not
+      become a face refusal, or the loop would refuse without reading
+      inputs that could yet heal), and a decide-table entry pinning
+      that a face refusal outranks the missing-domain refusal.
+   2. *Verify checked the first container, not the controller.* The
+      image and pull-policy checks read `containers[0]`, so a sidecar
+      carrying the expected image and policy in front of a drifted
+      controller satisfied them — Verify could report it had checked
+      the controller when it had checked another container, and probe
+      beside it. Fix: the checks read the container named
+      `controller` (`controllerContainerName`, the constant the
+      Deployment render itself uses, so the two cannot drift apart),
+      a Deployment carrying none is a failure naming it, and one local
+      `want := imageRef()` serves both the comparison and the probe.
+      Regressions, mutation-checked (position-based selection
+      restored: both fail): a drifted controller behind a matching
+      sidecar fails verify naming both references with no probe
+      creates, and a renamed container fails verify naming the missing
+      container, again with no probe creates.
+   3. *The live refusal table gap, closed.* Both prior reviews
+      observed that the explicit-zero and malformed-name refusals
+      were proven hermetically and against the pinned CRD manifest
+      but not against a served apiserver. Two table entries close it:
+      the zeroweight entry proves the served CRD stores an explicit
+      weight 0 verbatim (its default 100 applies only when the field
+      is absent) rather than normalizing the disabled backend back
+      on, and the badname entry proves the served CRD accepts a
+      traversal-shaped `spec.to.name` (the pinned schema requires
+      only nonempty) which the shim then refuses — no request ever
+      carrying the name.
+
+   Verified live (2026-12-02, Docker Desktop 28.1.1, the daemon idle
+   — 0 containers — checked before the runs): the hermetic suite
+   fresh (`-count=1`) passes, golangci-lint reports 0 issues, `go
+   vet` is clean including the integration tag, check-pins exits 0
+   (the four advisory drifts are the pre-existing ones — the
+   openshift/api stable payload, the two crane versions, the CO
+   content tag — untouched by this round), and both changed packages
+   pass under `-race`. `TestCreateWithRouteShimLayer` PASS (68.8 s —
+   the two new live refusal entries are inline in it, each required
+   to be observed Admitted=False with reason UnsupportedBackend
+   within its two-minute wait), `TestRouteShimWithoutPlatformObjects`
+   PASS (59.7 s), and `TestCreateDefaultCountFullProfileAndVerify`
+   PASS (149.2 s) with all seven layers on both clusters, no leftover
+   clusters after. The controller image's content hash rolled with
+   the controller source, as the content-hashed tag is designed to
+   make it: `sha256-3aee2c55df33745a` (was
+   `sha256-7a0c44d3be8f45cc`) — present in the live runs' build and
+   load logs, with scc-admission's `sha256-d9685d286ef035bb`
+   unchanged.

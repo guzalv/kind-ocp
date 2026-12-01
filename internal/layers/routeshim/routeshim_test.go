@@ -827,6 +827,98 @@ func TestVerifyRefusesToProbeADriftedControllerImage(t *testing.T) {
 	}
 }
 
+// A preceding sidecar carrying the expected image does not satisfy the
+// image check: verify reads the container named controller, so a
+// drifted controller behind a matching sidecar — exactly the container
+// the old first-container check read — is a failure that launches no
+// probe pod.
+func TestVerifyRefusesToProbeADriftedControllerBehindAMatchingSidecar(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.store["/api/v1/namespaces/kube-system"] = mustUnstructured(&corev1.Namespace{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-instance-uid"},
+	})
+	s := defaultTestSettings()
+	if err := convergeLayer(t, api, s, 10*time.Second); err != nil {
+		t.Fatalf("converge: %v", err)
+	}
+
+	drifted := "localhost/kind-ocp/route-shim:sha256-0000000000000000"
+	if drifted == imageRef() {
+		t.Fatal("setup: the substitute collides with the real reference")
+	}
+	deploy := api.stored("/apis/apps/v1/namespaces/" + controllerNamespace + "/deployments/" + controllerName)
+	if deploy == nil {
+		t.Fatal("setup: the controller Deployment was not applied")
+	}
+	_ = unstructured.SetNestedSlice(deploy.Object, []any{
+		map[string]any{"name": "sidecar", "image": imageRef(), "imagePullPolicy": "Never"},
+		map[string]any{"name": controllerContainerName, "image": drifted, "imagePullPolicy": "Never"},
+	}, "spec", "template", "spec", "containers")
+
+	marker := api.callCount()
+	err := verifyLayer(t, api, 10*time.Second)
+	if err == nil {
+		t.Fatal("verify passed although the controller container's image drifted behind a matching sidecar")
+	}
+	for _, want := range []string{"the controller image is", drifted, imageRef()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want it to name %q", err, want)
+		}
+	}
+	for _, call := range api.callsSince(marker) {
+		if strings.HasPrefix(call, "POST") {
+			t.Errorf("verify created an object although the probe should not have run: %q", call)
+		}
+	}
+	if n := api.countKind("Pod"); n != 0 {
+		t.Errorf("%d pods exist after the refused verify; the probe must not launch beside a drifted controller", n)
+	}
+}
+
+// A Deployment whose pod spec carries no container under the layer's
+// name is a failure naming the missing container: verify never falls
+// back to whichever container happens to be first.
+func TestVerifyFailsWhenTheControllerContainerIsMissing(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.store["/api/v1/namespaces/kube-system"] = mustUnstructured(&corev1.Namespace{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-instance-uid"},
+	})
+	s := defaultTestSettings()
+	if err := convergeLayer(t, api, s, 10*time.Second); err != nil {
+		t.Fatalf("converge: %v", err)
+	}
+
+	deploy := api.stored("/apis/apps/v1/namespaces/" + controllerNamespace + "/deployments/" + controllerName)
+	if deploy == nil {
+		t.Fatal("setup: the controller Deployment was not applied")
+	}
+	containers, _, _ := unstructured.NestedSlice(deploy.Object, "spec", "template", "spec", "containers")
+	if len(containers) != 1 {
+		t.Fatalf("setup: the Deployment carries %d containers", len(containers))
+	}
+	containers[0].(map[string]any)["name"] = "not-the-controller"
+	_ = unstructured.SetNestedSlice(deploy.Object, containers, "spec", "template", "spec", "containers")
+
+	marker := api.callCount()
+	err := verifyLayer(t, api, 10*time.Second)
+	if err == nil {
+		t.Fatal("verify passed although the Deployment carries no container named controller")
+	}
+	if !strings.Contains(err.Error(), "declares no container named") || !strings.Contains(err.Error(), controllerContainerName) {
+		t.Errorf("error = %v, want the missing container named", err)
+	}
+	for _, call := range api.callsSince(marker) {
+		if strings.HasPrefix(call, "POST") {
+			t.Errorf("verify created an object although the probe should not have run: %q", call)
+		}
+	}
+	if n := api.countKind("Pod"); n != 0 {
+		t.Errorf("%d pods exist after the refused verify; the probe must not launch without a controller to probe for", n)
+	}
+}
+
 func TestApplyRefusesWithoutImageServices(t *testing.T) {
 	api := newFakeAPIServer(t)
 	kubeconfig := writeKubeconfig(t, api.server.URL)

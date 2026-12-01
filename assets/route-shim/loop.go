@@ -135,12 +135,25 @@ func (s *shim) domain(ctx context.Context) (domain, error) {
 // owned NodePort first and says why in the status — never admitted
 // with an exposure standing.
 func (s *shim) reconcileRoute(ctx context.Context, r route) error {
+	// A refusal the Route's own fields name is resolved before any
+	// cluster input is read: neither the backend lookup nor the domain
+	// read can change that verdict, so a failure of either (the
+	// domain-read Role deleted, an apiserver error) must not leave
+	// standing an exposure the Route itself already refuses. The
+	// removal and status paths are the same ones every refusal takes.
+	if v, refused := routeOnlyRefusal(r); refused {
+		if err := s.removeOwnedService(ctx, r); err != nil {
+			return err
+		}
+		return s.writeStatus(ctx, r, v)
+	}
 	// The backend read runs only under a name that can be a Service
 	// name: spec.to.name is the one Route field the CRD leaves
 	// unvalidated beyond nonempty, and the GET interpolates it into
-	// the request path. A malformed name skips the read; decide
-	// refuses it (and the refusal path below removes any exposure the
-	// Route used to own).
+	// the request path. routeOnlyRefusal above has already refused
+	// every other name; the label check stays as this boundary's own
+	// guard, so the decision layer and the request path each carry
+	// one and weakening either cannot open the lookup.
 	var svc *serviceSummary
 	if validDNS1123Label(r.Spec.To.Name) {
 		if stored, err := s.getService(ctx, r.Metadata.Namespace, r.Spec.To.Name); err != nil {
