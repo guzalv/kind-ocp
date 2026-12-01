@@ -134,15 +134,15 @@ The public surface is at the repo root: `kindocp/` (the provisioning
 façade), `config/`, `layers/` (the layer framework), and `provider/`
 (the runtime boundary future runtimes plug into). Implementations are
 under `internal/`: kind-as-library (`internal/provider/kind/`, pinned in
-go.mod), state, kube helpers, and `internal/layers/<name>/` for the six
-builtin layers. Supporting trees: `assets/` (embedded manifests +
-webhook source), `tools/` (regeneration and pinning tools),
-`test/integration/`, `examples/stackrox` and `examples/strimzi`
+go.mod), state, kube helpers, and `internal/layers/<name>/` for the
+seven builtin layers. Supporting trees: `assets/` (embedded manifests +
+webhook and controller source), `tools/` (regeneration and pinning
+tools), `test/integration/`, `examples/stackrox` and `examples/strimzi`
 (example only), and
 `internal/verify/` (the CO proof, imported only by tests, never by
 create).
 
-### The six layers (profile `full`, in apply order)
+### The seven layers (profile `full`, in apply order)
 
 | # | Layer | What it does | Verify check |
 |---|---|---|---|
@@ -152,6 +152,7 @@ create).
 | 4 | `openshift-api-crds` | the 19 real OpenShift CRDs (config, operator, security, and route groups), fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, cached per state root | all 19 Established **and** carrying the real schema (a placeholder swap FAILs) |
 | 5 | `platform-objects` | ~20 singleton objects (namespaces, ConfigMaps, ClusterOperators…) + the standard SCC set (13, `nonroot-v2` included), ported from OpenShift and regenerable from pinned upstream commits | every SCC of the set, the four control-plane ConfigMaps, singletons with populated status |
 | 6 | `scc-admission` | a Go mutating webhook that emulates SCC UID injection — see [What is proven](#what-is-proven); its image is built at create time and loaded into each cluster | a probe pod in a watched namespace runs with the injected UID |
+| 7 | `route-shim` | a Go controller that gives Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route; `status.ingress` populated the way the real router shapes it); its image is built at create time and loaded into each cluster | a throwaway Route over a serving pod is fetched back through its NodePort, and everything is cleaned up |
 
 `minimal` applies none (a plain kind cluster). Custom profiles select any
 subset; per-cluster overrides can run one cluster differently (for example
@@ -386,6 +387,8 @@ struct for its own.
 | platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
 | scc-admission scope | watched namespace `openshift-compliance`, injected UID `1001` | `layers.scc-admission.*` |
+| route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's) | `layers.route-shim.builderImage` (must be digest-pinned) |
+| route-shim scope | watched namespace `stackrox` (where the StackRox example releases its charts) | `layers.route-shim.*` |
 | CO catalog (proof only) | committed manifests in `internal/verify/compliance/catalog`, every image digest-pinned, served by `ghcr.io/complianceascode/compliance-operator-catalog@sha256:b5ad7b09…` | `make pin-compliance-catalog` |
 | StackRox charts (example only) | `stackrox-{central,secured-cluster-services} 500.0.0`, tarballs SHA-256-verified | constants in `examples/stackrox/chartpins` |
 | Strimzi catalog (example only) | the OperatorHub community bundle `strimzi-kafka-operator@sha256:85796fd7…` (CSV `1.3.2`, Kafka `4.3.2` digest-pinned from its image map), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `examples/strimzi/catalog` | constants in `examples/strimzi/strimizipins` — `make pin-strimzi-catalog` |

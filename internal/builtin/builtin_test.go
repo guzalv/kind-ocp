@@ -11,7 +11,7 @@ import (
 // every added layer extends it deliberately.
 func TestRegistrationOrder(t *testing.T) {
 	reg := NewRegistry()
-	want := []string{"config-openshift", "node-labels", "olm", "openshift-api-crds", "platform-objects", "scc-admission"}
+	want := []string{"config-openshift", "node-labels", "olm", "openshift-api-crds", "platform-objects", "scc-admission", "route-shim"}
 	if got := reg.Names(); !slices.Equal(got, want) {
 		t.Errorf("builtin registry = %v, want %v", got, want)
 	}

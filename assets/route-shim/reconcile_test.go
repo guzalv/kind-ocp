@@ -1,0 +1,480 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// The decision core's tests: every refusal, the host derivation, the
+// port resolution, and the rendered shapes — no I/O anywhere.
+
+func testRoute(name string, mutate func(*route)) route {
+	r := route{}
+	r.Metadata.Name = name
+	r.Metadata.Namespace = testNamespace
+	r.Metadata.UID = "route-uid-" + name
+	r.Metadata.ResourceVersion = "1"
+	r.Spec.To.Name = "web"
+	r.Spec.Port = &struct {
+		TargetPort intOrString `json:"targetPort"`
+	}{TargetPort: intOrString{IsString: true, Str: "http"}}
+	if mutate != nil {
+		mutate(&r)
+	}
+	return r
+}
+
+func testService() *serviceSummary {
+	return &serviceSummary{
+		Name:     "web",
+		Selector: map[string]string{"app": "web"},
+		Ports: []servicePort{
+			{Name: "http", Port: 80, TargetPort: intOrString{IsString: true, Str: "webhttp"}},
+			{Name: "https", Port: 443, TargetPort: intOrString{Int: 8443}},
+		},
+	}
+}
+
+func TestDecide(t *testing.T) {
+	cases := []struct {
+		name       string
+		route      route
+		svc        *serviceSummary
+		domain     domain
+		wantAdmit  bool
+		wantReason string
+		wantHost   string
+		wantPort   int64
+		wantTarget intOrString
+	}{
+		{
+			name: "passthrough with an explicit host is admitted",
+			route: testRoute("central", func(r *route) {
+				r.Spec.Host = "central.example.com"
+				r.Spec.TLS = &struct {
+					Termination string `json:"termination"`
+				}{Termination: "passthrough"}
+			}),
+			svc: testService(), wantAdmit: true, wantHost: "central.example.com",
+			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
+		},
+		{
+			name: "a named targetPort resolves against the Service's port names",
+			route: testRoute("central", func(r *route) {
+				r.Spec.Host = "central.example.com"
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "http"}
+			}),
+			svc: testService(), wantAdmit: true, wantHost: "central.example.com",
+			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
+		},
+		{
+			name: "a hostless Route takes its host from the IngressController domain",
+			route: testRoute("central", func(r *route) {
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "https"}
+			}),
+			svc: testService(), domain: "apps.kind-platform.example.com",
+			wantAdmit: true, wantHost: "central-stackrox.apps.kind-platform.example.com",
+			wantPort: 443, wantTarget: intOrString{Int: 8443},
+		},
+		{
+			name: "reencrypt is admitted with passthrough semantics",
+			route: testRoute("central-reencrypt", func(r *route) {
+				r.Spec.Host = "reencrypt.example.com"
+				r.Spec.TLS = &struct {
+					Termination string `json:"termination"`
+				}{Termination: "reencrypt"}
+			}),
+			svc: testService(), wantAdmit: true, wantHost: "reencrypt.example.com",
+			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
+		},
+		{
+			name:      "a Route with no TLS is admitted",
+			route:     testRoute("plain", func(r *route) { r.Spec.Host = "plain.example.com" }),
+			svc:       testService(),
+			wantAdmit: true, wantHost: "plain.example.com", wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
+		},
+		{
+			name: "a numeric targetPort matches the pod port a Service port targets",
+			route: testRoute("bynumber", func(r *route) {
+				r.Spec.Host = "n.example.com"
+				r.Spec.Port.TargetPort = intOrString{Int: 8443}
+			}),
+			svc: testService(), wantAdmit: true, wantHost: "n.example.com",
+			wantPort: 443, wantTarget: intOrString{Int: 8443},
+		},
+		{
+			name: "an unset spec.port takes the Service's only port",
+			route: testRoute("single", func(r *route) {
+				r.Spec.Host = "s.example.com"
+				r.Spec.Port = nil
+			}),
+			svc: &serviceSummary{Name: "web", Selector: map[string]string{"app": "web"},
+				Ports: []servicePort{{Name: "only", Port: 8080, TargetPort: intOrString{Int: 8080}}}},
+			wantAdmit: true, wantHost: "s.example.com", wantPort: 8080, wantTarget: intOrString{Int: 8080},
+		},
+		{
+			name: "edge termination is refused, not silently forwarded",
+			route: testRoute("edge", func(r *route) {
+				r.Spec.Host = "edge.example.com"
+				r.Spec.TLS = &struct {
+					Termination string `json:"termination"`
+				}{Termination: "edge"}
+			}),
+			svc: testService(), wantReason: reasonUnsupportedTLS,
+		},
+		{
+			name: "a hostless Route with no domain source is refused naming the source",
+			route: testRoute("hostless", func(r *route) {
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "https"}
+			}),
+			svc: testService(), wantReason: reasonNoDomainSource,
+		},
+		{
+			name: "a missing backend Service is a named refusal",
+			route: testRoute("nobackend", func(r *route) {
+				r.Spec.Host = "nb.example.com"
+			}),
+			svc: nil, wantReason: reasonBackendMissing,
+		},
+		{
+			name: "a selectorless backend is refused: the shim routes by selector",
+			route: testRoute("eps", func(r *route) {
+				r.Spec.Host = "eps.example.com"
+			}),
+			svc:        &serviceSummary{Name: "web", Ports: []servicePort{{Port: 80}}},
+			wantReason: reasonBackendShape,
+		},
+		{
+			name: "an unresolved named targetPort is refused naming it",
+			route: testRoute("badport", func(r *route) {
+				r.Spec.Host = "bp.example.com"
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "grpc"}
+			}),
+			svc: testService(), wantReason: reasonPortUnresolved,
+		},
+		{
+			name: "an unset spec.port over several Service ports is refused, not guessed",
+			route: testRoute("multi", func(r *route) {
+				r.Spec.Host = "m.example.com"
+				r.Spec.Port = nil
+			}),
+			svc: testService(), wantReason: reasonPortUnresolved,
+		},
+		{
+			name: "an unresolved numeric targetPort is refused",
+			route: testRoute("badnum", func(r *route) {
+				r.Spec.Host = "bn.example.com"
+				r.Spec.Port.TargetPort = intOrString{Int: 9999}
+			}),
+			svc: testService(), wantReason: reasonPortUnresolved,
+		},
+		{
+			name: "a Route name too long for the derived Service name is refused",
+			route: testRoute("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", func(r *route) {
+				r.Spec.Host = "long.example.com"
+			}),
+			svc: testService(), wantReason: reasonUnsupportedName,
+		},
+		{
+			name: "a non-Service target kind is refused",
+			route: testRoute("kind", func(r *route) {
+				r.Spec.Host = "k.example.com"
+				r.Spec.To.Kind = "Deployment"
+			}),
+			svc: testService(), wantReason: reasonBackendShape,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := decide(tc.route, tc.svc, tc.domain)
+			if v.admitted != tc.wantAdmit {
+				t.Fatalf("admitted = %v (reason %q, message %q), want %v", v.admitted, v.reason, v.message, tc.wantAdmit)
+			}
+			if tc.wantReason != "" && v.reason != tc.wantReason {
+				t.Fatalf("reason = %q, want %q (message %q)", v.reason, tc.wantReason, v.message)
+			}
+			if tc.wantAdmit {
+				if v.host != tc.wantHost {
+					t.Errorf("host = %q, want %q", v.host, tc.wantHost)
+				}
+				if v.backend.port != tc.wantPort {
+					t.Errorf("backend port = %d, want %d", v.backend.port, tc.wantPort)
+				}
+				if v.backend.targetPort != tc.wantTarget {
+					t.Errorf("backend targetPort = %+v, want %+v", v.backend.targetPort, tc.wantTarget)
+				}
+				if len(v.backend.selector) != 1 || v.backend.selector["app"] != "web" {
+					t.Errorf("backend selector = %v, want the target Service's", v.backend.selector)
+				}
+			}
+		})
+	}
+}
+
+// The no-domain message must name the missing source: it is the one
+// refusal whose cause lives outside the Route's own namespace.
+func TestNoDomainRefusalNamesTheDomainSource(t *testing.T) {
+	v := decide(testRoute("hostless", nil), testService(), "")
+	if v.admitted {
+		t.Fatal("a hostless Route with no domain was admitted")
+	}
+	for _, want := range []string{"IngressController", "openshift-ingress-operator", "platform-objects"} {
+		if !strings.Contains(v.message, want) {
+			t.Errorf("message %q does not name %q", v.message, want)
+		}
+	}
+}
+
+// The edge refusal must name the termination mode it refuses, and never
+// mention anything else under spec.tls.
+func TestEdgeRefusalNamesTheTermination(t *testing.T) {
+	v := decide(testRoute("edge", func(r *route) {
+		r.Spec.TLS = &struct {
+			Termination string `json:"termination"`
+		}{Termination: "edge"}
+	}), testService(), "domain.example.com")
+	if v.admitted || v.reason != reasonUnsupportedTLS {
+		t.Fatalf("verdict = %+v, want the unsupported-termination refusal", v)
+	}
+	if !strings.Contains(v.message, "edge") {
+		t.Errorf("message %q does not name the termination mode", v.message)
+	}
+}
+
+func TestDesiredServiceJSON(t *testing.T) {
+	r := testRoute("central", nil)
+	v := decide(r, testService(), "apps.example.com")
+	body, err := desiredServiceJSON(r, v.backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["kind"] != "Service" || obj["apiVersion"] != "v1" {
+		t.Fatalf("object = %v", obj)
+	}
+	metadata := obj["metadata"].(map[string]any)
+	if metadata["name"] != "central-route-shim" || metadata["namespace"] != "stackrox" {
+		t.Errorf("metadata = %v, want the derived name in the Route's namespace", metadata)
+	}
+	refs := metadata["ownerReferences"].([]any)
+	if len(refs) != 1 {
+		t.Fatalf("ownerReferences = %v, want exactly one", refs)
+	}
+	ref := refs[0].(map[string]any)
+	if ref["apiVersion"] != routeAPIVersion || ref["kind"] != routeKind || ref["uid"] != r.Metadata.UID {
+		t.Errorf("ownerReference = %v, want it to name this Route", ref)
+	}
+	if ref["controller"] != true {
+		t.Errorf("controller = %v, want true (the controlling owner)", ref["controller"])
+	}
+	spec := obj["spec"].(map[string]any)
+	if spec["type"] != "NodePort" {
+		t.Errorf("type = %v, want NodePort", spec["type"])
+	}
+	sel := spec["selector"].(map[string]any)
+	if sel["app"] != "web" || len(sel) != 1 {
+		t.Errorf("selector = %v, want the target Service's", sel)
+	}
+	ports := spec["ports"].([]any)
+	if len(ports) != 1 {
+		t.Fatalf("ports = %v, want exactly one", ports)
+	}
+	port := ports[0].(map[string]any)
+	if port["port"].(float64) != 80 {
+		t.Errorf("port = %v, want the resolved Service port 80", port["port"])
+	}
+	if port["targetPort"] != "webhttp" {
+		t.Errorf("targetPort = %v, want the resolved pod port name", port["targetPort"])
+	}
+}
+
+func TestOwnership(t *testing.T) {
+	r := testRoute("central", nil)
+	stored := func(ownerUID string) serviceObject {
+		metadata := map[string]any{"name": "central-route-shim", "uid": "svc-uid"}
+		if ownerUID != "" {
+			metadata["ownerReferences"] = []any{map[string]any{
+				"apiVersion": routeAPIVersion, "kind": routeKind, "uid": ownerUID,
+			}}
+		}
+		return serviceObject{raw: map[string]any{"metadata": metadata}}
+	}
+	if got := ownershipOf(stored(r.Metadata.UID), r); got != ownedByThisRoute {
+		t.Errorf("ownership(this Route) = %v, want ownedByThisRoute", got)
+	}
+	if got := ownershipOf(stored("an-older-route-uid"), r); got != ownedByStaleRoute {
+		t.Errorf("ownership(stale Route) = %v, want ownedByStaleRoute", got)
+	}
+	if got := ownershipOf(stored(""), r); got != foreignService {
+		t.Errorf("ownership(no owner) = %v, want foreignService", got)
+	}
+}
+
+// The update path must carry the apiserver-owned fields: an update
+// that dropped the allocated nodePort would churn the exposure, and
+// one that dropped clusterIP would be rejected.
+func TestUpdateServiceJSONCarriesApIServerFields(t *testing.T) {
+	stored := serviceObject{raw: map[string]any{
+		"metadata": map[string]any{"name": "central-route-shim", "uid": "svc-uid", "resourceVersion": "42"},
+		"spec": map[string]any{
+			"type":      "NodePort",
+			"clusterIP": "10.96.0.17",
+			"selector":  map[string]any{"app": "old"},
+			"ports":     []any{map[string]any{"port": 8080, "targetPort": "old", "nodePort": 31234}},
+		},
+	}}
+	b := backend{selector: map[string]string{"app": "web"}, port: 80, targetPort: intOrString{IsString: true, Str: "webhttp"}}
+	body, err := stored.updateServiceJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		t.Fatal(err)
+	}
+	spec := obj["spec"].(map[string]any)
+	if spec["clusterIP"] != "10.96.0.17" {
+		t.Errorf("clusterIP = %v, want the stored one carried", spec["clusterIP"])
+	}
+	port := spec["ports"].([]any)[0].(map[string]any)
+	if port["nodePort"].(float64) != 31234 {
+		t.Errorf("nodePort = %v, want the allocated one carried", port["nodePort"])
+	}
+	if port["port"].(float64) != 80 || port["targetPort"] != "webhttp" {
+		t.Errorf("port = %v, want the resolved backend", port)
+	}
+	if spec["selector"].(map[string]any)["app"] != "web" {
+		t.Errorf("selector = %v, want the updated one", spec["selector"])
+	}
+	metadata := obj["metadata"].(map[string]any)
+	if metadata["resourceVersion"] != "42" {
+		t.Errorf("resourceVersion = %v, want the stored one carried (conflict, not clobber)", metadata["resourceVersion"])
+	}
+}
+
+func TestServiceMatches(t *testing.T) {
+	b := backend{selector: map[string]string{"app": "web"}, port: 80, targetPort: intOrString{IsString: true, Str: "webhttp"}}
+	matching := serviceObject{raw: map[string]any{
+		"spec": map[string]any{
+			"type":     "NodePort",
+			"selector": map[string]any{"app": "web"},
+			"ports":    []any{map[string]any{"port": 80, "targetPort": "webhttp", "nodePort": 31000}},
+		},
+	}}
+	if !matching.serviceMatches(b) {
+		t.Error("a Service carrying exactly the resolved backend should match")
+	}
+	drifted := []serviceObject{
+		{raw: map[string]any{"spec": map[string]any{"type": "ClusterIP", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 80, "targetPort": "webhttp"}}}}},
+		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "other"}, "ports": []any{map[string]any{"port": 80, "targetPort": "webhttp"}}}}},
+		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 8080, "targetPort": "webhttp"}}}}},
+		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 80, "targetPort": "other"}}}}},
+		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{
+			map[string]any{"port": 80, "targetPort": "webhttp"}, map[string]any{"port": 443, "targetPort": 8443}}}}},
+	}
+	for i, s := range drifted {
+		if s.serviceMatches(b) {
+			t.Errorf("drifted Service %d matched the backend; only the shim's own fields decide a match", i)
+		}
+	}
+}
+
+func TestStatusJSONAndMatches(t *testing.T) {
+	r := testRoute("central", func(r *route) { r.Spec.Host = "central.example.com" })
+	admitted := decide(r, testService(), "")
+	body, err := statusJSON(r, admitted, "2026-12-01T10:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rendered route
+	if err := json.Unmarshal(body, &rendered); err != nil {
+		t.Fatal(err)
+	}
+	ing := rendered.Status.Ingress
+	if len(ing) != 1 {
+		t.Fatalf("ingress = %+v, want exactly one entry (one shim, one routerName)", ing)
+	}
+	if ing[0].Host != "central.example.com" || ing[0].RouterName != "default" || ing[0].WildcardPolicy != "None" {
+		t.Errorf("ingress = %+v, want the host, the default router name, and the defaulted wildcard policy", ing[0])
+	}
+	cond := ing[0].Conditions[0]
+	if cond.Type != "Admitted" || cond.Status != "True" || cond.LastTransitionTime != "2026-12-01T10:00:00Z" {
+		t.Errorf("condition = %+v, want Admitted/True with the fresh time", cond)
+	}
+
+	// The same verdict against a Route already carrying that status
+	// must be a no-op, and a status flip must refresh the time.
+	var live route
+	if err := json.Unmarshal(body, &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Metadata = r.Metadata
+	if !statusMatches(live, admitted, "2026-12-01T10:00:05Z") {
+		t.Error("a settled status should match and cost no write")
+	}
+	refused := refuse(reasonNoDomainSource, "no domain")
+	if statusMatches(live, refused, "2026-12-01T10:00:05Z") {
+		t.Error("a refusal must not match an admitted status")
+	}
+	refusedBody, err := statusJSON(live, refused, "2026-12-01T10:00:05Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flipped route
+	if err := json.Unmarshal(refusedBody, &flipped); err != nil {
+		t.Fatal(err)
+	}
+	cond = flipped.Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonNoDomainSource || cond.LastTransitionTime != "2026-12-01T10:00:05Z" {
+		t.Errorf("flipped condition = %+v, want False, the reason, and a fresh time", cond)
+	}
+
+	// A status flip that does not change the condition's status keeps
+	// the recorded transition time.
+	steady, err := statusJSON(flipped, refused, "2026-12-01T11:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steadyRendered route
+	if err := json.Unmarshal(steady, &steadyRendered); err != nil {
+		t.Fatal(err)
+	}
+	if got := steadyRendered.Status.Ingress[0].Conditions[0].LastTransitionTime; got != "2026-12-01T10:00:05Z" {
+		t.Errorf("lastTransitionTime = %q, want preserved while the condition's status is unchanged", got)
+	}
+}
+
+func TestRouteHost(t *testing.T) {
+	if got := routeHost(testRoute("central", nil), "apps.example.com"); got != "central-stackrox.apps.example.com" {
+		t.Errorf("host = %q, want name-namespace.domain", got)
+	}
+	if got := routeHost(testRoute("central", func(r *route) { r.Spec.Host = "set.example.com" }), "apps.example.com"); got != "set.example.com" {
+		t.Errorf("host = %q, want spec.host to win", got)
+	}
+}
+
+func TestValidDNS1123Label(t *testing.T) {
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"central-route-shim", true},
+		{"a", true},
+		{"0-9-a", true},
+		{"-leading", false},
+		{"trailing-", false},
+		{"Upper", false},
+		{"under_score", false},
+		{strings.Repeat("a", 63), true},
+		{strings.Repeat("a", 64), false},
+	}
+	for _, tc := range cases {
+		if got := validDNS1123Label(tc.name); got != tc.want {
+			t.Errorf("validDNS1123Label(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

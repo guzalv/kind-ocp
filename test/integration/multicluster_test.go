@@ -175,7 +175,7 @@ func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, 
 }
 
 // TestCreateDefaultCountFullProfileAndVerify is the canonical run:
-// the default count (2) with the default profile (full, all six
+// the default count (2) with the default profile (full, all seven
 // layers) on a real Docker daemon. Both clusters come up (cluster 1
 // first, cluster 2 concurrently — the create path's fan-out), every
 // layer's check passes on both, the cross-cluster NodePort check
@@ -205,8 +205,8 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 		if rec.Name != want || rec.Status != kindocp.RecordStatusComplete {
 			t.Errorf("records[%d] = %+v, want complete %s", i, rec, want)
 		}
-		if len(rec.Layers) != 6 {
-			t.Errorf("records[%d] layers = %v, want all six of the full profile", i, rec.Layers)
+		if len(rec.Layers) != 7 {
+			t.Errorf("records[%d] layers = %v, want all seven of the full profile", i, rec.Layers)
 		}
 	}
 
@@ -300,8 +300,8 @@ func TestCreateCountThreeConcurrent(t *testing.T) {
 	seen := map[string]bool{}
 	for i, rec := range records {
 		want := fmt.Sprintf("%s-%d", prefix, i+1)
-		if rec.Name != want || rec.Status != kindocp.RecordStatusComplete || len(rec.Layers) != 6 {
-			t.Errorf("records[%d] = %+v, want complete %s with all six layers", i, rec, want)
+		if rec.Name != want || rec.Status != kindocp.RecordStatusComplete || len(rec.Layers) != 7 {
+			t.Errorf("records[%d] = %+v, want complete %s with all seven layers", i, rec, want)
 		}
 		if rec.InstanceID == "" || seen[rec.InstanceID] {
 			t.Errorf("records[%d] instance %q is empty or repeated; three clusters must be three distinct instances", i, rec.InstanceID)

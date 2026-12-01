@@ -1458,7 +1458,7 @@ Decisions beyond the sources:
     file is regenerated (digest + size bound), every "18 CRDs"
     reference in code, comments, and docs is updated, and the
     layer's tests grow with the table.
-  - [ ] 3. **Route shim layer.** A new builtin layer, `route-shim`,
+  - [x] 3. **Route shim layer.** A new builtin layer, `route-shim`,
     on the scc-admission precedent: a Go controller image built at
     create from embedded source (digest-pinned builder,
     content-hashed tag, `imagePullPolicy: Never`), running in-cluster
@@ -1476,9 +1476,9 @@ Decisions beyond the sources:
     stays CRD-only — so a custom profile running route-shim without
     platform-objects gets a defined refusal, not an invented domain:
     a Route with no `spec.host` and no `IngressController default`
-    to read is admitted with the Admitted condition False, the reason
-    naming the missing domain source (the same refusal shape as the
-    no-selector one), and that path is unit-tested.
+    to read is not admitted (the Admitted condition False), the
+    reason naming the missing domain source (the same refusal shape
+    as the no-selector one), and that path is unit-tested.
     Apply and Verify end in a live self-test probe (a throwaway
     Route over a serving pod; a client pod fetches the workload's
     response through the NodePort; everything cleaned up), and the
@@ -1507,11 +1507,11 @@ Decisions beyond the sources:
   - [ ] 5. **Pins inventory, docs, budget.** check-pins inventory
     entries or recorded exclusions for every new pinned input (the
     monitoring bundle and its images, the route-shim and monitoring
-    builder images), the entry-set tests updated; README pins-table
-    rows and the "where real OpenShift remains necessary" lines (root
-    and Strimzi — their Route-API-absent claims were reworded to the
-    CRD-applied/no-router truth when increment 2 landed; increment 3
-    reworks them for the shim's NodePort reachability); docs/maintenance.md
+    builder images), the entry-set tests updated; the "where real
+    OpenShift remains necessary" lines (root and Strimzi — their
+    Route-API-absent claims were reworded to the CRD-applied/no-router
+    truth when increment 2 landed; this increment reworks them for
+    the shim's NodePort reachability); docs/maintenance.md
     bump procedures; §5.2's create-cost budget re-measured with the
     new layers; the roadmap checkbox once every increment above has
     landed.
@@ -3380,3 +3380,123 @@ Per-increment sections land below as the increments land.
   5 changed manifests at the newest stable payload's commit — is
   the same signal the 18-manifest comparison already reported, with
   the Route manifest among the unchanged).
+
+### The Route shim (increment 3)
+
+- The layer is `internal/layers/routeshim`, registered after
+  scc-admission (the Route CRD it needs precedes it; the registration
+  comment at `internal/builtin` now documents dependency-safe order
+  instead of "scc-admission last by convention"). The controller
+  source is `assets/route-shim` — a standalone stdlib-only module
+  (main, kubehttp, reconcile, loop), in place a normal tested package
+  of this repo, copied into the docker build context the way
+  scc-admission's webhook source is: digest-pinned builder (its own
+  constant, same digest as scc-admission's today, bumpable alone),
+  content-hashed tag (`localhost/kind-ocp/route-shim:sha256-…`),
+  `imagePullPolicy: Never`, scratch final stage.
+- The controller polls (2 s interval, a list per watched namespace —
+  no watch stream, so no resourceVersion bookkeeping), and every
+  reconcile re-reads the Route's own inputs, so backend and domain
+  changes converge within one interval. Readiness (`/healthz` on
+  8081) turns ready only after one full pass over every watched
+  namespace succeeds. Its RBAC is exactly what the reconcile issues:
+  get/list routes, update routes/status, get/create/update/delete
+  services in each watched namespace, plus get on
+  ingresscontrollers/default alone (`resourceNames`) in
+  openshift-ingress-operator. No Secrets, no pods, no watch verbs.
+- The verdict core (`assets/route-shim/reconcile.go`) is pure —
+  Route, target Service, and domain in; verdict, Service shape, and
+  status shape out — and the refusal set is: edge termination (the
+  shim cannot terminate TLS, and an edge Route's backend port is
+  plain HTTP, so the Route's HTTPS contract is unservable — refused
+  rather than silently forwarded), a selectorless backend (the shim
+  routes by the Service's pod selector, not by Endpoints), a missing
+  backend, an unresolved targetPort (including no spec.port over a
+  multi-port Service — one NodePort per Route, so ambiguity is
+  refused, not guessed), a non-Service target kind, a Route name too
+  long for the derived Service name, a hostless Route with no domain
+  source (Admitted=False, reason `NoDomainSource`, message naming the
+  IngressController default in openshift-ingress-operator — the shim
+  never invents a domain), a foreign Service under the derived name
+  (never modified, reason `ServiceNameCollision`), and a Service
+  still owned by a previous Route instance of the same name (the
+  garbage collector's to remove, reason `StaleOwnedService`). A
+  refusal removes the owned NodePort first — never admitted with an
+  exposure standing. The no-domain refusal leaving no owned NodePort
+  is unit-tested at both levels (the verdict and the loop against
+  the fake apiserver).
+- Admitted Routes get the owned Service `<route-name>-route-shim`
+  (type NodePort, the target Service's selector copied, the
+  spec.port.targetPort resolved against that Service's ports — a
+  name matches a Service port name and carries its pod targetPort
+  through, a number matches a pod port, an unset spec.port takes a
+  single-port Service's one port), owned through an ownerReference
+  naming the Route's UID with `controller: true`, so the apiserver's
+  GC removes it with the Route and a recreated Route can never
+  inherit the predecessor's Service. Updates carry the stored
+  clusterIP and the allocated nodePort (an update that dropped them
+  would churn the exposure or be rejected); deletes are
+  UID-preconditioned. `status.ingress` is written through the status
+  subresource — host (spec.host, else `<name>-<namespace>.<domain>`
+  read live from the IngressController default), routerName
+  "default", wildcardPolicy, the Admitted condition — and the write
+  is skipped when the stored status already says it, so a settled
+  cluster costs the poll nothing but reads.
+- The controller never decodes Route TLS key material: its route
+  type carries `spec.tls.termination` and nothing else under
+  spec.tls (a render_test pins this against the embedded source), so
+  certificate and key fields can never be logged. Route read access
+  still includes those fields — CI credentials should be disposable,
+  the same caution the CRD's schema implies.
+- The self-test probe (Apply and Verify, per watched namespace) is
+  the exposure path itself: a serving pod and Service, a throwaway
+  Route with an explicit host (so the probe passes in any profile,
+  including one without platform-objects — the hostless domain path
+  is the integration suite's proof), a bounded wait for admission
+  and the owned NodePort, a client pod fetching the response through
+  nodeIP:nodePort, and a cleanup that deletes every probe object
+  under a UID precondition and then waits for the GC to remove the
+  owned Service with the deleted Route — the ownership design's
+  live proof. Probe objects carry a `route-shim.kind-ocp.io/
+  self-test` label; an interrupted run's leftovers are removed by
+  the next run before anything is created, so a crashed probe can
+  neither wedge the next one nor leak an exposure. Verify also reads
+  the stored RBAC back and fails on drift from the rendered shape
+  (the scc-admission registration precedent: server-side apply
+  preserves a foreign manager's fields, and a broadened Role is a
+  security-relevant drift a passing probe says nothing about), and
+  binds its probe to the cluster instance exactly as scc-admission
+  does.
+- Scope: `watchedNamespaces` (default `[stackrox]`, created if
+  absent — the namespace the StackRox example releases its charts
+  into, the deploying consumer this layer exists for; a consumer
+  releasing elsewhere overrides it). The RBAC, the poll, and the
+  probe are all scoped to that list. A namespace that leaves the
+  list keeps its Role and objects, merely unwatched — the layer
+  never deletes a namespace (the scc-admission precedent).
+- The strimzi example's workload wording carry-over from
+  increment 2's review was left for increment 5's README/docs pass;
+  the smoke-Route assertions carry-over (backend name, passthrough
+  termination, NestedSlice type errors) is folded into
+  `TestCreateWithOpenshiftAPICRDsLayer`.
+- Verified live (2026-12-01, Docker Desktop 28.1.1): the hermetic
+  suite passes (`go test ./...`, golangci-lint 0 issues), including
+  the controller's decision table (every refusal), the loop against
+  a fake apiserver (create, converge, idempotence, refusal-removes,
+  collision, stale-owner, backend update, preconditioned delete),
+  and the layer's converge/verify against a fake that simulates
+  kubelet, controller, and GC. The Docker-gated integration test
+  `TestCreateWithRouteShimLayer` passed (71.9 s) on the
+  three-layer profile [openshift-api-crds, platform-objects,
+  route-shim]: the controller image built at create (3.9 s) and
+  loaded, verify passes, and independently of the layer's own probe
+  the test proved the controller Deployment Available with the
+  content-hashed image, the hostless Route admitted with the
+  domain-derived host (`it-route-shim-stackrox.apps.
+  kind-platform.example.com`), the owned Service's shape (NodePort,
+  copied selector, resolved port 80→8080, the Route's
+  ownerReference), the response `route-shim self-test ok` fetched
+  through nodeIP:nodePort by a client pod, both live refusals (edge
+  → `UnsupportedTermination`, selectorless backend →
+  `UnsupportedBackend`) leaving no owned Service, and the GC
+  removing the owned Service with the deleted Route.

@@ -53,3 +53,30 @@ var SCCAdmissionWebhookMain string
 //
 //go:embed scc-admission/patch.go
 var SCCAdmissionWebhookPatch string
+
+// RouteShimControllerMain is the route-shim layer's controller, one of
+// the four source files of the image the layer builds at create time.
+// In place a normal, tested package of this repo; copied into the
+// build context, a standalone stdlib-only module, so the image carries
+// exactly the reviewed source.
+//
+//go:embed route-shim/main.go
+var RouteShimControllerMain string
+
+// RouteShimControllerKubehttp is the controller's apiserver client.
+// See RouteShimControllerMain.
+//
+//go:embed route-shim/kubehttp.go
+var RouteShimControllerKubehttp string
+
+// RouteShimControllerReconcile is the controller's decision core: the
+// pure reconcile, status, and Service logic. See RouteShimControllerMain.
+//
+//go:embed route-shim/reconcile.go
+var RouteShimControllerReconcile string
+
+// RouteShimControllerLoop is the controller's poll loop and I/O. See
+// RouteShimControllerMain.
+//
+//go:embed route-shim/loop.go
+var RouteShimControllerLoop string

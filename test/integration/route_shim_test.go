@@ -1,0 +1,466 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
+	"github.com/guzalv/kind-ocp/kindocp"
+)
+
+// routeShimProfileLayers is everything the route-shim layer builds on,
+// in registration order: the Route CRD (openshift-api-crds) and the
+// IngressController default the hostless-Route domain comes from
+// (platform-objects). The profile is not "full" — this test is only
+// about the route-shim slice.
+var routeShimProfileLayers = []string{"openshift-api-crds", "platform-objects", routeshim.Name}
+
+// The GVRs this test reads directly, independently of the layer's own
+// table.
+var (
+	itRouteGVR = schema.GroupVersionResource{Group: "route.openshift.io", Version: "v1", Resource: "routes"}
+	itICGVR    = schema.GroupVersionResource{Group: "operator.openshift.io", Version: "v1", Resource: "ingresscontrollers"}
+)
+
+// TestCreateWithRouteShimLayer exercises the route-shim layer end to
+// end on a real Docker daemon: create with the three-layer profile
+// (the controller image built and loaded at create), verify passes,
+// and the exposure path holds independently of the layer's own
+// probe — a Route over a serving pod is admitted with a
+// domain-derived host, its owned NodePort Service carries the copied
+// selector and the resolved port, and a client pod fetches the
+// workload's response through the NodePort. The refusals are live too:
+// an edge-terminated Route and a selectorless backend are not
+// admitted, and neither leaves an owned Service behind. Deleting the
+// Route removes the owned Service through the apiserver's garbage
+// collector.
+func TestCreateWithRouteShimLayer(t *testing.T) {
+	requireDocker(t)
+	ctx := context.Background()
+	prefix := randomPrefix(t)
+	cluster := prefix + "-1"
+	stateRoot := filepath.Join(t.TempDir(), "state")
+
+	tweak := func(cfg *config.Config) {
+		cfg.Profiles = map[string]config.Profile{"route-shim-slice": {Layers: routeShimProfileLayers}}
+		cfg.Profile = "route-shim-slice"
+	}
+	client, _ := testClientAt(t, prefix, stateRoot, tweak, nil)
+	if _, err := client.Delete(ctx); err != nil {
+		t.Fatalf("pre-clean delete: %v", err)
+	}
+	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+
+	// 1. Create with the layer applied: this run pays the docker build
+	// of the controller image and the image load into the node.
+	records, err := client.Create(ctx)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if len(records) != 1 || records[0].Name != cluster {
+		t.Fatalf("records = %+v, want one record for %s", records, cluster)
+	}
+	if records[0].Status != kindocp.RecordStatusComplete {
+		t.Fatalf("record status = %s, want complete", records[0].Status)
+	}
+	if !slices.Equal(records[0].Layers, routeShimProfileLayers) {
+		t.Fatalf("record layers = %v, want %v in registration order", records[0].Layers, routeShimProfileLayers)
+	}
+
+	results, err := client.Verify(ctx, nil)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, results, routeShimProfileLayers, "after create")
+
+	kcPath, err := client.Kubeconfig(ctx, cluster)
+	if err != nil {
+		t.Fatalf("kubeconfig: %v", err)
+	}
+	kubeClient, err := kube.NewClient(kcPath)
+	if err != nil {
+		t.Fatalf("building kube client: %v", err)
+	}
+	cs := kubeClient.Clientset
+
+	// The controller Deployment is Available, running the locally
+	// built image with pull policy Never.
+	deployment, err := cs.AppsV1().Deployments("route-shim").Get(ctx, "route-shim-controller", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the controller deployment: %v", err)
+	}
+	if available, why := kube.DeploymentAvailable(deployment); !available {
+		t.Fatalf("the controller deployment is not Available: %s", why)
+	}
+	controllerImage := deployment.Spec.Template.Spec.Containers[0].Image
+	if !strings.Contains(controllerImage, "localhost/kind-ocp/route-shim:sha256-") {
+		t.Errorf("controller image = %q, want the locally built, content-hashed reference", controllerImage)
+	}
+	if deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy != corev1.PullNever {
+		t.Errorf("imagePullPolicy = %q, want Never (the image exists only on the node)", deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy)
+	}
+	if env := deployment.Spec.Template.Spec.Containers[0].Env; len(env) != 1 || env[0].Name != "ROUTE_SHIM_WATCHED_NAMESPACES" || env[0].Value != "stackrox" {
+		t.Errorf("controller env = %+v, want the watched-namespace wiring for the default scope", deployment.Spec.Template.Spec.Containers[0].Env)
+	}
+
+	// The domain source the hostless-Route host is derived from.
+	ic, err := kubeClient.Dynamic.Resource(itICGVR).Namespace("openshift-ingress-operator").Get(ctx, "default", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the IngressController default: %v", err)
+	}
+	domain, _, _ := unstructured.NestedString(ic.Object, "spec", "domain")
+	if domain == "" {
+		t.Fatal("the IngressController default carries no spec.domain")
+	}
+
+	// The exposure path, independently of the layer's probe: a serving
+	// pod, its Service, and a hostless Route of the chart's passthrough
+	// shape. The host must be derived from the domain.
+	serving := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "it-route-shim-serve", Labels: map[string]string{"app": "it-route-shim"}},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:            "serve",
+				Image:           controllerImage,
+				ImagePullPolicy: corev1.PullNever,
+				Args:            []string{"serve"},
+				Ports:           []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}},
+			}},
+		},
+	}
+	if err := cs.CoreV1().Pods("stackrox").Delete(ctx, serving.Name, metav1.DeleteOptions{}); err == nil {
+		// A leftover from an interrupted run; wait for it to go.
+		_ = kube.WaitForCondition(ctx, 30*time.Second, "the leftover serving pod to go", "leftover serving pod", func(ctx context.Context) (bool, string) {
+			_, err := cs.CoreV1().Pods("stackrox").Get(ctx, serving.Name, metav1.GetOptions{})
+			return err != nil, ""
+		})
+	}
+	if _, err := cs.CoreV1().Pods("stackrox").Create(ctx, serving, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the serving pod: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cs.CoreV1().Pods("stackrox").Delete(context.Background(), serving.Name, metav1.DeleteOptions{})
+	})
+	if err := kube.WaitForPodRunning(ctx, cs, "stackrox", serving.Name, 2*time.Minute); err != nil {
+		t.Fatalf("the serving pod did not run: %v", err)
+	}
+
+	backendService := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "it-route-shim"},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "it-route-shim"},
+			Ports:    []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt32(8080)}},
+		},
+	}
+	if _, err := cs.CoreV1().Services("stackrox").Create(ctx, backendService, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the backend Service: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cs.CoreV1().Services("stackrox").Delete(context.Background(), backendService.Name, metav1.DeleteOptions{})
+	})
+
+	// The Route the charts' OpenShift mode shapes: hostless, named
+	// targetPort, passthrough termination.
+	route := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "route.openshift.io/v1",
+		"kind":       "Route",
+		"metadata":   map[string]any{"name": "it-route-shim", "namespace": "stackrox"},
+		"spec": map[string]any{
+			"to":   map[string]any{"kind": "Service", "name": "it-route-shim"},
+			"port": map[string]any{"targetPort": "http"},
+			"tls":  map[string]any{"termination": "passthrough", "insecureEdgeTerminationPolicy": "Redirect"},
+		},
+	}}
+	createdRoute, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Create(ctx, route, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("creating the Route: %v", err)
+	}
+	routeUID := createdRoute.GetUID()
+
+	// The controller admits the Route with the domain-derived host and
+	// programs the owned NodePort Service.
+	var owned *corev1.Service
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the Route to be served", "the Route was not served", func(ctx context.Context) (bool, string) {
+		live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, "it-route-shim", metav1.GetOptions{})
+		if err != nil {
+			return false, err.Error()
+		}
+		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+		if len(ingress) == 0 {
+			return false, "no status.ingress yet"
+		}
+		entry, _ := ingress[0].(map[string]any)
+		conditions, _ := entry["conditions"].([]any)
+		for _, c := range conditions {
+			cond, _ := c.(map[string]any)
+			if cond["type"] == "Admitted" && cond["status"] == "True" {
+				svc, err := cs.CoreV1().Services("stackrox").Get(ctx, "it-route-shim-route-shim", metav1.GetOptions{})
+				if err != nil {
+					return false, fmt.Sprintf("reading the owned Service: %v", err)
+				}
+				owned = svc
+				return true, ""
+			}
+			if cond["type"] == "Admitted" && cond["status"] == "False" {
+				return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
+			}
+		}
+		return false, "no Admitted condition yet"
+	}); err != nil {
+		t.Fatalf("the route-shim controller did not serve the Route: %v", err)
+	}
+
+	// The host is the domain-derived one, the shape a real router
+	// publishes.
+	live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, "it-route-shim", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+	entry := ingress[0].(map[string]any)
+	wantHost := "it-route-shim-stackrox." + domain
+	if host, _ := entry["host"].(string); host != wantHost {
+		t.Errorf("status.ingress[0].host = %q, want the domain-derived %q", host, wantHost)
+	}
+	if routerName, _ := entry["routerName"].(string); routerName != "default" {
+		t.Errorf("status.ingress[0].routerName = %q, want \"default\"", routerName)
+	}
+
+	// The owned Service carries the copied selector, the resolved
+	// port, the Route's ownerReference, and a NodePort.
+	if owned == nil {
+		t.Fatal("the owned Service was never read")
+	}
+	if owned.Spec.Type != corev1.ServiceTypeNodePort {
+		t.Errorf("the owned Service is type %s, want NodePort", owned.Spec.Type)
+	}
+	if !slices.Equal(sortedPairs(owned.Spec.Selector), sortedPairs(map[string]string{"app": "it-route-shim"})) {
+		t.Errorf("the owned Service's selector = %v, want the backend's copied", owned.Spec.Selector)
+	}
+	if len(owned.Spec.Ports) != 1 || owned.Spec.Ports[0].Port != 80 || owned.Spec.Ports[0].TargetPort.IntValue() != 8080 {
+		t.Errorf("the owned Service's ports = %+v, want the resolved backend port 80 -> 8080", owned.Spec.Ports)
+	}
+	nodePort := int32(0)
+	if len(owned.Spec.Ports) == 1 {
+		nodePort = owned.Spec.Ports[0].NodePort
+	}
+	if nodePort == 0 {
+		t.Fatal("the owned Service carries no allocated nodePort")
+	}
+	owners := owned.GetOwnerReferences()
+	if len(owners) != 1 || owners[0].Kind != "Route" || owners[0].UID != routeUID {
+		t.Errorf("the owned Service's ownerReferences = %+v, want the Route %q", owners, routeUID)
+	}
+
+	// The exposure: a client pod fetches the workload's response
+	// through the NodePort.
+	nodeIP, err := oneNodeIP(ctx, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetchURL := fmt.Sprintf("http://%s:%d/", nodeIP, nodePort)
+	fetcher := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "it-route-shim-fetch"},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:            "fetch",
+				Image:           controllerImage,
+				ImagePullPolicy: corev1.PullNever,
+				Args:            []string{"fetch", fetchURL},
+			}},
+		},
+	}
+	if _, err := cs.CoreV1().Pods("stackrox").Create(ctx, fetcher, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the fetch pod: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cs.CoreV1().Pods("stackrox").Delete(context.Background(), fetcher.Name, metav1.DeleteOptions{})
+	})
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the fetch pod to finish", "the fetch pod did not finish", func(ctx context.Context) (bool, string) {
+		pod, err := cs.CoreV1().Pods("stackrox").Get(ctx, fetcher.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err.Error()
+		}
+		switch pod.Status.Phase {
+		case corev1.PodSucceeded:
+			return true, ""
+		case corev1.PodFailed:
+			return false, "the fetch exited nonzero"
+		default:
+			return false, string(pod.Status.Phase)
+		}
+	}); err != nil {
+		t.Fatalf("fetching %s through the NodePort: %v", fetchURL, err)
+	}
+	logs, err := podLogs(ctx, cs, "stackrox", fetcher.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(logs) != "route-shim self-test ok" {
+		t.Errorf("the response fetched through the NodePort was %q, want the served response", logs)
+	}
+
+	// The refusals are live: an edge-terminated Route and a
+	// selectorless backend are not admitted, and neither leaves an
+	// owned Service behind.
+	refused := []struct {
+		name       string
+		spec       map[string]any
+		backend    *corev1.Service
+		wantReason string
+	}{
+		{
+			name: "it-route-shim-edge",
+			spec: map[string]any{
+				"host": "edge.it-route-shim.example.com",
+				"to":   map[string]any{"kind": "Service", "name": "it-route-shim"},
+				"port": map[string]any{"targetPort": "http"},
+				"tls":  map[string]any{"termination": "edge"},
+			},
+			backend:    backendService,
+			wantReason: "UnsupportedTermination",
+		},
+		{
+			name: "it-route-shim-noselector",
+			spec: map[string]any{
+				"host": "noselector.it-route-shim.example.com",
+				"to":   map[string]any{"kind": "Service", "name": "it-route-shim-noselector"},
+				"port": map[string]any{"targetPort": "http"},
+			},
+			backend: &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "it-route-shim-noselector"},
+				Spec: corev1.ServiceSpec{
+					Ports: []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt32(8080)}},
+				},
+			},
+			wantReason: "UnsupportedBackend",
+		},
+	}
+	for _, r := range refused {
+		if r.backend.Name == "it-route-shim-noselector" {
+			if _, err := cs.CoreV1().Services("stackrox").Create(ctx, r.backend, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("creating the selectorless backend: %v", err)
+			}
+			t.Cleanup(func() {
+				_ = cs.CoreV1().Services("stackrox").Delete(context.Background(), r.backend.Name, metav1.DeleteOptions{})
+			})
+		}
+		refusedRoute := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "route.openshift.io/v1",
+			"kind":       "Route",
+			"metadata":   map[string]any{"name": r.name, "namespace": "stackrox"},
+			"spec":       r.spec,
+		}}
+		if _, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Create(ctx, refusedRoute, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("creating the %s Route: %v", r.name, err)
+		}
+		t.Cleanup(func() {
+			_ = kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Delete(context.Background(), r.name, metav1.DeleteOptions{})
+		})
+		if err := kube.WaitForCondition(ctx, 2*time.Minute, "the "+r.name+" Route to be refused", "the "+r.name+" Route was not refused", func(ctx context.Context) (bool, string) {
+			live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, r.name, metav1.GetOptions{})
+			if err != nil {
+				return false, err.Error()
+			}
+			ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+			if len(ingress) == 0 {
+				return false, "no status.ingress yet"
+			}
+			entry, _ := ingress[0].(map[string]any)
+			conditions, _ := entry["conditions"].([]any)
+			for _, c := range conditions {
+				cond, _ := c.(map[string]any)
+				if cond["type"] != "Admitted" {
+					continue
+				}
+				if cond["status"] == "False" && cond["reason"] == r.wantReason {
+					return true, ""
+				}
+				return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
+			}
+			return false, "no Admitted condition yet"
+		}); err != nil {
+			t.Fatalf("the %s Route was not refused with %s: %v", r.name, r.wantReason, err)
+		}
+		// The refusal left no owned NodePort.
+		if _, err := cs.CoreV1().Services("stackrox").Get(ctx, r.name+"-route-shim", metav1.GetOptions{}); err == nil {
+			t.Errorf("the refused %s Route left an owned Service behind", r.name)
+		}
+	}
+
+	// Deleting the Route removes the owned Service through the
+	// apiserver's garbage collector — the ownership design's live
+	// proof, independent of the layer's probe.
+	if err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Delete(ctx, "it-route-shim", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("deleting the Route: %v", err)
+	}
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the owned Service to be collected", "the owned Service was not collected", func(ctx context.Context) (bool, string) {
+		_, err := cs.CoreV1().Services("stackrox").Get(ctx, "it-route-shim-route-shim", metav1.GetOptions{})
+		if err != nil {
+			return true, ""
+		}
+		return false, "still present"
+	}); err != nil {
+		t.Errorf("the owned Service did not go with its deleted Route: %v", err)
+	}
+}
+
+// oneNodeIP returns one node's internal address: a NodePort is served
+// on every node, so any one reaches the exposure.
+func oneNodeIP(ctx context.Context, cs kubernetes.Interface) (string, error) {
+	nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", err
+	}
+	for i := range nodes.Items {
+		for _, addr := range nodes.Items[i].Status.Addresses {
+			if addr.Type == corev1.NodeInternalIP {
+				return addr.Address, nil
+			}
+		}
+	}
+	return "", errors.New("no node carries an InternalIP")
+}
+
+func podLogs(ctx context.Context, cs kubernetes.Interface, namespace, name string) (string, error) {
+	stream, err := cs.CoreV1().Pods(namespace).GetLogs(name, &corev1.PodLogOptions{}).Stream(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = stream.Close() }()
+	body, err := io.ReadAll(stream)
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
+}
+
+// sortedPairs renders a label map deterministically for comparison.
+func sortedPairs(m map[string]string) []string {
+	pairs := make([]string, 0, len(m))
+	for k, v := range m {
+		pairs = append(pairs, k+"="+v)
+	}
+	slices.Sort(pairs)
+	return pairs
+}

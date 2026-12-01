@@ -1,0 +1,661 @@
+package main
+
+// The loop's tests: the real reconcile path driven against a fake
+// apiserver over HTTP — the same wire shape the in-cluster client
+// speaks. What is proven here is the I/O half of the reconcile: the
+// owned Service's lifecycle (create, converge, remove), the status
+// writes through the subresource, the collision refusals, and the
+// idempotence that keeps a settled cluster free of writes.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeAPI stores the objects the shim touches and records every
+// request, so the tests can assert not just state but the writes that
+// did (or did not) happen.
+type fakeAPI struct {
+	mu       sync.Mutex
+	objects  map[string]map[string]any // object path → object
+	calls    []string                  // "METHOD path" of every request, in order
+	nextPort int64
+	// serviceDeletePrecondition, when set, is checked on every Service
+	// delete: a body whose preconditions.uid disagrees with the stored
+	// uid is refused, the way the real apiserver refuses.
+	checkDeletePreconditions bool
+	// onDeleteSwap, when set, runs before a Service delete is
+	// processed: the seam the name-reuse race uses to replace the
+	// stored object between the controller's read and its delete.
+	onDeleteSwap func(path string)
+}
+
+func newFakeAPI(t *testing.T) (*fakeAPI, *apiClient) {
+	t.Helper()
+	api := &fakeAPI{objects: map[string]map[string]any{}, nextPort: 31000}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		api.serve(w, r)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return api, newClient(server.URL, "test-token", nil, 5*time.Second)
+}
+
+func (a *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	path := strings.SplitN(r.URL.RequestURI(), "?", 2)[0]
+	a.calls = append(a.calls, r.Method+" "+path)
+	var body map[string]any
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	switch {
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/apis/route.openshift.io/v1/namespaces/") && strings.HasSuffix(path, "/routes"):
+		a.listRoutes(w, path)
+	case r.Method == http.MethodPut && strings.Contains(path, "/routes/") && strings.HasSuffix(path, "/status"):
+		a.putRouteStatus(w, path, body)
+	case r.Method == http.MethodGet && path == ingressControllerPath:
+		obj, ok := a.objects[path]
+		if !ok {
+			a.notFound(w, path)
+			return
+		}
+		a.write(w, obj)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/v1/namespaces/") && strings.HasSuffix(path, "/services"):
+		a.notFound(w, path) // the shim never lists Services
+	case strings.HasPrefix(path, "/api/v1/namespaces/") && strings.Contains(path, "/services/"):
+		a.serveService(w, r, path, body)
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/services"):
+		a.createService(w, path, body)
+	case strings.HasPrefix(path, "/apis/operator.openshift.io/"):
+		a.notFound(w, path)
+	default:
+		a.notFound(w, path)
+	}
+}
+
+func (a *fakeAPI) listRoutes(w http.ResponseWriter, path string) {
+	ns := path[strings.Index(path, "namespaces/")+len("namespaces/"):]
+	ns = ns[:strings.Index(ns, "/")]
+	var items []any
+	for _, obj := range a.objects {
+		if meta, _ := obj["metadata"].(map[string]any); meta != nil {
+			if n, _ := meta["namespace"].(string); n == ns && obj["kind"] == "Route" {
+				items = append(items, obj)
+			}
+		}
+	}
+	if items == nil {
+		items = []any{}
+	}
+	a.write(w, map[string]any{"kind": "RouteList", "apiVersion": "route.openshift.io/v1", "items": items})
+}
+
+func (a *fakeAPI) putRouteStatus(w http.ResponseWriter, path string, body map[string]any) {
+	base := strings.TrimSuffix(path, "/status")
+	stored, ok := a.objects[base]
+	if !ok {
+		a.notFound(w, base)
+		return
+	}
+	stored["status"] = body["status"]
+	stored["metadata"].(map[string]any)["resourceVersion"] = fmt.Sprintf("%d", len(a.calls))
+	a.write(w, stored)
+}
+
+func (a *fakeAPI) serveService(w http.ResponseWriter, r *http.Request, path string, body map[string]any) {
+	switch r.Method {
+	case http.MethodGet:
+		obj, ok := a.objects[path]
+		if !ok {
+			a.notFound(w, path)
+			return
+		}
+		a.write(w, obj)
+	case http.MethodPut:
+		a.objects[path] = body
+		a.write(w, body)
+	case http.MethodDelete:
+		if a.onDeleteSwap != nil {
+			a.onDeleteSwap(path)
+		}
+		obj, ok := a.objects[path]
+		if !ok {
+			a.notFound(w, path)
+			return
+		}
+		if a.checkDeletePreconditions {
+			pre, _ := body["preconditions"].(map[string]any)
+			wantUID, _ := pre["uid"].(string)
+			storedUID, _ := obj["metadata"].(map[string]any)["uid"].(string)
+			if wantUID == "" || wantUID != storedUID {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"kind":"Status","message":"precondition failed: uid does not match"}`))
+				return
+			}
+		}
+		delete(a.objects, path)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"kind":"Status","status":"Success"}`))
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (a *fakeAPI) createService(w http.ResponseWriter, collectionPath string, body map[string]any) {
+	name, _ := body["metadata"].(map[string]any)["name"].(string)
+	path := collectionPath + "/" + name
+	if _, exists := a.objects[path]; exists {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"kind":"Status","message":"already exists"}`))
+		return
+	}
+	meta, _ := body["metadata"].(map[string]any)
+	meta["uid"] = fmt.Sprintf("svc-uid-%d", a.nextPort)
+	meta["resourceVersion"] = "1"
+	meta["creationTimestamp"] = nil
+	// The apiserver's allocation: a NodePort Service's port gains a
+	// nodePort, and a cluster IP.
+	spec, _ := body["spec"].(map[string]any)
+	if spec["type"] == "NodePort" {
+		if ports, ok := spec["ports"].([]any); ok && len(ports) > 0 {
+			if p, ok := ports[0].(map[string]any); ok {
+				if _, has := p["nodePort"]; !has {
+					p["nodePort"] = a.nextPort
+				}
+			}
+		}
+		spec["clusterIP"] = fmt.Sprintf("10.96.0.%d", a.nextPort%250+1)
+	}
+	a.nextPort++
+	a.objects[path] = body
+	w.WriteHeader(http.StatusCreated)
+	a.write(w, body)
+}
+
+func (a *fakeAPI) notFound(w http.ResponseWriter, path string) {
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = fmt.Fprintf(w, `{"kind":"Status","message":"%s not found"}`, path)
+}
+
+func (a *fakeAPI) write(w http.ResponseWriter, obj any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(obj)
+}
+
+// seedRoute stores one Route the list will return.
+func (a *fakeAPI) seedRoute(r route) {
+	body, _ := json.Marshal(r)
+	var obj map[string]any
+	_ = json.Unmarshal(body, &obj)
+	obj["kind"] = "Route"
+	obj["apiVersion"] = routeAPIVersion
+	a.objects[fmt.Sprintf("/apis/route.openshift.io/v1/namespaces/%s/routes/%s", r.Metadata.Namespace, r.Metadata.Name)] = obj
+}
+
+// testNamespace is the namespace every loop test reconciles in (the
+// default watched namespace's shape).
+const testNamespace = "stackrox"
+
+// routeStatus reads the central Route's stored status back as a route
+// value — every loop test reconciles the same Route.
+func (a *fakeAPI) routeStatus() route {
+	a.mu.Lock()
+	obj := a.objects[fmt.Sprintf("/apis/route.openshift.io/v1/namespaces/%s/routes/central", testNamespace)]
+	a.mu.Unlock()
+	body, _ := json.Marshal(obj)
+	var r route
+	_ = json.Unmarshal(body, &r)
+	return r
+}
+
+// service returns the owned Service's raw object, or nil.
+func (a *fakeAPI) service() map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.objects[fmt.Sprintf(servicePath, testNamespace, "central-route-shim")]
+}
+
+// seedService stores one Service (a Route's backend or a planted
+// collision).
+func (a *fakeAPI) seedService(obj map[string]any) {
+	name, _ := obj["metadata"].(map[string]any)["name"].(string)
+	a.objects[fmt.Sprintf(servicePath, testNamespace, name)] = obj
+}
+
+// seedIngressController stores the domain source; a nil obj removes
+// it (the no-domain case).
+func (a *fakeAPI) seedIngressController(domain string) {
+	if domain == "" {
+		delete(a.objects, ingressControllerPath)
+		return
+	}
+	a.objects[ingressControllerPath] = map[string]any{
+		"apiVersion": "operator.openshift.io/v1",
+		"kind":       "IngressController",
+		"metadata":   map[string]any{"name": "default", "namespace": "openshift-ingress-operator"},
+		"spec":       map[string]any{"domain": domain},
+	}
+}
+
+// callsSince returns the requests recorded after a marker count.
+func (a *fakeAPI) callsSince(marker int) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.calls[marker:]...)
+}
+
+func (a *fakeAPI) callCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.calls)
+}
+
+// targetServiceJSON is the Route backend the tests plant.
+func targetServiceJSON() map[string]any {
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]any{"name": "web", "namespace": "stackrox", "uid": "target-svc-uid"},
+		"spec": map[string]any{
+			"selector": map[string]any{"app": "web"},
+			"ports":    []any{map[string]any{"name": "http", "port": 80, "targetPort": "webhttp"}},
+		},
+	}
+}
+
+// runPass drives one full pass the way runLoop does: list, then
+// reconcile every Route. Driving the pieces directly (rather than the
+// timed loop) keeps each test's assertions synchronous.
+func runPass(ctx context.Context, s *shim) error {
+	routes, err := s.listRoutes(ctx, testNamespace)
+	if err != nil {
+		return err
+	}
+	for _, r := range routes {
+		if err := s.reconcileRoute(ctx, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newTestShim(client *apiClient) *shim {
+	return &shim{client: client}
+}
+
+func TestLoopCreatesAndConverges(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.kind-platform.example.com")
+	api.seedService(targetServiceJSON())
+	r := testRoute("central", func(r *route) {
+		r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "http"}
+	})
+	api.seedRoute(r)
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	owned := api.service()
+	if owned == nil {
+		t.Fatal("the owned NodePort Service was not created")
+	}
+	spec := owned["spec"].(map[string]any)
+	if spec["type"] != "NodePort" {
+		t.Errorf("type = %v, want NodePort", spec["type"])
+	}
+	if sel := spec["selector"].(map[string]any); sel["app"] != "web" {
+		t.Errorf("selector = %v, want the target Service's", sel)
+	}
+	ports := spec["ports"].([]any)
+	port := ports[0].(map[string]any)
+	if port["port"].(float64) != 80 || port["targetPort"] != "webhttp" {
+		t.Errorf("port = %v, want the resolved backend", port)
+	}
+	if np, ok := asInt64(port["nodePort"]); !ok || np < 30000 {
+		t.Errorf("nodePort = %v, want an allocated one", port["nodePort"])
+	}
+	refs := owned["metadata"].(map[string]any)["ownerReferences"].([]any)
+	ref := refs[0].(map[string]any)
+	if ref["uid"] != r.Metadata.UID {
+		t.Errorf("ownerReference uid = %v, want the Route's", ref["uid"])
+	}
+
+	status := api.routeStatus()
+	if len(status.Status.Ingress) != 1 {
+		t.Fatalf("status.ingress = %+v, want one entry", status.Status.Ingress)
+	}
+	ing := status.Status.Ingress[0]
+	if ing.Host != "central-stackrox.apps.kind-platform.example.com" {
+		t.Errorf("host = %q, want the domain-derived host", ing.Host)
+	}
+	if ing.RouterName != "default" || ing.WildcardPolicy != "None" {
+		t.Errorf("ingress = %+v, want the router name and wildcard policy", ing)
+	}
+	cond := ing.Conditions[0]
+	if cond.Type != "Admitted" || cond.Status != "True" {
+		t.Errorf("condition = %+v, want Admitted/True", cond)
+	}
+
+	// The status write went through the subresource path.
+	found := false
+	for _, call := range api.callsSince(0) {
+		if call == "PUT /apis/route.openshift.io/v1/namespaces/stackrox/routes/central/status" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the status was not written through the status subresource")
+	}
+
+	// A settled cluster costs nothing but reads.
+	marker := api.callCount()
+	for i := 0; i < 3; i++ {
+		if err := runPass(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, call := range api.callsSince(marker) {
+		if strings.HasPrefix(call, "POST") || strings.HasPrefix(call, "PUT") || strings.HasPrefix(call, "DELETE") {
+			t.Errorf("a settled Route produced the write %q; only reads should happen", call)
+		}
+	}
+}
+
+// The no-domain refusal must leave no owned NodePort: the exposure is
+// removed, the status says False naming the missing source. This is
+// the increment's defined refusal for a route-shim without
+// platform-objects.
+func TestLoopNoDomainRefusalRemovesTheOwnedNodePort(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.kind-platform.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", nil))
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created while the domain existed")
+	}
+
+	// The domain source goes away (a custom profile without
+	// platform-objects): the next pass must refuse and remove.
+	api.seedIngressController("")
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() != nil {
+		t.Fatal("the no-domain refusal left the owned NodePort Service in place")
+	}
+	status := api.routeStatus()
+	cond := status.Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonNoDomainSource {
+		t.Fatalf("condition = %+v, want Admitted/False naming the missing domain source", cond)
+	}
+	if !strings.Contains(cond.Message, "IngressController") {
+		t.Errorf("message %q does not name the domain source", cond.Message)
+	}
+}
+
+// A foreign Service under the derived name is never modified: the
+// Route is refused with the collision reason and the stored object is
+// byte-identical.
+func TestLoopForeignServiceCollisionIsNeverTouched(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) { r.Spec.Host = "central.example.com" }))
+	foreign := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]any{"name": "central-route-shim", "namespace": "stackrox", "uid": "foreign-uid"},
+		"spec":       map[string]any{"type": "ClusterIP", "selector": map[string]any{"someone": "elses"}},
+	}
+	api.seedService(foreign)
+	before, _ := json.Marshal(foreign)
+	s := newTestShim(client)
+
+	if err := runPass(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := json.Marshal(api.service())
+	if string(before) != string(after) {
+		t.Fatalf("the foreign Service under the derived name was modified:\n before %s\n after  %s", before, after)
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonCollision {
+		t.Fatalf("condition = %+v, want the collision refusal", cond)
+	}
+}
+
+// A Service owned by a previous Route instance of the same name is the
+// garbage collector's to remove: the shim refuses and waits, never
+// deletes what this Route does not own.
+func TestLoopStaleOwnedServiceWaitsForGC(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) { r.Spec.Host = "central.example.com" }))
+	stale := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata": map[string]any{
+			"name": "central-route-shim", "namespace": "stackrox", "uid": "stale-svc-uid",
+			"ownerReferences": []any{map[string]any{
+				"apiVersion": routeAPIVersion, "kind": routeKind, "uid": "an-earlier-route-uid",
+			}},
+		},
+		"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"},
+			"ports": []any{map[string]any{"port": 80, "targetPort": "webhttp", "nodePort": 30111}}},
+	}
+	api.seedService(stale)
+	s := newTestShim(client)
+
+	if err := runPass(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("the stale-owned Service was deleted; the garbage collector owns its removal")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonStaleOwned {
+		t.Fatalf("condition = %+v, want the stale-owned refusal", cond)
+	}
+}
+
+// An edge-terminated Route that used to be admitted loses its NodePort:
+// the refusal path removes the owned exposure, not just the status.
+func TestLoopEdgeRefusalRemovesTheOwnedNodePort(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) { r.Spec.Host = "central.example.com" }))
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created")
+	}
+
+	// The Route is edited to edge termination: refused, exposure gone.
+	edge := testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.TLS = &struct {
+			Termination string `json:"termination"`
+		}{Termination: "edge"}
+	})
+	edge.Status = api.routeStatus().Status
+	api.seedRoute(edge)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() != nil {
+		t.Fatal("the edge refusal left the owned NodePort Service in place")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonUnsupportedTLS {
+		t.Fatalf("condition = %+v, want the edge refusal", cond)
+	}
+}
+
+// A backend change (the target Service's selector and port) converges
+// onto the owned Service, carrying the allocated nodePort.
+func TestLoopBackendUpdateConverges(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "http"}
+	}))
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	allocated, _ := asInt64(api.service()["spec"].(map[string]any)["ports"].([]any)[0].(map[string]any)["nodePort"])
+
+	// The backend rolls: a new selector and a new port set.
+	rolled := targetServiceJSON()
+	rolled["spec"] = map[string]any{
+		"selector": map[string]any{"app": "web", "tier": "v2"},
+		"ports":    []any{map[string]any{"name": "http", "port": 8080, "targetPort": 8080}},
+	}
+	api.seedService(rolled)
+
+	// The Route re-lists with its current status (the stored shape).
+	current := api.routeStatus()
+	r := testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "http"}
+	})
+	r.Status = current.Status
+	api.seedRoute(r)
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	owned := api.service()
+	spec := owned["spec"].(map[string]any)
+	if sel := spec["selector"].(map[string]any); sel["tier"] != "v2" || sel["app"] != "web" {
+		t.Errorf("selector = %v, want the rolled backend's", sel)
+	}
+	port := spec["ports"].([]any)[0].(map[string]any)
+	if port["port"].(float64) != 8080 || port["targetPort"].(float64) != 8080 {
+		t.Errorf("port = %v, want the rolled backend's resolved port", port)
+	}
+	carried, _ := asInt64(port["nodePort"])
+	if carried != allocated {
+		t.Errorf("nodePort = %v, want the allocation carried unchanged (%d)", port["nodePort"], allocated)
+	}
+	if spec["clusterIP"] == nil {
+		t.Error("the update dropped the apiserver-owned clusterIP")
+	}
+}
+
+// The delete is preconditioned on the owned Service's UID: a name
+// reused by another object between the read and the delete is refused
+// by the apiserver, never removed by the shim.
+func TestLoopOwnedServiceDeleteIsPreconditioned(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.checkDeletePreconditions = true
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) { r.Spec.Host = "central.example.com" }))
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	// The name is reused under the controller's read: the delete that
+	// follows must fail the UID precondition, and the failure must
+	// surface from the pass instead of silently succeeding.
+	api.onDeleteSwap = func(path string) {
+		api.objects[path] = map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Service",
+			"metadata": map[string]any{
+				"name": "central-route-shim", "namespace": "stackrox", "uid": "reused-uid",
+				"ownerReferences": []any{map[string]any{
+					"apiVersion": routeAPIVersion, "kind": routeKind, "uid": "route-uid-central",
+				}},
+			},
+			"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"},
+				"ports": []any{map[string]any{"port": 80, "targetPort": "webhttp", "nodePort": 30111}}},
+		}
+	}
+	edge := testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.TLS = &struct {
+			Termination string `json:"termination"`
+		}{Termination: "edge"}
+	})
+	api.seedRoute(edge)
+	err := runPass(ctx, s)
+	if err == nil {
+		t.Fatal("the preconditioned delete of a reused name was not reported")
+	}
+	if !strings.Contains(err.Error(), "deleting the owned Service") {
+		t.Errorf("error = %v, want the delete failure named", err)
+	}
+	if api.service() == nil {
+		t.Error("the reused object under the shim's name was deleted despite the precondition")
+	}
+}
+
+// A missing backend Service is a transient refusal (the Route was
+// created before its Service); the next pass after the Service lands
+// converges.
+func TestLoopMissingBackendThenConverges(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedRoute(testRoute("central", func(r *route) { r.Spec.Host = "central.example.com" }))
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonBackendMissing {
+		t.Fatalf("condition = %+v, want the missing-backend refusal", cond)
+	}
+	if api.service() != nil {
+		t.Error("a Route with no backend must not own a NodePort Service")
+	}
+
+	api.seedService(targetServiceJSON())
+	current := api.routeStatus()
+	r := testRoute("central", func(r *route) { r.Spec.Host = "central.example.com" })
+	r.Status = current.Status
+	api.seedRoute(r)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Error("the Route did not converge once its backend landed")
+	}
+	cond = api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "True" {
+		t.Errorf("condition = %+v, want Admitted/True after the backend landed", cond)
+	}
+}

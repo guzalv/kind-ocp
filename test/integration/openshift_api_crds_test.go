@@ -149,8 +149,10 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 
 	// The Route API is usable, not merely Established: a Route of the
 	// shape a deploying consumer's OpenShift mode creates round-trips
-	// through the served schema — spec preserved, status empty, because
-	// nothing serves Routes until the route-shim layer exists.
+	// through the served schema — spec preserved (host, backend, TLS
+	// termination), status empty, because this profile runs no router
+	// (route-shim is not applied here; its layer's own integration
+	// test proves the served path).
 	routeGVR := schema.GroupVersionResource{Group: "route.openshift.io", Version: "v1", Resource: "routes"}
 	route := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "route.openshift.io/v1",
@@ -169,10 +171,18 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading the smoke Route back: %v", err)
 	}
-	if host, _, _ := unstructured.NestedString(created.Object, "spec", "host"); host != "crd-smoke.apps.kind-platform.example.com" {
-		t.Errorf("the smoke Route's spec.host did not round-trip: %q", host)
+	if host, _, err := unstructured.NestedString(created.Object, "spec", "host"); err != nil || host != "crd-smoke.apps.kind-platform.example.com" {
+		t.Errorf("the smoke Route's spec.host did not round-trip: %q (%v)", host, err)
 	}
-	if ingress, found, _ := unstructured.NestedSlice(created.Object, "status", "ingress"); found && len(ingress) > 0 {
+	if backend, _, err := unstructured.NestedString(created.Object, "spec", "to", "name"); err != nil || backend != "crd-smoke" {
+		t.Errorf("the smoke Route's spec.to.name did not round-trip: %q (%v)", backend, err)
+	}
+	if termination, _, err := unstructured.NestedString(created.Object, "spec", "tls", "termination"); err != nil || termination != "passthrough" {
+		t.Errorf("the smoke Route's spec.tls.termination did not round-trip: %q (%v)", termination, err)
+	}
+	if ingress, found, err := unstructured.NestedSlice(created.Object, "status", "ingress"); err != nil {
+		t.Errorf("reading the smoke Route's status.ingress: %v", err)
+	} else if found && len(ingress) > 0 {
 		t.Errorf("the smoke Route carries status.ingress with no router serving it: %v", ingress)
 	}
 	if err := kubeClient.Dynamic.Resource(routeGVR).Namespace("default").Delete(ctx, "crd-smoke", metav1.DeleteOptions{}); err != nil {
