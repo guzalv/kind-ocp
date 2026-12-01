@@ -49,9 +49,9 @@ var (
 // domain-derived host, its owned NodePort Service carries the copied
 // selector and the resolved port, and a client pod fetches the
 // workload's response through the NodePort. The refusals are live too:
-// an edge-terminated Route and a selectorless backend are not
-// admitted, and neither leaves an owned Service behind. Deleting the
-// Route removes the owned Service through the apiserver's garbage
+// an edge-terminated Route, a selectorless backend, and a UDP backend
+// are not admitted, and none leaves an owned Service behind. Deleting
+// the Route removes the owned Service through the apiserver's garbage
 // collector.
 func TestCreateWithRouteShimLayer(t *testing.T) {
 	requireDocker(t)
@@ -321,8 +321,8 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 		t.Errorf("the response fetched through the NodePort was %q, want the served response", logs)
 	}
 
-	// The refusals are live: an edge-terminated Route and a
-	// selectorless backend are not admitted, and neither leaves an
+	// The refusals are live: an edge-terminated Route, a selectorless
+	// backend, and a UDP backend are not admitted, and none leaves an
 	// owned Service behind.
 	refused := []struct {
 		name       string
@@ -356,11 +356,30 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 			},
 			wantReason: "UnsupportedBackend",
 		},
+		{
+			// The reviewer's live finding: a UDP-only backend was
+			// admitted behind a TCP NodePort. The transport is part
+			// of the contract now.
+			name: "it-route-shim-udp",
+			spec: map[string]any{
+				"host": "udp.it-route-shim.example.com",
+				"to":   map[string]any{"kind": "Service", "name": "it-route-shim-udp"},
+				"port": map[string]any{"targetPort": "dns"},
+			},
+			backend: &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "it-route-shim-udp"},
+				Spec: corev1.ServiceSpec{
+					Selector: map[string]string{"app": "it-route-shim"},
+					Ports:    []corev1.ServicePort{{Name: "dns", Port: 53, TargetPort: intstr.FromInt32(5353), Protocol: corev1.ProtocolUDP}},
+				},
+			},
+			wantReason: "UnsupportedProtocol",
+		},
 	}
 	for _, r := range refused {
-		if r.backend.Name == "it-route-shim-noselector" {
+		if r.backend.Name != backendService.Name {
 			if _, err := cs.CoreV1().Services("stackrox").Create(ctx, r.backend, metav1.CreateOptions{}); err != nil {
-				t.Fatalf("creating the selectorless backend: %v", err)
+				t.Fatalf("creating the %s backend: %v", r.name, err)
 			}
 			t.Cleanup(func() {
 				_ = cs.CoreV1().Services("stackrox").Delete(context.Background(), r.backend.Name, metav1.DeleteOptions{})

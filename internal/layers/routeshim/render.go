@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -35,6 +34,14 @@ const (
 	controllerNamespace = "route-shim"
 	controllerName      = "route-shim-controller"
 	domainReadNamespace = "openshift-ingress-operator"
+
+	// domainRoleName is the domain-read Role's and RoleBinding's
+	// name, distinct from the watched-namespace pair's: watched
+	// namespaces may legitimately include the domain-read namespace
+	// itself, and the two Roles then coexist there instead of
+	// colliding on one name (one object cannot carry two rule sets,
+	// and the drift check would fail both readings of it).
+	domainRoleName = controllerName + "-domain"
 
 	// envWatchedNamespaces is the Deployment wiring the controller
 	// reads its scope from; the assets package pins the same name.
@@ -72,13 +79,11 @@ const probeResponseBody = "route-shim self-test ok\n"
 // defaults.
 type settings struct {
 	WatchedNamespaces []string `yaml:"watchedNamespaces"`
-	BuilderImage      string   `yaml:"builderImage"`
 }
 
 func defaultSettings() settings {
 	return settings{
 		WatchedNamespaces: []string{defaultWatchedNamespace},
-		BuilderImage:      DefaultBuilderImage,
 	}
 }
 
@@ -94,9 +99,6 @@ func decodeSettings(env layers.Env) (settings, error) {
 		if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
 			return settings{}, fmt.Errorf("watchedNamespaces: %q is not a valid namespace name: %s", ns, strings.Join(errs, "; "))
 		}
-	}
-	if err := validateBuilderImage(s.BuilderImage); err != nil {
-		return settings{}, err
 	}
 	return s, nil
 }
@@ -133,15 +135,15 @@ func routesRole(namespace string) *rbacv1.Role {
 func domainRole() *rbacv1.Role {
 	return &rbacv1.Role{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"},
-		ObjectMeta: metav1.ObjectMeta{Name: controllerName, Namespace: domainReadNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: domainRoleName, Namespace: domainReadNamespace},
 		Rules: []rbacv1.PolicyRule{
 			{APIGroups: []string{"operator.openshift.io"}, Resources: []string{"ingresscontrollers"}, ResourceNames: []string{"default"}, Verbs: []string{"get"}},
 		},
 	}
 }
 
-// controllerRoleBinding renders the binding of one namespace's Role to
-// the controller's ServiceAccount.
+// controllerRoleBinding renders the binding of one watched
+// namespace's Role to the controller's ServiceAccount.
 func controllerRoleBinding(namespace string) *rbacv1.RoleBinding {
 	return &rbacv1.RoleBinding{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "RoleBinding"},
@@ -159,10 +161,29 @@ func controllerRoleBinding(namespace string) *rbacv1.RoleBinding {
 	}
 }
 
-// roleForRoutes, roleForDomain, and roleBinding are the unstructured
-// faces the apply path takes; the typed builders above are what the
-// drift check compares against, so the two cannot drift apart
-// silently.
+// domainRoleBinding renders the domain-read Role's binding, under the
+// domain Role's own name.
+func domainRoleBinding() *rbacv1.RoleBinding {
+	return &rbacv1.RoleBinding{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "RoleBinding"},
+		ObjectMeta: metav1.ObjectMeta{Name: domainRoleName, Namespace: domainReadNamespace},
+		Subjects: []rbacv1.Subject{{
+			Kind:      rbacv1.ServiceAccountKind,
+			Name:      controllerName,
+			Namespace: controllerNamespace,
+		}},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "Role",
+			Name:     domainRoleName,
+		},
+	}
+}
+
+// roleForRoutes, roleForDomain, and the two role bindings are the
+// unstructured faces the apply path takes; the typed builders above
+// are what the drift check compares against, so the two cannot drift
+// apart silently.
 func roleForRoutes(namespace string) *unstructured.Unstructured {
 	return mustUnstructured(routesRole(namespace))
 }
@@ -173,6 +194,10 @@ func roleForDomain() *unstructured.Unstructured {
 
 func roleBinding(namespace string) *unstructured.Unstructured {
 	return mustUnstructured(controllerRoleBinding(namespace))
+}
+
+func domainRoleBindingObject() *unstructured.Unstructured {
+	return mustUnstructured(domainRoleBinding())
 }
 
 // deployment renders the controller Deployment. imagePullPolicy Never
@@ -243,7 +268,7 @@ func clusterObjects(s settings, imageRef string) []*unstructured.Unstructured {
 		objs = append(objs, namespaceObject(ns))
 	}
 	objs = append(objs, serviceAccount())
-	objs = append(objs, roleForDomain(), roleBinding(domainReadNamespace))
+	objs = append(objs, roleForDomain(), domainRoleBindingObject())
 	for _, ns := range s.WatchedNamespaces {
 		objs = append(objs, roleForRoutes(ns), roleBinding(ns))
 	}
@@ -278,7 +303,7 @@ go 1.27
 // stage ships exactly that binary. The hermeticity flags are ENV, not
 // build args, so no caller can weaken them (no cgo, no module
 // downloads, no toolchain download).
-func dockerfile(builderImage string) string {
+func dockerfile() string {
 	return fmt.Sprintf(`# Generated by kind-ocp's route-shim layer; the builder is the pinned
 # external input (DefaultBuilderImage), the source is this repo's embedded
 # assets/route-shim.
@@ -290,15 +315,15 @@ RUN go build -trimpath -o /out/route-shim-controller .
 FROM scratch
 COPY --from=build /out/route-shim-controller /route-shim-controller
 ENTRYPOINT ["/route-shim-controller"]
-`, builderImage)
+`, DefaultBuilderImage)
 }
 
 // buildContext returns the docker build context. The same bytes feed
 // imageRef's hash, so the image reference changes exactly when what
 // goes into the image changes.
-func buildContext(s settings) map[string][]byte {
+func buildContext() map[string][]byte {
 	return map[string][]byte{
-		"Dockerfile":   []byte(dockerfile(s.BuilderImage)),
+		"Dockerfile":   []byte(dockerfile()),
 		"go.mod":       []byte(controllerGoMod),
 		"main.go":      []byte(assets.RouteShimControllerMain),
 		"kubehttp.go":  []byte(assets.RouteShimControllerKubehttp),
@@ -316,11 +341,11 @@ var buildContextFiles = []string{"Dockerfile", "go.mod", "main.go", "kubehttp.go
 // pulled), and a tag that is the hash of the build context, so the
 // same source under the same builder pin is the same image and any
 // change rolls the Deployment through a new tag.
-func imageRef(s settings) string {
+func imageRef() string {
 	h := sha256.New()
 	for _, name := range buildContextFiles {
 		_, _ = h.Write([]byte(name))
-		_, _ = h.Write(buildContext(s)[name])
+		_, _ = h.Write(buildContext()[name])
 	}
 	return fmt.Sprintf("localhost/kind-ocp/%s:sha256-%s", Name, hex.EncodeToString(h.Sum(nil))[:16])
 }
@@ -328,43 +353,18 @@ func imageRef(s settings) string {
 // materializeContext writes the docker build context into one private
 // temporary directory. The container-runtime invocation that turns it
 // into an image belongs to the provider (env.BuildImage), not here.
-func materializeContext(s settings) (string, error) {
+func materializeContext() (string, error) {
 	dir, err := os.MkdirTemp("", "kind-ocp-route-shim-")
 	if err != nil {
 		return "", fmt.Errorf("building the route-shim controller image: %w", err)
 	}
-	for name, content := range buildContext(s) {
+	for name, content := range buildContext() {
 		if err := os.WriteFile(filepath.Join(dir, name), content, 0o600); err != nil {
 			_ = os.RemoveAll(dir)
 			return "", fmt.Errorf("building the route-shim controller image: writing %s: %w", name, err)
 		}
 	}
 	return dir, nil
-}
-
-// The builderImage pin as a whole reference. The value is interpolated
-// verbatim into the Dockerfile (FROM), so anything that is not exactly
-// one well-formed reference carrying a sha256 digest — a multiline or
-// whitespace-carrying string included — must be refused before docker
-// ever sees it.
-var (
-	builderNameComponent = `[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*`
-	builderDomain        = `(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])` +
-		`(?:\.(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]))*(?::[0-9]+)?`
-	builderName  = `(?:` + builderDomain + `/)?` + builderNameComponent + `(?:/` + builderNameComponent + `)*`
-	builderTag   = `[\w][\w.-]{0,127}`
-	builderImage = regexp.MustCompile(`^(?:` + builderName + `)(?::` + builderTag + `)?@sha256:[0-9a-f]{64}$`)
-)
-
-// validateBuilderImage enforces the pin: exactly one valid image
-// reference carrying a sha256 digest. An unpinned builder would float
-// the image the controller runs; a malformed one would inject into the
-// Dockerfile the build runs.
-func validateBuilderImage(ref string) error {
-	if builderImage.MatchString(ref) {
-		return nil
-	}
-	return fmt.Errorf("builderImage must be exactly one digest-pinned image reference (name[:tag]@sha256:<64 lowercase hex digits>), got %q — an unpinned or malformed builder would float or inject into the image this layer's controller runs", ref)
 }
 
 // mustUnstructured converts one typed object to the unstructured form

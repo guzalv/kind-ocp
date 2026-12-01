@@ -158,6 +158,10 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		a.nextID++
 		obj.SetUID(types.UID(fmt.Sprintf("fake-uid-%d", a.nextID)))
 		obj.SetGeneration(1)
+		// The apiserver stamps every create; the probe's leftover
+		// sweep reads this age to tell a stale run's objects from a
+		// concurrent run's fresh ones.
+		obj.SetCreationTimestamp(metav1.Now())
 		a.store[key+"/"+obj.GetName()] = obj
 		if obj.GetKind() == "Route" {
 			a.simulateController(obj)
@@ -269,7 +273,8 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 
 // listObjects answers one collection GET with the store's objects of
 // that kind in the collection's namespace, filtered by the label
-// selector when one is given.
+// selector when one is given. A bare key in a selector string means
+// existence, the way the real apiserver reads it.
 func (a *fakeAPIServer) listObjects(w http.ResponseWriter, r *http.Request, collectionKey string) {
 	namespace := ""
 	if parts := strings.Split(collectionKey, "/"); len(parts) > 3 && parts[1] == "api" {
@@ -284,14 +289,14 @@ func (a *fakeAPIServer) listObjects(w http.ResponseWriter, r *http.Request, coll
 	case strings.HasSuffix(collectionKey, "/routes"):
 		kind = "Route"
 	}
-	selector := map[string]string{}
+	exact := map[string]string{}
+	exists := map[string]bool{}
 	if raw := r.URL.Query().Get("labelSelector"); raw != "" {
 		for _, pair := range strings.Split(raw, ",") {
-			kv := strings.SplitN(pair, "=", 2)
-			if len(kv) == 2 {
-				selector[kv[0]] = kv[1]
+			if kv := strings.SplitN(pair, "=", 2); len(kv) == 2 {
+				exact[kv[0]] = kv[1]
 			} else {
-				selector[kv[0]] = ""
+				exists[kv[0]] = true
 			}
 		}
 	}
@@ -303,13 +308,21 @@ func (a *fakeAPIServer) listObjects(w http.ResponseWriter, r *http.Request, coll
 		if namespace != "" && obj.GetNamespace() != namespace {
 			continue
 		}
-		if len(selector) > 0 {
+		if len(exact)+len(exists) > 0 {
 			labels := obj.GetLabels()
 			matched := true
-			for k, v := range selector {
+			for k, v := range exact {
 				if labels[k] != v {
 					matched = false
 					break
+				}
+			}
+			if matched {
+				for k := range exists {
+					if _, ok := labels[k]; !ok {
+						matched = false
+						break
+					}
 				}
 			}
 			if !matched {
@@ -470,7 +483,7 @@ func convergeLayer(t *testing.T, api *fakeAPIServer, s settings, budget time.Dur
 	if err != nil {
 		t.Fatalf("building client: %v", err)
 	}
-	return (Layer{}).converge(context.Background(), testEnv(kubeconfig), client, s, imageRef(s), budget)
+	return (Layer{}).converge(context.Background(), testEnv(kubeconfig), client, s, imageRef(), budget)
 }
 
 func verifyLayer(t *testing.T, api *fakeAPIServer, budget time.Duration) error {
@@ -481,7 +494,7 @@ func verifyLayer(t *testing.T, api *fakeAPIServer, budget time.Duration) error {
 }
 
 func defaultTestSettings() settings {
-	return settings{WatchedNamespaces: []string{defaultWatchedNamespace}, BuilderImage: DefaultBuilderImage}
+	return settings{WatchedNamespaces: []string{defaultWatchedNamespace}}
 }
 
 func TestConvergeAppliesAndProbes(t *testing.T) {
@@ -512,8 +525,8 @@ func TestConvergeAppliesAndProbes(t *testing.T) {
 		t.Fatalf("the Deployment carries %d containers", len(containers))
 	}
 	container := containers[0].(map[string]any)
-	if container["image"] != imageRef(defaultTestSettings()) {
-		t.Errorf("deployment image = %v, want the locally built %q", container["image"], imageRef(defaultTestSettings()))
+	if container["image"] != imageRef() {
+		t.Errorf("deployment image = %v, want the locally built %q", container["image"], imageRef())
 	}
 	if container["imagePullPolicy"] != "Never" {
 		t.Errorf("imagePullPolicy = %v, want Never", container["imagePullPolicy"])
@@ -521,7 +534,7 @@ func TestConvergeAppliesAndProbes(t *testing.T) {
 	if api.stored("/apis/rbac.authorization.k8s.io/v1/namespaces/"+defaultWatchedNamespace+"/roles/"+controllerName) == nil {
 		t.Error("the watched namespace's Role was not applied")
 	}
-	if api.stored("/apis/rbac.authorization.k8s.io/v1/namespaces/"+domainReadNamespace+"/roles/"+controllerName) == nil {
+	if api.stored("/apis/rbac.authorization.k8s.io/v1/namespaces/"+domainReadNamespace+"/roles/"+domainRoleName) == nil {
 		t.Error("the domain-read Role was not applied")
 	}
 
@@ -621,6 +634,28 @@ func TestConvergeFailsOnRBACDrift(t *testing.T) {
 	}
 }
 
+// A watched namespace that is the domain-read namespace itself is a
+// valid setting, end to end: the routes Role and the domain Role
+// coexist there under distinct names, the drift check passes over
+// both, and the probe runs in that namespace like any other.
+func TestConvergeWithTheDomainNamespaceWatched(t *testing.T) {
+	api := newFakeAPIServer(t)
+	s := settings{WatchedNamespaces: []string{domainReadNamespace}}
+	if err := convergeLayer(t, api, s, 10*time.Second); err != nil {
+		t.Fatalf("converge with the domain-read namespace watched: %v", err)
+	}
+	for _, name := range []string{controllerName, domainRoleName} {
+		if api.stored("/apis/rbac.authorization.k8s.io/v1/namespaces/"+domainReadNamespace+"/roles/"+name) == nil {
+			t.Errorf("the %s Role was not applied in %s", name, domainReadNamespace)
+		}
+	}
+	// The probe ran in the watched namespace and cleaned up after
+	// itself there.
+	if n := api.countKind("Route"); n != 0 {
+		t.Errorf("%d Routes remain after the probe in %s", n, domainReadNamespace)
+	}
+}
+
 func TestVerify(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.store["/api/v1/namespaces/kube-system"] = mustUnstructured(&corev1.Namespace{
@@ -692,5 +727,188 @@ func TestApplyRefusesWithoutImageServices(t *testing.T) {
 	err = (Layer{}).Apply(context.Background(), env)
 	if err == nil || !strings.Contains(err.Error(), "no image-loading service") {
 		t.Fatalf("Apply without an image loader = %v, want the refusal", err)
+	}
+}
+
+// plantProbeRun stores another run's objects — a serving pod, its
+// Service, and its Route, all carrying the probe label under the given
+// token — the shape one probe run leaves in its namespace while it
+// executes.
+func plantProbeRun(t *testing.T, api *fakeAPIServer, token string, created time.Time) {
+	t.Helper()
+	name := "route-shim-self-test-" + token
+	labels := map[string]string{probeLabelKey: token}
+	meta := func(uid types.UID) metav1.ObjectMeta {
+		return metav1.ObjectMeta{
+			Name: name, Namespace: defaultWatchedNamespace, UID: uid,
+			Labels: labels, CreationTimestamp: metav1.NewTime(created),
+		}
+	}
+	api.store["/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+name] = mustUnstructured(&corev1.Pod{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: meta(types.UID("planted-pod-" + token)),
+	})
+	api.store["/api/v1/namespaces/"+defaultWatchedNamespace+"/services/"+name] = mustUnstructured(&corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: meta(types.UID("planted-service-" + token)),
+	})
+	api.store["/apis/route.openshift.io/v1/namespaces/"+defaultWatchedNamespace+"/routes/"+name] = mustUnstructured(&unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "route.openshift.io/v1",
+		"kind":       "Route",
+		"metadata": map[string]any{
+			"name": name, "namespace": defaultWatchedNamespace,
+			"uid": "planted-route-" + token, "labels": map[string]any{probeLabelKey: token},
+			"creationTimestamp": created.UTC().Format(time.RFC3339),
+		},
+	}})
+}
+
+// probeRunObjects reports which of a planted run's objects remain.
+func probeRunObjects(t *testing.T, api *fakeAPIServer, token string) (pod, service, route bool) {
+	t.Helper()
+	name := "route-shim-self-test-" + token
+	pod = api.stored("/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+name) != nil
+	service = api.stored("/api/v1/namespaces/"+defaultWatchedNamespace+"/services/"+name) != nil
+	route = api.stored("/apis/route.openshift.io/v1/namespaces/"+defaultWatchedNamespace+"/routes/"+name) != nil
+	return
+}
+
+// The sweep must not touch a concurrent run's fresh objects: two
+// probes overlap on one cluster whenever Verify starts while Apply's
+// probe still runs (observed live: B's sweep deleted A's Route
+// mid-run and A timed out on a NotFound). Objects younger than one
+// run's whole possible lifetime are not stale, whatever label they
+// carry.
+func TestConvergeLeavesAConcurrentProbesObjectsAlone(t *testing.T) {
+	api := newFakeAPIServer(t)
+	// Another run's objects, half a minute old — past the refused
+	// first connections, well inside a live run's lifetime.
+	plantProbeRun(t, api, "concurrent", time.Now().Add(-30*time.Second))
+
+	if err := convergeLayer(t, api, defaultTestSettings(), 10*time.Second); err != nil {
+		t.Fatalf("converge: %v", err)
+	}
+	pod, service, route := probeRunObjects(t, api, "concurrent")
+	if !pod || !service || !route {
+		t.Errorf("the concurrent run's objects were swept: pod=%v service=%v route=%v, want all left alone", pod, service, route)
+	}
+}
+
+// A crashed run's leftovers are stale once no live run can still own
+// them, and the next probe removes them: an interrupted run can
+// neither wedge the next one nor leak an exposure.
+func TestConvergeSweepsStaleProbeLeftovers(t *testing.T) {
+	api := newFakeAPIServer(t)
+	plantProbeRun(t, api, "crashed", time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
+
+	if err := convergeLayer(t, api, defaultTestSettings(), 10*time.Second); err != nil {
+		t.Fatalf("converge: %v", err)
+	}
+	pod, service, route := probeRunObjects(t, api, "crashed")
+	if pod || service || route {
+		t.Errorf("the crashed run's leftovers survived the sweep: pod=%v service=%v route=%v, want all removed", pod, service, route)
+	}
+}
+
+// The cleanup deletes by name only what a read proves to be this
+// run's. A foreign object under one of the probe's names — what a
+// create that returned AlreadyExists was racing — survives a failed
+// run untouched; the same names carrying this run's token are removed.
+func TestCleanupOnlyDeletesWhatItCanProveItOwns(t *testing.T) {
+	api := newFakeAPIServer(t)
+	kubeconfig := writeKubeconfig(t, api.server.URL)
+	client, err := kube.NewClient(kubeconfig)
+	if err != nil {
+		t.Fatalf("building client: %v", err)
+	}
+	name := "route-shim-self-test-ownproof"
+	clientName := "route-shim-self-test-client-ownproof"
+	token := "ownproof"
+	paths := []string{
+		"/api/v1/namespaces/" + defaultWatchedNamespace + "/pods/" + name,
+		"/api/v1/namespaces/" + defaultWatchedNamespace + "/pods/" + clientName,
+		"/api/v1/namespaces/" + defaultWatchedNamespace + "/services/" + name,
+		"/apis/route.openshift.io/v1/namespaces/" + defaultWatchedNamespace + "/routes/" + name,
+	}
+
+	// plant fills every one of the probe's names with objects carrying
+	// the given labels.
+	plant := func(labels map[string]string) {
+		meta := func(objName string, uid types.UID) metav1.ObjectMeta {
+			return metav1.ObjectMeta{Name: objName, Namespace: defaultWatchedNamespace, UID: uid, Labels: labels}
+		}
+		api.store[paths[0]] = mustUnstructured(&corev1.Pod{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: meta(name, "pod-uid"),
+		})
+		api.store[paths[1]] = mustUnstructured(&corev1.Pod{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: meta(clientName, "client-uid"),
+		})
+		api.store[paths[2]] = mustUnstructured(&corev1.Service{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}, ObjectMeta: meta(name, "service-uid"),
+		})
+		routeLabels := make(map[string]any, len(labels))
+		for k, v := range labels {
+			routeLabels[k] = v
+		}
+		api.store[paths[3]] = mustUnstructured(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "route.openshift.io/v1",
+			"kind":       "Route",
+			"metadata": map[string]any{
+				"name": name, "namespace": defaultWatchedNamespace, "uid": "route-uid", "labels": routeLabels,
+			},
+		}})
+	}
+
+	// Foreign objects under every one of the probe's names: no probe
+	// token, someone else's.
+	plant(map[string]string{"app": "foreign"})
+	if err := cleanupProbe(context.Background(), client, defaultWatchedNamespace, name, clientName, token, probeUIDs{}); err != nil {
+		t.Fatalf("cleanup against foreign objects: %v", err)
+	}
+	for _, path := range paths {
+		if api.stored(path) == nil {
+			t.Errorf("the foreign object at %s was deleted by a cleanup that could not prove it owned it", path)
+		}
+	}
+
+	// The same names carrying this run's token: removed.
+	plant(map[string]string{probeLabelKey: token})
+	if err := cleanupProbe(context.Background(), client, defaultWatchedNamespace, name, clientName, token, probeUIDs{}); err != nil {
+		t.Fatalf("cleanup against this run's objects: %v", err)
+	}
+	for _, path := range paths {
+		if api.stored(path) != nil {
+			t.Errorf("the object at %s carries this run's token and should have been removed", path)
+		}
+	}
+}
+
+// The failed-create path end to end: a foreign object holds the name
+// the probe's serving pod takes, the create fails the way an
+// AlreadyExists fails, and the failed run's cleanup leaves the foreign
+// object alone.
+func TestProbeLeavesAForeignObjectUnderItsNamesAlone(t *testing.T) {
+	api := newFakeAPIServer(t)
+	old := newProbeToken
+	newProbeToken = func() string { return "fixedtok" }
+	t.Cleanup(func() { newProbeToken = old })
+
+	foreignName := "route-shim-self-test-fixedtok"
+	api.store["/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+foreignName] = mustUnstructured(&corev1.Pod{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{Name: foreignName, Namespace: defaultWatchedNamespace, UID: "foreign-pod-uid", Labels: map[string]string{"app": "foreign"}},
+	})
+	kubeconfig := writeKubeconfig(t, api.server.URL)
+	client, err := kube.NewClient(kubeconfig)
+	if err != nil {
+		t.Fatalf("building client: %v", err)
+	}
+
+	err = runSelfTestProbe(context.Background(), client, "localhost/kind-ocp/route-shim:sha256-test", defaultWatchedNamespace, 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "creating the probe's serving pod") {
+		t.Fatalf("probe error = %v, want the conflicting serving-pod create named", err)
+	}
+	if api.stored("/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+foreignName) == nil {
+		t.Error("the foreign object under the probe's name was deleted by a failed probe run")
 	}
 }

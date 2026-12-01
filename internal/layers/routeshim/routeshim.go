@@ -38,9 +38,10 @@
 //
 // Settings (`layers.route-shim`, all optional): watchedNamespaces
 // (default [stackrox], created if absent — the scope of both the
-// controller's poll and its RBAC) and builderImage — which must be one
-// valid image reference carrying a sha256 digest, because the value is
-// interpolated into the Dockerfile of a cluster-admin build.
+// controller's poll and its RBAC). The controller image's builder is
+// not a setting: it is the layer's own digest pin (DefaultBuilderImage
+// in render.go), bumped with go.mod's Go version, and the image tag
+// derives from the rendered build context, so a bump rolls the image.
 package routeshim
 
 import (
@@ -125,17 +126,17 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	if err != nil {
 		return fmt.Errorf("building Kubernetes clients: %w", err)
 	}
-	ref := imageRef(s)
+	ref := imageRef()
 	// The build goes through the env's image-building service: which
 	// container runtime turns the context into an image is the
 	// provider's business, never the layer's.
-	dir, err := materializeContext(s)
+	dir, err := materializeContext()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	started := time.Now()
-	env.Log.Info("building the route-shim controller image", "ref", ref, "builder", s.BuilderImage)
+	env.Log.Info("building the route-shim controller image", "ref", ref, "builder", DefaultBuilderImage)
 	if err := env.BuildImage(ctx, ref, dir); err != nil {
 		return fmt.Errorf("building the route-shim controller image: %w", err)
 	}
@@ -167,10 +168,10 @@ func (l Layer) converge(ctx context.Context, env layers.Env, client *kube.Client
 		return fmt.Errorf(
 			"the route-shim controller's stored RBAC on cluster %s is not the shape the layer applies: %s — "+
 				"server-side apply preserves the fields another field manager owns, and the layer never removes fields it does not own; "+
-				"to recover, remove the foreign fields or delete the drifted Roles and RoleBindings (named %s, in the namespaces the drift lines name) through this cluster's kubeconfig — kubectl --kubeconfig %s delete role,rolebinding %s -n <that namespace> — "+
+				"to recover, remove the foreign fields or delete the drifted Roles and RoleBindings (named %s or %s, in the namespaces the drift lines name) through this cluster's kubeconfig — kubectl --kubeconfig %s delete role,rolebinding %s -n <that namespace> — "+
 				"never through the ambient KUBECONFIG, which can point at another cluster under the same prefix and would delete the wrong objects — "+
 				"then re-run create, which re-creates them in the layer's shape",
-			env.ClusterName, strings.Join(drift, "; "), controllerName, shell.Quote(env.KubeconfigPath), controllerName)
+			env.ClusterName, strings.Join(drift, "; "), controllerName, domainRoleName, shell.Quote(env.KubeconfigPath), controllerName)
 	}
 	for _, ns := range s.WatchedNamespaces {
 		if err := runSelfTestProbe(ctx, client, ref, ns, probeBudget); err != nil {
@@ -189,34 +190,38 @@ func (l Layer) converge(ctx context.Context, env layers.Env, client *kube.Client
 // roleRef are compared exactly.
 func rbacDriftProblems(ctx context.Context, cs kubernetes.Interface, s settings) []string {
 	var problems []string
-	check := func(namespace string, wantRole *rbacv1.Role, wantBinding *rbacv1.RoleBinding) {
-		role, err := cs.RbacV1().Roles(namespace).Get(ctx, controllerName, metav1.GetOptions{})
+	// check reads one namespace's Role and RoleBinding back under the
+	// name the layer renders them at — the watched-namespace pair and
+	// the domain-read pair carry different names, so both coexist even
+	// when a watched namespace is the domain-read one.
+	check := func(namespace, name string, wantRole *rbacv1.Role, wantBinding *rbacv1.RoleBinding) {
+		role, err := cs.RbacV1().Roles(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			problems = append(problems, fmt.Sprintf("reading the %s/%s Role: %v (was the %s layer applied?)", namespace, controllerName, err, Name))
+			problems = append(problems, fmt.Sprintf("reading the %s/%s Role: %v (was the %s layer applied?)", namespace, name, err, Name))
 			return
 		}
 		if !sameRules(role.Rules, wantRole.Rules) {
-			problems = append(problems, fmt.Sprintf("the %s/%s Role grants %s, want exactly %s: the Role is the controller's reach, and a broader one reads or writes beyond the layer's scope", namespace, controllerName, ruleSummary(role.Rules), ruleSummary(wantRole.Rules)))
+			problems = append(problems, fmt.Sprintf("the %s/%s Role grants %s, want exactly %s: the Role is the controller's reach, and a broader one reads or writes beyond the layer's scope", namespace, name, ruleSummary(role.Rules), ruleSummary(wantRole.Rules)))
 		}
-		binding, err := cs.RbacV1().RoleBindings(namespace).Get(ctx, controllerName, metav1.GetOptions{})
+		binding, err := cs.RbacV1().RoleBindings(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			problems = append(problems, fmt.Sprintf("reading the %s/%s RoleBinding: %v (was the %s layer applied?)", namespace, controllerName, err, Name))
+			problems = append(problems, fmt.Sprintf("reading the %s/%s RoleBinding: %v (was the %s layer applied?)", namespace, name, err, Name))
 			return
 		}
 		if len(binding.Subjects) != 1 ||
 			binding.Subjects[0].Kind != wantBinding.Subjects[0].Kind ||
 			binding.Subjects[0].Name != wantBinding.Subjects[0].Name ||
 			binding.Subjects[0].Namespace != wantBinding.Subjects[0].Namespace {
-			problems = append(problems, fmt.Sprintf("the %s/%s RoleBinding binds subjects %+v, want exactly the controller's ServiceAccount %s/%s: a re-bound Role hands the controller's RBAC to another identity", namespace, controllerName, binding.Subjects, controllerNamespace, controllerName))
+			problems = append(problems, fmt.Sprintf("the %s/%s RoleBinding binds subjects %+v, want exactly the controller's ServiceAccount %s/%s: a re-bound Role hands the controller's RBAC to another identity", namespace, name, binding.Subjects, controllerNamespace, controllerName))
 		}
 		if binding.RoleRef.Kind != wantBinding.RoleRef.Kind || binding.RoleRef.Name != wantBinding.RoleRef.Name {
-			problems = append(problems, fmt.Sprintf("the %s/%s RoleBinding references %s %q, want the layer's Role %q", namespace, controllerName, binding.RoleRef.Kind, binding.RoleRef.Name, controllerName))
+			problems = append(problems, fmt.Sprintf("the %s/%s RoleBinding references %s %q, want the layer's Role %q", namespace, name, binding.RoleRef.Kind, binding.RoleRef.Name, wantBinding.RoleRef.Name))
 		}
 	}
 	for _, ns := range s.WatchedNamespaces {
-		check(ns, routesRole(ns), controllerRoleBinding(ns))
+		check(ns, controllerName, routesRole(ns), controllerRoleBinding(ns))
 	}
-	check(domainReadNamespace, domainRole(), controllerRoleBinding(domainReadNamespace))
+	check(domainReadNamespace, domainRoleName, domainRole(), domainRoleBinding())
 	return problems
 }
 

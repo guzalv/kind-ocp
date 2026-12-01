@@ -1,6 +1,9 @@
 package routeshim
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -33,9 +36,6 @@ func TestDecodeSettings(t *testing.T) {
 		if !slices.Equal(s.WatchedNamespaces, []string{defaultWatchedNamespace}) {
 			t.Errorf("watchedNamespaces = %v, want the default [%s]", s.WatchedNamespaces, defaultWatchedNamespace)
 		}
-		if s.BuilderImage != DefaultBuilderImage {
-			t.Errorf("builderImage = %q, want the default pin", s.BuilderImage)
-		}
 	})
 
 	t.Run("every setting is overridable and the rest keep their defaults", func(t *testing.T) {
@@ -46,9 +46,6 @@ func TestDecodeSettings(t *testing.T) {
 		}
 		if !slices.Equal(s.WatchedNamespaces, []string{"stackrox", "openshift-compliance"}) {
 			t.Errorf("watchedNamespaces = %v, want the override", s.WatchedNamespaces)
-		}
-		if s.BuilderImage != DefaultBuilderImage {
-			t.Errorf("builderImage = %q, want the default pin kept", s.BuilderImage)
 		}
 	})
 
@@ -73,18 +70,13 @@ func TestDecodeSettings(t *testing.T) {
 		}
 	})
 
-	t.Run("an unpinned builder image is an error", func(t *testing.T) {
-		_, err := decodeSettings(envWithSettings(t, "route-shim:\n  builderImage: golang:1.27\n"))
-		if err == nil || !strings.Contains(err.Error(), "digest-pinned") {
-			t.Fatalf("decodeSettings(unpinned builder) = %v, want the pin enforced", err)
-		}
-	})
-
-	t.Run("a malformed builder image is an error", func(t *testing.T) {
-		_, err := decodeSettings(envWithSettings(t,
-			"route-shim:\n  builderImage: \"docker.io/library/golang:1.27.4-alpine@sha256:70bd\\nRUN malicious\"\n"))
-		if err == nil || !strings.Contains(err.Error(), "digest-pinned") {
-			t.Fatalf("decodeSettings(multiline builder) = %v, want the injection refused", err)
+	// The builder pin is not a setting: a caller-supplied builder was
+	// removed as unearned configuration, and the refusal here keeps
+	// a stale config file from silently ignoring the key.
+	t.Run("builderImage is not a setting", func(t *testing.T) {
+		_, err := decodeSettings(envWithSettings(t, "route-shim:\n  builderImage: golang:1.27@sha256:0000000000000000000000000000000000000000000000000000000000000000\n"))
+		if err == nil || !strings.Contains(err.Error(), "builderImage") {
+			t.Fatalf("decodeSettings(builderImage) = %v, want the unknown key rejected", err)
 		}
 	})
 }
@@ -126,6 +118,12 @@ func TestRBACIsMinimal(t *testing.T) {
 	}
 
 	domain := domainRole()
+	if domain.Name != domainRoleName {
+		t.Errorf("the domain Role's name = %q, want the distinct %q", domain.Name, domainRoleName)
+	}
+	if domain.Name == controllerName {
+		t.Errorf("the domain Role is named %q like the watched-namespace Role: a watched namespace that is the domain-read one would collide the two on one object", domain.Name)
+	}
 	if len(domain.Rules) != 1 ||
 		!slices.Equal(domain.Rules[0].ResourceNames, []string{"default"}) ||
 		!slices.Equal(domain.Rules[0].Verbs, []string{"get"}) ||
@@ -140,11 +138,18 @@ func TestRBACIsMinimal(t *testing.T) {
 	if binding.RoleRef.Kind != "Role" || binding.RoleRef.Name != controllerName {
 		t.Errorf("binding roleRef = %+v, want the layer's own Role", binding.RoleRef)
 	}
+	domainBinding := domainRoleBinding()
+	if domainBinding.Name != domainRoleName || domainBinding.Namespace != domainReadNamespace {
+		t.Errorf("the domain RoleBinding = %s/%s, want the domain Role's own name and namespace", domainBinding.Namespace, domainBinding.Name)
+	}
+	if domainBinding.RoleRef.Name != domainRoleName {
+		t.Errorf("the domain RoleBinding references %q, want the domain Role %q", domainBinding.RoleRef.Name, domainRoleName)
+	}
 }
 
 func TestClusterObjects(t *testing.T) {
-	s := settings{WatchedNamespaces: []string{"stackrox"}, BuilderImage: DefaultBuilderImage}
-	objs := clusterObjects(s, imageRef(s))
+	s := settings{WatchedNamespaces: []string{"stackrox"}}
+	objs := clusterObjects(s, imageRef())
 	var namespaces, roles, bindings, deployments, serviceAccounts int
 	for _, obj := range objs {
 		switch obj.GetKind() {
@@ -175,8 +180,28 @@ func TestClusterObjects(t *testing.T) {
 	}
 }
 
+// A watched namespace that is the domain-read namespace itself is a
+// valid setting: the routes Role and the domain Role coexist there
+// under distinct names instead of colliding on one object, and the
+// apply carries no duplicate namespace/name/kind pair.
+func TestClusterObjectsWithTheDomainNamespaceWatched(t *testing.T) {
+	s := settings{WatchedNamespaces: []string{domainReadNamespace}}
+	objs := clusterObjects(s, imageRef())
+	seen := map[string]bool{}
+	for _, obj := range objs {
+		key := obj.GetKind() + "/" + obj.GetNamespace() + "/" + obj.GetName()
+		if seen[key] {
+			t.Errorf("the apply carries the object %s twice: one object cannot carry two rule sets, and the drift check would fail both readings of it", key)
+		}
+		seen[key] = true
+	}
+	if !seen["Role/"+domainReadNamespace+"/"+controllerName] || !seen["Role/"+domainReadNamespace+"/"+domainRoleName] {
+		t.Errorf("the watched-domain namespace carries Roles %v, want both %s and %s", seen, controllerName, domainRoleName)
+	}
+}
+
 func TestDeploymentRender(t *testing.T) {
-	s := settings{WatchedNamespaces: []string{"stackrox", "other-ns"}, BuilderImage: DefaultBuilderImage}
+	s := settings{WatchedNamespaces: []string{"stackrox", "other-ns"}}
 	obj := deployment(s, "localhost/kind-ocp/route-shim:sha256-test")
 	d := &appsv1.Deployment{}
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, d); err != nil {
@@ -213,30 +238,43 @@ func TestDeploymentRender(t *testing.T) {
 
 // The image reference must change when the build inputs change and
 // stay put when they do not — the content-hashed tag is what makes a
-// source change roll the Deployment.
+// source change roll the Deployment. The scope setting is not a build
+// input: the watched namespaces ride the Deployment's env, not the
+// image, and the pod template change rolls the Deployment on its own.
 func TestImageRef(t *testing.T) {
-	base := settings{WatchedNamespaces: []string{"stackrox"}, BuilderImage: DefaultBuilderImage}
-	ref := imageRef(base)
+	ref := imageRef()
 	if !strings.HasPrefix(ref, "localhost/kind-ocp/route-shim:sha256-") {
 		t.Fatalf("imageRef = %q, want the local content-hashed shape", ref)
 	}
-	if imageRef(base) != ref {
+	if imageRef() != ref {
 		t.Error("the same inputs must derive the same reference")
 	}
-	bumped := settings{WatchedNamespaces: []string{"stackrox"}, BuilderImage: "docker.io/library/golang:1.27.5-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"}
-	if imageRef(bumped) == ref {
+	// The builder pin is a build input: a bumped DefaultBuilderImage
+	// changes the rendered Dockerfile and must change the reference.
+	saved := DefaultBuilderImage
+	bumpDockerfile := strings.Replace(dockerfile(), saved, saved+"x", 1)
+	if bumpDockerfile == dockerfile() {
+		t.Fatal("setup: the Dockerfile does not name the pinned builder")
+	}
+	h := sha256.New()
+	for _, name := range buildContextFiles {
+		_, _ = h.Write([]byte(name))
+		if name == "Dockerfile" {
+			_, _ = h.Write([]byte(bumpDockerfile))
+			continue
+		}
+		_, _ = h.Write(buildContext()[name])
+	}
+	bumped := fmt.Sprintf("localhost/kind-ocp/%s:sha256-%s", Name, hex.EncodeToString(h.Sum(nil))[:16])
+	if bumped == ref {
 		t.Error("a builder bump must change the reference")
 	}
-	// A watched-namespace change does NOT change the reference: the
-	// scope is the Deployment's env, not image content — the pod
-	// template change rolls the Deployment on its own.
 }
 
 // The build context must carry every source file the Dockerfile COPYs
 // and nothing else, and the same is true of the hashed file list.
 func TestBuildContext(t *testing.T) {
-	s := settings{WatchedNamespaces: []string{"stackrox"}, BuilderImage: DefaultBuilderImage}
-	ctx := buildContext(s)
+	ctx := buildContext()
 	if len(ctx) != len(buildContextFiles) {
 		t.Fatalf("build context carries %d files, the hash walks %d", len(ctx), len(buildContextFiles))
 	}

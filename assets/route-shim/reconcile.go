@@ -35,14 +35,15 @@ const (
 // The refusal reasons. Every reason names a cause the Route's author
 // can act on; the message under it says exactly what the shim lacks.
 const (
-	reasonNoDomainSource  = "NoDomainSource"
-	reasonUnsupportedTLS  = "UnsupportedTermination"
-	reasonUnsupportedName = "UnsupportedRouteName"
-	reasonBackendMissing  = "BackendNotFound"
-	reasonBackendShape    = "UnsupportedBackend"
-	reasonPortUnresolved  = "UnresolvedTargetPort"
-	reasonCollision       = "ServiceNameCollision"
-	reasonStaleOwned      = "StaleOwnedService"
+	reasonNoDomainSource   = "NoDomainSource"
+	reasonUnsupportedTLS   = "UnsupportedTermination"
+	reasonUnsupportedName  = "UnsupportedRouteName"
+	reasonBackendMissing   = "BackendNotFound"
+	reasonBackendShape     = "UnsupportedBackend"
+	reasonPortUnresolved   = "UnresolvedTargetPort"
+	reasonUnsupportedProto = "UnsupportedProtocol"
+	reasonCollision        = "ServiceNameCollision"
+	reasonStaleOwned       = "StaleOwnedService"
 )
 
 // intOrString is the API's string-or-number port shape.
@@ -197,50 +198,55 @@ func decide(r route, svc *serviceSummary, dom domain) verdict {
 		return refuse(reasonBackendShape,
 			fmt.Sprintf("the target Service %s/%s carries no pod selector: the shim routes by the Service's selector, not by Endpoints (a manually managed Endpoints Service cannot be served)", r.Metadata.Namespace, svc.Name))
 	}
-	port, targetPort, err := resolvePort(r, svc)
+	port, err := resolvePort(r, svc)
 	if err != nil {
 		return refuse(reasonPortUnresolved, err.Error())
+	}
+	if proto := port.Protocol; proto != "" && proto != "TCP" {
+		return refuse(reasonUnsupportedProto, fmt.Sprintf(
+			"the Route's port resolves to port %d of the target Service %s/%s, which speaks %s: the shim forwards TCP only, the transport the real router forwards, so this backend cannot be served through its NodePort — point spec.port.targetPort at a TCP port instead",
+			port.Port, svc.Name, r.Metadata.Namespace, proto))
 	}
 	return verdict{
 		admitted: true,
 		host:     routeHost(r, dom),
-		backend:  backend{selector: copySelector(svc.Selector), port: port, targetPort: targetPort},
+		backend:  backend{selector: copySelector(svc.Selector), port: port.Port, targetPort: port.TargetPort},
 	}
 }
 
 // resolvePort maps the Route's spec.port.targetPort onto the target
-// Service's ports. A name matches a Service port's name; a number
-// matches the pod port a Service port targets, then the Service port
-// itself. An unset spec.port takes the Service's only port — several
-// ports with no spec.port is ambiguous for a one-NodePort-per-Route
-// shim and is refused, not guessed.
-func resolvePort(r route, svc *serviceSummary) (port int64, targetPort intOrString, err error) {
+// Service's ports and returns the matched port. A name matches a
+// Service port's name; a number matches the pod port a Service port
+// targets, then the Service port itself. An unset spec.port takes the
+// Service's only port — several ports with no spec.port is ambiguous
+// for a one-NodePort-per-Route shim and is refused, not guessed.
+func resolvePort(r route, svc *serviceSummary) (servicePort, error) {
 	if r.Spec.Port == nil {
 		if len(svc.Ports) != 1 {
-			return 0, intOrString{}, fmt.Errorf("spec.port is unset and the target Service %s/%s carries %d ports: name the backend port via spec.port.targetPort (the shim serves one port per Route)", svc.Name, r.Metadata.Namespace, len(svc.Ports))
+			return servicePort{}, fmt.Errorf("spec.port is unset and the target Service %s/%s carries %d ports: name the backend port via spec.port.targetPort (the shim serves one port per Route)", svc.Name, r.Metadata.Namespace, len(svc.Ports))
 		}
-		return svc.Ports[0].Port, svc.Ports[0].TargetPort, nil
+		return svc.Ports[0], nil
 	}
 	wanted := r.Spec.Port.TargetPort
 	if wanted.IsString {
 		for _, p := range svc.Ports {
 			if p.Name == wanted.Str {
-				return p.Port, p.TargetPort, nil
+				return p, nil
 			}
 		}
-		return 0, intOrString{}, fmt.Errorf("spec.port.targetPort %q matches no port of the target Service %s/%s (its ports are named %v)", wanted.Str, svc.Name, r.Metadata.Namespace, portNames(svc))
+		return servicePort{}, fmt.Errorf("spec.port.targetPort %q matches no port of the target Service %s/%s (its ports are named %v)", wanted.Str, svc.Name, r.Metadata.Namespace, portNames(svc))
 	}
 	for _, p := range svc.Ports {
 		if p.TargetPort.Int == wanted.Int && !p.TargetPort.IsString {
-			return p.Port, p.TargetPort, nil
+			return p, nil
 		}
 	}
 	for _, p := range svc.Ports {
 		if p.Port == wanted.Int {
-			return p.Port, p.TargetPort, nil
+			return p, nil
 		}
 	}
-	return 0, intOrString{}, fmt.Errorf("spec.port.targetPort %d matches no pod port or Service port of the target Service %s/%s", wanted.Int, svc.Name, r.Metadata.Namespace)
+	return servicePort{}, fmt.Errorf("spec.port.targetPort %d matches no pod port or Service port of the target Service %s/%s", wanted.Int, svc.Name, r.Metadata.Namespace)
 }
 
 func portNames(svc *serviceSummary) []string {
@@ -428,7 +434,9 @@ func desiredServiceJSON(r route, b backend) ([]byte, error) {
 
 // serviceMatches reports whether the stored Service already carries
 // exactly what the verdict resolved: the shim's fields only — type,
-// selector, and the one port's numbers. Everything else is the
+// selector, the one port's numbers, and its TCP protocol (the
+// transport the shim writes; anything else under the shim's own
+// Service is drift the next update repairs). Everything else is the
 // apiserver's and stays untouched.
 func (s serviceObject) serviceMatches(b backend) bool {
 	spec, _ := s.raw["spec"].(map[string]any)
@@ -451,6 +459,9 @@ func (s serviceObject) serviceMatches(b backend) bool {
 		return false
 	}
 	if p, ok := asInt64(port["port"]); !ok || p != b.port {
+		return false
+	}
+	if proto, _ := port["protocol"].(string); proto != "TCP" {
 		return false
 	}
 	return sameTargetPort(port["targetPort"], b.targetPort)
@@ -515,29 +526,33 @@ func (s serviceObject) updateServiceJSON(b backend) ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// statusJSON renders the status-subresource body: exactly one ingress
-// entry, the shim's own. lastTransitionTime is preserved from the
-// matching existing condition while the condition's status is
-// unchanged, the way the real router treats transitions.
-func statusJSON(r route, v verdict, now string) ([]byte, error) {
-	existing := findAdmitted(r)
+// desiredIngress computes the one ingress entry the verdict writes:
+// host, router name, wildcard policy, and the Admitted condition, with
+// the condition's transition time preserved while its status is
+// unchanged — the way the real router treats transitions. The status
+// write and the idempotence check both read this one shape, so the
+// two can never disagree about what "already settled" means.
+func desiredIngress(r route, v verdict, now string) routeIngress {
 	cond := routeCond{Type: conditionAdmitted, Status: "False", Reason: v.reason, Message: v.message}
 	if v.admitted {
 		cond.Status = "True"
-		cond.Reason = ""
-		cond.Message = ""
 	}
-	if existing != nil && existing.Status == cond.Status && existing.LastTransitionTime != "" {
+	if existing := findAdmitted(r); existing != nil && existing.Status == cond.Status && existing.LastTransitionTime != "" {
 		cond.LastTransitionTime = existing.LastTransitionTime
 	} else {
 		cond.LastTransitionTime = now
 	}
-	ingress := routeIngress{
+	return routeIngress{
 		Host:           v.host,
 		RouterName:     routerName,
 		WildcardPolicy: wildcardPolicy(r),
 		Conditions:     []routeCond{cond},
 	}
+}
+
+// statusJSON renders the status-subresource body: exactly one ingress
+// entry, the shim's own.
+func statusJSON(r route, v verdict, now string) ([]byte, error) {
 	body := map[string]any{
 		"apiVersion": routeAPIVersion,
 		"kind":       routeKind,
@@ -546,7 +561,7 @@ func statusJSON(r route, v verdict, now string) ([]byte, error) {
 			"namespace":       r.Metadata.Namespace,
 			"resourceVersion": r.Metadata.ResourceVersion,
 		},
-		"status": map[string]any{"ingress": []any{ingress}},
+		"status": map[string]any{"ingress": []any{desiredIngress(r, v, now)}},
 	}
 	return json.Marshal(body)
 }
@@ -558,27 +573,15 @@ func statusMatches(r route, v verdict, now string) bool {
 	if len(r.Status.Ingress) != 1 {
 		return false
 	}
-	ing := r.Status.Ingress[0]
-	if ing.Host != v.host || ing.RouterName != routerName || ing.WildcardPolicy != wildcardPolicy(r) {
+	got := r.Status.Ingress[0]
+	want := desiredIngress(r, v, now)
+	if got.Host != want.Host || got.RouterName != want.RouterName || got.WildcardPolicy != want.WildcardPolicy {
 		return false
 	}
-	if len(ing.Conditions) != 1 {
+	if len(got.Conditions) != 1 || len(want.Conditions) != 1 {
 		return false
 	}
-	want, err := statusJSON(r, v, now)
-	if err != nil {
-		return false
-	}
-	var rendered route
-	if err := json.Unmarshal(want, &rendered); err != nil {
-		return false
-	}
-	got := ing.Conditions[0]
-	w := rendered.Status.Ingress[0].Conditions[0]
-	if got.Type != w.Type || got.Status != w.Status || got.Reason != w.Reason || got.Message != w.Message {
-		return false
-	}
-	return got.LastTransitionTime == w.LastTransitionTime
+	return got.Conditions[0] == want.Conditions[0]
 }
 
 // findAdmitted returns the existing Admitted condition, if any.

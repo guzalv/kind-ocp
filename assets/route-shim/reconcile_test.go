@@ -170,6 +170,60 @@ func TestDecide(t *testing.T) {
 			svc: testService(), wantReason: reasonPortUnresolved,
 		},
 		{
+			name: "a UDP backend port is refused naming the transport",
+			route: testRoute("udp", func(r *route) {
+				r.Spec.Host = "udp.example.com"
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "dns"}
+			}),
+			svc: &serviceSummary{Name: "web", Selector: map[string]string{"app": "web"},
+				Ports: []servicePort{{Name: "dns", Port: 53, TargetPort: intOrString{Int: 5353}, Protocol: "UDP"}}},
+			wantReason: reasonUnsupportedProto,
+		},
+		{
+			name: "an SCTP backend port is refused the same way",
+			route: testRoute("sctp", func(r *route) {
+				r.Spec.Host = "sctp.example.com"
+				r.Spec.Port = nil
+			}),
+			svc: &serviceSummary{Name: "web", Selector: map[string]string{"app": "web"},
+				Ports: []servicePort{{Port: 80, TargetPort: intOrString{Int: 8080}, Protocol: "SCTP"}}},
+			wantReason: reasonUnsupportedProto,
+		},
+		{
+			name: "the TCP port of a mixed-protocol Service is admitted when the Route names it",
+			route: testRoute("mixed", func(r *route) {
+				r.Spec.Host = "mixed.example.com"
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "http"}
+			}),
+			svc: &serviceSummary{Name: "web", Selector: map[string]string{"app": "web"}, Ports: []servicePort{
+				{Name: "dns", Port: 53, TargetPort: intOrString{Int: 5353}, Protocol: "UDP"},
+				{Name: "http", Port: 80, TargetPort: intOrString{Int: 8080}, Protocol: "TCP"},
+			}},
+			wantAdmit: true, wantHost: "mixed.example.com", wantPort: 80, wantTarget: intOrString{Int: 8080},
+		},
+		{
+			name: "the UDP port of a mixed-protocol Service is refused when the Route names it",
+			route: testRoute("mixedudp", func(r *route) {
+				r.Spec.Host = "mixedudp.example.com"
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "dns"}
+			}),
+			svc: &serviceSummary{Name: "web", Selector: map[string]string{"app": "web"}, Ports: []servicePort{
+				{Name: "dns", Port: 53, TargetPort: intOrString{Int: 5353}, Protocol: "UDP"},
+				{Name: "http", Port: 80, TargetPort: intOrString{Int: 8080}, Protocol: "TCP"},
+			}},
+			wantReason: reasonUnsupportedProto,
+		},
+		{
+			name: "an unset protocol is the API's TCP default and is admitted",
+			route: testRoute("defaults", func(r *route) {
+				r.Spec.Host = "defaults.example.com"
+				r.Spec.Port = nil
+			}),
+			svc: &serviceSummary{Name: "web", Selector: map[string]string{"app": "web"},
+				Ports: []servicePort{{Port: 80, TargetPort: intOrString{Int: 8080}}}},
+			wantAdmit: true, wantHost: "defaults.example.com", wantPort: 80, wantTarget: intOrString{Int: 8080},
+		},
+		{
 			name: "a Route name too long for the derived Service name is refused",
 			route: testRoute("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", func(r *route) {
 				r.Spec.Host = "long.example.com"
@@ -239,6 +293,26 @@ func TestEdgeRefusalNamesTheTermination(t *testing.T) {
 	}
 	if !strings.Contains(v.message, "edge") {
 		t.Errorf("message %q does not name the termination mode", v.message)
+	}
+}
+
+// The protocol refusal must name the transport and the way out: a
+// Route author can point spec.port.targetPort at a TCP port.
+func TestProtocolRefusalNamesTheTransport(t *testing.T) {
+	r := testRoute("udp", func(r *route) {
+		r.Spec.Host = "udp.example.com"
+		r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "dns"}
+	})
+	svc := &serviceSummary{Name: "web", Selector: map[string]string{"app": "web"},
+		Ports: []servicePort{{Name: "dns", Port: 53, TargetPort: intOrString{Int: 5353}, Protocol: "UDP"}}}
+	v := decide(r, svc, "domain.example.com")
+	if v.admitted || v.reason != reasonUnsupportedProto {
+		t.Fatalf("verdict = %+v, want the unsupported-protocol refusal", v)
+	}
+	for _, want := range []string{"UDP", "53", "spec.port.targetPort"} {
+		if !strings.Contains(v.message, want) {
+			t.Errorf("message %q does not name %q", v.message, want)
+		}
 	}
 }
 
@@ -362,19 +436,23 @@ func TestServiceMatches(t *testing.T) {
 		"spec": map[string]any{
 			"type":     "NodePort",
 			"selector": map[string]any{"app": "web"},
-			"ports":    []any{map[string]any{"port": 80, "targetPort": "webhttp", "nodePort": 31000}},
+			"ports":    []any{map[string]any{"port": 80, "targetPort": "webhttp", "protocol": "TCP", "nodePort": 31000}},
 		},
 	}}
 	if !matching.serviceMatches(b) {
 		t.Error("a Service carrying exactly the resolved backend should match")
 	}
 	drifted := []serviceObject{
-		{raw: map[string]any{"spec": map[string]any{"type": "ClusterIP", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 80, "targetPort": "webhttp"}}}}},
-		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "other"}, "ports": []any{map[string]any{"port": 80, "targetPort": "webhttp"}}}}},
-		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 8080, "targetPort": "webhttp"}}}}},
-		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 80, "targetPort": "other"}}}}},
+		{raw: map[string]any{"spec": map[string]any{"type": "ClusterIP", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 80, "targetPort": "webhttp", "protocol": "TCP"}}}}},
+		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "other"}, "ports": []any{map[string]any{"port": 80, "targetPort": "webhttp", "protocol": "TCP"}}}}},
+		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 8080, "targetPort": "webhttp", "protocol": "TCP"}}}}},
+		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 80, "targetPort": "other", "protocol": "TCP"}}}}},
+		// The transport is part of the match: a stored non-TCP port
+		// under the shim's own Service is drift the update repairs,
+		// not a settled exposure.
+		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{map[string]any{"port": 80, "targetPort": "webhttp", "protocol": "UDP"}}}}},
 		{raw: map[string]any{"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web"}, "ports": []any{
-			map[string]any{"port": 80, "targetPort": "webhttp"}, map[string]any{"port": 443, "targetPort": 8443}}}}},
+			map[string]any{"port": 80, "targetPort": "webhttp", "protocol": "TCP"}, map[string]any{"port": 443, "targetPort": 8443}}}}},
 	}
 	for i, s := range drifted {
 		if s.serviceMatches(b) {

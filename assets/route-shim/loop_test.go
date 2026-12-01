@@ -323,6 +323,9 @@ func TestLoopCreatesAndConverges(t *testing.T) {
 	if port["port"].(float64) != 80 || port["targetPort"] != "webhttp" {
 		t.Errorf("port = %v, want the resolved backend", port)
 	}
+	if port["protocol"] != "TCP" {
+		t.Errorf("protocol = %v, want TCP: the shim forwards one transport", port["protocol"])
+	}
 	if np, ok := asInt64(port["nodePort"]); !ok || np < 30000 {
 		t.Errorf("nodePort = %v, want an allocated one", port["nodePort"])
 	}
@@ -568,6 +571,81 @@ func TestLoopBackendUpdateConverges(t *testing.T) {
 	}
 	if spec["clusterIP"] == nil {
 		t.Error("the update dropped the apiserver-owned clusterIP")
+	}
+}
+
+// A backend that drifts to a non-TCP port loses its exposure: the
+// verdict refuses (the shim forwards TCP only), the owned NodePort
+// goes, and the status says why. A target that returns to TCP is
+// admitted again — and a stored owned Service whose protocol was
+// corrupted is rewritten, because the transport is part of the match.
+func TestLoopProtocolRefusalAndDrift(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "http"}
+	}))
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created on the TCP backend")
+	}
+	if proto := api.service()["spec"].(map[string]any)["ports"].([]any)[0].(map[string]any)["protocol"]; proto != "TCP" {
+		t.Fatalf("the owned Service's port protocol = %v, want TCP", proto)
+	}
+
+	// The backend drifts to UDP: refused, exposure removed.
+	rolled := targetServiceJSON()
+	rolled["spec"] = map[string]any{
+		"selector": map[string]any{"app": "web"},
+		"ports":    []any{map[string]any{"name": "http", "port": 80, "targetPort": "webhttp", "protocol": "UDP"}},
+	}
+	api.seedService(rolled)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() != nil {
+		t.Fatal("the non-TCP backend refusal left the owned NodePort Service in place")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonUnsupportedProto {
+		t.Fatalf("condition = %+v, want Admitted/False naming the unsupported protocol", cond)
+	}
+
+	// The backend returns to TCP: admitted again, with a fresh
+	// exposure whose protocol is TCP.
+	api.seedService(targetServiceJSON())
+	current := api.routeStatus()
+	r := testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "http"}
+	})
+	r.Status = current.Status
+	api.seedRoute(r)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	owned := api.service()
+	if owned == nil {
+		t.Fatal("the Route did not converge back onto the TCP backend")
+	}
+
+	// A corrupted protocol under the shim's own Service is drift the
+	// next pass repairs, not a settled wrong-transport exposure.
+	corrupted := api.service()
+	corrupted["spec"].(map[string]any)["ports"].([]any)[0].(map[string]any)["protocol"] = "UDP"
+	api.seedService(corrupted)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if proto := api.service()["spec"].(map[string]any)["ports"].([]any)[0].(map[string]any)["protocol"]; proto != "TCP" {
+		t.Errorf("the stored owned Service's protocol = %v, want the drift repaired to TCP", proto)
 	}
 }
 

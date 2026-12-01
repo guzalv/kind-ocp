@@ -144,25 +144,37 @@ func runServeMode() error {
 // established retries within a bounded window: this mode exists as the
 // probe's client, and the first connections through a freshly
 // programmed NodePort are routinely refused for seconds while the
-// cluster programs it — expected, not a verdict.
+// cluster programs it — expected, not a verdict. The window bounds the
+// whole mode, the retries and every attempt alike: a final attempt
+// that starts just before the deadline cannot spend a request timeout
+// beyond it.
 func runFetchMode(url string) error {
-	deadline := timeNow().Add(fetchRetryWindow)
+	ctx, cancel := context.WithTimeout(context.Background(), fetchRetryWindow)
+	defer cancel()
 	for {
-		err := fetchOnce(url)
+		err := fetchOnce(ctx, url)
 		if err == nil {
 			return nil
 		}
-		if !isDialError(err) || !timeNow().Before(deadline) {
+		if !isDialError(err) || ctx.Err() != nil {
 			return err
 		}
-		time.Sleep(fetchRetryInterval)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(fetchRetryInterval):
+		}
 	}
 }
 
-// fetchOnce performs one GET and prints the body on a 2xx answer.
-func fetchOnce(url string) error {
-	client := &http.Client{Timeout: requestTimeout}
-	resp, err := client.Get(url)
+// fetchOnce performs one GET under the caller's deadline and prints
+// the body on a 2xx answer.
+func fetchOnce(ctx context.Context, url string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return fmt.Errorf("fetching %s: %w", url, err)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("fetching %s: %w", url, err)
 	}

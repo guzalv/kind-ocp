@@ -1517,7 +1517,13 @@ Decisions beyond the sources:
     certificate); docs/maintenance.md
     bump procedures; §5.2's create-cost budget re-measured with the
     new layers; the roadmap checkbox once every increment above has
-    landed.
+    landed. Also carried here from the increment-3 verify round: the
+    OLM layer's release-manifest fetch is one non-retried GET, and a
+    GitHub CDN `618 jwt:expired` transient has failed whole create
+    runs twice within a week (~28 s in, cluster deleted, rerun
+    needed) — give that fetch a bounded retry on the route-shim
+    fetch mode's pattern, as a line here or its own small
+    increment.
 
 - [ ] **README rework: general value, CO-neutral defaults.** Queued behind
   the OpenShift deployment-mode item above (which sits behind
@@ -3407,6 +3413,13 @@ Per-increment sections land below as the increments land.
   services in each watched namespace, plus get on
   ingresscontrollers/default alone (`resourceNames`) in
   openshift-ingress-operator. No Secrets, no pods, no watch verbs.
+  The domain-read Role and its binding carry their own name
+  (`route-shim-controller-domain`), distinct from the
+  watched-namespace pair's: a watched namespace may legitimately be
+  the domain-read namespace itself, and the two Roles then coexist
+  there instead of colliding on one object (one object cannot carry
+  two rule sets, and the drift check would fail both readings of
+  it).
 - The verdict core (`assets/route-shim/reconcile.go`) is pure —
   Route, target Service, and domain in; verdict, Service shape, and
   status shape out — and the refusal set is: edge termination (the
@@ -3416,7 +3429,13 @@ Per-increment sections land below as the increments land.
   routes by the Service's pod selector, not by Endpoints), a missing
   backend, an unresolved targetPort (including no spec.port over a
   multi-port Service — one NodePort per Route, so ambiguity is
-  refused, not guessed), a non-Service target kind, a Route name too
+  refused, not guessed), a selected backend port that speaks a
+  non-TCP protocol (UDP, SCTP — reason `UnsupportedProtocol`; the
+  shim forwards TCP only, the transport the real router forwards,
+  so it never admits a UDP backend behind a TCP NodePort — the
+  transport is part of `serviceMatches` too, so protocol drift
+  under an owned Service is repaired rather than kept admitted with
+  the wrong transport), a non-Service target kind, a Route name too
   long for the derived Service name, a hostless Route with no domain
   source (Admitted=False, reason `NoDomainSource`, message naming the
   IngressController default in openshift-ingress-operator — the shim
@@ -3461,9 +3480,20 @@ Per-increment sections land below as the increments land.
   under a UID precondition and then waits for the GC to remove the
   owned Service with the deleted Route — the ownership design's
   live proof. Probe objects carry a `route-shim.kind-ocp.io/
-  self-test` label; an interrupted run's leftovers are removed by
-  the next run before anything is created, so a crashed probe can
-  neither wedge the next one nor leak an exposure. Verify also reads
+  self-test` label whose value is the run's token; an interrupted
+  run's leftovers are removed by the next run before anything is
+  created — but only once no live run can still own them (an age
+  gate: one run's objects live at most its budget plus the GC wait,
+  so only older labeled objects are swept, and a concurrent run's
+  fresh objects are never touched; a missing creation timestamp is
+  never stale), and a cleanup that lacks a create-returned UID
+  (a failed or conflicting create) deletes by name only after a
+  read proves the object carries its own run's token — anything
+  else under the probe's names is foreign and is left entirely
+  alone, deletion and wait both, so a crashed probe can neither
+  wedge the next one nor leak an exposure, and two overlapping
+  probes (Verify against a running Apply, say) cannot delete each
+  other's objects. Verify also reads
   the stored RBAC back and fails on drift from the rendered shape
   (the scc-admission registration precedent: server-side apply
   preserves a foreign manager's fields, and a broadened Role is a
@@ -3550,3 +3580,100 @@ Per-increment sections land below as the increments land.
   the flake's timing passing repeatedly), and
   `TestCreateDefaultCountFullProfileAndVerify` PASS (148.3 s) with
   all seven layers on both clusters.
+- Review round 2026-12-01 (three P1 findings and one simplicity
+  finding, all fixed):
+
+  1. *Probe overlap.* The leftover sweep deleted every
+     probe-labeled object regardless of age or owning run, so two
+     overlapping probes deleted each other's objects (the reviewer's
+     live repro: Verify B started once Verify A's serving pod
+     appeared; B passed, A timed out on a Route that no longer
+     existed). Separately, the cleanup deleted by name whenever a
+     create returned no UID — including on an AlreadyExists — so a
+     foreign object under one of the probe's names could be deleted
+     by a failed run. Fixes: the sweep is age-gated (one run's
+     objects live at most its budget plus the GC wait, so only
+     labeled objects older than that bound are swept — a concurrent
+     run's fresh objects are never touched, and a missing creation
+     timestamp is never stale, because the sweep deletes only what
+     it can prove no run owns), and a cleanup without a
+     create-returned UID deletes only after a read proves the object
+     carries this run's token (the label's value), preconditioned on
+     the UID that read observed; anything else under the probe's
+     names is foreign and is left entirely alone, deletion and wait
+     both, and the owned-Service wait runs only when this run owned
+     and deleted its Route. Regressions, each proven to bite by
+     mutation: the concurrent run's fresh objects survive (with the
+     age gate removed they are swept — the reviewer's exact
+     observation), the crashed run's stale leftovers are still swept
+     (with the sweep disabled they survive), foreign objects under
+     every probe name survive a cleanup that cannot prove ownership
+     while token-carrying ones are removed (with the proof reverted
+     to delete-by-name, all four foreign objects are deleted), and
+     the failed-create path end to end (a foreign pod holds the
+     probe's serving-pod name; the probe fails naming the
+     conflicting create and the foreign pod survives). The fake
+     apiserver now stamps creationTimestamp on create — the apiserver
+     behavior the age gate reads — and reads a bare label-selector
+     key as existence, the way the real apiserver does.
+  2. *A non-TCP backend was admitted as TCP.* The decision read the
+     selected Service port's protocol and discarded it; live, a
+     UDP-only Service on 53→5353 got Admitted=True and a TCP NodePort
+     to 5353. Fixes: the selected non-TCP port is refused (reason
+     `UnsupportedProtocol`, message naming the transport, the port,
+     and `spec.port.targetPort` as the way out; an unset protocol is
+     the API's TCP default and is admitted), the refusal removes any
+     previously owned NodePort through the existing refusal path, and
+     `serviceMatches` includes the transport so protocol drift under
+     an owned Service is rewritten instead of kept admitted with the
+     wrong transport. Regressions at both levels, mutation-checked:
+     the decide table (UDP, SCTP, the mixed-protocol Service with
+     its TCP port selected and its UDP port selected, the
+     unset-protocol default), the loop against the fake apiserver
+     (the refusal removes the exposure, the backend returning to TCP
+     converges, a corrupted stored protocol is repaired), and the
+     integration suite's live refusal table grows the UDP case.
+  3. *A valid setting collided the RBAC.* `watchedNamespaces:
+     [openshift-ingress-operator]` rendered the domain Role and the
+     Route Role with the same namespace and name; the stored object
+     carries one rule set, so the drift check failed both readings
+     and Apply could never succeed. Fix: the domain Role and its
+     binding carry their own name,
+     `route-shim-controller-domain`; the drift check reads both
+     names, and a watched namespace that is the domain-read one
+     simply holds both. Regressions, mutation-checked (reverting the
+     name fails them): the render-level distinctness and
+     no-duplicate-object tests, and converge end to end with the
+     domain namespace watched.
+  4. *Simplicity gate.* The `builderImage` setting is gone — a
+     caller-supplied builder added a Dockerfile input, a reference
+     parser, tests, and docs that no requirement needed. The pin
+     stays the layer's own constant (`DefaultBuilderImage`,
+     bumpable alone; the image tag still derives from the rendered
+     build context, so a bump rolls the image), and the unknown key
+     is rejected like any other. Status comparison and serialization
+     now share one typed desired ingress (`desiredIngress`):
+     transition times, idempotence, and the wire shape preserved
+     without the marshal-then-unmarshal on every settled Route poll.
+     scc-admission's `builderImage` setting — from its own gated
+     increment — is untouched; the same argument would apply there,
+     but that layer's configuration is not this increment's to
+     change.
+  5. *P2, the exact fetch budget.* The retry window now bounds the
+     whole fetch mode: every attempt carries the remaining window as
+     its request deadline, so a final attempt started just before
+     the deadline — a port that starts accepting but never answers —
+     is cut at the deadline instead of spending a whole request
+     timeout beyond it. Regression: with the old loop the new test
+     fails at 30.25 s; with the fix it finishes inside its 300 ms
+     window. The dial-only retry and the terminal-Failed behavior
+     are unchanged.
+
+  Verified live (2026-12-01, Docker Desktop 28.1.1): the hermetic
+  suite fresh (`-count=1`) passes, golangci-lint reports 0 issues,
+  `go vet` is clean including the integration tag, and check-pins
+  exits 0. `TestCreateWithRouteShimLayer` PASS (66.6 s, the rebuilt
+  content-hashed image `sha256-7b5094361ab8214c`, the live UDP
+  refusal in the table), `TestRouteShimWithoutPlatformObjects` PASS
+  (61.4 s), and `TestCreateDefaultCountFullProfileAndVerify` PASS
+  (151.9 s) with all seven layers on both clusters.

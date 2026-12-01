@@ -136,3 +136,43 @@ func TestFetchModeGivesUpAtItsBoundedWindow(t *testing.T) {
 		t.Errorf("the fetch gave up after %s, want the bounded window", elapsed)
 	}
 }
+
+// The window bounds every attempt, not just the retries: a final
+// attempt whose dial succeeds just before the deadline — a port that
+// starts accepting but never answers — is cut at the deadline instead
+// of spending a whole request timeout beyond it.
+func TestFetchModeDoesNotOutliveItsWindow(t *testing.T) {
+	addr := refusedPort(t)
+
+	oldWindow := fetchRetryWindow
+	fetchRetryWindow = 300 * time.Millisecond
+	t.Cleanup(func() { fetchRetryWindow = oldWindow })
+
+	// At 100ms the port starts accepting connections and never
+	// answers them: the dials before that are refused (retried), the
+	// one after it connects and hangs.
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return
+		}
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c // held open, never answered
+		}
+	}()
+
+	started := timeNow()
+	var fetchErr error
+	captureStdout(t, func() { fetchErr = runFetchMode("http://" + addr + "/") })
+	if fetchErr == nil {
+		t.Fatal("the fetch through a port that never answers reported success")
+	}
+	if elapsed := timeNow().Sub(started); elapsed > 2*time.Second {
+		t.Errorf("the fetch spent %s, want the bounded window: a hanging final answer must not outlive it", elapsed)
+	}
+}
