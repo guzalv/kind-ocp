@@ -1609,25 +1609,38 @@ Decisions beyond the sources:
      project's framing. Deep sections that document the proofs stay;
      the leading framing does not.
   3. Straight from that statement to running clusters, nothing in
-     between: the install one-liner, then `kind-ocp create`, then a
+     between: the install line, then `kind-ocp create`, then a
      real `kubectl --kubeconfig "$(kind-ocp kubeconfig
      kind-ocp-1)" get nodes` and one command that shows the OCP look
      and feel (e.g. `kubectl get clusterversion`) — actual output,
      not description. No inline commentary about prerequisites;
-     they live in their dedicated usage section. The install
-     one-liner substitutes the platform itself, so no user edits
-     os/arch by hand (user request, 2026-12-01; verified live
-     against the published v0.2.0):
+     they live in their dedicated usage section. The install line
+     uses an `install.sh` served from the repository — the
+     kustomize/starship pattern, not a platform-substituting
+     one-liner (user request, 2026-12-01, replacing the earlier
+     uname-substitution spec):
 
-         curl -fsSL "https://github.com/guzalv/kind-ocp/releases/latest/download/kind-ocp-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" -o kind-ocp && chmod +x kind-ocp
+         curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
 
-     `releases/latest/download/` redirects to the newest published
-     release, and the uname pair maps every supported platform
-     (Darwin/x86_64 → darwin-amd64, Darwin/arm64 → darwin-arm64,
-     Linux/x86_64 → linux-amd64, Linux/aarch64 → linux-arm64). A
-     checksum-verification line (download SHA256SUMS from the same
-     base URL, `shasum -a 256 -c --ignore-missing`) may follow for
-     readers who want it; keep the pair copy-pasteable.
+     `install.sh` (repo root, POSIX sh, no bashisms — it must run
+     under `| sh` on both macOS and Linux): detects the platform
+     with uname (Darwin/Linux, x86_64/arm64/aarch64, mapped to the
+     four published artifacts), resolves the newest published
+     release (follow the `releases/latest/download` redirect — no
+     gh CLI, no API token), downloads the binary plus SHA256SUMS
+     from the same base URL, verifies the artifact's checksum
+     before installing, `chmod +x`, installs to a bin directory
+     (default: `~/.local/bin`, created if missing; `--bin-dir` and
+     `--version` flags override, so CI can pin), and prints a PATH
+     hint when the target is not on PATH. It refuses unknown
+     platforms instead of guessing, and never uses sudo. The
+     script's contract is tested like the repo's other tooling
+     (serve a fixture release tree locally, run the script against
+     it: platform mapping, checksum refusal on a corrupted
+     artifact, pinning, bin-dir override). Serving from `main`
+     means the script is mutable — acceptable: the repository is
+     the trust root for the binaries it fetches anyway; state that
+     plainly in the README next to the line.
   4. The "Defaults and pins" table drops the proof- and
      example-specific rows (the CO catalog, the StackRox charts). A
      dropped row moves to the respective example's README only where
