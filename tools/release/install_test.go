@@ -35,11 +35,13 @@ import (
 // the script's documented test hook.
 const installScript = "../../install.sh"
 
-// readmeFile and readmeScriptURL locate the README's install examples:
-// the quickstart's interactive pipe and the CI example beside it.
+// readmeFile, readmeScriptURL, and readmePinnedVersion locate the
+// README's install examples — the quickstart's interactive pipe and
+// the CI example beside it — and the release tag that example pins.
 const (
-	readmeFile      = "../../README.md"
-	readmeScriptURL = "https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh"
+	readmeFile          = "../../README.md"
+	readmeScriptURL     = "https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh"
+	readmePinnedVersion = "v0.2.0"
 )
 
 // fixtureAssets are the four published artifact names, in the
@@ -86,6 +88,21 @@ func newFixtureRelease() *fixtureRelease {
 		f.sums[tag] = sums.String()
 	}
 	return f
+}
+
+// setArtifact replaces one asset's bytes in a tag's tree and rebuilds
+// that tag's manifest, so a test can serve an artifact its assertions
+// can execute.
+func (f *fixtureRelease) setArtifact(tag, name string, body []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.trees[tag][name] = body
+	var sums strings.Builder
+	for _, n := range fixtureAssets {
+		sum := sha256.Sum256(f.trees[tag][n])
+		fmt.Fprintf(&sums, "%s  %s\n", hex.EncodeToString(sum[:]), n)
+	}
+	f.sums[tag] = sums.String()
 }
 
 func (f *fixtureRelease) handler() http.Handler {
@@ -497,6 +514,106 @@ func TestReadmeCIInstallExampleFailsClosed(t *testing.T) {
 				t.Fatalf("a failed fetch must install nothing; stat: %v", err)
 			}
 		})
+	}
+}
+
+// TestReadmeCIInstallExampleRunsThePin holds the other half of the
+// CI example's contract: what a later kind-ocp in the same step runs.
+// The block installs a pinned release into ~/.local/bin, but the
+// installer cannot change its caller's PATH — a kind-ocp already on
+// the runner, preinstalled on the image or left by an earlier setup
+// step, sits earlier on PATH than the fresh install, so a bare
+// kind-ocp after the block runs the stale binary with the pin unused
+// beside it. The block's export PATH line is the fix. The test
+// extracts the block with the fail-closed test's rule, proves the
+// documented URL and pin are present, and rewrites only the URL onto
+// a fixture that serves the real install.sh beside a release tree
+// whose pinned artifact is an executable script — the pin's
+// observable effect. A decoy kind-ocp is planted on PATH ahead of the
+// install directory (which is not on PATH at all until the export
+// puts it there), a follow-on bare kind-ocp is appended, and the
+// composed script runs under plain sh: the follow-on must run the
+// pin, never the decoy. Dropping the export line from the README
+// makes the decoy win and the test fail.
+func TestReadmeCIInstallExampleRunsThePin(t *testing.T) {
+	f := newFixtureRelease()
+	f.setArtifact(readmePinnedVersion, "kind-ocp-linux-amd64",
+		[]byte("#!/bin/sh\necho \"the pinned kind-ocp ran\"\n"))
+	installer, err := os.ReadFile(installScript)
+	if err != nil {
+		t.Fatalf("reading install.sh: %v", err)
+	}
+	inner := f.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/main/install.sh" {
+			_, _ = w.Write(installer)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	var block string
+	for _, b := range readmeShBlocks(t) {
+		if strings.Contains(b, "install.sh") && strings.Contains(b, "--version") {
+			block = b
+			break
+		}
+	}
+	if block == "" {
+		t.Fatal("README.md carries no sh block pinning a release through install.sh --version")
+	}
+	if !strings.Contains(block, readmeScriptURL) {
+		t.Fatalf("the CI install example does not fetch %s; update the test constant to the documented URL", readmeScriptURL)
+	}
+	if !strings.Contains(block, "--version "+readmePinnedVersion) {
+		t.Fatalf("the CI install example does not pin %s; update the test constant to the documented pin", readmePinnedVersion)
+	}
+	block = strings.ReplaceAll(block, readmeScriptURL, srv.URL+"/main/install.sh")
+
+	// The uname shim fixes the platform the installer maps — and so
+	// the artifact name the pin is served under — regardless of the
+	// host running the test.
+	shimDir := t.TempDir()
+	uname := "#!/bin/sh\n" +
+		"if [ \"$1\" = -s ]; then printf '%s\\n' 'Linux'; exit 0; fi\n" +
+		"if [ \"$1\" = -m ]; then printf '%s\\n' 'x86_64'; exit 0; fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "uname"), []byte(uname), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The decoy is the kind-ocp the runner already had: on PATH,
+	// ahead of the install directory.
+	decoyDir := t.TempDir()
+	decoy := "#!/bin/sh\necho \"the stale kind-ocp on PATH ran\"\n"
+	if err := os.WriteFile(filepath.Join(decoyDir, "kind-ocp"), []byte(decoy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	home := t.TempDir()
+	var out, errOut strings.Builder
+	cmd := exec.Command("sh", "-c", block+"kind-ocp\n")
+	// Same isolation as installRun: KIND_OCP_INSTALL_BASE keeps the
+	// installer on the fixture, and the pinned-down PATH carries the
+	// uname shim and the decoy ahead of the ambient PATH — the
+	// install directory joins it only through the block's export.
+	cmd.Env = append(cmd.Environ(),
+		"HOME="+home,
+		"CURL_HOME="+home,
+		"XDG_CONFIG_HOME="+home,
+		"KIND_OCP_INSTALL_BASE="+srv.URL+"/releases",
+		"PATH="+shimDir+string(os.PathListSeparator)+decoyDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the composed CI install example failed: %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "the pinned kind-ocp ran") {
+		t.Fatalf("the follow-on kind-ocp did not run the installed pin; stdout:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "the stale kind-ocp on PATH ran") {
+		t.Fatalf("the follow-on kind-ocp ran the stale decoy planted ahead of the install dir; stdout:\n%s", out.String())
 	}
 }
 

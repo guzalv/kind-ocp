@@ -73,6 +73,7 @@ trap 'rm -f "$tmp"' EXIT
 curl -fsSL -o "$tmp" \
   https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh || exit $?
 sh "$tmp" --version v0.2.0 || exit $?
+export PATH="$HOME/.local/bin:$PATH"   # the pin: a kind-ocp already on PATH would shadow it
 ```
 
 A failed `mktemp`, fetch, or install stops the step with the failing
@@ -81,6 +82,16 @@ and the trap removes the file either way. The explicit `|| exit $?`
 is load-bearing: `set -e` exempts the left side of `&&`, so a
 `curl … && sh …` line lets the commands after it run — the step exits
 0 after a failed fetch.
+
+The `export PATH` line decides what the step's later `kind-ocp`
+commands run. The installer cannot change its caller's PATH, and a
+`kind-ocp` already on the runner — preinstalled on the image, or left
+by an earlier setup step — comes earlier on PATH than the fresh
+install: a bare `kind-ocp` runs it, with the pin sitting unused
+beside it. The export does not outlive the step. Every GitHub
+Actions step runs in a fresh shell, so a later step must export again
+or invoke `$HOME/.local/bin/kind-ocp` by its full path. With
+`--bin-dir <dir>`, prepend that directory instead.
 
 Piping the script executes repository-controlled code — whatever
 `main` serves at that moment — and that code chooses both what to

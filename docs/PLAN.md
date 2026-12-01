@@ -3965,3 +3965,52 @@ One P1 on the security round's fix, plus a P2 whitespace note:
 Suite at the fix: `go vet` clean, `go test -count=1 ./...` all 33
 packages ok, `go test -race -count=1 ./tools/release` ok,
 golangci-lint 0 issues. Residuals unchanged from the security round.
+
+### The review round on the CI example's PATH export (increment 2)
+
+One finding on the composed CI example — the round's last bounce. The
+review session that produced it died mid-fix; the finding below is
+stated from the fix that session had already written into the README,
+which this round finished and pinned:
+
+- **The example installed the pin and then let the step run a
+  different kind-ocp.** The block fetched the script, ran it with
+  `--version`, and stopped — but the installer cannot change its
+  caller's PATH, and `~/.local/bin` is not on a runner's PATH by
+  default. A `kind-ocp` already on the runner — preinstalled on the
+  image, or left by an earlier setup step — comes earlier on PATH
+  than the fresh install, so a bare `kind-ocp` later in the same step
+  runs the stale binary with the pin sitting unused beside it. The
+  step exits 0 either way: nothing fails, the wrong binary runs.
+- **The fix.** The block's last line is now
+  `export PATH="$HOME/.local/bin:$PATH"` — the pin, ahead of
+  everything the runner already carried. The prose beside the block
+  states the shadowing rule, the export's boundary (it does not
+  outlive the step; every GitHub Actions step runs a fresh shell, so
+  a later step must export again or invoke
+  `$HOME/.local/bin/kind-ocp` by its full path), and the `--bin-dir`
+  variant (prepend that directory instead).
+- **The test.** `TestReadmeCIInstallExampleRunsThePin`, beside the
+  fail-closed test and sharing its extraction rule, pins the composed
+  behavior end to end. The block is extracted from the README and its
+  documented URL and pin proven present before anything is rewritten;
+  the URL is rewritten onto a fixture that serves the real
+  install.sh beside the release tree; the pinned
+  `kind-ocp-linux-amd64` artifact is made an executable script
+  through the fixture's `setArtifact` — the pin's observable effect;
+  a decoy `kind-ocp` is planted on PATH ahead of the install
+  directory (which is not on PATH at all until the export puts it
+  there); a follow-on bare `kind-ocp` is appended; and the composed
+  script runs under plain `sh` with the installer suite's isolation
+  (`HOME`, `CURL_HOME`, `XDG_CONFIG_HOME`, `KIND_OCP_INSTALL_BASE`)
+  plus a shimmed `uname` fixing the mapped platform. The follow-on
+  must run the pin, never the decoy. Mutation, restored bit-exact:
+  deleting the export line from the README leaves the install
+  succeeding and the PATH hint printing, and the follow-on runs the
+  decoy — the test fails with the decoy's line in the captured
+  stdout. `TestReadmeCIInstallExampleFailsClosed` is unchanged and
+  green.
+
+Suite at the fix: `go vet` clean, `go test -count=1 ./...` all 33
+packages ok, `go test -race -count=1 ./tools/release` ok,
+golangci-lint 0 issues. Residuals unchanged from the security round.
