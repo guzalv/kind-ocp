@@ -117,26 +117,26 @@ type csvDeployment struct {
 // csvContainer is one container (or init container) of a deployment's
 // pod template.
 type csvContainer struct {
-	Image string      `yaml:"image"`
-	Env   []csvEnvVar `yaml:"env"`
+	Name  string   `yaml:"name"`
+	Image string   `yaml:"image"`
+	Env   []EnvVar `yaml:"env"`
 }
 
-// csvEnvVar is one env entry of the CSV's install deployment; the
-// Strimzi image maps (STRIMZI_*_IMAGES) and the OLM RELATED_IMAGE_*
-// entries carry image references in their values.
-type csvEnvVar struct {
-	Name      string           `yaml:"name"`
-	Value     string           `yaml:"value"`
-	ValueFrom *csvEnvValueFrom `yaml:"valueFrom"`
+// EnvVar is one env entry of a CSV install deployment's container: a
+// name, a literal value, and — for an indirect value — the raw
+// valueFrom object exactly as the CSV declares it. Two readers share
+// it: the validator (a recognized image env must hold its references
+// as a literal, so any valueFrom there is a refusal no matter which
+// source it names — the committed CSV's STRIMZI_NAMESPACE reads
+// olm.targetNamespaces through a fieldRef) and the install's rollout
+// proof, which compares the live operator Deployment's env against the
+// declaration so an injected Subscription config cannot pass as the
+// CSV's deployment (the olm package's wait).
+type EnvVar struct {
+	Name      string         `yaml:"name"`
+	Value     string         `yaml:"value"`
+	ValueFrom map[string]any `yaml:"valueFrom"`
 }
-
-// csvEnvValueFrom models an env value the cluster resolves indirectly
-// at run time — the committed CSV's STRIMZI_NAMESPACE reads
-// olm.targetNamespaces through a fieldRef. Only presence matters to
-// the validator: a recognized image env must hold its references as a
-// literal, where the digest rule can read every token, so any
-// valueFrom there is a refusal no matter which source it names.
-type csvEnvValueFrom struct{}
 
 // CRD is one CustomResourceDefinition the CSV owns.
 type CRD struct {
@@ -154,16 +154,40 @@ type RelatedImage struct {
 // Validated is a manifest set's single ClusterServiceVersion after
 // validation: the identity and image references the regeneration tool
 // verifies multi-arch, the owned APIs and related images the
-// catalog assembly renders, and the Deployment names OLM creates from
-// the install strategy — what the example's rollout wait polls. Every
-// image reference it carries is an exact digest reference.
+// catalog assembly renders, and the install-strategy deployments OLM
+// creates — the names the example's rollout wait polls and the
+// declared container env its env proof compares against the live
+// operator Deployment. Every image reference it carries is an exact
+// digest reference.
 type Validated struct {
 	Name          string
 	Version       string
 	Images        []string
-	Deployments   []string
+	Deployments   []DeploymentSpec
 	OwnedCRDs     []CRD
 	RelatedImages []RelatedImage
+}
+
+// DeploymentSpec is one install-strategy deployment the CSV declares:
+// the name OLM creates it under, and the pod-template containers whose
+// env the install's rollout proof compares against the live operator
+// Deployment. OLM renders the deployment from this declaration, so an
+// env difference on the live object is an injected override — the olm
+// package's wait names OLM's one fixed env addition.
+type DeploymentSpec struct {
+	Name string
+	// Containers and InitContainers are the deployment's pod-template
+	// containers in declaration order, keyed by name for the env
+	// comparison.
+	Containers     []ContainerEnv
+	InitContainers []ContainerEnv
+}
+
+// ContainerEnv is the env one container (or init container) of a CSV
+// install deployment declares.
+type ContainerEnv struct {
+	Name string
+	Env  []EnvVar
 }
 
 // ValidateManifests finds a manifest set's single
@@ -238,9 +262,13 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		return nil, fmt.Errorf("%s maps Kafka %s to %s, but the pins package records %s — move the Kafka image pin with the bundle", csvName, strimizipins.KafkaVersion, pinnedKafka, strimizipins.KafkaImage)
 	}
 
-	var deployments []string
+	deployments := make([]DeploymentSpec, 0, len(parsed.Spec.Install.Spec.Deployments))
 	for _, d := range parsed.Spec.Install.Spec.Deployments {
-		deployments = append(deployments, d.Name)
+		deployments = append(deployments, DeploymentSpec{
+			Name:           d.Name,
+			Containers:     containerEnvs(d.Spec.Template.Spec.Containers),
+			InitContainers: containerEnvs(d.Spec.Template.Spec.InitContainers),
+		})
 	}
 
 	return &Validated{
@@ -251,6 +279,16 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		OwnedCRDs:     parsed.Spec.CustomResourceDefinitions.Owned,
 		RelatedImages: parsed.Spec.RelatedImages,
 	}, nil
+}
+
+// containerEnvs carries one deployment's declared container group into
+// the validated deployment spec.
+func containerEnvs(containers []csvContainer) []ContainerEnv {
+	out := make([]ContainerEnv, 0, len(containers))
+	for _, c := range containers {
+		out = append(out, ContainerEnv{Name: c.Name, Env: c.Env})
+	}
+	return out
 }
 
 // deploymentImages collects every image reference the CSV's install

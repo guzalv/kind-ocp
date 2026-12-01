@@ -14,7 +14,16 @@
 // same-version respin that keeps every name the waits check, a
 // delivery staged by an older shape, or a surviving install whose
 // catalog is gone — is refused with the delete-and-recreate remedy
-// instead of reported as converged.
+// instead of reported as converged. A live Subscription carrying a
+// spec.config the Subscription this example renders does not is
+// refused the same way, before any apply: OLM injects a Subscription
+// config into the operator Deployment, replacing the CSV's env values
+// by name (the Strimzi image maps are such values), so the retained
+// field is the one bypass of every pin the waits check. The rollout
+// wait then proves the operator Deployment's effective env against the
+// committed CSV's declaration, so a Deployment still carrying an
+// injection whose spec.config was removed — OLM re-renders it away on
+// its next CSV reconcile — cannot pass as a converged rollout.
 //
 // The catalog server carries the CO proof's gotchas whole
 // (internal/verify/compliance, PLAN §10): the ConfigMap subPath-mounted
@@ -193,6 +202,19 @@ func install(ctx context.Context, opts Options, b budgets) error {
 		return bindingErr
 	}
 
+	// The Subscription-config gate, before anything is applied too: a
+	// live Subscription carrying a spec.config this run's render does
+	// not carry is the one field that could bypass every pin below —
+	// OLM injects it into the operator Deployment, replacing the
+	// CSV's env values by name, and a server-side apply keeps the
+	// field. A refusal applies nothing at all.
+	configCtx, cancel := context.WithTimeout(ctx, b.preflight)
+	configErr := refuseRetainedSubscriptionConfig(configCtx, client.Dynamic)
+	cancel()
+	if configErr != nil {
+		return configErr
+	}
+
 	// The namespaces before anything that lives in them: the olm
 	// namespace is a converge on clusters the layers built, the
 	// operator namespace is a create — either way the applies that
@@ -226,8 +248,8 @@ func install(ctx context.Context, opts Options, b budgets) error {
 		return err
 	}
 	for _, deployment := range assembled.CSV.Deployments {
-		if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, deployment, b.wait); err != nil {
-			return fmt.Errorf("the Strimzi operator's Deployment %s did not roll out: %w", deployment, err)
+		if err := waitForOperatorDeployment(ctx, client.Clientset, deployment, assembled.CSV.Name, b.wait); err != nil {
+			return fmt.Errorf("the Strimzi operator's Deployment %s did not roll out with the committed CSV's env: %w", deployment.Name, err)
 		}
 	}
 	log.Info("the Strimzi operator is running", "csv", csv)
@@ -235,16 +257,32 @@ func install(ctx context.Context, opts Options, b budgets) error {
 }
 
 // checkDeployments refuses a validated CSV whose install strategy
-// deploys nothing the rollout wait could poll: OLM creates the CSV's
-// deployments under the names the CSV declares, so those names are
-// the wait's whole polling set.
+// deploys nothing the rollout wait could poll or the env proof could
+// compare: OLM creates the CSV's deployments under the names the CSV
+// declares, and the proof keys every container by the name the CSV
+// declares, so those names are the wait's whole polling and comparison
+// set.
 func checkDeployments(csv catalog.Validated) error {
 	if len(csv.Deployments) == 0 {
 		return fmt.Errorf("the pinned CSV %s declares no deployments — the operator would install nothing and no rollout could ever complete", csv.Name)
 	}
-	for _, name := range csv.Deployments {
-		if name == "" {
+	for _, deployment := range csv.Deployments {
+		if deployment.Name == "" {
 			return fmt.Errorf("the pinned CSV %s declares a deployment with no name — the rollout wait would poll nothing", csv.Name)
+		}
+		if len(deployment.Containers) == 0 && len(deployment.InitContainers) == 0 {
+			return fmt.Errorf("the pinned CSV %s declares the deployment %s with no containers — the rollout proof would compare no env", csv.Name, deployment.Name)
+		}
+		for _, group := range []string{"container", "init container"} {
+			containers := deployment.Containers
+			if group == "init container" {
+				containers = deployment.InitContainers
+			}
+			for _, container := range containers {
+				if container.Name == "" {
+					return fmt.Errorf("the pinned CSV %s declares a nameless %s of the deployment %s — the env proof keys containers by name", csv.Name, group, deployment.Name)
+				}
+			}
 		}
 	}
 	return nil

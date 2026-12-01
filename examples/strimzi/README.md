@@ -51,7 +51,15 @@ stanza, a pod template the recipe never renders) is refused rather
 than reported as converged, and so is a foreign node pool labeled for
 the run's Kafka. The remedy is whoever manages the stanza removing it
 in place, or starting from a clean disposable cluster — never
-deleting the object (see the warnings below).
+deleting the object (see the warnings below). The install carries the
+same gate one layer down: a live Subscription carrying a
+`spec.config` the recipe's Subscription does not render is refused
+before anything is applied, because OLM injects a Subscription config
+into the operator Deployment it renders — replacing the CSV's env
+values by name, and the Strimzi image maps are such values — so the
+retained field is the one bypass of every pin the install's waits
+check. The refusal names the object and the field, never the
+config's contents.
 
 ## Security boundary: PLAINTEXT listeners
 
@@ -71,18 +79,32 @@ publishing only the API-server ports to the host limits what the
 not point this recipe at data you care about, and do not run it
 beside untrusted tenants on the same daemon.
 
+One bound is set beyond the trust boundary itself: the brokers cap
+`max.decompressed.message.bytes` at 10 MiB, because Kafka 4.3.2
+validates a record's declared decompressed size against that limit
+(CVE-2026-114349) but leaves it effectively unlimited (~2 GiB) by
+default. The cap keeps a producer on the shared network from
+OOM-killing a broker with one compressed batch; it is defense in
+depth, not a reason to run untrusted producers against these
+listeners.
+
 ## What the run proves — and what it does not
 
 Proven, end to end: the operator installed through OLM from exactly
-the committed catalog bytes on every cluster, every workload Ready,
-and cross-cluster replication — a topic created on cluster 1's source
-Kafka, five synthetic messages produced through its internal
-listener, and exactly those messages read back from every target
-cluster's own Kafka under the mirrored name `source.<topic>`, which
-is possible only if MirrorMaker 2 replicated them over the shared
-kind network. A partial read never passes (the gate compares the full
-set), a foreign message never passes (the comparison is exact), and
-only a consumer call that completed counts as a read.
+the committed catalog bytes on every cluster, the operator
+Deployment running exactly the env the committed CSV declares (the
+rollout wait compares the live containers' effective env against the
+CSV's own declaration, so a Subscription-config override — injected,
+or injected and then removed — cannot pass as a converged rollout),
+every workload Ready, and cross-cluster replication — a topic created
+on cluster 1's source Kafka, five synthetic messages produced through
+its internal listener, and exactly those messages read back from
+every target cluster's own Kafka under the mirrored name
+`source.<topic>`, which is possible only if MirrorMaker 2 replicated
+them over the shared kind network. A partial read never passes (the
+gate compares the full set), a foreign message never passes (the
+comparison is exact), and only a consumer call that completed counts
+as a read.
 
 Not proven: anything needing real OpenShift — see
 [where real OpenShift remains necessary](#where-real-openshift-remains-necessary).

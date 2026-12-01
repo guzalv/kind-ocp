@@ -323,8 +323,13 @@ func fakeCSV(name, phase string) map[string]any {
 }
 
 // fakeDeployment builds a Deployment's fixed GET body, rolled out or
-// stuck at zero updated replicas.
-func fakeDeployment(name string, rolledOut bool) map[string]any {
+// stuck at zero updated replicas. The pod template models what the
+// pinned OLM renders from the CSV and the API server then serves:
+// every declared container carrying the CSV's declared env plus OLM's
+// OPERATOR_CONDITION_NAME addition, every declared init container
+// carrying its declared env alone, and the API server's fieldRef
+// defaulting applied.
+func fakeDeployment(spec catalog.DeploymentSpec, rolledOut bool) map[string]any {
 	status := map[string]any{"replicas": 1, "updatedReplicas": 0, "availableReplicas": 0}
 	if rolledOut {
 		status = map[string]any{"replicas": 1, "updatedReplicas": 1, "availableReplicas": 1}
@@ -332,9 +337,65 @@ func fakeDeployment(name string, rolledOut bool) map[string]any {
 	return map[string]any{
 		"kind":       "Deployment",
 		"apiVersion": "apps/v1",
-		"metadata":   map[string]any{"name": name, "namespace": OperatorNamespace},
-		"status":     status,
+		"metadata":   map[string]any{"name": spec.Name, "namespace": OperatorNamespace},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": fakeContainers(spec.Containers,
+						map[string]any{"name": operatorConditionEnv, "value": committedCSVName}),
+					"initContainers": fakeContainers(spec.InitContainers, nil),
+				},
+			},
+		},
+		"status": status,
 	}
+}
+
+// fakeContainers renders one declared container group as the live API
+// serves it: each container's env is the CSV's declaration — the
+// valueFrom carried with the API server's fieldRef defaulting applied
+// — plus one fixed extra entry when given (OLM's OPERATOR_CONDITION_NAME
+// addition; OLM injects env into containers only, never init
+// containers).
+func fakeContainers(declared []catalog.ContainerEnv, extraEnv map[string]any) []any {
+	var containers []any
+	for _, c := range declared {
+		var env []any
+		for _, e := range c.Env {
+			entry := map[string]any{"name": e.Name}
+			if e.Value != "" {
+				entry["value"] = e.Value
+			}
+			if e.ValueFrom != nil {
+				entry["valueFrom"] = defaultedValueFrom(e.ValueFrom)
+			}
+			env = append(env, entry)
+		}
+		if extraEnv != nil {
+			env = append(env, extraEnv)
+		}
+		containers = append(containers, map[string]any{"name": c.Name, "env": env})
+	}
+	return containers
+}
+
+// defaultedValueFrom copies one declared valueFrom tree with the API
+// server's fieldRef defaulting applied — the shape the live
+// Deployment serves, which the env proof's normalization must
+// tolerate.
+func defaultedValueFrom(valueFrom map[string]any) map[string]any {
+	out := make(map[string]any, len(valueFrom))
+	for key, value := range valueFrom {
+		if nested, ok := value.(map[string]any); ok {
+			out[key] = defaultedValueFrom(nested)
+			continue
+		}
+		out[key] = value
+	}
+	if _, found := out["fieldPath"]; found {
+		out["apiVersion"] = "v1"
+	}
+	return out
 }
 
 // convergedWorld fixes the GET responses a fully converged cluster
@@ -349,7 +410,7 @@ func (a *fakeAPIServer) convergedWorld() {
 	a.respond(subscriptionPath(), fakeSubscription(committedCSVName))
 	a.respond(csvPath(committedCSVName), fakeCSV(committedCSVName, "Succeeded"))
 	for _, deployment := range committedDeployments {
-		a.respond(deploymentPath(deployment), fakeDeployment(deployment, true))
+		a.respond(deploymentPath(deployment.Name), fakeDeployment(deployment, true))
 	}
 }
 
@@ -463,10 +524,14 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 		{"the catalog server Ready read", "GET " + podPath(), true},
 		{"the CatalogSource apply", "PATCH " + catalogSourcePath(), false},
 		{"the Subscription apply", "PATCH " + subscriptionPath(), false},
-		{"the Subscription resolution read", "GET " + subscriptionPath(), false},
+		// Matched at its last occurrence: the pre-apply Subscription
+		// reads (the config gate's) precede the apply by design, so
+		// only the resolution wait's own final poll — the read that
+		// observed currentCSV — orders after it.
+		{"the Subscription resolution read", "GET " + subscriptionPath(), true},
 		{"the committed CSV existence read", "GET " + csvPath(committedCSVName), false},
 		{"the committed CSV phase read", "GET " + csvPath(committedCSVName), true},
-		{"the committed CSV's Deployment rollout read", "GET " + deploymentPath(committedDeployments[0]), false},
+		{"the committed CSV's Deployment rollout read", "GET " + deploymentPath(committedDeployments[0].Name), false},
 	}
 	last := -1
 	for _, step := range sequence {
@@ -484,8 +549,8 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 		last = at
 	}
 	for _, deployment := range committedDeployments {
-		if callIndex(calls, "GET "+deploymentPath(deployment)) < 0 {
-			t.Errorf("the %s Deployment the CSV declares was never waited on", deployment)
+		if callIndex(calls, "GET "+deploymentPath(deployment.Name)) < 0 {
+			t.Errorf("the %s Deployment the CSV declares was never waited on", deployment.Name)
 		}
 	}
 
@@ -646,13 +711,13 @@ func TestInstallFailsWhenTheDeploymentNeverRollsOut(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld()
 	for _, deployment := range committedDeployments {
-		api.respond(deploymentPath(deployment), fakeDeployment(deployment, false))
+		api.respond(deploymentPath(deployment.Name), fakeDeployment(deployment, false))
 	}
 	err := runInstall(t, api)
 	if err == nil {
 		t.Fatal("install with a never-rolling-out Deployment: unexpected success")
 	}
-	if !strings.Contains(err.Error(), committedDeployments[0]) || !strings.Contains(err.Error(), "did not roll out") {
+	if !strings.Contains(err.Error(), committedDeployments[0].Name) || !strings.Contains(err.Error(), "did not roll out") {
 		t.Errorf("the refusal does not name the Deployment rollout: %v", err)
 	}
 }
@@ -824,6 +889,144 @@ func TestInstallRefusesASurvivingInstallWhoseCatalogIsGone(t *testing.T) {
 			}
 			if applied := api.appliedPaths(); len(applied) != 0 {
 				t.Errorf("a refused binding still applied objects: %v — the gate must fail closed before the first apply", applied)
+			}
+		})
+	}
+}
+
+// TestInstallRefusesARetainedSubscriptionConfig is the security
+// round's regression: a reused cluster whose catalog pair binds — every
+// wait's observable state converged — but whose live Subscription
+// carries a retained spec.config is refused before any apply. The
+// config is the one field that bypasses every pin the waits check: OLM
+// injects it into the operator Deployment, replacing the CSV's env
+// values by name, and a server-side apply owns exactly the fields its
+// render carries, so the field survives every re-apply. The refusal
+// reports the object and the field, never the config's contents —
+// which are another manager's and may carry credential-bearing values —
+// so the regression stages a benign override and asserts its content
+// appears nowhere in the refusal. An empty stanza is refused like a
+// filled one: the field's presence is another manager's, whatever it
+// carries.
+func TestInstallRefusesARetainedSubscriptionConfig(t *testing.T) {
+	const benignName = "QA_BENIGN_RETAINED_CONFIG_ENV"
+	const benignValue = "qa-benign-retained-config-value"
+	cases := []struct {
+		name   string
+		config map[string]any
+	}{
+		{
+			name:   "a filled config carrying a benign env override",
+			config: map[string]any{"env": []any{map[string]any{"name": benignName, "value": benignValue}}},
+		},
+		{
+			name:   "an empty config stanza — the presence is the field",
+			config: map[string]any{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPIServer(t)
+			api.convergedWorld()
+			sub := fakeSubscription(committedCSVName)
+			sub["spec"] = map[string]any{"config": tc.config}
+			api.respond(subscriptionPath(), sub)
+			err := runInstall(t, api)
+			if err == nil {
+				t.Fatal("install with a retained Subscription config: unexpected success")
+			}
+			for _, want := range []string{
+				"spec.config",
+				OperatorNamespace + "/" + subscriptionName,
+				"replacing the CSV's env values by name",
+				"remove it in place",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not name %q: %v", want, err)
+				}
+			}
+			for _, forbidden := range []string{benignName, benignValue} {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Errorf("the refusal echoes the override's contents (%q) — the config is another manager's, never this run's to report: %v", forbidden, err)
+				}
+			}
+			if applied := api.appliedPaths(); len(applied) != 0 {
+				t.Errorf("a refused config still applied objects: %v — the gate must fail closed before the first apply", applied)
+			}
+		})
+	}
+}
+
+// TestInstallRefusesADeploymentCarryingAnInjectedEnv is the
+// removal-window regression the retained-config gate alone cannot
+// cover: a Subscription config applied earlier and then removed leaves
+// the operator Deployment OLM rendered from it behind — the gate
+// passes (the field is gone), every name-keyed wait is satisfied, and
+// only the rollout's env proof refuses the Deployment still carrying
+// the injection. A rollout-only wait would report this cluster
+// converged while the operator ran an image the committed catalog
+// never vouched for. The injected value is another manager's content:
+// the refusal names the env, never its value.
+func TestInstallRefusesADeploymentCarryingAnInjectedEnv(t *testing.T) {
+	const injectedName = "QA_INJECTED_OVERRIDE_ENV"
+	const injectedValue = "qa-injected-override-value"
+	const replacedMapValue = "4.3.2=quay.io/example/kafka:unpinned"
+	cases := []struct {
+		name        string
+		injectedEnv string
+		inject      func(container map[string]any)
+	}{
+		{
+			name:        "an env the committed CSV does not declare",
+			injectedEnv: injectedName,
+			inject: func(container map[string]any) {
+				container["env"] = append(container["env"].([]any), map[string]any{"name": injectedName, "value": injectedValue})
+			},
+		},
+		{
+			name:        "a replaced image map — the pin bypass the CSV's own name never shows",
+			injectedEnv: "STRIMZI_KAFKA_IMAGES",
+			inject: func(container map[string]any) {
+				env := container["env"].([]any)
+				for i, entry := range env {
+					if e, ok := entry.(map[string]any); ok && e["name"] == "STRIMZI_KAFKA_IMAGES" {
+						env[i] = map[string]any{"name": "STRIMZI_KAFKA_IMAGES", "value": replacedMapValue}
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPIServer(t)
+			api.convergedWorld()
+			deployment := committedDeployments[0]
+			body := fakeDeployment(deployment, true)
+			containers := body["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+			container, ok := containers[0].(map[string]any)
+			if !ok || container["name"] != deployment.Containers[0].Name {
+				t.Fatalf("the fake deployment's first container is not the CSV's declared %s", deployment.Containers[0].Name)
+			}
+			tc.inject(container)
+			api.respond(deploymentPath(deployment.Name), body)
+			err := runInstall(t, api)
+			if err == nil {
+				t.Fatal("install with an injected operator env: unexpected success")
+			}
+			for _, want := range []string{
+				deployment.Name,
+				"did not roll out with the committed CSV's env",
+				deployment.Containers[0].Name,
+				tc.injectedEnv,
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not name %q: %v", want, err)
+				}
+			}
+			for _, forbidden := range []string{injectedValue, replacedMapValue} {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Errorf("the refusal echoes the injected value (%q) — a value on a live object is another manager's content: %v", forbidden, err)
+				}
 			}
 		})
 	}

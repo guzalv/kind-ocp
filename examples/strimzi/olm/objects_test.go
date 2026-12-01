@@ -258,11 +258,12 @@ func TestNamespaceObjectsCoverBothHomes(t *testing.T) {
 }
 
 // TestCheckDeploymentsRefusesAnUnrollableCSV pins the rollout wait's
-// precondition: the Deployment names the wait polls are the committed
-// CSV's own install-strategy deployments (one assembly carries both
-// the delivery and the wait), and a CSV that declares nothing to roll
-// out — or a nameless deployment — is refused before the cluster is
-// touched.
+// precondition: the Deployment names the wait polls and the container
+// names its env proof compares are the committed CSV's own
+// install-strategy declarations (one assembly carries the delivery,
+// the wait, and the proof), and a CSV that declares nothing to roll
+// out, a nameless deployment, a deployment with no containers, or a
+// nameless container is refused before the cluster is touched.
 func TestCheckDeploymentsRefusesAnUnrollableCSV(t *testing.T) {
 	assembled, err := catalog.Assemble()
 	if err != nil {
@@ -283,8 +284,21 @@ func TestCheckDeploymentsRefusesAnUnrollableCSV(t *testing.T) {
 		},
 		{
 			name: "a CSV that declares a nameless deployment",
-			csv:  catalog.Validated{Name: "csv.v1.0.0", Deployments: []string{"strimzi-cluster-operator", ""}},
+			csv:  catalog.Validated{Name: "csv.v1.0.0", Deployments: []catalog.DeploymentSpec{{}, {Name: "strimzi-cluster-operator", Containers: []catalog.ContainerEnv{{Name: "operator"}}}}},
 			want: "no name",
+		},
+		{
+			name: "a CSV that declares a deployment with no containers",
+			csv:  catalog.Validated{Name: "csv.v1.0.0", Deployments: []catalog.DeploymentSpec{{Name: "strimzi-cluster-operator"}}},
+			want: "no containers",
+		},
+		{
+			name: "a CSV that declares a nameless container",
+			csv: catalog.Validated{Name: "csv.v1.0.0", Deployments: []catalog.DeploymentSpec{{
+				Name:       "strimzi-cluster-operator",
+				Containers: []catalog.ContainerEnv{{Name: ""}},
+			}}},
+			want: "nameless",
 		},
 	} {
 		err := checkDeployments(tc.csv)

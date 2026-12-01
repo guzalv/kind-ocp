@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
 )
 
@@ -163,6 +165,52 @@ func TestValidateManifestsAcceptsPinnedManifests(t *testing.T) {
 		if !unique[want] {
 			t.Errorf("the summary does not carry %s: %v", want, validated.Images)
 		}
+	}
+}
+
+// TestValidateManifestsCarriesTheDeclaredDeployments pins the
+// deployment declarations the rollout proof compares with: one
+// deployment under its CSV-declared name, its containers and init
+// containers keyed by name, and every declared env entry carried
+// whole — name, literal value, and the raw valueFrom the indirect
+// entries declare (the fixture's STRIMZI_NAMESPACE shape).
+func TestValidateManifestsCarriesTheDeclaredDeployments(t *testing.T) {
+	validated, err := ValidateManifests(fixtureManifests())
+	if err != nil {
+		t.Fatalf("ValidateManifests: %v", err)
+	}
+	if len(validated.Deployments) != 1 {
+		t.Fatalf("the fixture declares %d deployments, want 1", len(validated.Deployments))
+	}
+	deployment := validated.Deployments[0]
+	if deployment.Name != "strimzi-cluster-operator" {
+		t.Errorf("the declared deployment is named %q, want the fixture's own name", deployment.Name)
+	}
+	if len(deployment.Containers) != 1 || deployment.Containers[0].Name != "strimzi-cluster-operator" {
+		t.Fatalf("the declared containers = %v, want the fixture's single strimzi-cluster-operator", deployment.Containers)
+	}
+	if len(deployment.InitContainers) != 1 || deployment.InitContainers[0].Name != "tls-sidecar" {
+		t.Fatalf("the declared init containers = %v, want the fixture's single tls-sidecar", deployment.InitContainers)
+	}
+	env := map[string]EnvVar{}
+	for _, e := range deployment.Containers[0].Env {
+		env[e.Name] = e
+	}
+	for _, want := range []string{"STRIMZI_NAMESPACE", "STRIMZI_KAFKA_IMAGES", "STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES", "STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE", "STRIMZI_FULL_RECONCILIATION_INTERVAL_MS"} {
+		if _, found := env[want]; !found {
+			t.Errorf("the declared container env does not carry %s: %v", want, env)
+		}
+	}
+	namespace := env["STRIMZI_NAMESPACE"]
+	if namespace.Value != "" || namespace.ValueFrom == nil {
+		t.Errorf("the declared STRIMZI_NAMESPACE = %+v, want an indirect entry carrying its raw valueFrom", namespace)
+	}
+	fieldPath, _, err := unstructured.NestedString(namespace.ValueFrom, "fieldRef", "fieldPath")
+	if err != nil || fieldPath != "metadata.annotations['olm.targetNamespaces']" {
+		t.Errorf("the declared STRIMZI_NAMESPACE's fieldRef.fieldPath = %q (err %v), want the fixture's own", fieldPath, err)
+	}
+	if images := env["STRIMZI_KAFKA_IMAGES"]; images.Value == "" || images.ValueFrom != nil {
+		t.Errorf("the declared STRIMZI_KAFKA_IMAGES = %+v, want a literal entry", images)
 	}
 }
 

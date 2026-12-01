@@ -160,6 +160,9 @@ func TestSourceKafkaPinsTheCrossClusterListener(t *testing.T) {
 	if !found || autoCreate {
 		t.Error("the source's auto.create.topics.enable is not pinned false — an auto-created topic carries the broker's cleanup.policy=delete, which Kafka Connect refuses to boot its internal topics against")
 	}
+	if bound, _, _ := unstructured.NestedInt64(kafka.Object, "spec", "kafka", "config", "max.decompressed.message.bytes"); bound != int64(maxDecompressedMessageBytes) {
+		t.Errorf("the source's max.decompressed.message.bytes = %d, want the bounded %d — the limit's Kafka default is effectively unlimited (~2 GiB), which leaves the broker exposed to CVE-2026-114349's unbounded decompression even on 4.3.2", bound, maxDecompressedMessageBytes)
+	}
 	if _, found, _ := unstructured.NestedMap(kafka.Object, "spec", "entityOperator"); found {
 		t.Error("the source Kafka carries an entityOperator stanza — the example deploys no entity operator (§10)")
 	}
@@ -226,6 +229,9 @@ func TestTargetKafkaIsInternalOnly(t *testing.T) {
 	autoCreate, found, _ := unstructured.NestedBool(kafka.Object, "spec", "kafka", "config", "auto.create.topics.enable")
 	if !found || autoCreate {
 		t.Error("the target's auto.create.topics.enable is not pinned false — an auto-created topic carries the broker's cleanup.policy=delete, which Kafka Connect refuses to boot its internal topics against")
+	}
+	if bound, _, _ := unstructured.NestedInt64(kafka.Object, "spec", "kafka", "config", "max.decompressed.message.bytes"); bound != int64(maxDecompressedMessageBytes) {
+		t.Errorf("the target's max.decompressed.message.bytes = %d, want the bounded %d (the shared single-broker config)", bound, maxDecompressedMessageBytes)
 	}
 	if _, found, _ := unstructured.NestedMap(kafka.Object, "spec", "entityOperator"); found {
 		t.Error("the target Kafka carries an entityOperator stanza — the example deploys no entity operator (§10)")

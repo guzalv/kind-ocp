@@ -1791,6 +1791,94 @@ every claim was read from the named source, not assumed.
   the delivery again (both recreated, identity restored, every wait
   satisfied, exit 0).
 
+- Security round 2026-12-01 (the Subscription-config round, on
+  870b1a3): the review found the one field that bypasses every pin
+  the install's waits check. The recipe's Subscription renders no
+  spec.config, so its server-side apply never owns one — and a field
+  another manager left on the live Subscription survives every
+  re-apply. The pinned OLM v0.46.0 injects a Subscription config into
+  the operator Deployment it renders (pkg/controller/operators/olm/
+  overrides: env merged into every container, new values replacing
+  the CSV's by name; a Subscription change requeues the installed
+  CSV, whose deployment-spec-hash check re-renders the Deployment),
+  and the Strimzi image maps are env values — so a retained
+  spec.config could make the operator run images the committed
+  catalog never vouched for while the CSV-name, phase, and rollout
+  waits all reported the committed names. Two gates close it. Before
+  any apply, the install reads the live Subscription and refuses a
+  retained spec.config — presence only, an empty stanza like a filled
+  one — reporting the object and the field and never the config's
+  contents (another manager's, possibly credential-bearing: a proxy
+  env); the remedy is the workload gate's (remove it in place and
+  re-run, or a clean demo cluster), and the refusal records that OLM
+  re-renders the operator Deployment once the field is gone. The
+  rollout wait then proves the effective env: it requires the
+  Deployment to be rolled out AND to carry exactly the env the
+  committed CSV declares for its containers — the declared entries
+  plus OLM's fixed OPERATOR_CONDITION_NAME addition (the pinned OLM
+  injects env into containers only, never init containers, so init
+  containers are compared against the declaration alone) — because a
+  config injected earlier whose spec.config was then removed stays on
+  the Deployment until OLM's next CSV reconcile re-renders it away,
+  and a rollout-only wait would report that cluster converged.
+  Folding the comparison into the wait covers the revert window the
+  way the Kafka wait covers the operator's status-write window: the
+  wait holds until OLM's re-render rolls the injection away, and
+  fails at its own bound naming the env that never left — the
+  container and the env name, never the value. The comparison
+  normalizes the one apiserver defaulting inside an env entry (a
+  fieldRef's apiVersion, defaulted to v1 where the CSV's declaration
+  omits it) so entries equal under defaulting compare equal;
+  everything else must match exactly, including every declared
+  value. The declared env reaches the proof through the same single
+  assembly everything else reads: the shared validator's Validated
+  now carries each deployment's declared containers and env (the raw
+  valueFrom included), and checkDeployments refuses a CSV whose
+  deployments would give the proof nothing to compare (no
+  deployments, a nameless deployment, a deployment with no
+  containers, a nameless container).
+  Hermetic proof: the retained-config regression stages a benign
+  override (a foreign env name and value) on a Subscription whose
+  catalog pair binds — the refusal names the object and spec.config,
+  never the override's contents, and applies nothing; an empty config
+  stanza is refused the same way. The removal-window regression
+  stages the injected env on the Deployment itself with no
+  Subscription config — an extra env, and the finding's own shape, a
+  replaced STRIMZI_KAFKA_IMAGES value — and the install fails at the
+  rollout bound naming the env, never the value. Both regressions
+  were proven to bite by mutation: with the config gate compiled out,
+  the retained-config world installs successfully; with the env
+  comparison compiled out, the injected-env world installs
+  successfully.
+  Live proof 2026-12-01, on the converged default prefix (arm64): the
+  gated binary's runs converged (exit 0, 33 s) with the rollout env
+  proof passing against both live operator Deployments and a fresh
+  cross-cluster proof. A benign spec.config (env
+  QA_BENIGN_PROBE=qa-sentinel-value) merge-patched onto cluster 2's
+  live Subscription under a foreign field manager was refused before
+  any apply — exit 1 on cluster 2 after cluster 1's install passed,
+  naming the Subscription, spec.config, the replace-by-name
+  mechanism, and the in-place remedy, with the override's contents
+  absent from the log and every resourceVersion and the example's
+  managedFields times unchanged — while the OLM controller itself
+  injected the probe env onto the operator Deployment, the mechanism
+  observed live. The remedy's own path — the field removed in place
+  by a JSON patch — had OLM re-render the injection away within ~1 s
+  (its hash check), and the next run converged (exit 0, 33 s) holding
+  its rollout wait through the operator's revert roll. The removal
+  window itself was staged with OLM suspended on cluster 2 after the
+  run's own reconcile had passed (the reconcile re-applies the olm
+  layer, so a suspension staged before a run does not survive it —
+  the first two attempts converged exactly that way, OLM restored and
+  the injection re-rendered within seconds): an env injected directly
+  onto the operator Deployment with no Subscription config passed
+  every gate and every name-keyed wait and was refused by the env
+  proof alone — exit 1 at the wait's full 10 m bound, naming the
+  container and the env, never the value. Restoring OLM (and one
+  CSV-annotation nudge to trigger its sync) reverted the injection,
+  and the final run converged behind the revert (exit 0, 33 s) with
+  another fresh cross-cluster proof.
+
 ### Topology decisions (increments 3–4 will carry them)
 
 - Listener auth is PLAINTEXT, the scope's dev's-choice branch: the
@@ -1860,9 +1948,20 @@ every claim was read from the named source, not assumed.
   combined mode (`roles: [controller, broker]`, one replica,
   ephemeral storage). The Kafka CR's config pins every replication
   factor to 1: a single-broker cluster cannot satisfy Kafka's
-  defaults. Observed live: the broker pod ran the pinned
-  `strimizipins.KafkaImage` digest through the operator's
-  STRIMZI_KAFKA_IMAGES map with the pool's requests and
+  defaults. The same config bounds
+  `max.decompressed.message.bytes` at 10 MiB (security round,
+  2026-12-01): Kafka 4.3.2 validates a record's declared decompressed
+  size against the limit before allocating (CVE-2026-114349), but the
+  limit defaults to an effectively unlimited 2147483639 (~2 GiB), so
+  Apache's guidance is to set it — upgrading alone does not protect a
+  broker. The operator applies the key dynamically (observed live
+  2026-12-01: the effective broker config carries 10485760 as a
+  DYNAMIC_DEFAULT_BROKER_CONFIG override, and no broker rolls), so
+  the bound is live on both brokers the moment the run's apply
+  lands — defense in depth beside the documented PLAINTEXT trust
+  boundary, not a replacement for it. Observed live: the broker pod
+  ran the pinned `strimizipins.KafkaImage` digest through the
+  operator's STRIMZI_KAFKA_IMAGES map with the pool's requests and
   `-Xms512m -Xmx512m`.
 - The KafkaNodePool status carries no conditions at all (observed
   live: `conditions: []`, with replicas, nodeIds, clusterId,
@@ -2517,7 +2616,6 @@ every claim was read from the named source, not assumed.
   proof, the target broker never rolled (the stanza governs a
   separate deployment, and no entity-operator pod was created), the
   MM2 pod unchanged.
-
 ### The readiness gate (increment 4)
 
 - The gate is `examples/strimzi/proof`, the recipe's proof layer over

@@ -7,6 +7,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
@@ -97,6 +98,50 @@ func requireNoSurvivingInstall(ctx context.Context, dyn dynamic.Interface, assem
 	}
 	if csvErr == nil {
 		return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s and its ConfigMap are gone, but the Strimzi install survives: the %s CSV exists in %s — with its catalog gone, that install can no longer be traced to the bytes it resolved from", catalogNamespace, catalogServerName, assembled.CSV.Name, OperatorNamespace))
+	}
+	return nil
+}
+
+// refuseRetainedSubscriptionConfig is the install's second pre-apply
+// gate on a reused cluster: a live Subscription carrying a spec.config
+// the Subscription this example renders does not. OLM injects a
+// Subscription config into the operator Deployment it renders —
+// merging env into every container and replacing the CSV's values by
+// name (read from the pinned OLM v0.46.0's deployment renderer and its
+// merge) — and the Strimzi image maps are env values, so a retained
+// config is the one field that could make the operator run images the
+// committed catalog never vouched for while every wait still reported
+// the CSV's own names: a server-side apply owns exactly the fields its
+// render carries, so a field this run does not render survives every
+// re-apply. The gate reads presence only, and the refusal reports the
+// object and the field — never the config's contents, which are
+// another manager's and may carry credential-bearing values (a proxy
+// env). The remedy is the workload gate's: whoever manages the field
+// removes it in place and re-runs, or the demo starts from a clean
+// cluster. The re-run cannot mistake the still-injected Deployment for
+// a converged rollout: OLM re-renders the operator Deployment once the
+// field is gone (its deployment-spec-hash check no longer matches),
+// and the rollout proof refuses a Deployment whose env still carries
+// the injection until that re-render lands.
+func refuseRetainedSubscriptionConfig(ctx context.Context, dyn dynamic.Interface) error {
+	sub, err := dyn.Resource(subscriptionGVR).Namespace(OperatorNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// No Subscription: the fresh install, or a cluster whose
+			// install was cleaned — nothing retained to refuse.
+			return nil
+		}
+		return fmt.Errorf("reading the %s Subscription: %w", subscriptionName, err)
+	}
+	config, found, err := unstructured.NestedFieldNoCopy(sub.Object, "spec", "config")
+	if err != nil {
+		return fmt.Errorf("reading the %s Subscription's spec.config: %w", subscriptionName, err)
+	}
+	// Presence is the refusal, an empty stanza like a filled one: the
+	// field's presence is another manager's, whatever it carries.
+	if found && config != nil {
+		return fmt.Errorf("the live Subscription %s/%s carries spec.config — the Subscription this example renders carries no config, and a server-side apply owns exactly the fields its render carries, so the field survives every re-apply; OLM injects a Subscription config into the operator Deployment it renders, replacing the CSV's env values by name (the Strimzi image maps are such values), so the operator would run images the committed catalog never vouched for while every wait reported the CSV's own names; have whoever manages the field remove it in place and re-run this example, or start from a clean disposable demo cluster (kind-ocp delete removes the whole demo and its ephemeral broker data) — OLM re-renders the operator Deployment once the field is gone, and the run's rollout proof refuses a Deployment whose env still carries the injection",
+			OperatorNamespace, subscriptionName)
 	}
 	return nil
 }

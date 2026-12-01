@@ -232,6 +232,21 @@ func mirrorMaker2(sourceBootstrap string) *unstructured.Unstructured {
 	}}
 }
 
+// maxDecompressedMessageBytes bounds the decompressed record size a
+// broker will allocate memory for. Kafka 4.3.2 validates a record's
+// declared decompressed body size against this limit before allocating
+// (CVE-2026-114349), but the limit's default is effectively unlimited
+// — about 2 GiB, retained for backward compatibility — so Apache's
+// guidance is to set it: upgrading alone does not protect a broker.
+// 10 MiB is far above anything this demo's single-line synthetic
+// messages produce and far below the broker's 512 MiB heap. The
+// bound is defense in depth beside the documented PLAINTEXT trust
+// boundary (the example README): the listeners accept unauthenticated
+// traffic from the shared kind network by design, and this keeps a
+// producer there from OOM-killing the broker with one compressed
+// batch.
+const maxDecompressedMessageBytes = 10 * 1024 * 1024
+
 // singleBrokerConfig is the broker config every cluster of this
 // example runs: a single-broker cluster cannot satisfy Kafka's
 // defaults (replication factor 3), so every replicated thing is
@@ -252,6 +267,7 @@ func singleBrokerConfig() map[string]any {
 		"default.replication.factor":               1,
 		"min.insync.replicas":                      1,
 		"auto.create.topics.enable":                false,
+		"max.decompressed.message.bytes":           maxDecompressedMessageBytes,
 	}
 }
 
