@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -125,20 +126,6 @@ func boundedCtx(t *testing.T) context.Context {
 	return ctx
 }
 
-// argvEqual compares two argv as exact token lists: a shell would
-// show up here as a sh -c token or a quoted argument.
-func argvEqual(got, want []string) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // TestNewRunMintsRunUniqueWellFormedIdentity pins the proof's
 // identity: every run's topic and messages are unique to it, the
 // message set is the bounded count, and every payload is printable
@@ -208,7 +195,7 @@ func TestProduceCreatesTopicExplicitlyThenProduces(t *testing.T) {
 	if create.pod != "source-kafka-0" {
 		t.Errorf("topic creation ran in pod %q, want source-kafka-0", create.pod)
 	}
-	if !argvEqual(create.argv, wantCreate) {
+	if !slices.Equal(create.argv, wantCreate) {
 		t.Errorf("topic creation argv = %q, want %q", create.argv, wantCreate)
 	}
 	if create.stdin != "" {
@@ -222,7 +209,7 @@ func TestProduceCreatesTopicExplicitlyThenProduces(t *testing.T) {
 	if produceCall.pod != "source-kafka-0" {
 		t.Errorf("producing ran in pod %q, want source-kafka-0", produceCall.pod)
 	}
-	if !argvEqual(produceCall.argv, wantProduce) {
+	if !slices.Equal(produceCall.argv, wantProduce) {
 		t.Errorf("producer argv = %q, want %q", produceCall.argv, wantProduce)
 	}
 	if wantStdin := strings.Join(run.Messages, "\n") + "\n"; produceCall.stdin != wantStdin {
@@ -281,7 +268,7 @@ func TestConsumeReadsExactlyThisRunFromTheTargetsOwnKafka(t *testing.T) {
 		"--from-beginning",
 		"--timeout-ms", "50",
 	}
-	if !argvEqual(calls[0].argv, want) {
+	if !slices.Equal(calls[0].argv, want) {
 		t.Errorf("consumer argv = %q, want %q", calls[0].argv, want)
 	}
 	if calls[0].pod != "target-kafka-0" {
@@ -519,7 +506,7 @@ func TestMessageLinesPreservesPayloads(t *testing.T) {
 		{stdout: "", want: nil},
 		{stdout: "\n", want: nil},
 	} {
-		if got := messageLines(tc.stdout); !argvEqual(got, tc.want) && !(got == nil && tc.want == nil) {
+		if got := messageLines(tc.stdout); !slices.Equal(got, tc.want) {
 			t.Errorf("messageLines(%q) = %q, want %q", tc.stdout, got, tc.want)
 		}
 	}
@@ -534,13 +521,15 @@ func TestToolOutputClipsAndPrefersStderr(t *testing.T) {
 		t.Errorf("toolOutput with no output = %q, want empty", got)
 	}
 	stdout, stderr := &syncBuffer{}, &syncBuffer{}
-	stdout.WriteString("stdout")
-	stderr.WriteString("stderr")
+	// In-memory writes never fail; the results are explicitly
+	// discarded.
+	_, _ = stdout.WriteString("stdout")
+	_, _ = stderr.WriteString("stderr")
 	if got := toolOutput(stdout, stderr); !strings.Contains(got, "stderr") {
 		t.Errorf("toolOutput = %q, want the stderr preferred", got)
 	}
 	var long syncBuffer
-	long.WriteString(strings.Repeat("x", 4096))
+	_, _ = long.WriteString(strings.Repeat("x", 4096))
 	if got := toolOutput(&syncBuffer{}, &long); len(got) > 1024+64 {
 		t.Errorf("toolOutput clipped to %d bytes, want ~1024", len(got))
 	}
@@ -851,7 +840,7 @@ func TestPodExecerSendsTheRealRequestAndBoundsTheUpgrade(t *testing.T) {
 	if want := "/api/v1/namespaces/" + olm.OperatorNamespace + "/pods/broker-pod-0/exec"; saw.path != want {
 		t.Errorf("the exec request path = %q, want %q", saw.path, want)
 	}
-	if got := saw.query["command"]; !argvEqual(got, argv) {
+	if got := saw.query["command"]; !slices.Equal(got, argv) {
 		t.Errorf("the exec request command = %q, want the direct argv %q", got, argv)
 	}
 	if got := saw.query.Get("container"); got != kafkaContainerName {

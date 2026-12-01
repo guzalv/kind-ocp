@@ -42,7 +42,10 @@ The pin table itself lives in the root README ("Defaults and pins").
   pinned CSV's image map carries), run `make pin-strimzi-catalog` (it
   hash-verifies the bundle against its pin, refuses non-digest image
   references, and verifies linux/amd64 and linux/arm64 before writing),
-  commit the regenerated `examples/strimzi/catalog/manifests`, then
+  commit the regenerated `examples/strimzi/catalog/manifests`, run
+  `make test` (the generator validates the CSV's images before
+  writing, but only the catalog assembly test proves the regenerated
+  stream fits its ConfigMap's 1MiB bound with headroom), then
   delete and re-create the clusters before running the example — the
   install's binding gate refuses a cluster whose catalog server was
   staged from different bytes. `CatalogServerImage` is retied only when

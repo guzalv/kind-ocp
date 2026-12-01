@@ -23,10 +23,10 @@ import (
 // controls, so a future bundle could drop it (PLAN §10).
 const topicOperatorImageEnv = "STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE"
 
-// The three policies the refused paths serve. Both armor faces — the
-// render-side armor and the live-read adoption gate — print the same
-// reason for a path: the faces differ in framing and remedy, never in
-// policy.
+// The three policies the refused paths serve. The live-read adoption
+// gate prints each path's reason; the rendering tests pin that the
+// renders carry none of the paths at all, so the render invariant
+// and the policy share one table and cannot drift apart.
 const (
 	// imageOverrideReason: a field that pins a container image, taking
 	// precedence over the version→digest maps the committed CSV pins.
@@ -115,35 +115,6 @@ var refusedSpecKinds = map[string]refusedKind{
 const entityOperatorEnabling = "the pinned CSV carries " + topicOperatorImageEnv +
 	" as a literal digest today, but that env is not a contract — a future bundle could drop it, and the topic operator would then run Strimzi's floating quay.io/strimzi/operator:latest fallback; verify the env's literal digest pin in the CSV before enabling the stanza (PLAN §10)"
 
-// refuseRenderedSpecFields is the table's render-side armor: the
-// rendered objects are this package's own content, so a refused path
-// present on them is a renderer change that must first clear the
-// policy the table records. The renders carry none of these fields
-// (the rendering tests pin the shapes); this refusal, and its
-// entity-operator note, are the armor that keeps a future change
-// honest.
-func refuseRenderedSpecFields(objs []*unstructured.Unstructured) error {
-	for _, obj := range objs {
-		gated, ok := refusedSpecKinds[obj.GetKind()]
-		if !ok {
-			continue
-		}
-		path, reason, found, err := findRefusedPath(obj, gated.policies)
-		if err != nil {
-			return err
-		}
-		if !found {
-			continue
-		}
-		refusal := fmt.Sprintf("the rendered %s %s carries %s — %s", obj.GetKind(), obj.GetName(), path, reason)
-		if path == "spec.entityOperator" {
-			refusal += "; " + entityOperatorEnabling
-		}
-		return errors.New(refusal)
-	}
-	return nil
-}
-
 // refuseRetainedSpecFields is the workload layer's adoption gate: a
 // reused cluster can carry a live object whose spec holds fields
 // another manager owns, and a server-side apply owns exactly the
@@ -203,9 +174,10 @@ func refuseRetainedSpecFields(ctx context.Context, client *kube.Client, objs []*
 }
 
 // findRefusedPath returns the first path the policies refuse that is
-// present on obj, with the reason both armor faces print for it. Both
-// faces share it: the rendered objects and the live reads differ in
-// framing only, never in policy.
+// present on obj, with the reason the adoption gate prints for it.
+// The rendering tests share it: they pin that the renders carry none
+// of the refused paths, through the same table the gate enforces on
+// live reads.
 func findRefusedPath(obj *unstructured.Unstructured, policies []pathPolicy) (string, string, bool, error) {
 	for _, policy := range policies {
 		for _, path := range policy.paths {
@@ -254,10 +226,17 @@ func refuseForeignNodePools(ctx context.Context, client *kube.Client, kafka *uns
 }
 
 // retainedRefusal names one refused path retained on a live object a
-// run is about to apply onto, with the remedy.
+// run is about to apply onto, with the remedy. The entity-operator
+// stanza alone carries §10's enabling note beside the remedy:
+// whoever manages a retained stanza is exactly whoever a future
+// enabling must reach.
 func retainedRefusal(obj *unstructured.Unstructured, path, reason string) string {
-	return fmt.Sprintf("the live %s %s/%s carries %s — %s; a field this run does not render survives its server-side apply, so every wait would report Ready beside it%s",
+	refusal := fmt.Sprintf("the live %s %s/%s carries %s — %s; a field this run does not render survives its server-side apply, so every wait would report Ready beside it%s",
 		obj.GetKind(), obj.GetNamespace(), obj.GetName(), path, reason, retainedRemedy)
+	if path == "spec.entityOperator" {
+		refusal += "; " + entityOperatorEnabling
+	}
+	return refusal
 }
 
 // poolRefusal names one live node pool the operator would reconcile

@@ -19,8 +19,9 @@ import (
 // kind-scale node pools, MirrorMaker 2's single-replication shape, the
 // exposure invariants (no route, ingress, or loadbalancer listener and
 // no Route objects anywhere — the Route API is absent by design), and
-// the refused-spec-field table's render-side armor (§10). No cluster
-// is touched.
+// the render invariant of the refused-spec-field table: no rendered
+// object carries a path the table refuses (§10). No cluster is
+// touched.
 
 // wireForm re-reads one rendered object through its JSON wire form,
 // decoded the way the dynamic client decodes the bytes the API server
@@ -316,7 +317,7 @@ func TestNoExternalExposureAnywhere(t *testing.T) {
 	}
 }
 
-// TestRefuseRenderedSpecFieldsCarryThePolicies is the gate's single
+// TestRefusedSpecPathsCarryThePolicies is the gate's single
 // path-policy table, in memory: every field the table refuses is
 // refused on an object, with the reason its group carries — an image
 // override names the CSV's pinned images as the only ones the
@@ -326,20 +327,40 @@ func TestNoExternalExposureAnywhere(t *testing.T) {
 // note: the pinned CSV pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a
 // literal digest today, but that env is not a contract — a future
 // bundle could drop it, and the topic operator would then run
-// Strimzi's floating quay.io/strimzi/operator:latest fallback. Both
-// armor faces share the one checker and print the same reasons, so
-// the paths and reasons are proven here once; the CRs this example
-// renders carry none of these fields, and the live gate's framing is
-// proven by the HTTP cases in gate_test.go.
-func TestRefuseRenderedSpecFieldsCarryThePolicies(t *testing.T) {
-	// The rendered objects carry no refused field and pass.
+// Strimzi's floating quay.io/strimzi/operator:latest fallback. The
+// adoption gate is the table's one production face, so the paths and
+// reasons are proven here once through the same checker it reads
+// with; the gate's HTTP framing is proven by the cases in
+// gate_test.go.
+//
+// The same test pins the render invariant directly: the CRs this
+// example renders are its own static content and the forbidden
+// fields cannot come from CLI input, so a refused path on a render
+// can only be a renderer change — one that must first clear the
+// policy the table records. No production self-check runs at deploy
+// time; this assertion is the armor that keeps a future renderer
+// change honest.
+func TestRefusedSpecPathsCarryThePolicies(t *testing.T) {
+	// The rendered objects carry no refused field: the renders are
+	// this package's own content, so this is where the invariant
+	// lives, not in the deploy path.
 	for _, objs := range [][]*unstructured.Unstructured{
 		sourceObjects(netip.MustParseAddr("172.18.0.2")),
 		targetObjects(),
 		{mirrorMaker2("172.18.0.2:32100")},
 	} {
-		if err := refuseRenderedSpecFields(objs); err != nil {
-			t.Fatalf("the rendered objects were refused: %v", err)
+		for _, obj := range objs {
+			gated, ok := refusedSpecKinds[obj.GetKind()]
+			if !ok {
+				continue
+			}
+			path, _, found, err := findRefusedPath(obj, gated.policies)
+			if err != nil {
+				t.Fatalf("reading the rendered %s %s: %v", obj.GetKind(), obj.GetName(), err)
+			}
+			if found {
+				t.Errorf("the rendered %s %s carries %s — a renderer change must first clear the policy the refused-spec-field table records (§10)", obj.GetKind(), obj.GetName(), path)
+			}
 		}
 	}
 
@@ -354,18 +375,20 @@ func TestRefuseRenderedSpecFieldsCarryThePolicies(t *testing.T) {
 	internal := map[string]any{"listeners": []any{map[string]any{"name": "plain", "port": 9092, "type": "internal", "tls": false}}}
 
 	// The stanza's presence is the enabling — an empty map is refused
-	// like a filled one.
+	// like a filled one — and the live refusal, the table's one
+	// production face, carries §10's enabling note beside the remedy.
 	enabling := kafka("future", map[string]any{
 		"kafka":          internal,
 		"entityOperator": map[string]any{},
 	})
-	err := refuseRenderedSpecFields([]*unstructured.Unstructured{enabling})
-	if err == nil {
-		t.Fatal("a Kafka CR carrying an empty entityOperator stanza was accepted — the stanza's presence is the enabling (§10)")
+	path, reason, found, err := findRefusedPath(enabling, refusedSpecKinds["Kafka"].policies)
+	if err != nil || !found {
+		t.Fatalf("a Kafka CR carrying an empty entityOperator stanza was accepted — the stanza's presence is the enabling (§10): found=%v err=%v", found, err)
 	}
-	for _, want := range []string{"spec.entityOperator", topicOperatorImageEnv, "literal digest today", "operator:latest", "PLAN §10"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the entity-operator refusal does not name %q: %v", want, err)
+	refusal := retainedRefusal(enabling, path, reason)
+	for _, want := range []string{"the live Kafka " + olm.OperatorNamespace + "/future carries spec.entityOperator", topicOperatorImageEnv, "literal digest today", "operator:latest", "PLAN §10", "remove it in place"} {
+		if !strings.Contains(refusal, want) {
+			t.Errorf("the entity-operator refusal does not name %q: %s", want, refusal)
 		}
 	}
 
@@ -456,14 +479,19 @@ func TestRefuseRenderedSpecFieldsCarryThePolicies(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := refuseRenderedSpecFields([]*unstructured.Unstructured{tc.obj})
-			if err == nil {
-				t.Fatalf("a rendered %s carrying %s was accepted", tc.obj.GetKind(), tc.field)
+			gated := refusedSpecKinds[tc.obj.GetKind()]
+			path, reason, found, err := findRefusedPath(tc.obj, gated.policies)
+			if err != nil {
+				t.Fatalf("findRefusedPath: %v", err)
 			}
-			for _, want := range []string{tc.obj.GetKind(), tc.field, tc.note} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("the refusal does not name %q: %v", want, err)
-				}
+			if !found {
+				t.Fatalf("a %s carrying %s was accepted", tc.obj.GetKind(), tc.field)
+			}
+			if path != tc.field {
+				t.Errorf("the refused path = %q, want %q", path, tc.field)
+			}
+			if !strings.Contains(reason, tc.note) {
+				t.Errorf("the refusal reason %q does not carry %q", reason, tc.note)
 			}
 		})
 	}

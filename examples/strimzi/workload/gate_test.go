@@ -23,10 +23,11 @@ import (
 // The gate tests sit over one fake apiserver and prove what only a
 // request can prove. The path policies themselves — which spec paths
 // are refused, and the reason each refusal prints — are proven once,
-// in memory, by the rendering tests' policy table (objects_test.go):
-// both armor faces share the one checker, so the paths and reasons
-// need no cluster. This file's fixture drives the real deploy
-// functions for the properties a table cannot see:
+// in memory, by the rendering tests' policy table (objects_test.go),
+// which also pins that the renders carry none of the refused paths;
+// the adoption gate is the table's one production face, so the paths
+// and reasons need no cluster. This file's fixture drives the real
+// deploy functions for the properties a table cannot see:
 //
 //   - the request-order test: every gate read precedes the first
 //     apply — the fake refuses every apply with a 500, so a passing

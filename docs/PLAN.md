@@ -1942,9 +1942,10 @@ every claim was read from the named source, not assumed.
   after the workload is Ready — the operator's default (600 s) would
   make the gate wait ten minutes for a topic the connector can
   discover in seconds.
-- The refused-spec-field table is one source of truth for two armor
-  faces (security round, 2026-11-30; extended by its review round
-  below). Its set was read from the committed CRDs, not memory: the
+- The refused-spec-field table is one source of truth for the
+  adoption gate and the render invariant (security round,
+  2026-11-30; extended by its review rounds below). Its set was read
+  from the committed CRDs, not memory: the
   Kafka CRD accepts `spec.kafka.image` and
   `spec.kafka.brokerRackInitImage` — overrides that take precedence
   over the version→digest maps the committed CSV pins — beside the
@@ -1961,15 +1962,18 @@ every claim was read from the named source, not assumed.
   CRD carries no image-override field of its own, so the pool's
   refused set is its pod template alone; the container templates carry
   only env, securityContext, and volumeMounts, so no image can arrive
-  through a container template. The render face refuses any of these
-  paths on the
-  example's own rendered objects — the entity-operator entry carries
+  through a container template. The render invariant is pinned
+  directly by the rendering tests — the renders are this package's
+  own static content and the forbidden fields cannot come from CLI
+  input, so no production self-check runs at deploy time; the
+  entity-operator entry carries
   the policy note that the pinned CSV pins
   `STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE` at a literal digest today
   (`quay.io/strimzi/operator@sha256:55460ee2…`) while that env is
   not a contract this example controls, so a future enabling must
   first re-verify the env's literal digest pin in the CSV. The
-  adoption face reads the live Kafka/MM2 objects a run is about to
+  adoption gate — the table's one production face — reads the live
+  Kafka/MM2 objects a run is about to
   apply onto and refuses any of the same paths found there, before
   the first apply — the refusal's remedy is whoever manages the
   stanza removing it in place or the demo starting from a clean
@@ -2009,7 +2013,9 @@ every claim was read from the named source, not assumed.
   location, the exposure invariants
   (every listener internal or nodeport; no object kind but Kafka,
   KafkaNodePool, KafkaMirrorMaker2), and the refused-spec-field
-  table's render-side armor.
+  table's render invariant — no rendered object carries a refused
+  path, checked through the same table the adoption gate enforces on
+  live reads.
   The tests decode rendered objects through apimachinery's
   JSON — the dynamic client's own decode, where integral numbers
   arrive as int64 — so number assertions read the shape the waits
@@ -2461,6 +2467,56 @@ every claim was read from the named source, not assumed.
   Kafka under `source.<topic>`. Final state: both clusters green,
   both Kafkas and the MM2 Ready, no template on any workload object,
   the foreign limit in place.
+- Review round 2026-12-01, third round (on 0792734): two findings.
+  P1, the CI lint gate (golangci-lint 2.15.0, five findings): the
+  proof's exec transport imported apimachinery's deprecated SPDY
+  compat wrapper (SA1019), and the proof tests carried three
+  unchecked in-memory writes (errcheck) and a De-Morgan-flavored
+  comparison (QF1001). The transport now builds its round tripper
+  from `k8s.io/streaming` — the package the wrapper deprecates into
+  — and adapts its upgrader face through client-go's
+  `NewUpgraderForStreaming`, the supported bridge between the
+  streaming connection type and remotecommand's; the watched dial,
+  the redirect refusal, and the stalled-upgrade cancellation are
+  unchanged, and the tests that pin them still pass (the stalled
+  upgrade still cut at its ~250 ms bound, the redirect still
+  refused). The tests use `slices.Equal` for every argv comparison
+  and discard the in-memory write results explicitly.
+  Simplicity, the blocking finding: the render-side armor — a
+  production self-check of the recipe's own static renders — is
+  gone. The renders are this package's own content and the forbidden
+  fields cannot come from CLI input, so the deploy-time check could
+  only ever fire on a renderer change; the rendering tests now pin
+  that invariant directly, through the same table the adoption gate
+  reads live objects with, so the render invariant and the live
+  policy cannot drift apart. The table's one production face is the
+  live adoption gate, and the entity-operator §10 note moved with
+  the refusing face onto the live refusal — whoever manages a
+  retained stanza is exactly whoever a future enabling must reach.
+  The shared CSV validator, the crane helpers, and the bounded exec
+  path are untouched. P2, docs: the Strimzi bump procedure
+  (maintenance.md) now runs `make test` between the regeneration and
+  the cluster re-create — the generator validates the CSV's images
+  before writing, but only the catalog assembly test proves the
+  regenerated stream fits its ConfigMap's 1MiB bound with headroom.
+  Live proof on the same converged arm64 prefix, with the rebuilt
+  transport: two runs exited 0 (27.4 s, 24.1 s), each with a fresh
+  run-unique topic and five messages produced on cluster 1 and
+  consumed — exactly this run's messages — from cluster 2's own
+  Kafka; every pod start time unchanged between the runs (true
+  convergence, no workload recreated). The reworked gate's refusal
+  was then staged for real: an empty `spec.entityOperator`
+  merge-patched onto cluster 2's live target Kafka, and the next run
+  refused it (exit 1) after cluster 1's deploy passed — naming the
+  live Kafka, the path, the operand reason, the in-place remedy with
+  the do-not-delete-the-pool warning, and the §10 enabling note
+  printed by the live face — while the resourceVersions of every
+  gated object stood unchanged (the refusal applied nothing). The
+  remedy's own path — the stanza removed in place by a JSON patch —
+  restored the run: exit 0 (28.2 s) with a third fresh cross-cluster
+  proof, the target broker never rolled (the stanza governs a
+  separate deployment, and no entity-operator pod was created), the
+  MM2 pod unchanged.
 
 ### The readiness gate (increment 4)
 

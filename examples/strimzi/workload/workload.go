@@ -26,10 +26,11 @@
 // STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a literal digest today, but
 // that env is not a contract this example controls — a future bundle
 // could drop it, and the topic operator would then run Strimzi's
-// floating quay.io/strimzi/operator:latest fallback — so the renderer
-// refuses an entity-operator stanza outright, and a future enabling
-// must first re-verify that env's literal digest pin in the CSV (§10).
-// Every workload runs
+// floating quay.io/strimzi/operator:latest fallback — so the
+// adoption gate refuses a retained entity-operator stanza (the
+// rendering tests pin that no render carries one), and a future
+// enabling must first re-verify that env's literal digest pin in the
+// CSV (§10). Every workload runs
 // kind-scale: single-broker KRaft clusters (KafkaNodePool, combined
 // controller and broker role, ephemeral storage, shrunken requests
 // and JVM heaps) and single-replica MirrorMaker 2 with
@@ -154,9 +155,6 @@ func DeploySource(ctx context.Context, opts Options) (string, error) {
 	}
 
 	objects := sourceObjects(addr)
-	if err := refuseRenderedSpecFields(objects); err != nil {
-		return "", err
-	}
 	if err := refuseRetainedSpecFields(ctx, client, objects); err != nil {
 		return "", err
 	}
@@ -181,9 +179,9 @@ func DeploySource(ctx context.Context, opts Options) (string, error) {
 // Kafka (internal listener only), then the MirrorMaker 2 replicating
 // from the source's cross-cluster bootstrap endpoint — the Kafka
 // first, because the MirrorMaker 2's Connect framework stores its
-// internal topics on it. Every object passes the render check and
-// the adoption gate before the first apply, so a refusal over any
-// one of them applies nothing at all. The Kafka wait observes the CR, the pool,
+// internal topics on it. Every object passes the adoption gate
+// before the first apply, so a refusal over any one of them applies
+// nothing at all. The Kafka wait observes the CR, the pool,
 // the broker pod set, and the running broker pods; the MirrorMaker 2
 // wait observes its CR. Both waits are bounded; a failure names the
 // phase and leaves the cluster in place.
@@ -210,9 +208,6 @@ func DeployTarget(ctx context.Context, opts Options) error {
 	target := targetObjects()
 	mirror := mirrorMaker2(opts.SourceBootstrap)
 	gated := append(target, mirror)
-	if err := refuseRenderedSpecFields(gated); err != nil {
-		return err
-	}
 	if err := refuseRetainedSpecFields(ctx, client, gated); err != nil {
 		return err
 	}

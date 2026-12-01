@@ -11,12 +11,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apispdy "k8s.io/apimachinery/pkg/util/httpstream/spdy"
 	"k8s.io/client-go/kubernetes"
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
 	transportspdy "k8s.io/client-go/transport/spdy"
+	streamspdy "k8s.io/streaming/pkg/httpstream/spdy"
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
 	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
@@ -114,7 +114,10 @@ const spdyPingPeriod = 5 * time.Second
 // remotecommand's StreamWithContext cannot cancel that read, so an
 // API server that accepts and then stalls would outlive every bound
 // the proof sets. A context-bound connection ends the read at the
-// bound instead.
+// bound instead. The upgrader face is adapted through client-go's
+// NewUpgraderForStreaming: the streaming round tripper's connection
+// type is not client-go's, and the adapter is the supported bridge
+// between them.
 //
 // The kubeconfigs this proof loads point at the local kind API
 // server, which no configured proxy serves (loopback is never
@@ -131,7 +134,7 @@ func cancellableSPDYTransport(cfg *rest.Config) (http.RoundTripper, transportspd
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{}
 	}
-	upgrade, err := apispdy.NewRoundTripperWithConfig(apispdy.RoundTripperConfig{
+	upgrade, err := streamspdy.NewRoundTripperWithConfig(streamspdy.RoundTripperConfig{
 		PingPeriod: spdyPingPeriod,
 		UpgradeTransport: &http.Transport{
 			TLSClientConfig: tlsConfig,
@@ -145,7 +148,7 @@ func cancellableSPDYTransport(cfg *rest.Config) (http.RoundTripper, transportspd
 	if err != nil {
 		return nil, nil, err
 	}
-	return wrapper, upgrade, nil
+	return wrapper, transportspdy.NewUpgraderForStreaming(upgrade), nil
 }
 
 // watchedDial dials one connection and returns it watched: the SPDY

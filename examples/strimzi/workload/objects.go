@@ -87,8 +87,8 @@ func targetObjects() []*unstructured.Unstructured {
 // network, with the NodePorts pinned — so broker advertisement never
 // depends on the operator's own node-address selection (§10) and every
 // target's MirrorMaker 2 dials the address the broker advertises. No
-// entityOperator: the renderer refuses the stanza outright
-// (refuseRenderedSpecFields).
+// entityOperator: the example deploys none, and the rendering tests
+// pin the stanza's absence (§10).
 func sourceKafka(host string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": strimziAPIVersion,
