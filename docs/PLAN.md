@@ -3435,7 +3435,17 @@ Per-increment sections land below as the increments land.
   so it never admits a UDP backend behind a TCP NodePort — the
   transport is part of `serviceMatches` too, so protocol drift
   under an owned Service is repaired rather than kept admitted with
-  the wrong transport), a non-Service target kind, a Route name too
+  the wrong transport), a non-Service target kind, a backend name
+  that is not a Service name (the CRD requires only that
+  `spec.to.name` be nonempty — no pattern — and the reconcile
+  interpolates that value into its authenticated Service GET, so the
+  loop reads the backend only under a name that can be a Service
+  name, every real Service name passing that check, and decide
+  refuses everything else before any request is built), an explicit
+  zero `spec.to.weight` (the API's "send no traffic to this backend"
+  — the weight decodes as a pointer so omitted, the CRD's stored
+  default of 100, and explicit zero stay distinct; a disabled
+  backend is refused, never exposed), a Route name too
   long for the derived Service name, a hostless Route with no domain
   source (Admitted=False, reason `NoDomainSource`, message naming the
   IngressController default in openshift-ingress-operator — the shim
@@ -3814,3 +3824,85 @@ Per-increment sections land below as the increments land.
   hash is unchanged (`sha256-7b5094361ab8214c`): the round touches
   the host-side sweep and its tests only — `assets/route-shim` is
   untouched in the diff.
+- Security round 2026-12-02 (three P2 findings, all fixed, plus the
+  round's non-blocking test hygiene folded in):
+
+  1. *The backend name reached the request path unvalidated.* The
+     pinned Route CRD requires only that `spec.to.name` be nonempty
+     — no pattern — and the reconcile interpolated that value
+     straight into the authenticated Service GET. RBAC bounds what
+     the account may read, but nothing enforced the
+     same-namespace, single-Service lookup contract: a
+     traversal-shaped name escapes the services collection, and
+     under mutation (the guard removed) the GET was observed landing
+     on `/api/v1/namespaces/secrets/kube-system`. Fix: the loop
+     reads the backend only under a name that can be a Service name
+     (`validDNS1123Label`, the existing helper — every real Service
+     name passes it, the apiserver requires a stricter DNS label,
+     and everything it rejects could never name the one Service the
+     lookup means), and decide refuses everything else (reason
+     `UnsupportedBackend`, message naming `spec.to.name` and the
+     rule it broke), so the normal refusal path also removes a
+     previously owned NodePort. Regressions at both levels,
+     mutation-checked: the decide table (path separators, a dotted
+     name, an over-long name), the message test, and a loop test
+     asserting no recorded request carries the malformed name (with
+     the loop guard removed it fails on the traversal GET; with the
+     decide check removed it fails on the refusal reason).
+  2. *A disabled backend was still exposed.* The route type dropped
+     `spec.to.weight`, and the CRD defines an explicit zero as "no
+     traffic to this backend" (default 100 when unset) — so a Route
+     that had turned its backend off kept a live NodePort to it. Fix:
+     the weight decodes as a pointer, so omitted (the CRD's default,
+     stored as 100 by the apiserver) and explicit zero stay distinct;
+     explicit zero is refused (`UnsupportedBackend`, message naming
+     `spec.to.weight` and the no-traffic contract), and the refusal
+     path removes a previously published NodePort. Regressions,
+     mutation-checked (the check removed: a zero-weight Route owns a
+     NodePort, and the enabled-to-disabled transition leaves it
+     standing): the decide table (zero refused; a stored default 100
+     and the smallest enabled weight 1 admitted), the message test,
+     and two loop tests — the initial refusal (no create of any kind
+     reaches the wire) and the enabled-to-disabled transition
+     (exposure removed, condition False naming the weight).
+  3. *Verify could launch a drifted image.* Verify accepted any
+     first-container image carrying the local prefix and passed that
+     Deployment field to the probe, which launches pods with pull
+     policy Never: PullNever prevents a pull, not the execution of
+     another image already on the node. Fix: the Deployment's image
+     must equal `imageRef()` exactly — the reference this binary's
+     embedded controller source and builder pin derive, the same
+     drift-as-failure reading the stored-RBAC check takes — and the
+     probe is handed `imageRef()` itself, never the Deployment's
+     field, so a future loosening of the gate cannot turn the probe
+     into a launcher for whatever a drifted Deployment names.
+     Regression, mutation-checked (the prefix check restored: verify
+     passes on the drifted image): a converged cluster whose
+     Deployment is rewritten to a prefix-matching substitute fails
+     verify naming both references, and the verify path issues no
+     create at all.
+  4. *Non-blocking hygiene from the round.* The fake apiserver's
+     parked-DELETE channel is closed by a defer registered at its
+     allocation (an early first-wait failure could previously leave
+     a late handler parked past the test server's cleanup); the
+     stale-leftover convergence fixture mints its token from
+     `probeToken` itself instead of a hand-picked shape, so a
+     generator change fails that test rather than silently sparing
+     real leftovers; and that same coupling — `validProbeToken`'s
+     shape rule accepting what the generator mints — is now
+     test-pinned (a thousand minted tokens, all accepted) instead of
+     comment-held. Its failure mode is under-reach (a surviving
+     leftover), never a wrong deletion.
+
+  Verified live (2026-12-02, Docker Desktop 28.1.1, the daemon idle
+  — 0 containers — checked before the runs): the hermetic suite
+  fresh (`-count=1`) passes, golangci-lint reports 0 issues, `go
+  vet` is clean including the integration tag, and check-pins exits
+  0; both changed packages pass under `-race`.
+  `TestCreateWithRouteShimLayer` PASS (76.0 s),
+  `TestRouteShimWithoutPlatformObjects` PASS (61.7 s), and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (151.0 s) with
+  all seven layers on both clusters, no leftover clusters after.
+  The controller image's content hash rolled with the controller
+  source, as the content-hashed tag is designed to make it:
+  `sha256-7a0c44d3be8f45cc` (was `sha256-7b5094361ab8214c`).

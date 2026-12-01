@@ -135,14 +135,22 @@ func (s *shim) domain(ctx context.Context) (domain, error) {
 // owned NodePort first and says why in the status — never admitted
 // with an exposure standing.
 func (s *shim) reconcileRoute(ctx context.Context, r route) error {
+	// The backend read runs only under a name that can be a Service
+	// name: spec.to.name is the one Route field the CRD leaves
+	// unvalidated beyond nonempty, and the GET interpolates it into
+	// the request path. A malformed name skips the read; decide
+	// refuses it (and the refusal path below removes any exposure the
+	// Route used to own).
 	var svc *serviceSummary
-	if stored, err := s.getService(ctx, r.Metadata.Namespace, r.Spec.To.Name); err != nil {
-		if !isNotFound(err) {
-			return fmt.Errorf("reading the target Service %s/%s: %w", r.Metadata.Namespace, r.Spec.To.Name, err)
+	if validDNS1123Label(r.Spec.To.Name) {
+		if stored, err := s.getService(ctx, r.Metadata.Namespace, r.Spec.To.Name); err != nil {
+			if !isNotFound(err) {
+				return fmt.Errorf("reading the target Service %s/%s: %w", r.Metadata.Namespace, r.Spec.To.Name, err)
+			}
+		} else {
+			summary := stored.summary(r.Spec.To.Name)
+			svc = summary
 		}
-	} else {
-		summary := stored.summary(r.Spec.To.Name)
-		svc = summary
 	}
 	var dom domain
 	if r.Spec.Host == "" {

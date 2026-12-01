@@ -83,7 +83,10 @@ type objectMeta struct {
 // route is the slice of route.openshift.io/v1 the shim consumes. The
 // TLS key material a Route can carry inline (spec.tls.certificate,
 // spec.tls.key) is deliberately absent: the shim reads only the
-// termination mode, and what it never decodes it can never log.
+// termination mode, and what it never decodes it can never log. The
+// backend weight is a pointer so omitted (the CRD's default, 100) and
+// explicit zero (the API's "send no traffic to this backend") decode
+// distinctly — collapsing them would admit a disabled backend.
 type route struct {
 	Metadata objectMeta `json:"metadata"`
 	Spec     struct {
@@ -92,6 +95,10 @@ type route struct {
 		To             struct {
 			Kind string `json:"kind,omitempty"`
 			Name string `json:"name"`
+			// Weight is the backend's share of the traffic. Nil means
+			// the field was absent (the CRD defaults it to 100); a
+			// non-nil zero means the Route disabled this backend.
+			Weight *int64 `json:"weight,omitempty"`
 		} `json:"to"`
 		Port *struct {
 			TargetPort intOrString `json:"targetPort"`
@@ -181,6 +188,18 @@ func decide(r route, svc *serviceSummary, dom domain) verdict {
 	if kind := r.Spec.To.Kind; kind != "" && kind != "Service" {
 		return refuse(reasonBackendShape,
 			fmt.Sprintf("spec.to.kind %q is not Service: the shim resolves only same-namespace Service backends", kind))
+	}
+	// The CRD requires only that spec.to.name be nonempty — it is the
+	// one Route field that can carry path metacharacters into the
+	// backend lookup's request URL, so a name that cannot be a Service
+	// name is refused before any request is built.
+	if name := r.Spec.To.Name; !validDNS1123Label(name) {
+		return refuse(reasonBackendShape,
+			fmt.Sprintf("spec.to.name %q is not a Service name (at most 63 bytes of lowercase alphanumeric or '-'): the Route CRD requires only that it be nonempty, and the shim resolves the backend by interpolating that name into its Service lookup — a name that is not a Service name is refused, never fetched", name))
+	}
+	if w := r.Spec.To.Weight; w != nil && *w == 0 {
+		return refuse(reasonBackendShape,
+			fmt.Sprintf("spec.to.weight is 0: the Route's contract sends no traffic to the backend %q (the CRD defaults an unset weight to 100), so the shim exposes nothing for it — refusing rather than exposing a backend the Route disabled", r.Spec.To.Name))
 	}
 	if tls := r.Spec.TLS; tls != nil && tls.Termination == "edge" {
 		return refuse(reasonUnsupportedTLS,
@@ -631,7 +650,11 @@ func deepCopyValue(v any) any {
 // validDNS1123Label checks the name rule the Service name must meet:
 // at most 63 bytes, lowercase alphanumerics, '-' and start/end
 // alphanumeric. The Route CRD already enforces a subdomain rule on the
-// Route's own name; this checks the derived name.
+// Route's own name; this checks the derived name, and spec.to.name
+// before that field is interpolated into the Service lookup's request
+// path — every real Service name passes it (the apiserver requires a
+// stricter DNS label), and everything it rejects could never name the
+// one Service the lookup means.
 func validDNS1123Label(name string) bool {
 	if len(name) == 0 || len(name) > 63 {
 		return false

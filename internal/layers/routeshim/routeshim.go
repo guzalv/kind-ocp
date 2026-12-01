@@ -265,12 +265,14 @@ func ruleSummary(rules []rbacv1.PolicyRule) string {
 }
 
 // Verify checks the layer's postconditions: the Deployment Available
-// with the locally built image and pull policy Never, the stored RBAC
-// exactly the layer's shape, and — the live proof — the self-test
-// probe's Route served through its NodePort in each watched
-// namespace. The probe is Verify's one transient mutation; with a
-// cluster instance binding, the check refuses to run it against any
-// other instance.
+// with exactly the locally built image (the reference this binary's
+// embedded source and builder pin derive — the probe launches pods on
+// it with pull policy Never, so a drifted reference is refused, not
+// probed) and pull policy Never, the stored RBAC exactly the layer's
+// shape, and — the live proof — the self-test probe's Route served
+// through its NodePort in each watched namespace. The probe is
+// Verify's one transient mutation; with a cluster instance binding,
+// the check refuses to run it against any other instance.
 func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	return l.verify(ctx, env, probeTimeout)
 }
@@ -315,8 +317,12 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 		problems = append(problems, fmt.Sprintf("the %s/%s Deployment declares no containers", controllerNamespace, controllerName))
 	} else {
 		image = containers[0].Image
-		if !strings.HasPrefix(image, "localhost/kind-ocp/route-shim:sha256-") {
-			problems = append(problems, fmt.Sprintf("the controller image is %q, want the locally built, content-hashed reference", image))
+		// The probe launches pods on this reference with pull policy
+		// Never, so whatever the node carries under it runs: only the
+		// reference this binary's own build inputs derive is trusted,
+		// never any image merely sharing the local prefix.
+		if image != imageRef() {
+			problems = append(problems, fmt.Sprintf("the controller image is %q, want exactly the locally built %q — the reference this binary's embedded controller source and builder pin derive: the probe runs whatever image the node carries under the reference it is given, and a drifted reference is not one this build put there", image, imageRef()))
 		}
 		if containers[0].ImagePullPolicy != corev1.PullNever {
 			problems = append(problems, fmt.Sprintf("the controller imagePullPolicy is %q, want Never (the image exists only on the node)", containers[0].ImagePullPolicy))
@@ -333,8 +339,14 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 	case len(problems) > 0:
 		problems = append(problems, "the self-test probe did not run: the Deployment or the RBAC was not verified to match the layer's configuration, and a probe that passes says nothing about what a drifted setup serves")
 	default:
+		// The probe's image is the trusted local reference, not the
+		// Deployment's field: the check above already requires the two
+		// to be equal, and binding the launch to the local derivation
+		// keeps a future loosening of that check from turning the
+		// probe into a launcher for whatever a drifted Deployment
+		// names.
 		for _, ns := range s.WatchedNamespaces {
-			if err := runSelfTestProbe(ctx, client, image, ns, budget); err != nil {
+			if err := runSelfTestProbe(ctx, client, imageRef(), ns, budget); err != nil {
 				problems = append(problems, err.Error())
 			}
 		}

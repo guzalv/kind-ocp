@@ -36,6 +36,11 @@ func testService() *serviceSummary {
 	}
 }
 
+// int64Ptr builds the pointer the weight decodes through, so omitted
+// and explicit zero stay distinct in the tests exactly as they do on
+// the wire.
+func int64Ptr(v int64) *int64 { return &v }
+
 func TestDecide(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -238,6 +243,62 @@ func TestDecide(t *testing.T) {
 			}),
 			svc: testService(), wantReason: reasonBackendShape,
 		},
+		{
+			// The CRD requires only that spec.to.name be nonempty; a
+			// traversal-shaped name must never reach the backend
+			// lookup's request path.
+			name: "a backend name with path separators is refused, never fetched",
+			route: testRoute("badname", func(r *route) {
+				r.Spec.Host = "bn.example.com"
+				r.Spec.To.Name = "../../secrets/kube-system"
+			}),
+			svc: testService(), wantReason: reasonBackendShape,
+		},
+		{
+			name: "a dotted backend name is refused: Service names are DNS labels",
+			route: testRoute("dotname", func(r *route) {
+				r.Spec.Host = "dn.example.com"
+				r.Spec.To.Name = "web.other-namespace"
+			}),
+			svc: testService(), wantReason: reasonBackendShape,
+		},
+		{
+			name: "an over-long backend name is refused",
+			route: testRoute("longname", func(r *route) {
+				r.Spec.Host = "ln.example.com"
+				r.Spec.To.Name = strings.Repeat("a", 64)
+			}),
+			svc: testService(), wantReason: reasonBackendShape,
+		},
+		{
+			name: "an explicit zero weight is refused: no traffic reaches that backend",
+			route: testRoute("off", func(r *route) {
+				r.Spec.Host = "off.example.com"
+				r.Spec.To.Weight = int64Ptr(0)
+			}),
+			svc: testService(), wantReason: reasonBackendShape,
+		},
+		{
+			// The apiserver stores the CRD's default (100) on every
+			// Route created without a weight; a present nonzero weight
+			// must not refuse.
+			name: "a stored default weight of 100 is admitted",
+			route: testRoute("defaulted", func(r *route) {
+				r.Spec.Host = "d.example.com"
+				r.Spec.To.Weight = int64Ptr(100)
+			}),
+			svc: testService(), wantAdmit: true, wantHost: "d.example.com",
+			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
+		},
+		{
+			name: "the smallest enabled weight is admitted",
+			route: testRoute("w1", func(r *route) {
+				r.Spec.Host = "w1.example.com"
+				r.Spec.To.Weight = int64Ptr(1)
+			}),
+			svc: testService(), wantAdmit: true, wantHost: "w1.example.com",
+			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,6 +373,38 @@ func TestProtocolRefusalNamesTheTransport(t *testing.T) {
 	for _, want := range []string{"UDP", "53", "spec.port.targetPort"} {
 		if !strings.Contains(v.message, want) {
 			t.Errorf("message %q does not name %q", v.message, want)
+		}
+	}
+}
+
+// The two backend-reference refusals must name their cause: the weight
+// refusal names the field and the no-traffic contract, and the name
+// refusal names the field and the rule the name broke — a Route author
+// can act on either.
+func TestBackendShapeRefusalsNameTheirCause(t *testing.T) {
+	zero := decide(testRoute("off", func(r *route) {
+		r.Spec.Host = "off.example.com"
+		r.Spec.To.Weight = int64Ptr(0)
+	}), testService(), "domain.example.com")
+	if zero.admitted || zero.reason != reasonBackendShape {
+		t.Fatalf("verdict = %+v, want the backend-shape refusal for the zero weight", zero)
+	}
+	for _, want := range []string{"spec.to.weight", "no traffic"} {
+		if !strings.Contains(zero.message, want) {
+			t.Errorf("message %q does not name %q", zero.message, want)
+		}
+	}
+
+	bad := decide(testRoute("badname", func(r *route) {
+		r.Spec.Host = "bn.example.com"
+		r.Spec.To.Name = "../secrets"
+	}), testService(), "domain.example.com")
+	if bad.admitted || bad.reason != reasonBackendShape {
+		t.Fatalf("verdict = %+v, want the backend-shape refusal for the malformed name", bad)
+	}
+	for _, want := range []string{"spec.to.name", "not a Service name"} {
+		if !strings.Contains(bad.message, want) {
+			t.Errorf("message %q does not name %q", bad.message, want)
 		}
 	}
 }

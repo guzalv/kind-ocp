@@ -518,6 +518,107 @@ func TestLoopEdgeRefusalRemovesTheOwnedNodePort(t *testing.T) {
 	}
 }
 
+// A malformed backend name never reaches the wire: spec.to.name is
+// the one Route field the CRD leaves unvalidated beyond nonempty, and
+// the backend lookup interpolates it into the request path — the
+// reconcile refuses the name before the GET, so no request carries it
+// and no other path is ever addressed through it.
+func TestLoopMalformedBackendNameNeverReachesTheWire(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.To.Name = "../../secrets/kube-system"
+	}))
+	s := newTestShim(client)
+
+	if err := runPass(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range api.callsSince(0) {
+		if strings.Contains(call, "secrets") || strings.Contains(call, "../") {
+			t.Errorf("the malformed backend name reached the wire: %q", call)
+		}
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonBackendShape {
+		t.Fatalf("condition = %+v, want Admitted/False with the backend-shape refusal", cond)
+	}
+}
+
+// A zero-weight Route never gets an exposure in the first place: the
+// API's contract sends no traffic to that backend, and nothing is
+// created for it.
+func TestLoopZeroWeightRouteIsNeverAdmitted(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.To.Weight = int64Ptr(0)
+	}))
+	s := newTestShim(client)
+
+	if err := runPass(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() != nil {
+		t.Fatal("a zero-weight Route owns a NodePort Service")
+	}
+	for _, call := range api.callsSince(0) {
+		if strings.HasPrefix(call, "POST ") {
+			t.Errorf("the zero-weight Route produced the create %q; nothing may be created for it", call)
+		}
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonBackendShape {
+		t.Fatalf("condition = %+v, want Admitted/False with the backend-shape refusal", cond)
+	}
+}
+
+// An enabled-to-disabled transition loses its exposure: the Route's
+// weight drops to zero, and the refusal path removes the owned NodePort
+// the next pass — never admitted with a disabled backend standing.
+func TestLoopZeroWeightRefusalRemovesTheOwnedNodePort(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+	}))
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created while the backend was enabled")
+	}
+
+	// The Route is edited to weight 0: disabled, exposure gone.
+	disabled := testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.To.Weight = int64Ptr(0)
+	})
+	disabled.Status = api.routeStatus().Status
+	api.seedRoute(disabled)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() != nil {
+		t.Fatal("the zero-weight refusal left the owned NodePort Service in place")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonBackendShape {
+		t.Fatalf("condition = %+v, want Admitted/False with the backend-shape refusal", cond)
+	}
+	if !strings.Contains(cond.Message, "spec.to.weight") {
+		t.Errorf("message %q does not name the weight", cond.Message)
+	}
+}
+
 // A backend change (the target Service's selector and port) converges
 // onto the owned Service, carrying the allocated nodePort.
 func TestLoopBackendUpdateConverges(t *testing.T) {

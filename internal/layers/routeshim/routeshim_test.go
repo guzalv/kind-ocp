@@ -474,6 +474,20 @@ func (a *fakeAPIServer) deleteRequests() []string {
 	return dels
 }
 
+// callCount returns the number of requests recorded so far.
+func (a *fakeAPIServer) callCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.calls)
+}
+
+// callsSince returns the requests recorded after a marker count.
+func (a *fakeAPIServer) callsSince(marker int) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.calls[marker:]...)
+}
+
 // writeKubeconfig writes a kubeconfig pointing at serverURL, the same
 // shape the state store exports.
 func writeKubeconfig(t *testing.T, serverURL string) string {
@@ -757,6 +771,62 @@ func TestVerifyRefusesToProbeAReplacedCluster(t *testing.T) {
 	}
 }
 
+// The probe's image is bound to the local build inputs, not to the
+// prefix the reference happens to carry: a Deployment drifted to
+// another image under the same localhost/kind-ocp/route-shim:sha256-
+// prefix is a failure, and the probe launches no pod for it — pull
+// policy Never means whatever the node already carries under a drifted
+// reference would run.
+func TestVerifyRefusesToProbeADriftedControllerImage(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.store["/api/v1/namespaces/kube-system"] = mustUnstructured(&corev1.Namespace{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-instance-uid"},
+	})
+	s := defaultTestSettings()
+	if err := convergeLayer(t, api, s, 10*time.Second); err != nil {
+		t.Fatalf("converge: %v", err)
+	}
+
+	// A substitute sharing the local reference's prefix — exactly the
+	// shape the old prefix-only check accepted.
+	drifted := "localhost/kind-ocp/route-shim:sha256-0000000000000000"
+	if drifted == imageRef() {
+		t.Fatal("setup: the substitute collides with the real reference")
+	}
+	deploy := api.stored("/apis/apps/v1/namespaces/" + controllerNamespace + "/deployments/" + controllerName)
+	if deploy == nil {
+		t.Fatal("setup: the controller Deployment was not applied")
+	}
+	containers, _, _ := unstructured.NestedSlice(deploy.Object, "spec", "template", "spec", "containers")
+	if len(containers) != 1 {
+		t.Fatalf("setup: the Deployment carries %d containers", len(containers))
+	}
+	containers[0].(map[string]any)["image"] = drifted
+	_ = unstructured.SetNestedSlice(deploy.Object, containers, "spec", "template", "spec", "containers")
+
+	marker := api.callCount()
+	err := verifyLayer(t, api, 10*time.Second)
+	if err == nil {
+		t.Fatal("verify passed although the controller image drifted from the local build inputs")
+	}
+	for _, want := range []string{"the controller image is", drifted, imageRef()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want it to name %q", err, want)
+		}
+	}
+	// The probe never ran: no create of any kind left the verify path,
+	// and no pod exists to have been launched on the drifted image.
+	for _, call := range api.callsSince(marker) {
+		if strings.HasPrefix(call, "POST") {
+			t.Errorf("verify created an object although the probe should not have run: %q", call)
+		}
+	}
+	if n := api.countKind("Pod"); n != 0 {
+		t.Errorf("%d pods exist after the refused verify; the probe must not launch on a drifted image", n)
+	}
+}
+
 func TestApplyRefusesWithoutImageServices(t *testing.T) {
 	api := newFakeAPIServer(t)
 	kubeconfig := writeKubeconfig(t, api.server.URL)
@@ -850,12 +920,17 @@ func TestConvergeLeavesAConcurrentProbesObjectsAlone(t *testing.T) {
 // neither wedge the next one nor leak an exposure.
 func TestConvergeSweepsStaleProbeLeftovers(t *testing.T) {
 	api := newFakeAPIServer(t)
-	plantProbeRun(t, api, "deadbeef", time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
+	// A token from the generator itself, not a hand-picked shape: the
+	// convergence proof must hold for what runs really mint, so a
+	// future change to the generator's width or charset fails here
+	// instead of silently sparing every real leftover.
+	token := probeToken()
+	plantProbeRun(t, api, token, time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
 
 	if err := convergeLayer(t, api, defaultTestSettings(), 10*time.Second); err != nil {
 		t.Fatalf("converge: %v", err)
 	}
-	pod, client, service, route := probeRunObjects(t, api, "deadbeef")
+	pod, client, service, route := probeRunObjects(t, api, token)
 	if pod || client || service || route {
 		t.Errorf("the crashed run's leftovers survived the sweep: pod=%v client=%v service=%v route=%v, want all removed", pod, client, service, route)
 	}
@@ -950,6 +1025,20 @@ func TestTheSweepSparesLabeledNonProbeObjects(t *testing.T) {
 	}
 	if dels := api.deleteRequests(); len(dels) != 4 {
 		t.Errorf("the sweep issued %d deletes (%v), want exactly the four genuine leftovers' names", len(dels), dels)
+	}
+}
+
+// validProbeToken's shape rule is the sweep's coupling to the token
+// generator: if probeToken's width or charset ever changes, the rule
+// silently spares every real leftover a crashed run leaves. Minting a
+// batch and requiring the rule to accept each one derives the
+// invariant instead of trusting the comment above validProbeToken.
+func TestValidProbeTokenAcceptsEveryMintedToken(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		token := probeToken()
+		if !validProbeToken(token) {
+			t.Fatalf("validProbeToken rejected the minted token %q (iteration %d): the sweep's shape rule and the generator have drifted apart — a real leftover would never be swept", token, i)
+		}
 	}
 }
 
@@ -1120,6 +1209,10 @@ func TestProbeLeavesAnotherRunAtTheSameTokenAlone(t *testing.T) {
 func TestTheStaleSweepStopsWhenCancelled(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.holdDeletes = make(chan struct{})
+	// Released unconditionally, whenever the test ends: a handler
+	// parked on this channel never outlives the server's cleanup, not
+	// even when an earlier wait in this test fails first.
+	defer close(api.holdDeletes)
 	plantProbeRun(t, api, "0badf00d", time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
 	kubeconfig := writeKubeconfig(t, api.server.URL)
 	client, err := kube.NewClient(kubeconfig)
@@ -1147,12 +1240,10 @@ func TestTheStaleSweepStopsWhenCancelled(t *testing.T) {
 	// or the test gives up: the only way the sweep can return is the
 	// client aborting the request on the probe's cancellation, never
 	// the server answering it — an already-submitted Kubernetes delete
-	// is not rolled back by the client giving up. The parked handler
-	// is released afterwards, unconditionally, so it completes (its
-	// delete lands then) and the test's server cleanup does not wait
-	// on it; the assertions below read only objects the parked delete
-	// never touches.
-	defer close(api.holdDeletes)
+	// is not rolled back by the client giving up. The deferred close
+	// above releases the parked handler afterwards, so it completes
+	// (its delete lands then); the assertions below read only objects
+	// the parked delete never touches.
 	var sweepErr error
 	select {
 	case sweepErr = <-errCh:
