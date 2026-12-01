@@ -81,10 +81,8 @@ that guards them. The pin table itself lives in the root README
 
 ## Release binaries
 
-Every `v*` tag push runs the release-binaries workflow (staged at a
-non-protected path until the authorized session moves it into
-`.github/workflows/`; [tools/release/MOVE.md](../tools/release/MOVE.md)
-is that runbook and records the workflow's operative location). It
+Every `v*` tag push runs the release-binaries workflow
+(`.github/workflows/release-binaries.yaml`). It
 builds the four cross-platform artifacts
 (`kind-ocp-{linux,darwin}-{amd64,arm64}` — linux static with
 `CGO_ENABLED=0`, darwin with cgo: the state tree's extended-ACL
