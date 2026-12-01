@@ -3917,3 +3917,51 @@ kept, the quickstart URL 404s until this branch lands on `main`, and
 the released v0.2.0 binary still carries the old scc-admission
 default and old CLI framing — all ship with the next release.
 
+### The review round on the CI example's step composition (increment 2)
+
+One P1 on the security round's fix, plus a P2 whitespace note:
+
+- **The `&&` gate let a CI step continue after a failed fetch.** The
+  security round's block ran the installer as
+  `curl … && sh "$tmp" --version v0.2.0`. Errexit exempts the left
+  side of `&&`, so a `bash -e -o pipefail` step with commands after
+  the block kept running them and exited 0 — reproduced locally
+  before the fix: the block plus a follow-on command, under both
+  plain `sh` and `bash -e -o pipefail`, created the follow-on's
+  marker and exited 0 while curl exited 22. The round's test ran the
+  block as the entire script, where the `&&` list's status is the
+  script's status, so it passed and missed the composition.
+- **The fix.** Every line of the documented block now propagates its
+  own failure — `tmp="$(mktemp)" || exit $?`, `curl … || exit $?`,
+  and `sh "$tmp" --version v0.2.0 || exit $?` — with the EXIT trap
+  kept. An explicit exit stops the step with the failing command's
+  own status regardless of shell settings, which is why the test's
+  primary runner is plain `sh`: no errexit to lean on, the block must
+  stop itself.
+- **The test.** `TestReadmeCIInstallExampleFailsClosed` now appends a
+  follow-on marker command to the extracted block and runs the
+  composed script under plain `sh` and, when bash is installed, under
+  `bash -e -o pipefail -c` (the step shape the failure was
+  demonstrated in). Both runners must exit 22 (curl's own status),
+  leave the marker uncreated, serve the failed fetch as the only
+  request, and install nothing. Mutations, each restored bit-exact:
+  reverting the curl line to the `&&` form fails both subtests — the
+  composed script exits 0 because the follow-on command ran, the
+  review round's finding. Dropping only curl's `|| exit $?` fails
+  the sh subtest the same way, the empty mktemp file running as a
+  no-op installer; the bash runner passes that mutation because
+  errexit fires on the ungated failing curl — that masking is why
+  plain `sh`, with no errexit to lean on, is the primary runner. The
+  mktemp and installer-line guards are the same mechanism as the
+  fetch guard; the installer-line guard was verified separately by
+  serving the real `install.sh` beside a tampered release tree: the
+  documented block stops the composed step with the installer's own
+  refusal status (1, checksum mismatch) and the follow-on never
+  runs, while the same block without the installer line's
+  `|| exit $?` runs the follow-on and exits 0.
+- **The P2.** `git diff --check` flagged a new blank line at EOF in
+  this file. Removed.
+
+Suite at the fix: `go vet` clean, `go test -count=1 ./...` all 33
+packages ok, `go test -race -count=1 ./tools/release` ok,
+golangci-lint 0 issues. Residuals unchanged from the security round.

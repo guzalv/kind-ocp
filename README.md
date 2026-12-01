@@ -65,17 +65,22 @@ script itself: that is always whatever `main` serves at the moment.
 fetch. A pipeline reports only the last process's status, so a
 failed download can exit 0 with nothing installed — and a binary
 already on the runner then runs instead of the pin. Fetch the script
-to a private file and run it only after curl succeeds:
+to a private file and stop the step on every failure:
 
 ```sh
-tmp="$(mktemp)"
+tmp="$(mktemp)" || exit $?
 trap 'rm -f "$tmp"' EXIT
-curl -fsSL -o "$tmp" https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh \
-  && sh "$tmp" --version v0.2.0
+curl -fsSL -o "$tmp" \
+  https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh || exit $?
+sh "$tmp" --version v0.2.0 || exit $?
 ```
 
-A failed fetch exits with curl's own status, the installer never
-runs, and the trap removes the file either way.
+A failed `mktemp`, fetch, or install stops the step with the failing
+command's own status. The installer never runs after a failed fetch,
+and the trap removes the file either way. The explicit `|| exit $?`
+is load-bearing: `set -e` exempts the left side of `&&`, so a
+`curl … && sh …` line lets the commands after it run — the step exits
+0 after a failed fetch.
 
 Piping the script executes repository-controlled code — whatever
 `main` serves at that moment — and that code chooses both what to

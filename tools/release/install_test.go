@@ -395,19 +395,27 @@ func readmeShBlocks(t *testing.T) []string {
 // TestReadmeCIInstallExampleFailsClosed runs the README's pinned CI
 // install example against a fixture that refuses the script fetch —
 // the failure the round observed live: the script URL 404s until the
-// branch serving it lands on main. The example must fail closed. A
-// POSIX pipeline reports only the last process's status, so piping
-// the fetch can exit 0 with nothing installed, and a CI job then
-// runs a previously installed binary instead of the pin. The block
-// is extracted from the README so the test cannot drift from the
-// documented text, and its URL is rewritten onto the fixture only
-// after the test proves the documented URL is the one rewritten.
-// With -f, curl exits 22 on a 404 and writes no body, but mktemp has
-// already created the output file — so every regression that stops
-// gating the invocation on curl's success exits 0: the pipe form
-// reports the empty-reading shell's status, and an ungated sh runs
-// the empty file as a no-op script. Only curl's own 22 proves the
-// gate held.
+// branch serving it lands on main. The example must fail closed both
+// as a standalone script and composed into a CI step with commands
+// after it. A POSIX pipeline reports only the last process's status,
+// so piping the fetch can exit 0 with nothing installed, and a CI job
+// then runs a previously installed binary instead of the pin. And
+// `set -e` exempts the left side of `&&`, so a `curl … && sh …` block
+// does not stop a step with commands after it — the step runs them
+// and exits 0 after a failed fetch. The block is extracted from the
+// README so the test cannot drift from the documented text, and its
+// URL is rewritten onto the fixture only after the test proves the
+// documented URL is the one rewritten. With -f, curl exits 22 on a
+// 404 and writes no body, but mktemp has already created the output
+// file — so every regression that stops gating the invocation on
+// curl's success exits 0: the pipe form reports the empty-reading
+// shell's status, and an ungated sh runs the empty file as a no-op
+// script. Only curl's own 22 proves the gate held, and only a
+// follow-on command that never ran proves the step stopped. The
+// composed script runs under plain sh — no errexit to lean on, the
+// block must stop itself — and, when bash is installed, under
+// `bash -e -o pipefail -c`, the CI step shape the composition
+// failure was demonstrated in.
 func TestReadmeCIInstallExampleFailsClosed(t *testing.T) {
 	f := newFixtureRelease()
 	srv := httptest.NewServer(f.handler())
@@ -433,29 +441,62 @@ func TestReadmeCIInstallExampleFailsClosed(t *testing.T) {
 	}
 	block = strings.ReplaceAll(block, readmeScriptURL, srv.URL+"/main/install.sh")
 
-	home := t.TempDir()
-	var out, errOut strings.Builder
-	cmd := exec.Command("sh", "-c", block)
-	// Same isolation as installRun, plus KIND_OCP_INSTALL_BASE so even
-	// a regression that executes the installer stays on the fixture.
-	cmd.Env = append(cmd.Environ(),
-		"HOME="+home,
-		"CURL_HOME="+home,
-		"XDG_CONFIG_HOME="+home,
-		"KIND_OCP_INSTALL_BASE="+srv.URL+"/releases",
-	)
-	cmd.Stdout = &out
-	cmd.Stderr = &errOut
-	err := cmd.Run()
-	var ee *exec.ExitError
-	if !errors.As(err, &ee) || ee.ExitCode() != 22 {
-		t.Fatalf("the CI install example must fail with curl's own status (22) when the script fetch fails; got %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errOut.String())
+	// A CI step composes the block with the commands that follow it.
+	// Each runner gets its own HOME and marker file, so one runner's
+	// follow-on cannot leak into the other's assertions — the marker
+	// must never exist after a failed fetch.
+	type shellRunner struct {
+		name string
+		argv func(script string) []string
 	}
-	if len(f.requests) != 1 || f.requests[0] != "/main/install.sh" {
-		t.Fatalf("the failed fetch must be the example's only request; served: %v", f.requests)
+	runners := []shellRunner{
+		{"sh", func(script string) []string { return []string{"sh", "-c", script} }},
 	}
-	if _, err := os.Stat(filepath.Join(home, ".local", "bin", "kind-ocp")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("a failed fetch must install nothing; stat: %v", err)
+	if bash, err := exec.LookPath("bash"); err == nil {
+		runners = append(runners, shellRunner{"bash-e-pipefail", func(script string) []string {
+			return []string{bash, "-e", "-o", "pipefail", "-c", script}
+		}})
+	} else {
+		t.Log("bash not installed; running the composed script under sh only")
+	}
+	for _, r := range runners {
+		t.Run(r.name, func(t *testing.T) {
+			home := t.TempDir()
+			marker := filepath.Join(t.TempDir(), "follow-on-ran")
+			script := block + `printf ran > "$MARKER"` + "\n"
+			f.mu.Lock()
+			f.requests = nil
+			f.mu.Unlock()
+			var out, errOut strings.Builder
+			argv := r.argv(script)
+			cmd := exec.Command(argv[0], argv[1:]...)
+			// Same isolation as installRun, plus KIND_OCP_INSTALL_BASE
+			// so even a regression that executes the installer stays
+			// on the fixture.
+			cmd.Env = append(cmd.Environ(),
+				"HOME="+home,
+				"CURL_HOME="+home,
+				"XDG_CONFIG_HOME="+home,
+				"KIND_OCP_INSTALL_BASE="+srv.URL+"/releases",
+				"MARKER="+marker,
+			)
+			cmd.Stdout = &out
+			cmd.Stderr = &errOut
+			err := cmd.Run()
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != 22 {
+				t.Fatalf("the CI install example must fail with curl's own status (22) when the script fetch fails; got %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errOut.String())
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal("the step continued past the failed fetch: the follow-on command ran")
+			}
+			if len(f.requests) != 1 || f.requests[0] != "/main/install.sh" {
+				t.Fatalf("the failed fetch must be the example's only request; served: %v", f.requests)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".local", "bin", "kind-ocp")); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("a failed fetch must install nothing; stat: %v", err)
+			}
+		})
 	}
 }
 
