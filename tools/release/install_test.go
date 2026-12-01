@@ -424,6 +424,129 @@ func TestInstallScriptUmaskSafety(t *testing.T) {
 	}
 }
 
+// TestInstallScriptStagesInsideBinDir pins the staging contract from
+// the third review round: the private staging directory is created
+// inside the chosen bin directory, so the final mv is a
+// same-filesystem rename — atomic, all-or-nothing. Staging under the
+// system temp directory instead would put the mv across filesystems
+// whenever they differ (the review's Ubuntu reproduction: mv falls
+// back to a copy, the copy hits ENOSPC, and the existing binary has
+// already been replaced by a partial file when mv reports the error).
+// An mv shim records the source operand it is asked to move — that
+// path must live inside the bin directory — and the staging directory
+// must be gone once the run ends: the EXIT trap removes it, leaving
+// the bin directory holding only the installed binary.
+func TestInstallScriptStagesInsideBinDir(t *testing.T) {
+	f := newFixtureRelease()
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	binDir := t.TempDir()
+	recordDir := t.TempDir()
+	shimDir := t.TempDir()
+	// mv -f SRC DST: record SRC's path, then run the real mv. SRC is
+	// the first non-flag operand that is an existing file.
+	shim := "#!/bin/sh\n" +
+		"for f in \"$@\"; do\n" +
+		"case \"$f\" in -*) continue ;; esac\n" +
+		"if [ -f \"$f\" ]; then printf '%s\\n' \"$f\" > '" + filepath.Join(recordDir, "srcpath") + "'; break; fi\n" +
+		"done\n" +
+		"exec /bin/mv \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "mv"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := installRun{unameS: "Linux", unameM: "x86_64", pathPrepend: shimDir, args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
+	if res.err != nil {
+		t.Fatalf("install failed: %v\nstderr:\n%s", res.err, res.stderr)
+	}
+	src, err := os.ReadFile(filepath.Join(recordDir, "srcpath"))
+	if err != nil {
+		t.Fatalf("the mv shim never saw the artifact move: %v", err)
+	}
+	stagingDir := filepath.Dir(strings.TrimRight(string(src), "\n"))
+	if rel, err := filepath.Rel(binDir, stagingDir); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatalf("the artifact was staged in %s, outside the bin dir %s - the final mv would cross filesystems", stagingDir, binDir)
+	}
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "kind-ocp" {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("the successful run left the bin dir holding %v, want only kind-ocp", names)
+	}
+}
+
+// TestInstallScriptFailedStagingWritePreservesExisting pins the other
+// half of the staging contract: a write into staging that fails
+// partway — the review reproduced it as ENOSPC filling the staging
+// filesystem mid-download — must leave an already-installed binary at
+// the public path untouched, in content and mode, and leave no
+// staging residue. A curl shim writes a truncated artifact into
+// staging and exits the way curl does on a mid-transfer error; every
+// other invocation (the latest probe) runs the real curl. The
+// installer must refuse, never publish.
+func TestInstallScriptFailedStagingWritePreservesExisting(t *testing.T) {
+	f := newFixtureRelease()
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	binDir := t.TempDir()
+	existing := filepath.Join(binDir, "kind-ocp")
+	want := []byte("the working binary that must survive a failed install\n")
+	if err := os.WriteFile(existing, want, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shimDir := t.TempDir()
+	shim := "#!/bin/sh\n" +
+		"out=\n" +
+		"prev=\n" +
+		"for a in \"$@\"; do\n" +
+		"if [ \"$prev\" = -o ]; then out=$a; fi\n" +
+		"prev=$a\n" +
+		"done\n" +
+		"case \"$out\" in\n" +
+		"*kind-ocp-linux-amd64) printf 'partial bytes that will never verify\\n' > \"$out\"; exit 1 ;;\n" +
+		"esac\n" +
+		"exec /usr/bin/curl \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "curl"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := installRun{unameS: "Linux", unameM: "x86_64", pathPrepend: shimDir, args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
+	if res.err == nil {
+		t.Fatalf("the run succeeded despite the failed staging write; stdout:\n%s", res.stdout)
+	}
+	if !strings.Contains(res.stderr, "downloading kind-ocp-linux-amd64 failed") {
+		t.Fatalf("the failure does not name the failed download; stderr:\n%s", res.stderr)
+	}
+	got, err := os.ReadFile(existing)
+	if err != nil {
+		t.Fatalf("the existing binary is gone: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("the failed staging write replaced the existing binary; it now holds %q", got)
+	}
+	fi, err := os.Stat(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o755 {
+		t.Fatalf("the existing binary's mode is %04o, want 0755", perm)
+	}
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "kind-ocp" {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("the failed run left the bin dir holding %v, want only kind-ocp", names)
+	}
+}
+
 // TestInstallScriptLeavesExistingDirsAlone pins the other half of the
 // mkdir contract: directories that already exist keep their modes.
 // The installer must not chmod a user's directories — not even a

@@ -70,7 +70,22 @@ else
 fi
 
 name=kind-ocp-$os-$arch
-tmp=$(mktemp -d)
+
+[ -n "$bin_dir" ] || bin_dir=${HOME:?HOME is not set}/.local/bin
+# Missing install directories are created non-group-writable: ~/.local
+# is an ancestor of kind-ocp's default state root, and kind-ocp refuses
+# a group-writable ancestor (the tree holds cluster-admin kubeconfigs).
+# Directories that already exist are never touched.
+(umask 022 && mkdir -p "$bin_dir") || fail "cannot create $bin_dir"
+if [ -d "$bin_dir/kind-ocp" ]; then
+    fail "$bin_dir/kind-ocp is a directory - remove it or choose another --bin-dir"
+fi
+# The staging directory lives inside the bin directory so the final mv
+# is a same-filesystem rename: across filesystems mv must copy, and a
+# copy that fails partway (ENOSPC) has already replaced a working
+# binary with a partial file by the time mv reports the error.
+tmp=$(mktemp -d "$bin_dir/.kind-ocp-install.XXXXXX") ||
+    fail "cannot create a staging directory in $bin_dir"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading $base/$name"
@@ -88,15 +103,6 @@ else
 fi
 [ "$actual" = "$expected" ] || fail "checksum mismatch for $name (expected $expected, got $actual)"
 
-[ -n "$bin_dir" ] || bin_dir=${HOME:?HOME is not set}/.local/bin
-# Missing install directories are created non-group-writable: ~/.local
-# is an ancestor of kind-ocp's default state root, and kind-ocp refuses
-# a group-writable ancestor (the tree holds cluster-admin kubeconfigs).
-# Directories that already exist are never touched.
-(umask 022 && mkdir -p "$bin_dir") || fail "cannot create $bin_dir"
-if [ -d "$bin_dir/kind-ocp" ]; then
-    fail "$bin_dir/kind-ocp is a directory - remove it or choose another --bin-dir"
-fi
 # Exact mode while the artifact is still private: mv preserves the
 # source mode, so the binary never appears group-writable at the
 # public path (the download's umask-born mode would be 0664 under

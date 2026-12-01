@@ -3731,8 +3731,10 @@ Three findings, all fixed in `install.sh` and
   would nest `kind-ocp-<os>-<arch>` inside the directory while the
   test looked only for a nested `kind-ocp` — a false pass. The test
   now asserts the directory remains empty. Proven to bite: deleting
-  the guard fails it, and the mutant run nests
-  `kind-ocp-darwin-arm64`, the name the old check never looked for.
+  the guard fails it; the mutant run nests `kind-ocp-linux-amd64`
+  under the hermetic test (which shims Linux/x86_64 uname) and
+  `kind-ocp-darwin-arm64` under the live mutation run on the
+  development Mac — either way a name the old check never looked for.
 
 The round also settled the evidence qualification the review asked
 for: a `create` from a truly fresh HOME cannot run, because
@@ -3744,3 +3746,60 @@ the flag at the scc-admission layer. The README's prerequisite list
 already carries the plugin, so this is a boundary on what a fresh-HOME
 retest proves, not a defect; the earlier round's claim above is
 qualified accordingly.
+
+### The third review round on install.sh (increment 2)
+
+One P1, fixed in `install.sh` and `tools/release/install_test.go`,
+plus a docs-precision nit the round's verification had flagged:
+
+- **A failed cross-filesystem install destroyed a working binary.**
+  `mktemp -d` staged under the system temp directory, which can live
+  on a different filesystem than the bin directory; `mv` across
+  filesystems must copy, and a copy that fails partway has already
+  replaced the destination when `mv` reports the error. The review
+  reproduced it on Ubuntu 24.04 (`/tmp` against a 1 MiB tmpfs
+  `--bin-dir`): GNU `mv` reported ENOSPC, the installer exited 1, and
+  the existing executable had been replaced by a 1,048,576-byte
+  partial file at mode 0700. Reproduced live on this Mac as well: a
+  3 MiB HFS+ disk image as `--bin-dir`, the real v0.2.0 darwin-arm64
+  artifact (67 MiB), and the 4d8b5ff script — `mv` reported ENOSPC
+  and the pre-existing binary came back as a 2,883,584-byte partial
+  Mach-O at mode 0700. The fix is structural: the staging directory
+  is created inside the chosen bin directory
+  (`mktemp -d "$bin_dir/.kind-ocp-install.XXXXXX"`), after the bin
+  directory exists and the directory-target refusal has run, so the
+  download, the checksum, and the second round's chmod-before-move
+  all happen there and the final `mv` is a same-filesystem rename —
+  atomic, all-or-nothing. The EXIT trap is reused unchanged; no flags
+  or fallback copy were added (the review's scope). One ordering
+  consequence: the bin directory is now created before the download
+  instead of after the checksum, so a failed install can leave an
+  empty created bin directory behind — mkdir's idempotence and
+  never-touch-existing-dirs contract make that harmless.
+- **The new regressions.** `TestInstallScriptStagesInsideBinDir`
+  pins the structure: an `mv` shim records the source operand it is
+  asked to move, and that path must live inside the bin directory;
+  the successful run must leave the bin directory holding only
+  `kind-ocp` (the trap removes the staging directory). Proven to
+  bite: reverting to bare `mktemp -d` fails it exactly at the
+  location assertion ("staged in $TMPDIR/…, outside the bin dir — the
+  final mv would cross filesystems"), and deleting the trap fails
+  both new tests on the leftover staging residue.
+  `TestInstallScriptFailedStagingWritePreservesExisting` pins the
+  consequence: a `curl` shim writes a truncated artifact into staging
+  and exits the way curl does on a mid-transfer error, while the
+  latest probe still runs the real curl (`/usr/bin/curl`, present on
+  macOS and the Linux CI image); the run must refuse naming the
+  download, an already-installed binary must survive byte- and
+  mode-identical, and no staging residue may remain. Proven to bite:
+  mutating the script to download straight to the public path (the
+  pre-staging pattern) fails it. Verified live with the fixed script
+  on the same two-filesystem setup: curl's write failed partway on
+  the full volume (error 56, ENOSPC), the installer exited 1 naming
+  the download, and the pre-existing binary kept its sha256 and 0755
+  mode with the staging directory gone.
+- **Docs precision.** The second-round directory-guard bullet above
+  said the mutant run nests `kind-ocp-darwin-arm64`; that is the live
+  Darwin mutation, while the hermetic test (Linux/x86_64 uname shim)
+  nests `kind-ocp-linux-amd64`. The bullet now distinguishes the two,
+  as the round's verification asked.
