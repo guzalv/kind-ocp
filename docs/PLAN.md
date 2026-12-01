@@ -3752,3 +3752,65 @@ Per-increment sections land below as the increments land.
   content hash is unchanged (`sha256-7b5094361ab8214c`): the round
   touches the host-side probe and an error message, not the
   controller source.
+- Second re-review round 2026-12-01 (one P1, one P2, both fixed):
+
+  1. *The sweep treated label presence as ownership.* The leftover
+     sweep listed everything carrying the probe label and deleted
+     what was old; for an unrelated workload object carrying the
+     label the sweep read and used that very object's UID, so the
+     precondition succeeded — it prevented deleting a replacement,
+     not deleting the wrong object. Fix: the sweep takes an object
+     only at the reserved, kind-specific probe names its own label
+     token derives — `probeName(token)` for the Service, the Route,
+     and the serving pod; `probeClientName(token)` for the fetch
+     client pod, a pod's name alone, which no Service or Route ever
+     takes — and only under a well-formed token: eight lowercase hex
+     characters, the only shapes `probeToken` mints. The age gate and
+     the UID preconditions are unchanged, and the reserved names are
+     documented as the probe's reservation: a workload that takes one
+     and labels itself with the matching token is impersonating the
+     probe, and no check can tell it from a leftover. The planted
+     runs in the sweep tests now mint valid tokens, so those tests
+     pin the age gate for correctly named objects, not the token
+     gate. Regression (`TestTheSweepSparesLabeledNonProbeObjects`),
+     with every gate proven to bite by mutation in a scratch copy:
+     aged labeled non-probe objects — an arbitrary name under a valid
+     token, a probe-shaped name under a value no run can mint, a
+     probe-shaped name under another run's token, the client pod's
+     reserved name on a Service, arbitrary Service and Route names —
+     all survive alongside the genuine leftovers removed, with the
+     sweep issuing exactly the genuine run's four deletes (with both
+     checks removed — label presence alone restored — all six
+     impostors are swept, ten deletes; with token validity alone
+     removed, the non-token impostor is swept; with the name check
+     alone removed, the arbitrary-name and cross-kind impostors are
+     swept).
+  2. *P2: the cancellation regression depended on HTTP response
+     scheduling.* The test released the fake apiserver's parked
+     DELETE immediately after cancelling, so the sweep's return could
+     ride on the released response rather than the client's
+     cancellation — a sweep that completed its delete server-side
+     and failed on the next read would pass the same assertion. Fix:
+     the parked response is held until the sweep returns or the test
+     times out, then released unconditionally (the parked handler
+     completes its delete then, and the test's server cleanup does
+     not wait on it): the only way the sweep can return is the client
+     aborting the request on the probe's cancellation, which is the
+     asserted behavior, without implying that an already-submitted
+     Kubernetes delete is rolled back. Regression, proven to bite by
+     mutation (`WithoutCancel` restored in `deleteNamed`): the
+     detached sweep never returns while the response is held — the
+     test fails at its timeout instead of passing through the
+     released response. Two hundred race iterations pass.
+
+  Verified live (2026-12-01, Docker Desktop 28.1.1, the daemon
+  idle — 0 containers — checked before the runs): the hermetic suite
+  fresh (`-count=1`) passes, golangci-lint reports 0 issues, `go
+  vet` is clean including the integration tag, and check-pins exits
+  0. `TestCreateWithRouteShimLayer` PASS (73.1 s),
+  `TestRouteShimWithoutPlatformObjects` PASS (61.2 s), and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (138.6 s) with
+  all seven layers on both clusters. The controller image's content
+  hash is unchanged (`sha256-7b5094361ab8214c`): the round touches
+  the host-side sweep and its tests only — `assets/route-shim` is
+  untouched in the diff.

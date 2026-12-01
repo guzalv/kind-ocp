@@ -31,12 +31,28 @@ import (
 
 // probeLabelKey marks every object the probe creates, for the next
 // run's leftover sweep alone: a run interrupted before cleanup leaves
-// objects behind, and the next run removes what carries the label —
-// never anything else, and only once no live run can still own it.
-// The cleanup itself never reads the label: the token that fills it
-// also derives the object names, so the label cannot tell two runs
-// that minted the same token apart.
+// objects behind, and the next run removes what carries the label at
+// the probe's reserved names — never anything else, and only once no
+// live run can still own it. The label alone is not ownership — any
+// workload may carry it — so the sweep also demands the reserved,
+// kind-specific name the label's own token derives (probeName,
+// probeClientName). The cleanup itself never reads the label: the
+// token that fills it also derives the object names, so the label
+// cannot tell two runs that minted the same token apart.
 const probeLabelKey = "route-shim.kind-ocp.io/self-test"
+
+// probeName is the reserved name a run's token derives for its
+// Service, its Route, and its serving pod; probeClientName the one it
+// derives for its fetch client pod — a pod's name alone, which no
+// Service or Route ever takes. Both name the probe's objects in
+// runSelfTestProbe and bound the leftover sweep's reach in
+// cleanProbeLeftovers, which deletes a labeled object only at one of
+// them, under the token the object's own label carries. A workload
+// that takes one of these names and labels itself with the matching
+// token is impersonating the probe, and no check can tell it from a
+// leftover.
+func probeName(token string) string       { return "route-shim-self-test-" + token }
+func probeClientName(token string) string { return "route-shim-self-test-client-" + token }
 
 // probeHost is the throwaway Route's explicit host. Explicit because
 // the probe must pass in any profile, including one without
@@ -61,8 +77,8 @@ func runSelfTestProbe(ctx context.Context, client *kube.Client, imageRef, namesp
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	token := newProbeToken()
-	name := "route-shim-self-test-" + token
-	clientName := "route-shim-self-test-client-" + token
+	name := probeName(token)
+	clientName := probeClientName(token)
 	host := "self-test-" + token + probeHostSuffix
 
 	// Leftovers from an interrupted probe run carry the probe label;
@@ -359,10 +375,20 @@ func readPodLog(ctx context.Context, cs kubernetes.Interface, namespace, name st
 	return string(body), nil
 }
 
-// cleanProbeLeftovers removes every object carrying the probe label in
-// one namespace that no live probe run can still own, confirmed by
-// read, bounded by the caller's budget and stopped by its
-// cancellation.
+// cleanProbeLeftovers removes a crashed run's leftovers in one
+// namespace: the probe's own objects, at the probe's reserved names,
+// aged past anything a live run can still own. Carrying the probe
+// label is not ownership — any workload may carry it — so the sweep
+// takes an object only when all of these hold:
+//
+//   - the object sits at one of the reserved, kind-specific names its
+//     own label value derives — probeName(token) for the Service, the
+//     Route, and the serving pod; probeClientName(token) for the
+//     fetch client pod — under a well-formed token: eight lowercase
+//     hex characters, the only shapes probeToken mints.
+//   - it is older than one run's whole possible lifetime (below).
+//   - its delete carries the UID the listing read, so a name reused
+//     between the list and the delete is never removed here.
 //
 // The gate is age. One run's objects live at most its budget (the
 // probe's own waits) plus the GC wait (the cleanup that follows even a
@@ -371,8 +397,8 @@ func readPodLog(ctx context.Context, cs kubernetes.Interface, namespace, name st
 // whose objects are fresh. The production budget is the floor: a
 // caller driving the probe with a shorter budget (the tests) must not
 // shrink the window below what a real concurrent run could still be
-// executing. Deletions carry the UID the listing read, so a name
-// reused between the list and the delete is never removed here.
+// executing. The sweep is bounded by the caller's budget and stopped
+// by its cancellation.
 func cleanProbeLeftovers(ctx context.Context, client *kube.Client, namespace string, budget time.Duration) error {
 	staleBefore := time.Now().Add(-(max(budget, probeTimeout) + gcTimeout))
 	pods, err := client.Clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: probeLabelKey})
@@ -380,7 +406,7 @@ func cleanProbeLeftovers(ctx context.Context, client *kube.Client, namespace str
 		return fmt.Errorf("listing the probe's leftover pods: %w", err)
 	}
 	for i := range pods.Items {
-		if !provablyStale(pods.Items[i].CreationTimestamp, staleBefore) {
+		if !probeLeftover(&pods.Items[i].ObjectMeta, staleBefore, probeName, probeClientName) {
 			continue
 		}
 		if err := deletePod(ctx, client.Clientset, namespace, pods.Items[i].Name, pods.Items[i].UID); err != nil {
@@ -392,7 +418,7 @@ func cleanProbeLeftovers(ctx context.Context, client *kube.Client, namespace str
 		return fmt.Errorf("listing the probe's leftover Services: %w", err)
 	}
 	for i := range services.Items {
-		if !provablyStale(services.Items[i].CreationTimestamp, staleBefore) {
+		if !probeLeftover(&services.Items[i].ObjectMeta, staleBefore, probeName) {
 			continue
 		}
 		if err := deleteService(ctx, client.Clientset, namespace, services.Items[i].Name, services.Items[i].UID); err != nil {
@@ -403,15 +429,54 @@ func cleanProbeLeftovers(ctx context.Context, client *kube.Client, namespace str
 	if err != nil {
 		return fmt.Errorf("listing the probe's leftover Routes: %w", err)
 	}
-	for _, route := range routes.Items {
-		if !provablyStale(route.GetCreationTimestamp(), staleBefore) {
+	for i := range routes.Items {
+		if !probeLeftover(&routes.Items[i], staleBefore, probeName) {
 			continue
 		}
-		if err := deleteRoute(ctx, client, namespace, route.GetName(), route.GetUID()); err != nil {
+		if err := deleteRoute(ctx, client, namespace, routes.Items[i].GetName(), routes.Items[i].GetUID()); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// probeLeftover reports whether one listed object is the sweep's to
+// take: aged past any live run's whole possible lifetime, and sitting
+// at one of the reserved names its own label token derives for its
+// kind. The label alone decides nothing — any workload may carry it —
+// and neither does a probe-shaped name whose label value is not the
+// token that derives it.
+func probeLeftover(meta metav1.Object, staleBefore time.Time, reservedNames ...func(token string) string) bool {
+	if !provablyStale(meta.GetCreationTimestamp(), staleBefore) {
+		return false
+	}
+	token := meta.GetLabels()[probeLabelKey]
+	if !validProbeToken(token) {
+		return false
+	}
+	for _, reserved := range reservedNames {
+		if meta.GetName() == reserved(token) {
+			return true
+		}
+	}
+	return false
+}
+
+// validProbeToken reports whether token is a shape probeToken can
+// mint: exactly eight lowercase hex characters — four random bytes
+// hex-encoded, and the clock fallback prints a masked 32-bit value the
+// same way. A label value no run could have minted keeps its object
+// out of the sweep even at a reserved name.
+func validProbeToken(token string) bool {
+	if len(token) != 8 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		if c := token[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // provablyStale reports whether an object created at created cannot

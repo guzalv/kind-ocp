@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
@@ -771,27 +772,34 @@ func TestApplyRefusesWithoutImageServices(t *testing.T) {
 	}
 }
 
-// plantProbeRun stores another run's objects — a serving pod, its
-// Service, and its Route, all carrying the probe label under the given
-// token — the shape one probe run leaves in its namespace while it
-// executes.
+// plantProbeRun stores another run's objects — the serving pod, the
+// fetch client pod, the Service, and the Route, all carrying the probe
+// label under the given token — the shape one probe run leaves in its
+// namespace while it executes. The token must be one probeToken could
+// mint (validProbeToken), or the sweep's name gate alone spares the
+// planted run and the test pins nothing about age.
 func plantProbeRun(t *testing.T, api *fakeAPIServer, token string, created time.Time) {
 	t.Helper()
-	name := "route-shim-self-test-" + token
+	name := probeName(token)
+	clientName := probeClientName(token)
 	labels := map[string]string{probeLabelKey: token}
-	meta := func(uid types.UID) metav1.ObjectMeta {
+	meta := func(objName string, uid types.UID) metav1.ObjectMeta {
 		return metav1.ObjectMeta{
-			Name: name, Namespace: defaultWatchedNamespace, UID: uid,
+			Name: objName, Namespace: defaultWatchedNamespace, UID: uid,
 			Labels: labels, CreationTimestamp: metav1.NewTime(created),
 		}
 	}
-	api.store["/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+name] = mustUnstructured(&corev1.Pod{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
-		ObjectMeta: meta(types.UID("planted-pod-" + token)),
-	})
+	pod := func(objName string, uid types.UID) *corev1.Pod {
+		return &corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: meta(objName, uid),
+		}
+	}
+	api.store["/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+name] = mustUnstructured(pod(name, types.UID("planted-pod-"+token)))
+	api.store["/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+clientName] = mustUnstructured(pod(clientName, types.UID("planted-client-"+token)))
 	api.store["/api/v1/namespaces/"+defaultWatchedNamespace+"/services/"+name] = mustUnstructured(&corev1.Service{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
-		ObjectMeta: meta(types.UID("planted-service-" + token)),
+		ObjectMeta: meta(name, types.UID("planted-service-"+token)),
 	})
 	api.store["/apis/route.openshift.io/v1/namespaces/"+defaultWatchedNamespace+"/routes/"+name] = mustUnstructured(&unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "route.openshift.io/v1",
@@ -805,10 +813,12 @@ func plantProbeRun(t *testing.T, api *fakeAPIServer, token string, created time.
 }
 
 // probeRunObjects reports which of a planted run's objects remain.
-func probeRunObjects(t *testing.T, api *fakeAPIServer, token string) (pod, service, route bool) {
+func probeRunObjects(t *testing.T, api *fakeAPIServer, token string) (pod, client, service, route bool) {
 	t.Helper()
-	name := "route-shim-self-test-" + token
+	name := probeName(token)
+	clientName := probeClientName(token)
 	pod = api.stored("/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+name) != nil
+	client = api.stored("/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+clientName) != nil
 	service = api.stored("/api/v1/namespaces/"+defaultWatchedNamespace+"/services/"+name) != nil
 	route = api.stored("/apis/route.openshift.io/v1/namespaces/"+defaultWatchedNamespace+"/routes/"+name) != nil
 	return
@@ -824,14 +834,14 @@ func TestConvergeLeavesAConcurrentProbesObjectsAlone(t *testing.T) {
 	api := newFakeAPIServer(t)
 	// Another run's objects, half a minute old — past the refused
 	// first connections, well inside a live run's lifetime.
-	plantProbeRun(t, api, "concurrent", time.Now().Add(-30*time.Second))
+	plantProbeRun(t, api, "c0ffee42", time.Now().Add(-30*time.Second))
 
 	if err := convergeLayer(t, api, defaultTestSettings(), 10*time.Second); err != nil {
 		t.Fatalf("converge: %v", err)
 	}
-	pod, service, route := probeRunObjects(t, api, "concurrent")
-	if !pod || !service || !route {
-		t.Errorf("the concurrent run's objects were swept: pod=%v service=%v route=%v, want all left alone", pod, service, route)
+	pod, client, service, route := probeRunObjects(t, api, "c0ffee42")
+	if !pod || !client || !service || !route {
+		t.Errorf("the concurrent run's objects were swept: pod=%v client=%v service=%v route=%v, want all left alone", pod, client, service, route)
 	}
 }
 
@@ -840,14 +850,106 @@ func TestConvergeLeavesAConcurrentProbesObjectsAlone(t *testing.T) {
 // neither wedge the next one nor leak an exposure.
 func TestConvergeSweepsStaleProbeLeftovers(t *testing.T) {
 	api := newFakeAPIServer(t)
-	plantProbeRun(t, api, "crashed", time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
+	plantProbeRun(t, api, "deadbeef", time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
 
 	if err := convergeLayer(t, api, defaultTestSettings(), 10*time.Second); err != nil {
 		t.Fatalf("converge: %v", err)
 	}
-	pod, service, route := probeRunObjects(t, api, "crashed")
-	if pod || service || route {
-		t.Errorf("the crashed run's leftovers survived the sweep: pod=%v service=%v route=%v, want all removed", pod, service, route)
+	pod, client, service, route := probeRunObjects(t, api, "deadbeef")
+	if pod || client || service || route {
+		t.Errorf("the crashed run's leftovers survived the sweep: pod=%v client=%v service=%v route=%v, want all removed", pod, client, service, route)
+	}
+}
+
+// The label is not ownership: any workload may carry it, and the
+// sweep's reach is the reserved names a well-formed label token
+// derives for each kind. Aged, labeled objects anywhere else — an
+// arbitrary name, a probe-shaped name under a value no run can mint, a
+// probe-shaped name under a different run's token, or another kind's
+// reserved name — survive alongside the genuine leftovers the sweep
+// removes.
+func TestTheSweepSparesLabeledNonProbeObjects(t *testing.T) {
+	api := newFakeAPIServer(t)
+	aged := time.Now().Add(-(probeTimeout + gcTimeout + time.Hour))
+	// The genuine leftovers: a crashed run's full shape.
+	const genuine = "deadbeef"
+	plantProbeRun(t, api, genuine, aged)
+
+	// The impostors, aged the same and all carrying the probe label.
+	meta := func(name, token string) metav1.ObjectMeta {
+		return metav1.ObjectMeta{
+			Name: name, Namespace: defaultWatchedNamespace, UID: types.UID("impostor-" + name),
+			Labels:            map[string]string{probeLabelKey: token},
+			CreationTimestamp: metav1.NewTime(aged),
+		}
+	}
+	ns := defaultWatchedNamespace
+	impostors := []struct {
+		path string
+		obj  runtime.Object
+		why  string
+	}{
+		// An arbitrary name under a perfectly valid token.
+		{"/api/v1/namespaces/" + ns + "/pods/unrelated-webhook",
+			&corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: meta("unrelated-webhook", genuine)},
+			"an arbitrary name carrying the label"},
+		// A probe-shaped name whose label value is not a token any
+		// run can mint: eight characters, but not hex.
+		{"/api/v1/namespaces/" + ns + "/pods/" + probeName("userpods"),
+			&corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: meta(probeName("userpods"), "userpods")},
+			"a probe-shaped name under a non-token label value"},
+		// A probe-shaped name under a different valid token: the
+		// name is not the one the label's own token derives.
+		{"/api/v1/namespaces/" + ns + "/pods/" + probeName("12345678"),
+			&corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: meta(probeName("12345678"), genuine)},
+			"a probe-shaped name under another run's token"},
+		// The client pod's reserved name on the wrong kind: no
+		// Service ever takes it.
+		{"/api/v1/namespaces/" + ns + "/services/" + probeClientName(genuine),
+			&corev1.Service{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}, ObjectMeta: meta(probeClientName(genuine), genuine)},
+			"the client pod's reserved name on a Service"},
+		// Arbitrary names on the remaining kinds.
+		{"/api/v1/namespaces/" + ns + "/services/unrelated-service",
+			&corev1.Service{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}, ObjectMeta: meta("unrelated-service", genuine)},
+			"an arbitrary Service name carrying the label"},
+		{"/apis/route.openshift.io/v1/namespaces/" + ns + "/routes/unrelated-route",
+			&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "route.openshift.io/v1",
+				"kind":       "Route",
+				"metadata": map[string]any{
+					"name": "unrelated-route", "namespace": ns, "uid": "impostor-route",
+					"labels":            map[string]any{probeLabelKey: genuine},
+					"creationTimestamp": aged.UTC().Format(time.RFC3339),
+				},
+			}},
+			"an arbitrary Route name carrying the label"},
+	}
+	for _, imp := range impostors {
+		api.store[imp.path] = mustUnstructured(imp.obj)
+	}
+
+	kubeconfig := writeKubeconfig(t, api.server.URL)
+	client, err := kube.NewClient(kubeconfig)
+	if err != nil {
+		t.Fatalf("building client: %v", err)
+	}
+	if err := cleanProbeLeftovers(context.Background(), client, ns, 10*time.Second); err != nil {
+		t.Fatalf("the sweep over labeled non-probe objects: %v", err)
+	}
+
+	// The genuine leftovers are gone, all four of them.
+	if pod, clientPod, service, route := probeRunObjects(t, api, genuine); pod || clientPod || service || route {
+		t.Errorf("the crashed run's leftovers survived the sweep: pod=%v client=%v service=%v route=%v, want all removed", pod, clientPod, service, route)
+	}
+	// Every impostor survives, and the sweep issued no delete against
+	// any of them — exactly the four genuine objects.
+	for _, imp := range impostors {
+		if api.stored(imp.path) == nil {
+			t.Errorf("the sweep took a labeled non-probe object: %s (%s)", imp.path, imp.why)
+		}
+	}
+	if dels := api.deleteRequests(); len(dels) != 4 {
+		t.Errorf("the sweep issued %d deletes (%v), want exactly the four genuine leftovers' names", len(dels), dels)
 	}
 }
 
@@ -951,10 +1053,10 @@ func TestCleanupDeletesOnlyUnderItsCreatesUIDs(t *testing.T) {
 func TestProbeLeavesAForeignObjectUnderItsNamesAlone(t *testing.T) {
 	api := newFakeAPIServer(t)
 	old := newProbeToken
-	newProbeToken = func() string { return "fixedtok" }
+	newProbeToken = func() string { return "f1f0ed01" }
 	t.Cleanup(func() { newProbeToken = old })
 
-	foreignName := "route-shim-self-test-fixedtok"
+	foreignName := probeName("f1f0ed01")
 	api.store["/api/v1/namespaces/"+defaultWatchedNamespace+"/pods/"+foreignName] = mustUnstructured(&corev1.Pod{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
 		ObjectMeta: metav1.ObjectMeta{Name: foreignName, Namespace: defaultWatchedNamespace, UID: "foreign-pod-uid", Labels: map[string]string{"app": "foreign"}},
@@ -987,10 +1089,10 @@ func TestProbeLeavesAForeignObjectUnderItsNamesAlone(t *testing.T) {
 func TestProbeLeavesAnotherRunAtTheSameTokenAlone(t *testing.T) {
 	api := newFakeAPIServer(t)
 	old := newProbeToken
-	newProbeToken = func() string { return "fixedtok" }
+	newProbeToken = func() string { return "1a2b3c4d" }
 	t.Cleanup(func() { newProbeToken = old })
 
-	plantProbeRun(t, api, "fixedtok", time.Now())
+	plantProbeRun(t, api, "1a2b3c4d", time.Now())
 	kubeconfig := writeKubeconfig(t, api.server.URL)
 	client, err := kube.NewClient(kubeconfig)
 	if err != nil {
@@ -1001,9 +1103,9 @@ func TestProbeLeavesAnotherRunAtTheSameTokenAlone(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "creating the probe's serving pod") {
 		t.Fatalf("probe error = %v, want the conflicting serving-pod create named", err)
 	}
-	pod, service, route := probeRunObjects(t, api, "fixedtok")
-	if !pod || !service || !route {
-		t.Errorf("the same-token run's objects were deleted by a probe that never created them: pod=%v service=%v route=%v, want all left alone", pod, service, route)
+	pod, clientPod, service, route := probeRunObjects(t, api, "1a2b3c4d")
+	if !pod || !clientPod || !service || !route {
+		t.Errorf("the same-token run's objects were deleted by a probe that never created them: pod=%v client=%v service=%v route=%v, want all left alone", pod, clientPod, service, route)
 	}
 	if dels := api.deleteRequests(); len(dels) != 0 {
 		t.Errorf("the failed probe issued deletes: %v", dels)
@@ -1018,18 +1120,19 @@ func TestProbeLeavesAnotherRunAtTheSameTokenAlone(t *testing.T) {
 func TestTheStaleSweepStopsWhenCancelled(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.holdDeletes = make(chan struct{})
-	plantProbeRun(t, api, "crashed", time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
+	plantProbeRun(t, api, "0badf00d", time.Now().Add(-(probeTimeout + gcTimeout + time.Hour)))
 	kubeconfig := writeKubeconfig(t, api.server.URL)
 	client, err := kube.NewClient(kubeconfig)
 	if err != nil {
 		t.Fatalf("building client: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	errCh := make(chan error, 1)
 	go func() { errCh <- cleanProbeLeftovers(ctx, client, defaultWatchedNamespace, 10*time.Second) }()
 
 	// The sweep's first delete parks in the fake apiserver; cancel the
-	// probe while that delete is in flight, then let it go.
+	// probe while that delete is in flight.
 	sawDelete := func() bool { return len(api.deleteRequests()) > 0 }
 	deadline := time.Now().Add(5 * time.Second)
 	for !sawDelete() {
@@ -1039,21 +1142,31 @@ func TestTheStaleSweepStopsWhenCancelled(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	cancel()
-	close(api.holdDeletes)
 
+	// The parked delete stays unanswered until the sweep has returned
+	// or the test gives up: the only way the sweep can return is the
+	// client aborting the request on the probe's cancellation, never
+	// the server answering it — an already-submitted Kubernetes delete
+	// is not rolled back by the client giving up. The parked handler
+	// is released afterwards, unconditionally, so it completes (its
+	// delete lands then) and the test's server cleanup does not wait
+	// on it; the assertions below read only objects the parked delete
+	// never touches.
+	defer close(api.holdDeletes)
+	var sweepErr error
 	select {
-	case err := <-errCh:
-		// The in-flight delete must be the thing that stopped: a sweep
-		// that finished its delete and died on the next list also
-		// names a cancellation, but only after a delete outlived the
-		// probe's deadline.
-		if err == nil || !strings.Contains(err.Error(), "context canceled") || !strings.Contains(err.Error(), "cleaning up the probe object") {
-			t.Fatalf("sweep error = %v, want the in-flight delete aborted and named", err)
-		}
+	case sweepErr = <-errCh:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the sweep did not return after its cancellation")
 	}
-	_, service, route := probeRunObjects(t, api, "crashed")
+	// The in-flight delete must be the thing that stopped: a sweep
+	// that finished its delete and died on the next list also
+	// names a cancellation, but only after a delete outlived the
+	// probe's deadline.
+	if sweepErr == nil || !strings.Contains(sweepErr.Error(), "context canceled") || !strings.Contains(sweepErr.Error(), "cleaning up the probe object") {
+		t.Fatalf("sweep error = %v, want the in-flight delete aborted and named", sweepErr)
+	}
+	_, _, service, route := probeRunObjects(t, api, "0badf00d")
 	if !service || !route {
 		t.Errorf("the cancelled sweep kept going: service=%v route=%v, want the sweep stopped before them", service, route)
 	}
