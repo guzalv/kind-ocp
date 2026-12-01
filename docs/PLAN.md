@@ -1435,6 +1435,79 @@ Decisions beyond the sources:
   dropping it is a follow-up decision, as is the CI promotion
   itself (consumer-owned).
 
+  Increment checklist (one gated increment per pass; this roadmap item
+  is checked off only when every increment below has landed). Design
+  record: §11.
+
+  - [x] 1. **Standard SCC set.** Grow `sccs.yaml` from the two SCCs to
+    the full standard set — every `scc-*` manifest the pinned
+    kube-apiserver-operator commit's bootkube bindata ships (13,
+    `nonroot-v2` included; the `crb-*` files beside them stay out:
+    without SCC admission they are inert). The set membership lives
+    in `internal/layers/platformobjects` (`UpstreamSCCNames`), read
+    by tools/regenerate (fetches every manifest, records the fixtures)
+    and tools/check-pins (the content comparison covers every
+    manifest); the assembly (`AssembleSCCsAsset`) validates and
+    assembles the whole ordered set, so the writer, the weekly check,
+    and the layer's fixture tests share one reading. Create semantics
+    unchanged. The regenerated asset and fixtures are committed.
+  - [ ] 2. **Route CRD.** `routes.route.openshift.io` joins the
+    openshift-api-crds layer's `CRDSources` (the manifest exists in
+    the pinned openshift/api module at
+    `route/v1/zz_generated.crd-manifests/routes.crd.yaml`); the pin
+    file is regenerated (digest + size bound), every "18 CRDs"
+    reference in code, comments, and docs is updated, and the
+    layer's tests grow with the table.
+  - [ ] 3. **Route shim layer.** A new builtin layer, `route-shim`,
+    on the scc-admission precedent: a Go controller image built at
+    create from embedded source (digest-pinned builder,
+    content-hashed tag, `imagePullPolicy: Never`), running in-cluster
+    and watching Routes; for each Route it programs a NodePort
+    Service behind it (selector copied from the Route's target
+    Service, the Route's `port.targetPort` resolved against that
+    Service's ports, the Service owned by the Route through an
+    ownerReference so the apiserver's GC removes it with the Route)
+    and populates `status.ingress` — host, `routerName`,
+    `wildcardPolicy`, the Admitted condition — through the status
+    subresource, host taken from `spec.host` when set and otherwise
+    `<name>-<namespace>.<domain>` with the domain read from the
+    `IngressController default` the platform-objects layer applies.
+    Apply and Verify end in a live self-test probe (a throwaway
+    Route over a serving pod; a client pod fetches the workload's
+    response through the NodePort; everything cleaned up), and the
+    integration suite proves the exposure path independently. The
+    layer registers after openshift-api-crds; hermetic unit tests
+    drive the reconcile, status, and Service logic.
+  - [ ] 4. **Monitoring layer.** A new builtin layer, `monitoring`,
+    that makes the charts' OpenShift mode apply and scrape for real:
+    the prometheus operator through a pinned OLM catalog (the
+    Strimzi/CO pattern — digest-pinned operatorhub.io bundle, the
+    bundle's `/manifests` committed, the monitoring.coreos.com/v1
+    CRDs riding the CSV the way OLM installs them on a real cluster,
+    a self-assembled file-based catalog served by the pinned opm
+    image, CatalogSource + OperatorGroup + Subscription with the
+    bounded waits and the delivery gates), one kind-scale Prometheus
+    instance in `openshift-monitoring` (where the charts land their
+    ServiceMonitors), a proof exporter and a ServiceMonitor shaped
+    like the charts' OpenShift mode, and a PrometheusRule shaped like
+    theirs — both asserted live through the Prometheus HTTP API
+    (queried through the apiserver's service proxy): the target
+    scraped and `up`, the rule group loaded. The layer registers
+    after olm; unit tests are hermetic; the integration suite runs
+    the scrape proof on a real cluster. New pins (bundle, CSV image
+    digests, catalog server, proof exporter's builder) land in a pins
+    package the check-pins inventory reads.
+  - [ ] 5. **Pins inventory, docs, budget.** check-pins inventory
+    entries or recorded exclusions for every new pinned input (the
+    monitoring bundle and its images, the route-shim and monitoring
+    builder images), the entry-set tests updated; README pins-table
+    rows and the "where real OpenShift remains necessary" lines (root
+    and Strimzi — its "Route API is absent" claim becomes false the
+    moment increment 3 lands, fixed with it); docs/maintenance.md
+    bump procedures; §5.2's create-cost budget re-measured with the
+    new layers; the roadmap checkbox once every increment above has
+    landed.
+
 - [ ] **README rework: general value, CO-neutral defaults.** Queued behind
   the OpenShift deployment-mode item above (which sits behind
   release binaries — the install one-liner needs published
@@ -3057,3 +3130,175 @@ every claim was read from the named source, not assumed.
   (the bundle, CSV version, Kafka version/image, and catalog server
   image move together; the binding gate makes a bump
   delete-and-recreate by design).
+
+## 11. OpenShift deployment-mode enablement — design record
+
+The §7 roadmap item as built. The problem it solves: a consumer that
+*deploys* in OpenShift mode cannot run here. The StackRox charts with
+`env.openshift` unset auto-detect OpenShift from the served
+`config.openshift.io/v1`, then apply the objects that follow —
+observed live: ServiceMonitor and PrometheusRule into
+`openshift-monitoring`, rejected because no `monitoring.coreos.com/v1`
+CRDs exist. The motivation is CI parity: promoting this substrate to
+carry part of StackRox's real-OCP verification means running the same
+`env.openshift=true` values real OpenShift CI runs, so the code path
+under test is the production one. The substrate's OpenShift-ness
+until now serves monitored workloads (the CO proof); this item makes
+it serve deploying ones.
+
+Standing decisions, made up front:
+
+- **SCC set membership** — every `scc-*` manifest the pinned
+  kube-apiserver-operator commit's bootkube bindata ships (13:
+  anyuid, hostaccess, hostmount-anyuid, hostmount-anyuid-v2,
+  hostnetwork, hostnetwork-v2, nested-container, nonroot, nonroot-v2,
+  privileged, restricted, restricted-v2, restricted-v3 — there is no
+  plain "hostmount" SCC; the scoping brief's "14" counted a manifest
+  the commit does not carry, caught at the first regeneration).
+  Grounding: that directory is what OpenShift itself installs at the
+  pinned commit, so the set is "the standard set" by construction, not
+  a curated list that can lag a release. The `crb-*` manifests beside
+  them (system:authenticated bound to restricted-v2/restricted-v3)
+  stay out: without SCC admission the bindings are inert, and no
+  grounded consumer need has appeared. The charts bind to nonroot-v2
+  through Roles, which needs only the SCC object to exist.
+- **Route CRD sourcing** — `routes.route.openshift.io` rides the
+  openshift-api-crds layer's existing fetch pattern (CRDSources entry
+  + generated digests + cache), because the pinned openshift/api
+  module already carries the real manifest
+  (`route/v1/zz_generated.crd-manifests/routes.crd.yaml`) and the
+  layer's Established-plus-real-schema Verify already exists. No new
+  sourcing machinery.
+- **Route shim mechanics** — the shim is a per-Route NodePort
+  Service, not a router Deployment. Each Route's backing Service is
+  named `<route-name>-route-shim`, carries the target Service's pod
+  selector and the Route's resolved backend port, is type NodePort,
+  and is owned by the Route through an ownerReference (the
+  apiserver's GC removes it when the Route goes). `status.ingress` is
+  populated the way the real router shapes it — host, routerName
+  "default" (the IngressController the domain is read from),
+  wildcardPolicy, the Admitted condition — through the status
+  subresource. The domain comes from the `IngressController default`
+  object the platform-objects layer already applies
+  (`apps.kind-platform.example.com`): that object is the router's own
+  configuration, so the shim and the platform agree on one domain
+  source instead of the layer adding a second one.
+- **Route shim fidelity, recorded honestly** — the shim is not
+  openshift/router. It runs no host-network router pods and
+  multiplexes nothing by host: every Route gets its own NodePort, so
+  a client reaches the backend at `nodeIP:nodePort` with any Host
+  header, not through the DNS name in `status.ingress` (the kind
+  node's IP is what resolves; the ingress host is the name a real
+  cluster would publish). Every Route is effectively passthrough:
+  edge and reencrypt termination, `insecureEdgeTerminationPolicy`,
+  and TLS certificate management do not happen — the grounded
+  consumer's default Route (StackRox central) is passthrough. A
+  target Service with no pod selector (manually managed Endpoints)
+  is refused with Admitted=False naming the reason: the shim routes
+  by selector, not by endpoints. The charts' `central-reencrypt`
+  Route (termination reencrypt) is still admitted — the NodePort
+  carries the backend's own TLS untouched, which is exactly
+  passthrough semantics applied to a reencrypt Route; recorded as
+  the gap it is.
+- **Monitoring sourcing** — the prometheus operator comes through
+  OLM from a pinned operatorhub.io community-operators bundle, the
+  Strimzi pattern whole: bundle digest pinned, `/manifests`
+  committed, every CSV image reference verified an immutable digest
+  and multi-arch (linux/amd64 and linux/arm64 — the arm64 gate), a
+  self-assembled file-based catalog served by the pinned opm image,
+  CatalogSource + OperatorGroup + Subscription, the bounded waits and
+  the delivery gates. The monitoring.coreos.com/v1 CRDs ride the
+  CSV's bundle — the OLM-native path, what a real cluster does —
+  rather than a second pinned fetch: one sourcing story for the
+  whole monitoring surface, and the CRDs are exactly the ones the
+  pinned operator ships.
+- **Monitoring namespace** — `openshift-monitoring`, because that is
+  where the charts' OpenShift mode lands its ServiceMonitors and
+  PrometheusRules (their templates name it literally), so the layer's
+  proof objects and the consumer's objects meet in the namespace the
+  consumer's templates already target.
+- **Monitoring proof shape** — the proof ServiceMonitor and
+  PrometheusRule are shaped like the charts' OpenShift mode (grounded
+  in the pinned chart tarballs): ServiceMonitor in
+  `openshift-monitoring` with a `namespaceSelector` naming the
+  workload namespace, a `selector` on the workload's component label,
+  a `/metrics` endpoint with a 30s interval; PrometheusRule in
+  `openshift-monitoring` carrying a recording-rule group. The proof
+  target is a tiny exporter the layer itself builds (the scc-admission
+  precedent: embedded stdlib-only source, digest-pinned builder,
+  content-hashed tag) — not a third-party image, so the scrape
+  assertion depends on nothing the layer does not own. The
+  assertions run through the Prometheus HTTP API
+  (`/api/v1/query` for the target's `up`, `/api/v1/rules` for the
+  rule group), queried host-side through the apiserver's service
+  proxy — no extra client pod, no port-forward.
+- **Monitoring fidelity, recorded honestly** — the monitoring stack
+  is not cluster-monitoring. One Prometheus instance serves the
+  cluster, selected against every ServiceMonitor in every namespace
+  (cluster-monitoring's `openshift.io/cluster-monitoring` selector
+  policy is not reimplemented), the proof endpoint scrapes plain
+  HTTP (the charts' ServiceMonitor endpoints carry service-ca TLS
+  with certificate files mounted inside the platform Prometheus pod —
+  machinery that exists only in cluster-monitoring, so the TLS shape
+  is the recorded gap, not a half-imitation), and there is no
+  Alertmanager, no telemetry stack, no user-workload monitoring
+  split. What is proven: the CRDs the charts apply exist and accept
+  their objects, a ServiceMonitor of the charts' shape is selected
+  and scraped, and a PrometheusRule of the charts' shape is loaded.
+- **Layer wiring** — registration order grows to
+  config-openshift, node-labels, olm, openshift-api-crds,
+  platform-objects, scc-admission, route-shim, monitoring:
+  route-shim needs only the Route CRD (openshift-api-crds precedes
+  it), monitoring needs olm. Both sit after scc-admission, which
+  stays "last by convention" no longer — the convention becomes
+  "dependency-safe order, documented at the registration site". The
+  full profile grows by two layers; the minimal profile is unchanged.
+  Existing full-profile clusters refuse reuse after the upgrade
+  (kind-ocp never adds layers to a live cluster) — delete and
+  re-create, by design.
+
+Per-increment sections land below as the increments land.
+
+### The standard SCC set (increment 1)
+
+- The set is `UpstreamSCCNames` in `internal/layers/platformobjects`
+  (pins.go): 13 SCCs, alphabetical. The scoping brief's "14 scc-*
+  manifests at that commit" was off by one — there is no plain
+  "hostmount" SCC in the bootkube bindata (the live directory listing
+  names 13 `scc-*` files plus two `crb-*` ones), and the first
+  regeneration fetch refused the phantom 14th with a 404. The
+  membership rule stands unchanged: everything the directory ships
+  under `scc-*`, no curation.
+- `AssembleSCCsAsset` now takes the whole set (a name-keyed map):
+  every `UpstreamSCCNames` entry must be present and pass
+  `ValidateSCCManifest`, entries outside the set are refused (a
+  caller and the pin table drifting apart is an error, not a silent
+  drop), the manifests are assembled in set order, and the assembled
+  stream is validated to decode to exactly the set — the
+  lost-terminal-newline class of breakage still dies at assembly
+  time. The header lists every source path.
+- tools/regenerate fetches the 13 manifests (fixtures
+  `scc-<name>.yaml`, 11 new), assembles through the shared function,
+  and writes; tools/check-pins serves the same list —
+  `managedSCCNames` is now the pins package's own list, so the
+  checker, the writer, and the layer's fixture tests read one
+  constant. The committed `sccs.yaml` carries the 13 documents.
+- The layer's Apply and Verify needed no structural change — the
+  create-semantics loop and the per-object field check were already
+  generic over the asset's contents; the wording that said "two SCCs"
+  is updated everywhere it appeared (package doc, README layer table
+  included, so no false claim survives the increment).
+- Verified live (2026-12-01, Docker Desktop 28.1.1): `make regenerate`
+  produced the asset and fixtures from the pinned commit; the
+  hermetic suite passes (`go test ./...`, golangci-lint 0 issues);
+  the Docker-gated integration test `TestCreateWithPlatformObjectsLayer`
+  passed (108 s) — create installs all 13 ("installed the
+  SecurityContextConstraints sccs=13 recreated=13" on the reconcile
+  run, 12 after the tamper regression deletes one), verify passes,
+  and the tamper-recovery path converges; `make check-pins` exits 0
+  with the platform-objects entry reporting current over the
+  13-manifest comparison in both directions. The create-cost delta
+  of the larger set is unmeasurable in the layer's apply step
+  (~100 ms for 13 creates and status writes); §5.2's re-measure
+  stays with increment 5, where the layers that actually cost
+  (two image builds, an OLM install) land.

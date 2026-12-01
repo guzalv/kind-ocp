@@ -192,13 +192,13 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 		}
 	})
 	t.Run("integrity: the last document's terminal newline is content, not a broken stream", func(t *testing.T) {
-		// Only the FIRST document's lost terminal newline breaks the
+		// Only a NON-FINAL document's lost terminal newline breaks the
 		// stream (the separator merges into its last line and the
-		// pair reports unknown); the LAST document's newline is
-		// genuine content — the pair still assembles, so a
+		// set reports unknown); the LAST document's newline is
+		// genuine content — the set still assembles, so a
 		// difference in it is drift.
 		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
-			if strings.HasSuffix(path, "scc-privileged.yaml") {
+			if strings.HasSuffix(path, "scc-restricted-v3.yaml") {
 				return bytes.TrimSuffix(body, []byte("\n"))
 			}
 			return body
@@ -218,12 +218,12 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 		}
 	})
 	t.Run("staleness: the last document's terminal newline at HEAD is content", func(t *testing.T) {
-		// The staleness half of the same boundary: the HEAD pair
+		// The staleness half of the same boundary: the HEAD set
 		// still assembles, so the changed last document is ordinary
 		// staleness drift — never the unknown an un-assemblable HEAD
-		// pair reports.
+		// set reports.
 		tr := &fakeTransport{files: platformUpstreamFiles(t, func(path string, atHead bool, body []byte) []byte {
-			if atHead && strings.HasSuffix(path, "scc-privileged.yaml") {
+			if atHead && strings.HasSuffix(path, "scc-restricted-v3.yaml") {
 				return bytes.TrimSuffix(body, []byte("\n"))
 			}
 			return body
@@ -236,7 +236,7 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 		if res.state != stateDrifted || len(res.details) != 1 {
 			t.Fatalf("state = %v details = %+v, want exactly the one staleness drift (the pinned side is unmodified, so the integrity side matches)", res.state, res.details)
 		}
-		for _, want := range []string{"privileged", "a pin bump would pick it up"} {
+		for _, want := range []string{"restricted-v3", "a pin bump would pick it up"} {
 			if !strings.Contains(res.details[0].text, want) {
 				t.Errorf("the last-document staleness drift does not name %q: %s", want, res.details[0].text)
 			}
@@ -251,7 +251,7 @@ func TestCheckPlatformObjectsSCCDrift(t *testing.T) {
 // the old comparison read still matched.
 func TestSCCsIntegrityComparesTheWholeStream(t *testing.T) {
 	pinned := pinnedSCCFixtures(t)
-	pinnedAsset, err := platformobjects.AssembleSCCsAsset(pinned["restricted-v2"], pinned["privileged"])
+	pinnedAsset, err := platformobjects.AssembleSCCsAsset(pinned)
 	if err != nil {
 		t.Fatalf("the recorded fixtures do not assemble: %v", err)
 	}
@@ -393,7 +393,7 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 	t.Run("the pinned restricted-v2 manifest missing its terminal newline", func(t *testing.T) {
 		// The manifest alone passes the identity gate, but the
 		// writer's assembly merges the document separator into its
-		// last line and produces one document instead of two —
+		// last line and produces one document fewer than the set —
 		// regeneration refuses it. Reporting "make regenerate would
 		// rewrite it" here would claim regeneration does something it
 		// would refuse to do.
@@ -422,9 +422,9 @@ func TestCheckPlatformObjectsUnknownOnRejectedBodies(t *testing.T) {
 	})
 	t.Run("the HEAD SCC manifests missing a terminal newline", func(t *testing.T) {
 		// The staleness half of the same rule: a pin bump goes
-		// through the same validated assembly, so a HEAD pair that
+		// through the same validated assembly, so a HEAD set that
 		// does not assemble is unknown too — never "a pin bump would
-		// pick it up", which a bump would refuse to do. The first
+		// pick it up", which a bump would refuse to do. A non-final
 		// document's terminal newline is what breaks the assembly;
 		// the last document's is only content, and stays ordinary
 		// drift.

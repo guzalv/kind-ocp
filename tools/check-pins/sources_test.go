@@ -350,8 +350,6 @@ func platformUpstreamFiles(t *testing.T, mutate func(path string, atHead bool, b
 	}
 	kasConfig := fixture("kas-defaultconfig.yaml")
 	kcmConfig := fixture("kcm-defaultconfig.yaml")
-	restricted := fixture("scc-restricted-v2.yaml")
-	privileged := fixture("scc-privileged.yaml")
 	for repo, config := range map[string][]byte{
 		platformobjects.KubeAPIServerOperatorRepo:         kasConfig,
 		platformobjects.KubeControllerManagerOperatorRepo: kcmConfig,
@@ -364,32 +362,26 @@ func platformUpstreamFiles(t *testing.T, mutate func(path string, atHead bool, b
 		serve(repo, upstreamHeadRef, platformobjects.UpstreamDefaultConfigPath, config)
 	}
 	for _, name := range managedSCCNames {
-		body := restricted
-		if name == "privileged" {
-			body = privileged
-		}
-		serve(platformobjects.KubeAPIServerOperatorRepo, platformobjects.KubeAPIServerOperatorCommit, sccPath(name), body)
-		serve(platformobjects.KubeAPIServerOperatorRepo, upstreamHeadRef, sccPath(name), body)
+		serve(platformobjects.KubeAPIServerOperatorRepo, platformobjects.KubeAPIServerOperatorCommit, sccPath(name), fixture("scc-"+name+".yaml"))
+		serve(platformobjects.KubeAPIServerOperatorRepo, upstreamHeadRef, sccPath(name), fixture("scc-"+name+".yaml"))
 	}
 	return files
 }
 
-// pinnedSCCFixtures reads the two recorded upstream SCC fixtures —
-// the pinned commits' real bytes — keyed by SCC name, the shape
+// pinnedSCCFixtures reads the recorded upstream SCC fixtures — the
+// pinned commit's real bytes — keyed by SCC name, the shape
 // sccsIntegrityDetail compares.
 func pinnedSCCFixtures(t *testing.T) map[string][]byte {
 	t.Helper()
-	read := func(name string) []byte {
-		b, err := os.ReadFile(filepath.Join("..", "regenerate", "testdata", name))
+	fixtures := make(map[string][]byte, len(managedSCCNames))
+	for _, name := range managedSCCNames {
+		b, err := os.ReadFile(filepath.Join("..", "regenerate", "testdata", "scc-"+name+".yaml"))
 		if err != nil {
-			t.Fatalf("reading the recorded upstream fixture %s: %v", name, err)
+			t.Fatalf("reading the recorded upstream fixture scc-%s.yaml: %v", name, err)
 		}
-		return b
+		fixtures[name] = b
 	}
-	return map[string][]byte{
-		"restricted-v2": read("scc-restricted-v2.yaml"),
-		"privileged":    read("scc-privileged.yaml"),
-	}
+	return fixtures
 }
 
 // githubReleaseJSON renders one GitHub releases-API payload with the

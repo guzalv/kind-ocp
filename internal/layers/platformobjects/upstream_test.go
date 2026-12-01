@@ -136,14 +136,10 @@ func TestUpstreamArgumentsRecordedFixturesPass(t *testing.T) {
 // time, so the checker must not report them as drift either.
 func TestValidateSCCManifest(t *testing.T) {
 	restricted := string(upstreamFixture(t, "scc-restricted-v2.yaml"))
-	privileged := string(upstreamFixture(t, "scc-privileged.yaml"))
 
 	t.Run("the recorded fixtures pass", func(t *testing.T) {
-		for name, body := range map[string]string{
-			"restricted-v2": restricted,
-			"privileged":    privileged,
-		} {
-			if err := ValidateSCCManifest([]byte(body), name); err != nil {
+		for _, name := range UpstreamSCCNames {
+			if err := ValidateSCCManifest(upstreamFixture(t, "scc-"+name+".yaml"), name); err != nil {
 				t.Errorf("ValidateSCCManifest(%s): %v", name, err)
 			}
 		}

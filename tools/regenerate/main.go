@@ -1,13 +1,15 @@
 // Command regenerate rewrites the platform-objects layer's upstream-derived
 // asset content (assets/platform-objects) from pinned upstream commits:
-// sccs.yaml is the two real SecurityContextConstraints OpenShift itself
-// installs, verbatim, behind a hand-authored header; objects.yaml is
-// first-party except its two managed argument fields, spliced in place
-// between "# BEGIN/END UPSTREAM" markers. Pins are full 40-hex commit
-// SHAs held in internal/layers/platformobjects — never a branch: both
-// upstream repos' default branch is "main", and "master" only resolves
-// through GitHub's post-rename redirect. Run via `make regenerate`; the
-// result is committed, so builds and tests need no network.
+// sccs.yaml is the standard set of real SecurityContextConstraints
+// OpenShift itself installs (every scc-* manifest the pinned commit's
+// bootkube bindata ships), verbatim, behind a hand-authored header;
+// objects.yaml is first-party except its two managed argument fields,
+// spliced in place between "# BEGIN/END UPSTREAM" markers. Pins are
+// full 40-hex commit SHAs held in internal/layers/platformobjects —
+// never a branch: both upstream repos' default branch is "main", and
+// "master" only resolves through GitHub's post-rename redirect. Run
+// via `make regenerate`; the result is committed, so builds and tests
+// need no network.
 //
 // Every fetch goes through internal/kube's manifest fetcher: https-only,
 // redirects included, so a redirect can never downgrade the transport
@@ -109,8 +111,9 @@ func run(ctx context.Context, transport http.RoundTripper, root string) error {
 	// The fetched bytes are the ground truth the assets were built from;
 	// recording them keeps the offline no-op test meaningful across pin
 	// bumps — one command refreshes assets and fixtures together.
-	writes := make([]write, 0, len(fixtureNames)+2)
-	for _, name := range fixtureNames {
+	fixtures := fixtureNames()
+	writes := make([]write, 0, len(fixtures)+2)
+	for _, name := range fixtures {
 		writes = append(writes, write{path: filepath.Join(fixturesDir, name), content: fetched[name]})
 	}
 	writes = append(writes,
@@ -135,7 +138,13 @@ func run(ctx context.Context, transport http.RoundTripper, root string) error {
 
 // fixtureNames are the fetched upstream files, as recorded under
 // tools/regenerate/testdata.
-var fixtureNames = []string{"kas-defaultconfig.yaml", "kcm-defaultconfig.yaml", "scc-restricted-v2.yaml", "scc-privileged.yaml"}
+func fixtureNames() []string {
+	names := []string{"kas-defaultconfig.yaml", "kcm-defaultconfig.yaml"}
+	for _, scc := range platformobjects.UpstreamSCCNames {
+		names = append(names, "scc-"+scc+".yaml")
+	}
+	return names
+}
 
 // fetchUpstream fetches every upstream file the pins address, keyed by
 // its fixture name.
@@ -151,27 +160,29 @@ func fetchUpstream(ctx context.Context, transport http.RoundTripper) (map[string
 	if err != nil {
 		return nil, err
 	}
-	restricted, err := fetch(kasRepo, kasCommit, fmt.Sprintf(sccPathTemplate, "restricted-v2"))
-	if err != nil {
-		return nil, err
-	}
-	privileged, err := fetch(kasRepo, kasCommit, fmt.Sprintf(sccPathTemplate, "privileged"))
-	if err != nil {
-		return nil, err
-	}
-	return map[string][]byte{
+	fetched := map[string][]byte{
 		"kas-defaultconfig.yaml": kasConfig,
 		"kcm-defaultconfig.yaml": kcmConfig,
-		"scc-restricted-v2.yaml": restricted,
-		"scc-privileged.yaml":    privileged,
-	}, nil
+	}
+	for _, scc := range platformobjects.UpstreamSCCNames {
+		manifest, err := fetch(kasRepo, kasCommit, fmt.Sprintf(sccPathTemplate, scc))
+		if err != nil {
+			return nil, err
+		}
+		fetched["scc-"+scc+".yaml"] = manifest
+	}
+	return fetched, nil
 }
 
 // assembleSCCs builds the full sccs.yaml content through
 // platformobjects.AssembleSCCsAsset — the one validated assembly, shared
 // with tools/check-pins. Nothing is written here.
 func assembleSCCs(fetched map[string][]byte) ([]byte, error) {
-	return platformobjects.AssembleSCCsAsset(fetched["scc-restricted-v2.yaml"], fetched["scc-privileged.yaml"])
+	manifests := make(map[string][]byte, len(platformobjects.UpstreamSCCNames))
+	for _, scc := range platformobjects.UpstreamSCCNames {
+		manifests[scc] = fetched["scc-"+scc+".yaml"]
+	}
+	return platformobjects.AssembleSCCsAsset(manifests)
 }
 
 // cmRef names one ConfigMap in a manifest stream.

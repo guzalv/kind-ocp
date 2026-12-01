@@ -16,8 +16,8 @@ import (
 )
 
 // The platform-objects source: the managed content — the two upstream
-// argument fields spliced into objects.yaml and the two SCC manifests
-// that are all of sccs.yaml — compared against both pinned operator
+// argument fields spliced into objects.yaml and the standard SCC set
+// that is all of sccs.yaml — compared against both pinned operator
 // commits, in both directions:
 //
 //   - integrity: the committed asset's managed content against the
@@ -83,9 +83,11 @@ var managedSplices = []managedSplice{
 	},
 }
 
-// managedSCCNames are the two SCC manifests the sccs.yaml asset is
-// built from, in the order the asset carries them.
-var managedSCCNames = []string{"restricted-v2", "privileged"}
+// managedSCCNames are the SCC manifests the sccs.yaml asset is built
+// from, read from the pins' enforcing location so the checker, the
+// writer, and the layer's fixture tests share one list — the order is
+// the asset's own.
+var managedSCCNames = platformobjects.UpstreamSCCNames
 
 // checkPlatformObjects runs the platform-objects managed-content
 // check. It never returns an error: its inputs are repo constants and
@@ -125,8 +127,8 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 	// The SCCs are whole upstream files; the committed asset must be
 	// byte-exactly what the pinned bytes produce, and upstream HEAD
 	// must still match the pinned bytes. Both sides go through the
-	// writer's own validated assembly, and both pairs are assembled
-	// before any drift is reported. A pair that does not assemble is
+	// writer's own validated assembly, and both sets are assembled
+	// before any drift is reported. A set that does not assemble is
 	// an unknown result, never drift: regeneration would refuse it —
 	// not rewrite anything — so neither drift claim would be true.
 	kasCommit := platformobjects.KubeAPIServerOperatorCommit
@@ -144,12 +146,12 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 		}
 		pinnedSCCs[name], headSCCs[name] = pinnedBytes, headBytes
 	}
-	pinnedAsset, err := platformobjects.AssembleSCCsAsset(pinnedSCCs["restricted-v2"], pinnedSCCs["privileged"])
+	pinnedAsset, err := platformobjects.AssembleSCCsAsset(pinnedSCCs)
 	if err != nil {
 		return unknownResult("the pinned SCC manifests from %s@%s do not assemble into the sccs.yaml asset the writer would produce: %v — make regenerate would refuse them the same way, so this is not a completed comparison",
 			platformobjects.KubeAPIServerOperatorRepo, abbrev(kasCommit), err), nil
 	}
-	if _, err := platformobjects.AssembleSCCsAsset(headSCCs["restricted-v2"], headSCCs["privileged"]); err != nil {
+	if _, err := platformobjects.AssembleSCCsAsset(headSCCs); err != nil {
 		return unknownResult("the SCC manifests at upstream HEAD do not assemble into the sccs.yaml asset the writer would produce: %v — a pin bump would refuse them the same way, so staleness is not a completed comparison",
 			err), nil
 	}
