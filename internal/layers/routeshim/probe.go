@@ -281,9 +281,13 @@ func oneNodeIP(ctx context.Context, client *kube.Client) (string, error) {
 }
 
 // waitForPodSucceeded polls one pod until it has Succeeded — the fetch
-// mode's exit code is the assertion, so a Failed pod names why.
+// mode's exit code is the assertion, so a Failed pod names why. Failed
+// is terminal under the probe's RestartPolicy Never, so the wait stops
+// on it instead of polling a verdict that can no longer change until
+// the whole budget burns.
 func waitForPodSucceeded(ctx context.Context, cs kubernetes.Interface, namespace, name string, timeout time.Duration) error {
-	return kube.WaitForCondition(ctx, timeout,
+	var failed error
+	err := kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("pod %s/%s succeeding", namespace, name),
 		fmt.Sprintf("pod %s/%s not Succeeded", namespace, name),
 		func(ctx context.Context) (bool, string) {
@@ -295,11 +299,19 @@ func waitForPodSucceeded(ctx context.Context, cs kubernetes.Interface, namespace
 			case corev1.PodSucceeded:
 				return true, ""
 			case corev1.PodFailed:
-				return false, fmt.Sprintf("phase Failed: the fetch exited nonzero (%s)", containerFailures(pod))
+				// Met in the poll's sense — the wait is over — but the
+				// terminal failure is the answer, returned below
+				// rather than waited out.
+				failed = fmt.Errorf("the fetch exited nonzero (%s)", containerFailures(pod))
+				return true, ""
 			default:
 				return false, fmt.Sprintf("phase %s", pod.Status.Phase)
 			}
 		})
+	if failed != nil {
+		return failed
+	}
+	return err
 }
 
 func containerFailures(pod *corev1.Pod) string {

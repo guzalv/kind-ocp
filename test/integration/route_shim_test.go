@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -440,6 +441,311 @@ func oneNodeIP(ctx context.Context, cs kubernetes.Interface) (string, error) {
 		}
 	}
 	return "", errors.New("no node carries an InternalIP")
+}
+
+// TestRouteShimWithoutPlatformObjects proves the custom-profile
+// no-domain contract live: route-shim over openshift-api-crds alone,
+// with no platform-objects and therefore no IngressController domain
+// source. The layer's own probe passes (its Route carries an explicit
+// host), a hostless Route gets the defined refusal — Admitted=False
+// with the reason naming the missing domain source, and no owned
+// NodePort left behind — while an explicit-host Route is admitted and
+// served. The fetch through the freshly programmed NodePort is the
+// programming-window regression: the first connections through a fresh
+// NodePort can be refused for seconds while the cluster programs it,
+// and the fetch mode retries that window instead of failing the probe
+// (the flake the acceptance round caught on Verify, right after
+// Apply's probe had released its nodePort).
+func TestRouteShimWithoutPlatformObjects(t *testing.T) {
+	requireDocker(t)
+	ctx := context.Background()
+	prefix := randomPrefix(t)
+	cluster := prefix + "-1"
+	stateRoot := filepath.Join(t.TempDir(), "state")
+
+	profileLayers := []string{"openshift-api-crds", routeshim.Name}
+	tweak := func(cfg *config.Config) {
+		cfg.Profiles = map[string]config.Profile{"route-shim-no-domain": {Layers: profileLayers}}
+		cfg.Profile = "route-shim-no-domain"
+	}
+	client, _ := testClientAt(t, prefix, stateRoot, tweak, nil)
+	if _, err := client.Delete(ctx); err != nil {
+		t.Fatalf("pre-clean delete: %v", err)
+	}
+	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+
+	records, err := client.Create(ctx)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if len(records) != 1 || records[0].Name != cluster {
+		t.Fatalf("records = %+v, want one record for %s", records, cluster)
+	}
+	if records[0].Status != kindocp.RecordStatusComplete {
+		t.Fatalf("record status = %s, want complete", records[0].Status)
+	}
+	if !slices.Equal(records[0].Layers, profileLayers) {
+		t.Fatalf("record layers = %v, want %v", records[0].Layers, profileLayers)
+	}
+
+	// Verify passes in the no-domain profile: the probe Route carries
+	// its own host, so nothing needs the IngressController — and this
+	// is the flake's timing, Verify's probe running right after
+	// Apply's probe released its nodePort.
+	results, err := client.Verify(ctx, nil)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, results, profileLayers, "after create")
+
+	kcPath, err := client.Kubeconfig(ctx, cluster)
+	if err != nil {
+		t.Fatalf("kubeconfig: %v", err)
+	}
+	kubeClient, err := kube.NewClient(kcPath)
+	if err != nil {
+		t.Fatalf("building kube client: %v", err)
+	}
+	cs := kubeClient.Clientset
+
+	// The premise: no IngressController default exists in this
+	// profile, so a hostless Route has no domain source to read.
+	if _, err := kubeClient.Dynamic.Resource(itICGVR).Namespace("openshift-ingress-operator").Get(ctx, "default", metav1.GetOptions{}); err == nil {
+		t.Fatal("the IngressController default exists in a profile without platform-objects — the test's premise is broken")
+	}
+
+	// The controller image this test's serving and fetch pods run —
+	// the same locally built image the Deployment runs.
+	deployment, err := cs.AppsV1().Deployments("route-shim").Get(ctx, "route-shim-controller", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the controller deployment: %v", err)
+	}
+	if available, why := kube.DeploymentAvailable(deployment); !available {
+		t.Fatalf("the controller deployment is not Available: %s", why)
+	}
+	controllerImage := deployment.Spec.Template.Spec.Containers[0].Image
+
+	// The exposure path's workload: a serving pod and its Service.
+	serving := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "it-nodomain-serve", Labels: map[string]string{"app": "it-nodomain"}},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:            "serve",
+				Image:           controllerImage,
+				ImagePullPolicy: corev1.PullNever,
+				Args:            []string{"serve"},
+				Ports:           []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}},
+			}},
+		},
+	}
+	if _, err := cs.CoreV1().Pods("stackrox").Create(ctx, serving, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the serving pod: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cs.CoreV1().Pods("stackrox").Delete(context.Background(), serving.Name, metav1.DeleteOptions{})
+	})
+	if err := kube.WaitForPodRunning(ctx, cs, "stackrox", serving.Name, 2*time.Minute); err != nil {
+		t.Fatalf("the serving pod did not run: %v", err)
+	}
+	backendService := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "it-nodomain"},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "it-nodomain"},
+			Ports:    []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt32(8080)}},
+		},
+	}
+	if _, err := cs.CoreV1().Services("stackrox").Create(ctx, backendService, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the backend Service: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cs.CoreV1().Services("stackrox").Delete(context.Background(), backendService.Name, metav1.DeleteOptions{})
+	})
+
+	// 1. The hostless Route: the defined refusal, not an invented
+	// domain. The status is asserted through the marshaled JSON:
+	// unstructured.NestedString cannot index a slice with string keys
+	// in this apimachinery, so a per-field read of status.ingress
+	// conditions reports missing what is present.
+	hostless := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "route.openshift.io/v1",
+		"kind":       "Route",
+		"metadata":   map[string]any{"name": "it-nodomain-hostless", "namespace": "stackrox"},
+		"spec": map[string]any{
+			"to":   map[string]any{"kind": "Service", "name": "it-nodomain"},
+			"port": map[string]any{"targetPort": "http"},
+		},
+	}}
+	if _, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Create(ctx, hostless, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the hostless Route: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Delete(context.Background(), hostless.GetName(), metav1.DeleteOptions{})
+	})
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the hostless Route to be refused", "the hostless Route was not refused", func(ctx context.Context) (bool, string) {
+		live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, hostless.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return false, err.Error()
+		}
+		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+		if len(ingress) == 0 {
+			return false, "no status.ingress yet"
+		}
+		entry, _ := ingress[0].(map[string]any)
+		for _, c := range entry["conditions"].([]any) {
+			cond, _ := c.(map[string]any)
+			if cond["type"] != "Admitted" {
+				continue
+			}
+			if cond["status"] != "False" || cond["reason"] != "NoDomainSource" {
+				return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
+			}
+			if host, _ := entry["host"].(string); host != "" {
+				return false, fmt.Sprintf("a hostless Route was given host %q with no domain source", host)
+			}
+			return true, ""
+		}
+		return false, "no Admitted condition yet"
+	}); err != nil {
+		t.Fatalf("the no-domain refusal did not hold live: %v", err)
+	}
+	live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, hostless.GetName(), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusJSON, _ := json.Marshal(live.Object["status"])
+	if status := string(statusJSON); !strings.Contains(status, "NoDomainSource") || !strings.Contains(status, "openshift-ingress-operator") {
+		t.Errorf("the refusal status %s does not carry the reason and a message naming the missing domain source", status)
+	}
+	// The refusal left no owned Service.
+	if _, err := cs.CoreV1().Services("stackrox").Get(ctx, hostless.GetName()+"-route-shim", metav1.GetOptions{}); err == nil {
+		t.Error("the no-domain refusal left an owned Service behind")
+	}
+
+	// 2. An explicit-host Route is admitted in the same profile, and
+	// its owned NodePort Service is allocated.
+	hosted := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "route.openshift.io/v1",
+		"kind":       "Route",
+		"metadata":   map[string]any{"name": "it-nodomain-hosted", "namespace": "stackrox"},
+		"spec": map[string]any{
+			"host": "hosted.it-nodomain.example.com",
+			"to":   map[string]any{"kind": "Service", "name": "it-nodomain"},
+			"port": map[string]any{"targetPort": "http"},
+		},
+	}}
+	if _, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Create(ctx, hosted, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the hosted Route: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Delete(context.Background(), hosted.GetName(), metav1.DeleteOptions{})
+	})
+	var nodePort int32
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the hosted Route to be admitted", "the hosted Route was not admitted", func(ctx context.Context) (bool, string) {
+		live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, hosted.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return false, err.Error()
+		}
+		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+		if len(ingress) == 0 {
+			return false, "no status.ingress yet"
+		}
+		entry, _ := ingress[0].(map[string]any)
+		for _, c := range entry["conditions"].([]any) {
+			cond, _ := c.(map[string]any)
+			if cond["type"] != "Admitted" {
+				continue
+			}
+			if cond["status"] != "True" {
+				return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
+			}
+			svc, err := cs.CoreV1().Services("stackrox").Get(ctx, hosted.GetName()+"-route-shim", metav1.GetOptions{})
+			if err != nil {
+				return false, fmt.Sprintf("reading the owned Service: %v", err)
+			}
+			if svc.Spec.Type != corev1.ServiceTypeNodePort || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].NodePort == 0 {
+				return false, fmt.Sprintf("the owned Service is not a NodePort carrying an allocated port: %+v", svc.Spec)
+			}
+			nodePort = svc.Spec.Ports[0].NodePort
+			return true, ""
+		}
+		return false, "no Admitted condition yet"
+	}); err != nil {
+		t.Fatalf("the explicit-host Route was not admitted in the no-domain profile: %v", err)
+	}
+
+	// 3. The fetch through the fresh NodePort, at the probe's own
+	// timing — immediately after the port's allocation: the client pod
+	// must fetch the workload's response through nodeIP:nodePort,
+	// tolerating the programming window's refused first connections.
+	nodeIP, err := oneNodeIP(ctx, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetchURL := fmt.Sprintf("http://%s:%d/", nodeIP, nodePort)
+	fetcher := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "it-nodomain-fetch"},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:            "fetch",
+				Image:           controllerImage,
+				ImagePullPolicy: corev1.PullNever,
+				Args:            []string{"fetch", fetchURL},
+			}},
+		},
+	}
+	if _, err := cs.CoreV1().Pods("stackrox").Create(ctx, fetcher, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the fetch pod: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cs.CoreV1().Pods("stackrox").Delete(context.Background(), fetcher.Name, metav1.DeleteOptions{})
+	})
+	var fetchPhase corev1.PodPhase
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the fetch pod to finish", "the fetch pod did not finish", func(ctx context.Context) (bool, string) {
+		pod, err := cs.CoreV1().Pods("stackrox").Get(ctx, fetcher.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err.Error()
+		}
+		switch pod.Status.Phase {
+		case corev1.PodSucceeded, corev1.PodFailed:
+			fetchPhase = pod.Status.Phase
+			return true, ""
+		default:
+			return false, string(pod.Status.Phase)
+		}
+	}); err != nil {
+		t.Fatalf("fetching %s through the NodePort: %v", fetchURL, err)
+	}
+	if fetchPhase == corev1.PodFailed {
+		logs, logErr := podLogs(ctx, cs, "stackrox", fetcher.Name)
+		if logErr != nil {
+			t.Fatalf("the fetch through the fresh NodePort failed; reading its logs: %v", logErr)
+		}
+		t.Fatalf("the fetch through the fresh NodePort failed: %s", strings.TrimSpace(logs))
+	}
+	logs, err := podLogs(ctx, cs, "stackrox", fetcher.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(logs) != "route-shim self-test ok" {
+		t.Errorf("the response fetched through the NodePort was %q, want the served response", logs)
+	}
+
+	// 4. Deleting the Route collects the owned Service through the
+	// apiserver's garbage collector, with no platform-objects around.
+	if err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Delete(ctx, hosted.GetName(), metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("deleting the hosted Route: %v", err)
+	}
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the owned Service to be collected", "the owned Service was not collected", func(ctx context.Context) (bool, string) {
+		_, err := cs.CoreV1().Services("stackrox").Get(ctx, hosted.GetName()+"-route-shim", metav1.GetOptions{})
+		if err != nil {
+			return true, ""
+		}
+		return false, "still present"
+	}); err != nil {
+		t.Errorf("the owned Service did not go with its deleted Route (no-domain profile): %v", err)
+	}
 }
 
 func podLogs(ctx context.Context, cs kubernetes.Interface, namespace, name string) (string, error) {

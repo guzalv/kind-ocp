@@ -15,8 +15,11 @@
 // namespaces, reconcile every Route). "serve" runs the self-test
 // workload: an HTTP responder on :8080, so the layer's probe and the
 // integration suite run the exposure path over the image the cluster
-// already carries. "fetch URL" performs one HTTP GET, prints the body,
-// and exits 0 on a 2xx answer: the probe's client pod mode.
+// already carries. "fetch URL" is the probe's client pod mode: it
+// performs the HTTP GET, prints the body, and exits 0 on a 2xx answer,
+// retrying connections the cluster has not finished programming for a
+// bounded window — a fresh NodePort refuses the first connections for
+// seconds, and that window is expected, not a verdict.
 //
 // The controller never reads Route TLS key material. It reads
 // spec.tls.termination and nothing else under spec.tls, and it logs
@@ -30,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -135,9 +139,28 @@ func runServeMode() error {
 	return err
 }
 
-// runFetchMode performs the client pod's one GET: the response body on
-// stdout, exit 0 only on a 2xx answer.
+// runFetchMode performs the client pod's GET: the response body on
+// stdout, exit 0 only on a 2xx answer. A connection that was never
+// established retries within a bounded window: this mode exists as the
+// probe's client, and the first connections through a freshly
+// programmed NodePort are routinely refused for seconds while the
+// cluster programs it — expected, not a verdict.
 func runFetchMode(url string) error {
+	deadline := timeNow().Add(fetchRetryWindow)
+	for {
+		err := fetchOnce(url)
+		if err == nil {
+			return nil
+		}
+		if !isDialError(err) || !timeNow().Before(deadline) {
+			return err
+		}
+		time.Sleep(fetchRetryInterval)
+	}
+}
+
+// fetchOnce performs one GET and prints the body on a 2xx answer.
+func fetchOnce(url string) error {
 	client := &http.Client{Timeout: requestTimeout}
 	resp, err := client.Get(url)
 	if err != nil {
@@ -158,6 +181,22 @@ func runFetchMode(url string) error {
 	return nil
 }
 
+// isDialError reports whether the failure happened while establishing
+// the connection — the request was never sent, so a retry cannot
+// repeat a delivered one.
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
 // maxFetchBody bounds what the fetch mode reads: the response it
 // asserts on is one short line.
 const maxFetchBody = 64 * 1024
+
+// fetchRetryWindow bounds how long the fetch mode retries connections
+// the cluster has not finished programming. A var, not a const, so the
+// tests can shorten it (the timeNow seam's pattern).
+var fetchRetryWindow = 30 * time.Second
+
+// fetchRetryInterval spaces the fetch mode's connection retries.
+const fetchRetryInterval = 250 * time.Millisecond

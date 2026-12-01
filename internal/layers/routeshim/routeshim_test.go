@@ -44,6 +44,10 @@ type fakeAPIServer struct {
 	// wrongFetchBody makes the simulated fetch pod return a body that
 	// is not the served response.
 	wrongFetchBody bool
+	// failFetchPods makes the simulated fetch pod Fail with a
+	// terminated container — a real fetch exit, for the fast-fail
+	// regression.
+	failFetchPods bool
 	// simulateGC removes Services owned by a Route when the Route is
 	// deleted.
 	simulateGC bool
@@ -209,13 +213,22 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			}, "status", "conditions")
 		case strings.Contains(key, "/pods/"):
 			// The kubelet's answer: the serving pod Runs, the fetch
-			// pod Succeeds — the phase the probe waits on.
+			// pod Succeeds — the phase the probe waits on — or, when
+			// the regression asks for it, Fails with a terminated
+			// container the way a real nonzero fetch exit does.
 			phase := "Running"
 			if containerArgs, _, _ := unstructured.NestedSlice(synthesized.Object, "spec", "containers"); len(containerArgs) > 0 {
 				if c, ok := containerArgs[0].(map[string]any); ok {
 					if args, ok := c["args"].([]any); ok && len(args) > 0 {
 						if s, ok := args[0].(string); ok && s == "fetch" {
 							phase = "Succeeded"
+							if a.failFetchPods {
+								phase = "Failed"
+								_ = unstructured.SetNestedSlice(synthesized.Object, []any{map[string]any{
+									"name":  "fetch",
+									"state": map[string]any{"terminated": map[string]any{"exitCode": int64(1), "reason": "Error"}},
+								}}, "status", "containerStatuses")
+							}
 						}
 					}
 				}
@@ -560,6 +573,32 @@ func TestConvergeFailsOnAWrongBody(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "the exposure path carried something other") {
 		t.Errorf("error = %v, want the wrong-body failure named", err)
+	}
+}
+
+// A Failed fetch pod is terminal — the probe's pods never restart —
+// so the probe fails in seconds naming the fetch's exit, not at the
+// end of a budget spent polling a verdict that can no longer change.
+func TestConvergeFailsFastOnAFailedFetch(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.failFetchPods = true
+	started := time.Now()
+	err := convergeLayer(t, api, defaultTestSettings(), 20*time.Second)
+	if err == nil {
+		t.Fatal("converge passed although the fetch pod failed")
+	}
+	if !strings.Contains(err.Error(), "the fetch exited nonzero (fetch: exit 1)") {
+		t.Errorf("error = %v, want the fetch's nonzero exit named", err)
+	}
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Errorf("the failed fetch surfaced after %s, want seconds — a Failed pod is terminal and the wait stops on it", elapsed)
+	}
+	// The failed probe still cleaned up after itself.
+	if n := api.countKind("Pod"); n != 0 {
+		t.Errorf("%d pods remain after the failed probe's cleanup", n)
+	}
+	if n := api.countKind("Route"); n != 0 {
+		t.Errorf("%d Routes remain after the failed probe's cleanup", n)
 	}
 }
 

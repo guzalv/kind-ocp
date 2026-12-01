@@ -1511,7 +1511,10 @@ Decisions beyond the sources:
     OpenShift remains necessary" lines (root and Strimzi — their
     Route-API-absent claims were reworded to the CRD-applied/no-router
     truth when increment 2 landed; this increment reworks them for
-    the shim's NodePort reachability); docs/maintenance.md
+    the shim's NodePort reachability, and adds the
+    reencrypt-admitted-as-passthrough gap §11 records — no
+    router-side termination, the client sees the backend's own
+    certificate); docs/maintenance.md
     bump procedures; §5.2's create-cost budget re-measured with the
     new layers; the roadmap checkbox once every increment above has
     landed.
@@ -3500,3 +3503,50 @@ Per-increment sections land below as the increments land.
   → `UnsupportedTermination`, selectorless backend →
   `UnsupportedBackend`) leaving no owned Service, and the GC
   removing the owned Service with the deleted Route.
+- Acceptance round 2026-12-01 (the probe-reliability fix): the
+  round's only blocking finding was the probe's own client. The
+  fetch was one non-retried GET in a Never-restart pod through a
+  freshly programmed NodePort, and a fresh NodePort can refuse the
+  first connections for seconds — the kube-proxy/endpoints
+  programming window. Observed live: the instrumented first fetch
+  through a freshly admitted Route's NodePort was refused in 2 of 2
+  runs (`connect: connection refused`), and the layer's Verify
+  probe failed on 2 of 3 runs in the no-domain profile, each failure
+  landing right after Apply's probe had released its nodePort (port
+  reuse the likely window) — create and verify intermittently
+  failing healthy clusters. `waitForPodSucceeded` compounded it:
+  it kept polling a permanently Failed pod until the whole budget
+  burned, so each flake also cost the full two minutes. The fix, at
+  the controller side so the layer's probe and the integration
+  suite's fetches are covered together: the fetch mode retries a
+  connection that was never established (a dial-phase failure — a
+  retry cannot repeat a delivered request) within a bounded 30 s
+  window, 250 ms apart, while an HTTP answer is a verdict and is
+  never retried; the content-hashed tag rolled the image
+  automatically. `waitForPodSucceeded` now stops on the terminal
+  Failed phase and names the fetch's exit in seconds. Hermetic
+  regressions, each proven to bite by mutation: the refused-then-
+  serving fetch (with the retry compiled out it fails exactly as
+  observed), the non-retried HTTP answer (exactly one request), the
+  bounded give-up, and the fast-failing probe against the fake
+  apiserver (with the stop-on-Failed reverted, the failure burns the
+  whole budget). The round's throwaway no-domain repro was promoted
+  into the suite as `TestRouteShimWithoutPlatformObjects`: the
+  custom profile [openshift-api-crds, route-shim] creates and
+  verifies (Verify's probe running at the flake's own timing, right
+  after Apply's probe released its nodePort), the hostless Route is
+  refused live with the reason and the message naming the
+  IngressController default and no owned Service left, the
+  explicit-host Route is admitted and its response fetched through
+  the fresh NodePort at the probe's own timing, and the GC collects
+  the owned Service with the deleted Route. One reading note for
+  anyone asserting on the refusal status: unstructured's
+  NestedString cannot index a slice with string keys in this
+  apimachinery — read the conditions through the marshaled status
+  JSON, or the message reports missing what is present. Re-verified
+  live (Docker Desktop 28.1.1): the hermetic suite and lint clean,
+  `TestCreateWithRouteShimLayer` PASS (68.1 s, the rebuilt image),
+  `TestRouteShimWithoutPlatformObjects` PASS twice (60.1 s, 60.2 s —
+  the flake's timing passing repeatedly), and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (148.3 s) with
+  all seven layers on both clusters.
