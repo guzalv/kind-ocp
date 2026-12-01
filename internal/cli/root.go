@@ -76,6 +76,7 @@ flag is parsed, on every command.`,
 		newListCmd(vals, build),
 		newKubeconfigCmd(vals, build),
 		newVerifyCmd(vals, build),
+		newVersionCmd(),
 	)
 	return root
 }

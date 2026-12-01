@@ -1394,6 +1394,81 @@ Decisions beyond the sources:
   cross toolchain). This item unblocks the curl install line in the
   README rework below.
 
+  Increment checklist (one gated increment per pass; this roadmap item
+  is checked off only when every increment below has landed). Design
+  record: §11.
+
+  - [x] 1. **Version reporting and the local build-and-smoke gate.**
+    A `version` command prints one line — `kind-ocp <version>
+    <GOOS>/<GOARCH>` — resolving no config and building no client, so
+    it answers wherever the binary runs; it is the smokes' platform
+    identity assertion (curl-installed consumers carry no `go version
+    -m`). Release builds stamp the tag at link time into
+    `internal/version` (`-ldflags -X`); unstamped builds fall back to
+    the module version the Go build info carries (the `go install
+    github.com/guzalv/kind-ocp/cmd/kind-ocp@<tag>` path the consumer
+    actions install through; a checkout build reports its
+    pseudo-version or `(devel)`); unit-tested. `make release` builds
+    `dist/kind-ocp-{linux,darwin}-{amd64,arm64}` plus
+    `dist/SHA256SUMS` as file targets: a runner that can only build
+    its own platform builds its pair through
+    `release-linux`/`release-darwin`, and a job holding pre-built
+    artifacts regenerates the checksums without building anything
+    (the dependency is on the files, never a build recipe). Linux
+    builds with `CGO_ENABLED=0` (the linux ACL path is pure Go; the
+    artifacts come out static ELF), darwin with `CGO_ENABLED=1` (the
+    state tree's extended-ACL checks fail closed without cgo, so
+    darwin needs the macOS toolchain; either darwin arch builds on
+    one darwin host through the universal SDK).
+    `tools/release/local-gate.sh` builds through the make target with
+    a gate stamp, asserts each artifact's `file(1)` format (the linux
+    pair's "statically linked" is the no-cgo proof), checks
+    `SHA256SUMS` is exactly four `<64 hex>  <name>` lines and
+    verifies it, then smokes every artifact on its platform: the
+    linux binaries in `alpine:3.20` containers of their own
+    architecture with no Docker socket mounted (the run must refuse
+    with "kind-ocp requires Docker"), the darwin binaries natively
+    (arm64 directly, amd64 under `arch -x86_64`) through a read-only
+    `kubeconfig` lookup against a gate-unique prefix and a fresh
+    state root, which must end in "no state record and no live
+    cluster" — the state walk passing the macOS extended-ACL checks
+    is the cgo proof. A negative control closes the loop: a
+    deliberately `CGO_ENABLED=0` darwin build must fail the same
+    smoke with the cgo refusal, so the positive smokes' silence is
+    evidence, not vacuity. No positive smoke output may contain the
+    refusal; no containers or state may be left behind; the daemon's
+    other clusters (the default prefix) are never referenced.
+  - [ ] 2. **Staged release workflow and its contract test.** The
+    tag-push workflow, staged at `tools/release/workflow.yaml`
+    (`.github/` is protected for workflow sessions; the check-pins
+    precedent): trigger on `push` of `v*` tags; linux artifacts built
+    and container-smoked on an ubuntu runner, darwin artifacts built
+    and natively smoked on a macOS runner (cgo needs the macOS
+    toolchain); each build job runs the same make targets the local
+    gate runs; a release job — the only job granted `contents: write`,
+    over a workflow-level `contents: read` — assembles the five
+    files, regenerates `SHA256SUMS` over the downloaded set, and
+    creates or updates a DRAFT release, never publishing it.
+    SHA-pinned actions with version comments,
+    `persist-credentials: false`, an explicit timeout, no secrets,
+    and no reference to the file's own location so the authorized
+    move is a pure `git mv`. A no-network Go contract test holds
+    these invariants against the real file at either known path
+    (staged or operative), with a mutation table that breaks each
+    one and requires the check to refuse it;
+    `tools/release/MOVE.md` records the authorized-session steps:
+    the `git mv` into `.github/workflows/`, the tag push, the remote
+    draft validation (checksum verify plus per-artifact smoke), and
+    the publish.
+  - [ ] 3. **Docs and design record.** A minimal README "Release
+    binaries" note — the artifact names and the checksum-verify
+    commands on both linux and macOS (the README rework below carries
+    the install one-liner this unblocks); the release procedure in
+    docs/maintenance.md (tag → workflow → validate the draft →
+    publish); the design record in §11 with the darwin-cgo decision
+    and its evidence; and this roadmap item's checkbox once every
+    increment above has landed.
+
 - [ ] **OpenShift deployment-mode enablement.** Queued behind the
   release-binaries item above. Today the substrate's OpenShift-ness
   serves monitored workloads only: a consumer that *deploys* in
