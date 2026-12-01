@@ -1,8 +1,8 @@
 #!/bin/sh
-# kind-ocp installer: downloads the newest published release (or a
-# pinned --version) for this platform, verifies it against the
-# release's SHA256SUMS, and installs it to a bin directory. POSIX sh;
-# runs piped to sh or bash on macOS and Linux.
+# kind-ocp installer: resolves the newest published release (or a
+# pinned --version) for this platform, downloads that release's binary
+# and SHA256SUMS, verifies the checksum, and installs it to a bin
+# directory. POSIX sh; runs piped to sh or bash on macOS and Linux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
 #
@@ -55,7 +55,16 @@ base=${KIND_OCP_INSTALL_BASE:-https://github.com/guzalv/kind-ocp/releases}
 if [ -n "$version" ]; then
     base=$base/download/$version
 else
-    base=$base/latest/download
+    # Resolve the newest published release's tag once, through the same
+    # releases/latest/download redirect GitHub serves for "latest", so
+    # the binary and its SHA256SUMS come from one release even if a new
+    # release is published mid-install.
+    redirect=$(curl -fsS -o /dev/null -w '%{redirect_url}' "$base/latest/download/SHA256SUMS") ||
+        fail "resolving the newest release failed"
+    case "$redirect" in
+        "$base"/download/*/SHA256SUMS) base=${redirect%/SHA256SUMS} ;;
+        *) fail "cannot find the newest release tag in: $redirect" ;;
+    esac
 fi
 
 name=kind-ocp-$os-$arch
@@ -78,9 +87,18 @@ fi
 [ "$actual" = "$expected" ] || fail "checksum mismatch for $name (expected $expected, got $actual)"
 
 [ -n "$bin_dir" ] || bin_dir=${HOME:?HOME is not set}/.local/bin
-mkdir -p "$bin_dir" || fail "cannot create $bin_dir"
+# Missing install directories are created non-group-writable: ~/.local
+# is an ancestor of kind-ocp's default state root, and kind-ocp refuses
+# a group-writable ancestor (the tree holds cluster-admin kubeconfigs).
+# Directories that already exist are never touched.
+(umask 022 && mkdir -p "$bin_dir") || fail "cannot create $bin_dir"
+if [ -d "$bin_dir/kind-ocp" ]; then
+    fail "$bin_dir/kind-ocp is a directory - remove it or choose another --bin-dir"
+fi
 mv -f "$tmp/$name" "$bin_dir/kind-ocp"
-chmod +x "$bin_dir/kind-ocp"
+# Exact mode: the download carries the caller's umask, and chmod +x
+# under umask 002 would leave a group-writable binary.
+chmod 0755 "$bin_dir/kind-ocp"
 
 echo "kind-ocp installed to $bin_dir/kind-ocp"
 case ":$PATH:" in

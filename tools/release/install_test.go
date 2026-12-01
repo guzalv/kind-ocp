@@ -19,15 +19,18 @@ import (
 // quickstart pipes to bash. The contract it must hold is the
 // README-rework roadmap item's: platform detection over the four
 // published artifacts, newest-release resolution through the
-// releases/latest/download redirect (no API token, no gh), checksum
-// verification against the same release's SHA256SUMS before anything
-// is installed, a bin directory defaulting to ~/.local/bin (created
-// if missing) with a PATH hint when it is not on PATH, --version and
-// --bin-dir overrides, refusal — never guessing — on unknown
-// platforms, and no privilege escalation anywhere. The tests run the
-// real script under sh against a fixture release tree served from
-// localhost; the only knob they need is KIND_OCP_INSTALL_BASE, the
-// script's documented test hook.
+// releases/latest/download redirect — once, so the binary and its
+// manifest come from one release even across a mid-install rollover
+// (no API token, no gh), checksum verification against that release's
+// SHA256SUMS before anything is installed, a bin directory defaulting
+// to ~/.local/bin (created if missing, never group-writable: it is an
+// ancestor of kind-ocp's state root, whose safety checks refuse
+// group-writable ancestors) with a PATH hint when it is not on PATH,
+// --version and --bin-dir overrides, refusal — never guessing — on
+// unknown platforms, and no privilege escalation anywhere. The tests
+// run the real script under sh against a fixture release tree served
+// from localhost; the only knob they need is KIND_OCP_INSTALL_BASE,
+// the script's documented test hook.
 const installScript = "../../install.sh"
 
 // fixtureAssets are the four published artifact names, in the
@@ -51,6 +54,9 @@ type fixtureRelease struct {
 	trees    map[string]map[string][]byte
 	sums     map[string]string
 	latest   string
+	// latestRequests counts requests served under /releases/latest/,
+	// so a test can flip the latest pointer after the first one.
+	latestRequests int
 }
 
 func newFixtureRelease() *fixtureRelease {
@@ -120,47 +126,45 @@ type installResult struct {
 }
 
 // installRun is one run of the real install.sh: the platform uname
-// reports (both empty: the machine's real uname), directories
-// prepended to PATH (before the uname shim, if any), and the script's
-// arguments.
+// reports (a shim always shadows the real uname), the script's
+// arguments, one directory prepended to PATH (empty: none), and the
+// umask the run inherits (empty: the test process's own).
 type installRun struct {
 	unameS, unameM string
-	extraPath      []string
 	args           []string
+	pathPrepend    string
+	umask          string
 }
 
 func (r installRun) run(t *testing.T, base string) installResult {
 	t.Helper()
 	home := t.TempDir()
-	path := os.Getenv("PATH")
-	if r.unameS != "" || r.unameM != "" {
-		s, m := r.unameS, r.unameM
-		if s == "" {
-			s = "Linux"
-		}
-		if m == "" {
-			m = "x86_64"
-		}
-		shimDir := t.TempDir()
-		script := "#!/bin/sh\n" +
-			"if [ \"$1\" = -s ]; then printf '%s\\n' '" + s + "'; exit 0; fi\n" +
-			"if [ \"$1\" = -m ]; then printf '%s\\n' '" + m + "'; exit 0; fi\n" +
-			"exit 1\n"
-		if err := os.WriteFile(filepath.Join(shimDir, "uname"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		path = shimDir + string(os.PathListSeparator) + path
+	shimDir := t.TempDir()
+	shim := "#!/bin/sh\n" +
+		"if [ \"$1\" = -s ]; then printf '%s\\n' '" + r.unameS + "'; exit 0; fi\n" +
+		"if [ \"$1\" = -m ]; then printf '%s\\n' '" + r.unameM + "'; exit 0; fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "uname"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	for _, d := range r.extraPath {
-		path = d + string(os.PathListSeparator) + path
+	path := shimDir + string(os.PathListSeparator) + os.Getenv("PATH")
+	if r.pathPrepend != "" {
+		path = r.pathPrepend + string(os.PathListSeparator) + path
 	}
-	env := mergedEnv(map[string]string{
-		"KIND_OCP_INSTALL_BASE": base,
-		"HOME":                  home,
-		"PATH":                  path,
-	})
-	cmd := exec.Command("sh", append([]string{installScript}, r.args...)...)
-	cmd.Env = env
+	args := append([]string{installScript}, r.args...)
+	if r.umask != "" {
+		// The wrapper shell sets the umask and execs the installer,
+		// which inherits it; the test process's umask is untouched.
+		args = append([]string{"-c", "umask " + r.umask + " && exec sh \"$@\"", "sh"}, args...)
+	}
+	cmd := exec.Command("sh", args...)
+	// os/exec resolves duplicate environment keys last-wins, so these
+	// entries override any ambient value for the same key.
+	cmd.Env = append(cmd.Environ(),
+		"KIND_OCP_INSTALL_BASE="+base,
+		"HOME="+home,
+		"PATH="+path,
+	)
 	var out, errOut strings.Builder
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
@@ -168,28 +172,11 @@ func (r installRun) run(t *testing.T, base string) installResult {
 	return installResult{home: home, stdout: out.String(), stderr: errOut.String(), err: err}
 }
 
-// mergedEnv returns os.Environ with the overrides applied, deduped:
-// an environment carrying two values for one key resolves them
-// libc-side, which the first match wins — a plain append would leave
-// the override losing to the ambient value.
-func mergedEnv(overrides map[string]string) []string {
-	env := make([]string, 0, len(os.Environ())+len(overrides))
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		if _, ok := overrides[k]; !ok {
-			env = append(env, kv)
-		}
-	}
-	for k, v := range overrides {
-		env = append(env, k+"="+v)
-	}
-	return env
-}
-
 // TestInstallScriptPlatformMapping runs the real installer for every
 // uname pair that maps to a published artifact, against a fixture
 // tree whose newest tag is v0.2.0: the mapped artifact is fetched
-// through the latest/download redirect, checksum-verified, and
+// from the resolved tag's download path (the tag resolved once
+// through the latest/download redirect), checksum-verified, and
 // installed executable into --bin-dir, with the PATH hint printed for
 // a bin directory that is not on PATH.
 func TestInstallScriptPlatformMapping(t *testing.T) {
@@ -216,12 +203,17 @@ func TestInstallScriptPlatformMapping(t *testing.T) {
 			if want := f.trees[f.latest][tc.asset]; !bytes.Equal(b, want) {
 				t.Fatalf("the installed bytes are not the %s artifact of %s", tc.asset, f.latest)
 			}
-			if fi, err := os.Stat(installed); err != nil || fi.Mode()&0o111 == 0 {
-				t.Fatalf("the installed binary is not executable (stat error: %v)", err)
+			fi, err := os.Stat(installed)
+			if err != nil {
+				t.Fatalf("stat the installed binary: %v", err)
+			}
+			if got := fi.Mode().Perm(); got != 0o755 {
+				t.Fatalf("the installed binary is %04o, want 0755", got)
 			}
 			for _, want := range []string{
-				"/releases/latest/download/" + tc.asset,
 				"/releases/latest/download/SHA256SUMS",
+				"/releases/download/" + f.latest + "/" + tc.asset,
+				"/releases/download/" + f.latest + "/SHA256SUMS",
 			} {
 				if !containsRequest(f, want) {
 					t.Fatalf("the installer never requested %s; requests: %v", want, f.requests)
@@ -295,7 +287,7 @@ func TestInstallScriptPathHint(t *testing.T) {
 	srv := httptest.NewServer(f.handler())
 	defer srv.Close()
 	binDir := t.TempDir()
-	res := installRun{unameS: "Linux", unameM: "x86_64", extraPath: []string{binDir}, args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
+	res := installRun{unameS: "Linux", unameM: "x86_64", pathPrepend: binDir, args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
 	if res.err != nil {
 		t.Fatalf("install failed: %v\nstderr:\n%s", res.err, res.stderr)
 	}
@@ -355,13 +347,155 @@ func TestInstallScriptStaticContract(t *testing.T) {
 	}
 }
 
-func containsRequest(f *fixtureRelease, path string) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, r := range f.requests {
-		if r == path {
-			return true
+// TestInstallScriptUmaskSafety runs the installer with the default
+// bin directory under umask 002 — the Debian usergroups default, and
+// the environment the released binary's state checks were observed
+// failing in. A fresh install must not leave ~/.local (or bin)
+// group-writable: ~/.local is an ancestor of kind-ocp's default state
+// root, whose safety checks refuse group-writable ancestors, so an
+// installer creating it 0775 bricks the fresh-install path. The
+// installed binary must come out exactly 0755: mv preserves the
+// download's umask-born mode, so chmod +x would leave it 0775.
+func TestInstallScriptUmaskSafety(t *testing.T) {
+	f := newFixtureRelease()
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	res := installRun{unameS: "Linux", unameM: "x86_64", umask: "002"}.run(t, srv.URL+"/releases")
+	if res.err != nil {
+		t.Fatalf("install under umask 002 failed: %v\nstderr:\n%s", res.err, res.stderr)
+	}
+	for _, dir := range []string{
+		filepath.Join(res.home, ".local"),
+		filepath.Join(res.home, ".local", "bin"),
+	} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("the installer did not create %s: %v", dir, err)
+		}
+		if !fi.IsDir() {
+			t.Fatalf("%s is not a directory", dir)
+		}
+		if fi.Mode().Perm()&0o020 != 0 {
+			t.Fatalf("the installer created %s group-writable (%04o); kind-ocp refuses a group-writable ancestor of its state root", dir, fi.Mode().Perm())
 		}
 	}
-	return false
+	installed := filepath.Join(res.home, ".local", "bin", "kind-ocp")
+	fi, err := os.Stat(installed)
+	if err != nil {
+		t.Fatalf("the binary was not installed at %s: %v", installed, err)
+	}
+	if got := fi.Mode().Perm(); got != 0o755 {
+		t.Fatalf("the installed binary is %04o, want 0755", got)
+	}
+}
+
+// TestInstallScriptLeavesExistingDirsAlone pins the other half of the
+// mkdir contract: directories that already exist keep their modes.
+// The installer must not chmod a user's directories — not even a
+// group-writable one, which is the user's to fix (the README's
+// prerequisites say how).
+func TestInstallScriptLeavesExistingDirsAlone(t *testing.T) {
+	f := newFixtureRelease()
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	binDir := t.TempDir()
+	if err := os.Chmod(binDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
+	if res.err != nil {
+		t.Fatalf("install failed: %v\nstderr:\n%s", res.err, res.stderr)
+	}
+	fi, err := os.Stat(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o777 {
+		t.Fatalf("the installer changed the existing bin dir mode to %04o, want 0777 untouched", got)
+	}
+	if fi, err := os.Stat(filepath.Join(binDir, "kind-ocp")); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("the binary was not installed 0755 (stat error: %v)", err)
+	}
+}
+
+// TestInstallScriptRefusesDirectoryTarget pins the install-step
+// refusal for a directory at the destination path: mv would move the
+// artifact inside it and chmod would act on the directory — a false
+// success. The run must refuse instead, with nothing written inside
+// the directory.
+func TestInstallScriptRefusesDirectoryTarget(t *testing.T) {
+	f := newFixtureRelease()
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	binDir := t.TempDir()
+	target := filepath.Join(binDir, "kind-ocp")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
+	if res.err == nil {
+		t.Fatalf("the installer reported success with a directory at the target; stdout:\n%s", res.stdout)
+	}
+	if !strings.Contains(res.stderr, "is a directory") {
+		t.Fatalf("the refusal does not name the directory; stderr:\n%s", res.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(target, "kind-ocp")); err == nil {
+		t.Fatal("the artifact was moved inside the directory target")
+	}
+}
+
+// TestInstallScriptResolvesLatestOnce proves the single-resolution
+// contract against a mid-install release rollover: the fixture flips
+// its latest pointer right after serving the first redirect, so a
+// script that followed latest per asset would fetch the binary and
+// the manifest from two different releases and fail the checksum.
+// The resolved run installs exactly the release the resolution saw,
+// with one request through latest.
+func TestInstallScriptResolvesLatestOnce(t *testing.T) {
+	f := newFixtureRelease()
+	inner := f.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(w, r)
+		if !strings.HasPrefix(r.URL.Path, "/releases/latest/") {
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.latestRequests++
+		if f.latestRequests == 1 {
+			f.latest = "v0.1.0"
+		}
+	}))
+	defer srv.Close()
+	binDir := t.TempDir()
+	res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
+	if res.err != nil {
+		t.Fatalf("install failed across a simulated mid-install release rollover: %v\nstderr:\n%s", res.err, res.stderr)
+	}
+	b, err := os.ReadFile(filepath.Join(binDir, "kind-ocp"))
+	if err != nil {
+		t.Fatalf("reading the installed binary: %v", err)
+	}
+	if want := f.trees["v0.2.0"]["kind-ocp-linux-amd64"]; !bytes.Equal(b, want) {
+		t.Fatal("the install did not serve the release the resolution saw")
+	}
+	if n := countRequests(f, "/releases/latest/"); n != 1 {
+		t.Fatalf("the installer hit the latest redirect %d times, want 1; requests: %v", n, f.requests)
+	}
+}
+
+func containsRequest(f *fixtureRelease, path string) bool {
+	return countRequests(f, path) > 0
+}
+
+func countRequests(f *fixtureRelease, prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, r := range f.requests {
+		if strings.HasPrefix(r, prefix) {
+			n++
+		}
+	}
+	return n
 }

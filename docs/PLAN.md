@@ -3549,8 +3549,9 @@ the four published artifacts, and an unknown platform is refused,
 never guessed. `KIND_OCP_INSTALL_BASE` is the script's single test
 hook (the documented override the contract tests use to serve a
 fixture release tree from localhost); the trust statement beside the
-line — the repository is the trust root for the binaries the script
-fetches anyway — is in the README by the spec's requirement.
+line is in the README by the spec's requirement (reworded by the
+review round below to state the actual boundary — piping executes
+repository-controlled code, and the checksum is transport integrity).
 
 The contract tests live in `tools/release/install_test.go` (the
 release-surface package's precedent of executing the real script,
@@ -3617,3 +3618,69 @@ gone), so nothing else blocks the line.
   asks for it, but point 2's "not the project's framing" has no
   meaning if the binary argues otherwise; no test pinned the old
   text.
+
+### The review round on install.sh and the quickstart (increment 2)
+
+Four review findings, all fixed in `install.sh`,
+`tools/release/install_test.go`, and the README:
+
+- **umask 002 broke fresh installs.** `mkdir -p` under the caller's
+  umask left a fresh `~/.local` 0775, and the released binary refuses
+  a group-writable ancestor of its state root — so the installer
+  bricked the very first `kind-ocp` command. Missing install
+  directories are now created under `umask 022` (0755, what a normal
+  umask would produce; the binary's own bootstrap creates `~/.local`
+  0700 — both pass the non-group-writable ancestor check), existing
+  directories are never chmodded, and the installed binary gets
+  `chmod 0755` — an exact mode, because `mv` preserves the download's
+  umask-born 0664 and `chmod +x` would leave it 0775 under umask 002
+  (a one-line extension of the same finding: the review scoped
+  directories, and the binary carried the identical group-write
+  leakage). `TestInstallScriptUmaskSafety` runs the real script under
+  umask 002 with the default bin dir and pins both halves;
+  `TestInstallScriptLeavesExistingDirsAlone` pins the no-chmod half
+  (an existing 0777 bin dir stays 0777). Both proven to bite: a plain
+  `mkdir -p` and a `chmod +x` each fail exactly one of them.
+- **The quickstart did not run from a stock PATH.** The installer's
+  PATH hint cannot update its caller's shell, so the bare `kind-ocp`
+  after the pipe failed with "command not found" whenever
+  `~/.local/bin` was off PATH. The quickstart block now exports
+  `PATH="$HOME/.local/bin:$PATH"` between the install line and
+  `create` — the same export the installer prints as its hint. The
+  recipes paragraph moved from between the benefit statement and the
+  quickstart to after it, restoring PLAN §7 point 3's "nothing between
+  the statement and the install/create flow". Retested live end to
+  end: fresh HOME, umask 002, PATH without `~/.local/bin` — install,
+  export, `list`, `create`, both kubectl commands, `verify`, `list`,
+  `delete` (see the session evidence).
+- **A directory at the target reported false success.** With
+  `<bin-dir>/kind-ocp/` already a directory, `mv` moved the artifact
+  inside it and `chmod` acted on the directory. The script now refuses
+  a directory at the target path before moving;
+  `TestInstallScriptRefusesDirectoryTarget` pins nonzero exit and no
+  nested artifact (proven to bite by deleting the check).
+- **`latest` was followed per asset.** A release published between the
+  two fetches produced a binary from one release and a manifest from
+  another — a safe checksum refusal, but an avoidable one. The script
+  now resolves the newest release's tag once (a `curl -w
+  %{redirect_url}` probe of the `releases/latest/download/SHA256SUMS`
+  redirect, verified live against the published v0.2.0 release) and
+  fetches both files from that tag's download path;
+  `TestInstallScriptResolvesLatestOnce` flips the fixture's latest
+  pointer after the first redirect and requires the install to still
+  serve the resolved release with exactly one request through
+  `latest` (the mutation back to per-asset following fails it with the
+  predicted cross-release checksum mismatch). The README's trust
+  paragraph was also rewritten to the actual boundary: piping the
+  script executes repository-controlled code that chooses what to
+  download and which manifest to verify against, so the checksum is
+  transport integrity — not a bound on the repository; and the text
+  now says `bash` (what the quickstart pipes to) instead of `sh`.
+
+The test helper was simplified as the review's blocking item asked:
+`mergedEnv` is gone — overrides append to `cmd.Environ()`, which
+`os/exec` resolves last-wins for duplicate keys — and with it the
+unused real-uname mode, its fallback values, and the plural
+extra-path API (a single `pathPrepend` serves the one PATH-hint
+case). The umask hook is one `sh -c 'umask N && exec sh "$@"'` wrapper
+that leaves the test process's umask untouched.

@@ -10,19 +10,11 @@ fast, disposable place to run against the OpenShift API surface. It
 exists because multi-cluster OpenShift e2e work has nowhere cheap to
 run.
 
-The repo creates clusters; it deploys nothing. What deploys on them is
-the consumer's business. The repo's own recipes prove the substrate on
-exactly these clusters: [Strimzi](examples/strimzi) (Kafka operators
-with cross-cluster replication), [StackRox](examples/stackrox)
-(Central on one cluster, Sensors on the others), and the [Compliance
-Operator fitness proof](#the-compliance-operator-proof) (a real
-operator driving real compliance scans). They run outside the create
-path by design — examples and proofs, not product functionality.
-
 ## Quickstart
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"   # default install dir; the installer prints this hint when it is off PATH
 kind-ocp create                    # 2 clusters: kind-ocp-1, kind-ocp-2, profile full
 kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get nodes
 ```
@@ -50,25 +42,38 @@ kind-ocp list                      # name, context, state, layers per cluster
 kind-ocp delete                    # removes the clusters and all state
 ```
 
+The repo creates clusters; it deploys nothing. What deploys on them is
+the consumer's business. The repo's own recipes prove the substrate on
+exactly these clusters: [Strimzi](examples/strimzi) (Kafka operators
+with cross-cluster replication), [StackRox](examples/stackrox)
+(Central on one cluster, Sensors on the others), and the [Compliance
+Operator fitness proof](#the-compliance-operator-proof) (a real
+operator driving real compliance scans). They run outside the create
+path by design — examples and proofs, not product functionality.
+
 The install line pipes a script from this repository's `main` branch
-into `sh`. The script detects the platform, downloads the newest
-published release's binary and `SHA256SUMS` from the same release, and
-installs only after the checksum verifies (to `~/.local/bin` by
-default, created if missing, with a PATH hint when it is not on PATH;
-it never uses sudo and refuses unknown platforms). `--version <tag>`
-pins a release and `--bin-dir <dir>` overrides the destination, so CI
-can pin both:
+into `bash` (it is plain POSIX sh, so `sh` works too). The script
+detects the platform, resolves the newest published release once
+through GitHub's `releases/latest` redirect, downloads that release's
+binary and `SHA256SUMS`, and installs only after the checksum verifies
+(to `~/.local/bin` by default, created non-group-writable if missing,
+with the PATH hint above when it is not on PATH; it never uses sudo
+and refuses unknown platforms). `--version <tag>` pins a release and
+`--bin-dir <dir>` overrides the destination, so CI can pin both:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | sh -s -- --version v0.2.0
 ```
 
-Serving the script from `main` makes it mutable. That is accepted
-deliberately: the repository is the trust root for the binaries the
-script fetches anyway — a script the repository can change can only
-serve what the repository serves — and the checksum pins each download
-to the release's own manifest. Manual download and verification, and
-the release binaries' platform details, are in
+Piping the script executes repository-controlled code — whatever
+`main` serves at that moment — and that code chooses both what to
+download and which manifest to verify against. The checksum is
+transport integrity, not a bound on the repository: it guarantees the
+installed file is byte-identical to the one its release's `SHA256SUMS`
+names, so a corrupted or mixed-release download never installs. The
+trust decision is the same one behind any pipe-to-shell install from a
+repository you rely on. Manual download and verification, and the
+release binaries' platform details, are in
 [Release binaries](#release-binaries).
 
 Or use it as a library — the CLI is a thin skin over the same façade:
@@ -104,8 +109,9 @@ records, _ := client.Create(ctx)   // create-or-reuse, layers applied
   such systems leaves `~/.local` 0775, and kind-ocp refuses a
   group-writable ancestor of its state root — the default is
   `${XDG_STATE_HOME:-~/.local/state}/kind-ocp`, and the tree holds
-  cluster-admin kubeconfigs. A fresh machine is fine (kind-ocp creates
-  a missing `~/.local` 0700). When create fails with "is
+  cluster-admin kubeconfigs. A fresh machine is fine — kind-ocp
+  creates a missing `~/.local` 0700 and `install.sh` creates it 0755;
+  neither leaves it group-writable. When create fails with "is
   group-writable", either tighten the directory the error names
   (`chmod g-w ~/.local`) or point the state root at a private location
   (`--state-root`, or `XDG_STATE_HOME`) — the error carries both
