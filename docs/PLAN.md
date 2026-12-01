@@ -3767,9 +3767,8 @@ plus a docs-precision nit the round's verification had flagged:
   Mach-O at mode 0700. The fix is structural: the staging directory
   is created inside the chosen bin directory
   (`mktemp -d "$bin_dir/.kind-ocp-install.XXXXXX"`), after the bin
-  directory exists and the directory-target refusal has run, so the
-  download, the checksum, and the second round's chmod-before-move
-  all happen there and the final `mv` is a same-filesystem rename —
+  directory exists, so the download, the checksum, and the second
+  round's chmod-before-move all happen there and the final `mv` is a same-filesystem rename —
   atomic, all-or-nothing. The EXIT trap is reused unchanged; no flags
   or fallback copy were added (the review's scope). One ordering
   consequence: the bin directory is now created before the download
@@ -3803,3 +3802,50 @@ plus a docs-precision nit the round's verification had flagged:
   Darwin mutation, while the hermetic test (Linux/x86_64 uname shim)
   nests `kind-ocp-linux-amd64`. The bullet now distinguishes the two,
   as the round's verification asked.
+
+### The fourth review round on install.sh (increment 2)
+
+One P1, fixed in `install.sh` and `tools/release/install_test.go`:
+
+- **A directory appearing mid-download reported false success.** The
+  same-filesystem fix moved the bin directory's creation — and with it
+  the directory-target guard — in front of the downloads, because the
+  staging directory lives inside the bin directory. A directory that
+  appeared at `<bin-dir>/kind-ocp` while the assets downloaded was
+  then never seen: `mv` moved the artifact inside it and the installer
+  exited 0. The review reproduced it with a checksum-valid localhost
+  fixture that created an empty target directory when the artifact GET
+  arrived: 4594913 exited 0 and left `kind-ocp-darwin-arm64` nested
+  inside the directory, while 4d8b5ff — whose guard ran after the
+  downloads, since its staging lived in the system temp directory and
+  the bin directory was only created at install time — exited 1 with
+  the directory left empty. The fix is the review's exact scope: the
+  guard moves to immediately before the final `mv` (after the
+  chmod-in-staging), keeping the same-filesystem staging and adding no
+  second guard, flags, or locking; the mkdir and the staging creation
+  stay where they are, so the download-to-publication sequence is now
+  mkdir → staging → download → checksum → chmod → guard → `mv`.
+  `TestInstallScriptRefusesDirectoryTarget` now covers both scenarios
+  as subtests: the directory already present before the run, and the
+  directory created by the fixture as the artifact GET arrives — a
+  checksum-valid download that must still be refused. Both assert a
+  nonzero exit naming the directory and an empty target. The subtest
+  bites in both directions: the 4594913 script (guard before the
+  downloads) fails "appears during download" with a reported success;
+  deleting the guard entirely fails both. Reproduced live the same
+  way, against the real v0.2.0 darwin-arm64 artifact and its real
+  SHA256SUMS served from a localhost fixture that creates the target
+  directory as the artifact GET arrives: the 4594913 script exited 0
+  and left the 70,250,498-byte `kind-ocp-darwin-arm64` nested inside
+  the directory; the fixed script exited 1 naming the directory, left
+  it empty, and left the bin directory holding only `kind-ocp` (the
+  trap removed the staging directory). The fixed script's happy path
+  was re-verified live in the same setup with the directory creation
+  disabled: clean install, 0755, exit 0.
+- **Test comments shortened to invariants (P2).** The two staging-test
+  comments now state their contracts without the review-round
+  narration (the Ubuntu ENOSPC reproduction, the mid-transfer curl
+  error shape); that history lives here, in the third-round bullet
+  above. The third-round bullet's sequence clause was also corrected
+  when the guard moved — staging no longer follows the
+  directory-target refusal.

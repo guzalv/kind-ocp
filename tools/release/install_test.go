@@ -424,18 +424,11 @@ func TestInstallScriptUmaskSafety(t *testing.T) {
 	}
 }
 
-// TestInstallScriptStagesInsideBinDir pins the staging contract from
-// the third review round: the private staging directory is created
-// inside the chosen bin directory, so the final mv is a
-// same-filesystem rename — atomic, all-or-nothing. Staging under the
-// system temp directory instead would put the mv across filesystems
-// whenever they differ (the review's Ubuntu reproduction: mv falls
-// back to a copy, the copy hits ENOSPC, and the existing binary has
-// already been replaced by a partial file when mv reports the error).
-// An mv shim records the source operand it is asked to move — that
-// path must live inside the bin directory — and the staging directory
-// must be gone once the run ends: the EXIT trap removes it, leaving
-// the bin directory holding only the installed binary.
+// TestInstallScriptStagesInsideBinDir pins the staging location: the
+// private staging directory is created inside the chosen bin
+// directory, so the final mv is a same-filesystem rename — atomic,
+// all-or-nothing — and the run leaves the bin directory holding only
+// the installed binary.
 func TestInstallScriptStagesInsideBinDir(t *testing.T) {
 	f := newFixtureRelease()
 	srv := httptest.NewServer(f.handler())
@@ -479,15 +472,12 @@ func TestInstallScriptStagesInsideBinDir(t *testing.T) {
 	}
 }
 
-// TestInstallScriptFailedStagingWritePreservesExisting pins the other
-// half of the staging contract: a write into staging that fails
-// partway — the review reproduced it as ENOSPC filling the staging
-// filesystem mid-download — must leave an already-installed binary at
-// the public path untouched, in content and mode, and leave no
-// staging residue. A curl shim writes a truncated artifact into
-// staging and exits the way curl does on a mid-transfer error; every
-// other invocation (the latest probe) runs the real curl. The
-// installer must refuse, never publish.
+// TestInstallScriptFailedStagingWritePreservesExisting pins the
+// failure half of the staging contract: a download that fails partway
+// (a curl shim writes a truncated artifact into staging and exits the
+// way curl does on a mid-transfer error) must leave an
+// already-installed binary untouched in content and mode, and leave
+// no staging residue.
 func TestInstallScriptFailedStagingWritePreservesExisting(t *testing.T) {
 	f := newFixtureRelease()
 	srv := httptest.NewServer(f.handler())
@@ -578,33 +568,59 @@ func TestInstallScriptLeavesExistingDirsAlone(t *testing.T) {
 
 // TestInstallScriptRefusesDirectoryTarget pins the install-step
 // refusal for a directory at the destination path: mv would move the
-// artifact inside it and chmod would act on the directory — a false
-// success. The run must refuse instead, with the directory left
-// empty; mv preserves the artifact's platform basename
-// (kind-ocp-<os>-<arch>), so emptiness is asserted, not any one name.
+// artifact inside it and report success. The refusal must hold both
+// when the directory is there before the run and when it appears
+// while the artifact downloads. Either way the run exits nonzero
+// naming the directory and leaves it empty — mv preserves the
+// artifact's platform basename (kind-ocp-<os>-<arch>), so emptiness
+// is asserted, not any one name.
 func TestInstallScriptRefusesDirectoryTarget(t *testing.T) {
-	f := newFixtureRelease()
-	srv := httptest.NewServer(f.handler())
-	defer srv.Close()
-	binDir := t.TempDir()
-	target := filepath.Join(binDir, "kind-ocp")
-	if err := os.Mkdir(target, 0o755); err != nil {
-		t.Fatal(err)
+	assertRefused := func(t *testing.T, res installResult, target string) {
+		t.Helper()
+		if res.err == nil {
+			t.Fatalf("the installer reported success with a directory at the target; stdout:\n%s", res.stdout)
+		}
+		if !strings.Contains(res.stderr, "is a directory") {
+			t.Fatalf("the refusal does not name the directory; stderr:\n%s", res.stderr)
+		}
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			t.Fatalf("reading the directory target: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("the refusal left %d entries inside the directory target", len(entries))
+		}
 	}
-	res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
-	if res.err == nil {
-		t.Fatalf("the installer reported success with a directory at the target; stdout:\n%s", res.stdout)
-	}
-	if !strings.Contains(res.stderr, "is a directory") {
-		t.Fatalf("the refusal does not name the directory; stderr:\n%s", res.stderr)
-	}
-	entries, err := os.ReadDir(target)
-	if err != nil {
-		t.Fatalf("reading the directory target: %v", err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("the refusal left %d entries inside the directory target", len(entries))
-	}
+	t.Run("already present", func(t *testing.T) {
+		f := newFixtureRelease()
+		srv := httptest.NewServer(f.handler())
+		defer srv.Close()
+		binDir := t.TempDir()
+		target := filepath.Join(binDir, "kind-ocp")
+		if err := os.Mkdir(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
+		assertRefused(t, res, target)
+	})
+	t.Run("appears during download", func(t *testing.T) {
+		f := newFixtureRelease()
+		binDir := t.TempDir()
+		target := filepath.Join(binDir, "kind-ocp")
+		// The fixture creates the target directory as the artifact
+		// GET arrives — after any guard that ran before the
+		// downloads — and serves the checksum-valid artifact anyway.
+		inner := f.handler()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/releases/download/"+f.latest+"/kind-ocp-linux-amd64" {
+				_ = os.Mkdir(target, 0o755)
+			}
+			inner.ServeHTTP(w, r)
+		}))
+		defer srv.Close()
+		res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}}.run(t, srv.URL+"/releases")
+		assertRefused(t, res, target)
+	})
 }
 
 // TestInstallScriptResolvesLatestOnce proves the single-resolution

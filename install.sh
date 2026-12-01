@@ -77,9 +77,6 @@ name=kind-ocp-$os-$arch
 # a group-writable ancestor (the tree holds cluster-admin kubeconfigs).
 # Directories that already exist are never touched.
 (umask 022 && mkdir -p "$bin_dir") || fail "cannot create $bin_dir"
-if [ -d "$bin_dir/kind-ocp" ]; then
-    fail "$bin_dir/kind-ocp is a directory - remove it or choose another --bin-dir"
-fi
 # The staging directory lives inside the bin directory so the final mv
 # is a same-filesystem rename: across filesystems mv must copy, and a
 # copy that fails partway (ENOSPC) has already replaced a working
@@ -108,6 +105,12 @@ fi
 # public path (the download's umask-born mode would be 0664 under
 # umask 002), and a chmod failure leaves any existing binary in place.
 chmod 0755 "$tmp/$name" || fail "cannot set the mode of $name"
+# Checked here, not before the downloads: the target can become a
+# directory while they run, and mv onto a directory nests the artifact
+# inside it and reports success.
+if [ -d "$bin_dir/kind-ocp" ]; then
+    fail "$bin_dir/kind-ocp is a directory - remove it or choose another --bin-dir"
+fi
 mv -f "$tmp/$name" "$bin_dir/kind-ocp"
 
 echo "kind-ocp installed to $bin_dir/kind-ocp"
