@@ -216,7 +216,11 @@ jobs:
             echo "listing the repository's releases failed — refusing to create anything; gh's error is above" >&2
             exit 1
           fi
-          if printf '%s\n' "$tag_names" | grep -Fxq -- "$tag"; then
+          # grep drains the whole listing on purpose — no -q: -q
+          # exits at the first match, a listing larger than the pipe
+          # buffer then SIGPIPEs printf, and pipefail would read the
+          # match as a miss.
+          if printf '%s\n' "$tag_names" | grep -Fx -- "$tag" >/dev/null; then
             echo "a release for $tag already exists — refusing to touch it. If it is a leftover draft from a failed run, delete that draft on the repository's Releases page: open it, confirm it is the one marked Draft, then delete it — a tag can carry both a draft and a published release, and a delete by tag name can hit either. Then re-run; the release procedure is in docs/maintenance.md" >&2
             exit 1
           fi

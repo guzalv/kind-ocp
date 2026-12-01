@@ -27,7 +27,11 @@ const (
 //
 //   - a release that already exists for the tag, published or draft
 //     (a tag can carry both), is refused, and no write command is
-//     ever attempted against it;
+//     ever attempted against it — including when the listing is
+//     larger than the pipe buffer and the tag appears first, the
+//     shape under which a grep -q match SIGPIPEs its own printf
+//     and pipefail reads the match as a miss (the guard's grep has
+//     no -q, so it drains the pipe and its own exit status decides);
 //   - a failed listing of the repository's releases is refused with
 //     its error shown, not read as an empty list (which would paper
 //     over auth or upstream trouble with a create);
@@ -99,6 +103,20 @@ func TestReleaseAttachStep(t *testing.T) {
 			wantFail: true,
 			wantErr:  "already exists",
 			calls:    1, // the listing only — no tag lookup, no create
+		},
+		{
+			// The regression shape: a listing larger than the pipe
+			// buffer with the tag first. grep -q exits at that first
+			// match, printf takes SIGPIPE, and pipefail reads the
+			// match as a miss — the guard would sail past the
+			// refusal and create a duplicate draft. The listing is
+			// ~254KB (20,000 names), far past the 64KB pipe buffer
+			// of the release job's Linux runner.
+			name:     "an exact-tag release first in a listing larger than the pipe buffer is still refused",
+			list:     "huge",
+			wantFail: true,
+			wantErr:  "already exists",
+			calls:    1,
 		},
 		{
 			name:     "a listing failure is refused with its error shown, not read as an empty list",
@@ -312,6 +330,7 @@ case "$1 $2" in
       quoted) printf '%s\n' v9.9.9-rc.1 'v9.9.9"x'; exit 0 ;;
       absent) printf '%s\n' v9.9.9-rc.1 v9.9.91 v0.1.0; exit 0 ;;
       empty)  exit 0 ;;
+      huge)   awk 'BEGIN{printf "v9.9.9\n"; for(i=0;i<20000;i++) printf "tag%07d-x\n", i}'; exit 0 ;;
     esac
     ;;
   "release create")

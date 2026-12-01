@@ -3196,10 +3196,19 @@ access the job's write-scoped token holds (GitHub's REST docs for
 with complete pagination and exit 1 on HTTP error, each verified
 read-only against gh 2.102.1 (213 of a public test repo's 213
 releases listed; a missing resource fails with the error on stderr).
-The script matches the tag exactly (`grep -Fxq`, whole line, fixed
+The script matches the tag exactly (`grep -Fx`, whole line, fixed
 string) and refuses on the match — a near-miss name, a longer name
 ending in the tag, or an empty list is a missing release — while a
-failed listing refuses too, never read as an empty list;
+failed listing refuses too, never read as an empty list. The
+match's grep carries no `-q`, and that is load-bearing: `-q` exits
+at the first match, a listing larger than the pipe buffer (from
+roughly 5,000 releases on) then SIGPIPEs the printf feeding it,
+and `set -o pipefail` reads that 141 as no-match — the refusal
+would invert into a duplicate draft (found by adversarial probing
+of the shipped script in review). Without `-q` grep drains the
+pipe, so the pipeline's status is grep's own; the attach test
+pins the regression with a listing past the buffer and the tag
+first;
 `--verify-tag` refuses a tag missing on the remote. The remaining
 race — two runs for one tag, the second run's listing landing before
 the first run's create — is closed by serialization, not detection:
@@ -3263,7 +3272,9 @@ real attach script against a stub gh, proving the draft discipline
 as behavior: an exact-tag match refused with no write attempted
 (the fixture holds the tag twice — a draft and a published release
 may share one — among near-miss names, and a tag containing a
-double quote is matched literally), a failed listing refused with
+double quote is matched literally; a further fixture lists the tag
+first in a listing larger than the pipe buffer, pinning the
+match-grep's no-`-q` drain), a failed listing refused with
 its error shown, near-miss names and an empty list becoming a
 missing release, the tag resolution holding through both the
 lightweight and the annotated path to exactly one draft create with
