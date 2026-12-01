@@ -63,10 +63,11 @@ const (
 	KafkaVersion = "4.3.2"
 
 	// KafkaImage is the digest the CSV's image map carries for
-	// KafkaVersion — the image the example's proof pods run (the
-	// brokers and MirrorMaker 2 take it through the operator's env
-	// map). Recorded here so the proof pods and the catalog cannot
-	// drift apart, and verified by the regeneration tool against the
+	// KafkaVersion — the image the example's brokers and MirrorMaker 2
+	// run through the operator's env map, and the image whose CLI
+	// tools the readiness gate execs in the broker pods. Recorded
+	// here so the tools the proof runs and the catalog cannot drift
+	// apart, and verified by the regeneration tool against the
 	// committed CSV's map.
 	KafkaImage = "quay.io/strimzi/kafka@sha256:bc23e15a057a5e26e19b10eaa5be4d727b2483a1fe63f9645dcbeca4116d1013"
 )

@@ -8,7 +8,12 @@ example's own pinned community catalog, a source Kafka on cluster 1,
 and on every cluster 2..N a target Kafka plus one MirrorMaker 2
 replicating topics from the source across the clusters' shared kind
 network — Kafka's own multi-cluster shape, on the same cross-cluster
-transport the StackRox example's Sensors use.
+transport the StackRox example's Sensors use. Every run ends with
+the readiness gate: a run-unique topic and a bounded set of
+run-unique synthetic messages produced on cluster 1's source Kafka,
+and a consumer on every target cluster reading exactly that run's
+messages from that cluster's own Kafka — the end-to-end proof that
+replication works, re-proven with fresh messages by every re-run.
 
 The design record is `docs/PLAN.md` §10; the roadmap item and its
 increment checklist are §7.
@@ -28,7 +33,11 @@ The example creates the prefix's clusters itself (full profile, the
 façade's own create-or-reconcile) and installs everything on top. It
 creates no credentials at all. Re-running converges: the applies are
 server-side applies of the same content, and the waits are already
-satisfied.
+satisfied — and the readiness gate runs on every re-run with its own
+new topic and messages, so a converged cluster is re-proven, not
+merely re-observed. The gate's messages are synthetic bytes the run
+itself mints; the listeners are PLAINTEXT (see below), so nothing
+real may ever ride them.
 
 ## Security boundary: PLAINTEXT listeners
 
@@ -48,10 +57,12 @@ publishing only the API-server ports to the host limits what the
 not point this recipe at data you care about, and do not run it
 beside untrusted tenants on the same daemon.
 
-## Cleanup
+## What the run proves, and cleanup
 
-The run prints the exact cleanup command for its prefix and state
-root; the shape is:
+The run prints what it proved — the run-unique topic, the message
+count, and which cluster's Kafka the messages were read back from —
+plus the exact cleanup command for its prefix and state root; the
+shape is:
 
 ```
 kind-ocp delete --config '' --prefix <p> --state-root <r>

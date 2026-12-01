@@ -251,8 +251,8 @@ func TestMirrorMaker2ReplicatesFromTheSource(t *testing.T) {
 	if version, _, _ := unstructured.NestedString(mirror.Object, "spec", "version"); version != strimizipins.KafkaVersion {
 		t.Errorf("MirrorMaker 2's version = %q, want the pins package's %q (the image comes from the CSV's pinned MM2 version map)", version, strimizipins.KafkaVersion)
 	}
-	if bootstrap, _, _ := unstructured.NestedString(mirror.Object, "spec", "target", "bootstrapServers"); bootstrap != targetBootstrapService() {
-		t.Errorf("MirrorMaker 2's target bootstrap = %q, want its own cluster's %q", bootstrap, targetBootstrapService())
+	if bootstrap, _, _ := unstructured.NestedString(mirror.Object, "spec", "target", "bootstrapServers"); bootstrap != TargetBootstrapService() {
+		t.Errorf("MirrorMaker 2's target bootstrap = %q, want its own cluster's %q", bootstrap, TargetBootstrapService())
 	}
 	for key := range map[string]struct{}{
 		"config.storage.replication.factor": {},

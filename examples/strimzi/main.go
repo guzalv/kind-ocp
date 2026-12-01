@@ -24,16 +24,22 @@
 // on cluster 1 and, on every cluster 2..N, a target Kafka plus one
 // MirrorMaker 2 replicating from it over the shared kind network, each
 // with a bounded Ready wait. A reused cluster passes an adoption gate
-// before any workload apply: a live Kafka, MirrorMaker 2, or node pool
-// carrying an image override, an operand stanza, or a pod template the
-// recipe never renders — a field another manager owns, which the apply
-// would keep — is refused with the delete-and-recreate remedy rather
-// than reported as converged, and so is a foreign node pool labeled
-// for the run's Kafka, which the operator would reconcile into it. The
-// run then prints what is running and
-// the cleanup command. The cross-cluster readiness proof — a topic
-// produced on cluster 1, replicated, consumable from cluster 2 — is
-// the recipe's proof layer.
+// before any workload apply — the gate runs per cluster, ahead of that
+// cluster's own apply, not as one transaction across them: a live
+// Kafka, MirrorMaker 2, or node pool carrying an image override, an
+// operand stanza, or a pod template the recipe never renders — a field
+// another manager owns, which the apply would keep — is refused
+// (whoever manages the stanza removes it in place, or the demo starts
+// from a clean disposable cluster) rather than reported as converged,
+// and so is a foreign node pool labeled for the run's Kafka, which
+// the operator would reconcile into it. The run then proves itself —
+// the readiness gate: a run-unique topic and a bounded set of
+// run-unique messages produced on cluster 1's source Kafka, and a
+// consumer on every target cluster reading exactly this run's messages
+// from that cluster's own Kafka within a bounded wait, the end-to-end
+// cross-cluster proof, re-proven with fresh messages by every re-run —
+// and prints what it proved and
+// the exact cleanup command.
 //
 // Beyond Docker it needs network access to the image registries the
 // pins name. The example creates no credentials at all — the transport
@@ -55,6 +61,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
+	"github.com/guzalv/kind-ocp/examples/strimzi/proof"
 	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
 	"github.com/guzalv/kind-ocp/internal/shell"
 	"github.com/guzalv/kind-ocp/kindocp"
@@ -166,14 +173,33 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		}
 	}
 
-	printSummary(cfg, records, kubeconfigs, source, targets)
+	// The readiness gate — the end-to-end cross-cluster proof: a
+	// run-unique topic and message set produced on cluster 1's source
+	// Kafka, then a consumer on every target cluster reading exactly
+	// this run's messages from that cluster's own Kafka. A converging
+	// re-run re-proves the gate with its own new messages.
+	log.Info("proving cross-cluster replication", "cluster", source)
+	run, err := proof.Produce(ctx, proof.Options{KubeconfigPath: kubeconfigs[source], Log: log})
+	if err != nil {
+		return fmt.Errorf("producing this run's messages on the source Kafka on %s: %w", source, err)
+	}
+	for _, name := range targets {
+		log.Info("proving cross-cluster replication", "cluster", name)
+		if err := proof.Consume(ctx, proof.Options{KubeconfigPath: kubeconfigs[name], Log: log}, run); err != nil {
+			return fmt.Errorf("consuming this run's messages from the target Kafka on %s: %w", name, err)
+		}
+	}
+
+	printSummary(cfg, records, kubeconfigs, source, targets, run)
 	return nil
 }
 
-func printSummary(cfg *config.Config, records []kindocp.Record, kubeconfigs map[string]string, source string, targets []string) {
+func printSummary(cfg *config.Config, records []kindocp.Record, kubeconfigs map[string]string, source string, targets []string, run proof.Result) {
 	fmt.Fprintf(os.Stderr, "\nThe Strimzi operator is running on every cluster (%s), installed through OLM from the example's pinned catalog\n", joinNames(records))
 	fmt.Fprintf(os.Stderr, "The Kafka workloads are Ready: the source Kafka on %s, and a target Kafka plus one MirrorMaker 2 replicating from it on %s (PLAINTEXT over the shared kind network; internal listeners elsewhere)\n",
 		source, strings.Join(targets, " "))
+	fmt.Fprintf(os.Stderr, "Proved end-to-end: %d messages on the run-unique topic %s, produced to %s's source Kafka, replicated by MirrorMaker 2, and read back — exactly this run's messages — from every target cluster's own Kafka (%s)\n",
+		len(run.Messages), run.Topic, source, strings.Join(targets, " "))
 	for _, rec := range records {
 		fmt.Fprintf(os.Stderr, "  %s: kubectl --kubeconfig %s -n %s get csv,kafka,kafkanodepool,kafkamirrormaker2\n",
 			rec.Name, shell.Quote(kubeconfigs[rec.Name]), olm.OperatorNamespace)

@@ -1,0 +1,325 @@
+// Package proof runs the Strimzi example's readiness gate — the
+// recipe's proof layer over the workload layer: a run-unique topic
+// and a bounded set of run-unique messages produced on cluster 1's
+// source Kafka, and a consumer on every target cluster reading
+// exactly this run's messages from that cluster's own Kafka within a
+// bounded wait — the end-to-end cross-cluster proof that
+// MirrorMaker 2 replicates over the shared kind network.
+//
+// The proof drives the same Kafka the workloads serve, with the
+// Kafka CLI tools the broker image carries, run in the broker pod
+// itself through the Kubernetes exec subresource: no proof pods, no
+// new objects, nothing to clean up — a converging re-run leaves only
+// its own run-unique topic behind, exactly like the first run. The
+// tools' arguments pass directly as an argv (no shell), each call is
+// bounded by its own deadline, and every message is synthetic bytes
+// this run minted — the listeners are PLAINTEXT by design, so nothing
+// real may ever ride them (the workload layer's trust boundary).
+//
+// Auto-creation is off on every broker this example renders (the
+// KRaft wedge the workload layer records), so the gate creates its
+// run-unique topic explicitly before producing to it. The consumer
+// reads the topic under the name MirrorMaker 2 replicates it under —
+// "<source alias>.<topic>" — from the target's own bootstrap service,
+// from the beginning, and the proof compares the read against
+// exactly this run's message set: every message present, nothing
+// foreign. A fresh consumer exec reads the topic from the beginning
+// again, so the bounded wait's retries are idempotent full reads.
+// Failures exit non-zero naming the phase and the cause, and leave
+// the clusters in place for debugging (kind-ocp delete cleans up).
+package proof
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
+	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
+	"github.com/guzalv/kind-ocp/internal/kube"
+)
+
+// The Kafka CLI tools the broker image carries, by absolute path —
+// the broker pod's PATH is not this package's to assume. The image is
+// the one the committed CSV pins (the brokers run it; the proof runs
+// in the brokers), so the tools and the broker speak the same Kafka
+// version the pins record.
+const (
+	topicsBin   = "/opt/kafka/bin/kafka-topics.sh"
+	producerBin = "/opt/kafka/bin/kafka-console-producer.sh"
+	consumerBin = "/opt/kafka/bin/kafka-console-consumer.sh"
+)
+
+// messageCount is the bounded message set one run produces. Fixed,
+// not an option: the proof needs enough messages that a partial read
+// cannot fake a pass, and few enough that every retry re-reads them
+// all in one bounded call.
+const messageCount = 5
+
+// Wait budgets. Fixed constants, not options: bounded waits, the
+// recipe's convention. The unit tests drive the proof through the
+// budgets struct below instead.
+const (
+	// execTimeout bounds each produce-side tool call. The tools run
+	// in an already-running broker pod, so the budget covers the JVM
+	// boot and the metadata round trips with ample headroom.
+	execTimeout = 2 * time.Minute
+
+	// consumeTimeout bounds the whole per-target consume wait: the
+	// MirrorMaker 2's topic discovery (its refresh is 10 s) plus the
+	// replication and the consumer's own boot.
+	consumeTimeout = 5 * time.Minute
+
+	// consumeCallTimeout bounds one consume attempt from the outside.
+	// The consumer exits by itself after consumerIdleMs without a
+	// message; this bound catches an exec that hangs past it.
+	consumeCallTimeout = time.Minute
+
+	// consumerIdleMs is the consumer's own idle exit, passed as
+	// --timeout-ms: an attempt on a topic with nothing new to read
+	// ends at the tool's own bound, not the wait's.
+	consumerIdleMs = 10000
+)
+
+// budgets carries the proof's wait bounds, so the unit tests can
+// drive the proof against a fake execer with budgets the test can
+// out-live: exec bounds each produce-side tool call, consume bounds
+// the whole per-target wait, call bounds one consume attempt, and
+// idleMs is the consumer's own idle exit in milliseconds.
+type budgets struct {
+	exec    time.Duration
+	consume time.Duration
+	call    time.Duration
+	idleMs  int
+}
+
+func defaultBudgets() budgets {
+	return budgets{exec: execTimeout, consume: consumeTimeout, call: consumeCallTimeout, idleMs: consumerIdleMs}
+}
+
+// Options configures one proof run on one cluster.
+type Options struct {
+	// KubeconfigPath is the cluster-admin kubeconfig of the cluster
+	// to prove. Required.
+	KubeconfigPath string
+
+	// Log receives the proof's progress lines. Nil means slog.Default.
+	Log *slog.Logger
+}
+
+// Result is what one run's proof produced: the run-unique topic on
+// the source Kafka and the bounded message set this run wrote to it.
+// The run's consumers read exactly this set.
+type Result struct {
+	Topic    string
+	Messages []string
+}
+
+// Produce creates this run's unique topic on the source Kafka and
+// produces this run's bounded message set to it through the source's
+// internal listener — the source half of the readiness proof. The
+// topic is created explicitly (--if-not-exists): auto-creation is off
+// on every broker this example renders, so a producer alone cannot
+// bring a topic into being.
+func Produce(ctx context.Context, opts Options) (Result, error) {
+	if opts.KubeconfigPath == "" {
+		return Result{}, errors.New("strimzi proof: KubeconfigPath is required")
+	}
+	log := opts.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	c, err := openCluster(ctx, opts.KubeconfigPath)
+	if err != nil {
+		return Result{}, err
+	}
+	return produce(ctx, c, log, defaultBudgets())
+}
+
+func produce(ctx context.Context, c *cluster, log *slog.Logger, b budgets) (Result, error) {
+	run, err := newRun()
+	if err != nil {
+		return Result{}, err
+	}
+
+	createCtx, cancel := context.WithTimeout(ctx, b.exec)
+	defer cancel()
+	var out, errOut bytes.Buffer
+	if err := c.exec(createCtx, c.pod, []string{
+		topicsBin,
+		"--bootstrap-server", workload.SourceBootstrapService(),
+		"--create", "--if-not-exists",
+		"--topic", run.Topic,
+		"--partitions", "1",
+		"--replication-factor", "1",
+	}, nil, &out, &errOut); err != nil {
+		return Result{}, fmt.Errorf("creating this run's topic %s on the source Kafka: %w%s", run.Topic, err, toolOutput(out, errOut))
+	}
+	log.Info("created this run's topic on the source Kafka", "topic", run.Topic, "brokerPod", c.pod)
+
+	out.Reset()
+	errOut.Reset()
+	produceCtx, cancelProduce := context.WithTimeout(ctx, b.exec)
+	defer cancelProduce()
+	stdin := strings.NewReader(strings.Join(run.Messages, "\n") + "\n")
+	if err := c.exec(produceCtx, c.pod, []string{
+		producerBin,
+		"--bootstrap-server", workload.SourceBootstrapService(),
+		"--topic", run.Topic,
+	}, stdin, &out, &errOut); err != nil {
+		return Result{}, fmt.Errorf("producing this run's %d messages to the source Kafka topic %s: %w%s", len(run.Messages), run.Topic, err, toolOutput(out, errOut))
+	}
+	log.Info("produced this run's messages on the source Kafka", "topic", run.Topic, "messages", len(run.Messages))
+	return run, nil
+}
+
+// Consume waits, bounded, until this run's messages are consumable
+// from one target cluster's own Kafka under the mirrored topic name —
+// the target half of the readiness proof. The wait is the proof: a
+// target cluster passes it only when a consumer reading that
+// cluster's own Kafka, from the beginning, receives exactly this
+// run's messages — every one present, nothing foreign — which is
+// possible only if MirrorMaker 2 replicated them from the source
+// cluster.
+func Consume(ctx context.Context, opts Options, run Result) error {
+	if run.Topic == "" || len(run.Messages) == 0 {
+		return errors.New("strimzi proof: Consume needs this run's Result from Produce")
+	}
+	if opts.KubeconfigPath == "" {
+		return errors.New("strimzi proof: KubeconfigPath is required")
+	}
+	log := opts.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	c, err := openCluster(ctx, opts.KubeconfigPath)
+	if err != nil {
+		return err
+	}
+	return consume(ctx, c, run, log, defaultBudgets())
+}
+
+func consume(ctx context.Context, c *cluster, run Result, log *slog.Logger, b budgets) error {
+	if run.Topic == "" || len(run.Messages) == 0 {
+		return errors.New("strimzi proof: Consume needs this run's Result from Produce")
+	}
+	mirrored := workload.MirrorSourceAlias + "." + run.Topic
+	log.Info("waiting for this run's messages on the target Kafka", "topic", mirrored, "brokerPod", c.pod, "messages", len(run.Messages))
+	err := kube.WaitForCondition(ctx, b.consume,
+		fmt.Sprintf("this run's %d messages becoming consumable from the Kafka %s/%s under the mirrored name %s", len(run.Messages), olm.OperatorNamespace, workload.TargetName, mirrored),
+		fmt.Sprintf("this run's messages did not become consumable from the Kafka %s/%s on this cluster — MirrorMaker 2 replicates them from the source cluster, so read the KafkaMirrorMaker2 %s/%s conditions and its connector's logs; the cluster is left in place for debugging (kind-ocp delete cleans up)",
+			olm.OperatorNamespace, workload.TargetName, olm.OperatorNamespace, workload.MirrorName),
+		func(ctx context.Context) (bool, string) {
+			callCtx, cancel := context.WithTimeout(ctx, b.call)
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			execErr := c.exec(callCtx, c.pod, []string{
+				consumerBin,
+				"--bootstrap-server", workload.TargetBootstrapService(),
+				"--topic", mirrored,
+				"--from-beginning",
+				"--timeout-ms", strconv.Itoa(b.idleMs),
+			}, nil, &stdout, &stderr)
+			met, observation := compareMessages(run.Messages, messageLines(stdout.String()))
+			if !met && execErr != nil {
+				observation += "; the consumer call failed: " + execErr.Error()
+			}
+			return met, observation
+		})
+	if err != nil {
+		return err
+	}
+	log.Info("consumed this run's messages from the target Kafka", "topic", mirrored)
+	return nil
+}
+
+// newRun mints one run's proof identity: a run-unique topic name and
+// a bounded set of run-unique messages. Every payload is synthetic
+// bytes derived from the identity — printable, single-line, and
+// unique to this run — so a consumer's comparison needs no filtering
+// of prior runs' state, and a re-run proves the gate with its own new
+// messages.
+func newRun() (Result, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return Result{}, fmt.Errorf("drawing this run's random identity: %w", err)
+	}
+	run := Result{Topic: fmt.Sprintf("gate-%d-%s", time.Now().Unix(), hex.EncodeToString(raw[:]))}
+	run.Messages = make([]string, messageCount)
+	for i := range run.Messages {
+		run.Messages[i] = fmt.Sprintf("%s-msg-%02d", run.Topic, i+1)
+	}
+	return run, nil
+}
+
+// messageLines splits a consumer's stdout into message payloads: the
+// console consumer prints one payload per line and its diagnostics to
+// stderr, so every non-empty stdout line is a payload.
+func messageLines(stdout string) []string {
+	var lines []string
+	for _, line := range strings.Split(stdout, "\n") {
+		if line = strings.TrimRight(line, "\r"); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// compareMessages reports whether a consumer's read is exactly this
+// run's message set — every message present, nothing foreign — and
+// describes the gap when it is not. Duplicates collapse: the proof is
+// what was read, not how many times a rebalance re-printed it.
+func compareMessages(expected, got []string) (bool, string) {
+	gotSet := make(map[string]bool, len(got))
+	for _, message := range got {
+		gotSet[message] = true
+	}
+	expectedSet := make(map[string]bool, len(expected))
+	for _, message := range expected {
+		expectedSet[message] = true
+	}
+	var missing, foreign []string
+	for _, message := range expected {
+		if !gotSet[message] {
+			missing = append(missing, message)
+		}
+	}
+	for _, message := range got {
+		if !expectedSet[message] {
+			foreign = append(foreign, message)
+		}
+	}
+	switch {
+	case len(missing) == 0 && len(foreign) == 0:
+		return true, fmt.Sprintf("received all %d of this run's messages", len(expected))
+	case len(foreign) > 0:
+		return false, fmt.Sprintf("received %d of this run's %d messages, and foreign messages this run never produced: %s", len(expected)-len(missing), len(expected), strings.Join(foreign, ", "))
+	default:
+		return false, fmt.Sprintf("received %d of this run's %d messages (still missing: %s)", len(expected)-len(missing), len(expected), strings.Join(missing, ", "))
+	}
+}
+
+// toolOutput renders a failed tool call's own output for the error
+// line, clipped: the console tools' diagnostics can carry a stack
+// trace, and an error message is not the place for one.
+func toolOutput(out, errOut bytes.Buffer) string {
+	output := errOut.String()
+	if output == "" {
+		output = out.String()
+	}
+	if output == "" {
+		return ""
+	}
+	const clip = 1024
+	if len(output) > clip {
+		output = "…" + output[len(output)-clip:]
+	}
+	return "; the tool's output: " + strings.TrimRight(output, "\n")
+}

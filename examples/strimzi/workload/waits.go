@@ -119,6 +119,19 @@ func kafkaClusterReady(kafka, pool, podSet *unstructured.Unstructured, pods []co
 	return brokerPodsMatchRendered(settings, pods, replicas)
 }
 
+// BrokerPods lists the broker pods this example's node pool runs on
+// one cluster, resolved through the pool's own status label selector
+// in the operator namespace — the same read waitForKafkaCluster
+// verifies brokers with. Exported for the proof layer, which runs its
+// Kafka tools in a broker pod.
+func BrokerPods(ctx context.Context, client *kube.Client) ([]corev1.Pod, error) {
+	pool, err := client.Dynamic.Resource(nodePoolGVR).Namespace(olm.OperatorNamespace).Get(ctx, nodePoolName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("reading the KafkaNodePool %s/%s: %w (has this example's workload layer run on this cluster?)", olm.OperatorNamespace, nodePoolName, err)
+	}
+	return brokerPods(ctx, client.Clientset, pool)
+}
+
 // brokerPods lists the running broker pods the pool's own status
 // names: the label selector the operator reports alongside the
 // observedGeneration, stable across a settings change (the labels

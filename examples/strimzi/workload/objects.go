@@ -26,6 +26,13 @@ const (
 	// Connect group and internal topics derive from it.
 	MirrorName = "mirror"
 
+	// MirrorSourceAlias is the alias the MirrorMaker 2 renders for the
+	// source cluster. MM2's default replication policy names every
+	// replicated topic on a target "<source alias>.<topic>", so the
+	// readiness proof reads its run-unique topic on every target
+	// cluster under this alias.
+	MirrorSourceAlias = "source"
+
 	// nodePoolName names every Kafka cluster's single node pool.
 	nodePoolName = "kafka"
 )
@@ -195,7 +202,7 @@ func mirrorMaker2(sourceBootstrap string) *unstructured.Unstructured {
 			"jvmOptions": map[string]any{"-Xms": "384m", "-Xmx": "384m"},
 			"target": map[string]any{
 				"alias":              "target",
-				"bootstrapServers":   targetBootstrapService(),
+				"bootstrapServers":   TargetBootstrapService(),
 				"groupId":            MirrorName + "-mirrormaker2",
 				"configStorageTopic": MirrorName + "-mirrormaker2-configs",
 				"offsetStorageTopic": MirrorName + "-mirrormaker2-offsets",
@@ -208,7 +215,7 @@ func mirrorMaker2(sourceBootstrap string) *unstructured.Unstructured {
 			},
 			"mirrors": []any{map[string]any{
 				"source": map[string]any{
-					"alias":            "source",
+					"alias":            MirrorSourceAlias,
 					"bootstrapServers": sourceBootstrap,
 				},
 				"sourceConnector": map[string]any{
@@ -248,9 +255,19 @@ func singleBrokerConfig() map[string]any {
 	}
 }
 
-// targetBootstrapService is the target Kafka's internal bootstrap
+// SourceBootstrapService is the source Kafka's internal bootstrap
 // service — the cluster-DNS name Strimzi derives from the Kafka CR's
-// name, on the internal listener's port.
-func targetBootstrapService() string {
+// name, on the internal listener's port. The readiness proof produces
+// through it, the same listener every on-cluster client dials.
+func SourceBootstrapService() string {
+	return fmt.Sprintf("%s-kafka-bootstrap.%s.svc:%d", SourceName, olm.OperatorNamespace, internalListenerPort)
+}
+
+// TargetBootstrapService is the target Kafka's internal bootstrap
+// service — the cluster-DNS name Strimzi derives from the Kafka CR's
+// name, on the internal listener's port. Exported for the readiness
+// proof, whose consumers read from the same address the MirrorMaker 2
+// produces to.
+func TargetBootstrapService() string {
 	return fmt.Sprintf("%s-kafka-bootstrap.%s.svc:%d", TargetName, olm.OperatorNamespace, internalListenerPort)
 }

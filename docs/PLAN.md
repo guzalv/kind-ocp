@@ -1358,7 +1358,7 @@ Decisions beyond the sources:
     and so is a foreign node pool labeled for the run's Kafka, which
     the operator would reconcile into it (§10). Hermetic rendering
     tests.
-  - [ ] 4. **Readiness gate.** A run-unique topic on cluster 1, a
+  - [x] 4. **Readiness gate.** A run-unique topic on cluster 1, a
     bounded set of run-unique messages produced on cluster 1, and a
     consumer on every target cluster reading exactly this run's
     messages from that cluster's own Kafka within a bounded wait —
@@ -1970,8 +1970,11 @@ every claim was read from the named source, not assumed.
   not a contract this example controls, so a future enabling must
   first re-verify the env's literal digest pin in the CSV. The
   adoption face reads the live Kafka/MM2 objects a run is about to
-  apply onto and refuses any of the same paths found there, with the
-  delete-and-recreate remedy, before the first apply: a server-side
+  apply onto and refuses any of the same paths found there, before
+  the first apply — the refusal's remedy is whoever manages the
+  stanza removing it in place or the demo starting from a clean
+  cluster, never a bare deletion of the object (the later rounds
+  below carry the full story): a server-side
   apply owns exactly the fields its render carries, so a field
   another manager left on the live object survives the apply
   untouched — the finding's exact shape, a retained image override or
@@ -2458,3 +2461,105 @@ every claim was read from the named source, not assumed.
   Kafka under `source.<topic>`. Final state: both clusters green,
   both Kafkas and the MM2 Ready, no template on any workload object,
   the foreign limit in place.
+
+### The readiness gate (increment 4)
+
+- The gate is `examples/strimzi/proof`, the recipe's proof layer over
+  the workload layer: `Produce` mints one run's identity — a
+  run-unique topic (`gate-<unix>-<crypto/rand hex>`) and a bounded
+  set of five run-unique single-line synthetic messages derived from
+  it — creates the topic explicitly on the source Kafka
+  (`--if-not-exists`; auto-creation is off on every broker this
+  example renders, so a producer alone cannot bring a topic into
+  being) and produces the messages through the source's internal
+  listener; `Consume` then waits, bounded, until a consumer reading
+  one target cluster's own Kafka — that cluster's own bootstrap
+  service, from the beginning, under the mirrored name
+  `<source alias>.<topic>` — receives exactly this run's messages:
+  every one present, nothing foreign. Duplicates collapse (a consumer
+  rebalance can re-print a line; the proof is what was read, not how
+  many times), a foreign message fails the proof naming it, and the
+  timeout names the messages still missing. The comparison needs no
+  filtering of prior runs' state because the topic is run-unique, and
+  a converging re-run re-proves the gate with its own new messages —
+  the committed design, unchanged.
+- The proof drives the Kafka the workloads serve with the Kafka CLI
+  tools the broker image carries (`/opt/kafka/bin/kafka-topics.sh`,
+  `kafka-console-producer.sh`, `kafka-console-consumer.sh`, by
+  absolute path — the broker pod's PATH is not the example's to
+  assume), run in the broker pod itself through the Kubernetes exec
+  subresource. The earlier "producer proof pod" sketch above was
+  superseded deliberately: exec-in-the-broker leaves zero cluster
+  objects behind (a proof pod would need per-run names, completion
+  waits, log reads, and deletions to keep converging re-runs from
+  accumulating pods), the pinned image is already running the broker,
+  and the security round's guidance sanctions exactly this shape —
+  synthetic data only, direct argument passing (argv, no shell, so a
+  run's bytes are an argument's bytes and nothing else), every call
+  bounded. The exec transport is SPDY over the exec subresource
+  through client-go's own redirect-rejecting executor
+  (`NewSPDYExecutorRejectRedirects`) built from the same hardened
+  `rest.Config` the reads use; the broker pod is the one the workload
+  layer's node pool reports (its status label selector — the same
+  read the Kafka wait verifies brokers with, exported as
+  `workload.BrokerPods`), and a cluster without the workload layer is
+  refused in seconds naming the layer, not at a wait's timeout. The
+  bootstrap addresses are the workload layer's own
+  `SourceBootstrapService`/`TargetBootstrapService` and the mirrored
+  prefix the render's `MirrorSourceAlias`, so the proof dials and
+  reads exactly what the workloads serve — one source of truth.
+- Every budget is fixed and every call is bounded: each produce-side
+  tool call carries a 2-minute deadline (the tools run in an
+  already-running broker pod, so that is JVM boot plus metadata with
+  ample headroom); each consume attempt is a fresh consumer exec with
+  the console consumer's own idle exit (`--timeout-ms 10000`, the
+  tool's normal end-of-read path — exit 0, diagnostics on stderr)
+  under a 1-minute outer bound that catches a hang; the whole
+  per-target wait is 5 minutes over the shared `WaitForCondition`
+  poll machinery, and its message names the MirrorMaker 2 the
+  replication rides on. A fresh exec is a fresh consumer group
+  reading the topic from the beginning, so the wait's retries are
+  idempotent full reads — the attempt that completes the set is the
+  one that passes, and a partial read holds the wait naming what it
+  is missing. The consumer's random group ids and this run's topics
+  are the gate's only residue, both bounded by the run and both
+  removed by `kind-ocp delete` with the cluster.
+- Hermetic proof: a fake apiserver serves the two reads the
+  discovery makes (the node pool carrying its status selector, and
+  the pod collection that selector lists, filtered the way the real
+  apiserver filters), so the discovery runs through the real client
+  path; a fake execer replaces the SPDY boundary no fake apiserver
+  can speak, pinning the argv of every tool call (explicit topic
+  creation with `--partitions 1 --replication-factor 1`; the
+  producer's `--bootstrap-server`/`--topic`; the consumer's mirrored
+  topic, `--from-beginning`, and the idle exit), the producer's stdin
+  (exactly this run's messages), the retry-until-complete shape, the
+  duplicate tolerance, the foreign-message refusal, the
+  missing-messages timeout, the exec-failure evidence, and the
+  per-call bound (a never-exiting consumer is cut at the call budget
+  and the wait still ends at its own). The comparison itself is
+  table-tested. The SPDY transport is live-proven below.
+- Live proof 2026-12-01 (arm64, on the converged default prefix —
+  every prior layer a no-op): the first run created the run-unique
+  topic `gate-1796087394-39565b791cd90d7d` on cluster 1, produced
+  five messages through the source's internal listener, and consumed
+  all five from cluster 2's own Kafka under
+  `source.gate-1796087394-39565b791cd90d7d` — the wait holding ~20 s
+  through the window the topic was not yet replicated (the consumer's
+  first attempts read nothing and exited at their own idle bound; the
+  retry after MirrorMaker 2's 10 s topic refresh completed the set),
+  exit 0, 34 s wall clock for the whole converged run. The re-run
+  minted its own topic `gate-1796087433-cc532be225feec08` and
+  re-proved the gate with its own five messages (exit 0). Verified
+  independently through kubectl afterwards: both runs' topics exist
+  on the source, and run 1's mirrored topic on cluster 2 carries
+  exactly run 1's five messages — no cross-run contamination. No
+  proof objects were created anywhere: the gate's only residue is the
+  topics and the consumer groups, both per-run by design. A third
+  run from the committed tree (d053ad4) re-proved the gate the same
+  way, exit 0 — after one transient network failure that is worth
+  naming because it is not the gate's: GitHub's edge answered the
+  substrate's own olm-layer manifest fetch with a 618 jwt:expired
+  twice (curl and a plain Go http.Get to the same URL answered 200
+  before and after), the run refused before any example code ran,
+  and the retry converged.
