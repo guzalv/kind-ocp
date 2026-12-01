@@ -1,7 +1,6 @@
 package proof
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,20 +22,20 @@ import (
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
 	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
+	"github.com/guzalv/kind-ocp/internal/kube"
 	"github.com/guzalv/kind-ocp/internal/testscratch"
 )
 
-// The proof tests sit over one fake apiserver and one fake execer.
-// The fake apiserver serves the two reads the proof's cluster
-// discovery makes — the node pool the workload layer renders (its
-// status carries the selector) and the pod collection that selector
-// lists — so the discovery is driven through the real client path.
-// The fake execer replaces the SPDY pod exec, which no fake apiserver
-// can speak: everything above the exec boundary (the argv each tool
-// call passes, the stdin the producer sends, the retry and comparison
-// semantics of the consume wait) is proven here, and the exec
-// transport itself is proven on the real cluster (PLAN §10). No
-// Docker, no network.
+// The proof tests sit over one fake execer and, separately, over real
+// HTTP servers for the two boundaries the execer abstracts. The
+// scenario tests build the cluster face directly and swap in the fake
+// execer, pinning everything above the exec boundary: the argv each
+// tool call passes, the stdin the producer sends, the retry and
+// comparison semantics of the consume wait. The discovery and exec
+// transport tests then drive the real client paths against HTTP
+// servers — the fake apiserver for the broker-pod discovery, and
+// stalling and redirecting servers for the exec subresource's SPDY
+// upgrade, which no fake apiserver can speak. No Docker, no network.
 
 // TestMain keeps this suite hermetic against the ambient scratch
 // environment (umask 002, a policy-refused TMPDIR chain). See
@@ -44,19 +44,506 @@ func TestMain(m *testing.M) {
 	testscratch.Main(m)
 }
 
-// testBudgets bounds the proof the way the unit tests need: budgets
-// the test can out-live, with the consumer's idle exit short enough
-// that the argv it rides in is still the real shape.
-func testBudgets() budgets {
-	return budgets{exec: 2 * time.Second, consume: 400 * time.Millisecond, call: 150 * time.Millisecond, idleMs: 50}
+// testExecBound and testConsumeBudgets bound the proof the way the
+// unit tests need: budgets the test can out-live, with the consumer's
+// idle exit short enough that the argv it rides in is still the real
+// shape.
+const testExecBound = 2 * time.Second
+
+func testConsumeBudgets() consumeBudgets {
+	return consumeBudgets{wait: 400 * time.Millisecond, call: 150 * time.Millisecond, idleMs: 50}
 }
 
 // retryBudgets widens the consume budget past the poll interval, so a
 // test can observe a second attempt.
-func retryBudgets() budgets {
-	b := testBudgets()
-	b.consume = 1500 * time.Millisecond
+func retryBudgets() consumeBudgets {
+	b := testConsumeBudgets()
+	b.wait = 1500 * time.Millisecond
 	return b
+}
+
+// testCluster builds one cluster's proof face directly around the
+// fake execer: the scenario tests exercise the proof's own logic, not
+// the discovery and transport the dedicated tests below cover.
+func testCluster(pod string, fake *fakeExecer) *cluster {
+	return &cluster{pod: pod, exec: fake.exec}
+}
+
+// execCall is one recorded exec: the pod it ran in, the argv it
+// passed, and the stdin it sent.
+type execCall struct {
+	pod   string
+	argv  []string
+	stdin string
+}
+
+// fakeExecer replaces the SPDY pod exec, recording every call and
+// answering through respond: the context the proof bounded the call
+// with, the number of the call (from zero), the call itself, and the
+// writers the proof passed. A respond of nil answers every call with
+// success and no output.
+type fakeExecer struct {
+	mu      sync.Mutex
+	calls   []execCall
+	respond func(ctx context.Context, n int, call execCall, stdout, stderr io.Writer) error
+}
+
+func (f *fakeExecer) exec(ctx context.Context, pod string, argv []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	var stdinBytes []byte
+	if stdin != nil {
+		stdinBytes, _ = io.ReadAll(stdin)
+	}
+	f.mu.Lock()
+	call := execCall{pod: pod, argv: append([]string(nil), argv...), stdin: string(stdinBytes)}
+	f.calls = append(f.calls, call)
+	respond := f.respond
+	n := len(f.calls) - 1
+	f.mu.Unlock()
+	if respond == nil {
+		return nil
+	}
+	return respond(ctx, n, call, stdout, stderr)
+}
+
+func (f *fakeExecer) recorded() []execCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]execCall(nil), f.calls...)
+}
+
+// quietLog drops the proof's progress lines.
+func quietLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// boundedCtx bounds a proof drive so a broken fixture fails the test
+// at the bound instead of holding it for a wait's five-minute budget.
+func boundedCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// argvEqual compares two argv as exact token lists: a shell would
+// show up here as a sh -c token or a quoted argument.
+func argvEqual(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestNewRunMintsRunUniqueWellFormedIdentity pins the proof's
+// identity: every run's topic and messages are unique to it, the
+// message set is the bounded count, and every payload is printable
+// single-line synthetic bytes — the line framing the producer's stdin
+// and the consumer's stdout share depends on it.
+func TestNewRunMintsRunUniqueWellFormedIdentity(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 8; i++ {
+		run, err := newRun()
+		if err != nil {
+			t.Fatalf("newRun: %v", err)
+		}
+		if !strings.HasPrefix(run.Topic, "gate-") || len(run.Topic) != len("gate-")+len("1799999999-")+16 {
+			t.Errorf("topic %q is not the run-unique shape", run.Topic)
+		}
+		if seen[run.Topic] {
+			t.Errorf("topic %q was minted twice", run.Topic)
+		}
+		seen[run.Topic] = true
+		if len(run.Messages) != messageCount {
+			t.Fatalf("message count = %d, want %d", len(run.Messages), messageCount)
+		}
+		payloads := map[string]bool{}
+		for _, message := range run.Messages {
+			switch {
+			case message == "":
+				t.Error("an empty message payload")
+			case strings.ContainsAny(message, "\n\r"):
+				t.Errorf("message payload %q is not single-line", message)
+			case !strings.HasPrefix(message, run.Topic):
+				t.Errorf("message payload %q does not derive from the run's topic %q", message, run.Topic)
+			case payloads[message]:
+				t.Errorf("message payload %q appears twice in one run", message)
+			}
+			payloads[message] = true
+		}
+	}
+}
+
+// TestProduceCreatesTopicExplicitlyThenProduces pins the source half
+// of the gate: the run-unique topic is created explicitly (with
+// auto-creation off, a producer alone cannot bring a topic into
+// being), then the bounded message set is produced through the
+// source's internal listener, both as a direct argv with the messages
+// on stdin — no shell anywhere.
+func TestProduceCreatesTopicExplicitlyThenProduces(t *testing.T) {
+	fake := &fakeExecer{}
+	c := testCluster("source-kafka-0", fake)
+
+	run, err := produce(boundedCtx(t), c, quietLog(), testExecBound)
+	if err != nil {
+		t.Fatalf("produce: %v", err)
+	}
+	calls := fake.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("produce made %d exec calls, want 2 (topic creation, then producing)", len(calls))
+	}
+	create, produceCall := calls[0], calls[1]
+	wantCreate := []string{
+		topicsBin,
+		"--bootstrap-server", workload.SourceBootstrapService(),
+		"--create", "--if-not-exists",
+		"--topic", run.Topic,
+		"--partitions", "1",
+		"--replication-factor", "1",
+	}
+	if create.pod != "source-kafka-0" {
+		t.Errorf("topic creation ran in pod %q, want source-kafka-0", create.pod)
+	}
+	if !argvEqual(create.argv, wantCreate) {
+		t.Errorf("topic creation argv = %q, want %q", create.argv, wantCreate)
+	}
+	if create.stdin != "" {
+		t.Errorf("topic creation passed stdin %q, want none", create.stdin)
+	}
+	wantProduce := []string{
+		producerBin,
+		"--bootstrap-server", workload.SourceBootstrapService(),
+		"--topic", run.Topic,
+	}
+	if produceCall.pod != "source-kafka-0" {
+		t.Errorf("producing ran in pod %q, want source-kafka-0", produceCall.pod)
+	}
+	if !argvEqual(produceCall.argv, wantProduce) {
+		t.Errorf("producer argv = %q, want %q", produceCall.argv, wantProduce)
+	}
+	if wantStdin := strings.Join(run.Messages, "\n") + "\n"; produceCall.stdin != wantStdin {
+		t.Errorf("producer stdin = %q, want this run's %d messages %q", produceCall.stdin, len(run.Messages), wantStdin)
+	}
+}
+
+// TestProduceFailureCarriesTheToolsOutput pins the produce failure
+// path: a tool call that fails names the phase and carries the tool's
+// own output, so the error is diagnosable without a re-run.
+func TestProduceFailureCarriesTheToolsOutput(t *testing.T) {
+	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, _, stderr io.Writer) error {
+		_, _ = io.WriteString(stderr, "Connection to broker timed out")
+		return errors.New("command terminated with exit code 1")
+	}}
+	c := testCluster("source-kafka-0", fake)
+
+	_, err := produce(boundedCtx(t), c, quietLog(), testExecBound)
+	if err == nil {
+		t.Fatal("produce succeeded against a failing tool call")
+	}
+	for _, want := range []string{"creating this run's topic", "exit code 1", "Connection to broker timed out"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("produce failure %q does not name %q", err, want)
+		}
+	}
+}
+
+// TestConsumeReadsExactlyThisRunFromTheTargetsOwnKafka pins the
+// target half of the gate: the consumer reads the mirrored topic name
+// from the target's own bootstrap service, from the beginning, with
+// the idle exit the budgets carry, and the proof passes only on
+// exactly this run's messages.
+func TestConsumeReadsExactlyThisRunFromTheTargetsOwnKafka(t *testing.T) {
+	run, err := newRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
+		_, _ = io.WriteString(stdout, strings.Join(run.Messages, "\n")+"\n")
+		return nil
+	}}
+	c := testCluster("target-kafka-0", fake)
+
+	if err := consume(boundedCtx(t), c, run, quietLog(), testConsumeBudgets()); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	calls := fake.recorded()
+	if len(calls) != 1 {
+		t.Fatalf("consume made %d exec calls, want 1", len(calls))
+	}
+	want := []string{
+		consumerBin,
+		"--bootstrap-server", workload.TargetBootstrapService(),
+		"--topic", workload.MirrorSourceAlias + "." + run.Topic,
+		"--from-beginning",
+		"--timeout-ms", "50",
+	}
+	if !argvEqual(calls[0].argv, want) {
+		t.Errorf("consumer argv = %q, want %q", calls[0].argv, want)
+	}
+	if calls[0].pod != "target-kafka-0" {
+		t.Errorf("consumer ran in pod %q, want target-kafka-0", calls[0].pod)
+	}
+	if calls[0].stdin != "" {
+		t.Errorf("consumer passed stdin %q, want none", calls[0].stdin)
+	}
+}
+
+// TestConsumeRetriesUntilComplete pins the bounded wait's retry
+// shape: a partial read holds the wait and a fresh consumer exec
+// re-reads the topic from the beginning, so the attempt that completes
+// the set is the one that passes the proof.
+func TestConsumeRetriesUntilComplete(t *testing.T) {
+	run, err := newRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeExecer{respond: func(_ context.Context, n int, _ execCall, stdout, _ io.Writer) error {
+		messages := run.Messages
+		if n == 0 {
+			messages = run.Messages[:3]
+		}
+		_, _ = io.WriteString(stdout, strings.Join(messages, "\n")+"\n")
+		return nil
+	}}
+	c := testCluster("target-kafka-0", fake)
+
+	if err := consume(boundedCtx(t), c, run, quietLog(), retryBudgets()); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if calls := fake.recorded(); len(calls) < 2 {
+		t.Errorf("consume made %d exec calls, want the partial first read retried", len(calls))
+	}
+}
+
+// TestConsumeToleratesDuplicateLines pins the comparison's duplicate
+// rule: a consumer rebalance can re-print a line it already printed,
+// and the proof is what was read, not how many times.
+func TestConsumeToleratesDuplicateLines(t *testing.T) {
+	run, err := newRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
+		doubled := make([]string, 0, 2*len(run.Messages))
+		for _, message := range run.Messages {
+			doubled = append(doubled, message, message)
+		}
+		_, _ = io.WriteString(stdout, strings.Join(doubled, "\n")+"\n")
+		return nil
+	}}
+	c := testCluster("target-kafka-0", fake)
+
+	if err := consume(boundedCtx(t), c, run, quietLog(), testConsumeBudgets()); err != nil {
+		t.Fatalf("consume with duplicated lines: %v", err)
+	}
+}
+
+// TestConsumeRefusesForeignMessages pins the exactness rule's foreign
+// half: a message this run never produced, read from the target's own
+// Kafka under this run's topic, fails the proof naming the message.
+func TestConsumeRefusesForeignMessages(t *testing.T) {
+	run, err := newRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
+		_, _ = io.WriteString(stdout, strings.Join(append(append([]string(nil), run.Messages...), "someone-elses-message"), "\n")+"\n")
+		return nil
+	}}
+	c := testCluster("target-kafka-0", fake)
+
+	err = consume(boundedCtx(t), c, run, quietLog(), testConsumeBudgets())
+	if err == nil {
+		t.Fatal("consume accepted a foreign message")
+	}
+	for _, want := range []string{"someone-elses-message", "foreign"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("consume failure %q does not name %q", err, want)
+		}
+	}
+}
+
+// TestConsumeNamesMissingMessagesAtTimeout pins the exactness rule's
+// missing half: a target cluster that never serves this run's
+// messages fails the bounded wait naming the messages it is missing.
+func TestConsumeNamesMissingMessagesAtTimeout(t *testing.T) {
+	run, err := newRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeExecer{}
+	c := testCluster("target-kafka-0", fake)
+
+	err = consume(boundedCtx(t), c, run, quietLog(), testConsumeBudgets())
+	if err == nil {
+		t.Fatal("consume succeeded with no messages served")
+	}
+	if !strings.Contains(err.Error(), "still missing") || !strings.Contains(err.Error(), run.Messages[0]) {
+		t.Errorf("consume failure %q does not name the missing messages", err)
+	}
+	if !strings.Contains(err.Error(), "KafkaMirrorMaker2") {
+		t.Errorf("consume failure %q does not point at the MirrorMaker 2 the replication rides on", err)
+	}
+}
+
+// TestConsumeRefusesOutputFromAFailedCall pins the completed-read
+// rule: a consumer call that fails — cut off at its bound, or
+// terminated by the transport — is not a read, so output it already
+// wrote can never satisfy the proof, and the wait's failure names the
+// cause. The consumer's own idle exit ends a completed call with no
+// error, so a genuinely complete read never lands here.
+func TestConsumeRefusesOutputFromAFailedCall(t *testing.T) {
+	run, err := newRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
+		_, _ = io.WriteString(stdout, strings.Join(run.Messages, "\n")+"\n")
+		return errors.New("the kubelet dropped the stream mid-read")
+	}}
+	c := testCluster("target-kafka-0", fake)
+
+	err = consume(boundedCtx(t), c, run, quietLog(), testConsumeBudgets())
+	if err == nil {
+		t.Fatal("consume accepted output from a failed consumer call")
+	}
+	if !strings.Contains(err.Error(), "the consumer call did not complete") || !strings.Contains(err.Error(), "the kubelet dropped the stream mid-read") {
+		t.Errorf("consume failure %q does not carry the failed call's cause", err)
+	}
+}
+
+// TestConsumeBoundsEveryAttempt pins the per-call bound: a consumer
+// that never exits on its own is cut at the call budget, and the wait
+// still ends at its own.
+func TestConsumeBoundsEveryAttempt(t *testing.T) {
+	run, err := newRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	blocked := time.Duration(0)
+	fake := &fakeExecer{respond: func(ctx context.Context, _ int, _ execCall, _, _ io.Writer) error {
+		start := time.Now()
+		<-ctx.Done()
+		mu.Lock()
+		blocked = time.Since(start)
+		mu.Unlock()
+		return ctx.Err()
+	}}
+	c := testCluster("target-kafka-0", fake)
+
+	budgets := consumeBudgets{wait: 1500 * time.Millisecond, call: 150 * time.Millisecond, idleMs: 50}
+	start := time.Now()
+	err = consume(boundedCtx(t), c, run, quietLog(), budgets)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("consume succeeded against a never-exiting consumer")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if blocked > time.Second {
+		t.Errorf("a consumer attempt blocked for %s, want the call budget to cut it", blocked)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("consume took %s against a blocked consumer, want the wait budget to bound it", elapsed)
+	}
+}
+
+// TestConsumeRequiresThisRunsResult pins the guard: consuming needs
+// the Result this run's Produce returned, so one run's proof cannot
+// silently wait on another run's topic.
+func TestConsumeRequiresThisRunsResult(t *testing.T) {
+	err := Consume(boundedCtx(t), Options{}, Result{})
+	if err == nil {
+		t.Fatal("Consume accepted an empty Result")
+	}
+	if !strings.Contains(err.Error(), "Produce") {
+		t.Errorf("the refusal %q does not name Produce as the Result's source", err)
+	}
+}
+
+// TestCompareMessages pins the comparison the proof's exactness rule
+// rests on: met only when every expected message is present and
+// nothing foreign arrived, with the gap named otherwise.
+func TestCompareMessages(t *testing.T) {
+	expected := []string{"m1", "m2", "m3"}
+	for _, tc := range []struct {
+		name     string
+		got      []string
+		met      bool
+		mentions []string
+	}{
+		{name: "exactly this run's messages", got: []string{"m1", "m2", "m3"}, met: true},
+		{name: "reordered", got: []string{"m3", "m1", "m2"}, met: true},
+		{name: "duplicated", got: []string{"m1", "m1", "m2", "m3"}, met: true},
+		{name: "nothing read", got: nil, mentions: []string{"m1", "m2", "m3"}},
+		{name: "partial", got: []string{"m2"}, mentions: []string{"m1", "m3"}},
+		{name: "foreign beside complete", got: []string{"m1", "m2", "m3", "intruder"}, mentions: []string{"intruder"}},
+		// Payload fidelity: a blank line is a blank payload and any
+		// other byte is payload, so neither can be normalized into
+		// matching or vanishing.
+		{name: "blank foreign line", got: []string{"m1", "m2", "m3", ""}},
+		{name: "carriage return is payload", got: []string{"m1\r", "m2", "m3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			met, observation := compareMessages(expected, tc.got)
+			if met != tc.met {
+				t.Fatalf("compareMessages(%q) met = %v, want %v (observation: %s)", tc.got, met, tc.met, observation)
+			}
+			for _, want := range tc.mentions {
+				if !strings.Contains(observation, want) {
+					t.Errorf("observation %q does not mention %q", observation, want)
+				}
+			}
+		})
+	}
+}
+
+// TestMessageLinesPreservesPayloads pins the consumer stdout framing:
+// every line is a payload — the line terminator is the only byte
+// removed — so a blank line stays a blank payload and a carriage
+// return stays payload bytes; nothing foreign can be normalized into
+// matching this run's messages or into vanishing.
+func TestMessageLinesPreservesPayloads(t *testing.T) {
+	for _, tc := range []struct {
+		stdout string
+		want   []string
+	}{
+		{stdout: "m1\nm2\n\nm3\n", want: []string{"m1", "m2", "", "m3"}},
+		{stdout: "m1\nm2", want: []string{"m1", "m2"}},
+		{stdout: "m1\r\nm2\n", want: []string{"m1\r", "m2"}},
+		{stdout: "", want: nil},
+		{stdout: "\n", want: nil},
+	} {
+		if got := messageLines(tc.stdout); !argvEqual(got, tc.want) && !(got == nil && tc.want == nil) {
+			t.Errorf("messageLines(%q) = %q, want %q", tc.stdout, got, tc.want)
+		}
+	}
+}
+
+// TestToolOutputClipsAndPrefersStderr pins the failure-output helper:
+// stderr is the evidence, stdout stands in when stderr is empty, and
+// a long output is clipped to an error message's size.
+func TestToolOutputClipsAndPrefersStderr(t *testing.T) {
+	empty := &syncBuffer{}
+	if got := toolOutput(empty, empty); got != "" {
+		t.Errorf("toolOutput with no output = %q, want empty", got)
+	}
+	stdout, stderr := &syncBuffer{}, &syncBuffer{}
+	stdout.WriteString("stdout")
+	stderr.WriteString("stderr")
+	if got := toolOutput(stdout, stderr); !strings.Contains(got, "stderr") {
+		t.Errorf("toolOutput = %q, want the stderr preferred", got)
+	}
+	var long syncBuffer
+	long.WriteString(strings.Repeat("x", 4096))
+	if got := toolOutput(&syncBuffer{}, &long); len(got) > 1024+64 {
+		t.Errorf("toolOutput clipped to %d bytes, want ~1024", len(got))
+	}
 }
 
 // fakeAPIServer is an in-memory apiserver carrying the two read
@@ -208,460 +695,27 @@ users:
 	return path
 }
 
-// execCall is one recorded exec: the pod it ran in, the argv it
-// passed, and the stdin it sent.
-type execCall struct {
-	pod   string
-	argv  []string
-	stdin string
-}
-
-// fakeExecer replaces the SPDY pod exec, recording every call and
-// answering through respond: the context the proof bounded the call
-// with, the number of the call (from zero), the call itself, and the
-// writers the proof passed. A respond of nil answers every call with
-// success and no output.
-type fakeExecer struct {
-	mu      sync.Mutex
-	calls   []execCall
-	respond func(ctx context.Context, n int, call execCall, stdout, stderr io.Writer) error
-}
-
-func (f *fakeExecer) exec(ctx context.Context, pod string, argv []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	var stdinBytes []byte
-	if stdin != nil {
-		stdinBytes, _ = io.ReadAll(stdin)
-	}
-	f.mu.Lock()
-	call := execCall{pod: pod, argv: append([]string(nil), argv...), stdin: string(stdinBytes)}
-	f.calls = append(f.calls, call)
-	respond := f.respond
-	n := len(f.calls) - 1
-	f.mu.Unlock()
-	if respond == nil {
-		return nil
-	}
-	return respond(ctx, n, call, stdout, stderr)
-}
-
-func (f *fakeExecer) recorded() []execCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]execCall(nil), f.calls...)
-}
-
-// openFakeCluster opens the proof's cluster face against the fake
-// apiserver and swaps in the fake execer — the discovery runs through
-// the real client path, everything above the exec boundary through
-// the fake.
-func openFakeCluster(t *testing.T, api *fakeAPIServer, fake *fakeExecer) *cluster {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	c, err := openCluster(ctx, writeKubeconfig(t, api.server.URL))
-	if err != nil {
-		t.Fatalf("openCluster against the fake apiserver: %v", err)
-	}
-	c.exec = fake.exec
-	return c
-}
-
-// quietLog drops the proof's progress lines.
-func quietLog() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
-
-// boundedCtx bounds a proof drive so a broken fixture fails the test
-// at the bound instead of holding it for a wait's five-minute budget.
-func boundedCtx(t *testing.T) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	t.Cleanup(cancel)
-	return ctx
-}
-
-// TestNewRunMintsRunUniqueWellFormedIdentity pins the proof's
-// identity: every run's topic and messages are unique to it, the
-// message set is the bounded count, and every payload is printable
-// single-line synthetic bytes — the line framing the producer's stdin
-// and the consumer's stdout share depends on it.
-func TestNewRunMintsRunUniqueWellFormedIdentity(t *testing.T) {
-	seen := map[string]bool{}
-	for i := 0; i < 8; i++ {
-		run, err := newRun()
-		if err != nil {
-			t.Fatalf("newRun: %v", err)
-		}
-		if !strings.HasPrefix(run.Topic, "gate-") || len(run.Topic) != len("gate-")+len("1799999999-")+16 {
-			t.Errorf("topic %q is not the run-unique shape", run.Topic)
-		}
-		if seen[run.Topic] {
-			t.Errorf("topic %q was minted twice", run.Topic)
-		}
-		seen[run.Topic] = true
-		if len(run.Messages) != messageCount {
-			t.Fatalf("message count = %d, want %d", len(run.Messages), messageCount)
-		}
-		payloads := map[string]bool{}
-		for _, message := range run.Messages {
-			switch {
-			case message == "":
-				t.Error("an empty message payload")
-			case strings.ContainsAny(message, "\n\r"):
-				t.Errorf("message payload %q is not single-line", message)
-			case !strings.HasPrefix(message, run.Topic):
-				t.Errorf("message payload %q does not derive from the run's topic %q", message, run.Topic)
-			case payloads[message]:
-				t.Errorf("message payload %q appears twice in one run", message)
-			}
-			payloads[message] = true
-		}
-	}
-}
-
-// TestProduceCreatesTopicExplicitlyThenProduces pins the source half
-// of the gate: the run-unique topic is created explicitly (with
-// auto-creation off, a producer alone cannot bring a topic into
-// being), then the bounded message set is produced through the
-// source's internal listener, both in the discovered broker pod, both
-// as a direct argv with the messages on stdin — no shell anywhere.
-func TestProduceCreatesTopicExplicitlyThenProduces(t *testing.T) {
+// TestOpenClusterDiscoversTheBrokerPodThroughThePoolsSelector pins
+// the discovery against a real client path: the node pool's own
+// status selector lists the broker pod the proof's tools run in, and
+// a selector the pool never reported finds no pod.
+func TestOpenClusterDiscoversTheBrokerPodThroughThePoolsSelector(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.serveWorld(workload.SourceName, "source-kafka-0")
-	fake := &fakeExecer{}
-	c := openFakeCluster(t, api, fake)
+
+	c, err := openCluster(boundedCtx(t), writeKubeconfig(t, api.server.URL), 5*time.Second)
+	if err != nil {
+		t.Fatalf("openCluster: %v", err)
+	}
 	if c.pod != "source-kafka-0" {
-		t.Fatalf("discovered broker pod = %q, want the pool's selector to list source-kafka-0", c.pod)
+		t.Errorf("discovered broker pod = %q, want the pool's selector to list source-kafka-0", c.pod)
 	}
-
-	run, err := produce(boundedCtx(t), c, quietLog(), testBudgets())
-	if err != nil {
-		t.Fatalf("produce: %v", err)
-	}
-	calls := fake.recorded()
-	if len(calls) != 2 {
-		t.Fatalf("produce made %d exec calls, want 2 (topic creation, then producing)", len(calls))
-	}
-	create, produceCall := calls[0], calls[1]
-	wantCreate := []string{
-		topicsBin,
-		"--bootstrap-server", workload.SourceBootstrapService(),
-		"--create", "--if-not-exists",
-		"--topic", run.Topic,
-		"--partitions", "1",
-		"--replication-factor", "1",
-	}
-	if create.pod != "source-kafka-0" {
-		t.Errorf("topic creation ran in pod %q, want source-kafka-0", create.pod)
-	}
-	if !argvEqual(create.argv, wantCreate) {
-		t.Errorf("topic creation argv = %q, want %q", create.argv, wantCreate)
-	}
-	if create.stdin != "" {
-		t.Errorf("topic creation passed stdin %q, want none", create.stdin)
-	}
-	wantProduce := []string{
-		producerBin,
-		"--bootstrap-server", workload.SourceBootstrapService(),
-		"--topic", run.Topic,
-	}
-	if !argvEqual(produceCall.argv, wantProduce) {
-		t.Errorf("producer argv = %q, want %q", produceCall.argv, wantProduce)
-	}
-	if wantStdin := strings.Join(run.Messages, "\n") + "\n"; produceCall.stdin != wantStdin {
-		t.Errorf("producer stdin = %q, want this run's %d messages %q", produceCall.stdin, len(run.Messages), wantStdin)
-	}
-}
-
-// argvEqual compares two argv as sets of exact tokens: a shell would
-// show up here as a sh -c token or a quoted argument.
-func argvEqual(got, want []string) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// TestProduceFailureCarriesTheToolsOutput pins the produce failure
-// path: a tool call that fails names the phase and carries the tool's
-// own output, so the error is diagnosable without a re-run.
-func TestProduceFailureCarriesTheToolsOutput(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.serveWorld(workload.SourceName, "source-kafka-0")
-	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, _, stderr io.Writer) error {
-		_, _ = io.WriteString(stderr, "Connection to broker timed out")
-		return errors.New("command terminated with exit code 1")
-	}}
-	c := openFakeCluster(t, api, fake)
-
-	_, err := produce(boundedCtx(t), c, quietLog(), testBudgets())
-	if err == nil {
-		t.Fatal("produce succeeded against a failing tool call")
-	}
-	for _, want := range []string{"creating this run's topic", "exit code 1", "Connection to broker timed out"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("produce failure %q does not name %q", err, want)
-		}
-	}
-}
-
-// TestConsumeReadsExactlyThisRunFromTheTargetsOwnKafka pins the
-// target half of the gate: the consumer reads the mirrored topic name
-// from the target's own bootstrap service, from the beginning, with
-// the idle exit the budgets carry, and the proof passes only on
-// exactly this run's messages.
-func TestConsumeReadsExactlyThisRunFromTheTargetsOwnKafka(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.serveWorld(workload.TargetName, "target-kafka-0")
-	run, err := newRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
-		_, _ = io.WriteString(stdout, strings.Join(run.Messages, "\n")+"\n")
-		return nil
-	}}
-	c := openFakeCluster(t, api, fake)
-	if c.pod != "target-kafka-0" {
-		t.Fatalf("discovered broker pod = %q, want target-kafka-0", c.pod)
-	}
-
-	if err := consume(boundedCtx(t), c, run, quietLog(), testBudgets()); err != nil {
-		t.Fatalf("consume: %v", err)
-	}
-	calls := fake.recorded()
-	if len(calls) != 1 {
-		t.Fatalf("consume made %d exec calls, want 1", len(calls))
-	}
-	want := []string{
-		consumerBin,
-		"--bootstrap-server", workload.TargetBootstrapService(),
-		"--topic", workload.MirrorSourceAlias + "." + run.Topic,
-		"--from-beginning",
-		"--timeout-ms", "50",
-	}
-	if !argvEqual(calls[0].argv, want) {
-		t.Errorf("consumer argv = %q, want %q", calls[0].argv, want)
-	}
-	if calls[0].pod != "target-kafka-0" {
-		t.Errorf("consumer ran in pod %q, want target-kafka-0", calls[0].pod)
-	}
-	if calls[0].stdin != "" {
-		t.Errorf("consumer passed stdin %q, want none", calls[0].stdin)
-	}
-}
-
-// TestConsumeRetriesUntilComplete pins the bounded wait's retry
-// shape: a partial read holds the wait and a fresh consumer exec
-// re-reads the topic from the beginning, so the attempt that completes
-// the set is the one that passes the proof.
-func TestConsumeRetriesUntilComplete(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.serveWorld(workload.TargetName, "target-kafka-0")
-	run, err := newRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake := &fakeExecer{respond: func(_ context.Context, n int, _ execCall, stdout, _ io.Writer) error {
-		messages := run.Messages
-		if n == 0 {
-			messages = run.Messages[:3]
-		}
-		_, _ = io.WriteString(stdout, strings.Join(messages, "\n")+"\n")
-		return nil
-	}}
-	c := openFakeCluster(t, api, fake)
-
-	if err := consume(boundedCtx(t), c, run, quietLog(), retryBudgets()); err != nil {
-		t.Fatalf("consume: %v", err)
-	}
-	if calls := fake.recorded(); len(calls) < 2 {
-		t.Errorf("consume made %d exec calls, want the partial first read retried", len(calls))
-	}
-}
-
-// TestConsumeToleratesDuplicateLines pins the comparison's duplicate
-// rule: a consumer rebalance can re-print a line it already printed,
-// and the proof is what was read, not how many times.
-func TestConsumeToleratesDuplicateLines(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.serveWorld(workload.TargetName, "target-kafka-0")
-	run, err := newRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
-		doubled := make([]string, 0, 2*len(run.Messages))
-		for _, message := range run.Messages {
-			doubled = append(doubled, message, message)
-		}
-		_, _ = io.WriteString(stdout, strings.Join(doubled, "\n")+"\n")
-		return nil
-	}}
-	c := openFakeCluster(t, api, fake)
-
-	if err := consume(boundedCtx(t), c, run, quietLog(), testBudgets()); err != nil {
-		t.Fatalf("consume with duplicated lines: %v", err)
-	}
-}
-
-// TestConsumeRefusesForeignMessages pins the exactness rule's foreign
-// half: a message this run never produced, read from the target's own
-// Kafka under this run's topic, fails the proof naming the message.
-func TestConsumeRefusesForeignMessages(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.serveWorld(workload.TargetName, "target-kafka-0")
-	run, err := newRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
-		_, _ = io.WriteString(stdout, strings.Join(append(append([]string(nil), run.Messages...), "someone-elses-message"), "\n")+"\n")
-		return nil
-	}}
-	c := openFakeCluster(t, api, fake)
-
-	err = consume(boundedCtx(t), c, run, quietLog(), testBudgets())
-	if err == nil {
-		t.Fatal("consume accepted a foreign message")
-	}
-	for _, want := range []string{"someone-elses-message", "foreign"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("consume failure %q does not name %q", err, want)
-		}
-	}
-}
-
-// TestConsumeNamesMissingMessagesAtTimeout pins the exactness rule's
-// missing half: a target cluster that never serves this run's
-// messages fails the bounded wait naming the messages it is missing.
-func TestConsumeNamesMissingMessagesAtTimeout(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.serveWorld(workload.TargetName, "target-kafka-0")
-	run, err := newRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake := &fakeExecer{}
-	c := openFakeCluster(t, api, fake)
-
-	err = consume(boundedCtx(t), c, run, quietLog(), testBudgets())
-	if err == nil {
-		t.Fatal("consume succeeded with no messages served")
-	}
-	if !strings.Contains(err.Error(), "still missing") || !strings.Contains(err.Error(), run.Messages[0]) {
-		t.Errorf("consume failure %q does not name the missing messages", err)
-	}
-	if !strings.Contains(err.Error(), "KafkaMirrorMaker2") {
-		t.Errorf("consume failure %q does not point at the MirrorMaker 2 the replication rides on", err)
-	}
-}
-
-// TestConsumeCarriesExecFailureInTheObservation pins the failure
-// evidence: a consumer call that fails carries its error into the
-// wait's observation, so the timeout names the cause.
-func TestConsumeCarriesExecFailureInTheObservation(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.serveWorld(workload.TargetName, "target-kafka-0")
-	run, err := newRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, _, _ io.Writer) error {
-		return errors.New("the kubelet refused the exec")
-	}}
-	c := openFakeCluster(t, api, fake)
-
-	err = consume(boundedCtx(t), c, run, quietLog(), testBudgets())
-	if err == nil {
-		t.Fatal("consume succeeded against a failing consumer call")
-	}
-	if !strings.Contains(err.Error(), "the kubelet refused the exec") {
-		t.Errorf("consume failure %q does not carry the exec failure", err)
-	}
-}
-
-// TestConsumeBoundsEveryAttempt pins the per-call bound: a consumer
-// that never exits on its own is cut at the call budget, and the wait
-// still ends at its own.
-func TestConsumeBoundsEveryAttempt(t *testing.T) {
-	api := newFakeAPIServer(t)
-	api.serveWorld(workload.TargetName, "target-kafka-0")
-	run, err := newRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var mu sync.Mutex
-	blocked := time.Duration(0)
-	fake := &fakeExecer{respond: func(ctx context.Context, _ int, _ execCall, _, _ io.Writer) error {
-		start := time.Now()
-		<-ctx.Done()
-		mu.Lock()
-		blocked = time.Since(start)
-		mu.Unlock()
-		return ctx.Err()
-	}}
-	c := openFakeCluster(t, api, fake)
-
-	budgets := testBudgets()
-	budgets.consume = 1500 * time.Millisecond
-	budgets.call = 150 * time.Millisecond
-	start := time.Now()
-	err = consume(boundedCtx(t), c, run, quietLog(), budgets)
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("consume succeeded against a never-exiting consumer")
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if blocked > time.Second {
-		t.Errorf("a consumer attempt blocked for %s, want the call budget to cut it", blocked)
-	}
-	if elapsed > 5*time.Second {
-		t.Errorf("consume took %s against a blocked consumer, want the wait budget to bound it", elapsed)
-	}
-}
-
-// TestConsumeRequiresThisRunsResult pins the guard: consuming needs
-// the Result this run's Produce returned, so one run's proof cannot
-// silently wait on another run's topic.
-func TestConsumeRequiresThisRunsResult(t *testing.T) {
-	if _, err := newRun(); err != nil {
-		t.Fatal(err)
-	}
-	err := Consume(boundedCtx(t), Options{}, Result{})
-	if err == nil {
-		t.Fatal("Consume accepted an empty Result")
-	}
-	if !strings.Contains(err.Error(), "Produce") {
-		t.Errorf("the refusal %q does not name Produce as the Result's source", err)
-	}
-}
-
-// TestOpenClusterRefusesClusterWithoutWorkload pins the discovery's
-// refusal: a cluster without the workload layer's pool, or a pool that
-// reports no broker pods, is refused naming the layer, in seconds —
-// not at a wait's timeout.
-func TestOpenClusterRefusesClusterWithoutWorkload(t *testing.T) {
-	api := newFakeAPIServer(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	_, err := openCluster(ctx, writeKubeconfig(t, api.server.URL))
-	if err == nil {
-		t.Fatal("openCluster accepted a cluster with no node pool")
-	}
-	if !strings.Contains(err.Error(), "workload layer") {
-		t.Errorf("the refusal %q does not name the workload layer", err)
+	if c.exec == nil {
+		t.Error("openCluster built no execer")
 	}
 
 	api.serveNoPods()
-	_, err = openCluster(ctx, writeKubeconfig(t, api.server.URL))
+	_, err = openCluster(boundedCtx(t), writeKubeconfig(t, api.server.URL), 5*time.Second)
 	if err == nil {
 		t.Fatal("openCluster accepted a pool with no broker pods")
 	}
@@ -670,68 +724,182 @@ func TestOpenClusterRefusesClusterWithoutWorkload(t *testing.T) {
 	}
 }
 
-// TestCompareMessages pins the comparison the proof's exactness rule
-// rests on: met only when every expected message is present and
-// nothing foreign arrived, with the gap named otherwise.
-func TestCompareMessages(t *testing.T) {
-	expected := []string{"m1", "m2", "m3"}
-	for _, tc := range []struct {
-		name     string
-		got      []string
-		met      bool
-		mentions []string
-	}{
-		{name: "exactly this run's messages", got: []string{"m1", "m2", "m3"}, met: true},
-		{name: "reordered", got: []string{"m3", "m1", "m2"}, met: true},
-		{name: "duplicated", got: []string{"m1", "m1", "m2", "m3"}, met: true},
-		{name: "nothing read", got: nil, mentions: []string{"m1", "m2", "m3"}},
-		{name: "partial", got: []string{"m2"}, mentions: []string{"m1", "m3"}},
-		{name: "foreign beside complete", got: []string{"m1", "m2", "m3", "intruder"}, mentions: []string{"intruder"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			met, observation := compareMessages(expected, tc.got)
-			if met != tc.met {
-				t.Fatalf("compareMessages(%q) met = %v, want %v (observation: %s)", tc.got, met, tc.met, observation)
-			}
-			for _, want := range tc.mentions {
-				if !strings.Contains(observation, want) {
-					t.Errorf("observation %q does not mention %q", observation, want)
-				}
-			}
-		})
+// TestOpenClusterRefusesClusterWithoutWorkload pins the discovery's
+// refusal: a cluster without the workload layer's pool is refused
+// naming the layer, in seconds — not at a wait's timeout.
+func TestOpenClusterRefusesClusterWithoutWorkload(t *testing.T) {
+	api := newFakeAPIServer(t)
+	ctx := boundedCtx(t)
+
+	_, err := openCluster(ctx, writeKubeconfig(t, api.server.URL), 5*time.Second)
+	if err == nil {
+		t.Fatal("openCluster accepted a cluster with no node pool")
+	}
+	if !strings.Contains(err.Error(), "workload layer") {
+		t.Errorf("the refusal %q does not name the workload layer", err)
 	}
 }
 
-// TestMessageLinesIgnoresEmptyAndCarriageReturns pins the consumer
-// stdout framing: every non-empty line is a payload, and a trailing
-// newline or carriage returns never fake or lose one.
-func TestMessageLinesIgnoresEmptyAndCarriageReturns(t *testing.T) {
-	got := messageLines("m1\r\nm2\n\nm3\n")
-	want := []string{"m1", "m2", "m3"}
-	if len(got) != len(want) {
-		t.Fatalf("messageLines = %q, want %q", got, want)
+// TestOpenClusterBoundsDiscoveryOnAStalledAPIServer pins the
+// discovery bound: an API server that accepts the connection and
+// never answers is refused at the bound, not held — the plain client
+// request carries the discovery's context, which the bound ends.
+func TestOpenClusterBoundsDiscoveryOnAStalledAPIServer(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		<-release
+	}))
+	t.Cleanup(stalled.Close)
+	t.Cleanup(func() { close(release) })
+
+	start := time.Now()
+	_, err := openCluster(context.Background(), writeKubeconfig(t, stalled.URL), 150*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("openCluster succeeded against a stalled API server")
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("messageLines[%d] = %q, want %q", i, got[i], want[i])
+	if elapsed > 3*time.Second {
+		t.Errorf("discovery against a stalled API server took %s, want the discovery bound to cut it", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) == 0 {
+		t.Error("the stalled API server saw no request — the discovery never reached its read")
+	}
+}
+
+// execTransportExecer builds the real pod execer against serverURL —
+// the same kubeconfig load and client construction openCluster does,
+// without the workload-layer discovery — so the exec transport tests
+// drive the real SPDY upgrade path.
+func execTransportExecer(t *testing.T, serverURL string) execer {
+	t.Helper()
+	cfg, err := kube.RESTConfig(writeKubeconfig(t, serverURL))
+	if err != nil {
+		t.Fatalf("loading the kubeconfig: %v", err)
+	}
+	client, err := kube.NewNoRedirectClientFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("building Kubernetes clients: %v", err)
+	}
+	exec, err := podExecer(cfg, client.Clientset, olm.OperatorNamespace)
+	if err != nil {
+		t.Fatalf("building the pod execer: %v", err)
+	}
+	return exec
+}
+
+// execRequestRecord is what the transport tests pin of the request
+// the execer really sends.
+type execRequestRecord struct {
+	method string
+	path   string
+	query  url.Values
+	header http.Header
+}
+
+// TestPodExecerSendsTheRealRequestAndBoundsTheUpgrade pins the real
+// exec request and the upgrade bound: the command rides the request
+// URL as a direct argv on the exec subresource of the named pod and
+// container, the SPDY upgrade is requested with the stream protocols
+// client-go negotiates — and an API server that accepts the exec
+// request and never answers the upgrade is refused at the call's own
+// bound. The SPDY upgrade's response read is context-blind in
+// client-go; the connection this transport dials closes at the
+// context's end, which is what makes the bound real.
+func TestPodExecerSendsTheRealRequestAndBoundsTheUpgrade(t *testing.T) {
+	var mu sync.Mutex
+	var saw *execRequestRecord
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		saw = &execRequestRecord{method: r.Method, path: r.URL.Path, query: r.URL.Query(), header: r.Header.Clone()}
+		mu.Unlock()
+		<-release
+	}))
+	t.Cleanup(stalled.Close)
+	t.Cleanup(func() { close(release) })
+
+	exec := execTransportExecer(t, stalled.URL)
+	argv := []string{consumerBin, "--bootstrap-server", workload.TargetBootstrapService(), "--topic", "t", "--from-beginning"}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	var out, errOut syncBuffer
+	start := time.Now()
+	err := exec(ctx, "broker-pod-0", argv, nil, &out, &errOut)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("the pod exec succeeded against a server that never answers the upgrade")
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("the pod exec took %s against a stalled upgrade, want the call's bound to cut it", elapsed)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if saw == nil {
+		t.Fatal("the stalled server saw no request — the exec never reached its upgrade")
+	}
+	if saw.method != http.MethodPost {
+		t.Errorf("the exec request method = %q, want POST", saw.method)
+	}
+	if want := "/api/v1/namespaces/" + olm.OperatorNamespace + "/pods/broker-pod-0/exec"; saw.path != want {
+		t.Errorf("the exec request path = %q, want %q", saw.path, want)
+	}
+	if got := saw.query["command"]; !argvEqual(got, argv) {
+		t.Errorf("the exec request command = %q, want the direct argv %q", got, argv)
+	}
+	if got := saw.query.Get("container"); got != kafkaContainerName {
+		t.Errorf("the exec request container = %q, want %q", got, kafkaContainerName)
+	}
+	if got := saw.query.Get("stdout"); got != "true" {
+		t.Errorf("the exec request stdout = %q, want true", got)
+	}
+	if got := saw.query.Get("stderr"); got != "true" {
+		t.Errorf("the exec request stderr = %q, want true", got)
+	}
+	if saw.query.Has("stdin") {
+		t.Error("the exec request carries stdin, want none for a call with no stdin")
+	}
+	if got := saw.header.Get("Upgrade"); got != "SPDY/3.1" {
+		t.Errorf("the exec request Upgrade header = %q, want SPDY/3.1", got)
+	}
+	protocols := saw.header.Values("X-Stream-Protocol-Version")
+	found := false
+	for _, p := range protocols {
+		if strings.Contains(p, "v4.channel.k8s.io") {
+			found = true
 		}
 	}
+	if !found {
+		t.Errorf("the exec request protocol versions = %q, want the client-go negotiation set", protocols)
+	}
 }
 
-// TestToolOutputClipsAndPrefersStderr pins the failure-output helper:
-// stderr is the evidence, stdout stands in when stderr is empty, and
-// a long output is clipped to an error message's size.
-func TestToolOutputClipsAndPrefersStderr(t *testing.T) {
-	if got := toolOutput(bytes.Buffer{}, bytes.Buffer{}); got != "" {
-		t.Errorf("toolOutput with no output = %q, want empty", got)
+// TestPodExecerRefusesRedirects pins the exec transport's redirect
+// posture: an API server that answers the exec POST with a redirect
+// is refused — the upgrade never follows one.
+func TestPodExecerRefusesRedirects(t *testing.T) {
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/elsewhere")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(redirect.Close)
+
+	exec := execTransportExecer(t, redirect.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errOut syncBuffer
+	err := exec(ctx, "broker-pod-0", []string{topicsBin, "--version"}, nil, &out, &errOut)
+	if err == nil {
+		t.Fatal("the pod exec followed a redirect")
 	}
-	if got := toolOutput(*bytes.NewBufferString("stdout"), *bytes.NewBufferString("stderr")); !strings.Contains(got, "stderr") {
-		t.Errorf("toolOutput = %q, want the stderr preferred", got)
-	}
-	var long bytes.Buffer
-	long.WriteString(strings.Repeat("x", 4096))
-	got := toolOutput(bytes.Buffer{}, long)
-	if len(got) > 1024+64 {
-		t.Errorf("toolOutput clipped to %d bytes, want ~1024", len(got))
+	if !strings.Contains(err.Error(), "redirect") {
+		t.Errorf("the pod exec failure %q does not name the refused redirect", err)
 	}
 }

@@ -39,6 +39,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
@@ -64,9 +65,14 @@ const (
 const messageCount = 5
 
 // Wait budgets. Fixed constants, not options: bounded waits, the
-// recipe's convention. The unit tests drive the proof through the
-// budgets struct below instead.
+// recipe's convention. The unit tests drive the proof through
+// parameters instead.
 const (
+	// discoveryTimeout bounds the broker-pod discovery — two API
+	// reads against a local API server. A stalled server is refused
+	// at the bound, in seconds, not at a wait's timeout.
+	discoveryTimeout = 30 * time.Second
+
 	// execTimeout bounds each produce-side tool call. The tools run
 	// in an already-running broker pod, so the budget covers the JVM
 	// boot and the metadata round trips with ample headroom.
@@ -88,20 +94,14 @@ const (
 	consumerIdleMs = 10000
 )
 
-// budgets carries the proof's wait bounds, so the unit tests can
-// drive the proof against a fake execer with budgets the test can
-// out-live: exec bounds each produce-side tool call, consume bounds
-// the whole per-target wait, call bounds one consume attempt, and
-// idleMs is the consumer's own idle exit in milliseconds.
-type budgets struct {
-	exec    time.Duration
-	consume time.Duration
-	call    time.Duration
-	idleMs  int
-}
-
-func defaultBudgets() budgets {
-	return budgets{exec: execTimeout, consume: consumeTimeout, call: consumeCallTimeout, idleMs: consumerIdleMs}
+// consumeBudgets carries the consume wait's bounds, so the unit tests
+// can drive the wait against budgets the test can out-live: wait
+// bounds the whole per-target wait, call bounds one consumer attempt,
+// and idleMs is the consumer's own idle exit in milliseconds.
+type consumeBudgets struct {
+	wait   time.Duration
+	call   time.Duration
+	idleMs int
 }
 
 // Options configures one proof run on one cluster.
@@ -136,22 +136,22 @@ func Produce(ctx context.Context, opts Options) (Result, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	c, err := openCluster(ctx, opts.KubeconfigPath)
+	c, err := openCluster(ctx, opts.KubeconfigPath, discoveryTimeout)
 	if err != nil {
 		return Result{}, err
 	}
-	return produce(ctx, c, log, defaultBudgets())
+	return produce(ctx, c, log, execTimeout)
 }
 
-func produce(ctx context.Context, c *cluster, log *slog.Logger, b budgets) (Result, error) {
+func produce(ctx context.Context, c *cluster, log *slog.Logger, execBound time.Duration) (Result, error) {
 	run, err := newRun()
 	if err != nil {
 		return Result{}, err
 	}
 
-	createCtx, cancel := context.WithTimeout(ctx, b.exec)
+	createCtx, cancel := context.WithTimeout(ctx, execBound)
 	defer cancel()
-	var out, errOut bytes.Buffer
+	var out, errOut syncBuffer
 	if err := c.exec(createCtx, c.pod, []string{
 		topicsBin,
 		"--bootstrap-server", workload.SourceBootstrapService(),
@@ -160,13 +160,13 @@ func produce(ctx context.Context, c *cluster, log *slog.Logger, b budgets) (Resu
 		"--partitions", "1",
 		"--replication-factor", "1",
 	}, nil, &out, &errOut); err != nil {
-		return Result{}, fmt.Errorf("creating this run's topic %s on the source Kafka: %w%s", run.Topic, err, toolOutput(out, errOut))
+		return Result{}, fmt.Errorf("creating this run's topic %s on the source Kafka: %w%s", run.Topic, err, toolOutput(&out, &errOut))
 	}
 	log.Info("created this run's topic on the source Kafka", "topic", run.Topic, "brokerPod", c.pod)
 
 	out.Reset()
 	errOut.Reset()
-	produceCtx, cancelProduce := context.WithTimeout(ctx, b.exec)
+	produceCtx, cancelProduce := context.WithTimeout(ctx, execBound)
 	defer cancelProduce()
 	stdin := strings.NewReader(strings.Join(run.Messages, "\n") + "\n")
 	if err := c.exec(produceCtx, c.pod, []string{
@@ -174,7 +174,7 @@ func produce(ctx context.Context, c *cluster, log *slog.Logger, b budgets) (Resu
 		"--bootstrap-server", workload.SourceBootstrapService(),
 		"--topic", run.Topic,
 	}, stdin, &out, &errOut); err != nil {
-		return Result{}, fmt.Errorf("producing this run's %d messages to the source Kafka topic %s: %w%s", len(run.Messages), run.Topic, err, toolOutput(out, errOut))
+		return Result{}, fmt.Errorf("producing this run's %d messages to the source Kafka topic %s: %w%s", len(run.Messages), run.Topic, err, toolOutput(&out, &errOut))
 	}
 	log.Info("produced this run's messages on the source Kafka", "topic", run.Topic, "messages", len(run.Messages))
 	return run, nil
@@ -199,27 +199,24 @@ func Consume(ctx context.Context, opts Options, run Result) error {
 	if log == nil {
 		log = slog.Default()
 	}
-	c, err := openCluster(ctx, opts.KubeconfigPath)
+	c, err := openCluster(ctx, opts.KubeconfigPath, discoveryTimeout)
 	if err != nil {
 		return err
 	}
-	return consume(ctx, c, run, log, defaultBudgets())
+	return consume(ctx, c, run, log, consumeBudgets{wait: consumeTimeout, call: consumeCallTimeout, idleMs: consumerIdleMs})
 }
 
-func consume(ctx context.Context, c *cluster, run Result, log *slog.Logger, b budgets) error {
-	if run.Topic == "" || len(run.Messages) == 0 {
-		return errors.New("strimzi proof: Consume needs this run's Result from Produce")
-	}
+func consume(ctx context.Context, c *cluster, run Result, log *slog.Logger, b consumeBudgets) error {
 	mirrored := workload.MirrorSourceAlias + "." + run.Topic
 	log.Info("waiting for this run's messages on the target Kafka", "topic", mirrored, "brokerPod", c.pod, "messages", len(run.Messages))
-	err := kube.WaitForCondition(ctx, b.consume,
+	err := kube.WaitForCondition(ctx, b.wait,
 		fmt.Sprintf("this run's %d messages becoming consumable from the Kafka %s/%s under the mirrored name %s", len(run.Messages), olm.OperatorNamespace, workload.TargetName, mirrored),
 		fmt.Sprintf("this run's messages did not become consumable from the Kafka %s/%s on this cluster — MirrorMaker 2 replicates them from the source cluster, so read the KafkaMirrorMaker2 %s/%s conditions and its connector's logs; the cluster is left in place for debugging (kind-ocp delete cleans up)",
 			olm.OperatorNamespace, workload.TargetName, olm.OperatorNamespace, workload.MirrorName),
 		func(ctx context.Context) (bool, string) {
 			callCtx, cancel := context.WithTimeout(ctx, b.call)
 			defer cancel()
-			var stdout, stderr bytes.Buffer
+			var stdout, stderr syncBuffer
 			execErr := c.exec(callCtx, c.pod, []string{
 				consumerBin,
 				"--bootstrap-server", workload.TargetBootstrapService(),
@@ -227,11 +224,16 @@ func consume(ctx context.Context, c *cluster, run Result, log *slog.Logger, b bu
 				"--from-beginning",
 				"--timeout-ms", strconv.Itoa(b.idleMs),
 			}, nil, &stdout, &stderr)
-			met, observation := compareMessages(run.Messages, messageLines(stdout.String()))
-			if !met && execErr != nil {
-				observation += "; the consumer call failed: " + execErr.Error()
+			// The consumer's own idle exit ends a completed call with
+			// no error, so a completed read is the only read: output
+			// from a call that failed or was cut off proves nothing,
+			// however much of it arrived. A canceled exec can also
+			// return before client-go's copy goroutines stop writing,
+			// which is why the capture is synchronized.
+			if execErr != nil {
+				return false, "the consumer call did not complete: " + execErr.Error()
 			}
-			return met, observation
+			return compareMessages(run.Messages, messageLines(stdout.String()))
 		})
 	if err != nil {
 		return err
@@ -259,17 +261,20 @@ func newRun() (Result, error) {
 	return run, nil
 }
 
-// messageLines splits a consumer's stdout into message payloads: the
-// console consumer prints one payload per line and its diagnostics to
-// stderr, so every non-empty stdout line is a payload.
+// messageLines splits a consumer's stdout into message payloads. The
+// console consumer prints one payload per line, so the payloads are
+// the lines with the line terminator removed — nothing else: a blank
+// line is a blank payload, and any other byte a payload carries is
+// payload. This run's payloads are single-line and non-blank by
+// construction, so the comparison stays exact: nothing foreign can be
+// normalized into matching one of this run's messages, or into
+// vanishing.
 func messageLines(stdout string) []string {
-	var lines []string
-	for _, line := range strings.Split(stdout, "\n") {
-		if line = strings.TrimRight(line, "\r"); line != "" {
-			lines = append(lines, line)
-		}
+	stdout = strings.TrimSuffix(stdout, "\n")
+	if stdout == "" {
+		return nil
 	}
-	return lines
+	return strings.Split(stdout, "\n")
 }
 
 // compareMessages reports whether a consumer's read is exactly this
@@ -306,10 +311,46 @@ func compareMessages(expected, got []string) (bool, string) {
 	}
 }
 
+// syncBuffer is a mutex-guarded capture buffer. A canceled exec can
+// return while client-go's copy goroutines still write to the
+// streams — they are joined before a successful return only — so a
+// buffer the proof reads after a failed call must be safe to read
+// concurrently with those writers.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) WriteString(s string) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.WriteString(s)
+}
+
 // toolOutput renders a failed tool call's own output for the error
 // line, clipped: the console tools' diagnostics can carry a stack
-// trace, and an error message is not the place for one.
-func toolOutput(out, errOut bytes.Buffer) string {
+// trace, and an error message is not the place for one. The capture
+// is synchronized, so a partial read of a cut-off call is safe to
+// include — evidence, never proof.
+func toolOutput(out, errOut *syncBuffer) string {
 	output := errOut.String()
 	if output == "" {
 		output = out.String()

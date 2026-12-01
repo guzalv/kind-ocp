@@ -2475,8 +2475,13 @@ every claim was read from the named source, not assumed.
   listener; `Consume` then waits, bounded, until a consumer reading
   one target cluster's own Kafka — that cluster's own bootstrap
   service, from the beginning, under the mirrored name
-  `<source alias>.<topic>` — receives exactly this run's messages:
-  every one present, nothing foreign. Duplicates collapse (a consumer
+  `<source alias>.<topic>` — receives exactly this run's messages,
+  but only from a call that completed: the consumer's own idle exit
+  (`--timeout-ms`) is the tool's normal end-of-read path and ends a
+  completed call with exit 0 and no error, so a call that failed or
+  was cut off is not a read — its output proves nothing however much
+  of it arrived, and the wait's failure names the call's cause. Every
+  message present, nothing foreign. Duplicates collapse (a consumer
   rebalance can re-print a line; the proof is what was read, not how
   many times), a foreign message fails the proof naming it, and the
   timeout names the messages still missing. The comparison needs no
@@ -2499,15 +2504,33 @@ every claim was read from the named source, not assumed.
   bounded. The exec transport is SPDY over the exec subresource
   through client-go's own redirect-rejecting executor
   (`NewSPDYExecutorRejectRedirects`) built from the same hardened
-  `rest.Config` the reads use; the broker pod is the one the workload
-  layer's node pool reports (its status label selector — the same
-  read the Kafka wait verifies brokers with, exported as
+  `rest.Config` the reads use, with one deliberate divergence from
+  client-go's own `RoundTripperFor`: the SPDY round tripper reads the
+  upgrade response off the raw connection with no deadline, and
+  `StreamWithContext` does not select on the context until that
+  negotiation returns, so an API server that accepts the exec request
+  and then stalls would outlive every bound the proof sets (verified
+  against a withheld-response server: the stock transport stays
+  blocked past a 250 ms context for at least 5 s, indefinitely). The
+  transport therefore dials through a `DialContext` of its own that
+  returns connections bound to the request's context — the context
+  closes the connection, which ends the read at the bound. The
+  kubeconfigs this proof loads point at the local kind API server,
+  which no configured proxy serves (loopback is never proxied), so
+  trading the proxied dial for this one changes nothing for them, and
+  TLS verification is unchanged (the kubeconfig's own CA and client
+  certificate; a config with no TLS material gets an empty config —
+  system roots — never an unverified one). The broker pod is the one
+  the workload layer's node pool reports (its status label selector —
+  the same read the Kafka wait verifies brokers with, exported as
   `workload.BrokerPods`), and a cluster without the workload layer is
-  refused in seconds naming the layer, not at a wait's timeout. The
-  bootstrap addresses are the workload layer's own
-  `SourceBootstrapService`/`TargetBootstrapService` and the mirrored
-  prefix the render's `MirrorSourceAlias`, so the proof dials and
-  reads exactly what the workloads serve — one source of truth.
+  refused in seconds naming the layer, not at a wait's timeout — the
+  discovery reads run under their own bound for the same reason the
+  upgrade read does. The bootstrap addresses are the workload layer's
+  own `SourceBootstrapService`/`TargetBootstrapService` and the
+  mirrored prefix the render's `MirrorSourceAlias`, so the proof
+  dials and reads exactly what the workloads serve — one source of
+  truth.
 - Every budget is fixed and every call is bounded: each produce-side
   tool call carries a 2-minute deadline (the tools run in an
   already-running broker pod, so that is JVM boot plus metadata with
@@ -2524,21 +2547,40 @@ every claim was read from the named source, not assumed.
   is missing. The consumer's random group ids and this run's topics
   are the gate's only residue, both bounded by the run and both
   removed by `kind-ocp delete` with the cluster.
-- Hermetic proof: a fake apiserver serves the two reads the
-  discovery makes (the node pool carrying its status selector, and
-  the pod collection that selector lists, filtered the way the real
-  apiserver filters), so the discovery runs through the real client
-  path; a fake execer replaces the SPDY boundary no fake apiserver
-  can speak, pinning the argv of every tool call (explicit topic
-  creation with `--partitions 1 --replication-factor 1`; the
-  producer's `--bootstrap-server`/`--topic`; the consumer's mirrored
-  topic, `--from-beginning`, and the idle exit), the producer's stdin
+- Hermetic proof: a fake execer replaces the SPDY boundary no fake
+  apiserver can speak, and the scenario tests build the cluster face
+  directly around it — one injectable exec function — pinning the
+  argv of every tool call (explicit topic creation with
+  `--partitions 1 --replication-factor 1`; the producer's
+  `--bootstrap-server`/`--topic`; the consumer's mirrored topic,
+  `--from-beginning`, and the idle exit), the producer's stdin
   (exactly this run's messages), the retry-until-complete shape, the
   duplicate tolerance, the foreign-message refusal, the
-  missing-messages timeout, the exec-failure evidence, and the
-  per-call bound (a never-exiting consumer is cut at the call budget
-  and the wait still ends at its own). The comparison itself is
-  table-tested. The SPDY transport is live-proven below.
+  missing-messages timeout, the completed-read refusal (matching
+  output from a failed call never passes), the exec-failure
+  evidence, and the per-call bound (a never-exiting consumer is cut
+  at the call budget and the wait still ends at its own). The two
+  boundaries the fake execer abstracts each get their own test
+  against a real client path: the broker-pod discovery runs against
+  a fake apiserver serving the two reads it makes (the node pool
+  carrying its status selector, and the pod collection that selector
+  lists, filtered the way the real apiserver filters), including a
+  withheld-response server proving the discovery bound; and the exec
+  transport runs against HTTP servers that pin the real request
+  (POST on the exec subresource, the direct argv in the query, the
+  kafka container, the SPDY upgrade headers) and its bounds — a
+  server that withholds the upgrade response is refused at the
+  call's own bound (the stock client-go transport stays blocked
+  there), and one that answers the POST with a redirect is refused.
+  The comparison itself is table-tested, including payload fidelity:
+  the consumer's stdout lines are payloads with nothing normalized
+  away — a blank line is a blank payload and a carriage return is
+  payload bytes — so nothing foreign can be normalized into matching
+  this run's messages or into vanishing. The capture buffers the
+  proof reads are mutex-guarded, because a canceled exec can return
+  while client-go's copy goroutines still write (they are joined
+  before a successful return only). The SPDY transport is
+  live-proven below.
 - Live proof 2026-12-01 (arm64, on the converged default prefix —
   every prior layer a no-op): the first run created the run-unique
   topic `gate-1796087394-39565b791cd90d7d` on cluster 1, produced
