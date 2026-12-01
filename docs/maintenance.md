@@ -33,6 +33,26 @@ The pin table itself lives in the root README ("Defaults and pins").
 - **StackRox charts (example)**: record the new version and digest from
   `https://charts.stackrox.io/index.yaml` in `examples/stackrox/chartpins`
   and run the example once.
+- **Strimzi catalog (example)**: the bundle, CSV version, Kafka
+  version/image, and catalog server image all live in
+  `examples/strimzi/strimizipins` and move together. A bump is: resolve
+  the new OperatorHub community-operators bundle digest for the
+  strimzi-1.x channel head, edit `BundleImage` (and with it
+  `OperatorVersion`, `KafkaVersion`, `KafkaImage` — the values the
+  pinned CSV's image map carries), run `make pin-strimzi-catalog` (it
+  hash-verifies the bundle against its pin, refuses non-digest image
+  references, and verifies linux/amd64 and linux/arm64 before writing),
+  commit the regenerated `examples/strimzi/catalog/manifests`, then
+  delete and re-create the clusters before running the example — the
+  install's binding gate refuses a cluster whose catalog server was
+  staged from different bytes. `CatalogServerImage` is retied only when
+  the OLM release moves (the operator-registry release that release's
+  go.mod names); `CraneVersion` bumps alone, re-running
+  `make pin-strimzi-catalog` expecting byte-identical output. The
+  weekly staleness report covers the release (GitHub listing), the
+  catalog server image (quay same-tag), and the crane pin; the
+  bundle/Kafka digests are recorded exclusions there (digest-only,
+  re-derived by the regeneration).
 - **Consumer actions**: the `kind_ocp_version` input default
   (kept identical in `.github/actions/create/action.yml` and
   `.github/actions/delete/action.yml`), the `go_version` default (must satisfy

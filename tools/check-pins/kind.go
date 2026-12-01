@@ -165,6 +165,18 @@ func fetchGitHubRelease(ctx context.Context, c *boundedClient, url string) (gith
 // are not plain vX.Y.Z release tags are skipped. Every error carries
 // a fixed reason: no upstream tag string is echoed.
 func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) (string, [3]int, error) {
+	return newestStableReleaseParsing(ctx, c, apiBase, releaseTagVersion)
+}
+
+// newestStablePlainRelease is the same listing walk for repositories
+// whose release tags carry no v prefix (Strimzi's plain X.Y.Z); the
+// walk's rules are identical, only the tag spelling differs.
+func newestStablePlainRelease(ctx context.Context, c *boundedClient, apiBase string) (string, [3]int, error) {
+	return newestStableReleaseParsing(ctx, c, apiBase, parseReleaseVersion)
+}
+
+// newestStableReleaseParsing is the listing walk over one tag parser.
+func newestStableReleaseParsing(ctx context.Context, c *boundedClient, apiBase string, parseTag func(string) ([3]int, bool)) (string, [3]int, error) {
 	var newestTag string
 	var newest [3]int
 	found := false
@@ -194,7 +206,7 @@ func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) 
 			if *release.Draft || *release.Prerelease {
 				continue
 			}
-			version, ok := releaseTagVersion(release.TagName)
+			version, ok := parseTag(release.TagName)
 			if !ok {
 				continue
 			}
@@ -204,7 +216,7 @@ func newestStableRelease(ctx context.Context, c *boundedClient, apiBase string) 
 		}
 		if len(listing) < releasesPerPage {
 			if !found {
-				return "", [3]int{}, fmt.Errorf("the release listing carries no stable vX.Y.Z release")
+				return "", [3]int{}, fmt.Errorf("the release listing carries no stable release of the tag shape the newest-release comparison reads")
 			}
 			return newestTag, newest, nil
 		}

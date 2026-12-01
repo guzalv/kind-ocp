@@ -4,11 +4,12 @@
 // `.github/workflows/pins-stale.yaml` (and from `make check-pins`);
 // it is deliberately not part of PR CI, which stays network-free.
 //
-// The inventory is the README "Defaults and pins" table plus the CO
-// proof's tooling pins. Every pin is read from the code that enforces
-// it — never duplicated here, so the report cannot drift from the pins
-// it reports on. Entries with no reviewed source policy appear as
-// excluded with the recorded reason; nothing is silently absent.
+// The inventory is the README "Defaults and pins" table plus the
+// examples' and the CO proof's tooling pins. Every pin is read from
+// the code that enforces it — never duplicated here, so the report
+// cannot drift from the pins it reports on. Entries with no reviewed
+// source policy appear as excluded with the recorded reason; nothing
+// is silently absent.
 //
 // Every checkable source reports exactly one of current, drifted, or
 // unknown. An outage is unknown with the reason, never drift, and

@@ -8,6 +8,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
+	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
@@ -231,6 +232,61 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			outcome: result{
 				state:  stateExcluded,
 				reason: "a development feed (compliance-operator-bundle:latest), not a stable Red Hat CO release; the digest is re-derived when the CO-proof pins bump (roadmap-determined)",
+			},
+		},
+		{
+			name: "Strimzi operator release (example)",
+			pins: []string{
+				fmt.Sprintf("operator/CSV version %s", strimizipins.OperatorVersion),
+			},
+			enforcing: "examples/strimzi/strimizipins/pins.go (OperatorVersion)",
+			bump:      "resolve the new OperatorHub community-operators bundle digest for the strimzi-1.x channel head, then follow the Strimzi bundle entry's bump below — the version and the bundle move together (the regeneration tool refuses a bundle whose CSV version disagrees with OperatorVersion)",
+			check:     &sourceCheck{check: checkStrimzi, hosts: strimziHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name:      "Strimzi catalog server image (example)",
+			pins:      []string{strimizipins.CatalogServerImage},
+			enforcing: "examples/strimzi/strimizipins/pins.go (CatalogServerImage)",
+			bump:      "retie CatalogServerImage in examples/strimzi/strimizipins/pins.go to the operator-registry release the pinned OLM release's go.mod names (the plain quay.io/operator-framework/opm image — multi-arch, unlike the configmap-operator-registry image), then make pin-strimzi-catalog and a fresh example run; the install's binding gate refuses a cluster whose catalog server was staged from different bytes, so the bump is delete-and-recreate for the clusters",
+			check:     &sourceCheck{check: checkStrimziOPM, hosts: quayPinsHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "Strimzi crane (registry reader)",
+			pins: []string{
+				strimizipins.CraneModule + " " + strimizipins.CraneVersion,
+			},
+			enforcing: "examples/strimzi/strimizipins/pins.go (CraneModule, CraneVersion)",
+			bump:      "read the release notes, bump CraneVersion in examples/strimzi/strimizipins/pins.go, re-run make pin-strimzi-catalog expecting byte-identical output; reassess the GO-2026-6865 advisory recorded on the pin (the example's copy is independent of the CO proof's)",
+			check: &sourceCheck{
+				check: func(ctx context.Context, c *boundedClient) (result, error) {
+					return checkCraneAgainst(ctx, c, strimizipins.CraneModule, strimizipins.CraneVersion)
+				},
+				hosts: craneHosts,
+			},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "Strimzi bundle and CSV image digests (example)",
+			pins: []string{
+				strimizipins.BundleImage,
+				fmt.Sprintf("Kafka %s -> %s", strimizipins.KafkaVersion, strimizipins.KafkaImage),
+			},
+			enforcing: "examples/strimzi/strimizipins/pins.go (BundleImage, KafkaVersion, KafkaImage)",
+			bump:      "edit BundleImage (and with it OperatorVersion, KafkaVersion, KafkaImage) in examples/strimzi/strimizipins/pins.go, run make pin-strimzi-catalog, commit the regenerated manifests, then delete and re-create the clusters before running the example",
+			outcome: result{
+				state:  stateExcluded,
+				reason: "digest-only references with no tag to compare: the bundle digest is the operatorhub.io catalog's strimzi-1.x channel head and the Kafka image is the pinned bundle's own CSV image-map value, so their comparison sources are the catalog image and the bundle — multi-gigabyte reads the weekly check does not make, and ones the regeneration already performs; make pin-strimzi-catalog re-derives both and refuses a CSV version or image map that disagrees with the pins, so the digests cannot drift from the committed content unnoticed",
 			},
 		},
 		{

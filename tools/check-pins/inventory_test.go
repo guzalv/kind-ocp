@@ -9,6 +9,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
+	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
@@ -39,6 +40,10 @@ func TestInventoryEntrySet(t *testing.T) {
 		"CO proof catalog server image",
 		"CO proof crane (registry reader)",
 		"CO proof bundle image (GHCR :latest feed)",
+		"Strimzi operator release (example)",
+		"Strimzi catalog server image (example)",
+		"Strimzi crane (registry reader)",
+		"Strimzi bundle and CSV image digests (example)",
 		"scc-admission builder image",
 		"kind-ocp release (consumer actions)",
 		"consumer-action toolchain pins (setup-go, checkout, go_version)",
@@ -108,13 +113,44 @@ func TestInventoryRecordsTheCatalogServerExclusion(t *testing.T) {
 	}
 }
 
+// TestInventoryRecordsTheStrimziCSVDigestExclusion pins the Strimzi
+// bundle entry's recorded decision: the bundle and CSV image digests
+// are excluded — no checker wired — with a reason naming the evidence
+// (digest-only references with no tag to compare, derived from the
+// operatorhub.io catalog's channel head and the pinned bundle's own
+// CSV) and the re-derivation path (make pin-strimzi-catalog).
+func TestInventoryRecordsTheStrimziCSVDigestExclusion(t *testing.T) {
+	var bundle entry
+	for _, e := range fixtureInventory(t) {
+		if e.name == "Strimzi bundle and CSV image digests (example)" {
+			bundle = e
+			break
+		}
+	}
+	if bundle.name == "" {
+		t.Fatal("no inventory entry named \"Strimzi bundle and CSV image digests (example)\"")
+	}
+	if bundle.check != nil {
+		t.Error("the Strimzi bundle entry wires a checker; the recorded decision is an exclusion")
+	}
+	if bundle.outcome.state != stateExcluded {
+		t.Fatalf("the Strimzi bundle entry outcome is %v, want excluded", bundle.outcome.state)
+	}
+	for _, want := range []string{"digest-only", "no tag to compare", "operatorhub.io catalog", "make pin-strimzi-catalog", "re-derives"} {
+		if !strings.Contains(bundle.outcome.reason, want) {
+			t.Errorf("the exclusion reason does not name %q: %s", want, bundle.outcome.reason)
+		}
+	}
+}
+
 // TestInventoryWiresTheLandedCheckers pins the checker wiring: the
-// seven landed source checks are attached to their entries with their
+// ten landed source checks are attached to their entries with their
 // own host allowlists, and only those. Each wired checker runs
 // through the driver's own construction against the canned sources,
-// and classifies: five current against the real pinned bytes, and OLM
-// and the Quay :master pins drifted — their synthetic canned bodies
-// cannot hash to the production reviewed digests.
+// and classifies: seven current against the real pinned bytes, and
+// OLM, the Quay :master pins, and the Strimzi catalog server image
+// drifted — their synthetic canned bodies cannot hash to the
+// production reviewed digests.
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
@@ -126,6 +162,9 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"StackRox charts (example)":                        stateCurrent,
 		"CO proof workload image pins (Quay :master feed)": stateDrifted,
 		"CO proof crane (registry reader)":                 stateCurrent,
+		"Strimzi operator release (example)":               stateCurrent,
+		"Strimzi catalog server image (example)":           stateDrifted,
+		"Strimzi crane (registry reader)":                  stateCurrent,
 	}
 	var wired []string
 	for _, e := range entries {
@@ -153,6 +192,9 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"StackRox charts (example)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof crane (registry reader)",
+		"Strimzi operator release (example)",
+		"Strimzi catalog server image (example)",
+		"Strimzi crane (registry reader)",
 	}
 	if !slices.Equal(wired, want) {
 		t.Errorf("entries carrying a wired checker:\n got  %v\n want %v", wired, want)
@@ -173,6 +215,10 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 		{"CO proof catalog server image", "internal/verify/compliance/compliance.go"},
 		{"CO proof crane (registry reader)", "internal/verify/compliance/pins.go"},
 		{"CO proof bundle image (GHCR :latest feed)", "internal/verify/compliance/pins.go"},
+		{"Strimzi operator release (example)", "examples/strimzi/strimizipins/pins.go"},
+		{"Strimzi catalog server image (example)", "examples/strimzi/strimizipins/pins.go"},
+		{"Strimzi crane (registry reader)", "examples/strimzi/strimizipins/pins.go"},
+		{"Strimzi bundle and CSV image digests (example)", "examples/strimzi/strimizipins/pins.go"},
 		{"scc-admission builder image", "internal/layers/sccadmission/render.go"},
 		{"kind-ocp release (consumer actions)", ".github/actions/create/action.yml"},
 		{"consumer-action toolchain pins (setup-go, checkout, go_version)", ".github/workflows/action-self-test.yaml"},
@@ -309,6 +355,11 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 	assertContains("CO proof crane (registry reader)", compliance.CraneModule+" "+compliance.CraneVersion)
 	assertContains("CO proof bundle image (GHCR :latest feed)", compliance.BundleImage)
 	assertContains("scc-admission builder image", sccadmission.DefaultBuilderImage)
+	assertContains("Strimzi operator release (example)", strimizipins.OperatorVersion)
+	assertContains("Strimzi catalog server image (example)", strimizipins.CatalogServerImage)
+	assertContains("Strimzi crane (registry reader)", strimizipins.CraneModule+" "+strimizipins.CraneVersion)
+	assertContains("Strimzi bundle and CSV image digests (example)", strimizipins.BundleImage)
+	assertContains("Strimzi bundle and CSV image digests (example)", strimizipins.KafkaVersion+" -> "+strimizipins.KafkaImage)
 
 	// The consumer-action pins come from the fixture files, whose
 	// values differ from the checked-in ones.

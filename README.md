@@ -6,7 +6,8 @@ The layers provide the OpenShift API surface and admission behavior that
 StackRox Central/Sensor and the Compliance Operator depend on. The repo
 creates clusters; it deploys nothing: the [Compliance Operator fitness
 proof](#the-compliance-operator-proof) (an integration test) and the
-[StackRox example](examples/stackrox) live outside the create path by
+[StackRox](examples/stackrox) and [Strimzi](examples/strimzi) examples
+live outside the create path by
 design — they prove the clusters are fit, they are not product
 functionality. It exists because multi-cluster OpenShift e2e work has
 nowhere cheap to run: kind-ocp turns one Docker daemon into N OCP-like
@@ -27,6 +28,13 @@ work properly"; the round trip between them is proven by neither:
   (`env.openshift: false` for both charts): StackRox's OpenShift
   deployment mode — the SCC and Route paths — is not exercised and not
   supported by the example.
+- The **Strimzi example** deploys the Strimzi Kafka operator through
+  OLM from its own pinned community catalog on every cluster, a source
+  Kafka on cluster 1, and a target Kafka plus one MirrorMaker 2 on
+  every cluster 2..N, and proves the replication end to end: a topic
+  produced on cluster 1's source Kafka is readable — exactly this
+  run's messages — from every target cluster's own Kafka. It proves
+  the substrate serves workloads beyond the StackRox/CO audience.
 - **Not proven by anything**: a Central-driven scan-to-results round
   trip (a user requesting a scan in Central and Compliance results
   flowing back). No test drives a scan from Central. The scans that run
@@ -66,7 +74,10 @@ records, _ := client.Create(ctx)   // create-or-reuse, layers applied
 The [StackRox example](examples/stackrox) shows the full pattern: it
 resolves a config, creates the clusters through the façade, and deploys
 Central on cluster 1 with Sensor on 2..N over a NodePort on the shared
-kind network.
+kind network. The [Strimzi example](examples/strimzi) is the second
+instance of the same pattern for an unrelated workload: the Kafka
+operator through OLM, with cross-cluster topic replication over the
+same shared network.
 
 ## Prerequisites
 
@@ -126,7 +137,8 @@ under `internal/`: kind-as-library (`internal/provider/kind/`, pinned in
 go.mod), state, kube helpers, and `internal/layers/<name>/` for the six
 builtin layers. Supporting trees: `assets/` (embedded manifests +
 webhook source), `tools/` (regeneration and pinning tools),
-`test/integration/`, `examples/stackrox` (example only), and
+`test/integration/`, `examples/stackrox` and `examples/strimzi`
+(example only), and
 `internal/verify/` (the CO proof, imported only by tests, never by
 create).
 
@@ -376,6 +388,7 @@ struct for its own.
 | scc-admission scope | watched namespace `openshift-compliance`, injected UID `1001` | `layers.scc-admission.*` |
 | CO catalog (proof only) | committed manifests in `internal/verify/compliance/catalog`, every image digest-pinned, served by `ghcr.io/complianceascode/compliance-operator-catalog@sha256:b5ad7b09…` | `make pin-compliance-catalog` |
 | StackRox charts (example only) | `stackrox-{central,secured-cluster-services} 500.0.0`, tarballs SHA-256-verified | constants in `examples/stackrox/chartpins` |
+| Strimzi catalog (example only) | the OperatorHub community bundle `strimzi-kafka-operator@sha256:85796fd7…` (CSV `1.3.2`, Kafka `4.3.2` digest-pinned from its image map), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `examples/strimzi/catalog` | constants in `examples/strimzi/strimizipins` — `make pin-strimzi-catalog` |
 | kind-ocp release (consumer actions) | `v0.1.1` via `go install` | `kind_ocp_version` action input |
 | Go toolchain (consumer actions) | `1.27.4` (the pinned release's go.mod minimum) | `go_version` action input |
 | actions used by the consumer actions | `actions/setup-go v7.1.0` (create + delete), `actions/checkout v7.0.1` (self-test), SHA-pinned | edit `.github/actions/{create,delete}/action.yml` and

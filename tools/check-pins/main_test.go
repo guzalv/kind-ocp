@@ -61,6 +61,10 @@ func TestRunProducesACompleteReport(t *testing.T) {
 		"CO proof catalog server image",
 		"CO proof crane (registry reader)",
 		"CO proof bundle image (GHCR :latest feed)",
+		"Strimzi operator release (example)",
+		"Strimzi catalog server image (example)",
+		"Strimzi crane (registry reader)",
+		"Strimzi bundle and CSV image digests (example)",
 		"scc-admission builder image",
 		"kind-ocp release (consumer actions)",
 		"consumer-action toolchain pins (setup-go, checkout, go_version)",
@@ -69,24 +73,24 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing the entry %q", name)
 		}
 	}
-	// The seven landed checks ran and classified against the canned
-	// sources, the catalog server image carries its recorded
-	// exclusion, and the summary counts match: 5 current, 2 drifted,
-	// 0 unknown, 5 excluded — a complete report classifies
-	// everything.
+	// The ten landed checks ran and classified against the canned
+	// sources, the excluded entries carry their recorded exclusions,
+	// and the summary counts match: 7 current, 3 drifted, 0 unknown,
+	// 6 excluded — a complete report classifies everything.
 	for _, want := range []string{
-		"12 entries: 5 current, 2 drifted, 0 unknown, 5 excluded",
+		"16 entries: 7 current, 3 drifted, 0 unknown, 6 excluded",
 		"status:    current — the kind ",
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",
+		"status:    current — no Strimzi release newer than ",
 		"status:    excluded — no stable upstream tag exists",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the report is missing %q", want)
 		}
 	}
-	if got := strings.Count(got, "status:    drifted\n"); got != 2 {
-		t.Errorf("the report carries %d plain drifted statuses, want 2 (OLM and the Quay pins)", got)
+	if got := strings.Count(got, "status:    drifted\n"); got != 3 {
+		t.Errorf("the report carries %d plain drifted statuses, want 3 (OLM, the Quay pins, and the Strimzi catalog server image)", got)
 	}
 }
 

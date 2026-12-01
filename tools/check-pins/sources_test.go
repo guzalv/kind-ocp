@@ -20,6 +20,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
+	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
@@ -113,6 +114,23 @@ func quayPinsTestClient(tr *fakeTransport) *boundedClient {
 // craneTestClient builds the crane checker's client the same way.
 func craneTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, craneHosts...)
+	c.sleep = (&recordedSleeper{}).sleep
+	return c
+}
+
+// strimziTestClient builds the Strimzi release checker's client the
+// same way.
+func strimziTestClient(tr *fakeTransport) *boundedClient {
+	c := newBoundedClient(tr, strimziHosts...)
+	c.sleep = (&recordedSleeper{}).sleep
+	return c
+}
+
+// strimziOPMTestClient builds the Strimzi catalog-server image
+// checker's client the same way, over the quay.io allowlist its
+// registry read (and any token handshake) runs under.
+func strimziOPMTestClient(tr *fakeTransport) *boundedClient {
+	c := newBoundedClient(tr, quayPinsHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
 }
@@ -606,10 +624,11 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 
 // cannedSourcesTransport serves canned sources under which every
 // landed check completes a real comparison against the real pins:
-// five checkers classify current; OLM and the Quay :master pins
-// classify drifted (synthetic bodies cannot hash to the production
-// reviewed digests), pinning the contract that a drifted entry still
-// completes the report, exit 0.
+// seven checkers classify current; OLM, the Quay :master pins, and
+// the Strimzi catalog server image classify drifted (synthetic
+// bodies cannot hash to the production reviewed digests), pinning
+// the contract that a drifted entry still completes the report, exit
+// 0.
 func cannedSourcesTransport(t *testing.T) *fakeTransport {
 	return &fakeTransport{
 		queues: cincinnatiQueues(openshiftapicrds.ModuleCommit),
@@ -620,7 +639,21 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 			chartsFiles(t, chartsCurrentEntries(), nil),
 			quayPinsCannedFiles(t),
 			craneCannedFiles(),
+			strimziReleaseFiles(strimziCurrentListing()),
+			strimziOPMCannedFiles(t),
 		),
+	}
+}
+
+// strimziOPMCannedFiles serves one synthetic manifest at the pinned
+// opm tag's manifest URL — a valid registry manifest whose bytes
+// cannot hash to the production digest, so the canned source
+// classifies the entry drifted (the same contract the Quay :master
+// fixtures pin).
+func strimziOPMCannedFiles(t *testing.T) map[string]fakeResponse {
+	t.Helper()
+	return map[string]fakeResponse{
+		strimziOPMManifestURL(t, strimizipins.CatalogServerImage): {status: 200, body: manifestWithLayers("canned strimzi opm fixture body")},
 	}
 }
 

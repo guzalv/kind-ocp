@@ -318,7 +318,7 @@ func TestCheckKindListingWalk(t *testing.T) {
 		if res.state != stateUnknown {
 			t.Fatalf("state = %v, want unknown for a listing with no stable release; details %+v", res.state, res.details)
 		}
-		if !strings.Contains(res.reason, "carries no stable vX.Y.Z release") {
+		if !strings.Contains(res.reason, "carries no stable release") {
 			t.Errorf("the unknown reason does not name the empty determination: %q", res.reason)
 		}
 	})

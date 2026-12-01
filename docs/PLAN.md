@@ -1270,7 +1270,7 @@ Decisions beyond the sources:
   parsers (the renderer escapes every control character and doubles
   every `#`).
 
-- [ ] **Operator starter: Strimzi (Kafka).** A second tested example
+- [x] **Operator starter: Strimzi (Kafka).** A second tested example
   for a workload unrelated to StackRox/CO, proving the substrate serves
   the general OCP-reliant audience: `examples/strimzi`, an
   `examples/stackrox`-shaped recipe using only kind-ocp's public
@@ -1365,7 +1365,7 @@ Decisions beyond the sources:
     the end-to-end cross-cluster proof. Converging re-runs re-prove
     the gate with their own new messages. The run prints what it
     proved and the exact cleanup command.
-  - [ ] 5. **Pins inventory and docs.** check-pins inventory entries
+  - [x] 5. **Pins inventory and docs.** check-pins inventory entries
     (or recorded exclusions with real reasons) for every new pinned
     input: the Strimzi release via the GitHub release listing, the
     opm server image via the quay same-tag rule, the crane pin, the
@@ -2604,4 +2604,60 @@ every claim was read from the named source, not assumed.
   substrate's own olm-layer manifest fetch with a 618 jwt:expired
   twice (curl and a plain Go http.Get to the same URL answered 200
   before and after), the run refused before any example code ran,
-  and the retry converged.
+  and the retry converged. The review round that followed (98dd520)
+  re-proved the gate live twice more through the reworked transport
+  — the run-unique topics `gate-1796090348-5ccefda48d288d69` and
+  `gate-1796090381-e7a29f6c74d56a98`, exit 0 both times, ~29 s wall
+  — and an independent kubectl read of the second run's mirrored
+  topic on cluster 2 showed exactly its own five messages.
+
+### The pins inventory and docs (increment 5)
+
+- Four inventory entries, three wired checkers and one recorded
+  exclusion, every pin read from `strimizipins` — the single source —
+  so the report cannot drift from the pins it reports on. The
+  operator release walks the GitHub release listing for
+  `strimzi/strimzi-kafka-operator` with the established
+  listing-walk machinery and one new spelling: Strimzi tags its
+  releases with a plain `X.Y.Z` while every prior walk reads `vX.Y.Z`,
+  so the walk's tag parser is now a parameter with two wrappers
+  (`newestStableRelease`, `newestStablePlainRelease`) instead of a
+  fork. The catalog server image reuses the quay.io same-tag
+  machinery wholesale (URL builder, descriptor validation, Accept
+  set, anonymous token handshake), reading the pinned
+  `opm:v1.73.0` tag's manifest and hashing it against the pin. The
+  example's crane pin is the go-containerregistry listing walk
+  verbatim (`checkCraneAgainst` with the example's own module and
+  version — the two crane pins bump independently, so each carries
+  its own entry over the same walk). The bundle and CSV image
+  digests are the recorded exclusion: digest-only references with no
+  tag to compare, whose comparison sources are the operatorhub.io
+  catalog image and the pinned bundle itself — reads the weekly
+  check does not make and the regeneration already performs, with
+  its own refusal of a CSV version or image map that disagrees with
+  the pins.
+- Live report 2026-12-01 (exit 0, 16 entries: 6 current, 4 drifted,
+  0 unknown, 6 excluded): the release entry reports current — no
+  Strimzi release newer than the pin (1.3.2) exists, the listing's
+  newest stable being 1.3.1 — and the catalog server image reports
+  current, the pinned tag's manifest still hashing to the pinned
+  digest. Both crane entries report the same drift
+  (go-containerregistry v0.22.1 against the pinned v0.21.5), which
+  is the pre-existing CO-proof drift now visible for the example's
+  independent copy too — the report is advisory and exit 0 either
+  way.
+- The example README grew the sections the increment lists
+  (proves/does-not with the completed-read rule and the
+  one-target-live caveat, prerequisites, pins table, secrets policy
+  — none, by design —, `type: route` scope, where real OpenShift
+  remains necessary, known limitations) plus the two operational
+  warnings the review rounds asked to carry: never delete a node
+  pool by itself (it runs the KRaft controller role; a bare deletion
+  strands the quorum), and editing a node pool's pod template rolls
+  the broker and discards its ephemeral data — which is also why the
+  adoption gate refuses pod templates the recipe never renders. The
+  root README's pins table, "what is proven", and layout references
+  carry the example; docs/maintenance.md carries the bump procedure
+  (the bundle, CSV version, Kafka version/image, and catalog server
+  image move together; the binding gate makes a bump
+  delete-and-recreate by design).
