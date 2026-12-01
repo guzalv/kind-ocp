@@ -46,11 +46,11 @@ func TestDecodeSettings(t *testing.T) {
 
 	t.Run("every setting is overridable and the rest keep their defaults", func(t *testing.T) {
 		s, err := decodeSettings(envWithSettings(t,
-			"scc-admission:\n  watchedNamespaces: [stackrox, openshift-compliance]\n  runAsUser: 10007\n"))
+			"scc-admission:\n  watchedNamespaces: [stackrox, scc-probe]\n  runAsUser: 10007\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(s.WatchedNamespaces) != 2 || s.WatchedNamespaces[0] != "stackrox" || s.WatchedNamespaces[1] != "openshift-compliance" {
+		if len(s.WatchedNamespaces) != 2 || s.WatchedNamespaces[0] != "stackrox" || s.WatchedNamespaces[1] != "scc-probe" {
 			t.Errorf("watchedNamespaces = %v, want the override", s.WatchedNamespaces)
 		}
 		if s.RunAsUser != 10007 {
@@ -150,7 +150,7 @@ func TestWebhookEnvContract(t *testing.T) {
 func TestNamespaceObjects(t *testing.T) {
 	t.Run("the webhook namespace plus every watched one", func(t *testing.T) {
 		s := defaultSettings()
-		s.WatchedNamespaces = []string{"stackrox", "openshift-compliance"}
+		s.WatchedNamespaces = []string{"stackrox", "scc-probe"}
 		objs := namespaceObjects(s)
 		if len(objs) != 3 {
 			t.Fatalf("namespaceObjects = %d objects, want 3", len(objs))
@@ -160,7 +160,7 @@ func TestNamespaceObjects(t *testing.T) {
 		if ns.Name != webhookNamespace || ns.Labels != nil {
 			t.Errorf("object 0 = namespace %q labels %v, want the webhook namespace (no labels: nothing selects on one)", ns.Name, ns.Labels)
 		}
-		for i, want := range []string{"stackrox", "openshift-compliance"} {
+		for i, want := range []string{"stackrox", "scc-probe"} {
 			fromUnstructured(t, objs[i+1], &ns)
 			if ns.Name != want {
 				t.Errorf("object %d = namespace %q, want %q", i+1, ns.Name, want)
@@ -189,7 +189,7 @@ func TestNamespaceObjects(t *testing.T) {
 func TestRenderedObjects(t *testing.T) {
 	s := defaultSettings()
 	s.RunAsUser = 10007
-	s.WatchedNamespaces = []string{"stackrox", "openshift-compliance"}
+	s.WatchedNamespaces = []string{"stackrox", "scc-probe"}
 	const ref = "localhost/kind-ocp/scc-admission:sha256-test"
 	const fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	caPEM := []byte("-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----\n")

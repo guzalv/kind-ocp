@@ -732,9 +732,9 @@ const (
 	secretKey  = "/api/v1/namespaces/scc-admission/secrets/scc-admission-tls"
 	mwcKey     = "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/scc-admission"
 	deployKey  = "/apis/apps/v1/namespaces/scc-admission/deployments/scc-admission-webhook"
-	watchedNS  = "/api/v1/namespaces/openshift-compliance"
+	watchedNS  = "/api/v1/namespaces/scc-probe"
 	webhookNS  = "/api/v1/namespaces/scc-admission"
-	probePodNS = "/api/v1/namespaces/openshift-compliance/pods"
+	probePodNS = "/api/v1/namespaces/scc-probe/pods"
 )
 
 func TestConverge(t *testing.T) {
@@ -1022,13 +1022,13 @@ func TestConvergeFailsWhenTheApplyCannotConvergeTheRegistration(t *testing.T) {
 	// probe-shaped pod in the watched namespace is still mutated, so
 	// without the gate the create would have reported success and left
 	// the drift for Verify to find.
-	if pod := createPodThrough(t, api, "openshift-compliance", "foreign-condition-probe-shaped"); pod.Spec.SecurityContext == nil ||
+	if pod := createPodThrough(t, api, "scc-probe", "foreign-condition-probe-shaped"); pod.Spec.SecurityContext == nil ||
 		pod.Spec.SecurityContext.RunAsUser == nil || *pod.Spec.SecurityContext.RunAsUser != defaultRunAsUser {
 		t.Fatal("the fixture lost the false-pass shape: a probe-shaped pod under the drifted registration must still be mutated")
 	}
 	// Keep the demonstration pod out of the store.
 	api.mu.Lock()
-	delete(api.store, "/api/v1/namespaces/openshift-compliance/pods/foreign-condition-probe-shaped")
+	delete(api.store, "/api/v1/namespaces/scc-probe/pods/foreign-condition-probe-shaped")
 	api.mu.Unlock()
 }
 
@@ -1221,7 +1221,7 @@ func TestAwaitMutationKeepsTheObservationAtTheBudgetBoundary(t *testing.T) {
 	api.mu.Unlock()
 	probe := fakeNoRedirectClientset(t, api)
 	ctx := laggingDeadlineCtx{deadline: time.Now().Add(time.Second)}
-	_, attempts, err := awaitMutation(ctx, probe, imageRef(defaultSettings()), "openshift-compliance")
+	_, attempts, err := awaitMutation(ctx, probe, imageRef(defaultSettings()), "scc-probe")
 	if err == nil {
 		t.Fatal("awaitMutation succeeded against a non-mutating admission path, want failure")
 	}
@@ -1513,7 +1513,7 @@ func TestCreateProbePodIssuesOneWirePOST(t *testing.T) {
 	api.retryAfterCreates = 1
 	api.mu.Unlock()
 	before := api.callCount()
-	pod, err := createProbePod(context.Background(), fakeNoRedirectClientset(t, api), "openshift-compliance",
+	pod, err := createProbePod(context.Background(), fakeNoRedirectClientset(t, api), "scc-probe",
 		probePod("one-wire-post", "this-attempts-token", imageRef(defaultSettings())))
 	if err == nil {
 		t.Fatalf("createProbePod = %+v, want the 502 surfaced as the create's answer", pod)
@@ -1538,7 +1538,7 @@ func TestCreateProbePodDoesNotFollowARedirect(t *testing.T) {
 	api.redirectPodCreates = 1
 	api.mu.Unlock()
 	before := api.callCount()
-	pod, err := createProbePod(context.Background(), fakeNoRedirectClientset(t, api), "openshift-compliance",
+	pod, err := createProbePod(context.Background(), fakeNoRedirectClientset(t, api), "scc-probe",
 		probePod("redirected-create", "this-attempts-token", imageRef(defaultSettings())))
 	if err == nil {
 		t.Fatalf("createProbePod = %+v, want the redirect refused as the create's answer", pod)
@@ -1634,12 +1634,12 @@ func podNameFromPath(key string) string {
 // way: an error naming the pod, no delete, no adoption.
 func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 	api := newFakeAPIServer(t)
-	const foreignPath = "/api/v1/namespaces/openshift-compliance/pods/foreign-pod"
+	const foreignPath = "/api/v1/namespaces/scc-probe/pods/foreign-pod"
 	api.replaceStored(foreignPath, mustUnstructured(&corev1.Pod{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
 		ObjectMeta: metav1.ObjectMeta{Name: "foreign-pod", Labels: map[string]string{"app": "someone-elses"}},
 	}))
-	pod, err := resolveCreate(context.Background(), fakeClientset(t, api), "openshift-compliance", "foreign-pod", "this-attempts-token")
+	pod, err := resolveCreate(context.Background(), fakeClientset(t, api), "scc-probe", "foreign-pod", "this-attempts-token")
 	if err == nil || !strings.Contains(err.Error(), "does not settle") {
 		t.Fatalf("resolveCreate = (%v, %v), want the foreign holder to leave the attempt unresolved", pod, err)
 	}
@@ -1663,7 +1663,7 @@ func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 
 	// The adversarial shape: a pod carrying the probe's static app
 	// label but another attempt's token.
-	const decoyPath = "/api/v1/namespaces/openshift-compliance/pods/same-label-pod"
+	const decoyPath = "/api/v1/namespaces/scc-probe/pods/same-label-pod"
 	api.replaceStored(decoyPath, mustUnstructured(&corev1.Pod{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
 		ObjectMeta: metav1.ObjectMeta{Name: "same-label-pod", Labels: map[string]string{
@@ -1671,7 +1671,7 @@ func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 			probeAttemptLabelKey: decoyAttemptToken,
 		}},
 	}))
-	pod, err = resolveCreate(context.Background(), fakeClientset(t, api), "openshift-compliance", "same-label-pod", "this-attempts-token")
+	pod, err = resolveCreate(context.Background(), fakeClientset(t, api), "scc-probe", "same-label-pod", "this-attempts-token")
 	if err == nil || !strings.Contains(err.Error(), "does not settle") {
 		t.Fatalf("resolveCreate against the same-label pod = (%v, %v), want the attempt unresolved", pod, err)
 	}
@@ -1679,12 +1679,12 @@ func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 	// The admission shape: a pod this attempt could have persisted,
 	// stripped of the ownership token, so nothing distinguishes it
 	// from a foreign pod but a token it does not carry.
-	const strippedPath = "/api/v1/namespaces/openshift-compliance/pods/token-stripped-pod"
+	const strippedPath = "/api/v1/namespaces/scc-probe/pods/token-stripped-pod"
 	api.replaceStored(strippedPath, mustUnstructured(&corev1.Pod{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
 		ObjectMeta: metav1.ObjectMeta{Name: "token-stripped-pod", Labels: map[string]string{probeLabelKey: probeLabelValue}},
 	}))
-	pod, err = resolveCreate(context.Background(), fakeClientset(t, api), "openshift-compliance", "token-stripped-pod", "this-attempts-token")
+	pod, err = resolveCreate(context.Background(), fakeClientset(t, api), "scc-probe", "token-stripped-pod", "this-attempts-token")
 	if err == nil || !strings.Contains(err.Error(), "does not settle") {
 		t.Fatalf("resolveCreate against the token-stripped pod = (%v, %v), want the attempt unresolved", pod, err)
 	}
@@ -1706,12 +1706,12 @@ func TestResolveCreateFailsOnAPodItCannotOwn(t *testing.T) {
 // held by a different object.
 func TestDeleteProbePodIsUIDPreconditioned(t *testing.T) {
 	api := newFakeAPIServer(t)
-	pod := createPodThrough(t, api, "openshift-compliance", "precondition-check")
-	err := deleteProbePod(context.Background(), fakeClientset(t, api), "openshift-compliance", pod.Name, "not-the-uid", time.Second)
+	pod := createPodThrough(t, api, "scc-probe", "precondition-check")
+	err := deleteProbePod(context.Background(), fakeClientset(t, api), "scc-probe", pod.Name, "not-the-uid", time.Second)
 	if err == nil || !strings.Contains(err.Error(), "cleaning up the probe pod") {
 		t.Fatalf("deleteProbePod with a foreign UID = %v, want the precondition conflict surfaced", err)
 	}
-	if !api.storedOK("/api/v1/namespaces/openshift-compliance/pods/" + pod.Name) {
+	if !api.storedOK("/api/v1/namespaces/scc-probe/pods/" + pod.Name) {
 		t.Error("the pod was deleted despite the UID precondition failing; it must stay")
 	}
 }
@@ -1724,8 +1724,8 @@ func TestDeleteProbePodRequiresConfirmedDeletion(t *testing.T) {
 	api.mu.Lock()
 	api.acceptWithoutDeleting = true
 	api.mu.Unlock()
-	pod := createPodThrough(t, api, "openshift-compliance", "accepted-delete")
-	err := deleteProbePod(context.Background(), fakeClientset(t, api), "openshift-compliance", pod.Name, pod.UID, 300*time.Millisecond)
+	pod := createPodThrough(t, api, "scc-probe", "accepted-delete")
+	err := deleteProbePod(context.Background(), fakeClientset(t, api), "scc-probe", pod.Name, pod.UID, 300*time.Millisecond)
 	if err == nil {
 		t.Fatal("deleteProbePod succeeded against an accepted-but-incomplete delete, want the leftover named")
 	}
@@ -1882,7 +1882,7 @@ func TestVerify(t *testing.T) {
 		webhook := mwc.Object["webhooks"].([]any)[0].(map[string]any)
 		expr := nestedValue(t, webhook, "namespaceSelector", "matchExpressions").([]any)[0].(map[string]any)
 		original := expr["values"]
-		expr["values"] = []any{"openshift-compliance", "default"}
+		expr["values"] = []any{"scc-probe", "default"}
 		api.replaceStored(mwcKey, mwc)
 		defer func() {
 			expr["values"] = original
@@ -1929,7 +1929,7 @@ func TestVerify(t *testing.T) {
 		}()
 		// The hazard is real under the drifted selector: the probe's
 		// own shape is selected and mutated…
-		if pod := createPodThrough(t, api, "openshift-compliance", "object-selector-probe-shaped"); pod.Spec.SecurityContext == nil ||
+		if pod := createPodThrough(t, api, "scc-probe", "object-selector-probe-shaped"); pod.Spec.SecurityContext == nil ||
 			pod.Spec.SecurityContext.RunAsUser == nil || *pod.Spec.SecurityContext.RunAsUser != defaultRunAsUser {
 			t.Fatal("the fixture lost the false-PASS shape: a probe-shaped pod under the drifted objectSelector must still be mutated")
 		}
@@ -1939,7 +1939,7 @@ func TestVerify(t *testing.T) {
 			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
 			ObjectMeta: metav1.ObjectMeta{Name: "object-selector-ordinary", Labels: map[string]string{"app": "compliance-operator"}},
 		}
-		created, err := cs.CoreV1().Pods("openshift-compliance").Create(context.Background(), ordinary, metav1.CreateOptions{})
+		created, err := cs.CoreV1().Pods("scc-probe").Create(context.Background(), ordinary, metav1.CreateOptions{})
 		if err != nil {
 			t.Fatalf("creating the ordinary pod: %v", err)
 		}
@@ -1948,8 +1948,8 @@ func TestVerify(t *testing.T) {
 		}
 		// Keep the subtests that follow independent of the two pods.
 		api.mu.Lock()
-		delete(api.store, "/api/v1/namespaces/openshift-compliance/pods/object-selector-probe-shaped")
-		delete(api.store, "/api/v1/namespaces/openshift-compliance/pods/object-selector-ordinary")
+		delete(api.store, "/api/v1/namespaces/scc-probe/pods/object-selector-probe-shaped")
+		delete(api.store, "/api/v1/namespaces/scc-probe/pods/object-selector-ordinary")
 		createsBefore := api.podCreates
 		api.mu.Unlock()
 		err = (Layer{}).verify(context.Background(), env, 2*time.Second)

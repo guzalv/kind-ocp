@@ -124,7 +124,7 @@ func waitForResolvedCSV(ctx context.Context, dyn dynamic.Interface, log *slog.Lo
 // currentCSV when that CSV exists, else the first
 // compliance-operator-prefixed CSV in the namespace, else nothing.
 func resolveCSV(ctx context.Context, dyn dynamic.Interface) (csv string, viaFallback bool, observation string) {
-	sub, err := dyn.Resource(subscriptionGVR).Namespace(operatorNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
+	sub, err := dyn.Resource(subscriptionGVR).Namespace(OperatorNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
 	if err != nil {
 		return "", false, fmt.Sprintf("reading the %s Subscription: %v", subscriptionName, err)
 	}
@@ -153,9 +153,9 @@ func resolveCSV(ctx context.Context, dyn dynamic.Interface) (csv string, viaFall
 // listCSVs reads the operator namespace's ClusterServiceVersions in a
 // stable order.
 func listCSVs(ctx context.Context, dyn dynamic.Interface) ([]string, error) {
-	list, err := dyn.Resource(csvGVR).Namespace(operatorNamespace).List(ctx, metav1.ListOptions{})
+	list, err := dyn.Resource(csvGVR).Namespace(OperatorNamespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("listing the ClusterServiceVersions in %s: %w", operatorNamespace, err)
+		return nil, fmt.Errorf("listing the ClusterServiceVersions in %s: %w", OperatorNamespace, err)
 	}
 	names := make([]string, 0, len(list.Items))
 	for i := range list.Items {
@@ -199,7 +199,7 @@ func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string,
 		fmt.Sprintf("the %s CSV reaching phase Succeeded", csv),
 		fmt.Sprintf("the %s CSV did not reach phase Succeeded", csv),
 		func(ctx context.Context) (bool, string) {
-			obj, err := dyn.Resource(csvGVR).Namespace(operatorNamespace).Get(ctx, csv, metav1.GetOptions{})
+			obj, err := dyn.Resource(csvGVR).Namespace(OperatorNamespace).Get(ctx, csv, metav1.GetOptions{})
 			if err != nil {
 				return false, fmt.Sprintf("reading the %s CSV: %v", csv, err)
 			}
@@ -225,7 +225,7 @@ func waitForProfileBundle(ctx context.Context, dyn dynamic.Interface, bundle str
 		fmt.Sprintf("the %s ProfileBundle becoming VALID", bundle),
 		fmt.Sprintf("the %s ProfileBundle did not become VALID", bundle),
 		func(ctx context.Context) (bool, string) {
-			obj, err := dyn.Resource(profileBundleGVR).Namespace(operatorNamespace).Get(ctx, bundle, metav1.GetOptions{})
+			obj, err := dyn.Resource(profileBundleGVR).Namespace(OperatorNamespace).Get(ctx, bundle, metav1.GetOptions{})
 			if err != nil {
 				return false, fmt.Sprintf("reading the %s ProfileBundle: %v", bundle, err)
 			}
@@ -252,7 +252,7 @@ func waitForBindingReady(ctx context.Context, dyn dynamic.Interface, timeout tim
 		fmt.Sprintf("the %s ScanSettingBinding becoming READY", bindingName),
 		fmt.Sprintf("the %s ScanSettingBinding did not become READY", bindingName),
 		func(ctx context.Context) (bool, string) {
-			obj, err := dyn.Resource(scanSettingBindingGVR).Namespace(operatorNamespace).Get(ctx, bindingName, metav1.GetOptions{})
+			obj, err := dyn.Resource(scanSettingBindingGVR).Namespace(OperatorNamespace).Get(ctx, bindingName, metav1.GetOptions{})
 			if err != nil {
 				return false, fmt.Sprintf("reading the %s ScanSettingBinding: %v", bindingName, err)
 			}
@@ -285,7 +285,7 @@ func waitForScanResults(ctx context.Context, dyn dynamic.Interface, log *slog.Lo
 		"the ocp4-cis scan producing a PASS and a FAIL result",
 		"the ocp4-cis scan did not produce both a PASS and a FAIL ComplianceCheckResult",
 		func(ctx context.Context) (bool, string) {
-			list, err := dyn.Resource(checkResultGVR).Namespace(operatorNamespace).List(ctx, metav1.ListOptions{
+			list, err := dyn.Resource(checkResultGVR).Namespace(OperatorNamespace).List(ctx, metav1.ListOptions{
 				LabelSelector: suiteLabel + "=" + bindingName,
 			})
 			if err != nil {

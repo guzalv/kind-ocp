@@ -36,7 +36,7 @@ const fieldManager = kube.FieldManager + "/compliance-proof"
 // the waits that follow, not in a REST-mapping error.
 func namespaceObjects() []*unstructured.Unstructured {
 	return []*unstructured.Unstructured{
-		namespaceObject(operatorNamespace),
+		namespaceObject(OperatorNamespace),
 		namespaceObject(catalogNamespace),
 	}
 }
@@ -198,8 +198,8 @@ func operatorGroup() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "operators.coreos.com/v1",
 		"kind":       "OperatorGroup",
-		"metadata":   map[string]any{"name": operatorGroupName, "namespace": operatorNamespace},
-		"spec":       map[string]any{"targetNamespaces": []string{operatorNamespace}},
+		"metadata":   map[string]any{"name": operatorGroupName, "namespace": OperatorNamespace},
+		"spec":       map[string]any{"targetNamespaces": []string{OperatorNamespace}},
 	}}
 }
 
@@ -210,7 +210,7 @@ func subscription() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "operators.coreos.com/v1alpha1",
 		"kind":       "Subscription",
-		"metadata":   map[string]any{"name": subscriptionName, "namespace": operatorNamespace},
+		"metadata":   map[string]any{"name": subscriptionName, "namespace": OperatorNamespace},
 		"spec": map[string]any{
 			"channel":             catalogChannel,
 			"name":                catalogPackageName,
@@ -234,7 +234,7 @@ func scanObjects() []*unstructured.Unstructured {
 			Object: map[string]any{
 				"apiVersion": apiGroup,
 				"kind":       "ScanSetting",
-				"metadata":   map[string]any{"name": scanSettingName, "namespace": operatorNamespace},
+				"metadata":   map[string]any{"name": scanSettingName, "namespace": OperatorNamespace},
 				// No schedule: the suite runs once. No roles: ocp4-cis is
 				// a platform profile, and node scans cannot run on kind
 				// nodes anyway (BRIEF §6).
@@ -245,7 +245,7 @@ func scanObjects() []*unstructured.Unstructured {
 			Object: map[string]any{
 				"apiVersion": apiGroup,
 				"kind":       "ScanSettingBinding",
-				"metadata":   map[string]any{"name": bindingName, "namespace": operatorNamespace},
+				"metadata":   map[string]any{"name": bindingName, "namespace": OperatorNamespace},
 				"profiles": []any{map[string]any{
 					"name":     profileName,
 					"kind":     "Profile",
@@ -283,9 +283,9 @@ const servingCertValidity = 10 * 365 * 24 * time.Hour
 func servingCertDNSNames() []string {
 	return []string{
 		"metrics",
-		"metrics." + operatorNamespace,
-		"metrics." + operatorNamespace + ".svc",
-		"metrics." + operatorNamespace + ".svc.cluster.local",
+		"metrics." + OperatorNamespace,
+		"metrics." + OperatorNamespace + ".svc",
+		"metrics." + OperatorNamespace + ".svc.cluster.local",
 	}
 }
 
@@ -295,12 +295,12 @@ func servingCertDNSNames() []string {
 // has none) — so a cluster carrying it has carried the proof before,
 // and a second proof there would report a scan it never started.
 func requireFreshCluster(ctx context.Context, cs kubernetes.Interface) error {
-	_, err := cs.CoreV1().Secrets(operatorNamespace).Get(ctx, servingCertSecret, metav1.GetOptions{})
+	_, err := cs.CoreV1().Secrets(OperatorNamespace).Get(ctx, servingCertSecret, metav1.GetOptions{})
 	if err == nil {
-		return fmt.Errorf("the %s/%s secret already exists: the compliance proof is one-shot on a fresh cluster, and this one has carried it before — an earlier run's Subscription, CSV, scan binding, and results would satisfy every wait without a new scan; delete and re-create the cluster, or prove a different one", operatorNamespace, servingCertSecret)
+		return fmt.Errorf("the %s/%s secret already exists: the compliance proof is one-shot on a fresh cluster, and this one has carried it before — an earlier run's Subscription, CSV, scan binding, and results would satisfy every wait without a new scan; delete and re-create the cluster, or prove a different one", OperatorNamespace, servingCertSecret)
 	}
 	if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("reading the %s/%s secret: %w", operatorNamespace, servingCertSecret, err)
+		return fmt.Errorf("reading the %s/%s secret: %w", OperatorNamespace, servingCertSecret, err)
 	}
 	return nil
 }
@@ -316,15 +316,15 @@ func createServingCert(ctx context.Context, cs kubernetes.Interface) error {
 	}
 	secret := &corev1.Secret{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{Name: servingCertSecret, Namespace: operatorNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: servingCertSecret, Namespace: OperatorNamespace},
 		Type:       corev1.SecretTypeTLS,
 		Data: map[string][]byte{
 			corev1.TLSCertKey:       certPEM,
 			corev1.TLSPrivateKeyKey: keyPEM,
 		},
 	}
-	if _, err := cs.CoreV1().Secrets(operatorNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("creating the %s/%s secret: %w", operatorNamespace, servingCertSecret, err)
+	if _, err := cs.CoreV1().Secrets(OperatorNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		return fmt.Errorf("creating the %s/%s secret: %w", OperatorNamespace, servingCertSecret, err)
 	}
 	return nil
 }

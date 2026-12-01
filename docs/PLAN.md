@@ -7,8 +7,11 @@ and the decisions that shaped it.
 
 `kind-ocp` is a Go CLI and importable library that creates N (default 2)
 OCP-like kind clusters: plain kind clusters plus a configurable set of
-OpenShift layers. After `create` finishes, StackRox Central/Sensor and the
-Compliance Operator deploy and work on every cluster. The repo creates
+OpenShift layers. After `create` finishes, the clusters carry the
+OpenShift API surface, admission behavior, and OLM that workloads
+targeting OpenShift need; what deploys on them is the consumer's
+business — the repo's examples and proofs (Strimzi, the Compliance
+Operator, StackRox) run on exactly these clusters. The repo creates
 clusters; it deploys nothing.
 
 ## 2. Design decisions
@@ -1641,6 +1644,38 @@ Decisions beyond the sources:
      tests, the README pins-table row (scc-admission scope), and the
      consumer actions' documented defaults. The round records the
      neutral default's name and rationale in its design record.
+
+  Increment checklist (one gated increment per pass; this roadmap item
+  is checked off only when every increment below has landed). Design
+  record: §12.
+
+  - [x] 1. **De-CO the scc-admission default.** The layer's
+    `defaultWatchedNamespace` becomes `scc-probe`: a plainly-generic
+    namespace the live probe still mutates, so full-profile `verify`
+    keeps proving admission end to end out of the box (an empty
+    default that skips the probe is not acceptable), and no consumer's
+    namespace in the product's default. The proof's side of the
+    linkage becomes explicit: `internal/verify/compliance` exports its
+    `OperatorNamespace`, and the proof's consumer (the tagged
+    integration test) creates its clusters with
+    `layers.scc-admission.watchedNamespaces` pointing there — exported
+    so the linkage cannot drift — while the proof's own comment stops
+    claiming the layer watches its namespace "by default". The unit
+    tests follow the new default; the scc-admission integration test
+    asserts the new default's scope; the README pins row and config
+    example show it. PLAN §1's now-false "StackRox Central/Sensor and
+    the Compliance Operator deploy and work on every cluster" sentence
+    is fixed, and §12 records the name, rationale, and the upgrade
+    note for clusters created under the old default.
+  - [ ] 2. **The README rework proper** (points 1–5 above): the
+    general-value intro, StackRox/CO reframed as examples alongside
+    Strimzi, the quickstart (statement → install one-liner at the
+    v0.2.0 release URL → `create` → real `kubectl get nodes` and
+    `kubectl get clusterversion` output), the pins table dropping the
+    proof/example-specific rows, and the performance table's two
+    measured anchors (single-cluster and 6-cluster full-profile
+    creates, measured fresh on the development machine) replacing the
+    count×profile rows.
 
 ## 10. Strimzi operator starter — design record
 
@@ -3415,3 +3450,45 @@ authorized session's step on the remote draft (MOVE.md steps 3–4),
 including the darwin state-walk cgo proof on a daemon-bearing macOS
 machine — hosted macOS runners ship no Docker daemon, which is why
 the workflow's own darwin smoke is `--help` only.
+
+## 12. README rework — design record
+
+### The scc-admission default namespace
+
+The neutral default is **`scc-probe`**. Requirements the roadmap item
+sets: the default must keep a namespace the live probe mutates, so
+full-profile `verify` proves admission end to end out of the box (an
+empty default that skips the probe is not acceptable); it must name no
+consumer (the old `openshift-compliance` baked the Compliance
+Operator's namespace into the general product's default). `scc-probe`
+names what the namespace is under the default configuration — the
+target of the layer's own admission probe — and nothing else; it is a
+valid DNS-1123 label, created if absent, and consumers with a real
+namespace to watch set `watchedNamespaces` explicitly, which the
+README's config example now shows.
+
+The CO proof's linkage to the layer became explicit instead of
+defaulted: `internal/verify/compliance` exports `OperatorNamespace`,
+and the proof's consumer (the tagged integration test) creates its
+clusters with `layers.scc-admission.watchedNamespaces` pointing at
+that constant — exported so the test's config cannot drift from the
+namespace the proof installs into. The proof's own comment no longer
+claims the layer watches its namespace "by default"; it states the
+dependency (the scan's scanner pods need the UID injection there) and
+where the scope is set. `openshift-compliance` survives exactly
+there: as the proof's install namespace — its identity inside one
+cluster, matching the operator's own suggested namespace in the
+committed catalog manifests — and nowhere in the product's defaults,
+tests, or README.
+
+**Upgrade note (release note).** A full-profile cluster created under
+the old default carries a registration scoped to
+`[openshift-compliance]`. The next `create` under the new default
+converges the scope to `[scc-probe]` (the apply rewrites the selector
+values; the retired `openshift-compliance` namespace is left in
+place, merely unwatched — the layer never deletes a namespace). A
+`verify` run from a configuration that still expects the old default
+FAILs naming the drifted scope, by design — the same
+namespace-switch behavior the scc-admission integration test covers.
+Consumers relying on the old default must set
+`watchedNamespaces: [openshift-compliance]` explicitly.

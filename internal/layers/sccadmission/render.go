@@ -63,9 +63,12 @@ const (
 	webhookPort       = int32(443)
 )
 
-// The layer's default settings.
+// The layer's default settings. The default watched namespace is
+// deliberately generic: it exists so the default configuration still
+// carries a namespace the live probe can mutate — proving admission
+// end to end out of the box — without naming any consumer's namespace.
 const (
-	defaultWatchedNamespace = "openshift-compliance"
+	defaultWatchedNamespace = "scc-probe"
 	defaultRunAsUser        = int64(1001)
 )
 

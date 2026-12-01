@@ -159,7 +159,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	subKey := "/apis/operators.coreos.com/v1alpha1/namespaces/" + operatorNamespace + "/subscriptions/" + subscriptionName
+	subKey := "/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/subscriptions/" + subscriptionName
 	if a.resolveSubscription {
 		if sub, ok := a.store[subKey]; ok {
 			if _, found, _ := unstructured.NestedString(sub.Object, "status", "currentCSV"); !found {
@@ -167,7 +167,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 				a.store[csvKey(csvInstalledName)] = &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "operators.coreos.com/v1alpha1",
 					"kind":       "ClusterServiceVersion",
-					"metadata":   map[string]any{"name": csvInstalledName, "namespace": operatorNamespace},
+					"metadata":   map[string]any{"name": csvInstalledName, "namespace": OperatorNamespace},
 				}}
 			}
 		}
@@ -179,7 +179,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 				a.store[deploymentKey()] = &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "apps/v1",
 					"kind":       "Deployment",
-					"metadata":   map[string]any{"name": operatorDeployment, "namespace": operatorNamespace},
+					"metadata":   map[string]any{"name": operatorDeployment, "namespace": OperatorNamespace},
 					"status":     map[string]any{"updatedReplicas": int64(1), "availableReplicas": int64(1), "replicas": int64(1)},
 				}}
 			}
@@ -193,7 +193,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 						a.store[bundleKey(bundle)] = &unstructured.Unstructured{Object: map[string]any{
 							"apiVersion": "compliance.openshift.io/v1alpha1",
 							"kind":       "ProfileBundle",
-							"metadata":   map[string]any{"name": bundle, "namespace": operatorNamespace},
+							"metadata":   map[string]any{"name": bundle, "namespace": OperatorNamespace},
 							"status":     map[string]any{"dataStreamStatus": "VALID"},
 						}}
 					}
@@ -201,7 +201,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	bindingKey := "/apis/compliance.openshift.io/v1alpha1/namespaces/" + operatorNamespace + "/scansettingbindings/" + bindingName
+	bindingKey := "/apis/compliance.openshift.io/v1alpha1/namespaces/" + OperatorNamespace + "/scansettingbindings/" + bindingName
 	if a.bindingReadiness {
 		if binding, ok := a.store[bindingKey]; ok {
 			if _, found, _ := unstructured.NestedString(binding.Object, "status", "phase"); !found {
@@ -275,11 +275,11 @@ func (a *fakeAPIServer) hasCollection(collection string) bool {
 }
 
 func csvCollectionKey() string {
-	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + operatorNamespace + "/clusterserviceversions"
+	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/clusterserviceversions"
 }
 
 func resultCollectionKey() string {
-	return "/apis/compliance.openshift.io/v1alpha1/namespaces/" + operatorNamespace + "/compliancecheckresults"
+	return "/apis/compliance.openshift.io/v1alpha1/namespaces/" + OperatorNamespace + "/compliancecheckresults"
 }
 
 func (a *fakeAPIServer) list(w http.ResponseWriter, r *http.Request, collection string) {
@@ -329,30 +329,30 @@ func checkResult(name, status string) *unstructured.Unstructured {
 		"kind":       "ComplianceCheckResult",
 		"metadata": map[string]any{
 			"name":      name,
-			"namespace": operatorNamespace,
+			"namespace": OperatorNamespace,
 			"labels":    map[string]any{suiteLabel: bindingName, checkStatusLabel: status},
 		},
 	}}
 }
 
 func csvKey(name string) string {
-	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + operatorNamespace + "/clusterserviceversions/" + name
+	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/clusterserviceversions/" + name
 }
 
 func deploymentKey() string {
-	return "/apis/apps/v1/namespaces/" + operatorNamespace + "/deployments/" + operatorDeployment
+	return "/apis/apps/v1/namespaces/" + OperatorNamespace + "/deployments/" + operatorDeployment
 }
 
 func bundleKey(bundle string) string {
-	return "/apis/compliance.openshift.io/v1alpha1/namespaces/" + operatorNamespace + "/profilebundles/" + bundle
+	return "/apis/compliance.openshift.io/v1alpha1/namespaces/" + OperatorNamespace + "/profilebundles/" + bundle
 }
 
 func resultKey(name string) string {
-	return "/apis/compliance.openshift.io/v1alpha1/namespaces/" + operatorNamespace + "/compliancecheckresults/" + name
+	return "/apis/compliance.openshift.io/v1alpha1/namespaces/" + OperatorNamespace + "/compliancecheckresults/" + name
 }
 
 func secretKey() string {
-	return "/api/v1/namespaces/" + operatorNamespace + "/secrets/" + servingCertSecret
+	return "/api/v1/namespaces/" + OperatorNamespace + "/secrets/" + servingCertSecret
 }
 
 func catalogSourceKey() string {
@@ -372,7 +372,7 @@ func catalogServiceKey() string {
 }
 
 func subscriptionObjKey() string {
-	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + operatorNamespace + "/subscriptions/" + subscriptionName
+	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/subscriptions/" + subscriptionName
 }
 
 func (a *fakeAPIServer) notFound(w http.ResponseWriter, key string) {
@@ -481,7 +481,7 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	// The serving-cert secret: present, and carrying a usable keypair.
 	secret := api.stored(secretKey())
 	if secret == nil {
-		t.Fatalf("no %s/%s secret stored", operatorNamespace, servingCertSecret)
+		t.Fatalf("no %s/%s secret stored", OperatorNamespace, servingCertSecret)
 	}
 	data := map[string][]byte{}
 	for k, v := range secret.Object["data"].(map[string]any) {
@@ -506,7 +506,7 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	secretAt, configMapAt, podAt, catalogAt, subscriptionAt := -1, -1, -1, -1, -1
 	for i, call := range calls {
 		switch {
-		case strings.HasPrefix(call, "POST /api/v1/namespaces/"+operatorNamespace+"/secrets"):
+		case strings.HasPrefix(call, "POST /api/v1/namespaces/"+OperatorNamespace+"/secrets"):
 			if secretAt < 0 {
 				secretAt = i
 			}
@@ -635,7 +635,7 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	// ignores those overrides (BRIEF §7.2).
 	subscription := api.stored(subscriptionObjKey())
 	if subscription == nil {
-		t.Fatalf("no Subscription stored in %s", operatorNamespace)
+		t.Fatalf("no Subscription stored in %s", OperatorNamespace)
 	}
 	if _, found := subscription.Object["spec"].(map[string]any)["config"]; found {
 		t.Errorf("the Subscription carries a config section (config.env); the proof must not wire the overrides the upstream CSV ignores")
@@ -656,24 +656,24 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	}
 
 	// The OperatorGroup: scoped to the operator's own namespace.
-	group := api.stored("/apis/operators.coreos.com/v1/namespaces/" + operatorNamespace + "/operatorgroups/" + operatorGroupName)
+	group := api.stored("/apis/operators.coreos.com/v1/namespaces/" + OperatorNamespace + "/operatorgroups/" + operatorGroupName)
 	if group == nil {
-		t.Fatalf("no OperatorGroup stored in %s", operatorNamespace)
+		t.Fatalf("no OperatorGroup stored in %s", OperatorNamespace)
 	}
-	if targets, _, _ := unstructured.NestedStringSlice(group.Object, "spec", "targetNamespaces"); !slices.Equal(targets, []string{operatorNamespace}) {
-		t.Errorf("OperatorGroup targetNamespaces = %v, want [%s]", targets, operatorNamespace)
+	if targets, _, _ := unstructured.NestedStringSlice(group.Object, "spec", "targetNamespaces"); !slices.Equal(targets, []string{OperatorNamespace}) {
+		t.Errorf("OperatorGroup targetNamespaces = %v, want [%s]", targets, OperatorNamespace)
 	}
 
 	// The scan objects: raw result storage off, the ocp4-cis profile
 	// bound to the proof's own ScanSetting.
-	setting := api.stored("/apis/compliance.openshift.io/v1alpha1/namespaces/" + operatorNamespace + "/scansettings/" + scanSettingName)
+	setting := api.stored("/apis/compliance.openshift.io/v1alpha1/namespaces/" + OperatorNamespace + "/scansettings/" + scanSettingName)
 	if setting == nil {
 		t.Fatalf("no ScanSetting stored")
 	}
 	if enabled, _, _ := unstructured.NestedBool(setting.Object, "rawResultStorage", "enabled"); enabled {
 		t.Errorf("ScanSetting rawResultStorage.enabled = true, want false (no PVC, no result server on a proof cluster)")
 	}
-	binding := api.stored("/apis/compliance.openshift.io/v1alpha1/namespaces/" + operatorNamespace + "/scansettingbindings/" + bindingName)
+	binding := api.stored("/apis/compliance.openshift.io/v1alpha1/namespaces/" + OperatorNamespace + "/scansettingbindings/" + bindingName)
 	if binding == nil {
 		t.Fatalf("no ScanSettingBinding stored")
 	}

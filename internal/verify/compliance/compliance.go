@@ -34,11 +34,14 @@ const DefaultCatalogServerImage = "ghcr.io/complianceascode/compliance-operator-
 // The names of everything the proof installs. Fixed, not options:
 // they are the proof's identity inside one cluster.
 const (
-	// operatorNamespace is the Compliance Operator's install
-	// namespace, which the scc-admission layer watches by default;
-	// a cluster whose layer configuration changed that default will
-	// fail the proof at the scan step.
-	operatorNamespace = "openshift-compliance"
+	// OperatorNamespace is the Compliance Operator's install
+	// namespace. The scan's scanner pods set runAsNonRoot without a
+	// UID, so the cluster's scc-admission layer must watch this
+	// namespace or the proof fails at the scan step; the proof's
+	// consumer points the layer's watchedNamespaces here when it
+	// creates the clusters. Exported so that linkage cannot drift
+	// from the namespace this package installs into.
+	OperatorNamespace = "openshift-compliance"
 
 	// catalogNamespace is OLM's global catalog namespace: OLM
 	// resolves Subscriptions only against it and the Subscription's
@@ -205,7 +208,7 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	// operator: the operator's addMetrics exits when the secret is
 	// absent. The namespaces come first so the create has somewhere
 	// to land.
-	log.Info("creating the operator's serving-cert secret", "namespace", operatorNamespace)
+	log.Info("creating the operator's serving-cert secret", "namespace", OperatorNamespace)
 	if err := client.Apply(ctx, fieldManager, namespaceObjects()); err != nil {
 		return fmt.Errorf("applying the proof's namespaces: %w", err)
 	}
@@ -224,7 +227,7 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 		return err
 	}
 
-	log.Info("installing the Compliance Operator through OLM", "catalog", catalogAddress(), "operatorNamespace", operatorNamespace)
+	log.Info("installing the Compliance Operator through OLM", "catalog", catalogAddress(), "operatorNamespace", OperatorNamespace)
 	if err := client.Apply(ctx, fieldManager, installObjects()); err != nil {
 		return fmt.Errorf("applying the Compliance Operator install objects: %w", err)
 	}
@@ -239,7 +242,7 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	if err := waitForCSVSucceeded(ctx, client.Dynamic, csv, b.csvSucceeded); err != nil {
 		return err
 	}
-	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, operatorNamespace, operatorDeployment, b.rollout); err != nil {
+	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, operatorDeployment, b.rollout); err != nil {
 		return fmt.Errorf("the Compliance Operator's Deployment did not roll out: %w", err)
 	}
 	log.Info("the Compliance Operator is running", "csv", csv)

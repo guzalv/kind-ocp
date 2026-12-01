@@ -28,7 +28,7 @@ import (
 // layer's own checks.
 const (
 	sccWebhookNamespace = "scc-admission"
-	sccWatchedNamespace = "openshift-compliance"
+	sccWatchedNamespace = "scc-probe"
 	sccNameLabel        = "kubernetes.io/metadata.name"
 )
 

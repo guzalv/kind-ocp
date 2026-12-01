@@ -252,7 +252,7 @@ layers:                     # per-layer settings; each layer documents its own
   olm:
     version: v0.46.0
   scc-admission:
-    watchedNamespaces: [openshift-compliance]
+    watchedNamespaces: [scc-probe]
     runAsUser: 1001
 ```
 
@@ -408,7 +408,7 @@ struct for its own.
 | openshift/api CRDs (18) | the exact commit go.mod pins (`v0.0.0-20260317165824-54a3998d81eb`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
 | platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
-| scc-admission scope | watched namespace `openshift-compliance`, injected UID `1001` | `layers.scc-admission.*` |
+| scc-admission scope | watched namespace `scc-probe`, injected UID `1001` | `layers.scc-admission.*` |
 | CO catalog (proof only) | committed manifests in `internal/verify/compliance/catalog`, every image digest-pinned, served by `ghcr.io/complianceascode/compliance-operator-catalog@sha256:b5ad7b09…` | `make pin-compliance-catalog` |
 | StackRox charts (example only) | `stackrox-{central,secured-cluster-services} 500.0.0`, tarballs SHA-256-verified | constants in `examples/stackrox/chartpins` |
 | Strimzi catalog (example only) | the OperatorHub community bundle `strimzi-kafka-operator@sha256:85796fd7…` (CSV `1.3.2`, Kafka `4.3.2` digest-pinned from its image map), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `examples/strimzi/catalog` | constants in `examples/strimzi/strimizipins` — `make pin-strimzi-catalog` |

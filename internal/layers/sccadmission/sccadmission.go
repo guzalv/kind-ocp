@@ -1,7 +1,8 @@
 // Package sccadmission implements the scc-admission layer: a mutating
 // admission webhook that assigns a runAsUser to pods that set
-// runAsNonRoot without a UID — the one OpenShift SCC behavior the
-// Compliance Operator's scanner pods depend on and kind lacks.
+// runAsNonRoot without a UID — the OpenShift SCC behavior any such
+// workload depends on (it cannot run on plain kind, where the kubelet
+// has no UID to hand it).
 //
 // failurePolicy is Ignore by design: a webhook outage admits pods
 // unmutated, and the kubelet then names the cause at the pod, instead
@@ -20,7 +21,7 @@
 // cluster.
 //
 // Settings (`layers.scc-admission`, all optional): watchedNamespaces
-// (default [openshift-compliance], created if absent), runAsUser
+// (default [scc-probe], created if absent), runAsUser
 // (default 1001), and builderImage — which must be one valid image
 // reference carrying a sha256 digest, because the value is
 // interpolated into the Dockerfile of a cluster-admin build.
