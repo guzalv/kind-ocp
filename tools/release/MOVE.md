@@ -6,7 +6,9 @@ same authorized-move pattern the pins-stale workflow used). It is
 complete and operative as-is: nothing in it names its own location,
 so the move changes no behavior, and the contract test
 (`workflow_contract_test.go`) holds the file to the same invariants at
-either path — `make test` stays green through the move.
+either path — `make test` stays green through the move. Once the move
+is done, the workflow lives at `.github/workflows/release-binaries.yaml`
+and the staging language below describes the pre-move state.
 
 Steps for the authorized session (the only one that may edit
 `.github/` and push):
@@ -25,11 +27,16 @@ Steps for the authorized session (the only one that may edit
 3. Push a `v*` tag. The workflow builds the four artifacts, smokes
    each on its platform, and creates a DRAFT release of the tag with
    the five files in one `gh release create --draft --verify-tag`
-   call. It never publishes, and it never updates: any release
-   already present for the tag — draft or published — is refused up
-   front, and the create itself is the backstop (`--verify-tag`
-   refuses a tag missing on the remote; the API refuses a second
-   release for one tag).
+   call. It never publishes and never updates: before creating, the
+   release job lists every release of the repository through
+   `gh api --paginate` — the REST list serves drafts to the push
+   access its write-scoped token holds, unlike `gh release view`,
+   whose by-tag endpoint serves published releases only — and refuses
+   if any release carries the tag exactly; a failed listing refuses
+   too. The release job is serialized per tag (a queued run for the
+   same tag waits; a running one is never canceled), so a re-run
+   cannot race its listing past the first run's create, and
+   `--verify-tag` refuses a tag missing on the remote.
 
 4. Validate the draft on the remote before publishing:
 
@@ -52,8 +59,12 @@ Steps for the authorized session (the only one that may edit
 
 If a run fails, fix the cause and re-run the failed jobs. A run that
 failed after the create leaves a draft behind, and the next run
-refuses it — delete the leftover draft first (`gh release delete
-<tag> --yes`). Never delete a published release to re-run a build:
-a published release was validated by a human; fix forward with a new
-tag. The same procedure, written for the release cutter rather than
-the mover, is in docs/maintenance.md ("Release binaries").
+refuses it — delete that draft before re-running: open the
+repository's Releases page, find the draft for the tag, open it,
+confirm it is the one marked Draft, and delete it there. Do not
+delete by tag name from the CLI: a tag can carry both a draft and a
+published release, and a tag-scoped delete can hit either. Never
+delete a published release to re-run a build: a published release
+was validated by a human; fix forward with a new tag. The same
+procedure, written for the release cutter rather than the mover, is
+in docs/maintenance.md ("Release binaries").

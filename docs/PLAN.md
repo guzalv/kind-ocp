@@ -1478,28 +1478,35 @@ Decisions beyond the sources:
     tag's DRAFT release with the five files in one
     `gh release create --draft --verify-tag` call through the
     preinstalled gh CLI, authenticated with the ephemeral job token.
-    It never publishes and never updates: any release already
-    present for the tag — draft or published — is refused up front,
-    because a rerun that replaced assets would bypass the validation
-    between draft and publish; a lookup failure is refused with its
-    error shown rather than read as a missing release; and the
-    create is the backstop (`--verify-tag` refuses a tag missing on
-    the remote; the API refuses a second release for one tag). Two
+    It never publishes and never updates: before creating, the
+    release job lists every release of the repository through
+    `gh api --paginate` — the REST list serves drafts to the push
+    access its write-scoped token holds; the by-tag endpoint
+    `gh release view` resolves through serves published releases
+    only — and refuses an exact tag match, because a rerun that
+    replaced assets would bypass the validation between draft and
+    publish; a failed listing is refused with its error shown rather
+    than read as an empty list; the job is serialized per tag
+    (concurrency group on the tag, `cancel-in-progress: false`) so a
+    re-run cannot race its listing past the first run's create; and
+    `--verify-tag` refuses a tag missing on the remote. Two
     no-network Go tests hold the workflow to this contract:
     `workflow_contract_test.go` parses the real file at either known
     path (staged or operative; both existing fails the test — the
     move must not leave a copy) and checks the trigger, the build
-    matrix and make targets, the release job's dependencies and
-    permission scope, the SHA-pinned actions (`actions/checkout` and
-    `actions/setup-go` byte-equal ci.yaml's pins), and the
-    no-publish/no-secret/location-independence invariants, with a
+    matrix and make targets, the release job's dependencies,
+    per-tag serialization and permission scope, and the SHA-pinned
+    actions (`actions/checkout` and `actions/setup-go` identical to
+    ci.yaml's pins, compared from the parsed references), with a
     focused mutation table over the real file proving each check
     bites; `attach_step_test.go` executes the attach step's actual
-    script against a stub gh, proving an existing release (published
-    or draft) is refused with no write attempted, a lookup failure
-    is refused with its error shown, a missing release becomes
-    exactly one draft create carrying `--draft`, `--verify-tag`, and
-    the five files, and a missing tag is refused.
+    script against a stub gh, proving an exact-tag match —
+    published, draft, or both, including a tag containing a double
+    quote — is refused with no write attempted, a listing failure
+    is refused with its error shown, near-miss names and an empty
+    list are a missing release that becomes exactly one draft create
+    carrying `--draft`, `--verify-tag`, and the five files, and a
+    missing tag is refused.
   - [x] 3. **Docs and design record.** A README "Release binaries"
     section: the five files a tag's release carries, the static-ELF
     linux / cgo darwin distinction, and the checksum-verify commands
@@ -3142,27 +3149,48 @@ branch, then the tag push; MOVE.md is the runbook.
 **Draft-only, one create, no mutation.** The release job refuses
 any release already present for the tag — draft or published —
 before creating, then creates the draft with all five files in one
-`gh release create --draft --verify-tag` call. An earlier draft of
-this job updated the existing draft with `gh release upload
---clobber`; review rejected it, correctly: `--clobber` deletes old
-assets before uploading, the existence check did not distinguish a
-draft from a published release, and a rerun would have replaced
-published assets — bypassing the human validation between draft and
-publish. Under the delivered design no path writes to an existing
-release: the upfront refusal, then two backstops that hold even if
-the script's own logic is wrong — `--verify-tag` refuses a tag
-missing on the remote, and the GitHub API refuses a second release
-for one tag (POST /repos/{owner}/{repo}/releases fails
-already_exists), so even a misread lookup cannot overwrite
-anything. The lookup distinguishes a missing release from a lookup
-failure by gh's stderr ("release not found", verified against
-gh 2.102.1: exit 1 with that message; any other stderr — auth,
-upstream trouble — is refused with the error shown, never read as
-missing). The failed-run discipline is documented, not automated:
-a run that fails after the create leaves a draft; the next run
-refuses it; the operator deletes the leftover draft
-(`gh release delete <tag> --yes`) and re-runs; a published release
-is never deleted to re-run a build — fix forward with a new tag.
+`gh release create --draft --verify-tag` call. Two earlier designs
+were rejected in review. The first updated the existing draft with
+`gh release upload --clobber`: `--clobber` deletes old assets before
+uploading, the existence check did not distinguish a draft from a
+published release, and a rerun would have replaced published assets —
+bypassing the human validation between draft and publish. The second
+guarded the create with `gh release view`, discriminating a missing
+release from a lookup failure by gh's stderr. That guard is unsound
+twice over: the by-tag endpoint `gh release view` resolves through
+serves published releases only (GitHub's REST docs for "Get a
+release by tag name"), and in hosted gh a failed REST lookup plus a
+negative draft lookup can still print exactly "release not found"
+(cli/cli#15101) — the script would then create over an existing
+release. Its claimed API backstop is also false: GitHub permits
+duplicate drafts, including for a tag that already has a published
+release (cli/cli#6493), so a second create does not fail
+`already_exists`. The delivered lookup asks the one endpoint that
+answers the question: `gh api --paginate` over
+`repos/{owner}/{repo}/releases`, which lists drafts to the push
+access the job's write-scoped token holds (GitHub's REST docs for
+"List releases"), printing every `tag_name` — one raw name per line,
+with complete pagination and exit 1 on HTTP error, each verified
+read-only against gh 2.102.1 (213 of a public test repo's 213
+releases listed; a missing resource fails with the error on stderr).
+The script matches the tag exactly (`grep -Fxq`, whole line, fixed
+string) and refuses on the match — a near-miss name, a longer name
+ending in the tag, or an empty list is a missing release — while a
+failed listing refuses too, never read as an empty list;
+`--verify-tag` refuses a tag missing on the remote. The remaining
+race — two runs for one tag, the second run's listing landing before
+the first run's create — is closed by serialization, not detection:
+the release job holds a concurrency group keyed on the tag with
+`cancel-in-progress: false`, so the queued run waits and then
+refuses on the first run's draft; a running upload is never
+canceled. The failed-run discipline is documented, not automated: a
+run that fails after the create leaves a draft; the next run refuses
+it; the operator deletes that draft on the repository's Releases
+page after opening it and confirming it is the one marked Draft —
+never by tag name from the CLI, because a tag can carry both a
+draft and a published release and a tag-scoped delete can hit
+either; a published release is never deleted to re-run a build —
+fix forward with a new tag.
 
 **Verification division of labor.** The local gate proves the build
 contract and every artifact on this host: formats, embedded
@@ -3170,17 +3198,22 @@ CGO_ENABLED settings, checksum manifest shape and verify, the
 checksum target's failure contract, all four platform smokes, the
 darwin state-walk cgo proof, and its negative control. The two Go
 tests in tools/release/ prove the staged file: the contract test
-holds its structure (trigger, matrix, dependencies, permission
-scope, pins, no-publish/no-secret/location-independence) with a
-focused mutation table over the real file, and the attach-step test
-executes the real attach script against a stub gh, proving the
-draft discipline as behavior — an existing release refused with no
-write attempted, a lookup failure refused with its error shown, a
-missing release becoming exactly one draft create with `--draft`,
-`--verify-tag`, and the five files, and a missing tag refused. What
-no local test can prove is the workflow's execution on hosted
-runners; that validation is the authorized session's step on the
-remote draft (MOVE.md steps 3–4), including the darwin state-walk
-cgo proof on a daemon-bearing macOS machine — hosted macOS runners
-ship no Docker daemon, which is why the workflow's own darwin smoke
-is `--help` only.
+holds its structure (trigger, matrix, dependencies, per-tag
+serialization, permission scope, pins,
+no-publish/no-secret/location-independence) with a focused mutation
+table over the real file — parsed assertions only, plus byte-level
+bans that fail closed, since substring requirements on script text
+can be satisfied by comments — and the attach-step test executes the
+real attach script against a stub gh, proving the draft discipline
+as behavior: an exact-tag match refused with no write attempted
+(the fixture holds the tag twice — a draft and a published release
+may share one — among near-miss names, and a tag containing a
+double quote is matched literally), a failed listing refused with
+its error shown, near-miss names and an empty list becoming exactly
+one draft create with `--draft`, `--verify-tag`, and the five
+files, and a missing tag refused. What no local test can prove is
+the workflow's execution on hosted runners; that validation is the
+authorized session's step on the remote draft (MOVE.md steps 3–4),
+including the darwin state-walk cgo proof on a daemon-bearing macOS
+machine — hosted macOS runners ship no Docker daemon, which is why
+the workflow's own darwin smoke is `--help` only.

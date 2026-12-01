@@ -20,12 +20,21 @@ import (
 // v*-tag push trigger, two build jobs running the same make targets
 // the local gate runs (linux as a per-architecture matrix on native
 // runners, darwin on macOS because cgo needs the macOS toolchain),
-// and a release job that alone holds contents: write and only ever
-// assembles and creates one draft — and nothing in it may depend on
-// where it lives, so the move stays a pure git mv.
+// and a release job that alone holds contents: write, is serialized
+// per tag, and only ever assembles and creates one draft — and
+// nothing in it may depend on where it lives, so the move stays a
+// pure git mv.
 //
-// The build and artifact behavior behind those targets is proven by
-// the local release gate, not here. What these tests hold:
+// This file asserts structure only. The build and artifact behavior
+// behind the make targets is proven by the local release gate, the
+// attach step's script is executed as behavior by
+// attach_step_test.go, and actionlint proves the syntax — so the
+// checks here are parsed assertions on the workflow's shape, plus a
+// few byte-level bans that fail closed: a stray match refuses the
+// file, so a comment can only cause a spurious refusal, never a
+// spurious pass. The inverse class — substring REQUIREMENTS on
+// script text, which a comment could satisfy — is deliberately
+// absent.
 //
 //   - TestReleaseWorkflowContract checks the real workflow, at
 //     whichever path it occupies, against the repository's real
@@ -34,9 +43,6 @@ import (
 //   - TestReleaseWorkflowContractMutations breaks the real file a
 //     few focused ways and requires the check to refuse each break
 //     naming the broken invariant, so no assertion is dead letter.
-//   - attach_step_test.go executes the attach step's actual script
-//     against a stub gh — the draft discipline is behavior, not
-//     text, and is tested as behavior.
 
 // workflowCandidates are the two paths the release workflow can
 // occupy: staged in this directory before the authorized move, at its
@@ -67,7 +73,11 @@ type jobShape struct {
 	Needs          []string          `yaml:"needs"`
 	Permissions    map[string]string `yaml:"permissions"`
 	TimeoutMinutes any               `yaml:"timeout-minutes"`
-	Strategy       struct {
+	Concurrency    struct {
+		Group            string `yaml:"group"`
+		CancelInProgress bool   `yaml:"cancel-in-progress"`
+	} `yaml:"concurrency"`
+	Strategy struct {
 		Matrix struct {
 			Include []map[string]string `yaml:"include"`
 		} `yaml:"matrix"`
@@ -84,18 +94,23 @@ type workflowShape struct {
 	Jobs        map[string]jobShape `yaml:"jobs"`
 }
 
-// ciFacts is the contract's ci.yaml side: the action pins the release
-// workflow must reuse byte-for-byte (trimmed uses: lines, version
-// comment included).
+// ciFacts is the contract's ci.yaml side: the actions/checkout and
+// actions/setup-go pins the release workflow must reuse, taken from
+// the parsed uses: references (repo and commit SHA).
 type ciFacts struct {
 	checkoutPin string
 	setupGoPin  string
 }
 
-// readCIFacts extracts ci.yaml's action pins at test time. A ci.yaml
-// whose jobs carry different pins for the same action is itself a
-// failure: the contract would be comparing against an ambiguous
-// reference.
+// actionPin matches one parsed uses: reference the workflow is
+// allowed to run: one of the four actions, pinned to a full commit
+// SHA.
+var actionPin = regexp.MustCompile(`^(actions/(checkout|setup-go|upload-artifact|download-artifact))@([0-9a-f]{40})$`)
+
+// readCIFacts extracts ci.yaml's checkout and setup-go pins at test
+// time, from the parsed references. A ci.yaml whose jobs carry
+// different pins for the same action is itself a failure: the
+// contract would be comparing against an ambiguous reference.
 func readCIFacts(t *testing.T) ciFacts {
 	t.Helper()
 	body, err := os.ReadFile("../../.github/workflows/ci.yaml")
@@ -106,41 +121,23 @@ func readCIFacts(t *testing.T) ciFacts {
 	if err := yaml.Unmarshal(body, &ci); err != nil {
 		t.Fatalf("parsing ci.yaml: %v", err)
 	}
-	var facts ciFacts
-	for _, line := range usesLines(string(body)) {
-		var slot *string
-		switch {
-		case strings.HasPrefix(line, "uses: actions/checkout@"):
-			slot = &facts.checkoutPin
-		case strings.HasPrefix(line, "uses: actions/setup-go@"):
-			slot = &facts.setupGoPin
+	pins := map[string]string{}
+	for _, job := range ci.Jobs {
+		for _, step := range job.Steps {
+			m := actionPin.FindStringSubmatch(step.Uses)
+			if m == nil || (m[1] != "actions/checkout" && m[1] != "actions/setup-go") {
+				continue
+			}
+			if prev, ok := pins[m[1]]; ok && prev != m[3] {
+				t.Fatalf("ci.yaml carries two different pins for %s: %s and %s", m[1], prev, m[3])
+			}
+			pins[m[1]] = m[3]
 		}
-		if slot == nil {
-			continue
-		}
-		if *slot != "" && *slot != line {
-			t.Fatalf("ci.yaml carries two different pins for the same action:\n  %s\n  %s", *slot, line)
-		}
-		*slot = line
 	}
-	if facts.checkoutPin == "" || facts.setupGoPin == "" {
+	if pins["actions/checkout"] == "" || pins["actions/setup-go"] == "" {
 		t.Fatal("ci.yaml carries no actions/checkout or actions/setup-go pin to mirror")
 	}
-	return facts
-}
-
-// usesLines returns every line of body that declares an action
-// reference (`uses:` at any indentation), trimmed and in file order.
-// The trimmed line carries the repo@SHA and the version comment, so
-// comparing lines compares the whole pin.
-func usesLines(body string) []string {
-	var lines []string
-	for _, line := range strings.Split(body, "\n") {
-		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "uses:") {
-			lines = append(lines, trimmed)
-		}
-	}
-	return lines
+	return ciFacts{checkoutPin: pins["actions/checkout"], setupGoPin: pins["actions/setup-go"]}
 }
 
 // resolveWorkflow returns the path and bytes of the one existing
@@ -172,51 +169,36 @@ func resolveWorkflow(t *testing.T) (string, []byte) {
 	return found[0], body
 }
 
-// shaPinnedLine matches one trimmed uses: line pinned to a full
-// commit SHA with a version comment naming what the SHA is.
-var shaPinnedLine = regexp.MustCompile(`^uses: [^/\s]+/[^@\s]+@[0-9a-f]{40} # v\S+$`)
-
-// checkActionPins asserts the byte-level pin discipline: every uses:
-// line belongs to one of the four actions the workflow is allowed to
-// run, is pinned to a full SHA with a version comment, appears with
-// one pin per action (no two spellings of the same action), and — for
-// the two actions ci.yaml also uses — byte-equals ci.yaml's pin.
-func checkActionPins(body string, ci ciFacts) error {
-	allowed := map[string]string{
-		"uses: actions/checkout@":          "",
-		"uses: actions/setup-go@":          "",
-		"uses: actions/upload-artifact@":   "",
-		"uses: actions/download-artifact@": "",
+// checkActionPins asserts the pin discipline over the parsed uses:
+// references: every action is one of the four the workflow is allowed
+// to run, referenced by full commit SHA, with one pin per action (no
+// two spellings of the same action), and the checkout and setup-go
+// pins identical to ci.yaml's.
+func checkActionPins(wf workflowShape, ci ciFacts) error {
+	pins := map[string]string{}
+	for job, j := range wf.Jobs {
+		for i, step := range j.Steps {
+			if step.Uses == "" {
+				continue
+			}
+			m := actionPin.FindStringSubmatch(step.Uses)
+			if m == nil {
+				return fmt.Errorf("%s job, step %d: every action reference must be one of actions/checkout, actions/setup-go, actions/upload-artifact, actions/download-artifact, pinned to a full commit SHA, got %q", job, i+1, step.Uses)
+			}
+			if prev, ok := pins[m[1]]; ok && prev != m[3] {
+				return fmt.Errorf("%s job, step %d: %s is referenced with two pins (%s and %s) — one pin per action", job, i+1, m[1], prev, m[3])
+			}
+			pins[m[1]] = m[3]
+		}
 	}
-	lines := usesLines(body)
-	if len(lines) == 0 {
+	if len(pins) == 0 {
 		return fmt.Errorf("action pins: the workflow declares no action references at all")
 	}
-	for _, line := range lines {
-		if !shaPinnedLine.MatchString(line) {
-			return fmt.Errorf("action pins: every uses: line must be SHA-pinned with a version comment (repo@<40 hex> # v<version>), got %q", line)
-		}
-		var prefix string
-		for p := range allowed {
-			if strings.HasPrefix(line, p) {
-				prefix = p
-				break
-			}
-		}
-		if prefix == "" {
-			return fmt.Errorf("action pins: no other action may run (only actions/checkout, actions/setup-go, actions/upload-artifact, and actions/download-artifact), got %q", line)
-		}
-		if allowed[prefix] == "" {
-			allowed[prefix] = line
-		} else if allowed[prefix] != line {
-			return fmt.Errorf("action pins: every %s* line must be identical — one pin per action — got:\n  %s\n  %s", strings.TrimPrefix(prefix, "uses: "), allowed[prefix], line)
-		}
+	if pin := pins["actions/checkout"]; pin != ci.checkoutPin {
+		return fmt.Errorf("action pins: the actions/checkout pin must be identical to ci.yaml's, got %s want %s", pin, ci.checkoutPin)
 	}
-	if pin := allowed["uses: actions/checkout@"]; pin != ci.checkoutPin {
-		return fmt.Errorf("action pins: every actions/checkout line must byte-equal ci.yaml's (repo, SHA, version comment), got:\n  %s\nwant:\n  %s", pin, ci.checkoutPin)
-	}
-	if pin := allowed["uses: actions/setup-go@"]; pin != ci.setupGoPin {
-		return fmt.Errorf("action pins: every actions/setup-go line must byte-equal ci.yaml's (repo, SHA, version comment), got:\n  %s\nwant:\n  %s", pin, ci.setupGoPin)
+	if pin := pins["actions/setup-go"]; pin != ci.setupGoPin {
+		return fmt.Errorf("action pins: the actions/setup-go pin must be identical to ci.yaml's, got %s want %s", pin, ci.setupGoPin)
 	}
 	return nil
 }
@@ -228,17 +210,6 @@ func checkTimeout(job string, v any) error {
 		return fmt.Errorf("%s job: must set an explicit integer timeout of at least 15, got %T %#v", job, v, v)
 	}
 	return nil
-}
-
-// runText returns a job's run scripts concatenated, for substring
-// contracts on what the job executes.
-func runText(job jobShape) string {
-	var b strings.Builder
-	for _, s := range job.Steps {
-		b.WriteString(s.Run)
-		b.WriteString("\n")
-	}
-	return b.String()
 }
 
 // hasRun reports whether some step of the job is a run step whose
@@ -254,8 +225,8 @@ func hasRun(job jobShape, want string) bool {
 	return false
 }
 
-// findStep returns the job's first step whose uses: line starts with
-// prefix, or nil.
+// findStep returns the job's first step whose uses: reference starts
+// with prefix, or nil.
 func findStep(job jobShape, prefix string) *stepShape {
 	for i := range job.Steps {
 		if strings.HasPrefix(job.Steps[i].Uses, prefix) {
@@ -274,28 +245,30 @@ func findStep(job jobShape, prefix string) *stepShape {
 func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 	s := string(body)
 
-	// Byte-level invariants, whatever the parse does.
+	// Byte-level bans. Each fails closed: a stray match refuses the
+	// file, so comments can only cause a spurious refusal, never a
+	// spurious pass. The attach test executes the attach step's
+	// script; these bans are what keep the rest of the file — any
+	// other step, any other job — from publishing or mutating a
+	// release or reaching for a secret.
 	if strings.Contains(s, "secrets.") {
 		return fmt.Errorf("the workflow must not reference secrets — the jobs need no credential beyond the ephemeral job token")
 	}
 	if strings.Contains(s, "tools/release") {
 		return fmt.Errorf("the workflow must not contain the string \"tools/release\" — nothing in it may depend on where it lives, and the authorized move must stay a pure git mv")
 	}
-	if strings.Contains(s, "gh release publish") || strings.Contains(s, "gh release upload") || strings.Contains(s, "--draft=false") {
-		return fmt.Errorf("the workflow must never publish or mutate a release — the release job creates one draft in a single gh release create, and publishing is the human step after validation")
-	}
-	for _, line := range strings.Split(s, "\n") {
-		if strings.Contains(line, "gh release create") && !strings.Contains(line, "--draft") {
-			return fmt.Errorf("every gh release create must carry --draft — an undrafted create publishes the release immediately")
+	for _, banned := range []string{"gh release publish", "gh release upload", "gh release edit", "gh release delete", "--draft=false"} {
+		if strings.Contains(s, banned) {
+			return fmt.Errorf("the workflow must never publish or mutate a release — the release job creates one draft in a single gh release create, and publishing is the human step after validation — but %q appears in the file", banned)
 		}
-	}
-	if err := checkActionPins(s, ci); err != nil {
-		return err
 	}
 
 	var wf workflowShape
 	if err := yaml.Unmarshal(body, &wf); err != nil {
 		return fmt.Errorf("the workflow must parse as YAML: %v", err)
+	}
+	if err := checkActionPins(wf, ci); err != nil {
+		return err
 	}
 
 	if wf.Name != "release-binaries" {
@@ -322,7 +295,7 @@ func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 		return fmt.Errorf("permissions: the workflow-level grant must be exactly contents: read, got %v", wf.Permissions)
 	}
 	if len(wf.Jobs) != 3 {
-		return fmt.Errorf("jobs: the workflow must carry exactly the three jobs build-linux, build-darwin, and release, got %d", len(wf.Jobs))
+		return fmt.Errorf("jobs: the workflow must carry exactly the three jobs build-linux, build-darwin, and release, got %d (%v)", len(wf.Jobs), wf.Jobs)
 	}
 	linux, hasLinux := wf.Jobs["build-linux"]
 	darwin, hasDarwin := wf.Jobs["build-darwin"]
@@ -346,6 +319,9 @@ func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 	}
 	if !slices.Equal(release.Needs, []string{"build-linux", "build-darwin"}) {
 		return fmt.Errorf("release job: must wait for both build jobs (needs: [build-linux, build-darwin]), got %v", release.Needs)
+	}
+	if release.Concurrency.Group != "release-${{ github.ref_name }}" || release.Concurrency.CancelInProgress {
+		return fmt.Errorf("release job: must serialize per tag — concurrency group release-${{ github.ref_name }} with cancel-in-progress: false, so a queued run waits instead of canceling a running upload (GitHub allows two drafts for one tag, so a re-run must not race its listing past the first run's create) — got group %q cancel-in-progress %v", release.Concurrency.Group, release.Concurrency.CancelInProgress)
 	}
 
 	// Step-level invariants, order-free: every checkout leaves no
@@ -372,8 +348,7 @@ func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 
 	// build-linux: one leg per linux architecture, each on its own
 	// architecture's runner (native arm64 hardware, not QEMU
-	// emulation), building and smoking through the local gate's own
-	// contracts.
+	// emulation), building through the local gate's own target.
 	if linux.RunsOn != "${{ matrix.runner }}" {
 		return fmt.Errorf("build-linux job: the legs must select runs-on from the matrix (${{ matrix.runner }}), got %q", linux.RunsOn)
 	}
@@ -390,15 +365,9 @@ func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 	if findStep(linux, "actions/upload-artifact@") == nil {
 		return fmt.Errorf("build-linux job: must upload its artifact through actions/upload-artifact")
 	}
-	for _, sub := range []string{"want=0", "alpine:3.20", "kind-ocp requires Docker"} {
-		if !strings.Contains(runText(linux), sub) {
-			return fmt.Errorf("build-linux job: the job's scripts must carry the local gate's build-settings and smoke contracts (CGO_ENABLED want=0, the alpine:3.20 container probe, the Docker refusal); %q is absent", sub)
-		}
-	}
 
 	// build-darwin: one macOS runner — cgo needs the macOS toolchain,
-	// and the universal SDK builds both darwin arches on one host —
-	// with the amd64 smoke under Rosetta.
+	// and the universal SDK builds both darwin arches on one host.
 	if darwin.RunsOn != "macos-latest" {
 		return fmt.Errorf("build-darwin job: must run on macos-latest (cgo needs the macOS toolchain), got %q", darwin.RunsOn)
 	}
@@ -407,11 +376,6 @@ func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 	}
 	if findStep(darwin, "actions/upload-artifact@") == nil {
 		return fmt.Errorf("build-darwin job: must upload its artifacts through actions/upload-artifact")
-	}
-	for _, sub := range []string{"want=1", "arch -x86_64 dist/kind-ocp-darwin-amd64"} {
-		if !strings.Contains(runText(darwin), sub) {
-			return fmt.Errorf("build-darwin job: the job's scripts must carry the local gate's build-settings and smoke contracts (CGO_ENABLED want=1, the amd64 smoke under Rosetta); %q is absent", sub)
-		}
 	}
 
 	// release: assembly-only, then one draft create. The attach
@@ -433,11 +397,6 @@ func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 	}
 	if !hasRun(release, "make release-checksums") {
 		return fmt.Errorf("release job: some step must run exactly make release-checksums — the job assembles and never builds (make release would build)")
-	}
-	for _, sub := range []string{"sha256sum -c SHA256SUMS", `gh release create "$tag" --draft --verify-tag`} {
-		if !strings.Contains(runText(release), sub) {
-			return fmt.Errorf("release job: the job's scripts must verify the manifest with the consumer command and create the draft in one call (gh release create \"$tag\" --draft --verify-tag); %q is absent", sub)
-		}
 	}
 	var attach *stepShape
 	for i := range release.Steps {
@@ -465,22 +424,20 @@ func TestReleaseWorkflowContract(t *testing.T) {
 	}
 }
 
-// flipSHA changes the first hex digit of the commit SHA in a trimmed
-// uses: pin line, so a mutated pin differs from ci.yaml's in the SHA
-// itself, not just the version comment.
-func flipSHA(t *testing.T, pin string) string {
+// flipSHA changes the first hex digit of a 40-hex commit SHA, so a
+// mutated pin differs from ci.yaml's in the SHA itself.
+func flipSHA(t *testing.T, sha string) string {
 	t.Helper()
-	i := strings.Index(pin, "@")
-	if i < 0 || len(pin) < i+41 {
-		t.Fatalf("pin %q carries no 40-hex SHA to flip", pin)
+	if len(sha) != 40 {
+		t.Fatalf("pin %q carries no 40-hex SHA to flip", sha)
 	}
-	d := pin[i+1]
+	d := sha[0]
 	if d == '0' {
 		d = '1'
 	} else {
 		d = '0'
 	}
-	return pin[:i+1] + string(d) + pin[i+2:]
+	return string(d) + sha[1:]
 }
 
 // TestReleaseWorkflowContractMutations proves the contract's checks
@@ -488,7 +445,8 @@ func flipSHA(t *testing.T, pin string) string {
 // to drift from what ships — and the check must refuse the break
 // naming the broken invariant. A case whose anchor text is absent
 // from the real file fails the test, so the table cannot rot
-// silently.
+// silently. The invariants the attach-step test and the local gate
+// already prove as behavior are deliberately not re-proven here.
 func TestReleaseWorkflowContractMutations(t *testing.T) {
 	_, body := resolveWorkflow(t)
 	ci := readCIFacts(t)
@@ -513,10 +471,12 @@ func TestReleaseWorkflowContractMutations(t *testing.T) {
 		{name: "linux build target replaced", old: "run: make release-linux", new: "run: go build ./...", count: 1, want: "make release-linux"},
 		{name: "assembly replaced by a build", old: "run: make release-checksums", new: "run: make release", count: 1, want: "make release-checksums"},
 		{name: "needs dropped", old: "    needs: [build-linux, build-darwin]\n", new: "", count: 1, want: "wait for both build jobs"},
-		{name: "draft flag dropped", old: `gh release create "$tag" --draft --verify-tag`, new: `gh release create "$tag" --verify-tag`, count: 1, want: "must carry --draft"},
+		{name: "per-tag serialization dropped", old: "    concurrency:\n      group: release-${{ github.ref_name }}\n      cancel-in-progress: false\n", new: "", count: 1, want: "serialize per tag"},
+		{name: "queued run would cancel the running upload", old: "cancel-in-progress: false", new: "cancel-in-progress: true", count: 1, want: "serialize per tag"},
 		{name: "asset upload reintroduced", old: `gh release create "$tag" --draft --verify-tag`, new: `gh release upload "$tag" --clobber dist/* && gh release create "$tag" --draft --verify-tag`, count: 1, want: "never publish or mutate"},
 		{name: "secret referenced", old: "${{ github.token }}", new: "${{ secrets.GITHUB_TOKEN }}", count: 1, want: "must not reference secrets"},
-		{name: "checkout pin drifted from ci.yaml", old: ci.checkoutPin, new: flipSHA(t, ci.checkoutPin), count: -1, want: "byte-equal ci.yaml's"},
+		{name: "checkout pin drifted from ci.yaml", old: "actions/checkout@" + ci.checkoutPin, new: "actions/checkout@" + flipSHA(t, ci.checkoutPin), count: -1, want: "identical to ci.yaml's"},
+		{name: "action unpinned", old: "actions/checkout@" + ci.checkoutPin, new: "actions/checkout@v7", count: 1, want: "pinned to a full commit SHA"},
 		{name: "staged path named in the file", old: "name: release-binaries\n", new: "name: release-binaries # staged under tools/release\n", count: 1, want: `must not contain the string "tools/release"`},
 	}
 

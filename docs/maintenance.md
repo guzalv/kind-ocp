@@ -81,18 +81,21 @@ that guards them. The pin table itself lives in the root README
 
 ## Release binaries
 
-Every `v*` tag push runs the release workflow — staged at
-[tools/release/workflow.yaml](../tools/release/workflow.yaml) until
-the authorized session moves it into `.github/workflows/` (the
-runbook for that move is [tools/release/MOVE.md](../tools/release/MOVE.md)).
-It builds the four cross-platform artifacts
+Every `v*` tag push runs the release-binaries workflow (staged at a
+non-protected path until the authorized session moves it into
+`.github/workflows/`; [tools/release/MOVE.md](../tools/release/MOVE.md)
+is that runbook and records the workflow's operative location). It
+builds the four cross-platform artifacts
 (`kind-ocp-{linux,darwin}-{amd64,arm64}` — linux static with
 `CGO_ENABLED=0`, darwin with cgo: the state tree's extended-ACL
 checks fail closed without it), smokes each on its platform, assembles
 `SHA256SUMS`, and creates a DRAFT release of the tag carrying the
 five files in one `gh release create --draft --verify-tag` call. It
-never publishes and never updates: any release already present for
-the tag is refused.
+never publishes and never updates: before creating, the release job
+lists every release of the repository — drafts included, which its
+write-scoped token sees — and refuses an exact tag match or a failed
+listing, and it is serialized per tag so a re-run cannot race its
+listing past the first run's create.
 
 Cutting a release:
 
@@ -115,10 +118,13 @@ Cutting a release:
 
 A failed run: fix the cause and re-run the failed jobs. A run that
 failed after the create leaves a draft behind, and the next run
-refuses it — delete the leftover draft first (`gh release delete
-vX.Y.Z --yes`). Never delete a published release to re-run a build: a
-published release was validated by a human; fix forward with a new
-tag.
+refuses it — delete that draft before re-running: open the
+repository's Releases page, find the draft for the tag, open it,
+confirm it is the one marked Draft, and delete it there. Do not
+delete by tag name from the CLI: a tag can carry both a draft and a
+published release, and a tag-scoped delete can hit either. Never
+delete a published release to re-run a build: a published release
+was validated by a human; fix forward with a new tag.
 
 ## Lint toolchain
 

@@ -4,15 +4,19 @@
 # release of the tag — one gh release create --draft --verify-tag
 # call, no upload, no update. A rerun that replaced assets on an
 # existing release would bypass the validation between draft and
-# publish, so any release already present is refused. The release
-# procedure (validate the draft, then publish) is in
+# publish, so any release already present is refused: the release
+# job lists every release of the repository — drafts included,
+# which its write-scoped token sees — and refuses an exact tag
+# match or a failed listing, and it is serialized per tag so a
+# re-run cannot race its listing past the first run's create. The
+# release procedure (validate the draft, then publish) is in
 # docs/maintenance.md. Darwin builds here because cgo needs the
 # macOS toolchain (the state tree's extended-ACL checks fail closed
 # in a CGO_ENABLED=0 darwin build); the amd64 smoke runs under
 # Rosetta, and the darwin smoke is --help only — hosted macOS
 # runners ship no Docker daemon, so the state-walk cgo proof stays
 # with the local release gate. Actions are SHA-pinned (checkout
-# and setup-go byte-equal ci.yaml's pins), the workflow grants
+# and setup-go identical to ci.yaml's pins), the workflow grants
 # contents: read with only the release job holding contents: write,
 # no secret is referenced (gh authenticates with the ephemeral job
 # token), and nothing here names this file's location — the
@@ -154,6 +158,14 @@ jobs:
     needs: [build-linux, build-darwin]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # One release job per tag at a time. GitHub allows two drafts
+    # for one tag, so a second run for the same tag (a force-pushed
+    # tag re-triggers the workflow) must not race its listing
+    # between this run's check and its create: a queued run waits,
+    # and a running upload is never canceled.
+    concurrency:
+      group: release-${{ github.ref_name }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -185,25 +197,25 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           # One create, never an update: replacing assets on an
           # existing release — draft or published — would bypass the
-          # human validation between draft and publish, so any
-          # release already present is refused outright. The create
-          # is the backstop: --verify-tag refuses a tag that is not
-          # on the remote, and the API refuses a second release for
-          # one tag.
+          # human validation between draft and publish. Absence is
+          # proven by a successful listing of every release of the
+          # repository, matched against the tag exactly. The REST
+          # list serves drafts to the push access this job's
+          # write-scoped token holds — unlike the by-tag endpoint
+          # gh release view uses, which serves published releases
+          # only — and a failed listing refuses too: it is never
+          # read as an empty list. --verify-tag refuses a tag that
+          # is not on the remote.
           rc=0
-          view_err="$(gh release view "$tag" 2>&1 >/dev/null)" || rc=$?
-          if [ "$rc" -eq 0 ]; then
-            echo "a release for $tag already exists — refusing to touch it. If it is a leftover draft from a failed run, delete it (gh release delete $tag --yes) and re-run; the release procedure is in docs/maintenance.md" >&2
+          tag_names="$(gh api --paginate --jq '.[].tag_name' "repos/${GITHUB_REPOSITORY}/releases")" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "listing the repository's releases failed — refusing to create anything; gh's error is above" >&2
             exit 1
           fi
-          case "$view_err" in
-            *"release not found"*) ;;
-            *)
-              echo "looking up the release for $tag failed (this is not the plain missing-release case):" >&2
-              printf '%s\n' "$view_err" >&2
-              exit 1
-              ;;
-          esac
+          if printf '%s\n' "$tag_names" | grep -Fxq -- "$tag"; then
+            echo "a release for $tag already exists — refusing to touch it. If it is a leftover draft from a failed run, delete that draft on the repository's Releases page: open it, confirm it is the one marked Draft, then delete it — a tag can carry both a draft and a published release, and a delete by tag name can hit either. Then re-run; the release procedure is in docs/maintenance.md" >&2
+            exit 1
+          fi
           gh release create "$tag" --draft --verify-tag --title "$tag" \
             --notes "Cross-built release binaries for $tag, plus SHA256SUMS. Verify with sha256sum -c SHA256SUMS (shasum -a 256 -c SHA256SUMS on macOS)." \
             dist/kind-ocp-linux-amd64 dist/kind-ocp-linux-arm64 \
