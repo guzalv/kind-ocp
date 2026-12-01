@@ -1,39 +1,46 @@
 #!/usr/bin/env bash
 # local-gate.sh — gates the release artifacts: builds them through the
 # Makefile's own release targets (the single source of the build
-# commands) and proves every artifact is what it claims to be and runs
-# on its platform. NOT part of CI: the release workflow (increment 2
-# stages it beside this gate; MOVE.md there records its authorized
-# move to .github/workflows/) is the operative tag-push path; this
-# gate covers what a macOS + Docker Desktop machine can prove — which
-# is all of it: this host builds every target (darwin natively with
-# cgo, amd64 through the universal SDK; linux with CGO_ENABLED=0) and
-# runs every artifact (linux in containers, darwin natively).
+# commands) into a private scratch DIST — never the checkout's dist/,
+# which the gate has no business clearing — and proves every artifact
+# is what it claims to be and runs on its platform. NOT part of CI: the
+# release workflow (increment 2 stages it beside this gate; MOVE.md
+# there records its authorized move to .github/workflows/) is the
+# operative tag-push path; this gate covers what a macOS + Docker
+# Desktop machine can prove — which is all of it: this host builds
+# every target (darwin natively with cgo, amd64 through the universal
+# SDK; linux with CGO_ENABLED=0) and runs every artifact (linux in
+# containers, darwin natively).
 #
 # What each artifact must prove:
 #   - file(1) names its container format: static ELF for the linux
-#     builds — "statically linked" is the proof they carry no cgo —
-#     and Mach-O of the right arch for the darwin builds.
-#   - `kind-ocp version` reports the gate's stamp and the artifact's
-#     own GOOS/GOARCH: the platform identity of a cross-build.
-#   - The artifact runs on its platform. The linux binaries run in
-#     alpine:3.20 containers of their own architecture with no Docker
-#     socket mounted; the run must refuse with "kind-ocp requires
-#     Docker" — the binary executed far enough to probe for Docker,
-#     and nothing it could reach was touched. The darwin binaries run
-#     natively (arm64 directly, amd64 under arch -x86_64) through a
-#     read-only kubeconfig lookup against a gate-unique prefix and a
-#     fresh state root; the run must end in "no state record and no
-#     live cluster", having walked the state tree — the macOS
-#     extended-ACL checks on that walk are the cgo proof, and a
-#     CGO_ENABLED=0 darwin build refuses the same walk outright. The
-#     negative control at the end proves that refusal happens, so the
-#     positive smoke's silence is evidence, not vacuity.
+#     builds (no dynamic loader — the artifact must run on musl) and
+#     Mach-O of the right arch for the darwin builds.
+#   - go version -m reads the artifact's embedded build settings, and
+#     they record the CGO_ENABLED the build contract requires: 0 for
+#     the linux pair, 1 for the darwin pair. A static ELF proves no
+#     dynamic-loader dependency, not the build setting behind it; the
+#     darwin behavior smoke below is the stronger cgo proof.
+#   - The artifact executes on its platform: `--help` exits 0 with the
+#     usage banner. The linux binaries also run in alpine:3.20
+#     containers of their own architecture with no Docker socket
+#     mounted; a kubeconfig probe there must refuse with "kind-ocp
+#     requires Docker" — the binary executed far enough to probe for
+#     Docker, and nothing it could reach was touched. The darwin
+#     binaries also run natively (arm64 directly, amd64 under
+#     arch -x86_64) through a read-only kubeconfig lookup against a
+#     gate-unique prefix and a fresh state root; the run must end in
+#     "no state record and no live cluster", having walked the state
+#     tree — the macOS extended-ACL checks on that walk are the cgo
+#     proof, and a CGO_ENABLED=0 darwin build refuses the same walk
+#     outright. The negative control at the end proves that refusal
+#     happens, so the positive smoke's silence is evidence, not
+#     vacuity.
 #   - No positive smoke output may contain "require a cgo build": a
 #     darwin artifact that fails its own ACL checks is mis-built, and
 #     the gate must not read a refusal as a pass.
-#   - dist/SHA256SUMS is exactly four "<64 hex>  <name>" lines over
-#     the artifact set and verifies (sha256sum -c, or shasum -a 256 -c
+#   - SHA256SUMS is exactly four "<64 hex>  <name>" lines over the
+#     artifact set and verifies (sha256sum -c, or shasum -a 256 -c
 #     where macOS ships no sha256sum).
 #
 # Discipline: the gate never creates or deletes clusters. Every probe
@@ -59,10 +66,13 @@ pass() { echo "PASS: $*"; }
 # same daemon must never share a scope. Lowercase alphanumeric, well
 # under the prefix length limit.
 GATE_PREFIX="relsmoke$(date +%s)$$"
-STAMP="v0.0.0-release-gate"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/kind-ocp-release-gate.XXXXXX")"
 STATE_ROOT="$SCRATCH/state-root"
-DIST="$REPO_ROOT/dist"
+# The gate's build output: private and empty by construction (mktemp),
+# so the gate judges exactly what the release target produces and never
+# reads — or removes — anything a previous build or download left in
+# the checkout's dist/.
+GATE_DIST="$SCRATCH/dist"
 
 cleanup() { rm -rf "$SCRATCH"; }
 trap cleanup EXIT
@@ -94,7 +104,7 @@ preflight() {
 assert_file_format() {
   local artifact="$1" sub desc
   shift
-  desc="$(file -b "$DIST/kind-ocp-$artifact")"
+  desc="$(file -b "$GATE_DIST/kind-ocp-$artifact")"
   for sub in "$@"; do
     case "$desc" in
       *"$sub"*) ;;
@@ -103,35 +113,47 @@ assert_file_format() {
   done
 }
 
+# assert_cgo ARTIFACT WANT — the artifact's embedded build settings
+# must record CGO_ENABLED=WANT. go version -m decodes the buildinfo the
+# toolchain wrote at link time, which is the build setting itself —
+# file(1)'s "statically linked" is a consequence, not the setting.
+assert_cgo() {
+  local artifact="$1" want="$2" got
+  got="$(go version -m "$GATE_DIST/kind-ocp-$artifact" \
+    | awk '$1 == "build" && $2 ~ /^CGO_ENABLED=/ { sub(/^CGO_ENABLED=/, "", $2); print $2 }')"
+  [ "$got" = "$want" ] \
+    || die "kind-ocp-$artifact: go version -m records CGO_ENABLED=${got:-<nothing>}; want $want"
+}
+
 gate_build() {
-  echo "=== build: make release VERSION=$STAMP"
-  # From a clean tree: the gate must judge exactly what the release
-  # target produces, and a stale file would ride into SHA256SUMS.
-  rm -rf "$DIST"
-  make release VERSION="$STAMP" || die "make release failed"
+  echo "=== build: make release DIST=<gate scratch>"
+  make release DIST="$GATE_DIST" || die "make release failed"
 
   local got want
-  got="$(ls "$DIST" | LC_ALL=C sort)"
+  got="$(ls "$GATE_DIST" | LC_ALL=C sort)"
   want="$(printf '%s\n' SHA256SUMS kind-ocp-darwin-amd64 kind-ocp-darwin-arm64 kind-ocp-linux-amd64 kind-ocp-linux-arm64 | LC_ALL=C sort)"
   [ "$got" = "$want" ] \
-    || die "dist/ must hold exactly the five release files; got:"$'\n'"$got"
+    || die "the gate's DIST must hold exactly the five release files; got:"$'\n'"$got"
 
-  # The static ELF requirement is the linux side of the cgo contract:
-  # CGO_ENABLED=0 is what makes the linux builds statically linked,
-  # and a dynamic ELF here would mean the build line changed under
-  # the target's feet. The arch is asserted as its bare token: file(1)
+  # Static ELF is the linux artifact's runtime contract — no dynamic
+  # loader, so it runs on musl; the CGO_ENABLED setting behind it is
+  # asserted separately. The arch is asserted as its bare token: file(1)
   # spells the arm64 one "ARM aarch64", and the token survives that
   # phrasing.
   assert_file_format linux-amd64 "ELF 64-bit LSB executable" "x86-64" "statically linked"
   assert_file_format linux-arm64 "ELF 64-bit LSB executable" "aarch64" "statically linked"
   assert_file_format darwin-amd64 "Mach-O 64-bit executable x86_64"
   assert_file_format darwin-arm64 "Mach-O 64-bit executable arm64"
-  pass "five files built; linux pair static ELF, darwin pair Mach-O of their arches"
+  assert_cgo linux-amd64 0
+  assert_cgo linux-arm64 0
+  assert_cgo darwin-amd64 1
+  assert_cgo darwin-arm64 1
+  pass "five files built; linux pair static ELF with CGO_ENABLED=0, darwin pair Mach-O with CGO_ENABLED=1"
 }
 
 gate_checksums() {
   echo "=== checksums: SHA256SUMS shape and verification"
-  local sums="$DIST/SHA256SUMS"
+  local sums="$GATE_DIST/SHA256SUMS"
   local lines
   lines="$(wc -l < "$sums" | tr -d '[:space:]')"
   [ "$lines" = 4 ] || die "SHA256SUMS carries $lines lines, want exactly 4"
@@ -149,26 +171,28 @@ gate_checksums() {
   [ "$names" = "$want_names" ] \
     || die "SHA256SUMS names differ from the artifact set:"$'\n'"$names"
 
-  (cd "$DIST" \
+  (cd "$GATE_DIST" \
     && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi) \
     || die "SHA256SUMS does not verify against the artifacts"
   pass "SHA256SUMS: four well-formed lines over the artifact set, verified"
 }
 
-# smoke_version LABEL PLATFORM RUN... — run `RUN... version` and
-# require the one line "kind-ocp <stamp> <PLATFORM>". RUN is whatever
-# it takes to execute the artifact on its platform: the binary
+# smoke_help LABEL RUN... — run `RUN... --help` and require exit 0 with
+# the usage banner on stdout: the artifact executed on its platform.
+# RUN is whatever it takes to execute the artifact there: the binary
 # directly, arch -x86_64 for the darwin/amd64 one, or a docker run for
 # the linux ones.
-smoke_version() {
-  local label="$1" platform="$2"
-  shift 2
+smoke_help() {
+  local label="$1"
+  shift
   local out rc=0
-  out="$("$@" version)" || rc=$?
-  [ "$rc" -eq 0 ] || die "version failed under: $* (exit $rc)"
-  [ "$out" = "kind-ocp $STAMP $platform" ] \
-    || die "version output under $* is \"$out\"; want \"kind-ocp $STAMP $platform\""
-  pass "$label: reports $STAMP on $platform"
+  out="$("$@" --help)" || rc=$?
+  [ "$rc" -eq 0 ] || die "--help failed under: $* (exit $rc)"
+  case "$out" in
+    *Usage:*) ;;
+    *) die "--help output under $* carries no usage banner; got: $out" ;;
+  esac
+  pass "$label: executes and prints usage (--help, exit 0)"
 }
 
 # smoke_darwin_walk LABEL RUN... — run the artifact's kubeconfig
@@ -198,15 +222,15 @@ smoke_darwin_walk() {
 
 # smoke_linux_container LABEL ARTIFACT PLATFORM — run the linux
 # artifact in an alpine:3.20 container of its own architecture: the
-# version output first, then the kubeconfig probe, which must refuse
-# with the Docker requirement (no socket is mounted; the binary ran
-# far enough to look for Docker and failed cleanly).
+# --help execution smoke first, then the kubeconfig probe, which must
+# refuse with the Docker requirement (no socket is mounted; the binary
+# ran far enough to look for Docker and failed cleanly).
 smoke_linux_container() {
   local label="$1" artifact="$2" platform="$3"
-  smoke_version "$label" "$platform" \
-    docker run --rm --platform "$platform" -v "$DIST":/dist:ro alpine:3.20 "/dist/$artifact"
+  smoke_help "$label" \
+    docker run --rm --platform "$platform" -v "$GATE_DIST":/dist:ro alpine:3.20 "/dist/$artifact"
   local out rc=0
-  out="$(docker run --rm --platform "$platform" -v "$DIST":/dist:ro alpine:3.20 "/dist/$artifact" \
+  out="$(docker run --rm --platform "$platform" -v "$GATE_DIST":/dist:ro alpine:3.20 "/dist/$artifact" \
     kubeconfig "${GATE_PREFIX}-1" --config '' --prefix "$GATE_PREFIX" --state-root /tmp/kind-ocp-release-gate 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] \
     || die "$label: the container probe unexpectedly succeeded — without a Docker socket it must refuse"
@@ -219,9 +243,9 @@ smoke_linux_container() {
 
 gate_negative_control() {
   echo "=== negative control: a CGO_ENABLED=0 darwin build must fail the darwin smoke"
-  # Built into the scratch tree, never dist/: the control is not a
-  # release artifact, and dist/ must keep holding exactly the five
-  # files the checksum gate asserted over.
+  # Built into the scratch tree, never the gate's DIST: the control is
+  # not a release artifact, and the gate's DIST must keep holding
+  # exactly the five files the checksum gate asserted over.
   local control="$SCRATCH/kind-ocp-darwin-arm64-nocgo"
   CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o "$control" ./cmd/kind-ocp \
     || die "building the negative control failed"
@@ -260,14 +284,14 @@ gate_cleanliness() {
 preflight
 gate_build
 gate_checksums
-echo "=== smoke: every artifact reports its platform"
-smoke_version "kind-ocp-darwin-arm64" darwin/arm64 "$DIST/kind-ocp-darwin-arm64"
-smoke_version "kind-ocp-darwin-amd64 (under arch -x86_64)" darwin/amd64 arch -x86_64 "$DIST/kind-ocp-darwin-amd64"
+echo "=== smoke: every artifact executes on its platform"
+smoke_help "kind-ocp-darwin-arm64" "$GATE_DIST/kind-ocp-darwin-arm64"
+smoke_help "kind-ocp-darwin-amd64 (under arch -x86_64)" arch -x86_64 "$GATE_DIST/kind-ocp-darwin-amd64"
 smoke_linux_container "kind-ocp-linux-amd64" kind-ocp-linux-amd64 linux/amd64
 smoke_linux_container "kind-ocp-linux-arm64" kind-ocp-linux-arm64 linux/arm64
 echo "=== smoke: darwin artifacts walk the state tree (the cgo proof)"
-smoke_darwin_walk "kind-ocp-darwin-arm64" "$DIST/kind-ocp-darwin-arm64"
-smoke_darwin_walk "kind-ocp-darwin-amd64 (under arch -x86_64)" arch -x86_64 "$DIST/kind-ocp-darwin-amd64"
+smoke_darwin_walk "kind-ocp-darwin-arm64" "$GATE_DIST/kind-ocp-darwin-arm64"
+smoke_darwin_walk "kind-ocp-darwin-amd64 (under arch -x86_64)" arch -x86_64 "$GATE_DIST/kind-ocp-darwin-amd64"
 gate_negative_control
 gate_cleanliness
 

@@ -5,9 +5,8 @@
 GO ?= go
 GOLANGCI_LINT ?= golangci-lint
 BIN := bin/kind-ocp
-VERSION ?=
-RELEASE_LDFLAGS := $(if $(VERSION),-ldflags "-X github.com/guzalv/kind-ocp/internal/version.Version=$(VERSION)",)
-RELEASE_ARTIFACTS := dist/kind-ocp-linux-amd64 dist/kind-ocp-linux-arm64 dist/kind-ocp-darwin-amd64 dist/kind-ocp-darwin-arm64
+DIST ?= dist
+RELEASE_NAMES := kind-ocp-linux-amd64 kind-ocp-linux-arm64 kind-ocp-darwin-amd64 kind-ocp-darwin-arm64
 
 .PHONY: build test lint integration generate regenerate pin-compliance-catalog pin-strimzi-catalog check-pins release release-linux release-darwin release-checksums all
 all: build test lint
@@ -84,53 +83,51 @@ check-pins:
 ## release: cross-build the release artifacts into dist/ (gitignored):
 ## kind-ocp-<os>-<arch> for linux/amd64, linux/arm64, darwin/amd64, and
 ## darwin/arm64, plus SHA256SUMS — the five files a tag's GitHub release
-## attaches. VERSION is the release tag stamped into the binaries; unset
-## leaves them unstamped and kind-ocp version falls back to the Go build
-## info. The artifacts are file targets: a tree that already holds them
-## (downloaded, or built at another VERSION) is NOT rebuilt, so stamp a
-## different VERSION only from a clean dist/ — the local gate empties it
-## first. Gated by tools/release/local-gate.sh.
-release: dist/SHA256SUMS
+## attaches. The builds always run (the entry points are phony and Go's
+## build cache makes a rebuild cheap), so no invocation is ever answered
+## from a stale artifact. DIST=<dir> relocates the output (the local
+## gate builds into its own scratch directory). Gated by
+## tools/release/local-gate.sh. The checksums run through a sub-make so
+## they follow both platform builds under make -j.
+release: release-linux release-darwin
+	$(MAKE) --no-print-directory release-checksums
 
 ## release-linux / release-darwin: one platform's pair — the entry
-## points for a runner that can only build its own platform (the darwin
-## builds need the macOS SDK), as the release workflow does.
-release-linux: dist/kind-ocp-linux-amd64 dist/kind-ocp-linux-arm64
-
-release-darwin: dist/kind-ocp-darwin-amd64 dist/kind-ocp-darwin-arm64
-
-## dist/ is created on demand; order-only so its timestamp never drives
-## the build.
-dist:
-	mkdir -p dist
-
-## The linux builds: CGO_ENABLED=0 — the linux ACL path is pure Go, so
-## the artifacts come out static ELF and cross-build from any host.
-dist/kind-ocp-linux-amd64: | dist
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build $(RELEASE_LDFLAGS) -o $@ ./cmd/kind-ocp
-
-dist/kind-ocp-linux-arm64: | dist
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build $(RELEASE_LDFLAGS) -o $@ ./cmd/kind-ocp
-
-## The darwin builds: cgo stays ON — the state tree's macOS
+## points for a runner that can only build its own platform (the
+## darwin builds need the macOS SDK), as the release workflow does.
+## Phony by design: the builds run on every invocation, so a binary an
+## earlier build left behind can never ride a later release. The linux
+## builds use CGO_ENABLED=0 — the linux ACL path is pure Go, and the
+## artifacts come out static ELF, needing no dynamic loader (they run
+## on musl). The darwin builds keep cgo ON — the state tree's macOS
 ## extended-ACL checks fail closed in a CGO_ENABLED=0 darwin build
 ## (internal/fscheck/acl_darwin_nocgo.go), so plain cross-compilation
-## from linux does not suffice. Both arches build on one darwin host:
-## the universal SDK lets each host compile the other darwin arch.
-dist/kind-ocp-darwin-amd64: | dist
-	CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 $(GO) build $(RELEASE_LDFLAGS) -o $@ ./cmd/kind-ocp
+## from linux does not suffice. Either darwin arch builds on one
+## darwin host through the universal SDK.
+release-linux: | $(DIST)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -o $(DIST)/kind-ocp-linux-amd64 ./cmd/kind-ocp
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -o $(DIST)/kind-ocp-linux-arm64 ./cmd/kind-ocp
 
-dist/kind-ocp-darwin-arm64: | dist
-	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 $(GO) build $(RELEASE_LDFLAGS) -o $@ ./cmd/kind-ocp
+release-darwin: | $(DIST)
+	CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 $(GO) build -o $(DIST)/kind-ocp-darwin-amd64 ./cmd/kind-ocp
+	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 $(GO) build -o $(DIST)/kind-ocp-darwin-arm64 ./cmd/kind-ocp
 
-## release-checksums: (re)write dist/SHA256SUMS. The rule depends on
-## the artifact files, never on a build recipe: a job holding
-## pre-built artifacts in dist/ (the release workflow's assembly job
-## downloads them) regenerates the checksums without building
-## anything, and under make -j the checksums wait for the builds.
+## release-checksums: write dist/SHA256SUMS over the four release
+## artifacts and nothing else — the explicit names, never a glob of
+## whatever else dist/ happens to hold. Assembly-only: it invokes no
+## build (the release workflow's assembly job regenerates the manifest
+## over downloaded artifacts), it fails on a missing artifact rather
+## than hashing a partial set, and it replaces the manifest atomically,
+## so a failure never trades a valid SHA256SUMS for a partial one.
 ## sha256sum and shasum -a 256 print the same "<64 hex>  <name>"
 ## lines; linux ships the first, macOS the second.
-release-checksums: dist/SHA256SUMS
+release-checksums:
+	for a in $(RELEASE_NAMES); do \
+	  [ -f "$(DIST)/$$a" ] || { echo "release-checksums: $(DIST)/$$a is missing — build it (make release-linux / release-darwin) or download it first" >&2; exit 1; }; \
+	done
+	cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum $(RELEASE_NAMES); else shasum -a 256 $(RELEASE_NAMES); fi; } > SHA256SUMS.tmp && mv -f SHA256SUMS.tmp SHA256SUMS
 
-dist/SHA256SUMS: $(RELEASE_ARTIFACTS)
-	cd dist && if command -v sha256sum >/dev/null 2>&1; then sha256sum kind-ocp-* > SHA256SUMS; else shasum -a 256 kind-ocp-* > SHA256SUMS; fi
+## $(DIST) is created on demand; order-only so its timestamp never
+## drives the build.
+$(DIST):
+	mkdir -p $(DIST)
