@@ -1376,7 +1376,7 @@ Decisions beyond the sources:
     example references, docs/maintenance.md bump procedures, and the
     roadmap checkbox once every increment above has landed.
 
-- [ ] **Release binaries.** Cross-built, checksummed release
+- [x] **Release binaries.** Cross-built, checksummed release
   artifacts so consumers need no Go toolchain:
   `kind-ocp-<os>-<arch>` for linux/amd64, linux/arm64, darwin/amd64,
   and darwin/arm64, plus a `SHA256SUMS` file, attached to the GitHub
@@ -1452,62 +1452,67 @@ Decisions beyond the sources:
     referenced. No `version` command: the roadmap requires platform
     identity and execution, which `file(1)`, `go version -m`, and
     `--help` already prove without a new public command.
-  - [x] 2. **Staged release workflow and its contract test.** The
+  - [x] 2. **Staged release workflow and its contract tests.** The
     tag-push workflow is staged at `tools/release/workflow.yaml`
     (`.github/` is protected for workflow sessions; the pins-stale
-    precedent): it triggers on `push` of `v*` tags only. Two build
-    jobs, each running the same make targets the local gate runs.
-    `build-linux` is a matrix over the two linux architectures, each
-    leg on its own architecture's runner (`ubuntu-24.04` /
-    `ubuntu-24.04-arm` — native arm64 hardware, not QEMU emulation),
-    building both linux artifacts through `make release-linux`,
-    asserting their embedded CGO_ENABLED=0 through `go version -m`,
-    smoking the leg's artifact — native `--help`, plus a socket-less
-    `alpine:3.20` container probe that must refuse with "kind-ocp
-    requires Docker" (musl execution) — and uploading it.
-    `build-darwin` runs on `macos-latest` (cgo needs the macOS
-    toolchain; the universal SDK builds both darwin arches on one
-    host), builds through `make release-darwin`, asserts
-    CGO_ENABLED=1, and smokes both artifacts natively — arm64
-    directly, amd64 under Rosetta with a preflight that names the
-    missing prerequisite if it is absent. Hosted macOS runners ship
-    no Docker daemon, so the workflow's darwin smoke is `--help`
-    only; the state-walk cgo proof and its negative control stay
-    with the local gate. The `release` job — the only job granted
-    `contents: write`, over a workflow-level `contents: read` —
-    downloads the four artifacts flat into `dist/`
-    (`merge-multiple`), regenerates `SHA256SUMS` through `make
-    release-checksums` (assembly-only: a missing artifact fails the
-    job, and no build ever runs there), verifies the manifest with
-    the consumer command, and creates or updates a DRAFT release of
-    the tag with the five files through the preinstalled gh CLI —
-    never publishing; no third-party release action, and gh
-    authenticates with the ephemeral job token (`github.token`), so
-    no secret is referenced. Actions are SHA-pinned with version
-    comments (`actions/checkout` and `actions/setup-go` byte-equal
-    ci.yaml's pins; `upload-artifact` v7.0.2 and `download-artifact`
-    v8.0.2 pinned to their release commits), every checkout runs
-    `persist-credentials: false`, every job carries an explicit
-    timeout, and nothing in the file names its own location — the
-    authorized move is a pure `git mv`. A no-network Go contract
-    test (`tools/release/workflow_contract_test.go`, running under
-    `make test`) holds these invariants against the real file at
-    either known path (staged or operative; both existing fails the
-    test), with a 42-case mutation table that breaks each invariant
-    and requires the check to refuse it naming the break.
-    `tools/release/MOVE.md` records the authorized-session steps:
-    the `git mv` into `.github/workflows/release-binaries.yaml`, the
-    tag push, the remote draft validation (checksum verify plus
-    per-artifact smoke, including the darwin state-walk cgo proof on
-    a daemon-bearing macOS machine), and the publish.
-  - [ ] 3. **Docs and design record.** A minimal README "Release
-    binaries" note — the artifact names and the checksum-verify
-    commands on both linux and macOS (the README rework below carries
-    the install one-liner this unblocks); the release procedure in
-    docs/maintenance.md (tag → workflow → validate the draft →
-    publish); the design record in §11 with the darwin-cgo decision
-    and its evidence; and this roadmap item's checkbox once every
-    increment above has landed.
+    precedent), complete and operative as-is: nothing in it names
+    its own location, so the authorized move is a pure `git mv` (the
+    runbook is `tools/release/MOVE.md`). It triggers on `push` of
+    `v*` tags only, and runs three jobs: `build-linux`, a matrix over
+    the two linux architectures with each leg on its own
+    architecture's runner (native arm64 hardware, not QEMU
+    emulation); `build-darwin`, on one macOS runner (cgo needs the
+    macOS toolchain; the universal SDK builds both darwin arches on
+    one host; the amd64 smoke runs under Rosetta with a preflight
+    naming the missing prerequisite, and the darwin smoke is
+    `--help` only — hosted macOS runners ship no Docker daemon, so
+    the state-walk cgo proof stays with the local gate); and
+    `release`, the only job granted `contents: write` over the
+    workflow-level `contents: read`. Both build jobs build through
+    the same make targets the local gate runs and assert the
+    artifacts' embedded CGO_ENABLED through `go version -m`. The
+    release job downloads the four artifacts flat, regenerates
+    `SHA256SUMS` through `make release-checksums` (assembly-only: a
+    missing artifact fails the job; no build ever runs there),
+    verifies the manifest with the consumer command, and creates the
+    tag's DRAFT release with the five files in one
+    `gh release create --draft --verify-tag` call through the
+    preinstalled gh CLI, authenticated with the ephemeral job token.
+    It never publishes and never updates: any release already
+    present for the tag — draft or published — is refused up front,
+    because a rerun that replaced assets would bypass the validation
+    between draft and publish; a lookup failure is refused with its
+    error shown rather than read as a missing release; and the
+    create is the backstop (`--verify-tag` refuses a tag missing on
+    the remote; the API refuses a second release for one tag). Two
+    no-network Go tests hold the workflow to this contract:
+    `workflow_contract_test.go` parses the real file at either known
+    path (staged or operative; both existing fails the test — the
+    move must not leave a copy) and checks the trigger, the build
+    matrix and make targets, the release job's dependencies and
+    permission scope, the SHA-pinned actions (`actions/checkout` and
+    `actions/setup-go` byte-equal ci.yaml's pins), and the
+    no-publish/no-secret/location-independence invariants, with a
+    focused mutation table over the real file proving each check
+    bites; `attach_step_test.go` executes the attach step's actual
+    script against a stub gh, proving an existing release (published
+    or draft) is refused with no write attempted, a lookup failure
+    is refused with its error shown, a missing release becomes
+    exactly one draft create carrying `--draft`, `--verify-tag`, and
+    the five files, and a missing tag is refused.
+  - [x] 3. **Docs and design record.** A README "Release binaries"
+    section: the five files a tag's release carries, the static-ELF
+    linux / cgo darwin distinction, and the checksum-verify commands
+    on both platforms (the same commands the draft's release notes
+    carry, plus `--ignore-missing` for a directory holding only some
+    of the five files). The release procedure in docs/maintenance.md
+    ("Release binaries"): tag → workflow → validate the draft →
+    publish, with the failed-run discipline — a leftover draft is
+    deleted before a re-run, and a published release is never
+    deleted to re-run a build (fix forward with a new tag). The
+    design record in §11, including the darwin-cgo decision and its
+    evidence. With all three increments landed, the roadmap item is
+    checked off.
 
 - [ ] **OpenShift deployment-mode enablement.** Queued behind the
   release-binaries item above. Today the substrate's OpenShift-ness
@@ -3075,3 +3080,107 @@ every claim was read from the named source, not assumed.
   (the bundle, CSV version, Kafka version/image, and catalog server
   image move together; the binding gate makes a bump
   delete-and-recreate by design).
+
+## 11. Release binaries — design record
+
+Delivered by the three increments of the §7 roadmap item. The
+product surfaces: the make release targets and the local gate
+(tools/release/local-gate.sh), the staged workflow
+(tools/release/workflow.yaml, moved into .github/workflows/ by the
+authorized session per tools/release/MOVE.md), the README "Release
+binaries" section, and the release procedure in docs/maintenance.md.
+This record holds the decisions and their evidence.
+
+**What ships.** Five files per `v*` tag: `kind-ocp-linux-amd64`,
+`kind-ocp-linux-arm64`, `kind-ocp-darwin-amd64`,
+`kind-ocp-darwin-arm64`, and `SHA256SUMS` — four `<64 hex>  <name>`
+lines, one per artifact. `make release-checksums` is assembly-only:
+it hashes exactly those four names (never a glob of whatever else
+dist/ holds), invokes no build, refuses a missing artifact and a
+directory at the manifest path, and assembles under a mktemp-unique
+temp name renamed into place only after the hashing succeeds — a
+failure never trades a valid manifest for a partial one. The
+workflow's release job regenerates the manifest over downloaded
+artifacts through the same target, so a missing upload fails the job
+before any release is created.
+
+**The darwin-cgo decision.** Linux builds with CGO_ENABLED=0: the
+linux ACL path is pure Go, and the artifacts come out static ELF —
+no dynamic loader, so they run on musl (proven by the gate's
+alpine:3.20 container smoke). Darwin builds keep CGO_ENABLED=1.
+The reason is `internal/fscheck`: the macOS extended-ACL checks
+exist only in a cgo build, and the build tags split three ways —
+`acl_darwin.go` (cgo), `acl_darwin_nocgo.go` (`darwin && !cgo`),
+`acl_other.go`. The nocgo file was read before being relied on, not
+assumed: it is a fail-closed stub whose `checkManagedACL` and
+`checkAncestorACL` both return "the macOS ACL privacy checks require
+a cgo build" for every path — silently skipping the checks would
+reopen exactly the hole they close, so a CGO_ENABLED=0 darwin
+binary refuses the state walk outright. The gate proves the
+discriminator in both directions: its negative control builds a
+deliberately CGO_ENABLED=0 darwin/arm64 binary and requires the same
+smoke to fail with exactly that cgo refusal, and its positive
+darwin smokes (the darwin pair walking a fresh state root through
+the macOS extended-ACL checks, ending "no state record and no live
+cluster") must not print it. Consequence: darwin cannot be
+cross-built from linux. The workflow's darwin job runs on macOS,
+where the universal SDK builds both darwin arches on one host (the
+amd64 artifact verified through Rosetta's `arch -x86_64`); the
+local gate does the same on this machine.
+
+**Staging and the authorized move.** `.github/` is protected for
+workflow sessions, so the workflow is staged under tools/release/
+(the pins-stale precedent). Nothing in the file names its own
+location — the contract test refuses the string "tools/release" in
+it — so the move is a pure `git mv` to
+`.github/workflows/release-binaries.yaml`; the contract test
+resolves the file at either path and fails if both exist (the move
+must not leave a copy behind). The authorized session's steps, in
+order: the git mv, `make test lint`, commit and push to the default
+branch, then the tag push; MOVE.md is the runbook.
+
+**Draft-only, one create, no mutation.** The release job refuses
+any release already present for the tag — draft or published —
+before creating, then creates the draft with all five files in one
+`gh release create --draft --verify-tag` call. An earlier draft of
+this job updated the existing draft with `gh release upload
+--clobber`; review rejected it, correctly: `--clobber` deletes old
+assets before uploading, the existence check did not distinguish a
+draft from a published release, and a rerun would have replaced
+published assets — bypassing the human validation between draft and
+publish. Under the delivered design no path writes to an existing
+release: the upfront refusal, then two backstops that hold even if
+the script's own logic is wrong — `--verify-tag` refuses a tag
+missing on the remote, and the GitHub API refuses a second release
+for one tag (POST /repos/{owner}/{repo}/releases fails
+already_exists), so even a misread lookup cannot overwrite
+anything. The lookup distinguishes a missing release from a lookup
+failure by gh's stderr ("release not found", verified against
+gh 2.102.1: exit 1 with that message; any other stderr — auth,
+upstream trouble — is refused with the error shown, never read as
+missing). The failed-run discipline is documented, not automated:
+a run that fails after the create leaves a draft; the next run
+refuses it; the operator deletes the leftover draft
+(`gh release delete <tag> --yes`) and re-runs; a published release
+is never deleted to re-run a build — fix forward with a new tag.
+
+**Verification division of labor.** The local gate proves the build
+contract and every artifact on this host: formats, embedded
+CGO_ENABLED settings, checksum manifest shape and verify, the
+checksum target's failure contract, all four platform smokes, the
+darwin state-walk cgo proof, and its negative control. The two Go
+tests in tools/release/ prove the staged file: the contract test
+holds its structure (trigger, matrix, dependencies, permission
+scope, pins, no-publish/no-secret/location-independence) with a
+focused mutation table over the real file, and the attach-step test
+executes the real attach script against a stub gh, proving the
+draft discipline as behavior — an existing release refused with no
+write attempted, a lookup failure refused with its error shown, a
+missing release becoming exactly one draft create with `--draft`,
+`--verify-tag`, and the five files, and a missing tag refused. What
+no local test can prove is the workflow's execution on hosted
+runners; that validation is the authorized session's step on the
+remote draft (MOVE.md steps 3–4), including the darwin state-walk
+cgo proof on a daemon-bearing macOS machine — hosted macOS runners
+ship no Docker daemon, which is why the workflow's own darwin smoke
+is `--help` only.

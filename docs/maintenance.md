@@ -1,7 +1,8 @@
 # kind-ocp — maintenance and CI
 
-How to bump the pinned external inputs, and the CI that guards them.
-The pin table itself lives in the root README ("Defaults and pins").
+How to bump the pinned external inputs, cut a release, and the CI
+that guards them. The pin table itself lives in the root README
+("Defaults and pins").
 
 ## Bump and maintenance policy
 
@@ -77,6 +78,47 @@ The pin table itself lives in the root README ("Defaults and pins").
   gate's recorded expectation — a removed mapping or a changed
   scope reference fails with empty defaults), and dispatch the
   self-test workflow remotely and require green.
+
+## Release binaries
+
+Every `v*` tag push runs the release workflow — staged at
+[tools/release/workflow.yaml](../tools/release/workflow.yaml) until
+the authorized session moves it into `.github/workflows/` (the
+runbook for that move is [tools/release/MOVE.md](../tools/release/MOVE.md)).
+It builds the four cross-platform artifacts
+(`kind-ocp-{linux,darwin}-{amd64,arm64}` — linux static with
+`CGO_ENABLED=0`, darwin with cgo: the state tree's extended-ACL
+checks fail closed without it), smokes each on its platform, assembles
+`SHA256SUMS`, and creates a DRAFT release of the tag carrying the
+five files in one `gh release create --draft --verify-tag` call. It
+never publishes and never updates: any release already present for
+the tag is refused.
+
+Cutting a release:
+
+1. Land everything the release carries; the default branch's CI is
+   green.
+2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. Watch the `release-binaries` run for the tag (Actions tab). A
+   failure there leaves no release behind unless it happened after
+   the create (see below).
+4. Validate the draft before publishing: download the five assets,
+   verify the manifest (`sha256sum -c SHA256SUMS` on linux,
+   `shasum -a 256 -c SHA256SUMS` on macOS), and smoke each artifact
+   on its platform — the smokes `tools/release/local-gate.sh` runs
+   are the reference; on a macOS machine with a Docker daemon, the
+   darwin state-walk smoke is the cgo proof (hosted macOS runners
+   ship no daemon, which is why the workflow's own darwin smoke is
+   `--help` only). The draft must carry exactly the five files.
+5. Publish: `gh release edit vX.Y.Z --draft=false`, or the release
+   page's publish button.
+
+A failed run: fix the cause and re-run the failed jobs. A run that
+failed after the create leaves a draft behind, and the next run
+refuses it — delete the leftover draft first (`gh release delete
+vX.Y.Z --yes`). Never delete a published release to re-run a build: a
+published release was validated by a human; fix forward with a new
+tag.
 
 ## Lint toolchain
 

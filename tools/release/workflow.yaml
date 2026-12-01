@@ -1,48 +1,22 @@
 # Release binaries (PLAN.md §7): on a v* tag push, build the four
-# kind-ocp release artifacts, smoke each on its platform, and attach
-# the five release files (the four binaries plus SHA256SUMS) to a
-# DRAFT release of the tag. The draft is never published here; a
-# human validates it on the remote and publishes.
-#
-# Job layout:
-#   - build-linux: a matrix over the two linux architectures, each leg
-#     on its own architecture's runner, building through the same make
-#     target the local gate runs, asserting the artifacts' embedded
-#     CGO_ENABLED=0, smoking the leg's artifact (native --help, and a
-#     socket-less alpine:3.20 container probe that must refuse with
-#     "kind-ocp requires Docker" — musl execution), and uploading it.
-#   - build-darwin: on a macOS runner — cgo needs the macOS toolchain,
-#     and the universal SDK builds both darwin arches on one host —
-#     building through the same make target the local gate runs,
-#     asserting CGO_ENABLED=1, smoking both artifacts natively (arm64
-#     directly, amd64 under Rosetta), and uploading the pair. Hosted
-#     macOS runners ship no Docker daemon, so the darwin smoke is
-#     --help only; the state-walk cgo proof and its negative control
-#     stay with the local gate.
-#   - release: the only job granted contents: write over the
-#     workflow-level contents: read. It downloads the four artifacts
-#     into dist/, regenerates SHA256SUMS through make
-#     release-checksums (assembly-only: it fails on a missing artifact
-#     and invokes no build), verifies the manifest with the consumer
-#     command, and creates or updates the tag's draft release with the
-#     five files through the preinstalled gh CLI.
-#
-# Security posture, fixed by review:
-#   - Every action is SHA-pinned to the commit the version comment
-#     names; actions/checkout and actions/setup-go are ci.yaml's own
-#     pins. A floating tag cannot change what runs here.
-#   - The workflow-level permission grant is `contents: read`; only
-#     the release job holds `contents: write`, and only to create the
-#     draft and attach its files.
-#   - No secret is referenced: the release job authenticates gh with
-#     the ephemeral job token (github.token), and every checkout runs
-#     persist-credentials: false.
-#   - Every job carries an explicit timeout.
-#
-# Location-independent by construction: every step works from the
-# repository root through make and gh, and nothing in this file names
-# the file's own location — moving it into place is a pure `git mv`
-# with no content edit.
+# kind-ocp artifacts, smoke each on its platform, and attach the five
+# release files (the four binaries plus SHA256SUMS) to a NEW draft
+# release of the tag — one gh release create --draft --verify-tag
+# call, no upload, no update. A rerun that replaced assets on an
+# existing release would bypass the validation between draft and
+# publish, so any release already present is refused. The release
+# procedure (validate the draft, then publish) is in
+# docs/maintenance.md. Darwin builds here because cgo needs the
+# macOS toolchain (the state tree's extended-ACL checks fail closed
+# in a CGO_ENABLED=0 darwin build); the amd64 smoke runs under
+# Rosetta, and the darwin smoke is --help only — hosted macOS
+# runners ship no Docker daemon, so the state-walk cgo proof stays
+# with the local release gate. Actions are SHA-pinned (checkout
+# and setup-go byte-equal ci.yaml's pins), the workflow grants
+# contents: read with only the release job holding contents: write,
+# no secret is referenced (gh authenticates with the ephemeral job
+# token), and nothing here names this file's location — the
+# authorized move into .github/workflows/ is a pure git mv.
 name: release-binaries
 
 on:
@@ -203,13 +177,34 @@ jobs:
         run: |
           set -euo pipefail
           cd dist && sha256sum -c SHA256SUMS
-      - name: Attach the five files to the tag's draft release
+      - name: Create the tag's draft release with the five files
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --draft --title "$tag" --notes "Cross-built release binaries for $tag, plus SHA256SUMS. Verify with sha256sum -c SHA256SUMS (shasum -a 256 -c SHA256SUMS on macOS)."
+          # One create, never an update: replacing assets on an
+          # existing release — draft or published — would bypass the
+          # human validation between draft and publish, so any
+          # release already present is refused outright. The create
+          # is the backstop: --verify-tag refuses a tag that is not
+          # on the remote, and the API refuses a second release for
+          # one tag.
+          rc=0
+          view_err="$(gh release view "$tag" 2>&1 >/dev/null)" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "a release for $tag already exists — refusing to touch it. If it is a leftover draft from a failed run, delete it (gh release delete $tag --yes) and re-run; the release procedure is in docs/maintenance.md" >&2
+            exit 1
           fi
-          gh release upload "$tag" --clobber dist/kind-ocp-linux-amd64 dist/kind-ocp-linux-arm64 dist/kind-ocp-darwin-amd64 dist/kind-ocp-darwin-arm64 dist/SHA256SUMS
+          case "$view_err" in
+            *"release not found"*) ;;
+            *)
+              echo "looking up the release for $tag failed (this is not the plain missing-release case):" >&2
+              printf '%s\n' "$view_err" >&2
+              exit 1
+              ;;
+          esac
+          gh release create "$tag" --draft --verify-tag --title "$tag" \
+            --notes "Cross-built release binaries for $tag, plus SHA256SUMS. Verify with sha256sum -c SHA256SUMS (shasum -a 256 -c SHA256SUMS on macOS)." \
+            dist/kind-ocp-linux-amd64 dist/kind-ocp-linux-arm64 \
+            dist/kind-ocp-darwin-amd64 dist/kind-ocp-darwin-arm64 dist/SHA256SUMS

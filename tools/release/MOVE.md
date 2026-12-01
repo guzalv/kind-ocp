@@ -23,8 +23,13 @@ Steps for the authorized session (the only one that may edit
 2. Commit and push to the default branch.
 
 3. Push a `v*` tag. The workflow builds the four artifacts, smokes
-   each on its platform, and attaches them plus `SHA256SUMS` to a
-   DRAFT release of the tag. It never publishes.
+   each on its platform, and creates a DRAFT release of the tag with
+   the five files in one `gh release create --draft --verify-tag`
+   call. It never publishes, and it never updates: any release
+   already present for the tag — draft or published — is refused up
+   front, and the create itself is the backstop (`--verify-tag`
+   refuses a tag missing on the remote; the API refuses a second
+   release for one tag).
 
 4. Validate the draft on the remote before publishing:
 
@@ -45,6 +50,10 @@ Steps for the authorized session (the only one that may edit
 5. Publish: `gh release edit <tag> --draft=false`, or the release
    page's publish button.
 
-If the draft is wrong, delete it and the tag, fix, and re-push the
-tag; the workflow's `release` job also tolerates re-runs — it uploads
-with `--clobber` into the existing draft.
+If a run fails, fix the cause and re-run the failed jobs. A run that
+failed after the create leaves a draft behind, and the next run
+refuses it — delete the leftover draft first (`gh release delete
+<tag> --yes`). Never delete a published release to re-run a build:
+a published release was validated by a human; fix forward with a new
+tag. The same procedure, written for the release cutter rather than
+the mover, is in docs/maintenance.md ("Release binaries").

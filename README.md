@@ -370,6 +370,29 @@ create-side counterparts.
 - Nothing beyond the job's default runtime token is used; a
   `contents: read` job works.
 
+## Release binaries
+
+Each tag's GitHub release carries five files:
+`kind-ocp-linux-amd64`, `kind-ocp-linux-arm64`,
+`kind-ocp-darwin-amd64`, `kind-ocp-darwin-arm64`, and `SHA256SUMS`.
+The linux binaries are static ELF — no dynamic loader, they run on
+glibc and musl hosts alike. The darwin binaries are cgo builds (the
+macOS ACL privacy checks require one). Download and verify (the
+checksum commands are the same ones the release notes carry):
+
+```sh
+base="https://github.com/guzalv/kind-ocp/releases/download/<tag>"
+curl -fsSLO "$base/kind-ocp-linux-arm64"   # or your platform's artifact
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS   # linux; on macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+chmod +x kind-ocp-linux-arm64
+```
+
+`--ignore-missing` lets a directory holding only some of the five
+files verify the ones present. The release procedure — tag, workflow,
+draft validation, publish — is in
+[docs/maintenance.md](docs/maintenance.md).
+
 ## Defaults and pins
 
 Every external input is pinned; every pin is overridable through config
