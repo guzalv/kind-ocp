@@ -15,6 +15,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
@@ -328,11 +329,14 @@ func fakeCSV(name, phase string) map[string]any {
 // one CSV-declared deployment: the declared pod template through
 // servedRuntimeInputs — the same construction the rollout proof's
 // expected side uses, so the served world and the proof's expectation
-// cannot drift apart — plus a rolled-out status. That construction's
-// own fidelity (OLM's one env addition, the apiserver's defaulting) is
-// pinned by the live converged runs (PLAN §10), which fail closed the
-// moment the model diverges from what the clusters actually serve; the
-// hermetic cases below mutate this typed object to stage every
+// cannot drift apart — plus a rolled-out status. Sharing the
+// construction is also the fixture's blind spot: a regression inside
+// servedRuntimeInputs moves the world and the expectation together
+// and no install case sees it, so the construction is pinned
+// separately, by TestServedRuntimeInputsCarriesExactlyTheLiveDeltas,
+// and by the live converged runs (PLAN §10), which fail closed the
+// moment the model diverges from what the clusters actually serve.
+// The hermetic cases below mutate this typed object to stage every
 // injection the proof must refuse.
 func fakeDeployment(spec catalog.DeploymentSpec, rolledOut bool) *appsv1.Deployment {
 	d := &appsv1.Deployment{
@@ -1014,8 +1018,17 @@ func TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs(t *testing.T) {
 	const injectedVolume = "qa-injected-volume"
 	const injectedVolumeSecret = "qa-injected-volume-secret"
 	const foreignConfigMap = "qa-foreign-configmap"
-	const injectedMount = "qa-injected-mount"
-	const injectedMountPath = "/qa/injected/mount"
+	const redirectedMountPath = "/qa/redirected/mount"
+	// The mount regression redirects the path of a declared mount: a
+	// mount naming a volume the pod spec does not declare is a
+	// Deployment the real apiserver refuses, and the staged world must
+	// stay a valid rolled-out Deployment so only the mount comparison
+	// can refuse it.
+	declaredMounts := committedDeployments[0].Spec.Template.Spec.Containers[0].VolumeMounts
+	if len(declaredMounts) == 0 {
+		t.Fatalf("the committed CSV's operator container declares no volume mount to redirect")
+	}
+	declaredMount := declaredMounts[0]
 	cases := []struct {
 		name      string
 		field     string // the field the refusal names
@@ -1071,16 +1084,19 @@ func TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs(t *testing.T) {
 			},
 		},
 		{
-			name:      "a volume mount the committed CSV does not declare",
+			name:      "a declared mount's path replaced — the operator's inputs mounted where the declaration does not say",
 			field:     "volume mount",
-			entry:     injectedMount,
-			forbidden: injectedMountPath,
-			inject: func(_ *testing.T, d *appsv1.Deployment) {
+			entry:     declaredMount.Name,
+			forbidden: redirectedMountPath,
+			inject: func(t *testing.T, d *appsv1.Deployment) {
 				container := &d.Spec.Template.Spec.Containers[0]
-				container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
-					Name:      injectedMount,
-					MountPath: injectedMountPath,
-				})
+				for i := range container.VolumeMounts {
+					if container.VolumeMounts[i].Name == declaredMount.Name {
+						container.VolumeMounts[i].MountPath = redirectedMountPath
+						return
+					}
+				}
+				t.Fatalf("the committed CSV's operator container declares no %s mount to redirect", declaredMount.Name)
 			},
 		},
 	}
@@ -1112,6 +1128,66 @@ func TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs(t *testing.T) {
 				t.Errorf("the refusal echoes the injected contents (%q) — a value on a live object is another manager's content: %v", tc.forbidden, err)
 			}
 		})
+	}
+}
+
+// TestServedRuntimeInputsCarriesExactlyTheLiveDeltas pins the rollout
+// proof's expected-side construction independently of the hermetic
+// world: fakeDeployment builds that world through servedRuntimeInputs
+// itself, so a regression inside the construction — a dropped or
+// misvalued default, a misplaced OLM env addition — moves the world
+// and the expectation together and no install case sees it. This
+// assertion builds the expectation separately, as direct typed edits
+// on the declaration, and demands the construction's output equal it:
+// OLM's OPERATOR_CONDITION_NAME entry appended after every regular
+// container's own env, an omitted env fieldRef's apiVersion defaulted
+// to v1, a configMap volume's defaultMode defaulted to 420, and a
+// projected serviceAccountToken's expirationSeconds defaulted to 3600
+// — the deltas the live clusters' operator Deployments carry over the
+// committed CSV's declaration (read from both live Deployments, PLAN
+// §10). Nothing else may differ: the construction's remaining
+// authority is the live converged run, which fails closed on any
+// divergence this assertion misses.
+func TestServedRuntimeInputsCarriesExactlyTheLiveDeltas(t *testing.T) {
+	for _, deployment := range committedDeployments {
+		declared := deployment.Spec.Template.Spec
+		served := servedRuntimeInputs(&declared, committedCSVName)
+
+		// The expectation, written independently of the construction:
+		// the declaration plus the four live deltas, as direct typed
+		// edits.
+		want := declared.DeepCopy()
+		for i := range want.Containers {
+			want.Containers[i].Env = append(want.Containers[i].Env,
+				corev1.EnvVar{Name: operatorConditionEnv, Value: committedCSVName})
+		}
+		for _, containers := range [][]corev1.Container{want.Containers, want.InitContainers} {
+			for i := range containers {
+				for j := range containers[i].Env {
+					if from := containers[i].Env[j].ValueFrom; from != nil && from.FieldRef != nil && from.FieldRef.APIVersion == "" {
+						from.FieldRef.APIVersion = "v1"
+					}
+				}
+			}
+		}
+		for i := range want.Volumes {
+			if cm := want.Volumes[i].ConfigMap; cm != nil && cm.DefaultMode == nil {
+				mode := int32(420)
+				cm.DefaultMode = &mode
+			}
+			if projected := want.Volumes[i].Projected; projected != nil {
+				for j := range projected.Sources {
+					if token := projected.Sources[j].ServiceAccountToken; token != nil && token.ExpirationSeconds == nil {
+						expiration := int64(3600)
+						token.ExpirationSeconds = &expiration
+					}
+				}
+			}
+		}
+		if !apiequality.Semantic.DeepEqual(served, *want) {
+			t.Errorf("%s: the expected runtime inputs are not the declaration plus the live deltas — got %+v, want %+v (OLM's %s env appended after regular containers' own entries, omitted env fieldRef apiVersions defaulted to v1, configMap volume defaultMode 420, projected serviceAccountToken expirationSeconds 3600)",
+				deployment.Name, served, *want, operatorConditionEnv)
+		}
 	}
 }
 

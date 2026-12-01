@@ -1915,10 +1915,13 @@ every claim was read from the named source, not assumed.
   and now carries the in-place remedy the spec.config refusal has
   (review P2): an injection from a removed Subscription config is
   re-rendered away by OLM's next CSV reconcile and the wait holds that
-  window, but a field injected directly onto the Deployment is not —
-  OLM compares the spec-hash label it wrote with the spec it would
-  render, never with the live object — so the field's own manager must
-  remove it in place.
+  window, while a field injected directly onto the Deployment can
+  survive that reconcile — OLM's ordinary loop compares the spec-hash
+  label it wrote with the spec it would render, never with the live
+  object — though OLM's reinstall path (taken when it observes the
+  Deployment without minimum availability) re-renders the Deployment
+  and the injection with it; when the field persists, its own manager
+  must remove it in place.
   Hermetic proof: four new regressions stage the removal window with
   no spec.config anywhere, matching env and rollout status — an
   envFrom source the CSV does not declare, a volume the CSV does not
@@ -1946,16 +1949,80 @@ every claim was read from the named source, not assumed.
   21 env entries, no spec.config, OLM healthy). Two staging mechanics
   observed and worth recording: a pod-template patch whose rollout the
   CSV controller observes mid-flight puts the CSV through Installing
-  and OLM's installer re-renders the Deployment (this wiped the first
-  volume staging and the first envFrom staging — the re-render is the
-  churn's remedy arriving early), while a settled injection beside a
-  Succeeded CSV survives both steady-state OLM and a fresh OLM start
+  and OLM's installer re-renders the Deployment — with the CSV's
+  deployment strategy Recreate at one replica, every pod-template
+  patch dips the Deployment's availability while OLM runs, so a patch
+  beside a running OLM is near-deterministically wiped this way (this
+  wiped the first volume staging and the first envFrom staging — the
+  re-render is the churn's remedy arriving early; the reliable staging
+  path is suspend OLM, patch, settle, restore), while a settled
+  injection beside a Succeeded CSV survives both steady-state OLM and
+  a fresh OLM start
   (the run's own converge is a no-op apply that does not restart OLM);
   and a mid-run staging loses the race on a converged cluster — the
   waits pass in milliseconds, so the injection must be in place before
   the run reads the Deployment (one attempt converged that way, the
   staging landing after the proof had passed; re-staged pre-run, the
   refusal held).
+
+- Review round 2026-12-01 (on ab36f5d): the review held the proof's
+  scope, the typed comparison, and the zero-write gate, and asked the
+  expected side built once, simpler, and proven independently. The
+  expected PodSpec is now built once before the wait polls (it is a
+  pure function of the committed declaration; the per-poll rebuild
+  and the runtimeInputsObservation wrapper are gone), and the
+  construction models exactly the deltas the live Deployments carry
+  over the committed CSV — the review compared the committed CSV with
+  both live Deployment templates after typed decoding and found four:
+  OLM's OPERATOR_CONDITION_NAME env appended after every regular
+  container's own entries (the merge's replace-by-name branch is
+  unmodeled: the committed CSV declares no such env, and OLM's replace
+  swaps the whole EnvVar — value and valueFrom together — so a future
+  bundle declaring one fails the wait closed until modeled), an
+  omitted env fieldRef's apiVersion defaulted to v1, a configMap
+  volume's defaultMode defaulted to 420, and a projected
+  serviceAccountToken's expirationSeconds defaulted to 3600. The
+  branches no current declaration reaches — a secret, downwardAPI, or
+  projected volume's own defaultMode, a downward-API item's fieldRef,
+  a source-less volume's emptyDir — are gone together with the
+  separate merge/defaulting helpers; every other defaultable field is
+  explicit in the committed CSV or absent from it, and a future
+  bundle needing a dropped branch fails the wait closed on a
+  converged cluster, named. The hermetic fixture's blind spot closed
+  with them: fakeDeployment builds the served world through the same
+  servedRuntimeInputs the proof's expected side uses, so a regression
+  inside the construction moved the world and the expectation
+  together and no install case saw it; the new
+  TestServedRuntimeInputsCarriesExactlyTheLiveDeltas pins the
+  construction with a second, independently written expectation (the
+  declaration plus the four deltas as direct typed edits, DeepEqual).
+  The mount regression now redirects the path of a declared mount
+  instead of appending a mount that names a volume the pod spec does
+  not declare — the appended shape is a Deployment the real apiserver
+  refuses, so the staged world stays a valid rolled-out Deployment
+  and only the mount comparison can refuse it. The remedy's precision
+  was fixed with it (review P2, on the acceptance round's live
+  observation): a direct Deployment edit can survive OLM's ordinary
+  reconcile — the loop compares its own spec-hash label with the spec
+  it would render, never the live object — but OLM's reinstall path,
+  taken when it observes the Deployment without minimum availability,
+  re-renders the Deployment and the edit with it (observed live: a
+  direct patch beside a running OLM wiped within ~30 s by a reconcile
+  storm); the remedy keeps its advice — when the field persists, its
+  manager removes it in place and the run re-runs.
+  Hermetic proof: build/vet clean, lint 0 issues, all 32
+  test-bearing packages -count=1. The new pin proven to bite by
+  mutation: with the configMap defaultMode defaulting dropped from
+  servedRuntimeInputs, every TestInstall case still passes — the
+  fixture blindness the review named, reproduced — while the pin
+  fails naming the diverging field. The redirected mount regression
+  proven to bite alone: with the volumeMount comparison compiled out,
+  exactly that case reports an unexpected success.
+  Live proof 2026-12-01, on the converged default prefix (arm64): the
+  rebuilt example converged (exit 0) with the simplified expected side
+  passing the rollout wait against both live operator Deployments and
+  a fresh cross-cluster proof — the construction still equals what
+  the live apiserver serves.
 
 ### Topology decisions (increments 3–4 will carry them)
 
