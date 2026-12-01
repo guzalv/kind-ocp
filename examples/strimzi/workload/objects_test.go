@@ -316,18 +316,21 @@ func TestNoExternalExposureAnywhere(t *testing.T) {
 	}
 }
 
-// TestRefuseRenderedSpecFieldsCarryThePolicies pins the render-side
-// armor: every field the gate table refuses is refused on a rendered
-// object, with the message its category carries — an image override
-// names the CSV's pinned images as the only ones the workloads run,
-// an optional operand names the example as deploying none, a pod
-// template names the volumes the operator copies into the generated
-// pods, and the entity-operator entry carries §10's policy note: the
-// pinned CSV pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a literal
-// digest today, but that env is not a contract — a future bundle
-// could drop it, and the topic operator would then run Strimzi's
-// floating quay.io/strimzi/operator:latest fallback. The CRs this
-// example renders carry none of these fields.
+// TestRefuseRenderedSpecFieldsCarryThePolicies is the gate's single
+// path-policy table, in memory: every field the table refuses is
+// refused on an object, with the reason its group carries — an image
+// override names the CSV's pinned images as the only ones the
+// workloads run, an optional operand names the example as deploying
+// none, a pod template names the volumes the operator copies into the
+// generated pods, and the entity-operator entry carries §10's policy
+// note: the pinned CSV pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a
+// literal digest today, but that env is not a contract — a future
+// bundle could drop it, and the topic operator would then run
+// Strimzi's floating quay.io/strimzi/operator:latest fallback. Both
+// armor faces share the one checker and print the same reasons, so
+// the paths and reasons are proven here once; the CRs this example
+// renders carry none of these fields, and the live gate's framing is
+// proven by the HTTP cases in gate_test.go.
 func TestRefuseRenderedSpecFieldsCarryThePolicies(t *testing.T) {
 	// The rendered objects carry no refused field and pass.
 	for _, objs := range [][]*unstructured.Unstructured{

@@ -1351,9 +1351,13 @@ Decisions beyond the sources:
     pin. A reused cluster passes an adoption gate before any workload
     apply: live Kafka/MM2/node-pool objects carrying image overrides,
     operand stanzas, or pod templates the recipe never renders are
-    refused with the delete-and-recreate remedy, and so is a foreign
-    node pool labeled for the run's Kafka, which the operator would
-    reconcile into it (§10). Hermetic rendering tests.
+    refused — the remedy is whoever manages the stanza removing it in
+    place or a clean demo cluster, never deleting the object (the
+    node pool runs the KRaft controller role beside its living Kafka,
+    and a bare pool deletion has stranded the demo's quorum; §10) —
+    and so is a foreign node pool labeled for the run's Kafka, which
+    the operator would reconcile into it (§10). Hermetic rendering
+    tests.
   - [ ] 4. **Readiness gate.** A run-unique topic on cluster 1, a
     bounded set of run-unique messages produced on cluster 1, and a
     consumer on every target cluster reading exactly this run's
@@ -2362,9 +2366,11 @@ every claim was read from the named source, not assumed.
   the clean-cluster path (`kind-ocp delete`), or a removal whose
   controller voter leaves the quorum first, and records that Strimzi
   documents node-pool scale-down for broker-only nodes (deploying
-  guide §11.3.4, 1.3.x). The workload objects' own refusals keep the
-  delete-and-recreate remedy: those objects are this example's, and
-  that path is the one QA's recovery proved.
+  guide §11.3.4, 1.3.x). The workload objects' own refusals kept the
+  delete-and-recreate remedy in this round — a decision the next
+  round reversed: the demo's own pool is a controller like any
+  foreign one, and QA's recovery had deleted the whole Kafka, never
+  the pool alone.
   Live on the same converged arm64 prefix: the baseline no-op run
   with the rebuilt gate exited 0 in 10.7 s. The P1 regression staged
   for real on cluster 2 — the target workload objects deleted (the
@@ -2391,3 +2397,64 @@ every claim was read from the named source, not assumed.
   through the operator's re-reconcile). Final state: both clusters
   green, both Kafkas and the MM2 Ready, no template on any workload
   object, the foreign limit in place.
+- Adoption-gate review round 2026-12-01, second round (on 6b891f9):
+  two findings. P1, the unsafe remedy: the retained-path refusal told
+  a user with a foreign stanza on the demo's own KafkaNodePool to
+  delete the pool and re-run — but the pool is the demo's only
+  controller and broker, the foreign-pool warning applies to
+  controller removal regardless of pool ownership, and QA's recovery
+  had deleted the whole Kafka, never the pool alone. The per-kind
+  delete remedy is gone: one remedy on every retained-path refusal —
+  whoever manages the stanza removes it in place and re-runs, or the
+  demo starts from a clean cluster (kind-ocp delete, whose ephemeral
+  broker data goes with it) — and it names the pool's combined
+  controller and broker roles as the reason a bare deletion is not
+  offered. §7's increment-3 text and the round above were corrected
+  with it. The hermetic suite now rejects any "delete the object"
+  advice in every deploy refusal, and the rejection was proven to
+  bite by mutation: reintroducing the old remedy text failed all
+  three gated-kind cases. Simplicity, the blocking finding: the
+  per-path metadata collapsed one step further — the paths are bare
+  strings grouped by shared reason within each kind, the single
+  entity-operator note is appended explicitly by the render refusal,
+  and beside the plain paths only the kind→GVR lookup and the shared
+  presence checker remain. gate_test.go's exhaustive HTTP table is
+  gone: the path policies are proven once, in memory, by the
+  rendering tests' policy table both armor faces share, and the HTTP
+  fixture keeps only what a request can prove — the
+  reads-before-PATCH order on both deploys, the gate-level
+  converged/benign-foreign/unrelated-pool pass, and one
+  representative no-PATCH refusal per gated kind through the real
+  deploy functions (the source Kafka, the target MirrorMaker 2, and
+  the demo's own node pool) plus the foreign pool beside a live Kafka
+  and with the Kafka absent (the 404 regression); the fixture models
+  no server-side apply and drives no wait.
+  Live proof on the same converged arm64 prefix: the baseline no-op
+  run with the rebuilt gate exited 0. The P1 scenario staged for real
+  — an empty `spec.template.pod` under a foreign field manager
+  (`qa-remedy-probe`) on cluster 2's live node pool, the demo's own
+  controller pool — and the run refused it (exit 1) naming the pool,
+  the path, the volume-copying reason, and the new remedy: the
+  in-place removal, the clean-cluster path, and the explicit
+  do-not-delete-the-pool warning carrying the quorum wedge.
+  Nothing was applied: the pool's, the target Kafka's, and the MM2's
+  resourceVersions unchanged, the staged stanza and the foreign
+  integer limit untouched, the source cluster untouched. One honest
+  observation for whoever stages this probe again: an empty pod
+  template on the node pool rolls the broker once (the operator
+  reconciles the stanza's presence into the pod set), unlike the
+  Kafka CR's own template stanza, which the earlier round observed
+  rolling nothing — the roll is irrelevant to the gate, which reads
+  before any apply, but it wipes the target's ephemeral broker data
+  and leaves the MM2 worker to its documented liveness self-heal.
+  Following the remedy's own path — the stanza removed in place, the
+  JSON-patch removal taking the probe's ownership with it — the
+  recovery run converged and exited 0 with every wait green. The
+  foreign integer `limits.cpu: 1` survived the run's server-side
+  apply of the rendered requests (SSA preservation re-proven). The
+  data path re-proven after the wipe: a run-unique topic created
+  explicitly on cluster 1, five messages produced through the
+  source's internal listener, all five consumed from cluster 2's own
+  Kafka under `source.<topic>`. Final state: both clusters green,
+  both Kafkas and the MM2 Ready, no template on any workload object,
+  the foreign limit in place.

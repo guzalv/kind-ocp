@@ -42,20 +42,24 @@ const (
 	podTemplateReason = "a pod template this example never renders: the operator copies a pod template's volumes into the pods it generates, and a volume can mount an OCI image the committed catalog never vouched for"
 )
 
-// refusedPath is one spec path, in its display form, that must appear
-// on neither the rendered objects nor the live objects a run applies
-// onto, with the policy reason both refusal faces print. note is the
-// render-side refusal's extra policy; empty renders none.
-type refusedPath struct {
-	path   string
+// pathPolicy groups the spec paths one reason refuses: every path in
+// the group is refused with the same words, because every one of them
+// serves the same policy.
+type pathPolicy struct {
 	reason string
-	note   string
+	paths  []string
+}
+
+// refusedKind is one gated kind: the resource its live object is read
+// through, and the path policies both refusal faces enforce on it.
+type refusedKind struct {
+	gvr      schema.GroupVersionResource
+	policies []pathPolicy
 }
 
 // refusedSpecKinds maps every custom-resource kind this example
-// applies that carries image, operand, or pod-template fields, to the
-// resource its live object is read through and the spec paths the
-// gate refuses. The set is read from the committed CRDs, not from
+// applies that carries image, operand, or pod-template fields, to its
+// gated set. The paths are read from the committed CRDs, not from
 // memory: the Kafka CRD accepts spec.kafka.image and
 // spec.kafka.brokerRackInitImage — overrides that take precedence
 // over the version→digest maps the committed CSV pins — beside the
@@ -75,33 +79,26 @@ type refusedPath struct {
 // env, securityContext, and volumeMounts (also read from the
 // committed CRDs), so no image can arrive through a container
 // template.
-var refusedSpecKinds = map[string]struct {
-	gvr   schema.GroupVersionResource
-	paths []refusedPath
-}{
+var refusedSpecKinds = map[string]refusedKind{
 	"Kafka": {
 		gvr: kafkaGVR,
-		paths: []refusedPath{
-			{path: "spec.kafka.image", reason: imageOverrideReason},
-			{path: "spec.kafka.brokerRackInitImage", reason: imageOverrideReason},
-			{path: "spec.kafka.template.pod", reason: podTemplateReason},
-			{path: "spec.entityOperator", reason: operandStanzaReason, note: entityOperatorEnabling},
-			{path: "spec.cruiseControl", reason: operandStanzaReason},
-			{path: "spec.kafkaExporter", reason: operandStanzaReason},
+		policies: []pathPolicy{
+			{reason: imageOverrideReason, paths: []string{"spec.kafka.image", "spec.kafka.brokerRackInitImage"}},
+			{reason: operandStanzaReason, paths: []string{"spec.entityOperator", "spec.cruiseControl", "spec.kafkaExporter"}},
+			{reason: podTemplateReason, paths: []string{"spec.kafka.template.pod"}},
 		},
 	},
 	"KafkaMirrorMaker2": {
 		gvr: mirrorGVR,
-		paths: []refusedPath{
-			{path: "spec.image", reason: imageOverrideReason},
-			{path: "spec.clientRackInitImage", reason: imageOverrideReason},
-			{path: "spec.template.pod", reason: podTemplateReason},
+		policies: []pathPolicy{
+			{reason: imageOverrideReason, paths: []string{"spec.image", "spec.clientRackInitImage"}},
+			{reason: podTemplateReason, paths: []string{"spec.template.pod"}},
 		},
 	},
 	"KafkaNodePool": {
 		gvr: nodePoolGVR,
-		paths: []refusedPath{
-			{path: "spec.template.pod", reason: podTemplateReason},
+		policies: []pathPolicy{
+			{reason: podTemplateReason, paths: []string{"spec.template.pod"}},
 		},
 	},
 }
@@ -127,19 +124,22 @@ const entityOperatorEnabling = "the pinned CSV carries " + topicOperatorImageEnv
 // honest.
 func refuseRenderedSpecFields(objs []*unstructured.Unstructured) error {
 	for _, obj := range objs {
-		target, gated := refusedSpecKinds[obj.GetKind()]
-		if !gated {
+		gated, ok := refusedSpecKinds[obj.GetKind()]
+		if !ok {
 			continue
 		}
-		if p, found, err := findRefusedPath(obj, target.paths); err != nil {
+		path, reason, found, err := findRefusedPath(obj, gated.policies)
+		if err != nil {
 			return err
-		} else if found {
-			refusal := fmt.Sprintf("the rendered %s %s carries %s — %s", obj.GetKind(), obj.GetName(), p.path, p.reason)
-			if p.note != "" {
-				refusal += "; " + p.note
-			}
-			return errors.New(refusal)
 		}
+		if !found {
+			continue
+		}
+		refusal := fmt.Sprintf("the rendered %s %s carries %s — %s", obj.GetKind(), obj.GetName(), path, reason)
+		if path == "spec.entityOperator" {
+			refusal += "; " + entityOperatorEnabling
+		}
+		return errors.New(refusal)
 	}
 	return nil
 }
@@ -151,30 +151,31 @@ func refuseRenderedSpecFields(objs []*unstructured.Unstructured) error {
 // survives the apply untouched, so every wait would then report Ready
 // beside an image, operand, or pod-template volume the committed
 // catalog never vouched for. The gate reads the live object before
-// the apply and refuses every path in the table it finds, with the
-// delete-and-recreate remedy; a refusal changes nothing on the
-// cluster. Reading the live object is exactly reading the effective
-// object here: the render carries none of the refused paths and no
-// revision of this example ever rendered them, so no live occurrence
-// is a field this run's apply would remove — a merged dry-run read
-// could not forgive one. The node pool is read for its pod template
-// alone: its benign foreign fields are preserved, never read. Beside
-// the rendered objects' own reads, the gate lists the node pools the
-// operator would reconcile into the run's Kafka — the reconciler
-// selects by the cluster label, not by the pool this example renders,
-// so a foreign pool carrying the label is refused — and that list
-// runs whether or not the live Kafka exists: a KafkaNodePool labeled
-// for this run's Kafka is selected the moment the Kafka CR appears,
-// so a Kafka the run is about to create must refuse one too.
+// the apply and refuses every path in the table it finds — the
+// stanza's owner removing it in place, or a clean demo cluster, is
+// the remedy; a refusal changes nothing on the cluster. Reading the
+// live object is exactly reading the effective object here: the
+// render carries none of the refused paths and no revision of this
+// example ever rendered them, so no live occurrence is a field this
+// run's apply would remove — a merged dry-run read could not forgive
+// one. The node pool is read for its pod template alone: its benign
+// foreign fields are preserved, never read. Beside the rendered
+// objects' own reads, the gate lists the node pools the operator
+// would reconcile into the run's Kafka — the reconciler selects by
+// the cluster label, not by the pool this example renders, so a
+// foreign pool carrying the label is refused — and that list runs
+// whether or not the live Kafka exists: a KafkaNodePool labeled for
+// this run's Kafka is selected the moment the Kafka CR appears, so a
+// Kafka the run is about to create must refuse one too.
 func refuseRetainedSpecFields(ctx context.Context, client *kube.Client, objs []*unstructured.Unstructured) error {
 	gateCtx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
 	for _, obj := range objs {
-		target, gated := refusedSpecKinds[obj.GetKind()]
-		if !gated {
+		gated, ok := refusedSpecKinds[obj.GetKind()]
+		if !ok {
 			continue
 		}
-		live, err := client.Dynamic.Resource(target.gvr).Namespace(obj.GetNamespace()).Get(gateCtx, obj.GetName(), metav1.GetOptions{})
+		live, err := client.Dynamic.Resource(gated.gvr).Namespace(obj.GetNamespace()).Get(gateCtx, obj.GetName(), metav1.GetOptions{})
 		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				return fmt.Errorf("reading the live %s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
@@ -184,10 +185,12 @@ func refuseRetainedSpecFields(ctx context.Context, client *kube.Client, objs []*
 			live = nil
 		}
 		if live != nil {
-			if p, found, err := findRefusedPath(live, target.paths); err != nil {
+			path, reason, found, err := findRefusedPath(live, gated.policies)
+			if err != nil {
 				return err
-			} else if found {
-				return errors.New(retainedRefusal(live, p))
+			}
+			if found {
+				return errors.New(retainedRefusal(live, path, reason))
 			}
 		}
 		if obj.GetKind() == "Kafka" {
@@ -199,20 +202,23 @@ func refuseRetainedSpecFields(ctx context.Context, client *kube.Client, objs []*
 	return nil
 }
 
-// findRefusedPath returns the first path in paths present on obj.
-// Both armor faces share it: the rendered objects and the live reads
-// differ in framing only, never in policy.
-func findRefusedPath(obj *unstructured.Unstructured, paths []refusedPath) (refusedPath, bool, error) {
-	for _, p := range paths {
-		_, found, err := unstructured.NestedFieldNoCopy(obj.Object, strings.Split(p.path, ".")...)
-		if err != nil {
-			return refusedPath{}, false, fmt.Errorf("reading the %s %s/%s's %s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), p.path, err)
-		}
-		if found {
-			return p, true, nil
+// findRefusedPath returns the first path the policies refuse that is
+// present on obj, with the reason both armor faces print for it. Both
+// faces share it: the rendered objects and the live reads differ in
+// framing only, never in policy.
+func findRefusedPath(obj *unstructured.Unstructured, policies []pathPolicy) (string, string, bool, error) {
+	for _, policy := range policies {
+		for _, path := range policy.paths {
+			_, found, err := unstructured.NestedFieldNoCopy(obj.Object, strings.Split(path, ".")...)
+			if err != nil {
+				return "", "", false, fmt.Errorf("reading the %s %s/%s's %s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), path, err)
+			}
+			if found {
+				return path, policy.reason, true, nil
+			}
 		}
 	}
-	return refusedPath{}, false, nil
+	return "", "", false, nil
 }
 
 // refuseForeignNodePools refuses the live node pools the operator
@@ -249,9 +255,9 @@ func refuseForeignNodePools(ctx context.Context, client *kube.Client, kafka *uns
 
 // retainedRefusal names one refused path retained on a live object a
 // run is about to apply onto, with the remedy.
-func retainedRefusal(obj *unstructured.Unstructured, p refusedPath) string {
+func retainedRefusal(obj *unstructured.Unstructured, path, reason string) string {
 	return fmt.Sprintf("the live %s %s/%s carries %s — %s; a field this run does not render survives its server-side apply, so every wait would report Ready beside it%s",
-		obj.GetKind(), obj.GetNamespace(), obj.GetName(), p.path, p.reason, deleteRemedy(obj.GetKind()))
+		obj.GetKind(), obj.GetNamespace(), obj.GetName(), path, reason, retainedRemedy)
 }
 
 // poolRefusal names one live node pool the operator would reconcile
@@ -261,16 +267,18 @@ func poolRefusal(pool, kafka *unstructured.Unstructured) string {
 		pool.GetNamespace(), pool.GetName(), clusterLabel, kafka.GetName(), kafka.GetNamespace(), kafka.GetName(), foreignPoolRemedy)
 }
 
-// deleteRemedy is the retained refusal's remedy for the objects this
-// example renders. The demo's storage is ephemeral by design, so
-// deleting a Kafka or a node pool discards its broker data along with
-// the pods — the remedy for those kinds says so.
-func deleteRemedy(kind string) string {
-	if kind == "Kafka" || kind == "KafkaNodePool" {
-		return " — delete the object (the operator removes its pods with it, and the demo's ephemeral broker data goes with them) and re-run this example"
-	}
-	return " — delete the object (the operator removes its pods with it) and re-run this example"
-}
+// retainedRemedy is every retained-path refusal's remedy, on every
+// gated kind. Whoever manages the stanza can remove it in place — the
+// next run's apply converges behind the removal — or the demo can
+// start from a clean cluster, whose ephemeral broker data goes with
+// it. Deleting the workload object alone is deliberately not offered:
+// this example's node pools run KRaft's combined controller and
+// broker roles, and QA has watched a controller-role pool hard-deleted
+// beside its living Kafka strand the demo's quorum — the failure the
+// foreign-pool remedy records (PLAN §10). A whole-Kafka deletion did
+// recover that wedge, but the in-place removal clears the stanza
+// without tearing the cluster down at all.
+const retainedRemedy = " — have whoever manages the stanza remove it in place and re-run this example, or start from a clean disposable demo cluster (kind-ocp delete removes the whole demo and its ephemeral broker data); do not delete the node pool to clear the stanza: the pool runs KRaft's combined controller and broker roles, and a bare deletion beside its living Kafka has stranded this demo's quorum before (PLAN §10)"
 
 // foreignPoolRemedy is the foreign-pool refusal's remedy, and it is
 // deliberately not a delete: this example's pools run KRaft's

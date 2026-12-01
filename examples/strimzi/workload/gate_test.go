@@ -20,25 +20,30 @@ import (
 	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
 )
 
-// The gate tests sit at two levels over one fake apiserver.
+// The gate tests sit over one fake apiserver and prove what only a
+// request can prove. The path policies themselves — which spec paths
+// are refused, and the reason each refusal prints — are proven once,
+// in memory, by the rendering tests' policy table (objects_test.go):
+// both armor faces share the one checker, so the paths and reasons
+// need no cluster. This file's fixture drives the real deploy
+// functions for the properties a table cannot see:
 //
-// The path-policy table calls the adoption gate directly: the fake
-// serves the fixed GET responses and the node-pool collection each
-// case stages (filtered by the label selector the way the real
-// apiserver filters server-side), the gate only reads, and every case
-// asserts the refusal names the object, the path, the policy reason,
-// and the remedy — and that nothing was applied. The gate reads no
-// status, so no case stamps any.
+//   - the request-order test: every gate read precedes the first
+//     apply — the fake refuses every apply with a 500, so a passing
+//     deploy stops at its first PATCH and no wait is driven — and a
+//     converged cluster with a benign foreign field and an
+//     unrelated pool passes the gate on the way to it;
+//   - the gate-level pass: the same converged world, with the gate
+//     driven directly, applying nothing;
+//   - the representative refusals through the real deploy functions,
+//     one per gated kind plus the foreign pool beside a live Kafka
+//     and with no live Kafka at all (the 404 regression) — every
+//     case asserting nothing was applied, and no refusal advising
+//     the unsafe bare deletion.
 //
-// The HTTP fixture also drives the real deploy functions for the two
-// properties a table cannot see: the request-order test (every gate
-// read precedes the first apply — the fake refuses every apply with a
-// 500, so a passing deploy stops at its first PATCH and no wait is
-// driven), and the representative refusal cases through the deploy,
-// including the regression of a foreign node pool staged with no live
-// Kafka at all. The fake does not model server-side apply — the
-// preservation of the pool's foreign fields through a real apply is
-// proven on the real cluster (PLAN §10). No Docker, no network.
+// The fake does not model server-side apply — the preservation of the
+// pool's foreign fields through a real apply is proven on the real
+// cluster (PLAN §10). No Docker, no network.
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface
 // the workload gate touches. It records every object and collection
@@ -481,175 +486,6 @@ func TestDeployGatesEveryReadBeforeTheFirstApply(t *testing.T) {
 	}
 }
 
-// TestRefuseRetainedFieldsOnLiveObjects is the adoption gate's
-// path-policy table: every spec path the gate refuses, refused on a
-// live object the run is about to apply onto — the security and
-// review rounds' findings that a server-side apply owns exactly the
-// fields its render carries, so a field another manager left on a
-// live object survives the apply and every wait reports Ready beside
-// it — plus the foreign node pools the operator would reconcile into
-// the run's Kafka by cluster label, including one staged with no live
-// Kafka at all: the operator's selector does not wait for the Kafka
-// CR, so neither may the gate. Every case names the object, the path,
-// the policy reason, and the remedy, and applies nothing.
-func TestRefuseRetainedFieldsOnLiveObjects(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		stage   func(t *testing.T, api *fakeAPIServer)
-		refusal []string
-		ban     string // a phrase the refusal must not carry
-	}{
-		{
-			name: "the live Kafka carries a broker image override",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(kafkaPath(TargetName), refused("Kafka", TargetName, "spec.kafka.image", nil))
-			},
-			refusal: []string{
-				"the live Kafka " + olm.OperatorNamespace + "/" + TargetName + " carries spec.kafka.image",
-				"takes precedence over the image the committed CSV pins",
-				"delete the object",
-				"ephemeral broker data",
-			},
-		},
-		{
-			name: "the live Kafka carries a rack init image override",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(kafkaPath(TargetName), refused("Kafka", TargetName, "spec.kafka.brokerRackInitImage", nil))
-			},
-			refusal: []string{"carries spec.kafka.brokerRackInitImage", "takes precedence"},
-		},
-		{
-			name: "the live Kafka carries a retained entity-operator stanza — an empty stanza is refused like a filled one",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(kafkaPath(TargetName), refused("Kafka", TargetName, "spec.entityOperator", nil))
-			},
-			refusal: []string{
-				"the live Kafka " + olm.OperatorNamespace + "/" + TargetName + " carries spec.entityOperator",
-				"an optional operand this example deploys without",
-				"delete the object",
-			},
-		},
-		{
-			name: "the live Kafka carries a Cruise Control operand stanza",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(kafkaPath(TargetName), refused("Kafka", TargetName, "spec.cruiseControl", nil))
-			},
-			refusal: []string{"carries spec.cruiseControl", "an optional operand this example deploys without"},
-		},
-		{
-			name: "the live Kafka carries a Kafka Exporter operand stanza",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(kafkaPath(TargetName), refused("Kafka", TargetName, "spec.kafkaExporter", nil))
-			},
-			refusal: []string{"carries spec.kafkaExporter"},
-		},
-		{
-			name: "the live Kafka carries a retained pod template — its volumes can mount OCI images",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(kafkaPath(TargetName), refused("Kafka", TargetName, "spec.kafka.template.pod", imageVolumeLeaf))
-			},
-			refusal: []string{
-				"the live Kafka " + olm.OperatorNamespace + "/" + TargetName + " carries spec.kafka.template.pod",
-				"the operator copies a pod template's volumes into the pods it generates",
-				"an OCI image",
-				"ephemeral broker data",
-			},
-		},
-		{
-			name: "the live MirrorMaker 2 carries a Connect image override",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(mirrorPath(), refused("KafkaMirrorMaker2", MirrorName, "spec.image", nil))
-			},
-			refusal: []string{
-				"the live KafkaMirrorMaker2 " + olm.OperatorNamespace + "/" + MirrorName + " carries spec.image",
-				"takes precedence",
-				"delete the object",
-			},
-			ban: "ephemeral broker data", // the MirrorMaker 2 owns no broker data
-		},
-		{
-			name: "the live MirrorMaker 2 carries a client rack init image override",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(mirrorPath(), refused("KafkaMirrorMaker2", MirrorName, "spec.clientRackInitImage", nil))
-			},
-			refusal: []string{"carries spec.clientRackInitImage"},
-		},
-		{
-			name: "the live MirrorMaker 2 carries a retained pod template",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(mirrorPath(), refused("KafkaMirrorMaker2", MirrorName, "spec.template.pod", imageVolumeLeaf))
-			},
-			refusal: []string{
-				"the live KafkaMirrorMaker2 " + olm.OperatorNamespace + "/" + MirrorName + " carries spec.template.pod",
-				"the operator copies a pod template's volumes into the pods it generates",
-			},
-		},
-		{
-			name: "the live node pool carries a retained pod template — the pool is gated like every other kind",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.respond(nodePoolPath(), refused("KafkaNodePool", nodePoolName, "spec.template.pod", imageVolumeLeaf))
-			},
-			refusal: []string{
-				"the live KafkaNodePool " + olm.OperatorNamespace + "/" + nodePoolName + " carries spec.template.pod",
-				"an OCI image",
-				"delete the object",
-				"ephemeral broker data",
-			},
-		},
-		{
-			name: "the namespace carries a foreign node pool labeled for the run's Kafka",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.convergedWorld(TargetName, foreignPool("extra", TargetName))
-			},
-			refusal: []string{
-				"the live KafkaNodePool " + olm.OperatorNamespace + "/extra is labeled " + clusterLabel + "=" + TargetName,
-				"a pool this run does not render",
-				"the operator reconciles every pool carrying that label",
-				"not this example's to delete",
-				"KRaft quorum without majority",
-				"kind-ocp delete",
-			},
-			ban: "delete the object", // plain deletion is not a safe remedy for a foreign pool
-		},
-		{
-			name: "a foreign node pool labeled for the run's Kafka with no live Kafka at all — the selector does not wait for the CR",
-			stage: func(t *testing.T, api *fakeAPIServer) {
-				api.servePools(foreignPool("extra", TargetName))
-			},
-			refusal: []string{
-				"the live KafkaNodePool " + olm.OperatorNamespace + "/extra is labeled " + clusterLabel + "=" + TargetName,
-				"a pool this run does not render",
-				"the operator reconciles every pool carrying that label",
-				"not this example's to delete",
-				"KRaft quorum without majority",
-				"kind-ocp delete",
-			},
-			ban: "delete the object",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			api := newFakeAPIServer(t)
-			tc.stage(t, api)
-
-			err := runGate(t, api, targetRender())
-			if err == nil {
-				t.Fatal("a live object carrying a retained field was adopted — the gate must refuse it")
-			}
-			for _, want := range tc.refusal {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("the refusal does not name %q: %v", want, err)
-				}
-			}
-			if tc.ban != "" && strings.Contains(err.Error(), tc.ban) {
-				t.Errorf("the refusal carries %q, which its policy excludes: %v", tc.ban, err)
-			}
-			if applied := api.appliedPaths(); len(applied) != 0 {
-				t.Errorf("the gate applied %v — a gate read must apply nothing at all", applied)
-			}
-		})
-	}
-}
-
 // TestRefuseRetainedFieldsAcceptsConvergedAndBenignForeignFields pins
 // the gate's other edge: a converged cluster passes it, the rendered
 // pool's benign foreign field (an independently managed integer CPU
@@ -670,12 +506,16 @@ func TestRefuseRetainedFieldsAcceptsConvergedAndBenignForeignFields(t *testing.T
 
 // TestDeployRefusesBeforeAnythingIsApplied drives the representative
 // refusals through the real deploy functions — the property the
-// policy table cannot see: a refusal lands before the first apply of
-// the run, on the source and the target alike, so a refused cluster
-// is left exactly as it was. The last case is the regression the
-// review round caught: a foreign node pool staged with no live Kafka
-// at all, which the old gate missed because it skipped the pool list
-// when the Kafka GET returned 404.
+// in-memory policy table cannot see: a refusal lands before the first
+// apply of the run, on the source and the target alike, so a refused
+// cluster is left exactly as it was. One case per gated kind — the
+// source Kafka, the target's MirrorMaker 2, and the demo's own node
+// pool — plus the foreign pool beside a live Kafka and with no live
+// Kafka at all (the regression the review round caught: the old gate
+// skipped the pool list when the Kafka GET returned 404). The
+// node-pool case is the round this suite's unsafe-advice guard comes
+// from: deleting the demo's own controller pool beside its living
+// Kafka is the wedge the refusal must warn against, never recommend.
 func TestDeployRefusesBeforeAnythingIsApplied(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -693,7 +533,8 @@ func TestDeployRefusesBeforeAnythingIsApplied(t *testing.T) {
 			refusal: []string{
 				"the live Kafka " + olm.OperatorNamespace + "/" + SourceName + " carries spec.kafka.template.pod",
 				"the operator copies a pod template's volumes into the pods it generates",
-				"ephemeral broker data",
+				"remove it in place",
+				"kind-ocp delete removes the whole demo and its ephemeral broker data",
 			},
 		},
 		{
@@ -706,6 +547,23 @@ func TestDeployRefusesBeforeAnythingIsApplied(t *testing.T) {
 			refusal: []string{
 				"the live KafkaMirrorMaker2 " + olm.OperatorNamespace + "/" + MirrorName + " carries spec.image",
 				"takes precedence",
+				"remove it in place",
+			},
+		},
+		{
+			name: "a retained pod template on the live node pool — the demo's own controller pool, refused without the unsafe deletion advice",
+			stage: func(t *testing.T, api *fakeAPIServer) {
+				api.convergedWorld(TargetName)
+				api.respond(nodePoolPath(), refused("KafkaNodePool", nodePoolName, "spec.template.pod", imageVolumeLeaf))
+			},
+			deploy: runDeployTarget,
+			refusal: []string{
+				"the live KafkaNodePool " + olm.OperatorNamespace + "/" + nodePoolName + " carries spec.template.pod",
+				"an OCI image",
+				"remove it in place",
+				"kind-ocp delete removes the whole demo and its ephemeral broker data",
+				"do not delete the node pool",
+				"stranded this demo's quorum",
 			},
 		},
 		{
@@ -737,6 +595,13 @@ func TestDeployRefusesBeforeAnythingIsApplied(t *testing.T) {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("the refusal does not name %q: %v", want, err)
 				}
+			}
+			// No refusal may recommend deleting the object: the demo's
+			// own node pool is its only controller, and a bare
+			// controller-pool deletion beside its living Kafka wedges
+			// the demo's KRaft quorum (PLAN §10).
+			if strings.Contains(err.Error(), "delete the object") {
+				t.Errorf("the refusal carries the unsafe delete-the-object advice: %v", err)
 			}
 			if applied := api.appliedPaths(); len(applied) != 0 {
 				t.Errorf("the refusal applied %v — a refusal must apply nothing at all", applied)
