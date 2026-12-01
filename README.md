@@ -1,67 +1,75 @@
 # kind-ocp — N OCP-like kind clusters
 
-`kind-ocp` is a Go CLI and importable library that creates N (default 2)
-kind clusters and applies a configurable set of OpenShift layers to each.
-The layers provide the OpenShift API surface and admission behavior that
-StackRox Central/Sensor and the Compliance Operator depend on. The repo
-creates clusters; it deploys nothing: the [Compliance Operator fitness
-proof](#the-compliance-operator-proof) (an integration test) and the
-[StackRox](examples/stackrox) and [Strimzi](examples/strimzi) examples
-live outside the create path by
-design — they prove the clusters are fit, they are not product
-functionality. It exists because multi-cluster OpenShift e2e work has
-nowhere cheap to run: kind-ocp turns one Docker daemon into N OCP-like
-clusters in minutes.
+`kind-ocp` is a Go CLI and importable library that turns one Docker
+daemon into N (default 2) OCP-like clusters in minutes: each is a plain
+kind cluster plus a configurable set of OpenShift layers — the real
+`openshift/api` CRDs, OLM, the platform singletons and SCCs, and
+SCC-style UID admission. Work that targets OpenShift — operators,
+charts and manifests, admission behavior, CI jobs — gets a cheap,
+fast, disposable place to run against the OpenShift API surface. It
+exists because multi-cluster OpenShift e2e work has nowhere cheap to
+run.
 
-## What is proven
-
-Two proofs exist, and each covers a different slice of "deploy and
-work properly"; the round trip between them is proven by neither:
-
-- The **Compliance Operator proof** (integration test) installs a real
-  Compliance Operator through OLM on every cluster and drives
-  operator-driven `ocp4-cis` scans to real PASS and FAIL results.
-- The **StackRox example** deploys Central on one cluster and Sensor on
-  the others, and proves deployment, cross-cluster NodePort
-  reachability, and Sensors registered and reporting HEALTHY in Central.
-  The example runs StackRox itself in vanilla-Kubernetes mode
-  (`env.openshift: false` for both charts): StackRox's OpenShift
-  deployment mode — the SCC and Route paths — is not exercised and not
-  supported by the example.
-- The **Strimzi example** deploys the Strimzi Kafka operator through
-  OLM from its own pinned community catalog on every cluster, a source
-  Kafka on cluster 1, and a target Kafka plus one MirrorMaker 2 on
-  every cluster 2..N, and proves the replication end to end: a topic
-  produced on cluster 1's source Kafka is readable — exactly this
-  run's messages — from every target cluster's own Kafka. It proves
-  the substrate serves workloads beyond the StackRox/CO audience.
-- **Not proven by anything**: a Central-driven scan-to-results round
-  trip (a user requesting a scan in Central and Compliance results
-  flowing back). No test drives a scan from Central. The scans that run
-  in the proofs are operator-driven, not Central-driven.
-
-The scc-admission layer is an *emulation*, not an implementation, of
-OpenShift SCC admission. It defaults `runAsUser`, `runAsGroup`, and
-`fsGroup` on pod creates in its watched namespaces, each only where the
-pod left it unset; an explicit `runAsUser` always wins. It never denies
-a pod, and it does not evaluate `runAsNonRoot` (the pod-side gate that
-pairs with it in real OpenShift). Real OpenShift SCC admission can
-reject pods; the shim cannot.
+The repo creates clusters; it deploys nothing. What deploys on them is
+the consumer's business. The repo's own recipes prove the substrate on
+exactly these clusters: [Strimzi](examples/strimzi) (Kafka operators
+with cross-cluster replication), [StackRox](examples/stackrox)
+(Central on one cluster, Sensors on the others), and the [Compliance
+Operator fitness proof](#the-compliance-operator-proof) (a real
+operator driving real compliance scans). They run outside the create
+path by design — examples and proofs, not product functionality.
 
 ## Quickstart
 
 ```sh
-# Prerequisites: Docker client + daemon, the buildx CLI plugin, Go
-# 1.27.4+, kubectl for inspection — see Prerequisites below.
-go install github.com/guzalv/kind-ocp/cmd/kind-ocp@v0.1.0
-# (installs to $(go env GOPATH)/bin — make sure it is on your PATH)
-
+curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
 kind-ocp create                    # 2 clusters: kind-ocp-1, kind-ocp-2, profile full
-kind-ocp verify                    # per-check PASS/FAIL/SKIP across all clusters
 kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get nodes
+```
+
+```sh
+NAME                       STATUS   ROLES                  AGE   VERSION
+kind-ocp-1-control-plane   Ready    control-plane,master   91s   v1.36.4
+```
+
+```sh
+kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get clusterversion
+```
+
+```sh
+NAME      VERSION   AVAILABLE   PROGRESSING   SINCE   STATUS
+version
+```
+
+`clusterversion` — every real OpenShift's upgrade object — resolving
+at all is the point: the config.openshift.io API surface is served.
+
+```sh
+kind-ocp verify                    # per-check PASS/FAIL/SKIP across all clusters
 kind-ocp list                      # name, context, state, layers per cluster
 kind-ocp delete                    # removes the clusters and all state
 ```
+
+The install line pipes a script from this repository's `main` branch
+into `sh`. The script detects the platform, downloads the newest
+published release's binary and `SHA256SUMS` from the same release, and
+installs only after the checksum verifies (to `~/.local/bin` by
+default, created if missing, with a PATH hint when it is not on PATH;
+it never uses sudo and refuses unknown platforms). `--version <tag>`
+pins a release and `--bin-dir <dir>` overrides the destination, so CI
+can pin both:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | sh -s -- --version v0.2.0
+```
+
+Serving the script from `main` makes it mutable. That is accepted
+deliberately: the repository is the trust root for the binaries the
+script fetches anyway — a script the repository can change can only
+serve what the repository serves — and the checksum pins each download
+to the release's own manifest. Manual download and verification, and
+the release binaries' platform details, are in
+[Release binaries](#release-binaries).
 
 Or use it as a library — the CLI is a thin skin over the same façade:
 
@@ -71,14 +79,6 @@ client, _ := kindocp.New(kindocp.Options{Config: cfg, Log: slog.Default()})
 records, _ := client.Create(ctx)   // create-or-reuse, layers applied
 ```
 
-The [StackRox example](examples/stackrox) shows the full pattern: it
-resolves a config, creates the clusters through the façade, and deploys
-Central on cluster 1 with Sensor on 2..N over a NodePort on the shared
-kind network. The [Strimzi example](examples/strimzi) is the second
-instance of the same pattern for an unrelated workload: the Kafka
-operator through OLM, with cross-cluster topic replication over the
-same shared network.
-
 ## Prerequisites
 
 - **The Docker client and a running Docker daemon.** `create` needs no
@@ -87,9 +87,10 @@ same shared network.
 - **The buildx CLI plugin** for full-profile create: the scc-admission
   layer builds its webhook image with `docker build` (profile `minimal`
   does not build images and needs no buildx).
-- **Go 1.27.4 or newer** to build from a checkout (there is no released
-  binary yet): the `go.mod` directive pins 1.27.4 as the minimum
-  toolchain; an older one is refused.
+- **Go 1.27.4 or newer** to build from a checkout — the install line
+  and the release binaries need no Go toolchain. The `go.mod`
+  directive pins 1.27.4 as the minimum toolchain; an older one is
+  refused.
 - **`kubectl`** for the inspection commands the quickstart itself shows
   (kind-ocp does not need or use it).
 - **Network access** for the endpoints `create` fetches from:
@@ -97,7 +98,8 @@ same shared network.
   image), `quay.io` (the OLM operator image), `github.com` (the OLM
   release manifests, on every full-profile create), and
   `raw.githubusercontent.com` (the 18 OpenShift API CRDs, at the pinned
-  `openshift/api` commit).
+  `openshift/api` commit). The install line uses `github.com` and
+  `raw.githubusercontent.com` for the same content.
 - **umask 002** (the Debian `usergroups` default): other tooling on
   such systems leaves `~/.local` 0775, and kind-ocp refuses a
   group-writable ancestor of its state root — the default is
@@ -125,6 +127,41 @@ same shared network.
   - Source builds on macOS must keep cgo enabled (the default): a
     `CGO_ENABLED=0` darwin build fails closed on the state tree's
     extended-ACL checks.
+
+## What is proven
+
+Each recipe proves a different slice of "deploy and work properly" on
+these clusters; the round trip between the StackRox and CO slices is
+proven by neither:
+
+- The **Compliance Operator proof** (integration test) installs a real
+  Compliance Operator through OLM on every cluster and drives
+  operator-driven `ocp4-cis` scans to real PASS and FAIL results.
+- The **StackRox example** deploys Central on one cluster and Sensor on
+  the others, and proves deployment, cross-cluster NodePort
+  reachability, and Sensors registered and reporting HEALTHY in Central.
+  The example runs StackRox itself in vanilla-Kubernetes mode
+  (`env.openshift: false` for both charts): StackRox's OpenShift
+  deployment mode — the SCC and Route paths — is not exercised and not
+  supported by the example.
+- The **Strimzi example** deploys the Strimzi Kafka operator through
+  OLM from its own pinned community catalog on every cluster, a source
+  Kafka on cluster 1, and a target Kafka plus one MirrorMaker 2 on
+  every cluster 2..N, and proves the replication end to end: a topic
+  produced on cluster 1's source Kafka is readable — exactly this
+  run's messages — from every target cluster's own Kafka.
+- **Not proven by anything**: a Central-driven scan-to-results round
+  trip (a user requesting a scan in Central and Compliance results
+  flowing back). No test drives a scan from Central. The scans that run
+  in the proofs are operator-driven, not Central-driven.
+
+The scc-admission layer is an *emulation*, not an implementation, of
+OpenShift SCC admission. It defaults `runAsUser`, `runAsGroup`, and
+`fsGroup` on pod creates in its watched namespaces, each only where the
+pod left it unset; an explicit `runAsUser` always wins. It never denies
+a pod, and it does not evaluate `runAsNonRoot` (the pod-side gate that
+pairs with it in real OpenShift). Real OpenShift SCC admission can
+reject pods; the shim cannot.
 
 ## Architecture
 
@@ -350,6 +387,11 @@ create-side counterparts.
   above feeds create's outputs to delete and needs nothing else.
 - Keep `kind_ocp_version` and `go_version` aligned between create and
   delete (the defaults are).
+- The actions install a released binary at `kind_ocp_version` (default
+  `v0.1.1`), and a released binary carries its tag's defaults — which
+  can lag the checkout's (see the note under
+  [Defaults and pins](#defaults-and-pins)); the input pin, not the
+  checkout, decides what runs.
 - N > 2 clusters needs larger runners; the standard runner's CPU and
   RAM must absorb the per-cluster ~1 GiB RAM (see
   [Performance and resource budget](#performance-and-resource-budget)).
@@ -389,8 +431,10 @@ chmod +x kind-ocp-linux-arm64
 ```
 
 `--ignore-missing` lets a directory holding only some of the five
-files verify the ones present. The release procedure — tag, workflow,
-draft validation, publish — is in
+files verify the ones present. `install.sh` — the [quickstart's](#quickstart)
+install line — automates exactly this for the newest published
+release, with `--version` to pin a tag. The release procedure — tag,
+workflow, draft validation, publish — is in
 [docs/maintenance.md](docs/maintenance.md).
 
 ## Defaults and pins
@@ -398,7 +442,13 @@ draft validation, publish — is in
 Every external input is pinned; every pin is overridable through config
 (except the one noted). Defaults live in exactly two kinds of places —
 `config/defaults.go` for the globals below, and each layer's settings
-struct for its own.
+struct for its own. The example recipes and the CO proof carry their own
+pinned inputs, documented where they live:
+[Strimzi](examples/strimzi#pins-and-determinism),
+[StackRox](examples/stackrox#pins-and-determinism), and
+[docs/maintenance.md](docs/maintenance.md) for the CO catalog's bump
+procedure. All of them are covered by the same weekly
+[staleness report](docs/maintenance.md#pins-staleness-job-weekly).
 
 | Input | Default (pin) | Override |
 |---|---|---|
@@ -409,13 +459,15 @@ struct for its own.
 | platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
 | scc-admission scope | watched namespace `scc-probe`, injected UID `1001` | `layers.scc-admission.*` |
-| CO catalog (proof only) | committed manifests in `internal/verify/compliance/catalog`, every image digest-pinned, served by `ghcr.io/complianceascode/compliance-operator-catalog@sha256:b5ad7b09…` | `make pin-compliance-catalog` |
-| StackRox charts (example only) | `stackrox-{central,secured-cluster-services} 500.0.0`, tarballs SHA-256-verified | constants in `examples/stackrox/chartpins` |
-| Strimzi catalog (example only) | the OperatorHub community bundle `strimzi-kafka-operator@sha256:85796fd7…` (CSV `1.3.2`, Kafka `4.3.2` digest-pinned from its image map), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `examples/strimzi/catalog` | constants in `examples/strimzi/strimizipins` — `make pin-strimzi-catalog` |
 | kind-ocp release (consumer actions) | `v0.1.1` via `go install` | `kind_ocp_version` action input |
 | Go toolchain (consumer actions) | `1.27.4` (the pinned release's go.mod minimum) | `go_version` action input |
 | actions used by the consumer actions | `actions/setup-go v7.1.0` (create + delete), `actions/checkout v7.0.1` (self-test), SHA-pinned | edit `.github/actions/{create,delete}/action.yml` and
   `.github/workflows/action-self-test.yaml` (see [docs/maintenance.md](docs/maintenance.md)) |
+
+Defaults in this table are this checkout's (`main`). A released binary
+carries its tag's defaults: v0.2.0 and earlier still default the
+scc-admission scope to `openshift-compliance` — the neutral `scc-probe`
+default ships with the next release.
 
 Bump procedures for every pin, and the CI policy, live in
 [docs/maintenance.md](docs/maintenance.md).
@@ -434,9 +486,16 @@ numbers will differ; the shape is what transfers.
 | re-run `create` over the same prefix (full reuse — the recovery path) | 8 s |
 | `delete` (2 clusters + all state) | ~1 s |
 | `verify` (2 clusters, all checks) | 17 s |
-| 2 clusters, profile `minimal` (image-cached) | 58 s |
-| 3 clusters, profile `full` (image-cached) | 89 s |
+| `create --count 1` (profile `full`, image-cached, fresh state root) | 54 s |
+| `create --count 6` (profile `full`, image-cached, fresh state root) | 109 s |
 | full integration suite, cold CO image pulls | ~17 min |
+
+The last two `create` rows are the anchors for other counts: cluster 1
+is created alone and clusters 2..N concurrently, so wall time grows
+with the count but well under proportionally until the daemon's CPU
+and RAM saturate — interpolate between 54 s (1 cluster) and 109 s
+(6 clusters), and treat the daemon's capacity, not kind-ocp's 64-count
+cap, as the real limit.
 
 Steady-state cost per cluster, measured with `docker stats` on idle
 clusters: about **1 GiB RAM** and **15–20 % of one CPU** per node

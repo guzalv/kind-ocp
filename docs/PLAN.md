@@ -695,8 +695,9 @@ wrapping.
 ### 5.2 Measured performance and resource budget
 
 On the development machine (Docker Desktop 28.1.1): create 105 s cold,
-85 s warm, 8 s reconcile; delete ~1 s; verify 17 s; 58 s for a minimal
-cluster pair and 89 s for three full clusters; ~17 min for the cold
+85 s warm, 8 s reconcile; delete ~1 s; verify 17 s; the README's two
+count anchors (image-cached, fresh state root, profile `full`) are 54 s
+at `--count 1` and 109 s at `--count 6`; ~17 min for the cold
 integration suite. Per-cluster idle budget: ~1 GiB RAM, 15–20 % of one
 CPU per node container, ~1.5 GB volume + ~4 MB layer, node image
 shared once per daemon. Totals for the default 2-cluster run: roughly
@@ -704,7 +705,9 @@ shared once per daemon. Totals for the default 2-cluster run: roughly
 plus ~1.5 GB per cluster in volumes; a small disk caps the practical
 cluster count well below the 64 limit. The hard count cap is 64
 (enforced by create); there is no concurrency limiter after the first
-cluster (a deliberate scope cut).
+cluster (a deliberate scope cut). Six full clusters fit the 7.65 GiB
+daemon (measured: ~0.9 GiB per idle node container, all six verified);
+beyond that the daemon's RAM, not the cap, is the bound.
 
 ## 6. Risks and mitigations
 
@@ -1592,7 +1595,7 @@ Decisions beyond the sources:
   dropping it is a follow-up decision, as is the CI promotion
   itself (consumer-owned).
 
-- [ ] **README rework: general value, CO-neutral defaults.** Queued behind
+- [x] **README rework: general value, CO-neutral defaults.** Queued behind
   the OpenShift deployment-mode item above (which sits behind
   release binaries — the install one-liner needs published
   artifacts). The README today is framed by StackRox/CO
@@ -1691,7 +1694,7 @@ Decisions beyond the sources:
     the Compliance Operator deploy and work on every cluster" sentence
     is fixed, and §12 records the name, rationale, and the upgrade
     note for clusters created under the old default.
-  - [ ] 2. **The README rework proper** (points 1–5 above): the
+  - [x] 2. **The README rework proper** (points 1–5 above): the
     general-value intro, StackRox/CO reframed as examples alongside
     Strimzi, the quickstart (statement → install one-liner at the
     v0.2.0 release URL → `create` → real `kubectl get nodes` and
@@ -1700,6 +1703,14 @@ Decisions beyond the sources:
     measured anchors (single-cluster and 6-cluster full-profile
     creates, measured fresh on the development machine) replacing the
     count×profile rows.
+
+  Delivered. Design record: §12 (one addition to the scoped code
+  change of point 6: the CLI root command's own description carried
+  the old StackRox/CO framing and was reframed with the intro —
+  flagged for review). The round ran ahead of the OpenShift
+  deployment-mode item it nominally queues behind (parallel
+  checkouts, user-directed); its actual dependency, release
+  binaries, had landed.
 
 ## 10. Strimzi operator starter — design record
 
@@ -3516,3 +3527,93 @@ FAILs naming the drifted scope, by design — the same
 namespace-switch behavior the scc-admission integration test covers.
 Consumers relying on the old default must set
 `watchedNamespaces: [openshift-compliance]` explicitly.
+
+### The quickstart's install line (increment 2)
+
+The install line is the kustomize/starship pattern — a POSIX-sh
+`install.sh` served from the repository root, piped to the shell —
+which a user request (2026-12-01) substituted for the round's earlier
+platform-substituting one-liner spec. The objective's "use the real
+release URL for v0.2.0 assets" reconciles with the pattern like this:
+the script resolves the newest **published** release by following
+GitHub's `releases/latest/download` redirect (no gh CLI, no API
+token) and downloads the binary and `SHA256SUMS` from that same base,
+so the newest published release **is** the URL the quickstart uses —
+v0.2.0 today, verified live (the redirect's `Location` names
+`releases/download/v0.2.0/…`, and a real run of the script installed
+the v0.2.0 darwin-arm64 binary, checksum-verified, Mach-O arm64,
+`--help` running). `--version <tag>` pins, so CI can hold an exact
+release. Automatic platform selection is preserved inside the script:
+`uname -s`/`uname -m` map Darwin/Linux and x86_64/arm64/aarch64 onto
+the four published artifacts, and an unknown platform is refused,
+never guessed. `KIND_OCP_INSTALL_BASE` is the script's single test
+hook (the documented override the contract tests use to serve a
+fixture release tree from localhost); the trust statement beside the
+line — the repository is the trust root for the binaries the script
+fetches anyway — is in the README by the spec's requirement.
+
+The contract tests live in `tools/release/install_test.go` (the
+release-surface package's precedent of executing the real script,
+like `attach_step_test.go` executes the real attach step): a fixture
+release tree served over localhost HTTP with a real `latest`
+redirect, two tags for pinning, PATH-shimmed `uname` for all four
+platform mappings plus the `aarch64` spelling, the real `curl`
+exercising the redirect, and assertions that the mapped artifact was
+requested through the latest shape, checksum-verified, installed
+executable into `--bin-dir` and into the `~/.local/bin` default, with
+the PATH hint printed exactly when the bin dir is off PATH. A
+corrupted artifact is refused with nothing installed — proven to
+bite by mutation (the comparison compiled out alone reproduces a
+false success). Unknown platforms and unknown arguments are refused
+naming the input with zero requests served. `sh -n` must parse the
+script and a byte-level ban refuses any `sudo` anywhere in it (the
+workflow-contract precedent: a stray match refuses, so a comment can
+only cause a spurious refusal).
+
+**Publish-sequencing caveat.** No push is authorized in this session,
+so `raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh` does
+not resolve until this branch lands on `main`; the line's URL shape
+is the same raw-content pattern every other repository file is
+served through, and the script's own download path is what was
+validated live against the published release. The v0.2.0 release
+itself is published (the draft state the round opened under is
+gone), so nothing else blocks the line.
+
+### The README moves (increment 2)
+
+- **Pins table.** Three proof/example rows dropped — the CO catalog,
+  the StackRox charts, and the Strimzi catalog. The roadmap text
+  names the first two (the Strimzi row postdates it and is the same
+  category, "example only"); all three move nowhere because the
+  example READMEs already carry them in full
+  (`examples/{stackrox,strimzi}/README.md` "Pins and determinism")
+  and the CO catalog's bump procedure stays in docs/maintenance.md.
+  The table now holds the product's own inputs only, with a pointer
+  sentence to the recipes' pins.
+- **Checkout vs released defaults.** The v0.2.0 tag names 2495882 and
+  predates `scc-probe`, so a released binary's defaults can lag the
+  checkout's. The README states this under the pins table (v0.2.0 and
+  earlier still default the scc-admission scope to
+  `openshift-compliance`; the neutral default ships with the next
+  release) and in the consumer-actions caveats (the `kind_ocp_version`
+  input pin, not the checkout, decides what runs). The action pins
+  themselves are untouched.
+- **Performance anchors.** The count×profile rows (2×minimal 58 s,
+  3×full 89 s) are replaced by two anchors measured fresh on the
+  development machine (image-cached, fresh state root, profile
+  `full`): `--count 1` 54 s (53.6 s measured) and `--count 6`
+  109 s (108.8 s measured, all six clusters verified with zero
+  FAIL/SKIP lines, ~0.9 GiB RAM per idle node container). The
+  6-cluster run fits the 7.65 GiB daemon — the risk the round
+  carried never materialized — and §5.2 records the capacity
+  observation. The cold/warm/re-run/delete/verify rows keep their
+  operations and measurements.
+- **Scope addition, flagged for review.** The CLI root command's own
+  long description carried the old framing ("…so StackRox
+  Central/Sensor and the Compliance Operator can be deployed and
+  work properly"), visible in every `--help` — including the released
+  binary's, which is where the observation came from. It was
+  reframed with the intro's general-value wording. No numbered point
+  asks for it, but point 2's "not the project's framing" has no
+  meaning if the binary argues otherwise; no test pinned the old
+  text.

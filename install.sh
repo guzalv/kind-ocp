@@ -1,0 +1,89 @@
+#!/bin/sh
+# kind-ocp installer: downloads the newest published release (or a
+# pinned --version) for this platform, verifies it against the
+# release's SHA256SUMS, and installs it to a bin directory. POSIX sh;
+# runs piped to sh or bash on macOS and Linux.
+#
+#   curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
+#
+# Flags, after "sh -s --" when the script is piped:
+#   --version <tag>   pin a release tag instead of the newest release
+#   --bin-dir <dir>   install directory (default ~/.local/bin, created
+#                     if missing)
+#
+# KIND_OCP_INSTALL_BASE overrides the releases base URL; it exists so
+# the contract tests can serve a fixture release tree from localhost.
+set -eu
+
+fail() {
+    echo "install.sh: $1" >&2
+    exit 1
+}
+
+os=$(uname -s)
+case "$os" in
+    Darwin) os=darwin ;;
+    Linux) os=linux ;;
+    *) fail "unsupported operating system \"$os\" (supported: Darwin, Linux)" ;;
+esac
+arch=$(uname -m)
+case "$arch" in
+    x86_64) arch=amd64 ;;
+    aarch64 | arm64) arch=arm64 ;;
+    *) fail "unsupported architecture \"$arch\" (supported: x86_64, aarch64, arm64)" ;;
+esac
+
+version=
+bin_dir=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version)
+            [ $# -ge 2 ] || fail "--version needs a value"
+            version=$2
+            shift 2
+            ;;
+        --bin-dir)
+            [ $# -ge 2 ] || fail "--bin-dir needs a value"
+            bin_dir=$2
+            shift 2
+            ;;
+        *) fail "unknown argument \"$1\" (supported: --version <tag>, --bin-dir <dir>)" ;;
+    esac
+done
+
+base=${KIND_OCP_INSTALL_BASE:-https://github.com/guzalv/kind-ocp/releases}
+if [ -n "$version" ]; then
+    base=$base/download/$version
+else
+    base=$base/latest/download
+fi
+
+name=kind-ocp-$os-$arch
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+echo "Downloading $base/$name"
+curl -fsSL -o "$tmp/$name" "$base/$name" || fail "downloading $name failed"
+curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || fail "downloading SHA256SUMS failed"
+
+expected=$(awk -v f="$name" '$2 == f {print $1}' "$tmp/SHA256SUMS")
+[ -n "$expected" ] || fail "SHA256SUMS carries no entry for $name"
+if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$tmp/$name" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$tmp/$name" | awk '{print $1}')
+else
+    fail "neither sha256sum nor shasum found - cannot verify the download"
+fi
+[ "$actual" = "$expected" ] || fail "checksum mismatch for $name (expected $expected, got $actual)"
+
+[ -n "$bin_dir" ] || bin_dir=${HOME:?HOME is not set}/.local/bin
+mkdir -p "$bin_dir" || fail "cannot create $bin_dir"
+mv -f "$tmp/$name" "$bin_dir/kind-ocp"
+chmod +x "$bin_dir/kind-ocp"
+
+echo "kind-ocp installed to $bin_dir/kind-ocp"
+case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *) printf '%s is not on your PATH; add it with: export PATH="%s:$PATH"\n' "$bin_dir" "$bin_dir" ;;
+esac

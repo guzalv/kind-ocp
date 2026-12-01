@@ -48,8 +48,9 @@ func newRootCmd(build clientBuilder) *cobra.Command {
 		Use:   "kind-ocp",
 		Short: "Create N OCP-like kind clusters.",
 		Long: `kind-ocp creates N (default 2) kind clusters and applies a configurable
-set of OpenShift layers to each, so StackRox Central/Sensor and the
-Compliance Operator can be deployed and work properly.
+set of OpenShift layers to each, so work that targets OpenShift — operators,
+charts and manifests, admission behavior — has a cheap, fast, disposable place
+to run against the OpenShift API surface.
 
 Configuration precedence, highest first: flags, KIND_OCP_ environment
 variables, the config file passed via --config, built-in defaults. Only the
