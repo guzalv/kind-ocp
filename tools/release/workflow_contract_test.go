@@ -379,7 +379,8 @@ func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 	}
 
 	// release: assembly-only, then one draft create. The attach
-	// step's script is executed as behavior by attach_step_test.go.
+	// step — its GH_TOKEN wiring included — is executed as behavior
+	// by attach_step_test.go, which owns its contract.
 	if release.RunsOn != "ubuntu-24.04" {
 		return fmt.Errorf("release job: must run on ubuntu-24.04, got %q", release.RunsOn)
 	}
@@ -397,19 +398,6 @@ func checkReleaseWorkflowContract(body []byte, ci ciFacts) error {
 	}
 	if !hasRun(release, "make release-checksums") {
 		return fmt.Errorf("release job: some step must run exactly make release-checksums — the job assembles and never builds (make release would build)")
-	}
-	var attach *stepShape
-	for i := range release.Steps {
-		if _, ok := release.Steps[i].Env["GH_TOKEN"]; ok {
-			attach = &release.Steps[i]
-			break
-		}
-	}
-	if attach == nil {
-		return fmt.Errorf("release job: the attach step must authenticate gh with GH_TOKEN (the ephemeral job token)")
-	}
-	if !reflect.DeepEqual(attach.Env, map[string]any{"GH_TOKEN": "${{ github.token }}"}) {
-		return fmt.Errorf("release job: the attach step must authenticate gh with exactly GH_TOKEN: the ephemeral job token, got %v", attach.Env)
 	}
 	return nil
 }

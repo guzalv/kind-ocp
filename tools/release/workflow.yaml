@@ -9,8 +9,12 @@
 # which its write-scoped token sees — and refuses an exact tag
 # match or a failed listing, and it is serialized per tag so a
 # re-run cannot race its listing past the first run's create. The
-# release procedure (validate the draft, then publish) is in
-# docs/maintenance.md. Darwin builds here because cgo needs the
+# tag must also still name the commit this run built when the draft
+# is created: the job resolves the tag on the remote — peeling
+# annotated tags — and refuses a tag that moved, because release
+# tags must not be moved. The release procedure (validate the
+# draft, then publish) is in docs/maintenance.md. Darwin builds
+# here because cgo needs the
 # macOS toolchain (the state tree's extended-ACL checks fail closed
 # in a CGO_ENABLED=0 darwin build); the amd64 smoke runs under
 # Rosetta, and the darwin smoke is --help only — hosted macOS
@@ -216,7 +220,53 @@ jobs:
             echo "a release for $tag already exists — refusing to touch it. If it is a leftover draft from a failed run, delete that draft on the repository's Releases page: open it, confirm it is the one marked Draft, then delete it — a tag can carry both a draft and a published release, and a delete by tag name can hit either. Then re-run; the release procedure is in docs/maintenance.md" >&2
             exit 1
           fi
+          # The tag must still name the commit this run built. Every
+          # job's checkout verified the tag peeled to the event
+          # commit ($GITHUB_SHA) when it fetched, but the tag can
+          # move afterwards — a force-pushed tag re-triggers this
+          # workflow — and --verify-tag only checks that the name
+          # exists. A draft built at one commit under a tag naming
+          # another ships binaries that match no source, so resolve
+          # the tag as the remote holds it NOW and refuse anything
+          # but the event commit. An annotated tag's ref names the
+          # tag object; the commit it marks is one lookup further.
+          # Release tags must not be moved.
+          rc=0
+          ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha')" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "resolving $tag on the remote failed — refusing to create anything; gh's error is above" >&2
+            exit 1
+          fi
+          ref_type="${ref%% *}"
+          ref_sha="${ref#* }"
+          case "$ref_type" in
+            commit)
+              tag_commit="$ref_sha"
+              ;;
+            tag)
+              rc=0
+              target="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ref_sha}" --jq '.object.type + " " + .object.sha')" || rc=$?
+              if [ "$rc" -ne 0 ]; then
+                echo "peeling the tag object of $tag failed — refusing to create anything; gh's error is above" >&2
+                exit 1
+              fi
+              target_type="${target%% *}"
+              if [ "$target_type" != "commit" ]; then
+                echo "$tag does not mark a commit (its tag object marks a ${target_type:-non-object}) — refusing to create anything" >&2
+                exit 1
+              fi
+              tag_commit="${target#* }"
+              ;;
+            *)
+              echo "$tag points at a ${ref_type:-non-object}, not a commit or a tag object — refusing to create anything" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+            echo "$tag has moved: it now names $tag_commit, but this run built $GITHUB_SHA. Release tags must not be moved — fix forward with a new tag; nothing was created" >&2
+            exit 1
+          fi
           gh release create "$tag" --draft --verify-tag --title "$tag" \
-            --notes "Cross-built release binaries for $tag, plus SHA256SUMS. Verify with sha256sum -c SHA256SUMS (shasum -a 256 -c SHA256SUMS on macOS)." \
+            --notes "Cross-built release binaries for $tag, built from commit $GITHUB_SHA, plus SHA256SUMS. Verify with sha256sum -c SHA256SUMS (shasum -a 256 -c SHA256SUMS on macOS)." \
             dist/kind-ocp-linux-amd64 dist/kind-ocp-linux-arm64 \
             dist/kind-ocp-darwin-amd64 dist/kind-ocp-darwin-arm64 dist/SHA256SUMS

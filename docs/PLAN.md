@@ -1489,7 +1489,25 @@ Decisions beyond the sources:
     than read as an empty list; the job is serialized per tag
     (concurrency group on the tag, `cancel-in-progress: false`) so a
     re-run cannot race its listing past the first run's create; and
-    `--verify-tag` refuses a tag missing on the remote. Two
+    `--verify-tag` refuses a tag missing on the remote. The tag must
+    also still name the commit the run built: the per-tag concurrency
+    serializes release jobs, not tag updates, and each job's checkout
+    verified the tag peeled to the event commit only when it fetched
+    — a tag force-pushed to another commit after the release job's
+    checkout would otherwise attach the old build's files to the new
+    commit's tag, and `--verify-tag` checks only that the name
+    exists. So before the create, the attach step resolves the tag as
+    the remote holds it then — `git/ref/tags/<tag>` names the ref's
+    object (a lightweight tag's commit, an annotated tag's tag
+    object), and an annotated tag is peeled one lookup further
+    through `git/tags/<sha>` to the commit it marks — refusing a
+    failed or missing lookup, a tag that resolves to no commit, and
+    any commit other than the event SHA; the create's notes record
+    the built commit, and the release procedure has the operator
+    confirm the tag still names it before publishing (closing the
+    instant between the attach step's resolution and its create).
+    Release tags must never be moved — fix forward with a new tag.
+    Two
     no-network Go tests hold the workflow to this contract:
     `workflow_contract_test.go` parses the real file at either known
     path (staged or operative; both existing fails the test — the
@@ -1504,9 +1522,14 @@ Decisions beyond the sources:
     published, draft, or both, including a tag containing a double
     quote — is refused with no write attempted, a listing failure
     is refused with its error shown, near-miss names and an empty
-    list are a missing release that becomes exactly one draft create
-    carrying `--draft`, `--verify-tag`, and the five files, and a
-    missing tag is refused.
+    list are a missing release, and the tag resolution holds: a
+    lightweight and an annotated tag both resolve to the built
+    commit and become exactly one draft create carrying `--draft`,
+    `--verify-tag`, the five files, and the built commit in its
+    notes, while a moved tag, a failed or missing lookup, a tag
+    pointing at a tree, an annotated tag marking no commit, and a
+    failed create are all refused with gh's error visible where gh
+    failed.
   - [x] 3. **Docs and design record.** A README "Release binaries"
     section: the five files a tag's release carries, the static-ELF
     linux / cgo darwin distinction, and the checksum-verify commands
@@ -3192,6 +3215,38 @@ draft and a published release and a tag-scoped delete can hit
 either; a published release is never deleted to re-run a build —
 fix forward with a new tag.
 
+**Tag fidelity: the tag must still name the built commit.** The
+per-tag concurrency serializes release jobs, not tag updates, and
+`gh release create --verify-tag` checks only that the tag name
+exists on the remote — a tag force-pushed to another commit after
+the release job's checkout would attach one commit's binaries to
+another commit's tag. Three layers close it. First, the checkouts
+themselves: the pinned actions/checkout fetches the tag ref and
+fails the job unless it peels to the event commit ("The ref ...
+does not point to the expected commit ... may have been updated
+after the workflow was triggered" — read from the action's source
+at the pinned SHA), so a move before any job's checkout never
+builds a draft, and the event commit, `GITHUB_SHA`, is what every
+job builds. Second, the attach step resolves the tag as the remote
+holds it immediately before the create — `gh api
+repos/{owner}/{repo}/git/ref/tags/<tag>` names the ref's object,
+and when that is a tag object (an annotated tag) one further
+`git/tags/<sha>` lookup names the commit it marks — and refuses a
+failed lookup, a missing tag, a tag that resolves to no commit,
+and any commit other than `GITHUB_SHA`. Third, the residual window
+— the instant between the attach step's resolution and its create
+— is closed by the operator: the draft's notes record the built
+commit, and the release procedure (MOVE.md step 4,
+docs/maintenance.md) has the operator confirm the remote tag still
+names it before publishing. The endpoint shapes were verified
+read-only against gh 2.102.1 (cli/cli's v2.60.0 is a lightweight
+tag naming its commit directly; git/git's v2.45.0 is annotated,
+its ref naming the tag object and the tag-object lookup resolving
+the commit `git ls-remote 'refs/tags/v2.45.0^{}'` prints), and the
+attach test proves both resolution paths and every refusal offline
+against the stub. Release tags must never be moved; fix forward
+with a new tag.
+
 **Verification division of labor.** The local gate proves the build
 contract and every artifact on this host: formats, embedded
 CGO_ENABLED settings, checksum manifest shape and verify, the
@@ -3209,9 +3264,13 @@ as behavior: an exact-tag match refused with no write attempted
 (the fixture holds the tag twice — a draft and a published release
 may share one — among near-miss names, and a tag containing a
 double quote is matched literally), a failed listing refused with
-its error shown, near-miss names and an empty list becoming exactly
-one draft create with `--draft`, `--verify-tag`, and the five
-files, and a missing tag refused. What no local test can prove is
+its error shown, near-miss names and an empty list becoming a
+missing release, the tag resolution holding through both the
+lightweight and the annotated path to exactly one draft create with
+`--draft`, `--verify-tag`, the five files, and the built commit in
+its notes, and a moved tag, a failed or missing lookup, a tag
+resolving to no commit, and a failed create all refused with gh's
+error visible where gh failed. What no local test can prove is
 the workflow's execution on hosted runners; that validation is the
 authorized session's step on the remote draft (MOVE.md steps 3–4),
 including the darwin state-walk cgo proof on a daemon-bearing macOS

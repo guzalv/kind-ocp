@@ -95,7 +95,12 @@ never publishes and never updates: before creating, the release job
 lists every release of the repository — drafts included, which its
 write-scoped token sees — and refuses an exact tag match or a failed
 listing, and it is serialized per tag so a re-run cannot race its
-listing past the first run's create.
+listing past the first run's create. The tag must also still name the
+commit the run built when the draft is created: the job resolves the
+tag on the remote — peeling an annotated tag to the commit it marks
+— and refuses unless it is the event commit the checkouts verified
+and built. Release tags must never be moved; fix forward with a new
+tag.
 
 Cutting a release:
 
@@ -105,14 +110,20 @@ Cutting a release:
 3. Watch the `release-binaries` run for the tag (Actions tab). A
    failure there leaves no release behind unless it happened after
    the create (see below).
-4. Validate the draft before publishing: download the five assets,
-   verify the manifest (`sha256sum -c SHA256SUMS` on linux,
-   `shasum -a 256 -c SHA256SUMS` on macOS), and smoke each artifact
-   on its platform — the smokes `tools/release/local-gate.sh` runs
-   are the reference; on a macOS machine with a Docker daemon, the
-   darwin state-walk smoke is the cgo proof (hosted macOS runners
+4. Validate the draft before publishing: download the five assets;
+   `chmod +x` the four binaries (browser downloads land without the
+   execute bit); verify the manifest (`sha256sum -c SHA256SUMS` on
+   linux, `shasum -a 256 -c SHA256SUMS` on macOS); and smoke each
+   artifact on its platform — the smokes `tools/release/local-gate.sh`
+   runs are the reference; on a macOS machine with a Docker daemon,
+   the darwin state-walk smoke is the cgo proof (hosted macOS runners
    ship no daemon, which is why the workflow's own darwin smoke is
-   `--help` only). The draft must carry exactly the five files.
+   `--help` only). Confirm the tag still names the build commit: the
+   draft's notes record the commit the run built, and `git ls-remote
+   origin "refs/tags/vX.Y.Z^{}"` must print it; if the tag names
+   another commit, delete the draft and fix forward with a new tag —
+   never move a release tag. The draft must carry exactly the five
+   files.
 5. Publish: `gh release edit vX.Y.Z --draft=false`, or the release
    page's publish button.
 

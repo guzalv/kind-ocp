@@ -36,11 +36,19 @@ Steps for the authorized session (the only one that may edit
    too. The release job is serialized per tag (a queued run for the
    same tag waits; a running one is never canceled), so a re-run
    cannot race its listing past the first run's create, and
-   `--verify-tag` refuses a tag missing on the remote.
+   `--verify-tag` refuses a tag missing on the remote. The tag must
+   also still name the commit the run built when the draft is
+   created: the job resolves the tag on the remote — an annotated
+   tag's ref names the tag object, so the commit it marks is one
+   lookup further — and refuses unless it is the event commit the
+   checkouts verified and built. Release tags must never be moved;
+   fix forward with a new tag.
 
 4. Validate the draft on the remote before publishing:
 
    - Download the five assets of the draft release.
+   - `chmod +x` the four downloaded binaries — browser downloads
+     land without the execute bit.
    - Verify the manifest: `sha256sum -c SHA256SUMS` on linux,
      `shasum -a 256 -c SHA256SUMS` on macOS.
    - Smoke each artifact on its platform — the same smokes
@@ -51,6 +59,12 @@ Steps for the authorized session (the only one that may edit
      darwin binaries also walk the state tree read-only (the cgo
      proof — hosted macOS runners ship no daemon, which is why the
      workflow's own darwin smoke is `--help` only).
+   - Confirm the tag still names the build commit: the draft's notes
+     record the commit the run built, and it must be what the tag on
+     the remote names — `git ls-remote origin "refs/tags/<tag>^{}"`
+     prints it, or the tag's page on the repository does. If the tag
+     names another commit, do not publish: delete the draft and fix
+     forward with a new tag. Never move a release tag.
    - Check the draft's release notes and the artifact list on the
      release page: exactly the five files, no more.
 
