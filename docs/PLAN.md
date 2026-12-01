@@ -3652,7 +3652,10 @@ Four review findings, all fixed in `install.sh`,
   the statement and the install/create flow". Retested live end to
   end: fresh HOME, umask 002, PATH without `~/.local/bin` — install,
   export, `list`, `create`, both kubectl commands, `verify`, `list`,
-  `delete` (see the session evidence).
+  `delete` (see the session evidence; the fresh HOME covered the
+  installer's own paths, while the documented buildx prerequisite
+  reached the run through the ambient Docker configuration — a later
+  verification round established that boundary).
 - **A directory at the target reported false success.** With
   `<bin-dir>/kind-ocp/` already a directory, `mv` moved the artifact
   inside it and `chmod` acted on the directory. The script now refuses
@@ -3684,3 +3687,60 @@ unused real-uname mode, its fallback values, and the plural
 extra-path API (a single `pathPrepend` serves the one PATH-hint
 case). The umask hook is one `sh -c 'umask N && exec sh "$@"'` wrapper
 that leaves the test process's umask untouched.
+
+### The second review round on install.sh (increment 2)
+
+Three findings, all fixed in `install.sh` and
+`tools/release/install_test.go`:
+
+- **The verified binary was published group-writable.** The round
+  above set the mode after the `mv`, so under umask 002 the artifact
+  sat at the public path with its umask-born 0664 for the interval
+  between the move and the chmod — a group member who could traverse
+  the path could modify the already-verified bytes. The `chmod 0755`
+  now acts on the verified artifact in the private temp directory,
+  before the move: `mv` preserves the source mode, so the binary
+  appears at the public path already 0755, and a chmod failure leaves
+  any existing binary in place (it happens before anything is
+  replaced). `TestInstallScriptUmaskSafety` verifies the mode at
+  publication, not only at script exit: an `mv` shim on PATH records
+  a mode-preserving copy (`cp -p`) of the artifact at the moment it
+  crosses into the bin directory, and under umask 002 that copy must
+  be 0755. Proven to bite: reverting to mv-then-chmod fails exactly
+  that assertion (recorded mode 0664) while the at-exit assertion
+  still passes — the final-mode check was structurally blind to the
+  interval. Verified live the same way: umask 002 plus an `mv`
+  wrapper against the published v0.2.0 release shows the artifact
+  crossing at 0755, byte-identical to the installed binary.
+- **The redirect probe followed a caller's redirects.** curl applies
+  `~/.curlrc` to every invocation, and a config file with `location`
+  made the probe follow the `releases/latest` redirect itself: the
+  final response was the manifest body, `%{redirect_url}` came back
+  empty, and the install failed (reproduced live by the review). The
+  probe now carries `--no-location`, which overrides the config file
+  (command-line options win); the asset downloads keep following
+  redirects as they always did. The new test
+  `TestInstallScriptLatestProbeIgnoresCurlrcRedirects` runs the real
+  script with a `location` `.curlrc` and requires a successful
+  install, and the test helper pins `CURL_HOME`/`XDG_CONFIG_HOME` to
+  the run's home so no ambient curl config can leak into any run. Proven to bite: removing
+  `--no-location` fails it with the empty-redirect refusal, the same
+  failure the review reproduced live against GitHub.
+- **The directory-target test checked a name `mv` never produces.**
+  `mv` preserves the artifact's platform basename, so a deleted guard
+  would nest `kind-ocp-<os>-<arch>` inside the directory while the
+  test looked only for a nested `kind-ocp` — a false pass. The test
+  now asserts the directory remains empty. Proven to bite: deleting
+  the guard fails it, and the mutant run nests
+  `kind-ocp-darwin-arm64`, the name the old check never looked for.
+
+The round also settled the evidence qualification the review asked
+for: a `create` from a truly fresh HOME cannot run, because
+`BuildImage` invokes `docker build --provenance=false`
+(`internal/provider/kind/kind.go`, pre-existing, unchanged by this
+branch) and Docker resolves the buildx CLI plugin through
+`$HOME/.docker/cli-plugins` — without it the legacy builder rejects
+the flag at the scc-admission layer. The README's prerequisite list
+already carries the plugin, so this is a boundary on what a fresh-HOME
+retest proves, not a defect; the earlier round's claim above is
+qualified accordingly.

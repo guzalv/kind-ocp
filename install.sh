@@ -58,8 +58,10 @@ else
     # Resolve the newest published release's tag once, through the same
     # releases/latest/download redirect GitHub serves for "latest", so
     # the binary and its SHA256SUMS come from one release even if a new
-    # release is published mid-install.
-    redirect=$(curl -fsS -o /dev/null -w '%{redirect_url}' "$base/latest/download/SHA256SUMS") ||
+    # release is published mid-install. --no-location overrides a
+    # caller's ~/.curlrc with `location`, which would follow the
+    # redirect itself and report an empty redirect_url.
+    redirect=$(curl --no-location -fsS -o /dev/null -w '%{redirect_url}' "$base/latest/download/SHA256SUMS") ||
         fail "resolving the newest release failed"
     case "$redirect" in
         "$base"/download/*/SHA256SUMS) base=${redirect%/SHA256SUMS} ;;
@@ -95,10 +97,12 @@ fi
 if [ -d "$bin_dir/kind-ocp" ]; then
     fail "$bin_dir/kind-ocp is a directory - remove it or choose another --bin-dir"
 fi
+# Exact mode while the artifact is still private: mv preserves the
+# source mode, so the binary never appears group-writable at the
+# public path (the download's umask-born mode would be 0664 under
+# umask 002), and a chmod failure leaves any existing binary in place.
+chmod 0755 "$tmp/$name" || fail "cannot set the mode of $name"
 mv -f "$tmp/$name" "$bin_dir/kind-ocp"
-# Exact mode: the download carries the caller's umask, and chmod +x
-# under umask 002 would leave a group-writable binary.
-chmod 0755 "$bin_dir/kind-ocp"
 
 echo "kind-ocp installed to $bin_dir/kind-ocp"
 case ":$PATH:" in

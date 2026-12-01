@@ -127,13 +127,15 @@ type installResult struct {
 
 // installRun is one run of the real install.sh: the platform uname
 // reports (a shim always shadows the real uname), the script's
-// arguments, one directory prepended to PATH (empty: none), and the
-// umask the run inherits (empty: the test process's own).
+// arguments, one directory prepended to PATH (empty: none), the umask
+// the run inherits (empty: the test process's own), and the contents
+// of the run's ~/.curlrc (empty: none).
 type installRun struct {
 	unameS, unameM string
 	args           []string
 	pathPrepend    string
 	umask          string
+	curlrc         string
 }
 
 func (r installRun) run(t *testing.T, base string) installResult {
@@ -147,6 +149,11 @@ func (r installRun) run(t *testing.T, base string) installResult {
 	if err := os.WriteFile(filepath.Join(shimDir, "uname"), []byte(shim), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if r.curlrc != "" {
+		if err := os.WriteFile(filepath.Join(home, ".curlrc"), []byte(r.curlrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	path := shimDir + string(os.PathListSeparator) + os.Getenv("PATH")
 	if r.pathPrepend != "" {
 		path = r.pathPrepend + string(os.PathListSeparator) + path
@@ -159,11 +166,15 @@ func (r installRun) run(t *testing.T, base string) installResult {
 	}
 	cmd := exec.Command("sh", args...)
 	// os/exec resolves duplicate environment keys last-wins, so these
-	// entries override any ambient value for the same key.
+	// entries override any ambient value for the same key. CURL_HOME
+	// and XDG_CONFIG_HOME pin curl's config-file candidates to the
+	// run's home, so an ambient .curlrc cannot leak into a run.
 	cmd.Env = append(cmd.Environ(),
 		"KIND_OCP_INSTALL_BASE="+base,
 		"HOME="+home,
 		"PATH="+path,
+		"CURL_HOME="+home,
+		"XDG_CONFIG_HOME="+home,
 	)
 	var out, errOut strings.Builder
 	cmd.Stdout = &out
@@ -354,13 +365,30 @@ func TestInstallScriptStaticContract(t *testing.T) {
 // group-writable: ~/.local is an ancestor of kind-ocp's default state
 // root, whose safety checks refuse group-writable ancestors, so an
 // installer creating it 0775 bricks the fresh-install path. The
-// installed binary must come out exactly 0755: mv preserves the
-// download's umask-born mode, so chmod +x would leave it 0775.
+// installed binary must be exactly 0755 at publication — the moment
+// it appears at the public path, not only at script exit — because
+// mv preserves the source mode and the download's umask-born mode
+// would be 0664; an mv shim on PATH records a mode-preserving copy
+// (cp -p) of what crosses, so the assertion sees the publication
+// mode even though the script keeps running.
 func TestInstallScriptUmaskSafety(t *testing.T) {
 	f := newFixtureRelease()
 	srv := httptest.NewServer(f.handler())
 	defer srv.Close()
-	res := installRun{unameS: "Linux", unameM: "x86_64", umask: "002"}.run(t, srv.URL+"/releases")
+	recordDir := t.TempDir()
+	shimDir := t.TempDir()
+	// mv -f SRC DST: record SRC's bytes and mode, then run the real mv.
+	// SRC is the first non-flag operand that is an existing file.
+	shim := "#!/bin/sh\n" +
+		"for f in \"$@\"; do\n" +
+		"case \"$f\" in -*) continue ;; esac\n" +
+		"if [ -f \"$f\" ]; then cp -p \"$f\" '" + filepath.Join(recordDir, "published") + "'; break; fi\n" +
+		"done\n" +
+		"exec /bin/mv \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "mv"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := installRun{unameS: "Linux", unameM: "x86_64", pathPrepend: shimDir, umask: "002"}.run(t, srv.URL+"/releases")
 	if res.err != nil {
 		t.Fatalf("install under umask 002 failed: %v\nstderr:\n%s", res.err, res.stderr)
 	}
@@ -386,6 +414,13 @@ func TestInstallScriptUmaskSafety(t *testing.T) {
 	}
 	if got := fi.Mode().Perm(); got != 0o755 {
 		t.Fatalf("the installed binary is %04o, want 0755", got)
+	}
+	published, err := os.Stat(filepath.Join(recordDir, "published"))
+	if err != nil {
+		t.Fatalf("the mv shim never saw the artifact move: %v", err)
+	}
+	if got := published.Mode().Perm(); got != 0o755 {
+		t.Fatalf("the artifact crossed into the public bin dir with mode %04o, want 0755 at publication", got)
 	}
 }
 
@@ -421,8 +456,9 @@ func TestInstallScriptLeavesExistingDirsAlone(t *testing.T) {
 // TestInstallScriptRefusesDirectoryTarget pins the install-step
 // refusal for a directory at the destination path: mv would move the
 // artifact inside it and chmod would act on the directory — a false
-// success. The run must refuse instead, with nothing written inside
-// the directory.
+// success. The run must refuse instead, with the directory left
+// empty; mv preserves the artifact's platform basename
+// (kind-ocp-<os>-<arch>), so emptiness is asserted, not any one name.
 func TestInstallScriptRefusesDirectoryTarget(t *testing.T) {
 	f := newFixtureRelease()
 	srv := httptest.NewServer(f.handler())
@@ -439,8 +475,12 @@ func TestInstallScriptRefusesDirectoryTarget(t *testing.T) {
 	if !strings.Contains(res.stderr, "is a directory") {
 		t.Fatalf("the refusal does not name the directory; stderr:\n%s", res.stderr)
 	}
-	if _, err := os.Stat(filepath.Join(target, "kind-ocp")); err == nil {
-		t.Fatal("the artifact was moved inside the directory target")
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		t.Fatalf("reading the directory target: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("the refusal left %d entries inside the directory target", len(entries))
 	}
 }
 
@@ -481,6 +521,28 @@ func TestInstallScriptResolvesLatestOnce(t *testing.T) {
 	}
 	if n := countRequests(f, "/releases/latest/"); n != 1 {
 		t.Fatalf("the installer hit the latest redirect %d times, want 1; requests: %v", n, f.requests)
+	}
+}
+
+// TestInstallScriptLatestProbeIgnoresCurlrcRedirects reproduces the
+// user environment the resolution probe must survive: a ~/.curlrc
+// with `location` (curl's config file, applied to every invocation).
+// The probe reads the tag out of %{redirect_url}; a curl that follows
+// the redirect itself lands on the manifest body and reports an empty
+// redirect_url, failing the install. The probe's --no-location
+// overrides the config file — command-line options win — so the
+// install succeeds.
+func TestInstallScriptLatestProbeIgnoresCurlrcRedirects(t *testing.T) {
+	f := newFixtureRelease()
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	binDir := t.TempDir()
+	res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}, curlrc: "location\n"}.run(t, srv.URL+"/releases")
+	if res.err != nil {
+		t.Fatalf("install failed with a location directive in ~/.curlrc: %v\nstderr:\n%s", res.err, res.stderr)
+	}
+	if fi, err := os.Stat(filepath.Join(binDir, "kind-ocp")); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("the binary was not installed 0755 (stat error: %v)", err)
 	}
 }
 
