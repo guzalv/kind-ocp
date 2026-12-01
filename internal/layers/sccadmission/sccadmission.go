@@ -1,8 +1,9 @@
 // Package sccadmission implements the scc-admission layer: a mutating
 // admission webhook that assigns a runAsUser to pods that set
-// runAsNonRoot without a UID — the OpenShift SCC behavior any such
-// workload depends on (it cannot run on plain kind, where the kubelet
-// has no UID to hand it).
+// runAsNonRoot without a UID — the OpenShift SCC behavior workloads
+// that rely on admission to supply the UID depend on (on plain kind
+// the kubelet rejects such a pod unless its image already declares a
+// numeric non-root user).
 //
 // failurePolicy is Ignore by design: a webhook outage admits pods
 // unmutated, and the kubelet then names the cause at the pod, instead

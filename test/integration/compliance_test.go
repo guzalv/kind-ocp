@@ -13,9 +13,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
-	kindprov "github.com/guzalv/kind-ocp/internal/provider/kind"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
-	"github.com/guzalv/kind-ocp/kindocp"
 )
 
 // TestComplianceOperatorFitness is the CO fitness proof, run per
@@ -34,7 +32,24 @@ func TestComplianceOperatorFitness(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
-	client, cfg := proofProfileClient(t, prefix, config.DefaultCount)
+
+	// The layer's default watched namespace is deliberately generic
+	// (the layer's own probe, no consumer), while the proof's scanner
+	// pods need the UID injection in the proof's own operator
+	// namespace — so this test's clusters set watchedNamespaces there
+	// explicitly, through the exported constant, never by relying on
+	// the layer's default.
+	var scc struct {
+		SCC yaml.Node `yaml:"scc-admission"`
+	}
+	if err := yaml.Unmarshal([]byte("scc-admission:\n  watchedNamespaces: ["+compliance.OperatorNamespace+"]\n"), &scc); err != nil {
+		t.Fatal(err)
+	}
+	client, cfg := testClientAt(t, prefix, filepath.Join(t.TempDir(), "state"), func(cfg *config.Config) {
+		cfg.Count = config.DefaultCount
+		cfg.Profile = config.DefaultProfile
+		cfg.Layers = map[string]yaml.Node{sccadmission.Name: scc.SCC}
+	}, nil)
 
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
@@ -88,38 +103,4 @@ func TestComplianceOperatorFitness(t *testing.T) {
 	if failed {
 		t.Fatal("the Compliance Operator fitness proof failed on at least one cluster")
 	}
-}
-
-// proofProfileClient is defaultProfileClient with the proof's own
-// scc-admission scope: the layer's default watched namespace is
-// deliberately generic (the layer's probe, no consumer), while the
-// proof's scanner pods need the UID injection in the proof's own
-// operator namespace — so the proof's clusters set watchedNamespaces
-// there explicitly, through the exported constant, never by relying
-// on the layer's default.
-func proofProfileClient(t *testing.T, prefix string, count int) (*kindocp.Client, *config.Config) {
-	t.Helper()
-	var sccSettings struct {
-		SCC yaml.Node `yaml:"scc-admission"`
-	}
-	if err := yaml.Unmarshal([]byte("scc-admission:\n  watchedNamespaces: ["+compliance.OperatorNamespace+"]\n"), &sccSettings); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := config.Resolve(config.Flags{}, config.Env{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Prefix = prefix
-	cfg.Count = count
-	cfg.StateRoot = filepath.Join(t.TempDir(), "state")
-	cfg.Layers = map[string]yaml.Node{sccadmission.Name: sccSettings.SCC}
-	prov, err := kindprov.New(testLogger())
-	if err != nil {
-		t.Fatalf("Docker required for integration tests: %v", err)
-	}
-	client, err := kindocp.New(kindocp.Options{Config: cfg, Provisioner: prov, Log: testLogger()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return client, cfg
 }
