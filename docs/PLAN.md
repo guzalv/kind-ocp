@@ -1376,7 +1376,7 @@ Decisions beyond the sources:
     example references, docs/maintenance.md bump procedures, and the
     roadmap checkbox once every increment above has landed.
 
-- [ ] **Release binaries.** Cross-built, checksummed release
+- [x] **Release binaries.** Cross-built, checksummed release
   artifacts so consumers need no Go toolchain:
   `kind-ocp-<os>-<arch>` for linux/amd64, linux/arm64, darwin/amd64,
   and darwin/arm64, plus a `SHA256SUMS` file, attached to the GitHub
@@ -1393,6 +1393,160 @@ Decisions beyond the sources:
   linux does not suffice for darwin (mac runners, or a cgo-capable
   cross toolchain). This item unblocks the curl install line in the
   README rework below.
+
+  Increment checklist (one gated increment per pass; this roadmap item
+  is checked off only when every increment below has landed). Design
+  record: §11.
+
+  - [x] 1. **Release build and the local smoke gate.** `make release`
+    builds `dist/kind-ocp-{linux,darwin}-{amd64,arm64}` plus
+    `dist/SHA256SUMS` — the five files a tag's GitHub release
+    attaches. The build entry points are phony and always build, so
+    no invocation is ever answered from a stale binary (a file target
+    keyed on the artifact output would leave one in place when the
+    source changes or the tree already holds artifacts; Go's build
+    cache makes an unconditional rebuild cheap). A runner that can
+    only build its own platform builds its pair through
+    `release-linux`/`release-darwin` (the darwin builds need the
+    macOS SDK), and `make release` runs both, then the checksums
+    through a sub-make so `make -j release` stays ordered. Linux
+    builds with `CGO_ENABLED=0` (the linux ACL path is pure Go; the
+    artifacts come out static ELF — no dynamic loader, so they run on
+    musl), darwin with `CGO_ENABLED=1` (the state tree's
+    extended-ACL checks fail closed without cgo; either darwin arch
+    builds on one darwin host through the universal SDK). `make
+    release-checksums` is assembly-only: it hashes exactly the four
+    artifact names (never a glob of whatever else dist/ holds), fails
+    on a missing artifact without invoking any build, refuses a
+    directory at the manifest path, and assembles the manifest under
+    a mktemp-unique temp name that is renamed into place only after
+    the hashing succeeds and removed on failure — so a failure never
+    trades a valid SHA256SUMS for a partial one and never touches an
+    unrelated file. The release workflow's assembly job regenerates
+    the manifest over downloaded artifacts through it. `DIST=<dir>`
+    relocates the output, quoted throughout so a path with spaces
+    works. `tools/release/local-gate.sh` builds through the make
+    targets with `DIST` pointed at its own scratch directory — never
+    the checkout's dist/, which the gate has no business clearing —
+    asserts each artifact's `file(1)` format and its embedded build
+    settings (`go version -m`: CGO_ENABLED=0 on the linux pair, 1 on
+    the darwin pair — a static ELF proves no dynamic loader, not the
+    build setting), checks `SHA256SUMS` is exactly four
+    `<64 hex>  <name>` lines and verifies it, and asserts the
+    checksum target's own failure contract (assembly-only
+    regeneration, unique temp name, directory and missing-artifact
+    refusals) against colliding scratch trees. Then it smokes every
+    artifact on its platform: `--help` must exit 0 with the usage
+    banner, the linux binaries in `alpine:3.20` containers of their
+    own architecture with no Docker socket mounted (the run must
+    refuse with "kind-ocp requires Docker"), the darwin binaries
+    natively (arm64 directly, amd64 under `arch -x86_64`) through a
+    read-only `kubeconfig` lookup against a gate-unique prefix and a
+    fresh state root, which must end in "no state record and no live
+    cluster" — the state walk passing the macOS extended-ACL checks
+    is the cgo proof. A negative control closes the loop: a
+    deliberately `CGO_ENABLED=0` darwin build must fail the same
+    smoke with the cgo refusal, so the positive smokes' silence is
+    evidence, not vacuity. No containers or state are left behind;
+    the daemon's other clusters (the default prefix) are never
+    referenced. No `version` command: the roadmap requires platform
+    identity and execution, which `file(1)`, `go version -m`, and
+    `--help` already prove without a new public command.
+  - [x] 2. **Staged release workflow and its contract tests.** The
+    tag-push workflow is staged at `tools/release/workflow.yaml`
+    (`.github/` is protected for workflow sessions; the pins-stale
+    precedent), complete and operative as-is: nothing in it names
+    its own location, so the authorized move is a pure `git mv` (the
+    runbook is `tools/release/MOVE.md`). It triggers on `push` of
+    `v*` tags only, and runs three jobs: `build-linux`, a matrix over
+    the two linux architectures with each leg on its own
+    architecture's runner (native arm64 hardware, not QEMU
+    emulation); `build-darwin`, on one macOS runner (cgo needs the
+    macOS toolchain; the universal SDK builds both darwin arches on
+    one host; the amd64 smoke runs under Rosetta with a preflight
+    naming the missing prerequisite, and the darwin smoke is
+    `--help` only — hosted macOS runners ship no Docker daemon, so
+    the state-walk cgo proof stays with the local gate); and
+    `release`, the only job granted `contents: write` over the
+    workflow-level `contents: read`. Both build jobs build through
+    the same make targets the local gate runs and assert the
+    artifacts' embedded CGO_ENABLED through `go version -m`. The
+    release job downloads the four artifacts flat, regenerates
+    `SHA256SUMS` through `make release-checksums` (assembly-only: a
+    missing artifact fails the job; no build ever runs there),
+    verifies the manifest with the consumer command, and creates the
+    tag's DRAFT release with the five files in one
+    `gh release create --draft --verify-tag` call through the
+    preinstalled gh CLI, authenticated with the ephemeral job token.
+    It never publishes and never updates: before creating, the
+    release job lists every release of the repository through
+    `gh api --paginate` — the REST list serves drafts to the push
+    access its write-scoped token holds; the by-tag endpoint
+    `gh release view` resolves through serves published releases
+    only — and refuses an exact tag match, because a rerun that
+    replaced assets would bypass the validation between draft and
+    publish; a failed listing is refused with its error shown rather
+    than read as an empty list; the job is serialized per tag
+    (concurrency group on the tag, `cancel-in-progress: false`) so a
+    re-run cannot race its listing past the first run's create; and
+    `--verify-tag` refuses a tag missing on the remote. The tag must
+    also still name the commit the run built: the per-tag concurrency
+    serializes release jobs, not tag updates, and each job's checkout
+    verified the tag peeled to the event commit only when it fetched
+    — a tag force-pushed to another commit after the release job's
+    checkout would otherwise attach the old build's files to the new
+    commit's tag, and `--verify-tag` checks only that the name
+    exists. So before the create, the attach step resolves the tag as
+    the remote holds it then, through one authenticated `git
+    ls-remote` for the tag's exact ref pair — the peeled `^{}`
+    ref is the commit an annotated tag marks, and a lightweight
+    tag's own ref is its commit — refusing a failed or missing
+    lookup, a lookup that matched no exact ref, and any resolved
+    sha other than the event SHA (a tag naming a tree or a blob
+    cannot pass it: such a sha is not a commit's); the create's
+    notes record the built commit, and the release procedure has
+    the operator confirm the tag still names it before publishing
+    (closing the instant between the attach step's resolution and
+    its create). Release tags must never be moved — fix forward
+    with a new tag.
+    Two
+    no-network Go tests hold the workflow to this contract:
+    `workflow_contract_test.go` parses the real file at either known
+    path (staged or operative; both existing fails the test — the
+    move must not leave a copy) and checks the trigger, the build
+    matrix and make targets, the release job's dependencies,
+    per-tag serialization and permission scope, and the SHA-pinned
+    actions (`actions/checkout` and `actions/setup-go` identical to
+    ci.yaml's pins, compared from the parsed references), with a
+    focused mutation table over the real file proving each check
+    bites; `attach_step_test.go` executes the attach step's actual
+    script against a stub gh and a stub git, proving an exact-tag
+    match — published, draft, or both, including a tag containing
+    a double quote — is refused with no write attempted, a listing
+    failure is refused with its error shown, near-miss names and
+    an empty list are a missing release, and the tag resolution
+    holds: a lightweight and an annotated tag both resolve to the
+    built commit and become exactly one draft create carrying
+    `--draft`, `--verify-tag`, the five files, and the built
+    commit in its notes, while a moved tag — lightweight or
+    annotated through its peel — a failed or missing lookup, a
+    lookup that matched no exact ref, a tag resolved by anything
+    but its own name (a tag containing "#", which a REST path
+    would turn into its prefix tag's lookup), and a failed create
+    are all refused with the failing tool's error visible.
+  - [x] 3. **Docs and design record.** A README "Release binaries"
+    section: the five files a tag's release carries, the static-ELF
+    linux / cgo darwin distinction, and the checksum-verify commands
+    on both platforms (the same commands the draft's release notes
+    carry, plus `--ignore-missing` for a directory holding only some
+    of the five files). The release procedure in docs/maintenance.md
+    ("Release binaries"): tag → workflow → validate the draft →
+    publish, with the failed-run discipline — a leftover draft is
+    deleted before a re-run, and a published release is never
+    deleted to re-run a build (fix forward with a new tag). The
+    design record in §11, including the darwin-cgo decision and its
+    evidence. With all three increments landed, the roadmap item is
+    checked off.
 
 - [ ] **OpenShift deployment-mode enablement.** Queued behind the
   release-binaries item above. Today the substrate's OpenShift-ness
@@ -3057,3 +3211,207 @@ every claim was read from the named source, not assumed.
   (the bundle, CSV version, Kafka version/image, and catalog server
   image move together; the binding gate makes a bump
   delete-and-recreate by design).
+
+## 11. Release binaries — design record
+
+Delivered by the three increments of the §7 roadmap item. The
+product surfaces: the make release targets and the local gate
+(tools/release/local-gate.sh), the staged workflow
+(tools/release/workflow.yaml, moved into .github/workflows/ by the
+authorized session per tools/release/MOVE.md), the README "Release
+binaries" section, and the release procedure in docs/maintenance.md.
+This record holds the decisions and their evidence.
+
+**What ships.** Five files per `v*` tag: `kind-ocp-linux-amd64`,
+`kind-ocp-linux-arm64`, `kind-ocp-darwin-amd64`,
+`kind-ocp-darwin-arm64`, and `SHA256SUMS` — four `<64 hex>  <name>`
+lines, one per artifact. `make release-checksums` is assembly-only:
+it hashes exactly those four names (never a glob of whatever else
+dist/ holds), invokes no build, refuses a missing artifact and a
+directory at the manifest path, and assembles under a mktemp-unique
+temp name renamed into place only after the hashing succeeds — a
+failure never trades a valid manifest for a partial one. The
+workflow's release job regenerates the manifest over downloaded
+artifacts through the same target, so a missing upload fails the job
+before any release is created.
+
+**The darwin-cgo decision.** Linux builds with CGO_ENABLED=0: the
+linux ACL path is pure Go, and the artifacts come out static ELF —
+no dynamic loader, so they run on musl (proven by the gate's
+alpine:3.20 container smoke). Darwin builds keep CGO_ENABLED=1.
+The reason is `internal/fscheck`: the macOS extended-ACL checks
+exist only in a cgo build, and the build tags split three ways —
+`acl_darwin.go` (cgo), `acl_darwin_nocgo.go` (`darwin && !cgo`),
+`acl_other.go`. The nocgo file was read before being relied on, not
+assumed: it is a fail-closed stub whose `checkManagedACL` and
+`checkAncestorACL` both return "the macOS ACL privacy checks require
+a cgo build" for every path — silently skipping the checks would
+reopen exactly the hole they close, so a CGO_ENABLED=0 darwin
+binary refuses the state walk outright. The gate proves the
+discriminator in both directions: its negative control builds a
+deliberately CGO_ENABLED=0 darwin/arm64 binary and requires the same
+smoke to fail with exactly that cgo refusal, and its positive
+darwin smokes (the darwin pair walking a fresh state root through
+the macOS extended-ACL checks, ending "no state record and no live
+cluster") must not print it. Consequence: darwin cannot be
+cross-built from linux. The workflow's darwin job runs on macOS,
+where the universal SDK builds both darwin arches on one host (the
+amd64 artifact verified through Rosetta's `arch -x86_64`); the
+local gate does the same on this machine.
+
+**Staging and the authorized move.** `.github/` is protected for
+workflow sessions, so the workflow is staged under tools/release/
+(the pins-stale precedent). Nothing in the file names its own
+location — the contract test refuses the string "tools/release" in
+it — so the move is a pure `git mv` to
+`.github/workflows/release-binaries.yaml`; the contract test
+resolves the file at either path and fails if both exist (the move
+must not leave a copy behind). The authorized session's steps, in
+order: the git mv, `make test lint`, commit and push to the default
+branch, then the tag push; MOVE.md is the runbook.
+
+**Draft-only, one create, no mutation.** The release job refuses
+any release already present for the tag — draft or published —
+before creating, then creates the draft with all five files in one
+`gh release create --draft --verify-tag` call. Two earlier designs
+were rejected in review. The first updated the existing draft with
+`gh release upload --clobber`: `--clobber` deletes old assets before
+uploading, the existence check did not distinguish a draft from a
+published release, and a rerun would have replaced published assets —
+bypassing the human validation between draft and publish. The second
+guarded the create with `gh release view`, discriminating a missing
+release from a lookup failure by gh's stderr. That guard is unsound
+twice over: the by-tag endpoint `gh release view` resolves through
+serves published releases only (GitHub's REST docs for "Get a
+release by tag name"), and in hosted gh a failed REST lookup plus a
+negative draft lookup can still print exactly "release not found"
+(cli/cli#15101) — the script would then create over an existing
+release. Its claimed API backstop is also false: GitHub permits
+duplicate drafts, including for a tag that already has a published
+release (cli/cli#6493), so a second create does not fail
+`already_exists`. The delivered lookup asks the one endpoint that
+answers the question: `gh api --paginate` over
+`repos/{owner}/{repo}/releases`, which lists drafts to the push
+access the job's write-scoped token holds (GitHub's REST docs for
+"List releases"), printing every `tag_name` — one raw name per line,
+with complete pagination and exit 1 on HTTP error, each verified
+read-only against gh 2.102.1 (213 of a public test repo's 213
+releases listed; a missing resource fails with the error on stderr).
+The script matches the tag exactly (`grep -Fx`, whole line, fixed
+string) and refuses on the match — a near-miss name, a longer name
+ending in the tag, or an empty list is a missing release — while a
+failed listing refuses too, never read as an empty list. The
+match's grep carries no `-q`, and that is load-bearing: `-q` exits
+at the first match, a listing larger than the pipe buffer (from
+roughly 5,000 releases on) then SIGPIPEs the printf feeding it,
+and `set -o pipefail` reads that 141 as no-match — the refusal
+would invert into a duplicate draft (found by adversarial probing
+of the shipped script in review). Without `-q` grep drains the
+pipe, so the pipeline's status is grep's own; the attach test
+pins the regression with a listing past the buffer and the tag
+first;
+`--verify-tag` refuses a tag missing on the remote. The remaining
+race — two runs for one tag, the second run's listing landing before
+the first run's create — is closed by serialization, not detection:
+the release job holds a concurrency group keyed on the tag with
+`cancel-in-progress: false`, so the queued run waits and then
+refuses on the first run's draft; a running upload is never
+canceled. The failed-run discipline is documented, not automated: a
+run that fails after the create leaves a draft; the next run refuses
+it; the operator deletes that draft on the repository's Releases
+page after opening it and confirming it is the one marked Draft —
+never by tag name from the CLI, because a tag can carry both a
+draft and a published release and a tag-scoped delete can hit
+either; a published release is never deleted to re-run a build —
+fix forward with a new tag.
+
+**Tag fidelity: the tag must still name the built commit.** The
+per-tag concurrency serializes release jobs, not tag updates, and
+`gh release create --verify-tag` checks only that the tag name
+exists on the remote — a tag force-pushed to another commit after
+the release job's checkout would attach one commit's binaries to
+another commit's tag. Three layers close it. First, the checkouts
+themselves: the pinned actions/checkout fetches the tag ref and
+fails the job unless it peels to the event commit ("The ref ...
+does not point to the expected commit ... may have been updated
+after the workflow was triggered" — read from the action's source
+at the pinned SHA), so a move before any job's checkout never
+builds a draft, and the event commit, `GITHUB_SHA`, is what every
+job builds. Second, the attach step resolves the tag as the remote
+holds it immediately before the create — one authenticated `git
+ls-remote --exit-code origin "refs/tags/<tag>" "refs/tags/<tag>^{}"`
+— taking the peeled ref's sha when the remote reports one, else the
+direct ref's, and refusing a failed lookup (any non-zero exit, the
+missing tag's exit 2 included), a lookup that matched no exact ref,
+and any sha other than `GITHUB_SHA`. The resolution goes through git
+ref patterns rather than gh's REST API because a REST path
+interpolates the raw tag name, and "#", quotes, and percent signs
+are all legal in a tag name — found in review and verified live,
+read-only: `gh api .../git/ref/tags/v2.60.0#not-a-real-tag` against
+cli/cli returns the PREFIX tag v2.60.0's ref (a matching prefix tag
+could satisfy the commit guard while the release tag points
+elsewhere), while `git ls-remote` with the same name matches
+nothing and exits 2, and a "%" could inject an encoding the server
+decodes differently. A ref pattern matches the name literally — ref
+names cannot contain the pattern characters — and one round trip
+replaces the earlier two (ref lookup plus tag-object peel), peeling
+server-side and recursively: a nested annotated tag marking the
+built commit now resolves to it where the earlier type-walk refused
+the shape, and a tag naming a tree or a blob is refused by the
+comparison itself, its sha not being a commit's. Patterns also
+tail-match longer ref names (verified: the pattern refs/tags/v1.0.0
+also matches a ref named refs/tags/refs/tags/v1.0.0), so the
+selection is on the exact ref. The one request authenticates with
+the job token through git's environment config — the same
+Authorization extraheader checkout uses, scoped to github.com, in
+no config file and no process arguments — because anonymous git
+from a hosted runner is rate-limited. Third, the residual window
+— the instant between the attach step's resolution and its create
+— is closed by the operator: the draft's notes record the built
+commit, and the release procedure (MOVE.md step 4,
+docs/maintenance.md) has the operator confirm the remote tag still
+names it before publishing, querying both of the tag's refs and
+preferring the peeled line when one appears (the repository's own
+tags are lightweight — confirmed against v0.1.2 — for which a
+peeled-only query prints nothing). The ref shapes were verified
+read-only (cli/cli's v2.60.0 is a lightweight tag naming its
+commit directly; git/git's v2.45.0 is annotated, its direct ref
+naming the tag object and its peeled ref the commit), and the
+attach test proves both resolution paths and every refusal offline
+against the stub. Release tags must never be moved; fix forward
+with a new tag.
+
+**Verification division of labor.** The local gate proves the build
+contract and every artifact on this host: formats, embedded
+CGO_ENABLED settings, checksum manifest shape and verify, the
+checksum target's failure contract, all four platform smokes, the
+darwin state-walk cgo proof, and its negative control. The two Go
+tests in tools/release/ prove the staged file: the contract test
+holds its structure (trigger, matrix, dependencies, per-tag
+serialization, permission scope, pins,
+no-publish/no-secret/location-independence) with a focused mutation
+table over the real file — parsed assertions only, plus byte-level
+bans that fail closed, since substring requirements on script text
+can be satisfied by comments — and the attach-step test executes the
+real attach script against a stub gh and a stub git, proving the
+draft discipline as behavior: an exact-tag match refused with no
+write attempted (the fixture holds the tag twice — a draft and a
+published release may share one — among near-miss names, and a tag
+containing a double quote is matched literally; a further fixture
+lists the tag first in a listing larger than the pipe buffer,
+pinning the match-grep's no-`-q` drain), a failed listing refused
+with its error shown, near-miss names and an empty list becoming a
+missing release, the tag resolution holding through both the
+lightweight and the annotated path to exactly one draft create with
+`--draft`, `--verify-tag`, the five files, and the built commit in
+its notes — the resolution asked for by the tag's full name,
+"#"-carrying names included, never a prefix — and a moved tag, a
+failed or missing lookup, a lookup that matched no exact ref (even
+one whose only line carries the built commit's sha), and a failed
+create all refused with the failing tool's error visible. What no
+local test can prove is
+the workflow's execution on hosted runners; that validation is the
+authorized session's step on the remote draft (MOVE.md steps 3–4),
+including the darwin state-walk cgo proof on a daemon-bearing macOS
+machine — hosted macOS runners ship no Docker daemon, which is why
+the workflow's own darwin smoke is `--help` only.

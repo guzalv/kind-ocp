@@ -1,0 +1,282 @@
+# Release binaries (PLAN.md §7): on a v* tag push, build the four
+# kind-ocp artifacts, smoke each on its platform, and attach the five
+# release files (the four binaries plus SHA256SUMS) to a NEW draft
+# release of the tag — one gh release create --draft --verify-tag
+# call, no upload, no update. A rerun that replaced assets on an
+# existing release would bypass the validation between draft and
+# publish, so any release already present is refused: the release
+# job lists every release of the repository — drafts included,
+# which its write-scoped token sees — and refuses an exact tag
+# match or a failed listing, and it is serialized per tag so a
+# re-run cannot race its listing past the first run's create. The
+# tag must also still name the commit this run built when the draft
+# is created: the job resolves the tag on the remote — peeling
+# annotated tags — and refuses a tag that moved, because release
+# tags must not be moved. The release procedure (validate the
+# draft, then publish) is in docs/maintenance.md. Darwin builds
+# here because cgo needs the
+# macOS toolchain (the state tree's extended-ACL checks fail closed
+# in a CGO_ENABLED=0 darwin build); the amd64 smoke runs under
+# Rosetta, and the darwin smoke is --help only — hosted macOS
+# runners ship no Docker daemon, so the state-walk cgo proof stays
+# with the local release gate. Actions are SHA-pinned (checkout
+# and setup-go identical to ci.yaml's pins), the workflow grants
+# contents: read with only the release job holding contents: write,
+# no secret is referenced (gh authenticates with the ephemeral job
+# token), and nothing here names this file's location — the
+# authorized move into .github/workflows/ is a pure git mv.
+name: release-binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: build and smoke linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # The same target the local gate runs; it builds both linux
+      # artifacts, static ELF with CGO_ENABLED=0.
+      - name: Build the linux artifact pair
+        run: make release-linux
+      - name: Assert the linux artifacts' build settings
+        run: |
+          set -euo pipefail
+          want=0
+          for arch in amd64 arm64; do
+            got="$(go version -m "dist/kind-ocp-linux-$arch" \
+              | awk '$1 == "build" && $2 ~ /^CGO_ENABLED=/ { sub(/^CGO_ENABLED=/, "", $2); print $2 }')"
+            [ "$got" = "$want" ] || { echo "kind-ocp-linux-$arch: go version -m records CGO_ENABLED=${got:-<nothing>}; want $want" >&2; exit 1; }
+          done
+      - name: Smoke the linux/${{ matrix.arch }} artifact
+        run: |
+          set -euo pipefail
+          artifact="kind-ocp-linux-${{ matrix.arch }}"
+          out="$(dist/"$artifact" --help)"
+          case "$out" in
+            *Usage:*) ;;
+            *) echo "$artifact: --help printed no usage banner; got: $out" >&2; exit 1 ;;
+          esac
+          # No Docker socket is mounted into the container, so the
+          # probe must refuse with the Docker requirement: the binary
+          # ran far enough to look for Docker, on musl.
+          rc=0
+          out="$(docker run --rm --platform "linux/${{ matrix.arch }}" -v "$PWD/dist":/dist:ro alpine:3.20 "/dist/$artifact" kubeconfig release-smoke-1 --config '' --prefix release-smoke --state-root /tmp/kind-ocp-release-smoke 2>&1)" || rc=$?
+          [ "$rc" -ne 0 ] || { echo "$artifact: the container probe unexpectedly succeeded — without a Docker socket it must refuse" >&2; exit 1; }
+          case "$out" in
+            *"kind-ocp requires Docker"*) ;;
+            *) echo "$artifact: the container probe must refuse with the Docker requirement; got: $out" >&2; exit 1 ;;
+          esac
+      - name: Upload the linux/${{ matrix.arch }} artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kind-ocp-linux-${{ matrix.arch }}
+          path: dist/kind-ocp-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  build-darwin:
+    name: build and smoke darwin
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # The same target the local gate runs: cgo ON — the state tree's
+      # macOS extended-ACL checks fail closed in a CGO_ENABLED=0
+      # darwin build — and the universal SDK builds both darwin arches
+      # on this one host.
+      - name: Build the darwin artifact pair
+        run: make release-darwin
+      - name: Assert the darwin artifacts' build settings
+        run: |
+          set -euo pipefail
+          want=1
+          for arch in amd64 arm64; do
+            got="$(go version -m "dist/kind-ocp-darwin-$arch" \
+              | awk '$1 == "build" && $2 ~ /^CGO_ENABLED=/ { sub(/^CGO_ENABLED=/, "", $2); print $2 }')"
+            [ "$got" = "$want" ] || { echo "kind-ocp-darwin-$arch: go version -m records CGO_ENABLED=${got:-<nothing>}; want $want" >&2; exit 1; }
+          done
+      # Hosted macOS runners ship no Docker daemon, so the smoke is
+      # --help only: arm64 directly, amd64 under Rosetta (preflighted
+      # so the failure names the missing prerequisite). The
+      # state-walk cgo proof and its negative control stay with the
+      # local gate, which runs where a daemon exists.
+      - name: Smoke the darwin artifacts
+        run: |
+          set -euo pipefail
+          arch -x86_64 /usr/bin/true 2>/dev/null \
+            || { echo "arch -x86_64 does not run — the darwin/amd64 smoke needs Rosetta" >&2; exit 1; }
+          out="$(dist/kind-ocp-darwin-arm64 --help)"
+          case "$out" in
+            *Usage:*) ;;
+            *) echo "kind-ocp-darwin-arm64: --help printed no usage banner; got: $out" >&2; exit 1 ;;
+          esac
+          out="$(arch -x86_64 dist/kind-ocp-darwin-amd64 --help)"
+          case "$out" in
+            *Usage:*) ;;
+            *) echo "kind-ocp-darwin-amd64: --help printed no usage banner; got: $out" >&2; exit 1 ;;
+          esac
+      - name: Upload the darwin artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kind-ocp-darwin
+          path: |
+            dist/kind-ocp-darwin-amd64
+            dist/kind-ocp-darwin-arm64
+          if-no-files-found: error
+
+  release:
+    name: assemble and draft the release
+    needs: [build-linux, build-darwin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # One release job per tag at a time. GitHub allows two drafts
+    # for one tag, so a second run for the same tag (a force-pushed
+    # tag re-triggers the workflow) must not race its listing
+    # between this run's check and its create: a queued run waits,
+    # and a running upload is never canceled.
+    concurrency:
+      group: release-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+      - name: Download the built artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kind-ocp-*
+          path: dist
+          merge-multiple: true
+      # Assembly-only: it hashes exactly the four artifact names, so a
+      # missing artifact fails the job, and it invokes no build.
+      - name: Assemble the checksum manifest
+        run: make release-checksums
+      - name: Verify the manifest
+        run: |
+          set -euo pipefail
+          cd dist && sha256sum -c SHA256SUMS
+      - name: Create the tag's draft release with the five files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          # One create, never an update: replacing assets on an
+          # existing release — draft or published — would bypass the
+          # human validation between draft and publish. Absence is
+          # proven by a successful listing of every release of the
+          # repository, matched against the tag exactly. The REST
+          # list serves drafts to the push access this job's
+          # write-scoped token holds — unlike the by-tag endpoint
+          # gh release view uses, which serves published releases
+          # only — and a failed listing refuses too: it is never
+          # read as an empty list. --verify-tag refuses a tag that
+          # is not on the remote.
+          rc=0
+          tag_names="$(gh api --paginate --jq '.[].tag_name' "repos/${GITHUB_REPOSITORY}/releases")" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "listing the repository's releases failed — refusing to create anything; gh's error is above" >&2
+            exit 1
+          fi
+          # grep drains the whole listing on purpose — no -q: -q
+          # exits at the first match, a listing larger than the pipe
+          # buffer then SIGPIPEs printf, and pipefail would read the
+          # match as a miss.
+          if printf '%s\n' "$tag_names" | grep -Fx -- "$tag" >/dev/null; then
+            echo "a release for $tag already exists — refusing to touch it. If it is a leftover draft from a failed run, delete that draft on the repository's Releases page: open it, confirm it is the one marked Draft, then delete it — a tag can carry both a draft and a published release, and a delete by tag name can hit either. Then re-run; the release procedure is in docs/maintenance.md" >&2
+            exit 1
+          fi
+          # The tag must still name the commit this run built. Every
+          # job's checkout verified the tag peeled to the event
+          # commit ($GITHUB_SHA) when it fetched, but the tag can
+          # move afterwards — a force-pushed tag re-triggers this
+          # workflow — and --verify-tag only checks that the name
+          # exists. A draft built at one commit under a tag naming
+          # another ships binaries that match no source, so resolve
+          # the tag as the remote holds it NOW and refuse anything
+          # but the event commit. The resolution asks git ls-remote
+          # for the tag's exact refs — never a REST path with the
+          # tag interpolated into it: a tag name may carry "#",
+          # quotes, or percent signs (check-ref-format allows all
+          # three), and a URL would read "#" as a fragment or "%"
+          # as an encoding, resolving the tag's prefix instead,
+          # while a ref pattern matches the name literally (ref
+          # names cannot contain the pattern characters). The
+          # peeled ref (^{}) is the commit an annotated tag marks —
+          # the remote peels recursively — and a lightweight tag
+          # has no peeled ref: its own ref names the commit. The
+          # one request carries the job token through git's
+          # environment config — the same Authorization extraheader
+          # checkout uses, scoped to github.com, in no config file
+          # and no process arguments — because anonymous git from a
+          # runner is rate-limited. Release tags must not be moved.
+          rc=0
+          lsout="$(GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" \
+            git ls-remote --exit-code origin "refs/tags/$tag" "refs/tags/$tag^{}")" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "resolving $tag on the remote failed (git ls-remote exit $rc) — refusing to create anything" >&2
+            exit 1
+          fi
+          # A ref pattern also tail-matches longer ref names, so
+          # only the exact ref names can be selected, and the peeled
+          # ref wins when the remote reports one. awk drains the
+          # whole answer and prints only at the end — an early exit
+          # is the same SIGPIPE-under-pipefail trap the listing
+          # guard's comment records above.
+          tag_commit="$(printf '%s\n' "$lsout" | awk -v peeled="refs/tags/$tag^{}" -v direct="refs/tags/$tag" '
+            $2 == peeled { commit = $1 }
+            $2 == direct { fallback = $1 }
+            END { print (commit != "" ? commit : fallback) }
+          ')"
+          if [ -z "$tag_commit" ]; then
+            echo "resolving $tag on the remote failed — no exact refs/tags/$tag came back; refusing to create anything" >&2
+            exit 1
+          fi
+          if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+            echo "$tag does not name the commit this run built: it resolves to $tag_commit, but this run built $GITHUB_SHA. Release tags must not be moved — fix forward with a new tag; nothing was created" >&2
+            exit 1
+          fi
+          gh release create "$tag" --draft --verify-tag --title "$tag" \
+            --notes "Cross-built release binaries for $tag, built from commit $GITHUB_SHA, plus SHA256SUMS. Verify with sha256sum -c SHA256SUMS (shasum -a 256 -c SHA256SUMS on macOS)." \
+            dist/kind-ocp-linux-amd64 dist/kind-ocp-linux-arm64 \
+            dist/kind-ocp-darwin-amd64 dist/kind-ocp-darwin-arm64 dist/SHA256SUMS

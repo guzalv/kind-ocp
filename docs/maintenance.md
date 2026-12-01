@@ -1,7 +1,8 @@
 # kind-ocp — maintenance and CI
 
-How to bump the pinned external inputs, and the CI that guards them.
-The pin table itself lives in the root README ("Defaults and pins").
+How to bump the pinned external inputs, cut a release, and the CI
+that guards them. The pin table itself lives in the root README
+("Defaults and pins").
 
 ## Bump and maintenance policy
 
@@ -77,6 +78,71 @@ The pin table itself lives in the root README ("Defaults and pins").
   gate's recorded expectation — a removed mapping or a changed
   scope reference fails with empty defaults), and dispatch the
   self-test workflow remotely and require green.
+
+## Release binaries
+
+Every `v*` tag push runs the release-binaries workflow (staged at a
+non-protected path until the authorized session moves it into
+`.github/workflows/`; [tools/release/MOVE.md](../tools/release/MOVE.md)
+is that runbook and records the workflow's operative location). It
+builds the four cross-platform artifacts
+(`kind-ocp-{linux,darwin}-{amd64,arm64}` — linux static with
+`CGO_ENABLED=0`, darwin with cgo: the state tree's extended-ACL
+checks fail closed without it), smokes each on its platform, assembles
+`SHA256SUMS`, and creates a DRAFT release of the tag carrying the
+five files in one `gh release create --draft --verify-tag` call. It
+never publishes and never updates: before creating, the release job
+lists every release of the repository — drafts included, which its
+write-scoped token sees — and refuses an exact tag match or a failed
+listing, and it is serialized per tag so a re-run cannot race its
+listing past the first run's create. The tag must also still name the
+commit the run built when the draft is created: the job resolves the
+tag on the remote — peeling an annotated tag to the commit it marks
+— and refuses unless it is the event commit the checkouts verified
+and built. Release tags must never be moved; fix forward with a new
+tag.
+
+Cutting a release:
+
+1. Land everything the release carries; the default branch's CI is
+   green.
+2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z` — a
+   lightweight tag, like every tag this repository carries; the
+   workflow resolves annotated tags too, should one ever be cut.
+3. Watch the `release-binaries` run for the tag (Actions tab). A
+   failure there leaves no release behind unless it happened after
+   the create (see below).
+4. Validate the draft before publishing: download the five assets;
+   `chmod +x` the four binaries (browser downloads land without the
+   execute bit); verify the manifest (`sha256sum -c SHA256SUMS` on
+   linux, `shasum -a 256 -c SHA256SUMS` on macOS); and smoke each
+   artifact on its platform — the smokes `tools/release/local-gate.sh`
+   runs are the reference; on a macOS machine with a Docker daemon,
+   the darwin state-walk smoke is the cgo proof (hosted macOS runners
+   ship no daemon, which is why the workflow's own darwin smoke is
+   `--help` only). Confirm the tag still names the build commit: the
+   draft's notes record the commit the run built, and it must be
+   what the tag on the remote names — `git ls-remote origin
+   "refs/tags/vX.Y.Z" "refs/tags/vX.Y.Z^{}"` prints the tag's refs:
+   a lightweight tag (what `git tag` creates) prints one line, its
+   ref naming the commit, while an annotated tag prints two, its
+   ref naming the tag object and the peeled `^{}` ref naming the
+   commit — take the peeled line's sha when both appear, otherwise
+   the single line's. If the tag names another commit, delete the
+   draft and fix forward with a new tag — never move a release
+   tag. The draft must carry exactly the five files.
+5. Publish: `gh release edit vX.Y.Z --draft=false`, or the release
+   page's publish button.
+
+A failed run: fix the cause and re-run the failed jobs. A run that
+failed after the create leaves a draft behind, and the next run
+refuses it — delete that draft before re-running: open the
+repository's Releases page, find the draft for the tag, open it,
+confirm it is the one marked Draft, and delete it there. Do not
+delete by tag name from the CLI: a tag can carry both a draft and a
+published release, and a tag-scoped delete can hit either. Never
+delete a published release to re-run a build: a published release
+was validated by a human; fix forward with a new tag.
 
 ## Lint toolchain
 
