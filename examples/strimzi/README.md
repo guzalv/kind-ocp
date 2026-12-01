@@ -52,15 +52,21 @@ than reported as converged, and so is a foreign node pool labeled for
 the run's Kafka. The remedy is whoever manages the stanza removing it
 in place, or starting from a clean disposable cluster — never
 deleting the object (see the warnings below). The install carries the
-same gate one layer down: a live Subscription carrying a
-`spec.config` the recipe's Subscription does not render is refused
-before anything is applied, because OLM injects a Subscription config
-into the operator Deployment it renders — replacing the CSV's env
-values by name (the Strimzi image maps are such values) and injecting
+same gates one layer down, both before anything is applied: a live
+CatalogSource carrying a `spec.image` the recipe's CatalogSource does
+not render is refused, because the recipe serves committed catalog
+bytes through its own pod and points `spec.address` at it — a
+retained image makes OLM run its own registry pod from content this
+repo never pinned, while deleting catalog pods by the
+`olm.catalogSource` label the recipe's server carries; and a live
+Subscription carrying a `spec.config` the recipe's Subscription does
+not render is refused because OLM injects a Subscription config into
+the operator Deployment it renders — replacing the CSV's env values
+by name (the Strimzi image maps are such values) and injecting
 envFrom sources, volumes, and volume mounts beside them — so the
 retained field is the one bypass of every pin the install's waits
-check. The refusal names the object and the field, never the
-config's contents.
+check. The refusals name the object and the field, never the
+retained contents.
 
 ## Security boundary: PLAINTEXT listeners
 
@@ -94,19 +100,21 @@ listeners.
 Proven, end to end: the operator installed through OLM from exactly
 the committed catalog bytes on every cluster, the operator
 Deployment running exactly the runtime inputs the committed CSV
-declares — every container's env, envFrom, and volume mounts, and the
-pod spec's volumes (the rollout wait compares the live Deployment
-against the CSV's own declaration, so a Subscription-config override —
-injected, or injected and then removed — cannot pass as a converged
-rollout), every workload Ready, and cross-cluster replication — a
+declares — every container's image, env, envFrom, and volume mounts,
+and the pod spec's volumes (the rollout wait compares the live
+Deployment against the CSV's own declaration, so a Subscription-config
+override — injected, or injected and then removed — or a directly
+patched image cannot pass as a converged rollout), every workload
+Ready, and cross-cluster replication — a
 topic created on cluster 1's source Kafka, five synthetic messages
 produced through its internal listener, and exactly those messages
 read back from every target cluster's own Kafka under the mirrored
 name `source.<topic>`, which is possible only if MirrorMaker 2
 replicated them over the shared kind network. A partial read never
 passes (the gate compares the full set), a foreign message never
-passes (the comparison is exact), and only a consumer call that
-completed counts as a read.
+passes (the comparison is exact, and the failure counts foreign
+messages without quoting their contents), and only a consumer call
+that completed counts as a read.
 
 Not proven: anything needing real OpenShift — see
 [where real OpenShift remains necessary](#where-real-openshift-remains-necessary).

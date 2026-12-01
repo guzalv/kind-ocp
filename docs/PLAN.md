@@ -2024,6 +2024,103 @@ every claim was read from the named source, not assumed.
   a fresh cross-cluster proof — the construction still equals what
   the live apiserver serves.
 
+- Security round 2026-12-01 (the catalog-image round, on e035dff):
+  two P2 findings, both verified against the pinned OLM v0.46.0's
+  source and then live before the fix landed. (1) The CatalogSource
+  render carries no spec.image (it serves committed bytes through the
+  example's own pod and points spec.address at it), and a server-side
+  apply owns exactly the fields its render carries — so an image
+  another manager left on the live CatalogSource survives every
+  re-apply, and the live CRD has no mutual-exclusion rule to reject
+  the pair. The pinned OLM's registry-reconciler factory selects the
+  image reconciler for a grpc CatalogSource whenever spec.image is
+  nonempty, and that reconciler runs its own registry pod from the
+  image — an image this repo never pinned or verified — while
+  listing and deleting catalog pods by the olm.catalogSource label
+  (pkg/controller/registry/reconciler/{reconciler,grpc}.go), the very
+  label the example's serving pod carries against OLM's default-deny
+  ingress policy: the retained field does not sit beside the
+  example's delivery, it makes OLM delete the delivery's server and
+  run unpinned content. OLM's connection code still honors the
+  explicit address, so the finding is the unpinned pod execution and
+  the label-selected removal, not a claim that resolution follows
+  the foreign registry. The gate: before any apply — and first among
+  the pre-apply gates, because the wreckage OLM leaves behind (the
+  example's server deleted) is what the delivery gates would
+  otherwise report as their own finding, naming the symptom instead
+  of the cause — the install reads the live CatalogSource and
+  refuses a nonempty retained spec.image, reporting the object and
+  the field and never the image value (another manager's content).
+  Only a nonempty value is refused: the empty string selects the
+  address reconciler and changes nothing. (2) The rollout wait's
+  typed comparison skipped Container.Image: a settled image-only
+  drift — the operator swapped for other code, or the same digest
+  under another notation — left every compared field and every
+  name-keyed wait unchanged. The comparison now requires every
+  regular and init container's image to equal the committed CSV's
+  declaration exactly (the apiserver never defaults an image, and
+  the pinned CSV declares digest-pinned images), naming the
+  container and the field, never the value. The proof round's P3
+  landed with them: the readiness gate's consumer capture is bounded
+  at 1 MiB (every tool call was already bounded in time; the capture
+  now bounds it in memory, so a tool that prints without end cannot
+  grow the proof either), a cut capture is refused as an incomplete
+  read rather than mistaken for a complete one, and foreign messages
+  are counted, never quoted — their contents are arbitrary foreign
+  data.
+  Hermetic proof: build/vet clean, lint 0 issues, all
+  test-bearing packages -count=1, race clean on olm+catalog. Three
+  mutations, each proven to bite alone: with the image gate compiled
+  out, the retained-image world installs successfully; with the image
+  comparison compiled out, the foreign-image fixture reports an
+  unexpected success; with the cut check compiled out, the cut read
+  is misreported as a foreign-message gap instead of naming the cut.
+  The new regressions: the retained-image case (a benign foreign
+  image asserted absent from the refusal, zero writes, plus the
+  empty-value pass side), the foreign-image rollout case (a
+  rolled-out fixture differing only in image), and the capture-bound
+  pair (the bounded buffer's contract, and the refused cut read).
+  The review round's P2 on the served-inputs pin landed too: the
+  expectation is built before the construction runs, and OLM's env
+  is named by the literal, so a rename of the shared constant or a
+  mutating construction fails the pin.
+  Live proof 2026-12-01, on the converged default prefix (arm64):
+  the rebuilt example converged first (exit 0) with the image
+  comparison passing against both live operator Deployments (the CSV
+  declares the same digest string both run) and a fresh cross-cluster
+  proof. A benign spec.image merge-patched onto cluster 2's live
+  CatalogSource under a foreign field manager reproduced the finding
+  whole, observed live: the pinned OLM created its own registry pod
+  from the unpinned image and deleted the example's serving pod by
+  the olm.catalogSource label, within seconds and with no action by
+  the run. The run refused on cluster 2 (exit 1) naming the
+  CatalogSource, spec.image, the registry-pod mechanism, and the
+  in-place remedy, with the image value absent from the log and no
+  staging line for the cluster — nothing applied. The remedy path —
+  the field removed in place by a JSON patch, OLM's leftover
+  registry pod, ServiceAccount, and two NetworkPolicies deleted —
+  converged the next run (exit 0), re-creating the example's serving
+  pod through the binding gate's ConfigMap path and restoring the
+  pre-staging shape. The image-only drift was staged through the
+  recorded path (suspend the CSV controller, patch, settle, restore):
+  the operator Deployment's image patched to the same digest under
+  the quay.io:443 notation — same bytes, different string, so the
+  drifted pod runs and the Deployment stays rolled out — survived a
+  fresh OLM start and steady state (resourceVersion frozen, CSV
+  Succeeded), and the run refused at the rollout wait's full 10 m
+  bound (exit 1) naming the Deployment, the container, and the
+  image field with the in-place remedy, the foreign notation absent
+  from the log; the pre-fix comparison would have passed that run.
+  The in-place remedy — the image patched back to the declared
+  string — converged the next run (exit 0) with another fresh
+  cross-cluster proof. Two staging mechanics worth recording: the
+  quay.io/strimzi/operator repository publishes no plain version tag
+  (a :1.3.2 patch never becomes available and OLM's reinstall path
+  wipes it), and a JSON merge patch on spec.template.spec.containers
+  replaces the list atomically, wiping command and env — the
+  image-only drift needs a strategic merge, which patches the one
+  container by name.
+
 ### Topology decisions (increments 3–4 will carry them)
 
 - Listener auth is PLAINTEXT, the scope's dev's-choice branch: the

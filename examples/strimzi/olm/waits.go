@@ -26,6 +26,9 @@ var (
 	subscriptionGVR = schema.GroupVersionResource{
 		Group: "operators.coreos.com", Version: "v1alpha1", Resource: "subscriptions",
 	}
+	catalogSourceGVR = schema.GroupVersionResource{
+		Group: "operators.coreos.com", Version: "v1alpha1", Resource: "catalogsources",
+	}
 	csvGVR = schema.GroupVersionResource{
 		Group: "operators.coreos.com", Version: "v1alpha1", Resource: "clusterserviceversions",
 	}
@@ -166,49 +169,44 @@ func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string,
 // that declares one fails the wait closed until that merge is
 // modeled. Every other runtime input on the live operator Deployment
 // must be the committed CSV's declaration: OLM renders the deployment
-// from the CSV, and the other writers that can change the pod spec's
-// volumes or a container's env, envFrom, or volumeMounts — a
+// from the CSV, and the other writers that can change a container's
+// image, env, envFrom, or volumeMounts, or the pod spec's volumes — a
 // Subscription config, whose fields OLM injects independently of one
-// another (read from the pinned OLM's initializer), or a direct
-// patch — are exactly what this proof refuses.
+// another (read from the pinned OLM's initializer), or a direct patch
+// — are exactly what this proof refuses.
 const operatorConditionEnv = "OPERATOR_CONDITION_NAME"
 
 // injectedInputRemedy is the rollout proof's remedy, appended to every
-// runtime-input difference the wait fails on. Two shapes reach here.
-// An injection that arrived through a Subscription config since
-// removed is re-rendered away by OLM's next CSV reconcile, and the
-// wait holds through that window on its own. A field injected
-// directly onto the Deployment can survive that reconcile — OLM's
-// ordinary loop compares the spec-hash label it wrote with the spec
-// it would render, never with the live object, so a patch it did not
-// make is not reverted (observed live through two full wait bounds) —
-// but not reliably: OLM's reinstall path, taken when it observes the
-// Deployment without minimum availability, re-renders the Deployment
-// and the injection with it (observed live, inside a minute). When
-// the field persists, whoever manages it must remove it in place and
-// the run re-run, or the demo starts from a clean cluster.
+// runtime-input difference the wait fails on. An injection that
+// arrived through a Subscription config since removed is re-rendered
+// away by OLM's next CSV reconcile, and the wait holds through that
+// window on its own. A field injected directly onto the Deployment
+// can outlive that reconcile: OLM's ordinary loop compares the
+// spec-hash label it wrote with the spec it would render, never with
+// the live object, and only its reinstall path — taken when it
+// observes the Deployment without minimum availability — re-renders
+// the Deployment and the injection with it (observed live, inside a
+// minute). When the field persists, whoever manages it must remove it
+// in place and the run re-run, or the demo starts from a clean
+// cluster.
 const injectedInputRemedy = "; an injection that arrived through a Subscription config since removed is re-rendered away by OLM's next CSV reconcile, and this wait holds through that window; a field injected directly onto the Deployment can survive that reconcile — OLM's ordinary loop never compares the live object with the spec it would render — though OLM's reinstall path (taken when it observes the Deployment without minimum availability) re-renders the Deployment and the injection with it; when the field persists, have whoever manages it remove it in place and re-run this example, or start from a clean disposable demo cluster (kind-ocp delete removes the whole demo and its ephemeral broker data)"
 
 // waitForOperatorDeployment waits until one CSV-declared Deployment is
 // both rolled out and running exactly the runtime inputs the committed
-// CSV declares: the pod spec's volumes and every container's env,
-// envFrom, and volumeMounts — the fields through which content reaches
-// the operator process, and the fields a Subscription config or a
-// direct patch can change without touching any image or image map the
-// CSV names (the pinned OLM v0.46.0 injects a config's env, envFrom,
-// volumes, and volumeMounts independently of one another; a volume
-// replaces the operator's mounted inputs whole). Rollout completion
-// alone proves the name and the replica count, not the effective
-// inputs: an injection whose spec.config was removed stays on the
-// Deployment until OLM's next CSV reconcile re-renders it away, and a
-// field injected directly onto the Deployment is not reverted by
-// OLM's ordinary reconcile (though its reinstall path can re-render
-// it away). Folding
-// the comparison into the wait covers the re-render window the way
-// the Kafka wait covers the operator's status-write window: the wait
-// holds until OLM's re-render rolls the injection away, and fails at
-// its own bound naming the field and the entry's name, never the
-// contents — a value on a live object is another manager's.
+// CSV declares: every container's image, env, envFrom, and volume
+// mounts, and the pod spec's volumes. These are the fields through
+// which code and content reach the operator process, and the fields a
+// Subscription config or a direct patch can change while every
+// name-keyed wait stays satisfied: the pinned OLM v0.46.0 injects a
+// config's env, envFrom, volumes, and volumeMounts independently of
+// one another, a volume replaces the operator's mounted inputs whole,
+// and an image patch swaps the code the operator runs. Rollout
+// completion alone proves the name and the replica count, not any of
+// that. Folding the comparison into the wait covers OLM's re-render
+// window the way the Kafka wait covers the operator's status-write
+// window: the wait holds until a re-render rolls the difference away,
+// and fails at its own bound naming the field and the entry's name,
+// never the contents — a value on a live object is another manager's.
 func waitForOperatorDeployment(ctx context.Context, cs kubernetes.Interface, deployment catalog.DeploymentSpec, csvName string, timeout time.Duration) error {
 	// The expected inputs are a pure function of the committed
 	// declaration, so they are built once here: every poll compares
@@ -249,7 +247,10 @@ func podInputsDifference(expected, live *corev1.PodSpec) string {
 // Deployment against the expected one. The comparison is ordered: the
 // pinned OLM preserves the CSV's container order when it renders, so
 // the first divergence names the injected, missing, or replaced
-// container.
+// container. Each container's image compares exactly: the apiserver
+// never defaults an image, so the live string must be the CSV's own
+// declaration — a settled image-only drift is code the committed
+// catalog never vouched for.
 func containersDifference(expected, live []corev1.Container, noun string) string {
 	if len(live) != len(expected) {
 		return fmt.Sprintf("the Deployment runs %d %s(s) where the committed CSV declares %d", len(live), noun, len(expected))
@@ -257,6 +258,9 @@ func containersDifference(expected, live []corev1.Container, noun string) string
 	for i := range expected {
 		if live[i].Name != expected[i].Name {
 			return fmt.Sprintf("the Deployment runs the %s %s where the committed CSV declares %s", noun, live[i].Name, expected[i].Name)
+		}
+		if live[i].Image != expected[i].Image {
+			return fmt.Sprintf("the %s %s carries a different image than the committed CSV declares", noun, expected[i].Name)
 		}
 		if why := entriesDifference("env entry", expected[i].Env, live[i].Env, envEntryName); why != "" {
 			return fmt.Sprintf("the %s %s %s", noun, expected[i].Name, why)

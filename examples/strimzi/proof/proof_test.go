@@ -1,6 +1,7 @@
 package proof
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -331,14 +332,17 @@ func TestConsumeToleratesDuplicateLines(t *testing.T) {
 
 // TestConsumeRefusesForeignMessages pins the exactness rule's foreign
 // half: a message this run never produced, read from the target's own
-// Kafka under this run's topic, fails the proof naming the message.
+// Kafka under this run's topic, fails the proof counting the foreign
+// messages — never echoing their contents, which are arbitrary
+// foreign data.
 func TestConsumeRefusesForeignMessages(t *testing.T) {
 	run, err := newRun()
 	if err != nil {
 		t.Fatal(err)
 	}
+	const foreign = "someone-elses-message"
 	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
-		_, _ = io.WriteString(stdout, strings.Join(append(append([]string(nil), run.Messages...), "someone-elses-message"), "\n")+"\n")
+		_, _ = io.WriteString(stdout, strings.Join(append(append([]string(nil), run.Messages...), foreign), "\n")+"\n")
 		return nil
 	}}
 	c := testCluster("target-kafka-0", fake)
@@ -347,10 +351,13 @@ func TestConsumeRefusesForeignMessages(t *testing.T) {
 	if err == nil {
 		t.Fatal("consume accepted a foreign message")
 	}
-	for _, want := range []string{"someone-elses-message", "foreign"} {
+	for _, want := range []string{"foreign", "1 foreign message"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("consume failure %q does not name %q", err, want)
 		}
+	}
+	if strings.Contains(err.Error(), foreign) {
+		t.Errorf("consume failure %q echoes the foreign message %q — foreign contents are never this proof's to report", err, foreign)
 	}
 }
 
@@ -455,7 +462,8 @@ func TestConsumeRequiresThisRunsResult(t *testing.T) {
 
 // TestCompareMessages pins the comparison the proof's exactness rule
 // rests on: met only when every expected message is present and
-// nothing foreign arrived, with the gap named otherwise.
+// nothing foreign arrived, with the gap named otherwise — this run's
+// own missing messages quoted, foreign messages counted only.
 func TestCompareMessages(t *testing.T) {
 	expected := []string{"m1", "m2", "m3"}
 	for _, tc := range []struct {
@@ -463,17 +471,18 @@ func TestCompareMessages(t *testing.T) {
 		got      []string
 		met      bool
 		mentions []string
+		absent   []string
 	}{
 		{name: "exactly this run's messages", got: []string{"m1", "m2", "m3"}, met: true},
 		{name: "reordered", got: []string{"m3", "m1", "m2"}, met: true},
 		{name: "duplicated", got: []string{"m1", "m1", "m2", "m3"}, met: true},
 		{name: "nothing read", got: nil, mentions: []string{"m1", "m2", "m3"}},
 		{name: "partial", got: []string{"m2"}, mentions: []string{"m1", "m3"}},
-		{name: "foreign beside complete", got: []string{"m1", "m2", "m3", "intruder"}, mentions: []string{"intruder"}},
+		{name: "foreign beside complete", got: []string{"m1", "m2", "m3", "intruder"}, mentions: []string{"1 foreign message"}, absent: []string{"intruder"}},
 		// Payload fidelity: a blank line is a blank payload and any
 		// other byte is payload, so neither can be normalized into
 		// matching or vanishing.
-		{name: "blank foreign line", got: []string{"m1", "m2", "m3", ""}},
+		{name: "blank foreign line", got: []string{"m1", "m2", "m3", ""}, mentions: []string{"1 foreign message"}},
 		{name: "carriage return is payload", got: []string{"m1\r", "m2", "m3"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -484,6 +493,11 @@ func TestCompareMessages(t *testing.T) {
 			for _, want := range tc.mentions {
 				if !strings.Contains(observation, want) {
 					t.Errorf("observation %q does not mention %q", observation, want)
+				}
+			}
+			for _, banned := range tc.absent {
+				if strings.Contains(observation, banned) {
+					t.Errorf("observation %q echoes the foreign message %q — foreign contents are never quoted", observation, banned)
 				}
 			}
 		})
@@ -532,6 +546,64 @@ func TestToolOutputClipsAndPrefersStderr(t *testing.T) {
 	_, _ = long.WriteString(strings.Repeat("x", 4096))
 	if got := toolOutput(&syncBuffer{}, &long); len(got) > 1024+64 {
 		t.Errorf("toolOutput clipped to %d bytes, want ~1024", len(got))
+	}
+}
+
+// TestSyncBufferBoundsTheCapture pins the capture's memory bound: the
+// proof's waits bound every tool call in time, and the capture bounds
+// it in memory — a tool that prints without end has its bytes dropped
+// past the limit, the writer is told all its bytes were taken, and
+// the cut is remembered so a cut read is never mistaken for a
+// complete one. Under the limit nothing is dropped.
+func TestSyncBufferBoundsTheCapture(t *testing.T) {
+	var bounded syncBuffer
+	chunk := bytes.Repeat([]byte("x"), 4096)
+	for i := 0; i < captureLimit/len(chunk)+2; i++ {
+		if n, err := bounded.Write(chunk); n != len(chunk) || err != nil {
+			t.Fatalf("Write = (%d, %v), want all %d bytes taken", n, err, len(chunk))
+		}
+	}
+	if got := bounded.String(); len(got) != captureLimit {
+		t.Errorf("the capture holds %d bytes, want the %d-byte limit", len(got), captureLimit)
+	}
+	if !bounded.cut() {
+		t.Error("a capture written past the limit does not report itself cut")
+	}
+
+	var small syncBuffer
+	if _, err := small.WriteString("plain output"); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	if small.cut() {
+		t.Error("a capture under the limit reports itself cut")
+	}
+	if got := small.String(); got != "plain output" {
+		t.Errorf("small capture = %q, want the written bytes", got)
+	}
+}
+
+// TestConsumeRefusesACutRead pins the cut rule: a consumer whose
+// output outgrows the proof's capture is refused as an incomplete
+// read — the bytes past the bound are dropped, so what the buffer
+// holds cannot prove the topic held exactly this run's messages, and
+// foreign content beyond the bound is never silently forgiven.
+func TestConsumeRefusesACutRead(t *testing.T) {
+	run, err := newRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeExecer{respond: func(_ context.Context, _ int, _ execCall, stdout, _ io.Writer) error {
+		_, _ = stdout.Write(bytes.Repeat([]byte("x"), captureLimit+1))
+		return nil
+	}}
+	c := testCluster("target-kafka-0", fake)
+
+	err = consume(boundedCtx(t), c, run, quietLog(), testConsumeBudgets())
+	if err == nil {
+		t.Fatal("consume accepted a read whose capture was cut")
+	}
+	if !strings.Contains(err.Error(), "cut at the proof's capture bound") {
+		t.Errorf("consume failure %q does not name the cut capture", err)
 	}
 }
 

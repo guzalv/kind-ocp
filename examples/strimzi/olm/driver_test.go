@@ -486,6 +486,7 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 		call string
 		last bool
 	}{
+		{"the CatalogSource-image gate's read", "GET " + catalogSourcePath(), false},
 		{"the binding gate's pod read", "GET " + podPath(), false},
 		{"the binding gate's ConfigMap read", "GET " + configMapPath(), false},
 		{"the operator namespace apply", "PATCH " + namespacePath(OperatorNamespace), false},
@@ -864,6 +865,77 @@ func TestInstallRefusesASurvivingInstallWhoseCatalogIsGone(t *testing.T) {
 	}
 }
 
+// TestInstallRefusesARetainedCatalogSourceImage is the security
+// round's regression: a reused cluster whose catalog pair binds and
+// whose Subscription carries no config, but whose live CatalogSource
+// carries a retained spec.image, is refused before any apply. The
+// example renders no image — it serves committed bytes through its own
+// pod and points spec.address at it — so a server-side apply keeps
+// whatever image another manager left, and the pinned OLM selects its
+// image reconciler for any nonempty value: it runs its own registry
+// pod from that image, unpinned by this repo, and deletes catalog pods
+// by the olm.catalogSource label the example's serving pod carries.
+// The refusal reports the object and the field, never the image value
+// — another manager's content — so the regression stages a benign
+// foreign image and asserts its value appears nowhere. An empty value
+// passes: it selects the address reconciler and changes nothing.
+func TestInstallRefusesARetainedCatalogSourceImage(t *testing.T) {
+	const benignImage = "quay.io/qa/benign-retained-catalog@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cases := []struct {
+		name    string
+		image   string
+		refused bool
+	}{
+		{
+			name:    "a foreign image the example never pinned",
+			image:   benignImage,
+			refused: true,
+		},
+		{
+			name:  "an empty image value — inert, the address reconciler serves",
+			image: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPIServer(t)
+			api.convergedWorld(t)
+			api.respond(catalogSourcePath(), map[string]any{
+				"kind":       "CatalogSource",
+				"apiVersion": "operators.coreos.com/v1alpha1",
+				"metadata":   map[string]any{"name": catalogSourceName, "namespace": catalogNamespace},
+				"spec":       map[string]any{"image": tc.image},
+			})
+			err := runInstall(t, api)
+			if !tc.refused {
+				if err != nil {
+					t.Fatalf("install with an empty retained image value: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("install with a retained CatalogSource image: unexpected success")
+			}
+			for _, want := range []string{
+				"spec.image",
+				catalogNamespace + "/" + catalogSourceName,
+				"registry pod",
+				"remove it in place",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not name %q: %v", want, err)
+				}
+			}
+			if strings.Contains(err.Error(), benignImage) {
+				t.Errorf("the refusal echoes the image value (%q) — the image is another manager's, never this run's to report: %v", benignImage, err)
+			}
+			if applied := api.appliedPaths(); len(applied) != 0 {
+				t.Errorf("a refused image still applied objects: %v — the gate must fail closed before the first apply", applied)
+			}
+		})
+	}
+}
+
 // TestInstallRefusesARetainedSubscriptionConfig is the security
 // round's regression: a reused cluster whose catalog pair binds — every
 // wait's observable state converged — but whose live Subscription
@@ -996,6 +1068,43 @@ func TestInstallRefusesADeploymentCarryingAnInjectedEnv(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestInstallRefusesADeploymentCarryingAForeignImage is the security
+// round's image regression: a rolled-out operator Deployment whose
+// container image differs from the committed CSV's declaration — and
+// from nothing else — is refused by the rollout wait alone. An
+// image-only drift leaves every name-keyed wait and every other
+// compared field unchanged, so without the image comparison a cluster
+// whose operator was swapped for other code would report converged.
+// The refusal names the container and the field, never the image
+// value, and carries the in-place remedy.
+func TestInstallRefusesADeploymentCarryingAForeignImage(t *testing.T) {
+	const foreignImage = "quay.io/qa/foreign-operator@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	api := newFakeAPIServer(t)
+	api.convergedWorld(t)
+	deployment := committedDeployments[0]
+	d := fakeDeployment(deployment, true)
+	d.Spec.Template.Spec.Containers[0].Image = foreignImage
+	api.respond(deploymentPath(deployment.Name), deploymentBody(t, d))
+	err := runInstall(t, api)
+	if err == nil {
+		t.Fatal("install with a foreign operator image: unexpected success")
+	}
+	for _, want := range []string{
+		deployment.Name,
+		"did not roll out with the committed CSV's runtime inputs",
+		deployment.Spec.Template.Spec.Containers[0].Name,
+		"different image",
+		"remove it in place",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), foreignImage) {
+		t.Errorf("the refusal echoes the foreign image (%q) — a value on a live object is another manager's content: %v", foreignImage, err)
 	}
 }
 
@@ -1137,9 +1246,11 @@ func TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs(t *testing.T) {
 // itself, so a regression inside the construction — a dropped or
 // misvalued default, a misplaced OLM env addition — moves the world
 // and the expectation together and no install case sees it. This
-// assertion builds the expectation separately, as direct typed edits
-// on the declaration, and demands the construction's output equal it:
-// OLM's OPERATOR_CONDITION_NAME entry appended after every regular
+// assertion builds the expectation separately from the declaration —
+// before the construction runs, so a construction that mutated the
+// declaration cannot drag the expectation along — as direct typed
+// edits, and demands the construction's output equal it: OLM's
+// OPERATOR_CONDITION_NAME entry appended after every regular
 // container's own env, an omitted env fieldRef's apiVersion defaulted
 // to v1, a configMap volume's defaultMode defaulted to 420, and a
 // projected serviceAccountToken's expirationSeconds defaulted to 3600
@@ -1151,15 +1262,18 @@ func TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs(t *testing.T) {
 func TestServedRuntimeInputsCarriesExactlyTheLiveDeltas(t *testing.T) {
 	for _, deployment := range committedDeployments {
 		declared := deployment.Spec.Template.Spec
-		served := servedRuntimeInputs(&declared, committedCSVName)
 
-		// The expectation, written independently of the construction:
-		// the declaration plus the four live deltas, as direct typed
-		// edits.
+		// The expectation, written independently of the construction
+		// and before it runs — a construction that mutated the
+		// declaration would otherwise move the expectation with it —
+		// and naming OLM's env by the literal the live Deployment
+		// carries, so a rename of the shared constant fails here
+		// instead of moving both sides together: the declaration plus
+		// the four live deltas, as direct typed edits.
 		want := declared.DeepCopy()
 		for i := range want.Containers {
 			want.Containers[i].Env = append(want.Containers[i].Env,
-				corev1.EnvVar{Name: operatorConditionEnv, Value: committedCSVName})
+				corev1.EnvVar{Name: "OPERATOR_CONDITION_NAME", Value: committedCSVName})
 		}
 		for _, containers := range [][]corev1.Container{want.Containers, want.InitContainers} {
 			for i := range containers {
@@ -1184,6 +1298,7 @@ func TestServedRuntimeInputsCarriesExactlyTheLiveDeltas(t *testing.T) {
 				}
 			}
 		}
+		served := servedRuntimeInputs(&declared, committedCSVName)
 		if !apiequality.Semantic.DeepEqual(served, *want) {
 			t.Errorf("%s: the expected runtime inputs are not the declaration plus the live deltas — got %+v, want %+v (OLM's %s env appended after regular containers' own entries, omitted env fieldRef apiVersions defaulted to v1, configMap volume defaultMode 420, projected serviceAccountToken expirationSeconds 3600)",
 				deployment.Name, served, *want, operatorConditionEnv)
@@ -1223,6 +1338,7 @@ func TestInstallProceedsOnAFreshCluster(t *testing.T) {
 	// The gate's reads, including the surviving-install reads, all
 	// before the first apply.
 	for _, read := range []string{
+		"GET " + catalogSourcePath(),
 		"GET " + podPath(),
 		"GET " + configMapPath(),
 		"GET " + subscriptionPath(),

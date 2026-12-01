@@ -233,6 +233,12 @@ func consume(ctx context.Context, c *cluster, run Result, log *slog.Logger, b co
 			if execErr != nil {
 				return false, "the consumer call did not complete: " + execErr.Error()
 			}
+			// A cut capture is not a read either: the bound below
+			// drops bytes, so what the buffer holds cannot prove the
+			// topic held exactly this run's messages.
+			if stdout.cut() {
+				return false, "the consumer's output was cut at the proof's capture bound — more output arrived than the proof captures, and a cut read proves nothing"
+			}
 			return compareMessages(run.Messages, messageLines(stdout.String()))
 		})
 	if err != nil {
@@ -280,7 +286,10 @@ func messageLines(stdout string) []string {
 // compareMessages reports whether a consumer's read is exactly this
 // run's message set — every message present, nothing foreign — and
 // describes the gap when it is not. Duplicates collapse: the proof is
-// what was read, not how many times a rebalance re-printed it.
+// what was read, not how many times a rebalance re-printed it. The
+// gap names this run's own missing messages, which this run minted,
+// but foreign messages are counted, never quoted: their contents are
+// arbitrary foreign data, not this proof's to report.
 func compareMessages(expected, got []string) (bool, string) {
 	gotSet := make(map[string]bool, len(got))
 	for _, message := range got {
@@ -305,26 +314,48 @@ func compareMessages(expected, got []string) (bool, string) {
 	case len(missing) == 0 && len(foreign) == 0:
 		return true, fmt.Sprintf("received all %d of this run's messages", len(expected))
 	case len(foreign) > 0:
-		return false, fmt.Sprintf("received %d of this run's %d messages, and foreign messages this run never produced: %s", len(expected)-len(missing), len(expected), strings.Join(foreign, ", "))
+		return false, fmt.Sprintf("received %d of this run's %d messages, and %d foreign message(s) this run never produced", len(expected)-len(missing), len(expected), len(foreign))
 	default:
 		return false, fmt.Sprintf("received %d of this run's %d messages (still missing: %s)", len(expected)-len(missing), len(expected), strings.Join(missing, ", "))
 	}
 }
 
-// syncBuffer is a mutex-guarded capture buffer. A canceled exec can
-// return while client-go's copy goroutines still write to the
-// streams — they are joined before a successful return only — so a
-// buffer the proof reads after a failed call must be safe to read
-// concurrently with those writers.
+// captureLimit bounds one captured stream. Every tool call is bounded
+// in time; the capture bounds it in memory, so a tool that prints
+// without end cannot grow the proof's memory without end either.
+const captureLimit = 1 << 20
+
+// syncBuffer is a mutex-guarded capture buffer, bounded at
+// captureLimit bytes. A canceled exec can return while client-go's
+// copy goroutines still write to the streams — they are joined before
+// a successful return only — so a buffer the proof reads after a
+// failed call must be safe to read concurrently with those writers.
+// Bytes past the limit are dropped and the cut remembered, so a read
+// whose capture was cut is refused as incomplete rather than
+// mistaken for a complete one.
 type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	dropped bool
 }
 
+// Write absorbs p into the capture and always reports all of it
+// taken: bytes past the limit are dropped, not errored — the writer
+// is a tool's output stream, and the proof reads what arrived rather
+// than propagating a failure the tool never made.
 func (b *syncBuffer) Write(p []byte) (int, error) {
+	taken := len(p)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	if room := captureLimit - b.buf.Len(); len(p) > room {
+		if room > 0 {
+			b.buf.Write(p[:room])
+		}
+		b.dropped = true
+	} else {
+		b.buf.Write(p)
+	}
+	return taken, nil
 }
 
 func (b *syncBuffer) Reset() {
@@ -339,10 +370,15 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func (b *syncBuffer) WriteString(s string) (int, error) {
+// cut reports whether bytes were dropped at the capture limit.
+func (b *syncBuffer) cut() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.WriteString(s)
+	return b.dropped
+}
+
+func (b *syncBuffer) WriteString(s string) (int, error) {
+	return b.Write([]byte(s))
 }
 
 // toolOutput renders a failed tool call's own output for the error

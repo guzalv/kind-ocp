@@ -20,6 +20,55 @@ import (
 // onto a pod that was staged from different bytes.
 const catalogIdentityEnv = "KIND_OCP_CATALOG_SHA256"
 
+// refuseRetainedCatalogSourceImage is the install's first pre-apply
+// gate, read before the delivery gates: a live CatalogSource carrying
+// a spec.image the CatalogSource this example renders does not. The
+// example serves committed bytes through its own pod and points the
+// CatalogSource's spec.address at it, rendering no image — and a
+// server-side apply owns exactly the fields its render carries, so an
+// image another manager left on the live object survives every
+// re-apply. The pinned OLM v0.46.0 selects its image reconciler for a
+// grpc CatalogSource whenever spec.image is nonempty (read from its
+// registry-reconciler factory), and that reconciler runs its own
+// registry pod from the image — an image this repo never pinned or
+// verified — while listing and deleting catalog pods by the
+// olm.catalogSource label, the very label the example's serving pod
+// carries to pass OLM's ingress policy: the retained field does not
+// sit beside the example's delivery, it makes OLM delete the
+// delivery's server and run unpinned content. OLM's connection code
+// still honors the explicit address, so this is not a claim that
+// resolution follows the foreign registry — the harm is the unpinned
+// pod execution and the label-selected removal. Only a nonempty value
+// is refused: the empty string selects the address reconciler and
+// changes nothing. The gate runs before the delivery gates because
+// the wreckage OLM leaves behind — the example's server deleted —
+// would otherwise be reported by them as the finding, naming the
+// symptom instead of the field that caused it. The refusal reports
+// the object and the field, never the image value, which is another
+// manager's content. The remedy is the config gate's: whoever manages
+// the field removes it in place and re-runs, or the demo starts from
+// a clean cluster.
+func refuseRetainedCatalogSourceImage(ctx context.Context, dyn dynamic.Interface) error {
+	source, err := dyn.Resource(catalogSourceGVR).Namespace(catalogNamespace).Get(ctx, catalogSourceName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// No CatalogSource: the fresh install, or a cluster whose
+			// install was cleaned — nothing retained to refuse.
+			return nil
+		}
+		return fmt.Errorf("reading the %s CatalogSource: %w", catalogSourceName, err)
+	}
+	image, found, err := unstructured.NestedString(source.Object, "spec", "image")
+	if err != nil {
+		return fmt.Errorf("reading the %s CatalogSource's spec.image: %w", catalogSourceName, err)
+	}
+	if found && image != "" {
+		return fmt.Errorf("the live CatalogSource %s/%s carries spec.image — the CatalogSource this example renders carries no image and addresses the example's own serving Service, and a server-side apply owns exactly the fields its render carries, so the field survives every re-apply; the pinned OLM selects its image reconciler for a nonempty spec.image and runs its own registry pod from that image — an image this repo never pinned or verified — while deleting catalog pods by the olm.catalogSource label the example's serving pod carries, so OLM would remove the example's catalog server and run unpinned content beside it; have whoever manages the field remove it in place and re-run this example, or start from a clean disposable demo cluster (kind-ocp delete removes the whole demo and its ephemeral broker data)",
+			catalogNamespace, catalogSourceName)
+	}
+	return nil
+}
+
 // verifyCatalogBinding is the install's supply-chain gate: a reused
 // catalog delivery must be verifiably bound to the bytes this run
 // assembled, before anything is applied. Readiness alone proves

@@ -7,26 +7,33 @@
 // committed catalog publishes, for that ClusterServiceVersion to
 // succeed, and for its Deployment to roll out.
 //
-// A reused cluster passes a binding gate before anything is applied:
-// the catalog ConfigMap is immutable and the server pod's immutable
-// spec carries the stream's SHA-256, so a catalog delivery this run
-// cannot verifiably bind to the bytes it assembled — a pin bump, a
-// same-version respin that keeps every name the waits check, a
-// delivery staged by an older shape, or a surviving install whose
-// catalog is gone — is refused with the delete-and-recreate remedy
-// instead of reported as converged. A live Subscription carrying a
-// spec.config the Subscription this example renders does not is
-// refused the same way, before any apply: OLM injects a Subscription
-// config into the operator Deployment, replacing the CSV's env values
-// by name (the Strimzi image maps are such values) and injecting
-// envFrom sources, volumes, and volume mounts beside them, so the
-// retained field is the one bypass of every pin the waits check. The
-// rollout wait then proves the operator Deployment's effective runtime
-// inputs — every container's env, envFrom, and volume mounts, and the
-// pod spec's volumes — against the committed CSV's declaration, so a
-// Deployment still carrying an injection whose spec.config was removed
-// — OLM re-renders it away on its next CSV reconcile — cannot pass as
-// a converged rollout.
+// A reused cluster passes three pre-apply gates before anything is
+// applied. The first reads the live CatalogSource and refuses a
+// retained spec.image: the example's CatalogSource renders no image
+// (it serves committed bytes through its own pod and points
+// spec.address at it), and a server-side apply keeps whatever image
+// another manager left — an image the pinned OLM would run its own
+// registry pod from, unpinned by this repo, while deleting catalog
+// pods by the label the example's serving pod carries. The second is
+// the binding gate: the catalog ConfigMap is immutable and the server
+// pod's immutable spec carries the stream's SHA-256, so a catalog
+// delivery this run cannot verifiably bind to the bytes it assembled —
+// a pin bump, a same-version respin that keeps every name the waits
+// check, a delivery staged by an older shape, or a surviving install
+// whose catalog is gone — is refused with the delete-and-recreate
+// remedy instead of reported as converged. The third refuses a live
+// Subscription carrying a spec.config the Subscription this example
+// renders does not: OLM injects a Subscription config into the
+// operator Deployment, replacing the CSV's env values by name (the
+// Strimzi image maps are such values) and injecting envFrom sources,
+// volumes, and volume mounts beside them, so the retained field is
+// the one bypass of every pin the waits check. The rollout wait then
+// proves the operator Deployment's effective runtime inputs — every
+// container's image, env, envFrom, and volume mounts, and the pod
+// spec's volumes — against the committed CSV's declaration, so a
+// Deployment still carrying an injection whose spec.config was
+// removed — OLM re-renders it away on its next CSV reconcile — cannot
+// pass as a converged rollout.
 //
 // The catalog server carries the CO proof's gotchas whole
 // (internal/verify/compliance, PLAN §10): the ConfigMap subPath-mounted
@@ -95,8 +102,7 @@ const operatorsAPI = "operators.coreos.com/v1alpha1"
 // drive the install through the budgets struct below instead.
 const (
 	// preflightTimeout bounds the pre-apply cluster reads — the
-	// discovery check and the binding gate's catalog-pair and
-	// surviving-install reads:
+	// discovery check and the three pre-apply gates' reads:
 	// a cluster without the olm layer must fail here in seconds, not
 	// at a wait's timeout, and a stalled apiserver must not stall the
 	// run past the same budget.
@@ -112,7 +118,7 @@ const (
 // budgets carries the install's wait bounds, so the unit tests can
 // drive the install against a fake apiserver with budgets the test
 // can out-live: preflight bounds the pre-apply cluster reads (the
-// discovery check and the binding gate), wait bounds each cluster
+// discovery check and the pre-apply gates), wait bounds each cluster
 // wait through a fresh deadline per wait.
 type budgets struct {
 	preflight time.Duration
@@ -190,6 +196,20 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	}
 	if !served {
 		return fmt.Errorf("API %s is not served: the Strimzi example installs through OLM — was the olm layer applied? (run create with the full profile first)", operatorsAPI)
+	}
+
+	// The CatalogSource-image gate, first of the pre-apply gates: a
+	// live CatalogSource carrying a spec.image this run's render does
+	// not carry keeps the field through every re-apply, and the harm
+	// it does — OLM deleting the example's catalog server to run its
+	// own unpinned registry pod — is exactly what the delivery gates
+	// below would otherwise report as their own finding. A refusal
+	// applies nothing at all.
+	imageCtx, cancel := context.WithTimeout(ctx, b.preflight)
+	imageErr := refuseRetainedCatalogSourceImage(imageCtx, client.Dynamic)
+	cancel()
+	if imageErr != nil {
+		return imageErr
 	}
 
 	// The binding gate, before anything is applied: a reused catalog
