@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
 )
@@ -57,7 +57,10 @@ func TestPinsAreWellFormed(t *testing.T) {
 // image-carrying env maps, and one single-image env — plus one
 // configuration env that resolves through valueFrom (the committed
 // CSV's STRIMZI_NAMESPACE shape) and one with a plain value, both
-// outside the image-env recognition.
+// outside the image-env recognition. The declared pod template also
+// carries the runtime inputs beside env — one envFrom source, one
+// volume, one volume mount — so the typed deployment declaration
+// carries those fields whole too (the committed CSV's own shapes).
 func fixtureCSV() string {
 	return `apiVersion: operators.coreos.com/v1alpha1
 kind: ClusterServiceVersion
@@ -86,12 +89,22 @@ spec:
         spec:
           template:
             spec:
+              volumes:
+              - name: co-config-volume
+                configMap:
+                  name: strimzi-cluster-operator
               initContainers:
               - name: tls-sidecar
                 image: quay.io/strimzi/operator@sha256:` + strings.Repeat("a", 64) + `
               containers:
               - name: strimzi-cluster-operator
                 image: quay.io/strimzi/operator@sha256:` + strings.Repeat("b", 64) + `
+                envFrom:
+                - configMapRef:
+                    name: strimzi-operator-config
+                volumeMounts:
+                - name: co-config-volume
+                  mountPath: /opt/strimzi/custom-config/
                 env:
                 - name: STRIMZI_NAMESPACE
                   valueFrom:
@@ -171,9 +184,12 @@ func TestValidateManifestsAcceptsPinnedManifests(t *testing.T) {
 // TestValidateManifestsCarriesTheDeclaredDeployments pins the
 // deployment declarations the rollout proof compares with: one
 // deployment under its CSV-declared name, its containers and init
-// containers keyed by name, and every declared env entry carried
-// whole — name, literal value, and the raw valueFrom the indirect
-// entries declare (the fixture's STRIMZI_NAMESPACE shape).
+// containers in the API's own types, every declared env entry carried
+// whole — name, literal value, and the valueFrom the indirect entries
+// declare (the fixture's STRIMZI_NAMESPACE shape) — and the runtime
+// inputs beside env (one envFrom source, one volume, one volume mount)
+// carried whole too, because the proof compares those fields against
+// the live operator Deployment exactly as it compares env.
 func TestValidateManifestsCarriesTheDeclaredDeployments(t *testing.T) {
 	validated, err := ValidateManifests(fixtureManifests())
 	if err != nil {
@@ -186,14 +202,16 @@ func TestValidateManifestsCarriesTheDeclaredDeployments(t *testing.T) {
 	if deployment.Name != "strimzi-cluster-operator" {
 		t.Errorf("the declared deployment is named %q, want the fixture's own name", deployment.Name)
 	}
-	if len(deployment.Containers) != 1 || deployment.Containers[0].Name != "strimzi-cluster-operator" {
-		t.Fatalf("the declared containers = %v, want the fixture's single strimzi-cluster-operator", deployment.Containers)
+	pod := deployment.Spec.Template.Spec
+	if len(pod.Containers) != 1 || pod.Containers[0].Name != "strimzi-cluster-operator" {
+		t.Fatalf("the declared containers = %v, want the fixture's single strimzi-cluster-operator", pod.Containers)
 	}
-	if len(deployment.InitContainers) != 1 || deployment.InitContainers[0].Name != "tls-sidecar" {
-		t.Fatalf("the declared init containers = %v, want the fixture's single tls-sidecar", deployment.InitContainers)
+	if len(pod.InitContainers) != 1 || pod.InitContainers[0].Name != "tls-sidecar" {
+		t.Fatalf("the declared init containers = %v, want the fixture's single tls-sidecar", pod.InitContainers)
 	}
-	env := map[string]EnvVar{}
-	for _, e := range deployment.Containers[0].Env {
+	container := pod.Containers[0]
+	env := map[string]corev1.EnvVar{}
+	for _, e := range container.Env {
 		env[e.Name] = e
 	}
 	for _, want := range []string{"STRIMZI_NAMESPACE", "STRIMZI_KAFKA_IMAGES", "STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES", "STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE", "STRIMZI_FULL_RECONCILIATION_INTERVAL_MS"} {
@@ -202,15 +220,23 @@ func TestValidateManifestsCarriesTheDeclaredDeployments(t *testing.T) {
 		}
 	}
 	namespace := env["STRIMZI_NAMESPACE"]
-	if namespace.Value != "" || namespace.ValueFrom == nil {
-		t.Errorf("the declared STRIMZI_NAMESPACE = %+v, want an indirect entry carrying its raw valueFrom", namespace)
+	if namespace.Value != "" || namespace.ValueFrom == nil || namespace.ValueFrom.FieldRef == nil {
+		t.Errorf("the declared STRIMZI_NAMESPACE = %+v, want an indirect entry carrying its valueFrom", namespace)
 	}
-	fieldPath, _, err := unstructured.NestedString(namespace.ValueFrom, "fieldRef", "fieldPath")
-	if err != nil || fieldPath != "metadata.annotations['olm.targetNamespaces']" {
-		t.Errorf("the declared STRIMZI_NAMESPACE's fieldRef.fieldPath = %q (err %v), want the fixture's own", fieldPath, err)
+	if fieldPath := namespace.ValueFrom.FieldRef.FieldPath; fieldPath != "metadata.annotations['olm.targetNamespaces']" {
+		t.Errorf("the declared STRIMZI_NAMESPACE's fieldRef.fieldPath = %q, want the fixture's own", fieldPath)
 	}
 	if images := env["STRIMZI_KAFKA_IMAGES"]; images.Value == "" || images.ValueFrom != nil {
 		t.Errorf("the declared STRIMZI_KAFKA_IMAGES = %+v, want a literal entry", images)
+	}
+	if len(container.EnvFrom) != 1 || container.EnvFrom[0].ConfigMapRef == nil || container.EnvFrom[0].ConfigMapRef.Name != "strimzi-operator-config" {
+		t.Errorf("the declared container envFrom = %+v, want the fixture's single configMap source", container.EnvFrom)
+	}
+	if len(pod.Volumes) != 1 || pod.Volumes[0].Name != "co-config-volume" || pod.Volumes[0].ConfigMap == nil || pod.Volumes[0].ConfigMap.Name != "strimzi-cluster-operator" {
+		t.Errorf("the declared volumes = %+v, want the fixture's single configMap volume", pod.Volumes)
+	}
+	if len(container.VolumeMounts) != 1 || container.VolumeMounts[0].Name != "co-config-volume" || container.VolumeMounts[0].MountPath != "/opt/strimzi/custom-config/" {
+		t.Errorf("the declared volume mounts = %+v, want the fixture's single co-config-volume mount", container.VolumeMounts)
 	}
 }
 

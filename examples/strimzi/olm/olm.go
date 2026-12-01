@@ -18,12 +18,15 @@
 // spec.config the Subscription this example renders does not is
 // refused the same way, before any apply: OLM injects a Subscription
 // config into the operator Deployment, replacing the CSV's env values
-// by name (the Strimzi image maps are such values), so the retained
-// field is the one bypass of every pin the waits check. The rollout
-// wait then proves the operator Deployment's effective env against the
-// committed CSV's declaration, so a Deployment still carrying an
-// injection whose spec.config was removed — OLM re-renders it away on
-// its next CSV reconcile — cannot pass as a converged rollout.
+// by name (the Strimzi image maps are such values) and injecting
+// envFrom sources, volumes, and volume mounts beside them, so the
+// retained field is the one bypass of every pin the waits check. The
+// rollout wait then proves the operator Deployment's effective runtime
+// inputs — every container's env, envFrom, and volume mounts, and the
+// pod spec's volumes — against the committed CSV's declaration, so a
+// Deployment still carrying an injection whose spec.config was removed
+// — OLM re-renders it away on its next CSV reconcile — cannot pass as
+// a converged rollout.
 //
 // The catalog server carries the CO proof's gotchas whole
 // (internal/verify/compliance, PLAN §10): the ConfigMap subPath-mounted
@@ -50,6 +53,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
 	"github.com/guzalv/kind-ocp/internal/kube"
@@ -249,7 +254,7 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	}
 	for _, deployment := range assembled.CSV.Deployments {
 		if err := waitForOperatorDeployment(ctx, client.Clientset, deployment, assembled.CSV.Name, b.wait); err != nil {
-			return fmt.Errorf("the Strimzi operator's Deployment %s did not roll out with the committed CSV's env: %w", deployment.Name, err)
+			return fmt.Errorf("the Strimzi operator's Deployment %s did not roll out with the committed CSV's runtime inputs: %w", deployment.Name, err)
 		}
 	}
 	log.Info("the Strimzi operator is running", "csv", csv)
@@ -257,10 +262,10 @@ func install(ctx context.Context, opts Options, b budgets) error {
 }
 
 // checkDeployments refuses a validated CSV whose install strategy
-// deploys nothing the rollout wait could poll or the env proof could
-// compare: OLM creates the CSV's deployments under the names the CSV
-// declares, and the proof keys every container by the name the CSV
-// declares, so those names are the wait's whole polling and comparison
+// deploys nothing the rollout wait could poll or the runtime-input
+// proof could compare: OLM creates the CSV's deployments under the
+// names the CSV declares, and the proof walks the declared containers
+// by name, so those names are the wait's whole polling and comparison
 // set.
 func checkDeployments(csv catalog.Validated) error {
 	if len(csv.Deployments) == 0 {
@@ -270,17 +275,20 @@ func checkDeployments(csv catalog.Validated) error {
 		if deployment.Name == "" {
 			return fmt.Errorf("the pinned CSV %s declares a deployment with no name — the rollout wait would poll nothing", csv.Name)
 		}
-		if len(deployment.Containers) == 0 && len(deployment.InitContainers) == 0 {
-			return fmt.Errorf("the pinned CSV %s declares the deployment %s with no containers — the rollout proof would compare no env", csv.Name, deployment.Name)
+		pod := deployment.Spec.Template.Spec
+		if len(pod.Containers) == 0 && len(pod.InitContainers) == 0 {
+			return fmt.Errorf("the pinned CSV %s declares the deployment %s with no containers — the rollout proof would compare no runtime inputs", csv.Name, deployment.Name)
 		}
-		for _, group := range []string{"container", "init container"} {
-			containers := deployment.Containers
-			if group == "init container" {
-				containers = deployment.InitContainers
-			}
-			for _, container := range containers {
+		for _, group := range []struct {
+			noun       string
+			containers []corev1.Container
+		}{
+			{"container", pod.Containers},
+			{"init container", pod.InitContainers},
+		} {
+			for _, container := range group.containers {
 				if container.Name == "" {
-					return fmt.Errorf("the pinned CSV %s declares a nameless %s of the deployment %s — the env proof keys containers by name", csv.Name, group, deployment.Name)
+					return fmt.Errorf("the pinned CSV %s declares a nameless %s of the deployment %s — the rollout proof keys containers by name", csv.Name, group.noun, deployment.Name)
 				}
 			}
 		}

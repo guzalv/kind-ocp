@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -284,7 +285,14 @@ func TestCheckDeploymentsRefusesAnUnrollableCSV(t *testing.T) {
 		},
 		{
 			name: "a CSV that declares a nameless deployment",
-			csv:  catalog.Validated{Name: "csv.v1.0.0", Deployments: []catalog.DeploymentSpec{{}, {Name: "strimzi-cluster-operator", Containers: []catalog.ContainerEnv{{Name: "operator"}}}}},
+			csv: catalog.Validated{Name: "csv.v1.0.0", Deployments: []catalog.DeploymentSpec{
+				{},
+				{Name: "strimzi-cluster-operator", Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "operator"}},
+					}},
+				}},
+			}},
 			want: "no name",
 		},
 		{
@@ -295,8 +303,12 @@ func TestCheckDeploymentsRefusesAnUnrollableCSV(t *testing.T) {
 		{
 			name: "a CSV that declares a nameless container",
 			csv: catalog.Validated{Name: "csv.v1.0.0", Deployments: []catalog.DeploymentSpec{{
-				Name:       "strimzi-cluster-operator",
-				Containers: []catalog.ContainerEnv{{Name: ""}},
+				Name: "strimzi-cluster-operator",
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: ""}},
+					}},
+				},
 			}}},
 			want: "nameless",
 		},

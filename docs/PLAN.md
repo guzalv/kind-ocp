@@ -1879,6 +1879,84 @@ every claim was read from the named source, not assumed.
   and the final run converged behind the revert (exit 0, 33 s) with
   another fresh cross-cluster proof.
 
+- Review round 2026-12-01 (on 3ada81b): the review found the proof's
+  scope one field short. The pinned OLM v0.46.0's deployment
+  initializer injects a Subscription config's envFrom sources,
+  volumes, and volume mounts into the operator Deployment
+  independently of its env (read from the initializer and its inject
+  package: each field merges on its own — envFrom appended per
+  container, volumes replaced by name at pod level, mounts replaced by
+  name per container), so with spec.config gone a rolled-out
+  Deployment carrying a stale envFrom source or a replaced volume
+  passed the env proof: a volume replaces the operator's mounted
+  inputs without touching any image map or Deployment image. The proof
+  now covers the runtime inputs whole — the pod spec's volumes and
+  every container's env, envFrom, and volumeMounts — and the
+  comparison went typed end to end: the CSV's deployment spec parses
+  through the Kubernetes YAML utilities into `appsv1.DeploymentSpec`
+  (sigs.k8s.io/yaml, promoted from an indirect dependency; the
+  validator, the proof, and the test fixtures share the one typed
+  declaration), the live entries compare directly and in order
+  (`apiequality.Semantic` per entry — the pinned OLM preserves the
+  CSV's entry order and appends its OPERATOR_CONDITION_NAME after the
+  CSV's own env, its merge modeled exactly, into containers only),
+  and the expected side carries the apiserver's defaulting for the
+  compared fields, the set read from the k8s v1.36 defaults the
+  clusters run and observed on the live operator Deployments: a
+  fieldRef's apiVersion defaults to v1 (four declared env entries omit
+  it), a secret/configMap/projected/downwardAPI volume's defaultMode
+  defaults to 420 (the committed CSV's co-config-volume omits it), a
+  projected serviceAccountToken's expirationSeconds defaults to 3600
+  (the committed CSV's kube-api-access omits it), and a volume naming
+  no source defaults to an emptyDir. A field the apiserver defaults
+  beyond that set makes a converged Deployment differ, which fails the
+  wait closed — named, never silently forgiven. The observation names
+  the field, the container, and the entry's name, never the contents,
+  and now carries the in-place remedy the spec.config refusal has
+  (review P2): an injection from a removed Subscription config is
+  re-rendered away by OLM's next CSV reconcile and the wait holds that
+  window, but a field injected directly onto the Deployment is not —
+  OLM compares the spec-hash label it wrote with the spec it would
+  render, never with the live object — so the field's own manager must
+  remove it in place.
+  Hermetic proof: four new regressions stage the removal window with
+  no spec.config anywhere, matching env and rollout status — an
+  envFrom source the CSV does not declare, a volume the CSV does not
+  declare, a replaced volume under a declared name, and a volume mount
+  the CSV does not declare — each refused naming the field and the
+  entry, never the injected contents, each proven to bite by mutation
+  (its comparison compiled out alone reproduces a false success); the
+  env regressions and the pre-apply gate with its zero-write test are
+  unchanged and were mutation-proven again beside them.
+  Live proof 2026-12-01, on the converged default prefix (arm64): the
+  rebuilt example converged first (exit 0, 30 s) — the typed comparison
+  and the defaulting model against the real apiserver, with a fresh
+  cross-cluster proof. A secret-referenced volume and an optional
+  configMap envFrom, both benign and both injected directly onto
+  cluster 2's operator Deployment under a foreign field manager with
+  no Subscription config, were each refused at the wait's full 10 m
+  bound — exit 1 naming the volume, then (after the volume's removal)
+  the envFrom source and its container, never the secret's name or the
+  envFrom's prefix, with the Deployment's resourceVersion frozen
+  through each bound (the run never writes the object OLM owns) and
+  the remedy sentence in each refusal. Each remedy — the field's
+  manager removing it in place — converged the next run (exit 0, 25 s
+  and 28 s) with fresh cross-cluster proofs, and the final state
+  carries no staging residue (the three declared volumes, no envFrom,
+  21 env entries, no spec.config, OLM healthy). Two staging mechanics
+  observed and worth recording: a pod-template patch whose rollout the
+  CSV controller observes mid-flight puts the CSV through Installing
+  and OLM's installer re-renders the Deployment (this wiped the first
+  volume staging and the first envFrom staging — the re-render is the
+  churn's remedy arriving early), while a settled injection beside a
+  Succeeded CSV survives both steady-state OLM and a fresh OLM start
+  (the run's own converge is a no-op apply that does not restart OLM);
+  and a mid-run staging loses the race on a converged cluster — the
+  waits pass in milliseconds, so the injection must be in place before
+  the run reads the Deployment (one attempt converged that way, the
+  staging landing after the proof had passed; re-staged pre-run, the
+  refusal held).
+
 ### Topology decisions (increments 3–4 will carry them)
 
 - Listener auth is PLAINTEXT, the scope's dev's-choice branch: the

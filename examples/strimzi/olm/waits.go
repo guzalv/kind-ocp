@@ -2,14 +2,12 @@ package olm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -160,35 +158,53 @@ func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string,
 // operatorConditionEnv is the one env the pinned OLM adds to every
 // container of a Deployment it renders from a CSV — the
 // OperatorCondition the CSV can patch at run time (read from the
-// pinned OLM v0.46.0's deployment renderer, which injects it after
-// the CSV's own env, into containers only). Every other env on the
-// live operator Deployment must be the committed CSV's declaration:
-// OLM renders the deployment from the CSV, and the one other writer
-// that can change a container's env — a Subscription config, merged
-// over the CSV's values by name — is exactly what this proof refuses.
+// pinned OLM v0.46.0's deployment renderer, which merges it into the
+// CSV's own env, into containers only: an env of that name replaces
+// the CSV's value in place, and one the CSV does not declare is
+// appended after the CSV's own entries). Every other runtime input on
+// the live operator Deployment must be the committed CSV's
+// declaration: OLM renders the deployment from the CSV, and the other
+// writers that can change the pod spec's volumes or a container's
+// env, envFrom, or volumeMounts — a Subscription config, whose fields
+// OLM injects independently of one another (read from the pinned
+// OLM's initializer), or a direct patch — are exactly what this proof
+// refuses.
 const operatorConditionEnv = "OPERATOR_CONDITION_NAME"
 
+// injectedInputRemedy is the rollout proof's remedy, appended to every
+// runtime-input difference the wait fails on. Two shapes reach here.
+// An injection that arrived through a Subscription config since
+// removed is re-rendered away by OLM's next CSV reconcile, and the
+// wait holds through that window on its own. A field injected
+// directly onto the Deployment is not: OLM compares the spec-hash
+// label it wrote with the spec it would render, never with the live
+// object, so a patch it did not make persists (observed live through
+// two full wait bounds) — whoever manages the field must remove it in
+// place and the run re-run, or the demo starts from a clean cluster.
+const injectedInputRemedy = "; an injection that arrived through a Subscription config since removed is re-rendered away by OLM's next CSV reconcile, and this wait holds through that window; a field injected directly onto the Deployment is not — OLM never re-renders a Deployment it did not render — so have whoever manages the field remove it in place and re-run this example, or start from a clean disposable demo cluster (kind-ocp delete removes the whole demo and its ephemeral broker data)"
+
 // waitForOperatorDeployment waits until one CSV-declared Deployment is
-// both rolled out and running exactly the env the committed CSV
-// declares for its containers: the declared entries plus OLM's fixed
-// OPERATOR_CONDITION_NAME addition on the regular containers (the
-// pinned OLM injects env into containers only, never init containers).
-// Rollout completion alone proves the name and the replica count, not
-// the effective env: a Subscription config injected earlier whose
-// spec.config was then removed stays on the Deployment until OLM's
-// next CSV reconcile re-renders it away, and a Deployment still
-// carrying the injection would satisfy a rollout-only wait while
-// running images the committed catalog never vouched for. Folding the
-// env comparison into the wait covers that window the way the Kafka
-// wait covers the operator's status-write window: the wait holds
-// until OLM's re-render rolls the injection away, and fails at its
-// own bound naming the env that never left. The observation names the
-// container and the env name only, never the value — a value on a
-// live object is another manager's content.
+// both rolled out and running exactly the runtime inputs the committed
+// CSV declares: the pod spec's volumes and every container's env,
+// envFrom, and volumeMounts — the fields through which content reaches
+// the operator process, and the fields a Subscription config or a
+// direct patch can change without touching any image or image map the
+// CSV names (the pinned OLM v0.46.0 injects a config's env, envFrom,
+// volumes, and volumeMounts independently of one another; a volume
+// replaces the operator's mounted inputs whole). Rollout completion
+// alone proves the name and the replica count, not the effective
+// inputs: an injection whose spec.config was removed stays on the
+// Deployment until OLM's next CSV reconcile re-renders it away, and a
+// field injected directly onto the Deployment stays for good. Folding
+// the comparison into the wait covers the re-render window the way
+// the Kafka wait covers the operator's status-write window: the wait
+// holds until OLM's re-render rolls the injection away, and fails at
+// its own bound naming the field and the entry's name, never the
+// contents — a value on a live object is another manager's.
 func waitForOperatorDeployment(ctx context.Context, cs kubernetes.Interface, deployment catalog.DeploymentSpec, csvName string, timeout time.Duration) error {
 	return kube.WaitForCondition(ctx, timeout,
-		fmt.Sprintf("the %s Deployment rolling out with the committed CSV's env", deployment.Name),
-		fmt.Sprintf("the %s Deployment did not roll out with the committed CSV's env", deployment.Name),
+		fmt.Sprintf("the %s Deployment rolling out with the committed CSV's runtime inputs", deployment.Name),
+		fmt.Sprintf("the %s Deployment did not roll out with the committed CSV's runtime inputs", deployment.Name),
 		func(ctx context.Context) (bool, string) {
 			d, err := cs.AppsV1().Deployments(OperatorNamespace).Get(ctx, deployment.Name, metav1.GetOptions{})
 			if err != nil {
@@ -197,148 +213,231 @@ func waitForOperatorDeployment(ctx context.Context, cs kubernetes.Interface, dep
 			if rolled, why := kube.DeploymentRolledOut(d); !rolled {
 				return false, why
 			}
-			why, ok := operatorEnvObservation(d, deployment, csvName)
+			why, ok := runtimeInputsObservation(&d.Spec.Template.Spec, &deployment.Spec.Template.Spec, csvName)
 			return ok, why
 		})
 }
 
-// operatorEnvObservation compares one live operator Deployment's
-// pod-template container env against the committed CSV's declaration,
-// returning the first difference as the wait's observation.
-func operatorEnvObservation(d *appsv1.Deployment, deployment catalog.DeploymentSpec, csvName string) (string, bool) {
-	pod := d.Spec.Template.Spec
-	if why, ok := compareContainerEnv(pod.Containers, deployment.Containers, operatorConditionEnv, csvName); !ok {
-		return why, false
-	}
-	// Init containers get no OLM env and no Subscription-config
-	// injection in the pinned OLM (both inject into containers only),
-	// so their expected env is the declaration alone.
-	if why, ok := compareContainerEnv(pod.InitContainers, deployment.InitContainers, "", ""); !ok {
-		return why, false
+// runtimeInputsObservation compares one live operator Deployment's
+// runtime inputs — the pod spec's volumes and every container's env,
+// envFrom, and volumeMounts — against what the committed CSV declares,
+// returning the first difference as the wait's observation: the
+// declaration with OLM's one fixed env addition merged in and the
+// apiserver's defaulting applied, which is exactly what the pinned OLM
+// renders from that declaration and the live apiserver serves.
+func runtimeInputsObservation(live, declared *corev1.PodSpec, csvName string) (string, bool) {
+	expected := servedRuntimeInputs(declared, csvName)
+	if why := podInputsDifference(&expected, live); why != "" {
+		return why + injectedInputRemedy, false
 	}
 	return "", true
 }
 
-// compareContainerEnv compares one container group of the live
-// Deployment against the CSV's declaration. operatorCondition, when
-// nonempty, is the env name OLM adds to every declared container with
-// the CSV's name as its value — the one fixed addition the live group
-// may carry beyond its declaration.
-func compareContainerEnv(live []corev1.Container, declared []catalog.ContainerEnv, operatorCondition, csvName string) (string, bool) {
-	expected := make(map[string][]catalog.EnvVar, len(declared))
-	for _, c := range declared {
-		env := c.Env
-		if operatorCondition != "" {
-			// A fresh slice, never an append over the shared
-			// assembly's backing array.
-			env = append(slices.Clone(c.Env), catalog.EnvVar{Name: operatorCondition, Value: csvName})
-		}
-		expected[c.Name] = env
+// podInputsDifference returns the first runtime-input difference
+// between the live pod spec and the expected one, naming the field and
+// the entry's name only.
+func podInputsDifference(expected, live *corev1.PodSpec) string {
+	if why := entriesDifference("volume", expected.Volumes, live.Volumes, volumeName); why != "" {
+		return "the pod spec " + why
 	}
-	liveEnv := make(map[string][]corev1.EnvVar, len(live))
-	for i := range live {
-		liveEnv[live[i].Name] = live[i].Env
+	if why := containersDifference(expected.Containers, live.Containers, "container"); why != "" {
+		return why
 	}
-	for name, want := range expected {
-		got, ok := liveEnv[name]
-		if !ok {
-			return fmt.Sprintf("the Deployment does not run the container %s the committed CSV declares", name), false
-		}
-		if why, ok := envDifference(want, got); !ok {
-			return fmt.Sprintf("the container %s %s", name, why), false
-		}
-	}
-	for name := range liveEnv {
-		if _, ok := expected[name]; !ok {
-			return fmt.Sprintf("the Deployment runs the container %s, which the committed CSV does not declare", name), false
-		}
-	}
-	return "", true
+	return containersDifference(expected.InitContainers, live.InitContainers, "init container")
 }
 
-// envDifference names the first difference between the env the
-// committed CSV declares for one container and the env the live
-// Deployment's container carries — a missing entry, an entry the CSV
-// does not declare (an injected override), or an entry whose value
-// differs — never the value itself.
-func envDifference(declared []catalog.EnvVar, live []corev1.EnvVar) (string, bool) {
-	expectedKeys := make(map[string]string, len(declared))
-	for _, env := range declared {
-		expectedKeys[env.Name] = envEntryKey(env.Name, env.Value, env.ValueFrom)
+// containersDifference compares one container group of the live
+// Deployment against the expected one. The comparison is ordered: the
+// pinned OLM preserves the CSV's container order when it renders, so
+// the first divergence names the injected, missing, or replaced
+// container.
+func containersDifference(expected, live []corev1.Container, noun string) string {
+	if len(live) != len(expected) {
+		return fmt.Sprintf("the Deployment runs %d %s(s) where the committed CSV declares %d", len(live), noun, len(expected))
 	}
-	liveKeys := make(map[string]string, len(live))
-	for _, env := range live {
-		liveKeys[env.Name] = liveEnvEntryKey(env)
-	}
-	for name, want := range expectedKeys {
-		got, ok := liveKeys[name]
-		if !ok {
-			return fmt.Sprintf("does not carry the env %s the committed CSV declares", name), false
+	for i := range expected {
+		if live[i].Name != expected[i].Name {
+			return fmt.Sprintf("the Deployment runs the %s %s where the committed CSV declares %s", noun, live[i].Name, expected[i].Name)
 		}
-		if got != want {
-			return fmt.Sprintf("carries a different value for the env %s than the committed CSV declares", name), false
+		if why := entriesDifference("env entry", expected[i].Env, live[i].Env, envEntryName); why != "" {
+			return fmt.Sprintf("the %s %s %s", noun, expected[i].Name, why)
 		}
-	}
-	for name := range liveKeys {
-		if _, ok := expectedKeys[name]; !ok {
-			return fmt.Sprintf("carries the env %s, which the committed CSV does not declare — an injected override", name), false
+		if why := entriesDifference("envFrom source", expected[i].EnvFrom, live[i].EnvFrom, envFromName); why != "" {
+			return fmt.Sprintf("the %s %s %s", noun, expected[i].Name, why)
+		}
+		if why := entriesDifference("volume mount", expected[i].VolumeMounts, live[i].VolumeMounts, volumeMountName); why != "" {
+			return fmt.Sprintf("the %s %s %s", noun, expected[i].Name, why)
 		}
 	}
-	return "", true
+	return ""
 }
 
-// envEntryKey renders one declared env entry as the deterministic
-// comparison key: the entry in the API's own empty-value shape (an
-// empty literal value occupies no key), with the valueFrom normalized.
-// encoding/json marshals map keys in sorted order, so entries equal
-// under the API server's defaulting render equal keys and an injected
-// override never does.
-func envEntryKey(name, value string, valueFrom map[string]any) string {
-	entry := map[string]any{"name": name}
-	if value != "" {
-		entry["value"] = value
+// entriesDifference names the first position at which the live entries
+// diverge from the expected ones, reporting entry names only, never
+// the entries' contents: a declared entry the live list does not
+// carry, an entry carried under a different name, an entry whose
+// definition differs from the declaration (an injected override that
+// replaced it), or an entry beyond the declaration (an injected
+// override that added it). The comparison is ordered — the pinned OLM
+// preserves the CSV's entry order when it renders, replacing values in
+// place and appending its additions — so the first divergence names
+// the injected or missing entry.
+func entriesDifference[T any](noun string, expected, live []T, nameOf func(T) string) string {
+	for i := range expected {
+		if i == len(live) {
+			return fmt.Sprintf("does not carry the %s %s the committed CSV declares", noun, nameOf(expected[i]))
+		}
+		if !apiequality.Semantic.DeepEqual(expected[i], live[i]) {
+			if nameOf(expected[i]) == nameOf(live[i]) {
+				return fmt.Sprintf("carries a different %s %s than the committed CSV declares", noun, nameOf(expected[i]))
+			}
+			return fmt.Sprintf("carries the %s %s where the committed CSV declares %s", noun, nameOf(live[i]), nameOf(expected[i]))
+		}
 	}
-	if valueFrom != nil {
-		entry["valueFrom"] = normalizeValueFrom(valueFrom)
+	if len(live) > len(expected) {
+		return fmt.Sprintf("carries the %s %s, which the committed CSV does not declare — an injected override", noun, nameOf(live[len(expected)]))
 	}
-	encoded, err := json.Marshal(entry)
-	if err != nil {
-		return fmt.Sprintf("%s: unencodable value: %v", name, err)
-	}
-	return string(encoded)
+	return ""
 }
 
-// liveEnvEntryKey renders one live Deployment env entry as the same
-// key, through the typed entry's own JSON shape.
-func liveEnvEntryKey(env corev1.EnvVar) string {
-	var valueFrom map[string]any
-	if env.ValueFrom != nil {
-		encoded, err := json.Marshal(env.ValueFrom)
-		if err != nil {
-			return fmt.Sprintf("%s: unencodable valueFrom: %v", env.Name, err)
-		}
-		if err := json.Unmarshal(encoded, &valueFrom); err != nil {
-			return fmt.Sprintf("%s: undecodable valueFrom: %v", env.Name, err)
-		}
+// envEntryName, envFromName, volumeName, and volumeMountName name one
+// entry of their field by its identifier — an env's name, an envFrom
+// source's referenced object, a volume's name, a mount's volume name —
+// which is all the observation ever reports of a live entry.
+func envEntryName(env corev1.EnvVar) string           { return env.Name }
+func volumeName(volume corev1.Volume) string          { return volume.Name }
+func volumeMountName(mount corev1.VolumeMount) string { return mount.Name }
+
+// envFromName names one envFrom source by the object it references:
+// an envFrom entry has no name of its own, and the reference is its
+// identity — the referenced object's name is metadata, not content.
+func envFromName(source corev1.EnvFromSource) string {
+	switch {
+	case source.ConfigMapRef != nil:
+		return "configMap " + source.ConfigMapRef.Name
+	case source.SecretRef != nil:
+		return "Secret " + source.SecretRef.Name
+	default:
+		return "with no source named"
 	}
-	return envEntryKey(env.Name, env.Value, valueFrom)
 }
 
-// normalizeValueFrom returns the valueFrom tree with the API server's
-// defaulting removed: a fieldRef's apiVersion is defaulted to v1 where
-// a CSV declaration omits it, so that key is dropped wherever it
-// appears in the tree. Everything else must match exactly.
-func normalizeValueFrom(valueFrom map[string]any) map[string]any {
-	out := make(map[string]any, len(valueFrom))
-	for key, value := range valueFrom {
-		if nested, ok := value.(map[string]any); ok {
-			out[key] = normalizeValueFrom(nested)
-			continue
-		}
-		if key == "apiVersion" {
-			continue
-		}
-		out[key] = value
+// servedRuntimeInputs returns the runtime inputs the live operator
+// Deployment carries when it is exactly what the committed CSV
+// declares: the declared pod template spec with OLM's one fixed env
+// addition merged into every container the way the pinned OLM merges
+// it (an env of that name replaces the CSV's value in place, and one
+// the CSV does not declare is appended after the CSV's own entries —
+// the pinned OLM injects env into containers only, never init
+// containers), and with the apiserver's defaulting applied to the
+// compared fields. A field the apiserver defaults beyond the set
+// below makes a converged deployment differ, which fails the wait
+// closed — named, never silently forgiven.
+func servedRuntimeInputs(declared *corev1.PodSpec, csvName string) corev1.PodSpec {
+	served := *declared.DeepCopy()
+	for i := range served.Containers {
+		mergeOperatorConditionEnv(&served.Containers[i], csvName)
 	}
-	return out
+	defaultServedInputs(&served)
+	return served
+}
+
+// mergeOperatorConditionEnv merges OLM's one fixed env addition into
+// one container exactly the way the pinned OLM's merge does: an env of
+// that name takes the CSV's name as its value in place, and an env the
+// CSV does not declare is appended after the CSV's own entries.
+func mergeOperatorConditionEnv(container *corev1.Container, csvName string) {
+	for i := range container.Env {
+		if container.Env[i].Name == operatorConditionEnv {
+			container.Env[i].Value = csvName
+			return
+		}
+	}
+	container.Env = append(container.Env, corev1.EnvVar{Name: operatorConditionEnv, Value: csvName})
+}
+
+// defaultServedInputs applies to the expected side the defaulting the
+// live apiserver applies to the compared fields when it stores the
+// Deployment OLM rendered — the set read from the kube v1.36
+// defaults the clusters run and observed on the live operator
+// Deployments: a fieldRef's apiVersion defaults to v1 where the
+// declaration omits it (inside env entries and downward-API volume
+// items), a secret, configMap, projected, or downwardAPI volume's
+// defaultMode defaults to 420, a projected serviceAccountToken's
+// expirationSeconds defaults to one hour, and a volume that names no
+// source at all defaults to an emptyDir. Nothing else in the compared
+// fields is defaulted: envFrom sources, volume mounts, and emptyDir
+// sizeLimits are served as declared.
+func defaultServedInputs(pod *corev1.PodSpec) {
+	for i := range pod.Containers {
+		defaultContainerInputs(&pod.Containers[i])
+	}
+	for i := range pod.InitContainers {
+		defaultContainerInputs(&pod.InitContainers[i])
+	}
+	for i := range pod.Volumes {
+		defaultVolumeInputs(&pod.Volumes[i])
+	}
+}
+
+// defaultContainerInputs defaults one container's env entries.
+func defaultContainerInputs(container *corev1.Container) {
+	for i := range container.Env {
+		if from := container.Env[i].ValueFrom; from != nil {
+			defaultFieldRefAPIVersion(from.FieldRef)
+		}
+	}
+}
+
+// defaultVolumeInputs defaults one volume, the source kinds the
+// apiserver defaults.
+func defaultVolumeInputs(volume *corev1.Volume) {
+	switch {
+	case volume.Secret != nil:
+		defaultPtr(&volume.Secret.DefaultMode, int32(420))
+	case volume.ConfigMap != nil:
+		defaultPtr(&volume.ConfigMap.DefaultMode, int32(420))
+	case volume.DownwardAPI != nil:
+		defaultPtr(&volume.DownwardAPI.DefaultMode, int32(420))
+		for i := range volume.DownwardAPI.Items {
+			defaultFieldRefAPIVersion(volume.DownwardAPI.Items[i].FieldRef)
+		}
+	case volume.Projected != nil:
+		defaultPtr(&volume.Projected.DefaultMode, int32(420))
+		for i := range volume.Projected.Sources {
+			source := &volume.Projected.Sources[i]
+			if token := source.ServiceAccountToken; token != nil {
+				defaultPtr(&token.ExpirationSeconds, int64(3600))
+			}
+			if source.DownwardAPI != nil {
+				for j := range source.DownwardAPI.Items {
+					defaultFieldRefAPIVersion(source.DownwardAPI.Items[j].FieldRef)
+				}
+			}
+		}
+	default:
+		// A volume that names no source at all defaults to an
+		// emptyDir.
+		if volume.VolumeSource == (corev1.VolumeSource{}) {
+			volume.EmptyDir = &corev1.EmptyDirVolumeSource{}
+		}
+	}
+}
+
+// defaultFieldRefAPIVersion defaults one field reference's apiVersion
+// to v1, the one defaulting inside an env entry or a downward-API
+// volume item.
+func defaultFieldRefAPIVersion(ref *corev1.ObjectFieldSelector) {
+	if ref != nil && ref.APIVersion == "" {
+		ref.APIVersion = "v1"
+	}
+}
+
+// defaultPtr sets one omitted pointer field of the expected side to
+// the value the apiserver defaults it to.
+func defaultPtr[T any](field **T, value T) {
+	if *field == nil {
+		set := value
+		*field = &set
+	}
 }

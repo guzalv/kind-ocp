@@ -27,6 +27,9 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	sigsyaml "sigs.k8s.io/yaml"
 
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
 )
@@ -82,60 +85,26 @@ func splitStrimziImageMap(value string) []string {
 
 // csv is the parsed shape of a Strimzi bundle's
 // ClusterServiceVersion — the fields the validator and the assembly
-// read.
+// read. Parsed through the Kubernetes YAML utilities (YAML to JSON to
+// the API's own types), so the deployment spec arrives in the same
+// typed shape OLM renders the operator Deployment from and the live
+// apiserver serves.
 type csv struct {
 	Metadata struct {
-		Name string `yaml:"name"`
-	} `yaml:"metadata"`
+		Name string `json:"name"`
+	} `json:"metadata"`
 	Spec struct {
-		Version                   string         `yaml:"version"`
-		RelatedImages             []RelatedImage `yaml:"relatedImages"`
+		Version                   string         `json:"version"`
+		RelatedImages             []RelatedImage `json:"relatedImages"`
 		CustomResourceDefinitions struct {
-			Owned []CRD `yaml:"owned"`
-		} `yaml:"customresourcedefinitions"`
+			Owned []CRD `json:"owned"`
+		} `json:"customresourcedefinitions"`
 		Install struct {
 			Spec struct {
-				Deployments []csvDeployment `yaml:"deployments"`
-			} `yaml:"spec"`
-		} `yaml:"install"`
-	} `yaml:"spec"`
-}
-
-// csvDeployment is one install-strategy deployment.
-type csvDeployment struct {
-	Name string `yaml:"name"`
-	Spec struct {
-		Template struct {
-			Spec struct {
-				Containers     []csvContainer `yaml:"containers"`
-				InitContainers []csvContainer `yaml:"initContainers"`
-			} `yaml:"spec"`
-		} `yaml:"template"`
-	} `yaml:"spec"`
-}
-
-// csvContainer is one container (or init container) of a deployment's
-// pod template.
-type csvContainer struct {
-	Name  string   `yaml:"name"`
-	Image string   `yaml:"image"`
-	Env   []EnvVar `yaml:"env"`
-}
-
-// EnvVar is one env entry of a CSV install deployment's container: a
-// name, a literal value, and — for an indirect value — the raw
-// valueFrom object exactly as the CSV declares it. Two readers share
-// it: the validator (a recognized image env must hold its references
-// as a literal, so any valueFrom there is a refusal no matter which
-// source it names — the committed CSV's STRIMZI_NAMESPACE reads
-// olm.targetNamespaces through a fieldRef) and the install's rollout
-// proof, which compares the live operator Deployment's env against the
-// declaration so an injected Subscription config cannot pass as the
-// CSV's deployment (the olm package's wait).
-type EnvVar struct {
-	Name      string         `yaml:"name"`
-	Value     string         `yaml:"value"`
-	ValueFrom map[string]any `yaml:"valueFrom"`
+				Deployments []DeploymentSpec `json:"deployments"`
+			} `json:"spec"`
+		} `json:"install"`
+	} `json:"spec"`
 }
 
 // CRD is one CustomResourceDefinition the CSV owns.
@@ -155,10 +124,11 @@ type RelatedImage struct {
 // validation: the identity and image references the regeneration tool
 // verifies multi-arch, the owned APIs and related images the
 // catalog assembly renders, and the install-strategy deployments OLM
-// creates — the names the example's rollout wait polls and the
-// declared container env its env proof compares against the live
-// operator Deployment. Every image reference it carries is an exact
-// digest reference.
+// creates — the names the example's rollout wait polls and the declared
+// pod template spec whose runtime inputs (every container's env,
+// envFrom, and volumeMounts, and the pod spec's volumes) its proof
+// compares against the live operator Deployment. Every image reference
+// it carries is an exact digest reference.
 type Validated struct {
 	Name          string
 	Version       string
@@ -169,25 +139,17 @@ type Validated struct {
 }
 
 // DeploymentSpec is one install-strategy deployment the CSV declares:
-// the name OLM creates it under, and the pod-template containers whose
-// env the install's rollout proof compares against the live operator
-// Deployment. OLM renders the deployment from this declaration, so an
-// env difference on the live object is an injected override — the olm
-// package's wait names OLM's one fixed env addition.
+// the name OLM creates it under, and the pod template spec in the
+// Kubernetes API's own types — the runtime inputs OLM renders from
+// this declaration (its one fixed env addition aside), so a difference
+// on the live operator Deployment is an injected override (the olm
+// package's wait names it). The json tags are the CSV's own YAML
+// shape, the shape the Kubernetes YAML utilities parse the declaration
+// through.
 type DeploymentSpec struct {
-	Name string
-	// Containers and InitContainers are the deployment's pod-template
-	// containers in declaration order, keyed by name for the env
-	// comparison.
-	Containers     []ContainerEnv
-	InitContainers []ContainerEnv
-}
-
-// ContainerEnv is the env one container (or init container) of a CSV
-// install deployment declares.
-type ContainerEnv struct {
-	Name string
-	Env  []EnvVar
+	Name string `json:"name"`
+	// Spec is the deployment spec exactly as the CSV declares it.
+	Spec appsv1.DeploymentSpec `json:"spec"`
 }
 
 // ValidateManifests finds a manifest set's single
@@ -228,7 +190,7 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		return nil, errors.New("the manifest set carries no ClusterServiceVersion")
 	}
 	var parsed csv
-	if err := yaml.Unmarshal(manifests[csvName], &parsed); err != nil {
+	if err := sigsyaml.Unmarshal(manifests[csvName], &parsed); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", csvName, err)
 	}
 	if parsed.Metadata.Name == "" || parsed.Spec.Version == "" {
@@ -262,14 +224,7 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		return nil, fmt.Errorf("%s maps Kafka %s to %s, but the pins package records %s — move the Kafka image pin with the bundle", csvName, strimizipins.KafkaVersion, pinnedKafka, strimizipins.KafkaImage)
 	}
 
-	deployments := make([]DeploymentSpec, 0, len(parsed.Spec.Install.Spec.Deployments))
-	for _, d := range parsed.Spec.Install.Spec.Deployments {
-		deployments = append(deployments, DeploymentSpec{
-			Name:           d.Name,
-			Containers:     containerEnvs(d.Spec.Template.Spec.Containers),
-			InitContainers: containerEnvs(d.Spec.Template.Spec.InitContainers),
-		})
-	}
+	deployments := parsed.Spec.Install.Spec.Deployments
 
 	return &Validated{
 		Name:          parsed.Metadata.Name,
@@ -281,16 +236,8 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	}, nil
 }
 
-// containerEnvs carries one deployment's declared container group into
+// containerEnvs carried one deployment's declared container group into
 // the validated deployment spec.
-func containerEnvs(containers []csvContainer) []ContainerEnv {
-	out := make([]ContainerEnv, 0, len(containers))
-	for _, c := range containers {
-		out = append(out, ContainerEnv{Name: c.Name, Env: c.Env})
-	}
-	return out
-}
-
 // deploymentImages collects every image reference the CSV's install
 // deployments carry — the images of the containers and the init
 // containers, and the references inside the image-carrying env values
@@ -307,7 +254,7 @@ func deploymentImages(parsed csv) (images []string, kafkaImages map[string]strin
 	kafkaImages = map[string]string{}
 	for _, d := range parsed.Spec.Install.Spec.Deployments {
 		pod := d.Spec.Template.Spec
-		for _, group := range [][]csvContainer{pod.Containers, pod.InitContainers} {
+		for _, group := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
 			for _, container := range group {
 				images = append(images, container.Image)
 				for _, env := range container.Env {
