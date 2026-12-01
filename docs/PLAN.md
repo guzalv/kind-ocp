@@ -1400,80 +1400,106 @@ Decisions beyond the sources:
 
   - [x] 1. **Release build and the local smoke gate.** `make release`
     builds `dist/kind-ocp-{linux,darwin}-{amd64,arm64}` plus
-    `dist/SHA256SUMS` — the five files a tag's GitHub release attaches.
-    The build entry points are phony and always build: a file target
-    keyed on the artifact output leaves a stale binary in place when
-    the source changes or the tree already holds the artifacts
-    (downloaded, or built before), and Go's build cache makes an
-    unconditional rebuild cheap — the review round on the first
-    landing caught exactly the stale binary. A runner that can only
-    build its own platform builds its pair through
-    `release-linux`/`release-darwin` (the darwin builds need the macOS
-    SDK), and `make release` runs both, then the checksums through a
-    sub-make so `make -j release` stays ordered — checksums follow
-    both builds. Linux builds with `CGO_ENABLED=0` (the linux ACL
-    path is pure Go; the artifacts come out static ELF — no dynamic
-    loader, so they run on musl), darwin with `CGO_ENABLED=1` (the
-    state tree's extended-ACL checks fail closed without cgo, so
-    darwin needs the macOS toolchain; either darwin arch builds on
-    one darwin host through the universal SDK). `make
+    `dist/SHA256SUMS` — the five files a tag's GitHub release
+    attaches. The build entry points are phony and always build, so
+    no invocation is ever answered from a stale binary (a file target
+    keyed on the artifact output would leave one in place when the
+    source changes or the tree already holds artifacts; Go's build
+    cache makes an unconditional rebuild cheap). A runner that can
+    only build its own platform builds its pair through
+    `release-linux`/`release-darwin` (the darwin builds need the
+    macOS SDK), and `make release` runs both, then the checksums
+    through a sub-make so `make -j release` stays ordered. Linux
+    builds with `CGO_ENABLED=0` (the linux ACL path is pure Go; the
+    artifacts come out static ELF — no dynamic loader, so they run on
+    musl), darwin with `CGO_ENABLED=1` (the state tree's
+    extended-ACL checks fail closed without cgo; either darwin arch
+    builds on one darwin host through the universal SDK). `make
     release-checksums` is assembly-only: it hashes exactly the four
     artifact names (never a glob of whatever else dist/ holds), fails
-    on a missing artifact without invoking any build, and writes the
-    manifest by atomic replace so a failure never trades a valid
-    SHA256SUMS for a partial one — the release workflow's assembly
-    job regenerates the manifest over downloaded artifacts through
-    it. `DIST=<dir>` relocates the output. `tools/release/
-    local-gate.sh` builds through the make targets with `DIST` pointed
-    at its own scratch directory — never the checkout's dist/, which
-    the gate has no business clearing — asserts each artifact's
-    `file(1)` format and its embedded build settings (`go version
-    -m`: CGO_ENABLED=0 on the linux pair, 1 on the darwin pair — a
-    static ELF proves no dynamic loader, not the build setting),
-    checks `SHA256SUMS` is exactly four `<64 hex>  <name>` lines and
-    verifies it, then smokes every artifact on its platform:
-    `--help` must exit 0 with the usage banner (the artifact
-    executed), the linux binaries in `alpine:3.20` containers of
-    their own architecture with no Docker socket mounted (the run
-    must refuse with "kind-ocp requires Docker"), the darwin
-    binaries natively (arm64 directly, amd64 under `arch -x86_64`)
-    through a read-only `kubeconfig` lookup against a gate-unique
-    prefix and a fresh state root, which must end in "no state record
-    and no live cluster" — the state walk passing the macOS
-    extended-ACL checks is the cgo proof. A negative control closes
-    the loop: a deliberately `CGO_ENABLED=0` darwin build must fail
-    the same smoke with the cgo refusal, so the positive smokes'
-    silence is evidence, not vacuity. No positive smoke output may
-    contain the refusal; no containers or state may be left behind;
+    on a missing artifact without invoking any build, refuses a
+    directory at the manifest path, and assembles the manifest under
+    a mktemp-unique temp name that is renamed into place only after
+    the hashing succeeds and removed on failure — so a failure never
+    trades a valid SHA256SUMS for a partial one and never touches an
+    unrelated file. The release workflow's assembly job regenerates
+    the manifest over downloaded artifacts through it. `DIST=<dir>`
+    relocates the output, quoted throughout so a path with spaces
+    works. `tools/release/local-gate.sh` builds through the make
+    targets with `DIST` pointed at its own scratch directory — never
+    the checkout's dist/, which the gate has no business clearing —
+    asserts each artifact's `file(1)` format and its embedded build
+    settings (`go version -m`: CGO_ENABLED=0 on the linux pair, 1 on
+    the darwin pair — a static ELF proves no dynamic loader, not the
+    build setting), checks `SHA256SUMS` is exactly four
+    `<64 hex>  <name>` lines and verifies it, and asserts the
+    checksum target's own failure contract (assembly-only
+    regeneration, unique temp name, directory and missing-artifact
+    refusals) against colliding scratch trees. Then it smokes every
+    artifact on its platform: `--help` must exit 0 with the usage
+    banner, the linux binaries in `alpine:3.20` containers of their
+    own architecture with no Docker socket mounted (the run must
+    refuse with "kind-ocp requires Docker"), the darwin binaries
+    natively (arm64 directly, amd64 under `arch -x86_64`) through a
+    read-only `kubeconfig` lookup against a gate-unique prefix and a
+    fresh state root, which must end in "no state record and no live
+    cluster" — the state walk passing the macOS extended-ACL checks
+    is the cgo proof. A negative control closes the loop: a
+    deliberately `CGO_ENABLED=0` darwin build must fail the same
+    smoke with the cgo refusal, so the positive smokes' silence is
+    evidence, not vacuity. No containers or state are left behind;
     the daemon's other clusters (the default prefix) are never
-    referenced. A `version` command landed in this increment's first
-    pass and was vetoed by the review's simplicity gate — the roadmap
-    requires platform identity and execution, which `file(1)`,
-    `go version -m`, and `--help` already prove without a new public
-    command — and is gone with its package and the VERSION ldflags
-    plumbing.
-  - [ ] 2. **Staged release workflow and its contract test.** The
-    tag-push workflow, staged at `tools/release/workflow.yaml`
-    (`.github/` is protected for workflow sessions; the check-pins
-    precedent): trigger on `push` of `v*` tags; linux artifacts built
-    and container-smoked on an ubuntu runner, darwin artifacts built
-    and natively smoked on a macOS runner (cgo needs the macOS
-    toolchain); each build job runs the same make targets the local
-    gate runs; a release job — the only job granted `contents: write`,
-    over a workflow-level `contents: read` — assembles the five
-    files, regenerates `SHA256SUMS` over the downloaded set, and
-    creates or updates a DRAFT release, never publishing it.
-    SHA-pinned actions with version comments,
-    `persist-credentials: false`, an explicit timeout, no secrets,
-    and no reference to the file's own location so the authorized
-    move is a pure `git mv`. A no-network Go contract test holds
-    these invariants against the real file at either known path
-    (staged or operative), with a mutation table that breaks each
-    one and requires the check to refuse it;
+    referenced. No `version` command: the roadmap requires platform
+    identity and execution, which `file(1)`, `go version -m`, and
+    `--help` already prove without a new public command.
+  - [x] 2. **Staged release workflow and its contract test.** The
+    tag-push workflow is staged at `tools/release/workflow.yaml`
+    (`.github/` is protected for workflow sessions; the pins-stale
+    precedent): it triggers on `push` of `v*` tags only. Two build
+    jobs, each running the same make targets the local gate runs.
+    `build-linux` is a matrix over the two linux architectures, each
+    leg on its own architecture's runner (`ubuntu-24.04` /
+    `ubuntu-24.04-arm` — native arm64 hardware, not QEMU emulation),
+    building both linux artifacts through `make release-linux`,
+    asserting their embedded CGO_ENABLED=0 through `go version -m`,
+    smoking the leg's artifact — native `--help`, plus a socket-less
+    `alpine:3.20` container probe that must refuse with "kind-ocp
+    requires Docker" (musl execution) — and uploading it.
+    `build-darwin` runs on `macos-latest` (cgo needs the macOS
+    toolchain; the universal SDK builds both darwin arches on one
+    host), builds through `make release-darwin`, asserts
+    CGO_ENABLED=1, and smokes both artifacts natively — arm64
+    directly, amd64 under Rosetta with a preflight that names the
+    missing prerequisite if it is absent. Hosted macOS runners ship
+    no Docker daemon, so the workflow's darwin smoke is `--help`
+    only; the state-walk cgo proof and its negative control stay
+    with the local gate. The `release` job — the only job granted
+    `contents: write`, over a workflow-level `contents: read` —
+    downloads the four artifacts flat into `dist/`
+    (`merge-multiple`), regenerates `SHA256SUMS` through `make
+    release-checksums` (assembly-only: a missing artifact fails the
+    job, and no build ever runs there), verifies the manifest with
+    the consumer command, and creates or updates a DRAFT release of
+    the tag with the five files through the preinstalled gh CLI —
+    never publishing; no third-party release action, and gh
+    authenticates with the ephemeral job token (`github.token`), so
+    no secret is referenced. Actions are SHA-pinned with version
+    comments (`actions/checkout` and `actions/setup-go` byte-equal
+    ci.yaml's pins; `upload-artifact` v7.0.2 and `download-artifact`
+    v8.0.2 pinned to their release commits), every checkout runs
+    `persist-credentials: false`, every job carries an explicit
+    timeout, and nothing in the file names its own location — the
+    authorized move is a pure `git mv`. A no-network Go contract
+    test (`tools/release/workflow_contract_test.go`, running under
+    `make test`) holds these invariants against the real file at
+    either known path (staged or operative; both existing fails the
+    test), with a 42-case mutation table that breaks each invariant
+    and requires the check to refuse it naming the break.
     `tools/release/MOVE.md` records the authorized-session steps:
-    the `git mv` into `.github/workflows/`, the tag push, the remote
-    draft validation (checksum verify plus per-artifact smoke), and
-    the publish.
+    the `git mv` into `.github/workflows/release-binaries.yaml`, the
+    tag push, the remote draft validation (checksum verify plus
+    per-artifact smoke, including the darwin state-walk cgo proof on
+    a daemon-bearing macOS machine), and the publish.
   - [ ] 3. **Docs and design record.** A minimal README "Release
     binaries" note — the artifact names and the checksum-verify
     commands on both linux and macOS (the README rework below carries

@@ -1,47 +1,34 @@
 #!/usr/bin/env bash
-# local-gate.sh — gates the release artifacts: builds them through the
-# Makefile's own release targets (the single source of the build
-# commands) into a private scratch DIST — never the checkout's dist/,
-# which the gate has no business clearing — and proves every artifact
-# is what it claims to be and runs on its platform. NOT part of CI: the
-# release workflow (increment 2 stages it beside this gate; MOVE.md
-# there records its authorized move to .github/workflows/) is the
-# operative tag-push path; this gate covers what a macOS + Docker
-# Desktop machine can prove — which is all of it: this host builds
-# every target (darwin natively with cgo, amd64 through the universal
-# SDK; linux with CGO_ENABLED=0) and runs every artifact (linux in
-# containers, darwin natively).
+# local-gate.sh — gates the release artifacts on a macOS + Docker
+# Desktop machine: builds them through the Makefile's own release
+# targets (the single source of the build commands) into a private
+# scratch DIST — never the checkout's dist/, which the gate has no
+# business clearing — and proves every artifact is what it claims to
+# be and runs on its platform. NOT part of CI: the release workflow
+# staged beside this gate is the operative tag-push path (MOVE.md
+# there records its authorized move). This host can prove all of it:
+# it builds every target (darwin natively with cgo, amd64 through the
+# universal SDK; linux with CGO_ENABLED=0) and runs every artifact.
 #
-# What each artifact must prove:
-#   - file(1) names its container format: static ELF for the linux
-#     builds (no dynamic loader — the artifact must run on musl) and
-#     Mach-O of the right arch for the darwin builds.
-#   - go version -m reads the artifact's embedded build settings, and
-#     they record the CGO_ENABLED the build contract requires: 0 for
-#     the linux pair, 1 for the darwin pair. A static ELF proves no
-#     dynamic-loader dependency, not the build setting behind it; the
-#     darwin behavior smoke below is the stronger cgo proof.
-#   - The artifact executes on its platform: `--help` exits 0 with the
-#     usage banner. The linux binaries also run in alpine:3.20
-#     containers of their own architecture with no Docker socket
-#     mounted; a kubeconfig probe there must refuse with "kind-ocp
-#     requires Docker" — the binary executed far enough to probe for
-#     Docker, and nothing it could reach was touched. The darwin
-#     binaries also run natively (arm64 directly, amd64 under
-#     arch -x86_64) through a read-only kubeconfig lookup against a
-#     gate-unique prefix and a fresh state root; the run must end in
-#     "no state record and no live cluster", having walked the state
-#     tree — the macOS extended-ACL checks on that walk are the cgo
-#     proof, and a CGO_ENABLED=0 darwin build refuses the same walk
-#     outright. The negative control at the end proves that refusal
-#     happens, so the positive smoke's silence is evidence, not
-#     vacuity.
-#   - No positive smoke output may contain "require a cgo build": a
-#     darwin artifact that fails its own ACL checks is mis-built, and
-#     the gate must not read a refusal as a pass.
-#   - SHA256SUMS is exactly four "<64 hex>  <name>" lines over the
-#     artifact set and verifies (sha256sum -c, or shasum -a 256 -c
-#     where macOS ships no sha256sum).
+# What the gate asserts, per artifact: file(1) names the container
+# format (static ELF linux, Mach-O darwin); go version -m records the
+# CGO_ENABLED the build contract requires (0 linux, 1 darwin — a
+# static ELF proves no dynamic loader, not the setting behind it);
+# --help exits 0 with the usage banner; the linux pair also runs in
+# alpine:3.20 containers of its own architecture with no Docker
+# socket mounted, where a kubeconfig probe must refuse with "kind-ocp
+# requires Docker"; the darwin pair also walks the state tree
+# read-only against a gate-unique prefix and a fresh state root,
+# ending in "no state record and no live cluster" — the macOS
+# extended-ACL checks on that walk exist only in a cgo build, so it
+# is the cgo proof, and the negative control (a deliberately
+# CGO_ENABLED=0 darwin build must refuse the same walk with the cgo
+# error) proves the discriminator bites, so no positive smoke may
+# print that refusal. SHA256SUMS is exactly four "<64 hex>  <name>"
+# lines over the artifact set and verifies, and the checksum target's
+# own failure contract (assembly-only, unique temp name, directory
+# and missing-artifact refusals) is asserted against colliding
+# scratch trees.
 #
 # Discipline: the gate never creates or deletes clusters. Every probe
 # uses a gate-unique prefix and a fresh state root under a scratch
@@ -151,6 +138,13 @@ gate_build() {
   pass "five files built; linux pair static ELF with CGO_ENABLED=0, darwin pair Mach-O with CGO_ENABLED=1"
 }
 
+# verify_manifest DIR — check DIR/SHA256SUMS against the files beside
+# it, with whichever checksum tool the host ships.
+verify_manifest() {
+  (cd "$1" \
+    && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi)
+}
+
 gate_checksums() {
   echo "=== checksums: SHA256SUMS shape and verification"
   local sums="$GATE_DIST/SHA256SUMS"
@@ -171,10 +165,61 @@ gate_checksums() {
   [ "$names" = "$want_names" ] \
     || die "SHA256SUMS names differ from the artifact set:"$'\n'"$names"
 
-  (cd "$GATE_DIST" \
-    && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi) \
+  verify_manifest "$GATE_DIST" \
     || die "SHA256SUMS does not verify against the artifacts"
   pass "SHA256SUMS: four well-formed lines over the artifact set, verified"
+}
+
+# checksum_contract — assert the checksum target's own failure
+# contract against colliding scratch trees, so the properties survive
+# refactors: regeneration invokes no build (GO=false is a canary — any
+# build attempt fails the make) and never touches an unrelated
+# SHA256SUMS.tmp (the temp name is mktemp-unique; only the rename ever
+# writes the manifest), a directory at the manifest path is refused
+# with nothing filed inside it, and a missing artifact is refused
+# leaving a valid manifest byte-identical. The colliding trees
+# hard-link the gate's artifacts, so nothing is copied or rebuilt.
+checksum_contract() {
+  echo "=== checksum contract: the assembly's own failure modes"
+  local marker="$GATE_DIST/SHA256SUMS.tmp" before out rc=0 d
+  before="$(cat "$GATE_DIST/SHA256SUMS")"
+  echo "unrelated marker" > "$marker"
+  make --no-print-directory release-checksums DIST="$GATE_DIST" GO=false \
+    || die "release-checksums must regenerate without a working GO (assembly invokes no build)"
+  [ "$(cat "$marker")" = "unrelated marker" ] \
+    || die "release-checksums consumed the unrelated $marker"
+  [ "$(cat "$GATE_DIST/SHA256SUMS")" = "$before" ] \
+    || die "regenerating the manifest changed it over unchanged artifacts"
+  rm -f "$marker"
+  verify_manifest "$GATE_DIST" \
+    || die "the regenerated SHA256SUMS does not verify against the artifacts"
+
+  d="$SCRATCH/checksum-directory"
+  mkdir -p "$d/SHA256SUMS"
+  ln "$GATE_DIST"/kind-ocp-* "$d/"
+  out="$(make --no-print-directory release-checksums DIST="$d" GO=false 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || die "release-checksums must refuse a directory at the manifest path"
+  case "$out" in
+    *"is a directory"*) ;;
+    *) die "the directory refusal must say so; got: $out" ;;
+  esac
+  [ -z "$(ls -A "$d/SHA256SUMS")" ] \
+    || die "the refused assembly left files inside the manifest-path directory:"$'\n'"$(ls -A "$d/SHA256SUMS")"
+
+  rc=0
+  d="$SCRATCH/checksum-missing"
+  mkdir -p "$d"
+  ln "$GATE_DIST"/kind-ocp-linux-amd64 "$GATE_DIST"/kind-ocp-linux-arm64 "$GATE_DIST"/kind-ocp-darwin-amd64 "$d/"
+  cp "$GATE_DIST/SHA256SUMS" "$d/SHA256SUMS"
+  out="$(make --no-print-directory release-checksums DIST="$d" GO=false 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || die "release-checksums must refuse a missing artifact"
+  case "$out" in
+    *"is missing"*) ;;
+    *) die "the missing-artifact refusal must say so; got: $out" ;;
+  esac
+  cmp -s "$GATE_DIST/SHA256SUMS" "$d/SHA256SUMS" \
+    || die "a failed assembly replaced the valid manifest at the missing-artifact refusal"
+  pass "assembly-only, unique temp name, directory and missing-artifact refusals all bite"
 }
 
 # smoke_help LABEL RUN... — run `RUN... --help` and require exit 0 with
@@ -284,6 +329,7 @@ gate_cleanliness() {
 preflight
 gate_build
 gate_checksums
+checksum_contract
 echo "=== smoke: every artifact executes on its platform"
 smoke_help "kind-ocp-darwin-arm64" "$GATE_DIST/kind-ocp-darwin-arm64"
 smoke_help "kind-ocp-darwin-amd64 (under arch -x86_64)" arch -x86_64 "$GATE_DIST/kind-ocp-darwin-amd64"

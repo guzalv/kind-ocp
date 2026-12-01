@@ -1,0 +1,215 @@
+# Release binaries (PLAN.md §7): on a v* tag push, build the four
+# kind-ocp release artifacts, smoke each on its platform, and attach
+# the five release files (the four binaries plus SHA256SUMS) to a
+# DRAFT release of the tag. The draft is never published here; a
+# human validates it on the remote and publishes.
+#
+# Job layout:
+#   - build-linux: a matrix over the two linux architectures, each leg
+#     on its own architecture's runner, building through the same make
+#     target the local gate runs, asserting the artifacts' embedded
+#     CGO_ENABLED=0, smoking the leg's artifact (native --help, and a
+#     socket-less alpine:3.20 container probe that must refuse with
+#     "kind-ocp requires Docker" — musl execution), and uploading it.
+#   - build-darwin: on a macOS runner — cgo needs the macOS toolchain,
+#     and the universal SDK builds both darwin arches on one host —
+#     building through the same make target the local gate runs,
+#     asserting CGO_ENABLED=1, smoking both artifacts natively (arm64
+#     directly, amd64 under Rosetta), and uploading the pair. Hosted
+#     macOS runners ship no Docker daemon, so the darwin smoke is
+#     --help only; the state-walk cgo proof and its negative control
+#     stay with the local gate.
+#   - release: the only job granted contents: write over the
+#     workflow-level contents: read. It downloads the four artifacts
+#     into dist/, regenerates SHA256SUMS through make
+#     release-checksums (assembly-only: it fails on a missing artifact
+#     and invokes no build), verifies the manifest with the consumer
+#     command, and creates or updates the tag's draft release with the
+#     five files through the preinstalled gh CLI.
+#
+# Security posture, fixed by review:
+#   - Every action is SHA-pinned to the commit the version comment
+#     names; actions/checkout and actions/setup-go are ci.yaml's own
+#     pins. A floating tag cannot change what runs here.
+#   - The workflow-level permission grant is `contents: read`; only
+#     the release job holds `contents: write`, and only to create the
+#     draft and attach its files.
+#   - No secret is referenced: the release job authenticates gh with
+#     the ephemeral job token (github.token), and every checkout runs
+#     persist-credentials: false.
+#   - Every job carries an explicit timeout.
+#
+# Location-independent by construction: every step works from the
+# repository root through make and gh, and nothing in this file names
+# the file's own location — moving it into place is a pure `git mv`
+# with no content edit.
+name: release-binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: build and smoke linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # The same target the local gate runs; it builds both linux
+      # artifacts, static ELF with CGO_ENABLED=0.
+      - name: Build the linux artifact pair
+        run: make release-linux
+      - name: Assert the linux artifacts' build settings
+        run: |
+          set -euo pipefail
+          want=0
+          for arch in amd64 arm64; do
+            got="$(go version -m "dist/kind-ocp-linux-$arch" \
+              | awk '$1 == "build" && $2 ~ /^CGO_ENABLED=/ { sub(/^CGO_ENABLED=/, "", $2); print $2 }')"
+            [ "$got" = "$want" ] || { echo "kind-ocp-linux-$arch: go version -m records CGO_ENABLED=${got:-<nothing>}; want $want" >&2; exit 1; }
+          done
+      - name: Smoke the linux/${{ matrix.arch }} artifact
+        run: |
+          set -euo pipefail
+          artifact="kind-ocp-linux-${{ matrix.arch }}"
+          out="$(dist/"$artifact" --help)"
+          case "$out" in
+            *Usage:*) ;;
+            *) echo "$artifact: --help printed no usage banner; got: $out" >&2; exit 1 ;;
+          esac
+          # No Docker socket is mounted into the container, so the
+          # probe must refuse with the Docker requirement: the binary
+          # ran far enough to look for Docker, on musl.
+          rc=0
+          out="$(docker run --rm --platform "linux/${{ matrix.arch }}" -v "$PWD/dist":/dist:ro alpine:3.20 "/dist/$artifact" kubeconfig release-smoke-1 --config '' --prefix release-smoke --state-root /tmp/kind-ocp-release-smoke 2>&1)" || rc=$?
+          [ "$rc" -ne 0 ] || { echo "$artifact: the container probe unexpectedly succeeded — without a Docker socket it must refuse" >&2; exit 1; }
+          case "$out" in
+            *"kind-ocp requires Docker"*) ;;
+            *) echo "$artifact: the container probe must refuse with the Docker requirement; got: $out" >&2; exit 1 ;;
+          esac
+      - name: Upload the linux/${{ matrix.arch }} artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kind-ocp-linux-${{ matrix.arch }}
+          path: dist/kind-ocp-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  build-darwin:
+    name: build and smoke darwin
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # The same target the local gate runs: cgo ON — the state tree's
+      # macOS extended-ACL checks fail closed in a CGO_ENABLED=0
+      # darwin build — and the universal SDK builds both darwin arches
+      # on this one host.
+      - name: Build the darwin artifact pair
+        run: make release-darwin
+      - name: Assert the darwin artifacts' build settings
+        run: |
+          set -euo pipefail
+          want=1
+          for arch in amd64 arm64; do
+            got="$(go version -m "dist/kind-ocp-darwin-$arch" \
+              | awk '$1 == "build" && $2 ~ /^CGO_ENABLED=/ { sub(/^CGO_ENABLED=/, "", $2); print $2 }')"
+            [ "$got" = "$want" ] || { echo "kind-ocp-darwin-$arch: go version -m records CGO_ENABLED=${got:-<nothing>}; want $want" >&2; exit 1; }
+          done
+      # Hosted macOS runners ship no Docker daemon, so the smoke is
+      # --help only: arm64 directly, amd64 under Rosetta (preflighted
+      # so the failure names the missing prerequisite). The
+      # state-walk cgo proof and its negative control stay with the
+      # local gate, which runs where a daemon exists.
+      - name: Smoke the darwin artifacts
+        run: |
+          set -euo pipefail
+          arch -x86_64 /usr/bin/true 2>/dev/null \
+            || { echo "arch -x86_64 does not run — the darwin/amd64 smoke needs Rosetta" >&2; exit 1; }
+          out="$(dist/kind-ocp-darwin-arm64 --help)"
+          case "$out" in
+            *Usage:*) ;;
+            *) echo "kind-ocp-darwin-arm64: --help printed no usage banner; got: $out" >&2; exit 1 ;;
+          esac
+          out="$(arch -x86_64 dist/kind-ocp-darwin-amd64 --help)"
+          case "$out" in
+            *Usage:*) ;;
+            *) echo "kind-ocp-darwin-amd64: --help printed no usage banner; got: $out" >&2; exit 1 ;;
+          esac
+      - name: Upload the darwin artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kind-ocp-darwin
+          path: |
+            dist/kind-ocp-darwin-amd64
+            dist/kind-ocp-darwin-arm64
+          if-no-files-found: error
+
+  release:
+    name: assemble and draft the release
+    needs: [build-linux, build-darwin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+      - name: Download the built artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kind-ocp-*
+          path: dist
+          merge-multiple: true
+      # Assembly-only: it hashes exactly the four artifact names, so a
+      # missing artifact fails the job, and it invokes no build.
+      - name: Assemble the checksum manifest
+        run: make release-checksums
+      - name: Verify the manifest
+        run: |
+          set -euo pipefail
+          cd dist && sha256sum -c SHA256SUMS
+      - name: Attach the five files to the tag's draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --title "$tag" --notes "Cross-built release binaries for $tag, plus SHA256SUMS. Verify with sha256sum -c SHA256SUMS (shasum -a 256 -c SHA256SUMS on macOS)."
+          fi
+          gh release upload "$tag" --clobber dist/kind-ocp-linux-amd64 dist/kind-ocp-linux-arm64 dist/kind-ocp-darwin-amd64 dist/kind-ocp-darwin-arm64 dist/SHA256SUMS
