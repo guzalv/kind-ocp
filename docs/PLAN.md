@@ -1609,14 +1609,25 @@ Decisions beyond the sources:
      project's framing. Deep sections that document the proofs stay;
      the leading framing does not.
   3. Straight from that statement to running clusters, nothing in
-     between: the install one-liner (`curl -fsSL …
-     kind-ocp-<os>-<arch> -o kind-ocp && chmod +x kind-ocp`), then
-     `kind-ocp create`, then a real `kubectl --kubeconfig
-     "$(kind-ocp kubeconfig kind-ocp-1)" get nodes` and one command
-     that shows the OCP look and feel (e.g. `kubectl get
-     clusterversion`) — actual output, not description. No inline
-     commentary about prerequisites; they live in their dedicated
-     usage section.
+     between: the install one-liner, then `kind-ocp create`, then a
+     real `kubectl --kubeconfig "$(kind-ocp kubeconfig
+     kind-ocp-1)" get nodes` and one command that shows the OCP look
+     and feel (e.g. `kubectl get clusterversion`) — actual output,
+     not description. No inline commentary about prerequisites;
+     they live in their dedicated usage section. The install
+     one-liner substitutes the platform itself, so no user edits
+     os/arch by hand (user request, 2026-12-01; verified live
+     against the published v0.2.0):
+
+         curl -fsSL "https://github.com/guzalv/kind-ocp/releases/latest/download/kind-ocp-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" -o kind-ocp && chmod +x kind-ocp
+
+     `releases/latest/download/` redirects to the newest published
+     release, and the uname pair maps every supported platform
+     (Darwin/x86_64 → darwin-amd64, Darwin/arm64 → darwin-arm64,
+     Linux/x86_64 → linux-amd64, Linux/aarch64 → linux-arm64). A
+     checksum-verification line (download SHA256SUMS from the same
+     base URL, `shasum -a 256 -c --ignore-missing`) may follow for
+     readers who want it; keep the pair copy-pasteable.
   4. The "Defaults and pins" table drops the proof- and
      example-specific rows (the CO catalog, the StackRox charts). A
      dropped row moves to the respective example's README only where
