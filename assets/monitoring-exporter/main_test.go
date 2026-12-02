@@ -6,6 +6,7 @@ package main
 // real net/http machinery, the same path the cluster's scrape takes.
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -82,30 +83,52 @@ func TestTheGaugeIsTheAssertionShape(t *testing.T) {
 	}
 }
 
-// The dial mode's tests: it is the boundary probe's whole payload, so
-// its contract is the probe's protocol — one classified line per
-// dial, the classes naming TCP outcomes and resolution failures
-// separately. A dropped connection is exercised through the deadline,
-// the exact shape a NetworkPolicy drop produces: silence until the
-// bound cuts the dial.
+// The dial mode's tests: it is the boundary probe's whole payload,
+// so its contract is the probe's exit code — zero only when the
+// control dial connected and the verdict dial failed as a policy
+// verdict — with the classified lines as the diagnostics that land
+// in the container's termination message. The connected and refused
+// outcomes run against real loopback listeners; the timeout and
+// resolution outcomes are staged through the dial and lookup seams
+// (on loopback every port accepts or refuses, so a drop's silence
+// has no local form, and a resolution failure must not depend on the
+// host's resolver). The real packet drop stays where it can be
+// produced: the live monitoring slice.
 
-func TestDialPrintsTheProtocolLinesForAHeldBoundary(t *testing.T) {
+func TestDialPassesAHeldBoundary(t *testing.T) {
 	// The held boundary's shape: a control target that connects (a
-	// live listener) and a verdict target the deadline cuts (a
-	// black-hole address — nothing answers and nothing refuses).
+	// live listener) and a verdict target the deadline cuts. The
+	// verdict dial is staged to fail with the deadline's own timeout
+	// error — the exact shape a NetworkPolicy drop produces once the
+	// bound cuts the dial — and the stage records the deadline it ran
+	// under, because that bound is what ends a dropped packet's
+	// silence in the pod.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = listener.Close() }()
 
+	// A TEST-NET-1 literal: resolution answers locally, no network.
+	verdictAddr := "192.0.2.10:9090"
 	oldTimeout := dialTimeout
-	dialTimeout = 200 * time.Millisecond
+	dialTimeout = 150 * time.Millisecond
 	t.Cleanup(func() { dialTimeout = oldTimeout })
 
+	var verdictDeadline time.Duration
+	oldDial := dialTCP
+	dialTCP = func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		if addr != verdictAddr {
+			return oldDial(network, addr, timeout)
+		}
+		verdictDeadline = timeout
+		var netErr net.Error = &net.OpError{Op: "dial", Net: "tcp", Err: errTimeout{}}
+		return nil, netErr
+	}
+	t.Cleanup(func() { dialTCP = oldDial })
+
 	var out strings.Builder
-	err = runDialTo(&out, listener.Addr().String(), "10.255.255.1:9090")
-	if err != nil {
+	if err := runDialTo(&out, listener.Addr().String(), verdictAddr); err != nil {
 		t.Fatalf("the probe over a held boundary: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
@@ -115,8 +138,11 @@ func TestDialPrintsTheProtocolLinesForAHeldBoundary(t *testing.T) {
 	if !strings.HasPrefix(lines[0], "control connected "+listener.Addr().String()) {
 		t.Fatalf("the control line is %q, want the connected class", lines[0])
 	}
-	if !strings.HasPrefix(lines[1], "verdict timeout 10.255.255.1:9090") {
+	if !strings.HasPrefix(lines[1], "verdict timeout "+verdictAddr) {
 		t.Fatalf("the verdict line is %q, want the timeout class", lines[1])
+	}
+	if verdictDeadline != dialTimeout {
+		t.Fatalf("the verdict dial ran under %v, want the probe's %v deadline — the bound is what cuts a dropped packet's silence", verdictDeadline, dialTimeout)
 	}
 }
 
@@ -141,17 +167,91 @@ func TestDialReportsAnOpenBoundary(t *testing.T) {
 
 func TestDialReportsABrokenInstrument(t *testing.T) {
 	// The control target never resolves: the verdict dial must not
-	// run — a broken probe has no verdict to read.
-	var out strings.Builder
-	err := runDialTo(&out, "no-such-host.invalid:8080", "10.255.255.1:9090")
-	if err == nil || !strings.Contains(err.Error(), "the control dial") {
-		t.Fatalf("err = %v, want the control dial's failure named", err)
+	// run — a broken probe has no verdict to read. The staged
+	// lookup's error is the false-PASS probe the boundary rounds
+	// pinned: a DNS timeout whose raw text reads "i/o timeout".
+	controlAddr := "control-target.invalid:8080"
+	oldLookup := lookupHost
+	lookupHost = func(string) ([]string, error) {
+		return nil, &net.DNSError{Err: "i/o timeout", Name: "control-target.invalid", IsTimeout: true}
 	}
-	if !strings.Contains(out.String(), "control resolve-failed no-such-host.invalid:8080") {
+	t.Cleanup(func() { lookupHost = oldLookup })
+
+	var out strings.Builder
+	err := runDialTo(&out, controlAddr, "192.0.2.10:9090")
+	if err == nil || !strings.Contains(err.Error(), "the control dial") || !strings.Contains(err.Error(), "resolve-failed") {
+		t.Fatalf("err = %v, want the control dial's resolution failure named", err)
+	}
+	if !strings.Contains(out.String(), "control resolve-failed "+controlAddr) {
 		t.Fatalf("the probe printed %q, want the control resolve-failed line", out.String())
 	}
 	if strings.Contains(out.String(), "verdict ") {
 		t.Fatalf("the probe printed %q, want no verdict line behind a broken control", out.String())
+	}
+}
+
+func TestDialRefusesAResolutionFailureOnTheVerdictDial(t *testing.T) {
+	// The verdict target's name never resolves: a broken probe, never
+	// a policy verdict — the exit code must refuse it even though the
+	// raw DNS error reads "i/o timeout", the same text a dropped
+	// packet produces. The verdict is the exit code now, so this is
+	// the pin that a DNS timeout cannot pass as a closed listener.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	verdictAddr := "verdict-target.invalid:9090"
+	oldLookup := lookupHost
+	lookupHost = func(host string) ([]string, error) {
+		if host != "verdict-target.invalid" {
+			return oldLookup(host)
+		}
+		return nil, &net.DNSError{Err: "i/o timeout", Name: host, IsTimeout: true}
+	}
+	t.Cleanup(func() { lookupHost = oldLookup })
+
+	var out strings.Builder
+	err = runDialTo(&out, listener.Addr().String(), verdictAddr)
+	if err == nil || !strings.Contains(err.Error(), "the verdict dial") || !strings.Contains(err.Error(), "resolve-failed") {
+		t.Fatalf("err = %v, want the verdict dial's resolution failure named — a DNS timeout is not a policy verdict", err)
+	}
+	if !strings.Contains(out.String(), "control connected "+listener.Addr().String()) {
+		t.Fatalf("the probe printed %q, want the control connected line", out.String())
+	}
+	if !strings.Contains(out.String(), "verdict resolve-failed "+verdictAddr) {
+		t.Fatalf("the probe printed %q, want the verdict resolve-failed line", out.String())
+	}
+}
+
+func TestDialRefusesANonVerdictFailure(t *testing.T) {
+	// A dial failure that is neither a drop nor a rejection — network
+	// unreachable — is not a policy verdict; the exit code must
+	// refuse it.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	verdictAddr := "192.0.2.10:9090"
+	oldDial := dialTCP
+	dialTCP = func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		if addr != verdictAddr {
+			return oldDial(network, addr, timeout)
+		}
+		return nil, errors.New("dial tcp " + verdictAddr + ": network is unreachable")
+	}
+	t.Cleanup(func() { dialTCP = oldDial })
+
+	var out strings.Builder
+	err = runDialTo(&out, listener.Addr().String(), verdictAddr)
+	if err == nil || !strings.Contains(err.Error(), "the verdict dial") || !strings.Contains(err.Error(), "error") {
+		t.Fatalf("err = %v, want the non-verdict failure named", err)
+	}
+	if !strings.Contains(out.String(), "verdict error "+verdictAddr) {
+		t.Fatalf("the probe printed %q, want the verdict error line", out.String())
 	}
 }
 
@@ -180,32 +280,6 @@ func TestDialReportsARefusedVerdict(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "verdict refused "+refusedAddr) {
 		t.Fatalf("the probe printed %q, want the refused verdict line", out.String())
-	}
-}
-
-func TestDialTimesOutAgainstSilence(t *testing.T) {
-	// The verdict dial's deadline is load-bearing: a dropped packet
-	// produces silence, and the dial must hold to its bound rather
-	// than hang the probe's pod.
-	oldTimeout := dialTimeout
-	dialTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { dialTimeout = oldTimeout })
-
-	started := time.Now()
-	var out strings.Builder
-	// The control target connects first (a live listener), so the
-	// elapsed time isolates the verdict dial's deadline.
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = listener.Close() }()
-	if err := runDialTo(&out, listener.Addr().String(), "10.255.255.1:9090"); err != nil {
-		t.Fatalf("the probe over silence: %v", err)
-	}
-	elapsed := time.Since(started)
-	if elapsed < dialTimeout {
-		t.Fatalf("the dial returned after %v, want it held to its %v deadline", elapsed, dialTimeout)
 	}
 }
 

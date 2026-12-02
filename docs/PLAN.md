@@ -4482,15 +4482,23 @@ Per-increment sections land below as the increments land.
   targets: the exporter's own Service, which must connect (the
   instrument check — a broken probe certifies nothing), and the
   governing Service's web port, which the boundary must refuse. The
-  dial mode resolves each target before dialing it and prints one
+  dial mode resolves each target before dialing it, prints one
   classified line per dial (`control`/`verdict` plus
-  `connected`/`timeout`/`refused`/`resolve-failed`/`error`), so the
-  verdict is read from the protocol rather than raw error text — a
-  DNS timeout reads "i/o timeout" in its raw error, but it
-  classifies `resolve-failed`, a broken probe and never a policy
-  verdict; the accepted verdicts are exactly the two a dropped or
-  rejected TCP connection produces. What the boundary is not is
-  recorded with the fidelity limits below.
+  `connected`/`timeout`/`refused`/`resolve-failed`/`error`), and
+  exits zero only over a held boundary — the control dial connected
+  and the verdict dial failed as a dropped or rejected connection —
+  so the verdict is the dial container's exit code, read from its
+  termination result off the same UID-checked pod the wait polled:
+  one verdict protocol, and the pod's log API is never read. The
+  printed lines remain the diagnostic, not the verdict: the probe
+  container runs with `TerminationMessagePolicy:
+  FallbackToLogsOnError`, so the kubelet puts the probe's log tail
+  into the termination message a non-zero exit surfaces — the
+  exporter's own words for which dial failed and how, where a DNS
+  timeout reads "i/o timeout" in its raw error but classifies
+  `resolve-failed` and exits non-zero, a broken probe and never a
+  pass. What the boundary is not is recorded with the fidelity
+  limits below.
 - The proof objects are the charts' shapes, grounded in the pinned
   chart tarballs (read 2026-12-02): the ServiceMonitor in
   `openshift-monitoring` with `namespaceSelector.matchNames`
@@ -5756,6 +5764,129 @@ Per-increment sections land below as the increments land.
   comment, the root README's layer-table row, the §11 design and
   fidelity records, and this record — no pin values, no committed
   CSV bytes, no examples (stackrox `env.openshift=false` intact), no
+  `.github/`, no pushes, no tags; the `.mutations/` overlays plus
+  the locally built `assets/route-shim/route-shim` binary stay
+  uncommitted scratch.
+
+- **The boundary verdict-protocol round** (a standing simplification
+  — no review input exists for this round, and unlike every prior
+  round of this layer none is cited, because none was given: the
+  probe's verdict read carried two protocols where one suffices, and
+  that is the whole origin) — the verdict was the pod-log API read:
+  the layer waited for the probe pod to finish, then streamed the
+  pod's log and parsed the classified protocol lines, re-deriving in
+  Go the discrimination the dial mode had already performed — the
+  exporter prints its classified lines and exits zero only over a
+  held boundary, so the parse read back what the process had
+  already decided, through a second API the refusal paths then had
+  to wrap (a log read that fails is its own error class, and a
+  crashed pod's missing protocol lines needed their own refusals).
+  What shipped: the verdict is the dial container's termination
+  result, read from the same UID-checked pod the wait polled — exit
+  code zero (the exporter exits zero only after the control dial
+  connected and the verdict dial failed as a dropped or rejected
+  connection) is the pass, and every other exit is a refusal naming
+  the container, its exit code, and its termination message; the
+  probe container runs with `TerminationMessagePolicy:
+  FallbackToLogsOnError`, so the kubelet puts the probe's own log
+  tail — the classified protocol lines, the exporter's words for
+  which dial failed and how — into the termination message the
+  refusal surfaces: a message naming the verdict dial connected is
+  the boundary open, the security finding itself; one naming a
+  resolution failure is a broken probe. The layer re-classifies
+  nothing and never reads the pod's log API: one verdict protocol,
+  the exit code. The classified lines stay printed — the
+  integration test's independent dialers parse them over both
+  exposure paths, and the exporter's own tests pin them — so the
+  lines remain the probe's diagnostics while the exit code carries
+  the verdict. A pod that finished with no termination result for
+  the dial container certifies nothing: a loud refusal, the
+  broken-status shape the old log read could not even express. The
+  exporter's `lookupHost` and `dialTCP` became injectable vars so
+  its tests stage resolution and dial outcomes hermetically (on
+  loopback every port accepts or refuses, so a dropped packet's
+  silence has no local form, and a resolution failure must not
+  depend on the host's resolver): the held boundary's verdict dial
+  is staged as the deadline's own timeout error with the deadline it
+  ran under recorded — the bound is what ends a dropped packet's
+  silence in the pod — and the open-boundary, broken-instrument,
+  verdict-resolution-failure, non-verdict-failure, and refused
+  shapes are staged the same way, the staged lookup's DNS timeout
+  being the raw-"i/o timeout" false-PASS probe the boundary rounds
+  pinned, now staged where the classification lives — and the old
+  real black-hole dial (a TEST-NET address waited out under a
+  shortened deadline) is gone with it: the staged error is the same
+  shape the deadline produces, and the real packet drop stays where
+  it can be produced, the live monitoring slice. The layer's cases
+  follow the exit code: the fake apiserver's kubelet derives the
+  terminal phase from the registered exit code the way the real one
+  does (zero is Succeeded, anything else Failed) and leaves the
+  message its log would, the verdict cases through both the public
+  Verify and the install path stage the answer as exit code plus
+  message with the refusals naming the failing dial exactly as the
+  exporter words it, the no-termination-result case and the new
+  foreign-pod-holder wait case sit beside them, the layer's old
+  non-verdict-error case moved to the exporter's tests where the
+  classification lives (the layer sees only the exit code), and a
+  new install-path assertion pins the `FallbackToLogsOnError` policy
+  itself — without it a live refusal names only the exit code, and
+  which dial failed stays in a log nobody reads. Regressions: the
+  exporter's dial cases restated for the seams and the exit code
+  (the held boundary with its recorded deadline, the open boundary,
+  the broken instrument, the verdict dial's resolution failure with
+  the raw i/o timeout text, the non-verdict failure, and the refused
+  verdict, each with the printed lines asserted beside the exit),
+  the layer's Verify cases restated for the exit code (the verdict
+  dial connecting, the verdict dial's target never resolved, the
+  control dial not connecting, the pod finished without its dial's
+  result, the pod crashed before reporting), the install-path cases
+  (the open boundary failing the install through the message the
+  termination carries, the FallbackToLogsOnError shape, the
+  unrelated workload pod never deleted, the never-finishing probe
+  pod), the wait's foreign-pod-holder case, and the fake apiserver's
+  kubelet answer shape (exit code, message, and the no-result flag,
+  with the generated-name creates kept aside for the pod-shape
+  assertions because the cleanup's delete removes the pod from the
+  store). The exporter image's content hash rolled
+  with `main.go` (HEAD `sha256-9d1294b6…`, this round
+  `sha256-effae2af…`, the hash being the build context's). No new
+  pinned input — the probe remains repo-authored content. Verified:
+  hermetic suite fresh (`-count=1`) 38 packages ok, `go vet` clean,
+  golangci-lint 0 issues on the changed packages, race ok on the
+  changed packages (monitoring, monitoring-exporter), `make
+  check-pins` exit 0 with the unchanged 22-entry report (8 current,
+  5 drifted, 0 unknown, 9 excluded). Mutations, each proven to bite
+  alone via `go test -overlay` with the tree untouched, each
+  failing at exactly its own subtests: the regenerated
+  `boundary-apply-removed` (the boundary's apply call gone, failing
+  the converged install's applied-set and order assertions and the
+  stops-on-failure test), the regenerated `boundary-verdict-removed`
+  (the exit-code refusal removed, failing the connecting,
+  never-resolved, control-dial, and crashed-pod cases through Verify
+  and the open-boundary case through the install path, the
+  no-termination-result case still passing under it because the
+  wait refuses that shape), and the regenerated
+  `monitoring-config-refusal` (a full copy of the changed
+  monitoring.go, failing the retained-Subscription-config case).
+  Live on Docker Desktop 28.1.1, the daemon idle with 0 containers
+  and 0 clusters checked before, between, and after:
+  `TestCreateWithMonitoringLayer` PASS 278.9 s — the create building
+  and loading the rolled exporter image (the new hash in the log),
+  the boundary applied in its own apply ahead of the proof objects
+  (the log order visible), the layer's one-pod probe holding on the
+  real cluster through the exit-code verdict, the test's own
+  dialers refused over both the governing Service and the pod IP
+  with their control dials connecting, and the inline negative cases
+  with their restores including the boundary-deleted FAIL and
+  restore PASS — and `TestCreateDefaultCountFullProfileAndVerify`
+  PASS 341.8 s with all eight layers on both clusters and the full
+  verify asserting every CheckResult Pass, the boundary shape
+  findings and live probe included on each, no leftover clusters or
+  containers after. Scope held: the exporter's dial mode and its
+  tests, the monitoring layer's boundary probe, Verify's doc
+  comment, the layer's test files, the §11 design paragraph this
+  round restated, and this record — no pin values, no committed CSV
+  bytes, no examples (stackrox `env.openshift=false` intact), no
   `.github/`, no pushes, no tags; the `.mutations/` overlays plus
   the locally built `assets/route-shim/route-shim` binary stay
   uncommitted scratch.

@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/layers"
@@ -1164,10 +1165,13 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 
 // The boundary probe's verdicts through the public Verify: each
 // staged probe answer is a live refusal shape, and each must fail
-// Verify with the finding that names it — an open boundary is the
-// security finding itself, a probe that cannot read its instrument
-// certifies nothing, and a verdict whose target never resolved (a DNS
-// timeout included) is a broken probe, never a pass.
+// Verify with the finding that names it. The verdict is the dial
+// container's exit code, and the termination message — the kubelet's
+// FallbackToLogsOnError tail of the probe's log — is the diagnostic
+// the refusal surfaces: an open boundary's message names the verdict
+// dial connected, a resolution failure (a DNS timeout included) names
+// resolve-failed, a broken instrument names the control dial, and a
+// crash names nothing but its exit.
 func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -1177,44 +1181,47 @@ func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 		{
 			name: "the verdict dial connects",
 			stage: func(api *fakeAPIServer, t *testing.T) {
-				api.answerProbePod("Succeeded", "control connected "+boundaryControlAddr()+"\nverdict connected "+boundaryDenyAddr()+"\n")
+				api.answerProbePod(1, "control connected "+boundaryControlAddr()+"\nverdict connected "+boundaryDenyAddr()+"\nthe verdict dial to "+boundaryDenyAddr()+" connected")
 			},
-			want: "the ingress boundary is open",
+			want: "the verdict dial to " + boundaryDenyAddr() + " connected",
 		},
 		{
-			// The review's false-PASS probe: a DNS timeout's raw
-			// error text reads "i/o timeout", but the probe protocol
-			// classifies it resolve-failed — resolution happens
-			// before the dial, so a timeout class can only describe
-			// a TCP attempt.
+			// The false-PASS probe the boundary rounds pinned, staged
+			// where the verdict now lives: a DNS timeout's raw error
+			// text reads "i/o timeout", but the probe classifies it
+			// resolve-failed — resolution happens before the dial —
+			// so the exporter exits non-zero naming a broken probe,
+			// never a pass.
 			name: "the verdict dial's target never resolved",
 			stage: func(api *fakeAPIServer, t *testing.T) {
-				api.answerProbePod("Failed", "control connected "+boundaryControlAddr()+"\nverdict resolve-failed "+boundaryDenyAddr()+": lookup prometheus-operated.openshift-monitoring.svc: i/o timeout\n")
+				api.answerProbePod(1, "control connected "+boundaryControlAddr()+"\nverdict resolve-failed "+boundaryDenyAddr()+": lookup prometheus-operated.openshift-monitoring.svc: i/o timeout\nthe verdict dial to "+boundaryDenyAddr()+" resolve-failed: resolving prometheus-operated.openshift-monitoring.svc: i/o timeout")
 			},
-			want: "could not resolve",
-		},
-		{
-			name: "the verdict dial fails in a shape that is not a policy verdict",
-			stage: func(api *fakeAPIServer, t *testing.T) {
-				api.answerProbePod("Failed", "control connected "+boundaryControlAddr()+"\nverdict error "+boundaryDenyAddr()+": dial tcp: network unreachable\n")
-			},
-			want: "not a policy verdict",
+			want: "the verdict dial to " + boundaryDenyAddr() + " resolve-failed",
 		},
 		{
 			name: "the control dial does not connect",
 			stage: func(api *fakeAPIServer, t *testing.T) {
-				api.answerProbePod("Failed", "control timeout "+boundaryControlAddr()+": dial tcp: i/o timeout\n")
+				api.answerProbePod(1, "control timeout "+boundaryControlAddr()+": dial tcp: i/o timeout\nthe control dial to "+boundaryControlAddr()+" timeout")
 			},
-			want: "the probe's own instrument is broken",
+			want: "the control dial to " + boundaryControlAddr() + " timeout",
 		},
 		{
-			// A log with no protocol line at all — a crashed dial —
-			// has no verdict to read.
+			// A pod that finished with no termination result for the
+			// dial container has no verdict to read.
+			name: "the probe pod finished without its dial's result",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.finishProbePodWithoutResult()
+			},
+			want: "no termination result",
+		},
+		{
+			// A crash before any dial: the exit code is the verdict,
+			// and the message carries whatever the pod left.
 			name: "the probe pod crashed before reporting",
 			stage: func(api *fakeAPIServer, t *testing.T) {
-				api.answerProbePod("Failed", "panic: runtime error\n")
+				api.answerProbePod(2, "panic: runtime error")
 			},
-			want: "never reported its control dial",
+			want: "exited 2",
 		},
 	}
 	for _, tc := range cases {
@@ -1234,6 +1241,25 @@ func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 	}
 }
 
+// The probe's wait is bound to the created pod by UID: a name whose
+// holder was replaced mid-wait is a loud refusal, never a verdict
+// read from a foreign pod.
+func TestTheProbeWaitRefusesAForeignPodHolder(t *testing.T) {
+	api := newFakeAPIServer(t)
+	name := "monitoring-boundary-foreign"
+	api.respond(boundaryProbePath(name), fakeUnrelatedPod(name, "Succeeded"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := waitForProbeResult(ctx, api.client(t).Clientset, name, types.UID("this-run-uid"), time.Second)
+	if err == nil {
+		t.Fatal("the probe's wait read a pod it did not create")
+	}
+	if !strings.Contains(err.Error(), "another pod holds the name") {
+		t.Fatalf("refusal = %q, want the foreign holder named", err)
+	}
+}
+
 // The install path runs the same probe: an open boundary fails the
 // install the same way it fails Verify, a probe pod that never
 // finishes fails the install at its own wait — and a pod the run did
@@ -1245,15 +1271,42 @@ func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 	t.Run("an open boundary fails the install", func(t *testing.T) {
 		api := newFakeAPIServer(t)
 		api.convergedWorld(t)
-		api.answerProbePod("Succeeded", "control connected "+boundaryControlAddr()+"\nverdict connected "+boundaryDenyAddr()+"\n")
+		api.answerProbePod(1, "control connected "+boundaryControlAddr()+"\nverdict connected "+boundaryDenyAddr()+"\nthe verdict dial to "+boundaryDenyAddr()+" connected")
 
 		err := installAgainstFake(t, api)
 		if err == nil {
 			t.Fatal("the install passed an open boundary")
 		}
-		if !strings.Contains(err.Error(), "the ingress boundary is open") {
-			t.Fatalf("refusal = %q, want it to name the open boundary", err)
+		if !strings.Contains(err.Error(), "the verdict dial to "+boundaryDenyAddr()+" connected") {
+			t.Fatalf("refusal = %q, want it to name the connected verdict dial", err)
 		}
+	})
+
+	t.Run("the probe pod's dial container reports through the termination message", func(t *testing.T) {
+		// FallbackToLogsOnError is what puts the probe's log tail
+		// into the termination message — the diagnostic beside the
+		// exit-code verdict. Without it a live refusal names only the
+		// exit code, and which dial failed stays in a log nobody
+		// reads.
+		api := newFakeAPIServer(t)
+		api.convergedWorld(t)
+		if err := installAgainstFake(t, api); err != nil {
+			t.Fatalf("install beside the probe pod's shape: %v", err)
+		}
+		var created corev1.Pod
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(api.createdProbePod(t), &created); err != nil {
+			t.Fatalf("decoding the created probe pod: %v", err)
+		}
+		for _, container := range created.Spec.Containers {
+			if container.Name != boundaryProbeContainer {
+				continue
+			}
+			if container.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+				t.Errorf("the %s container's terminationMessagePolicy is %q, want FallbackToLogsOnError", boundaryProbeContainer, container.TerminationMessagePolicy)
+			}
+			return
+		}
+		t.Errorf("the created probe pod carries no %s container", boundaryProbeContainer)
 	})
 
 	t.Run("an unrelated workload pod is never deleted", func(t *testing.T) {

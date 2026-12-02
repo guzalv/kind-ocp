@@ -47,12 +47,20 @@ type fakeAPIServer struct {
 	createCount    int
 
 	// podAnswers is the fake's kubelet for the boundary probe: what
-	// a created probe pod does — the terminal phase it lands in and
-	// the log it leaves. Registered by the fixture or a case under
-	// the pod's generateName prefix; a created pod with no registered
-	// answer never finishes, which is itself a case (the probe's wait
-	// is load-bearing).
+	// a created probe pod does — the exit code its dial container
+	// terminates with (the exporter's verdict) and the termination
+	// message the kubelet's FallbackToLogsOnError leaves, the probe's
+	// log tail. Registered by the fixture or a case under the pod's
+	// generateName prefix; a created pod with no registered answer
+	// never finishes, which is itself a case (the probe's wait is
+	// load-bearing).
 	podAnswers map[string]podAnswer
+
+	// generatedPodCreates holds every generated-name pod create the
+	// fake received, the bodies exactly as posted: the probe's
+	// cleanup deletes the pod from the store, so the create is kept
+	// here for the pod-shape assertions.
+	generatedPodCreates []map[string]any
 
 	// failPatches answers one object path's PATCH requests with a
 	// failure status, staging an apply failure at a chosen point.
@@ -61,17 +69,31 @@ type fakeAPIServer struct {
 
 // podAnswer is one created probe pod's simulated execution.
 type podAnswer struct {
-	phase string
-	log   string
+	exitCode int
+	message  string
+	// noResult lands the pod finished with no termination result for
+	// the dial container — the broken-status shape the probe's read
+	// must refuse.
+	noResult bool
 }
 
 // answerProbePod registers what a created boundary probe pod does
-// once it runs: the terminal phase it lands in and the log its dial
-// mode leaves.
-func (a *fakeAPIServer) answerProbePod(phase, log string) {
+// once it runs: its dial container terminates with the exit code (the
+// exporter's verdict, zero only over a held boundary) and leaves the
+// message its log would.
+func (a *fakeAPIServer) answerProbePod(exitCode int, message string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.podAnswers[boundaryProbeGenerateName] = podAnswer{phase: phase, log: log}
+	a.podAnswers[boundaryProbeGenerateName] = podAnswer{exitCode: exitCode, message: message}
+}
+
+// finishProbePodWithoutResult registers a created probe pod that
+// lands in a terminal phase whose status carries no termination
+// result for the dial container.
+func (a *fakeAPIServer) finishProbePodWithoutResult() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.podAnswers[boundaryProbeGenerateName] = podAnswer{noResult: true}
 }
 
 // clearProbePodAnswer unregisters the probe pod's answer: a created
@@ -206,6 +228,19 @@ func boundaryProbePath(name string) string {
 	return corePath(exporterNamespace, "pods", name)
 }
 
+// createdProbePod returns the probe pod a run created, the body
+// exactly as the run posted it (the cleanup's delete removes the pod
+// from the store, so the create is kept aside).
+func (a *fakeAPIServer) createdProbePod(t *testing.T) map[string]any {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.generatedPodCreates) == 0 {
+		t.Fatal("no created boundary probe pod")
+	}
+	return a.generatedPodCreates[len(a.generatedPodCreates)-1]
+}
+
 // proxyPath is the apiserver's service-proxy path for one Prometheus
 // API path — the URL client-go's ProxyGet builds.
 func proxyPath(apiPath string) string {
@@ -271,18 +306,35 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		objPath := key + "/" + name
 		a.store[objPath] = obj
 		// The fake's kubelet: a created pod whose generateName has a
-		// registered answer executes it, landing in the terminal phase
-		// with the log its dial mode would leave.
+		// registered answer executes it — the dial container
+		// terminating with the registered exit code, which lands the
+		// pod Succeeded or Failed the way the kubelet derives the
+		// phase from the exit, and leaving the message its log would.
 		if strings.HasSuffix(key, "/pods") && generateName != "" {
+			a.generatedPodCreates = append(a.generatedPodCreates, obj)
 			if answer, ok := a.podAnswers[generateName]; ok {
+				phase, reason := "Failed", "Error"
+				if answer.exitCode == 0 {
+					phase, reason = "Succeeded", "Completed"
+				}
+				status := map[string]any{"phase": phase}
+				if !answer.noResult {
+					status["containerStatuses"] = []any{map[string]any{
+						"name": boundaryProbeContainer,
+						"state": map[string]any{"terminated": map[string]any{
+							"exitCode": answer.exitCode,
+							"reason":   reason,
+							"message":  answer.message,
+						}},
+					}}
+				}
 				a.responses[objPath] = map[string]any{
 					"apiVersion": "v1", "kind": "Pod",
 					"metadata": map[string]any{
 						"name": name, "namespace": meta["namespace"], "uid": uid,
 					},
-					"status": map[string]any{"phase": answer.phase},
+					"status": status,
 				}
-				a.responses[objPath+"/log"] = answer.log
 			}
 		}
 		a.write(w, rawJSON(obj))
@@ -290,9 +342,8 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		delete(a.store, key)
 		// The apiserver answers 404 for a deleted object; a case's
 		// fixed GET response must not outlive the delete — nor the
-		// executed pod's log.
+		// executed pod's answer.
 		delete(a.responses, key)
-		delete(a.responses, key+"/log")
 		a.write(w, `{"kind":"Status","apiVersion":"v1","status":"Success"}`)
 	case http.MethodGet:
 		if fixed, ok := a.responses[key]; ok {
@@ -695,7 +746,7 @@ func (a *fakeAPIServer) convergedWorld(t *testing.T) {
 	a.respond(groupPath("rbac.authorization.k8s.io/v1", exporterNamespace, "rolebindings", proofRoleName), bindingBody)
 	a.respond(prometheusPath(), fakePrometheus(true))
 	a.respond(networkPolicyPath(), fakeNetworkPolicy())
-	a.answerProbePod("Succeeded",
+	a.answerProbePod(0,
 		"control connected "+boundaryControlAddr()+"\nverdict timeout "+boundaryDenyAddr()+": dial tcp 10.244.0.7:9090: i/o timeout\n")
 	a.respond(exporterDeploymentPath(), deploymentBody(t, &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{Kind: "Deployment", APIVersion: "apps/v1"},

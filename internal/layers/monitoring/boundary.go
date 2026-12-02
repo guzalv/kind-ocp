@@ -9,22 +9,26 @@ package monitoring
 // against two targets: the exporter's own Service, which must connect
 // (the instrument check — a probe that cannot connect anywhere
 // certifies nothing), and the governing Service's web port, which the
-// boundary must refuse. The dial mode prints one classified line per
-// dial, resolution failures distinguished from TCP outcomes, so the
-// verdict is read from the protocol, never from raw error text: a
-// "timeout" or "refused" class is a policy verdict, a "connected"
-// class is the security finding itself, and anything else — a target
-// that never resolved, a missing line, a crashed dial — is a broken
-// probe. The pod's name is generated, so it collides with nothing
-// another run or workload holds, and the probe never deletes anything
-// it did not create: the created pod's UID is the whole authority for
-// its removal, which is UID-preconditioned and confirmed by read.
+// boundary must refuse. The verdict is the dial container's
+// termination result, read from the same UID-checked pod the wait
+// polled: the exporter exits zero only after the control dial
+// connected and the verdict dial failed as a dropped or rejected
+// connection (runDial, assets/monitoring-exporter/main.go, pinned by
+// its tests), so the exit code carries the whole classified verdict.
+// The termination message — the kubelet's FallbackToLogsOnError tail
+// of the probe's own log — is the diagnostic beside it, naming which
+// dial failed and how; the layer surfaces it and re-classifies
+// nothing, and the pod's log API is never read: one verdict protocol,
+// the exit code. The pod's name is generated, so it collides with
+// nothing another run or workload holds, and the probe never deletes
+// anything it did not create: the created pod's UID is the whole
+// authority for its removal, which is UID-preconditioned and
+// confirmed by read.
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 
@@ -87,11 +91,11 @@ func runBoundaryProbe(ctx context.Context, cs kubernetes.Interface, image string
 			return err
 		}
 		pod = created
-		log, err := waitForProbeLog(ctx, cs, created.name, created.uid, budget)
+		result, err := waitForProbeResult(ctx, cs, created.name, created.uid, budget)
 		if err != nil {
 			return err
 		}
-		return boundaryVerdict(log)
+		return boundaryVerdict(result)
 	}()
 
 	cleanupErr := cleanupBoundaryProbe(ctx, cs, pod)
@@ -132,6 +136,11 @@ func createBoundaryProbePod(ctx context.Context, cs kubernetes.Interface, image 
 				Image:           image,
 				ImagePullPolicy: corev1.PullNever,
 				Args:            []string{"dial", boundaryControlAddr(), boundaryDenyAddr()},
+				// FallbackToLogsOnError puts the probe's log tail in
+				// the termination message, so a non-zero exit — the
+				// refusal — carries the probe's own words for which
+				// dial failed and how.
+				TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 				SecurityContext: &corev1.SecurityContext{
 					AllowPrivilegeEscalation: &allowEscalation,
 					ReadOnlyRootFilesystem:   &readOnlyRoot,
@@ -147,59 +156,39 @@ func createBoundaryProbePod(ctx context.Context, cs kubernetes.Interface, image 
 	return &createdProbePod{name: created.Name, uid: created.UID}, nil
 }
 
-// boundaryVerdict reads the probe's verdict from its log's protocol
-// lines: the control dial must have connected, and the verdict dial
-// must have failed as a policy verdict — a dropped or rejected
-// connection. A connection where the boundary says nothing may
-// connect is the security finding itself; every other shape is a
-// broken probe, never a pass.
-func boundaryVerdict(log string) error {
-	outcomes := parseProbeLog(log)
-	control, reported := outcomes["control"]
-	switch {
-	case !reported:
-		return fmt.Errorf("the boundary probe never reported its control dial (pod log: %q) — a crashed dial certifies nothing", strings.TrimSpace(log))
-	case control != "connected":
-		return fmt.Errorf("the boundary probe's control dial to %s did not connect (%s; pod log: %q) — the probe's own instrument is broken, so no verdict about the boundary can be read from it", boundaryControlAddr(), control, strings.TrimSpace(log))
+// boundaryVerdict reads the probe's verdict from its dial container's
+// termination result: exit code zero — the exporter exits zero only
+// after the control dial connected and the verdict dial failed as a
+// dropped or rejected connection — is the pass, and every other exit
+// is a refusal. The termination message (FallbackToLogsOnError, the
+// probe's own log tail) is the diagnostic the refusal surfaces: the
+// exporter's words for which dial failed and how — a message naming
+// the verdict dial connected is the boundary open, the security
+// finding itself; one naming a resolution failure is a broken probe.
+// The layer does not re-classify the message; the exit code decided.
+func boundaryVerdict(t *corev1.ContainerStateTerminated) error {
+	if t.ExitCode == 0 {
+		return nil
 	}
-	verdict, reported := outcomes["verdict"]
-	switch {
-	case !reported:
-		return fmt.Errorf("the boundary probe never reported its verdict dial (pod log: %q) — a crashed dial certifies nothing", strings.TrimSpace(log))
-	case verdict == "connected":
-		return fmt.Errorf("the ingress boundary is open: an unrelated workload in %s connected to %s (pod log: %q) — the Prometheus web listener is reachable from outside the node, the exact exposure CVE-2026-42154 rates High and the boundary exists to close", exporterNamespace, boundaryDenyAddr(), strings.TrimSpace(log))
-	case verdict == "resolve-failed":
-		return fmt.Errorf("the boundary probe's verdict dial could not resolve %s (pod log: %q) — a target that does not resolve is a broken probe, not a closed listener", boundaryDenyAddr(), strings.TrimSpace(log))
-	case verdict != "timeout" && verdict != "refused":
-		return fmt.Errorf("the boundary probe's verdict dial to %s failed in a shape that is not a policy verdict (%s; pod log: %q)", boundaryDenyAddr(), verdict, strings.TrimSpace(log))
+	refusal := fmt.Sprintf("the boundary probe's %s container exited %d", boundaryProbeContainer, t.ExitCode)
+	if t.Reason != "" {
+		refusal += fmt.Sprintf(" (%s)", t.Reason)
 	}
-	return nil
+	if message := strings.TrimSpace(t.Message); message != "" {
+		refusal += ": " + message
+	}
+	return errors.New(refusal)
 }
 
-// parseProbeLog reads the probe pod's protocol lines: each is
-// "role class ..." with the role one of control or verdict. Anything
-// else — the dial mode's stderr, a panic — is not a protocol line and
-// is skipped; a log missing a role's line is the caller's refusal.
-func parseProbeLog(log string) map[string]string {
-	outcomes := map[string]string{}
-	for _, line := range strings.Split(log, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		switch fields[0] {
-		case "control", "verdict":
-			outcomes[fields[0]] = fields[1]
-		}
-	}
-	return outcomes
-}
-
-// waitForProbeLog waits for the probe pod this run created to finish
-// and returns its log. The UID binds the wait to the created pod: a
-// name whose holder was replaced mid-wait is a loud refusal, never a
-// verdict read from a foreign pod.
-func waitForProbeLog(ctx context.Context, cs kubernetes.Interface, name string, uid types.UID, timeout time.Duration) (string, error) {
+// waitForProbeResult waits for the probe pod this run created to
+// finish and returns its dial container's termination result, read
+// from the same UID-checked pod the wait polled: a name whose holder
+// was replaced mid-wait is a loud refusal, never a verdict read from
+// a foreign pod, and a pod that finished without a termination result
+// for the dial container certifies nothing.
+func waitForProbeResult(ctx context.Context, cs kubernetes.Interface, name string, uid types.UID, timeout time.Duration) (*corev1.ContainerStateTerminated, error) {
+	var termination *corev1.ContainerStateTerminated
+	var finished string
 	err := kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("the boundary probe pod %s/%s to finish", exporterNamespace, name),
 		fmt.Sprintf("the boundary probe pod %s/%s did not finish", exporterNamespace, name),
@@ -213,26 +202,34 @@ func waitForProbeLog(ctx context.Context, cs kubernetes.Interface, name string, 
 			}
 			switch pod.Status.Phase {
 			case corev1.PodSucceeded, corev1.PodFailed:
-				// Met in the poll's sense: a terminal pod's log is
-				// the answer, returned below.
+				// The dial container's termination result arrives with
+				// the terminal phase; read it from this same pod.
+				termination = probeTermination(pod)
+				finished = string(pod.Status.Phase)
 				return true, ""
 			default:
 				return false, fmt.Sprintf("phase %s", pod.Status.Phase)
 			}
 		})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	stream, err := cs.CoreV1().Pods(exporterNamespace).GetLogs(name, &corev1.PodLogOptions{Container: boundaryProbeContainer}).Stream(ctx)
-	if err != nil {
-		return "", fmt.Errorf("reading the boundary probe pod %s/%s log: %w", exporterNamespace, name, err)
+	if termination == nil {
+		return nil, fmt.Errorf("the boundary probe pod %s/%s finished %s with no termination result for its %s container — a pod without its dial's result certifies nothing", exporterNamespace, name, finished, boundaryProbeContainer)
 	}
-	defer func() { _ = stream.Close() }()
-	body, err := io.ReadAll(io.LimitReader(stream, 64*1024))
-	if err != nil {
-		return "", fmt.Errorf("reading the boundary probe pod %s/%s log: %w", exporterNamespace, name, err)
+	return termination, nil
+}
+
+// probeTermination reads the dial container's termination result from
+// a finished pod's status: nil when the status carries none for the
+// named container.
+func probeTermination(pod *corev1.Pod) *corev1.ContainerStateTerminated {
+	for i := range pod.Status.ContainerStatuses {
+		if status := pod.Status.ContainerStatuses[i]; status.Name == boundaryProbeContainer {
+			return status.State.Terminated
+		}
 	}
-	return string(body), nil
+	return nil
 }
 
 // cleanupBoundaryProbe removes the probe's own pod. Its UID is this

@@ -19,16 +19,19 @@
 // under bounded deadlines. Each dial resolves its target first and
 // dials the resolved address, then prints one classified line —
 // "control connected ADDR" or
-// "verdict timeout ADDR: dial tcp ...: i/o timeout". The classes are
-// the probe's protocol: "connected" (the TCP attempt opened),
-// "timeout" and "refused" (the packet was dropped or rejected — the
-// two policy verdicts), "resolve-failed" (the target's name never
-// resolved, a DNS timeout included — a broken probe, not a verdict;
-// resolution runs before the dial precisely so a timeout class can
-// only describe a TCP attempt), and "error" (anything else). The
-// verdict dial runs only after the control dial connected, and the
-// exit code is 0 only when the control connected and the verdict was
-// a policy verdict.
+// "verdict timeout ADDR: dial tcp ...: i/o timeout". The classes:
+// "connected" (the TCP attempt opened), "timeout" and "refused" (the
+// packet was dropped or rejected — the two policy verdicts),
+// "resolve-failed" (the target's name never resolved, a DNS timeout
+// included — a broken probe, not a verdict; resolution runs before
+// the dial precisely so a timeout class can only describe a TCP
+// attempt), and "error" (anything else). The verdict dial runs only
+// after the control dial connected, and the exit code is 0 only when
+// the control connected and the verdict was a policy verdict. The
+// exit code is the verdict — the one thing the layer reads, from the
+// container's termination result — and the classified lines are the
+// diagnostic beside it: the probe container runs with
+// FallbackToLogsOnError, so they land in the termination message.
 package main
 
 import (
@@ -86,6 +89,16 @@ func runServe() {
 // a dropped packet's silence without hanging the probe's pod.
 var dialTimeout = 10 * time.Second
 
+// lookupHost resolves a target's name; a var so the tests can stage
+// resolution failures without the host's resolver.
+var lookupHost = net.LookupHost
+
+// dialTCP dials one resolved address under the deadline; a var so
+// the tests can stage dial outcomes — on loopback every port either
+// accepts or refuses, so the silence of a dropped packet has no
+// local form to dial for real.
+var dialTCP = net.DialTimeout
+
 // runDial runs the boundary probe's two dials: the control target
 // that must connect and the verdict target the boundary must refuse.
 // Each dial prints its own classified protocol line; the verdict dial
@@ -126,11 +139,11 @@ func probeAddr(addr string) (string, error) {
 	if err != nil {
 		return "error", fmt.Errorf("splitting %q: %w", addr, err)
 	}
-	ips, err := net.LookupHost(host)
+	ips, err := lookupHost(host)
 	if err != nil {
 		return "resolve-failed", fmt.Errorf("resolving %s: %w", host, err)
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ips[0], port), dialTimeout)
+	conn, err := dialTCP("tcp", net.JoinHostPort(ips[0], port), dialTimeout)
 	if err != nil {
 		return classifyDialError(err), err
 	}

@@ -333,7 +333,7 @@ func (l Layer) install(ctx context.Context, env layers.Env, client *kube.Client,
 	return nil
 }
 
-// Verify checks the layer's postconditions and mutates nothing: a
+// Verify checks the layer's postconditions: a
 // live catalog delivery bound to the bytes this binary assembles
 // (the server pod present, not terminating, and Ready — the
 // readiness probe is the gRPC health check — with its named pinned
