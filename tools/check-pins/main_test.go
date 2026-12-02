@@ -65,7 +65,13 @@ func TestRunProducesACompleteReport(t *testing.T) {
 		"Strimzi catalog server image (example)",
 		"Strimzi crane (registry reader)",
 		"Strimzi bundle and CSV image digests (example)",
+		"monitoring crane (registry reader)",
+		"monitoring catalog server image",
+		"monitoring Prometheus operand image",
+		"monitoring bundle and CSV image digests",
 		"scc-admission builder image",
+		"route-shim builder image",
+		"monitoring builder image",
 		"kind-ocp release (consumer actions)",
 		"consumer-action toolchain pins (setup-go, checkout, go_version)",
 	} {
@@ -73,12 +79,13 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing the entry %q", name)
 		}
 	}
-	// The ten landed checks ran and classified against the canned
-	// sources, the excluded entries carry their recorded exclusions,
-	// and the summary counts match: 7 current, 3 drifted, 0 unknown,
-	// 6 excluded — a complete report classifies everything.
+	// The thirteen landed checks ran and classified against the
+	// canned sources, the excluded entries carry their recorded
+	// exclusions, and the summary counts match: 8 current, 5 drifted,
+	// 0 unknown, 9 excluded — a complete report classifies
+	// everything.
 	for _, want := range []string{
-		"16 entries: 7 current, 3 drifted, 0 unknown, 6 excluded",
+		"22 entries: 8 current, 5 drifted, 0 unknown, 9 excluded",
 		"status:    current — the kind ",
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",
@@ -89,8 +96,8 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing %q", want)
 		}
 	}
-	if got := strings.Count(got, "status:    drifted\n"); got != 3 {
-		t.Errorf("the report carries %d plain drifted statuses, want 3 (OLM, the Quay pins, and the Strimzi catalog server image)", got)
+	if got := strings.Count(got, "status:    drifted\n"); got != 5 {
+		t.Errorf("the report carries %d plain drifted statuses, want 5 (OLM, the Quay pins, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
 	}
 }
 

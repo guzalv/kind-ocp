@@ -21,6 +21,7 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
@@ -616,11 +617,15 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 
 // cannedSourcesTransport serves canned sources under which every
 // landed check completes a real comparison against the real pins:
-// seven checkers classify current; OLM, the Quay :master pins, and
-// the Strimzi catalog server image classify drifted (synthetic
-// bodies cannot hash to the production reviewed digests), pinning
-// the contract that a drifted entry still completes the report, exit
-// 0.
+// eight checkers classify current; OLM, the Quay :master pins, the
+// Strimzi catalog server image, and the monitoring catalog server
+// and Prometheus operand images classify drifted (synthetic bodies
+// cannot hash to the production reviewed digests), pinning the
+// contract that a drifted entry still completes the report, exit 0.
+// The monitoring opm pin holds the same value as the Strimzi
+// example's, so its manifest URL is already served; the monitoring
+// crane pin holds the same module and version as the CO proof's, so
+// the one crane listing serves all three entries.
 func cannedSourcesTransport(t *testing.T) *fakeTransport {
 	return &fakeTransport{
 		queues: cincinnatiQueues(openshiftapicrds.ModuleCommit),
@@ -633,7 +638,28 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 			craneCannedFiles(),
 			strimziReleaseFiles(strimziCurrentListing()),
 			strimziOPMCannedFiles(t),
+			monitoringPrometheusCannedFiles(t),
 		),
+	}
+}
+
+// monitoringPrometheusCannedFiles serves one synthetic manifest at
+// the pinned Prometheus operand tag's manifest URL — a valid
+// registry manifest whose bytes cannot hash to the production
+// digest, so the canned source classifies the entry drifted (the
+// same contract the Strimzi opm and Quay :master fixtures pin).
+func monitoringPrometheusCannedFiles(t *testing.T) map[string]fakeResponse {
+	t.Helper()
+	name, _, found := strings.Cut(monitoringpins.PrometheusImage, "@")
+	if !found {
+		t.Fatalf("the pinned Prometheus image %q carries no @sha256 digest", monitoringpins.PrometheusImage)
+	}
+	url, err := registryManifestURL(name, monitoringpins.PrometheusImageTag)
+	if err != nil {
+		t.Fatalf("building the pinned Prometheus manifest URL: %v", err)
+	}
+	return map[string]fakeResponse{
+		url: {status: 200, body: manifestWithLayers("canned monitoring prometheus fixture body")},
 	}
 }
 

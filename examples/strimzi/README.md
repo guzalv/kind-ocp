@@ -177,23 +177,38 @@ and credentials management are all outside it).
 
 ## Why `type: route` listeners are out of scope
 
-The Route API is applied on these clusters (the real CRD), but no
-router exists to serve one — nothing programs reachability behind a
-Route — so Strimzi's `type: route` listeners cannot work here. The
-cross-cluster listener
-is `nodeport` instead: the source's brokers advertise the cluster-1
-node's address on the shared kind network, which is exactly the
-reachability the replication proves. `type: ingress` and
-`type: loadbalancer` are out for the same reason, and the example
-creates no Route objects anywhere.
+The Route API is served on these clusters (the real CRD), and
+reachability behind a Route is real where the route-shim layer
+watches: the shim controller admits a Route by programming a
+NodePort Service that selects the Route's backend, reachable on the
+cluster node's address. Two things keep this example on `nodeport`
+listeners all the same. The shim's default watched-namespace scope
+is the StackRox example's (`stackrox`), not this example's
+`strimzi`, and the example does not broaden it. And the shim is not
+openshift/router: a route listener's advertised hostnames are names
+no DNS resolves (the reachable address is the NodePort), and there
+is no router-side TLS termination — `edge` Routes are refused, and
+a `reencrypt` Route is admitted with passthrough semantics, so the
+client sees the backend's own certificate. The cross-cluster
+listener is `nodeport` instead: the source's brokers advertise the
+cluster-1 node's address on the shared kind network, which is
+exactly the reachability the replication proves. `type: ingress`
+and `type: loadbalancer` remain unservable (no ingress controller,
+no load balancer on kind nodes), and the example creates no Route
+objects anywhere.
 
 ## Where real OpenShift remains necessary
 
 Real OpenShift for this workload means: `type: route` listeners
-terminated by the cluster's router (with TLS and credentials
-management), the integrated image registry as an image source, and
-cluster-administered storage classes beyond what kind's default
-provides. None of those are simulatable on kind nodes — the example
+served by the cluster's router — TLS terminated at the router (an
+`edge` or `reencrypt` Route ended there, certificates and
+credentials managed with it) and resolvable wildcard-DNS hostnames
+under the cluster's domain — the integrated image registry as an
+image source, and cluster-administered storage classes beyond what
+kind's default provides. The kind-ocp shim approximates the routing
+reachability (a NodePort per admitted Route, the backend's TLS
+carried untouched), not that contract. The registry and the storage
+classes are not simulatable on kind nodes at all — the example
 covers the operator/OLM and workload topology, not the routing and
 registry stack.
 

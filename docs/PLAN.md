@@ -662,7 +662,9 @@ exit-code fidelity in Make recipes.
   re-derives it from the pinned bundle and image digests through a
   pinned, externally-run crane. Measured cold, the full uncached
   suite (including the proof's per-cluster image pulls) runs in
-  ~17–18 minutes against the Makefile's 60m go test budget.
+  ~26–27 minutes against the Makefile's 60m go test budget
+  (re-measured 2026-12-02 with the route-shim and monitoring
+  tests in the suite; the six-layer-era number was ~17–18 minutes).
 - Manual evidence: real `create`/`verify`/`delete` runs with command
   output recorded.
 
@@ -693,17 +695,29 @@ wrapping.
 
 ### 5.2 Measured performance and resource budget
 
-On the development machine (Docker Desktop 28.1.1): create 105 s cold,
-85 s warm, 8 s reconcile; delete ~1 s; verify 17 s; 58 s for a minimal
-cluster pair and 89 s for three full clusters; ~17 min for the cold
-integration suite. Per-cluster idle budget: ~1 GiB RAM, 15–20 % of one
-CPU per node container, ~1.5 GB volume + ~4 MB layer, node image
-shared once per daemon. Totals for the default 2-cluster run: roughly
-5 GB of images (pulled once, shared by every cluster on the daemon)
-plus ~1.5 GB per cluster in volumes; a small disk caps the practical
-cluster count well below the 64 limit. The hard count cap is 64
-(enforced by create); there is no concurrency limiter after the first
-cluster (a deliberate scope cut).
+On the development machine (Docker Desktop 28.1.1), re-measured
+2026-12-02 with all eight layers: create 279 s cold and 273 s warm
+for the default 2-cluster full-profile run — cold and warm have
+converged, because the dominant cost now sits inside the ephemeral
+node containers (every fresh node pulls the OLM, prometheus
+operator, reloader, and Prometheus images into its own containerd;
+the daemon-level node image, 1.28 GB, is most of what cold adds);
+three full clusters 239 s (clusters 2..N run concurrently, their
+pulls and waits overlapping); a minimal cluster pair 52 s; a no-op
+re-run (reconcile) 20 s; verify 27 s; delete ~1 s. The cold
+integration suite runs ~26.5 min (§5.1). Per-cluster idle budget:
+~1.8–2.0 GiB RAM and 8–20 % of one CPU per node container — the
+monitoring stack (one Prometheus, the operator, the catalog server,
+per cluster) roughly doubled the six-layer-era ~1 GiB — plus ~1.8 GB
+in-node containerd and a ~4 MB writable layer per node; the node
+image is shared once per daemon and the three locally built layer
+images (scc-admission, route-shim, monitoring exporter) total
+~43 MB. A small disk caps the practical cluster count well below the
+64 limit. The hard count cap is 64 (enforced by create); there is no
+concurrency limiter after the first cluster (a deliberate scope
+cut). The six-layer-era numbers this replaces: create 105 s cold /
+85 s warm, reconcile 8 s, verify 17 s, minimal pair 58 s, three full
+clusters 89 s, suite ~17 min.
 
 ## 6. Risks and mitigations
 
@@ -1396,7 +1410,7 @@ Decisions beyond the sources:
   cross toolchain). This item unblocks the curl install line in the
   README rework below.
 
-- [ ] **OpenShift deployment-mode enablement.** Queued behind the
+- [x] **OpenShift deployment-mode enablement.** Queued behind the
   release-binaries item above. Today the substrate's OpenShift-ness
   serves monitored workloads only: a consumer that *deploys* in
   OpenShift mode cannot run — the StackRox charts with
@@ -1436,6 +1450,13 @@ Decisions beyond the sources:
   `env.openshift: false` pin until this lands and is proven;
   dropping it is a follow-up decision, as is the CI promotion
   itself (consumer-owned).
+
+  Delivered — all five increments below landed through their gates;
+  the design record is §11 (the SCC set and platform-objects round,
+  the Route CRD round, the route-shim section with its review and
+  security rounds, the monitoring section with its Verify-hardening
+  round, and the increment-5 record at the end). The `env.openshift:
+  false` pin stays by the recorded follow-up decision.
 
   Increment checklist (one gated increment per pass; this roadmap item
   is checked off only when every increment below has landed). Design
@@ -1506,7 +1527,7 @@ Decisions beyond the sources:
     the scrape proof on a real cluster. New pins (bundle, CSV image
     digests, catalog server, proof exporter's builder) land in a pins
     package the check-pins inventory reads.
-  - [ ] 5. **Pins inventory, docs, budget.** check-pins inventory
+  - [x] 5. **Pins inventory, docs, budget.** check-pins inventory
     entries or recorded exclusions for every new pinned input (the
     monitoring bundle and its images, the route-shim and monitoring
     builder images), the entry-set tests updated; the "where real
@@ -1526,6 +1547,42 @@ Decisions beyond the sources:
     needed) — give that fetch a bounded retry on the route-shim
     fetch mode's pattern, as a line here or its own small
     increment.
+
+    Delivered as designed, with the OLM retry folded in here (one
+    gated unit, the increment text already carried it): six new
+    inventory entries — the monitoring crane (the listing walk,
+    `checkCraneAgainst`), the monitoring catalog server image and
+    the Prometheus operand image (the quay.io same-tag rule; the
+    operand's reference composed from the digest pin and the
+    recorded tag), the monitoring bundle and CSV image digests (the
+    Strimzi excluded shape: digest-only, re-derived by `make
+    pin-monitoring-catalog`, bound to the committed manifests at
+    assembly time in both directions), and the route-shim and
+    monitoring builder images as per-pin exclusions (each layer's
+    own constant, deliberately independent — same value today,
+    bumpable alone — so one shared entry would blur which enforcing
+    file and bump procedure each pin has); the report carries 22
+    entries, 13 wired checks. The README fidelity lines reworked
+    root and Strimzi to the NodePort reachability truth (the root
+    Known-limitations entry names the shim's reachability and its
+    three gaps — no router-side TLS termination with reencrypt
+    admitted as passthrough, the published host a name no DNS
+    resolves, no router admission or network policy between Route
+    creation and exposure; the Strimzi sections name the watched
+    scope and the same contract). docs/maintenance.md gained the
+    monitoring-catalog procedure and the three-builder entry.
+    §5.2 re-measured with all eight layers (§11 records the
+    numbers). The OLM fetch retry: `fetchManifestWithRetry` on the
+    route-shim fetch mode's pattern — a window bounds the whole
+    sequence, attempts spaced, deadline-aware — widened by one
+    recorded difference: the fetch mode retries dial failures only
+    because there an HTTP answer is a verdict, while the observed
+    create failures were *delivered* statuses (the GitHub CDN
+    `618 jwt:expired`), so the retry set is dial failures plus 408,
+    429, the 5xx class, and 618 — safe because the GET is idempotent
+    and every 200 answer is digest-verified before use. `kube.FetchManifest`
+    now returns a typed `StatusError` so the code is
+    classifiable without parsing the message.
 
 - [ ] **README rework: general value, CO-neutral defaults.** Queued behind
   the OpenShift deployment-mode item above (which sits behind
@@ -4537,3 +4594,136 @@ Per-increment sections land below as the increments land.
   pins, no examples, no `.github/`, and the `.mutations/` overlays
   plus the locally built `assets/route-shim/route-shim` binary stay
   uncommitted scratch.
+
+### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
+
+- Six new check-pins inventory entries, every pin value read from
+  the enforcing code. Three wired: the monitoring crane (the
+  go-containerregistry listing walk over the layer's own copy,
+  `checkCraneAgainst`), the monitoring catalog server image (the
+  quay.io same-tag rule, the same read the Strimzi opm entry runs —
+  the two layers pin the same operator-registry release today and
+  carry independent constants), and the monitoring Prometheus
+  operand image (the same rule over the reference composed from the
+  digest pin and the tag the pin records for the check; the signal
+  is same-tag digest change only, because the operand version
+  follows the operator's compatibility matrix at the pinned bundle —
+  a newer Prometheus release is the bundle bump's signal, not this
+  entry's). Three excluded: the monitoring bundle and CSV image
+  digests (the Strimzi shape — the bundle digest is the
+  operatorhub.io catalog's beta channel head, digest-only, a
+  multi-gigabyte read the weekly check does not make, and the CSV
+  image digests ride it as one unit, bound to the committed
+  manifests at assembly time in both directions and re-derived by
+  `make pin-monitoring-catalog`, which re-resolves every floating
+  tag and refuses one that moved under its pin) and the route-shim
+  and monitoring builder images. The builder exclusions are
+  per-pin, the recorded decision on the round's one open shape
+  question: each pin is its own layer's constant, deliberately
+  independent (same value today, bumpable alone), and the
+  inventory's rule maps every pinned input to its enforcing file —
+  one shared entry would blur which bump procedure each of the
+  three carries. The report now reads 22 entries, 13 wired checks;
+  live (2026-12-02) it classifies 8 current, 5 drifted, 0 unknown,
+  9 excluded, exit 0 — the fifth drift is the monitoring crane
+  entry's copy of the crane newer-release advisory the CO proof's
+  and Strimzi's crane entries already carry (the pin is a set, not
+  a race; the GO-2026-6865 reassessment is named in the bump line).
+- The README fidelity lines, root and Strimzi only. The root
+  Known-limitations entry now states the reachability truth: the
+  Route API is served and a Route carries real reachability (a shim
+  controller programs a NodePort Service behind each admitted
+  Route, selecting the Route's backend, reachable on the cluster
+  node's address) but it is not openshift/router — no router-side
+  TLS termination (`edge` refused, `reencrypt` admitted with
+  passthrough semantics so the client sees the backend's own
+  certificate), the published host a name no DNS resolves, and
+  nothing standing between Route creation and exposure the way the
+  router's admission and cluster network policy do. The Strimzi
+  README's two sections carry the same truth plus the example's own
+  scope: the shim's default watched namespace is `stackrox`, not the
+  example's `strimzi`, and the example does not broaden it; the
+  cross-cluster listener stays `nodeport` because the replication
+  proof needs dialable advertised addresses. The root's
+  `env.openshift: false` line about the StackRox example stays —
+  the pin is unchanged, the recorded follow-up decision.
+- docs/maintenance.md gained the monitoring-catalog bump procedure
+  (the bundle, CSV version, ImagePins, and operand move together;
+  `CatalogServerImage` reties only when the OLM release moves;
+  `CraneVersion` bumps alone expecting byte-identical output) and
+  the three-builder entry (the scc-admission, route-shim, and
+  monitoring Docker Hub builder pins move with go.mod's Go version;
+  the route-shim and monitoring tags derive from the build context,
+  so a bump rolls the built image).
+- §5.2 re-measured with all eight layers (2026-12-02, Docker
+  Desktop 28.1.1, the daemon idle before each run): create 279 s
+  cold and 273 s warm for the default 2-cluster full-profile run —
+  cold and warm converged, because the dominant cost now sits
+  inside the ephemeral node containers (every fresh node pulls the
+  OLM, prometheus operator, reloader, and Prometheus images into
+  its own containerd); three full clusters 239 s; a minimal pair
+  52 s; a no-op re-run 20 s; verify 27 s; delete ~1 s; the cold
+  integration suite 26.5 min (all 16 top-level tests PASS,
+  1591 s). Idle: ~1.8–2.0 GiB RAM and 8–20 % of one CPU per node
+  container (the monitoring stack roughly doubled the six-layer-era
+  ~1 GiB), ~1.8 GB in-node containerd per node, the three local
+  layer images ~43 MB. §5.1's suite duration updated to match.
+- The OLM release-manifest fetch's bounded retry, folded into this
+  increment (the increment text already carried it; one gated
+  unit): `fetchManifestWithRetry` follows the route-shim fetch
+  mode's pattern — one window bounds the whole sequence, attempts
+  spaced, deadline-aware (the window's deadline is the attempt's
+  context, so a final attempt started just before the deadline
+  cannot spend a request timeout beyond it) — widened by one
+  recorded difference: the fetch mode retries dial failures only,
+  because there an HTTP answer is a verdict, while the observed
+  create failures were delivered statuses (the GitHub CDN
+  `618 jwt:expired`, §10's Strimzi-gate observation and one more
+  within the week, each failing a run ~28 s in with the half-built
+  cluster deleted), so a dial-only rule would not cover them. The
+  retry set: dial failures, 408, 429, the 5xx class, and 618 (the
+  observed nonstandard status, outside both classes). Retrying a
+  delivered GET is safe because the GET is idempotent and every
+  200 answer is verified against the reviewed digest before
+  anything is applied. `kube.FetchManifest` now returns a typed
+  `StatusError` carrying the code, so the classification reads the
+  structure, not the message; the error text is unchanged.
+- One house convention surfaced by the round and is now the
+  overlays' rule: mutation overlays never live in the tree as
+  `.go` files — the compliance proof's import-boundary test walks
+  every `.go` file in the repository, and an overlay that copies a
+  file importing the proof fails the suite from scratch space. The
+  overlays carry a `.mutation` suffix and the runner copies each
+  to a real `.go` file in its throwaway overlay directory.
+- Verified (2026-12-02): the hermetic suite fresh (`-count=1`)
+  passes, 38 packages, golangci-lint reports 0 issues, `go vet` is
+  clean plain and with the integration tag, the changed packages
+  (olm, kube, check-pins) pass under `-race`, and `make check-pins`
+  exits 0 with the live report above. Eight mutations, each proven
+  to bite alone via `go test -overlay` (the working tree
+  untouched): in check-pins, the Prometheus composition without the
+  tag fails the compose test; the tagless-image guard removed fails
+  the refusal test's message; the monitoring opm entry's wired
+  check dropped fails the wired-list and run-level report tests;
+  the bundle exclusion reason weakened fails the exclusion-shape
+  test. In the olm layer, the retry compiled out fails the
+  transient-recovery and bounded-window tests; 618 dropped from the
+  retry set fails them plus the classification case; the dial rule
+  dropped fails the dial classification case; the window unbound
+  (the sequence's context never times out) hangs the bounded-window
+  test to its timeout — the window is the only thing that
+  terminates a never-clearing transient. Live on Docker Desktop
+  28.1.1 (the daemon idle, 0 containers, checked before and after
+  each run): the full integration suite once over the whole tree —
+  all 16 top-level tests PASS, 1591 s, no leftover clusters or
+  containers — and after the OLM retry landed, `TestCreateWithOLMLayer`
+  PASS (39.6 s, the release fetch through the retry path against
+  real GitHub) and `TestCreateDefaultCountFullProfileAndVerify`
+  PASS (266.5 s) with all eight layers on both clusters, no
+  leftovers after. The stackrox example's `env.openshift: false`
+  pin verified intact (examples/stackrox/helm.go). Scope held: the
+  check-pins tool and its tests, the olm fetch path and its tests,
+  the kube StatusError, the two READMEs' fidelity lines,
+  docs/maintenance.md, §5.1, §5.2, the §7 checkboxes, and this
+  record — no workflow config, no `.github/`, no example code
+  changes, no new layers.

@@ -444,13 +444,20 @@ concurrency limiter, so the practical bound is the daemon's capacity.
 
 - Not OpenShift: no OAuth, console, marketplace, image builds,
   MachineConfig remediation, OpenShift routing, or integrated image
-  registry. The `Route` API is applied (the real CRD, digest-verified)
-  but no router exists to serve one — a Route here carries no
-  reachability, the same way the applied `ingress` CRDs are API
-  objects only — and the registry's operator and API are not
-  applied at all. `rhcos4-*` node scans cannot work on kind nodes. The
-  layers cover the API surface and admission behavior the targeted
-  workloads need — no more.
+  registry. The `Route` API is served (the real CRD, digest-verified)
+  and a Route carries real reachability — a shim controller programs
+  a NodePort Service behind each admitted Route, selecting the
+  Route's backend, reachable on the cluster node's address — but it
+  is not openshift/router: no router-side TLS termination (`edge`
+  Routes are refused; a `reencrypt` Route is admitted with
+  passthrough semantics, so the client sees the backend's own
+  certificate), the published host is a name only (no DNS resolves
+  it; the reachable address is the NodePort), and nothing stands
+  between Route creation and exposure the way the router's admission
+  and cluster network policy do on a real cluster. The registry's
+  operator and API are not applied at all. `rhcos4-*` node scans
+  cannot work on kind nodes. The layers cover the API surface and
+  admission behavior the targeted workloads need — no more.
 - No StackRox Central/Sensor or Compliance Operator deployment as
   product functionality (example and verification only). Consumers own
   their e2e test suites.
