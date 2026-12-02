@@ -15,6 +15,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -450,9 +451,13 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("the %s Route was not refused with %s: %v", r.name, r.wantReason, err)
 		}
-		// The refusal left no owned NodePort.
+		// The refusal left no owned NodePort — and only a NotFound
+		// proves absence: any other read failure is reported, never
+		// mistaken for the Service being gone.
 		if _, err := cs.CoreV1().Services("stackrox").Get(ctx, r.name+"-route-shim", metav1.GetOptions{}); err == nil {
 			t.Errorf("the refused %s Route left an owned Service behind", r.name)
+		} else if !apierrors.IsNotFound(err) {
+			t.Errorf("reading the refused %s Route's owned Service: %v (only a NotFound proves the refusal left none)", r.name, err)
 		}
 	}
 
@@ -464,12 +469,125 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 	}
 	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the owned Service to be collected", "the owned Service was not collected", func(ctx context.Context) (bool, string) {
 		_, err := cs.CoreV1().Services("stackrox").Get(ctx, "it-route-shim-route-shim", metav1.GetOptions{})
-		if err != nil {
+		if apierrors.IsNotFound(err) {
 			return true, ""
+		}
+		if err != nil {
+			return false, fmt.Sprintf("reading the owned Service: %v", err)
 		}
 		return false, "still present"
 	}); err != nil {
 		t.Errorf("the owned Service did not go with its deleted Route: %v", err)
+	}
+
+	// The revocation-ordering proof, live and in the security round's
+	// own shape: an admitted hostless Route whose backend Service is
+	// deleted while the domain read fails — the domain-read
+	// RoleBinding the layer applies ("route-shim-controller-domain" in
+	// openshift-ingress-operator) removed, a 403 with the Route and
+	// Service permissions still working — loses its owned NodePort and
+	// is marked refused, not left exposed until the read recovers. The
+	// owned NodePort carries a copy of the backend's old selector and
+	// is owned by the Route, not the backend, so nothing but the
+	// shim's refusal path would remove it.
+	lost := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "route.openshift.io/v1",
+		"kind":       "Route",
+		"metadata":   map[string]any{"name": "it-route-shim-lostbackend", "namespace": "stackrox"},
+		"spec": map[string]any{
+			"to":   map[string]any{"kind": "Service", "name": "it-route-shim"},
+			"port": map[string]any{"targetPort": "http"},
+		},
+	}}
+	if _, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Create(ctx, lost, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the lost-backend Route: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Delete(context.Background(), lost.GetName(), metav1.DeleteOptions{})
+	})
+	// The premise: the Route is admitted, with its owned NodePort.
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the lost-backend Route to be admitted", "the lost-backend Route was not admitted", func(ctx context.Context) (bool, string) {
+		live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, lost.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return false, err.Error()
+		}
+		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+		if len(ingress) == 0 {
+			return false, "no status.ingress yet"
+		}
+		entry, _ := ingress[0].(map[string]any)
+		for _, c := range entry["conditions"].([]any) {
+			cond, _ := c.(map[string]any)
+			if cond["type"] != "Admitted" {
+				continue
+			}
+			if cond["status"] != "True" {
+				return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
+			}
+			return true, ""
+		}
+		return false, "no Admitted condition yet"
+	}); err != nil {
+		t.Fatalf("the lost-backend Route was not admitted first: %v", err)
+	}
+	// The domain read goes forbidden, and the controller's own log
+	// line proves the failure is live before the backend goes: only
+	// then does the deletion test the ordering rather than the
+	// outcome.
+	if err := cs.RbacV1().RoleBindings("openshift-ingress-operator").Delete(ctx, "route-shim-controller-domain", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("deleting the domain-read RoleBinding: %v", err)
+	}
+	pods, err := cs.CoreV1().Pods("route-shim").List(ctx, metav1.ListOptions{LabelSelector: "app=route-shim-controller"})
+	if err != nil || len(pods.Items) == 0 {
+		t.Fatalf("listing the controller pod: %v (items %d)", err, len(pods.Items))
+	}
+	controllerPod := pods.Items[0].Name
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the domain read to fail", "the domain read did not fail", func(ctx context.Context) (bool, string) {
+		logs, err := podLogs(ctx, cs, "route-shim", controllerPod)
+		if err != nil {
+			return false, err.Error()
+		}
+		if strings.Contains(logs, "reading the domain source") {
+			return true, ""
+		}
+		return false, "no domain-read failure logged yet"
+	}); err != nil {
+		t.Fatalf("the domain read kept succeeding after the RoleBinding deletion: %v", err)
+	}
+	// The backend Service goes while the domain read answers 403: the
+	// Route must be refused naming the backend and its owned NodePort
+	// gone.
+	if err := cs.CoreV1().Services("stackrox").Delete(ctx, backendService.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("deleting the backend Service: %v", err)
+	}
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the lost-backend Route to be refused", "the lost-backend Route was not refused", func(ctx context.Context) (bool, string) {
+		live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, lost.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return false, err.Error()
+		}
+		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+		if len(ingress) == 0 {
+			return false, "no status.ingress yet"
+		}
+		entry, _ := ingress[0].(map[string]any)
+		for _, c := range entry["conditions"].([]any) {
+			cond, _ := c.(map[string]any)
+			if cond["type"] != "Admitted" {
+				continue
+			}
+			if cond["status"] == "False" && cond["reason"] == "BackendNotFound" {
+				return true, ""
+			}
+			return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
+		}
+		return false, "no Admitted condition yet"
+	}); err != nil {
+		t.Fatalf("the backend-lost Route was not refused while the domain read failed: %v", err)
+	}
+	if _, err := cs.CoreV1().Services("stackrox").Get(ctx, lost.GetName()+"-route-shim", metav1.GetOptions{}); err == nil {
+		t.Error("the backend-lost Route left an owned Service behind while the domain read failed")
+	} else if !apierrors.IsNotFound(err) {
+		t.Errorf("reading the revoked Route's owned Service: %v (only a NotFound proves the revocation)", err)
 	}
 }
 
@@ -664,9 +782,13 @@ func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 	if status := string(statusJSON); !strings.Contains(status, "NoDomainSource") || !strings.Contains(status, "openshift-ingress-operator") {
 		t.Errorf("the refusal status %s does not carry the reason and a message naming the missing domain source", status)
 	}
-	// The refusal left no owned Service.
+	// The refusal left no owned Service — only a NotFound proves
+	// absence; any other read failure is reported, never mistaken for
+	// the Service being gone.
 	if _, err := cs.CoreV1().Services("stackrox").Get(ctx, hostless.GetName()+"-route-shim", metav1.GetOptions{}); err == nil {
 		t.Error("the no-domain refusal left an owned Service behind")
+	} else if !apierrors.IsNotFound(err) {
+		t.Errorf("reading the no-domain refused Route's owned Service: %v (only a NotFound proves the refusal left none)", err)
 	}
 
 	// 2. An explicit-host Route is admitted in the same profile, and
@@ -786,8 +908,11 @@ func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 	}
 	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the owned Service to be collected", "the owned Service was not collected", func(ctx context.Context) (bool, string) {
 		_, err := cs.CoreV1().Services("stackrox").Get(ctx, hosted.GetName()+"-route-shim", metav1.GetOptions{})
-		if err != nil {
+		if apierrors.IsNotFound(err) {
 			return true, ""
+		}
+		if err != nil {
+			return false, fmt.Sprintf("reading the owned Service: %v", err)
 		}
 		return false, "still present"
 	}); err != nil {

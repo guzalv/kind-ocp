@@ -165,6 +165,18 @@ func (s *shim) reconcileRoute(ctx context.Context, r route) error {
 			svc = summary
 		}
 	}
+	// A refusal the backend's own state settles is resolved before the
+	// domain read: no domain value can change it (every refusal's
+	// status carries no host), so a domain read that fails for its
+	// own reasons — the Role deleted, an apiserver error — must not
+	// leave standing an exposure the backend already refuses. The
+	// removal and status paths are the same ones every refusal takes.
+	if v, _, refused := backendRefusal(r, svc); refused {
+		if err := s.removeOwnedService(ctx, r); err != nil {
+			return err
+		}
+		return s.writeStatus(ctx, r, v)
+	}
 	var dom domain
 	if r.Spec.Host == "" {
 		d, err := s.domain(ctx)

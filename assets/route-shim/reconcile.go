@@ -210,39 +210,61 @@ func routeOnlyRefusal(r route) (verdict, bool) {
 	return verdict{}, false
 }
 
+// backendRefusal returns the refusal the Route's backend names — every
+// check that needs the backend read but not the domain — and, when the
+// backend settles nothing, the resolved backend the admit path
+// exposes. decide runs these same checks as its middle, so the loop
+// can resolve a backend refusal once the backend is read and before
+// the domain read: no domain value can change a verdict the backend's
+// own state already settles (every refusal's status carries no host),
+// so a domain read that fails for its own reasons cannot leave
+// standing an exposure the backend refuses. The caller has already
+// resolved routeOnlyRefusal.
+func backendRefusal(r route, svc *serviceSummary) (verdict, backend, bool) {
+	if svc == nil {
+		return refuse(reasonBackendMissing,
+			fmt.Sprintf("the target Service %s/%s does not exist", r.Metadata.Namespace, r.Spec.To.Name)), backend{}, true
+	}
+	if len(svc.Selector) == 0 {
+		return refuse(reasonBackendShape,
+			fmt.Sprintf("the target Service %s/%s carries no pod selector: the shim routes by the Service's selector, not by Endpoints (a manually managed Endpoints Service cannot be served)", r.Metadata.Namespace, svc.Name)), backend{}, true
+	}
+	port, err := resolvePort(r, svc)
+	if err != nil {
+		return refuse(reasonPortUnresolved, err.Error()), backend{}, true
+	}
+	if proto := port.Protocol; proto != "" && proto != "TCP" {
+		return refuse(reasonUnsupportedProto, fmt.Sprintf(
+			"the Route's port resolves to port %d of the target Service %s/%s, which speaks %s: the shim forwards TCP only, the transport the real router forwards, so this backend cannot be served through its NodePort — point spec.port.targetPort at a TCP port instead",
+			port.Port, svc.Name, r.Metadata.Namespace, proto)), backend{}, true
+	}
+	return verdict{}, backend{selector: copySelector(svc.Selector), port: port.Port, targetPort: port.TargetPort}, false
+}
+
 // decide is the shim's whole routing decision for one Route, given the
 // target Service (nil when it does not exist) and the domain read. It
 // touches nothing else: no I/O, no clock, so every refusal is
-// reproducible in a test.
+// reproducible in a test. The refusals are ordered the way the loop
+// resolves them — the Route's face, then the backend, then the domain
+// source — so each is settled by inputs the ones before it already
+// read, and no read failure can hold hostage a refusal the inputs
+// already in hand settle.
 func decide(r route, svc *serviceSummary, dom domain) verdict {
 	if v, refused := routeOnlyRefusal(r); refused {
+		return v
+	}
+	v, b, refused := backendRefusal(r, svc)
+	if refused {
 		return v
 	}
 	if r.Spec.Host == "" && dom == "" {
 		return refuse(reasonNoDomainSource,
 			"spec.host is unset and the domain source is missing: the IngressController default in openshift-ingress-operator (applied by the platform-objects layer) does not exist or carries no spec.domain — the shim never invents a domain")
 	}
-	if svc == nil {
-		return refuse(reasonBackendMissing,
-			fmt.Sprintf("the target Service %s/%s does not exist", r.Metadata.Namespace, r.Spec.To.Name))
-	}
-	if len(svc.Selector) == 0 {
-		return refuse(reasonBackendShape,
-			fmt.Sprintf("the target Service %s/%s carries no pod selector: the shim routes by the Service's selector, not by Endpoints (a manually managed Endpoints Service cannot be served)", r.Metadata.Namespace, svc.Name))
-	}
-	port, err := resolvePort(r, svc)
-	if err != nil {
-		return refuse(reasonPortUnresolved, err.Error())
-	}
-	if proto := port.Protocol; proto != "" && proto != "TCP" {
-		return refuse(reasonUnsupportedProto, fmt.Sprintf(
-			"the Route's port resolves to port %d of the target Service %s/%s, which speaks %s: the shim forwards TCP only, the transport the real router forwards, so this backend cannot be served through its NodePort — point spec.port.targetPort at a TCP port instead",
-			port.Port, svc.Name, r.Metadata.Namespace, proto))
-	}
 	return verdict{
 		admitted: true,
 		host:     routeHost(r, dom),
-		backend:  backend{selector: copySelector(svc.Selector), port: port.Port, targetPort: port.TargetPort},
+		backend:  b,
 	}
 }
 

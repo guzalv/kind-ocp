@@ -302,6 +302,15 @@ func TestDecide(t *testing.T) {
 			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
 		},
 		{
+			// The zero-weight entry's mirror one level down: a verdict
+			// the backend's own state settles needs no domain read,
+			// which is what lets the loop revoke it without that read.
+			name:       "a missing backend outranks a missing domain source",
+			route:      testRoute("nobackendhostless", nil),
+			svc:        nil,
+			wantReason: reasonBackendMissing,
+		},
+		{
 			name: "the smallest enabled weight is admitted",
 			route: testRoute("w1", func(r *route) {
 				r.Spec.Host = "w1.example.com"
@@ -494,6 +503,77 @@ func TestRouteOnlyRefusal(t *testing.T) {
 			}
 			if !refused {
 				t.Fatalf("not refused on its face, want the %s refusal", tc.wantReason)
+			}
+			if v.reason != tc.wantReason {
+				t.Fatalf("reason = %q, want %q (message %q)", v.reason, tc.wantReason, v.message)
+			}
+		})
+	}
+}
+
+// backendRefusal is decide's middle: exactly the refusals the Route's
+// backend names, nothing that needs the domain read. The loop resolves
+// these before that read, so the boundary itself is a pinned contract
+// — the no-domain refusal must not become a backend refusal, or the
+// loop would refuse a Route whose backend is fine without reading the
+// domain that could yet admit it; a backend refusal must never depend
+// on the domain, or a failing domain read could leave its exposure
+// standing.
+func TestBackendRefusal(t *testing.T) {
+	cases := []struct {
+		name       string
+		route      route
+		svc        *serviceSummary
+		wantReason string // empty: not refused by the backend
+	}{
+		{
+			name:       "a missing backend Service",
+			route:      testRoute("nobackend", nil),
+			svc:        nil,
+			wantReason: reasonBackendMissing,
+		},
+		{
+			name:       "a selectorless backend",
+			route:      testRoute("eps", nil),
+			svc:        &serviceSummary{Name: "web", Ports: []servicePort{{Port: 80}}},
+			wantReason: reasonBackendShape,
+		},
+		{
+			name: "an unresolved targetPort",
+			route: testRoute("badport", func(r *route) {
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "grpc"}
+			}),
+			svc:        testService(),
+			wantReason: reasonPortUnresolved,
+		},
+		{
+			name: "a non-TCP backend port",
+			route: testRoute("udp", func(r *route) {
+				r.Spec.Port.TargetPort = intOrString{IsString: true, Str: "dns"}
+			}),
+			svc: &serviceSummary{Name: "web", Selector: map[string]string{"app": "web"},
+				Ports: []servicePort{{Name: "dns", Port: 53, TargetPort: intOrString{Int: 5353}, Protocol: "UDP"}}},
+			wantReason: reasonUnsupportedProto,
+		},
+		{
+			// The boundary: a healthy backend is never backend-refused,
+			// hostless or not — the domain read alone settles those.
+			name:  "a healthy backend on a hostless Route",
+			route: testRoute("hostless", nil),
+			svc:   testService(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, _, refused := backendRefusal(tc.route, tc.svc)
+			if tc.wantReason == "" {
+				if refused {
+					t.Fatalf("refused by the backend with %q (%q), want no backend refusal: the verdict needs the domain read", v.reason, v.message)
+				}
+				return
+			}
+			if !refused {
+				t.Fatalf("not refused by the backend, want the %s refusal", tc.wantReason)
 			}
 			if v.reason != tc.wantReason {
 				t.Fatalf("reason = %q, want %q (message %q)", v.reason, tc.wantReason, v.message)

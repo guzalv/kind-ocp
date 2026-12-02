@@ -241,6 +241,14 @@ func (a *fakeAPI) seedService(obj map[string]any) {
 	a.objects[fmt.Sprintf(servicePath, testNamespace, name)] = obj
 }
 
+// removeService deletes one stored Service: the apiserver side of a
+// backend the Route's author removed.
+func (a *fakeAPI) removeService(name string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.objects, fmt.Sprintf(servicePath, testNamespace, name))
+}
+
 // seedIngressController stores the domain source; a nil obj removes
 // it (the no-domain case).
 func (a *fakeAPI) seedIngressController(domain string) {
@@ -715,6 +723,116 @@ func TestLoopMalformedHostlessNameRefusedWhenTheDomainReadFails(t *testing.T) {
 	for _, call := range api.callsSince(marker) {
 		if strings.Contains(call, "secrets") || strings.Contains(call, "../") || call == "GET "+ingressControllerPath {
 			t.Errorf("the refusal consulted a source it does not need: %q", call)
+		}
+	}
+}
+
+// An admitted hostless Route whose backend Service is deleted is
+// revoked even while the domain read fails: the owned NodePort carries
+// a copy of the old selector and is owned by the Route, not the
+// backend, so nothing but the shim's refusal path would ever remove
+// it — and the backend's refusal is conclusive without the domain, so
+// revocation must not wait on an unrelated read to recover. Both
+// failures healing converges the Route back: the early resolution
+// leaves no wedge behind.
+func TestLoopBackendLossIsRevokedWhenTheDomainReadFails(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", nil)) // hostless: the pass reads the domain
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created while the Route was admitted")
+	}
+
+	// The domain read starts failing and the backend Service goes
+	// away: the refusal must not wait on the read it does not need.
+	api.failDomainReads = true
+	api.removeService("web")
+	marker := api.callCount()
+	if err := runPass(ctx, s); err != nil {
+		t.Fatalf("the backend-lost Route's reconcile failed on the domain read instead of refusing on the backend: %v", err)
+	}
+	if api.service() != nil {
+		t.Fatal("the backend-lost Route kept its NodePort Service while the domain read failed")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonBackendMissing {
+		t.Fatalf("condition = %+v, want Admitted/False with the missing-backend refusal", cond)
+	}
+	for _, call := range api.callsSince(marker) {
+		if call == "GET "+ingressControllerPath {
+			t.Errorf("the backend refusal consulted the domain read it does not need: %q", call)
+		}
+	}
+
+	// Both failures heal: the domain read recovers, the backend
+	// returns, and the Route is admitted again.
+	api.failDomainReads = false
+	api.seedService(targetServiceJSON())
+	current := api.routeStatus()
+	r := testRoute("central", nil)
+	r.Status = current.Status
+	api.seedRoute(r)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("the Route did not converge back after its backend returned and the domain read recovered")
+	}
+	cond = api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "True" {
+		t.Fatalf("condition = %+v, want Admitted/True after the heal", cond)
+	}
+}
+
+// The same ordering holds when the backend is invalidated rather than
+// deleted: a selectorless backend is refused on its shape, with the
+// domain read failing throughout and the previously owned NodePort
+// gone.
+func TestLoopSelectorlessBackendIsRevokedWhenTheDomainReadFails(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", nil)) // hostless: the pass reads the domain
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created while the Route was admitted")
+	}
+
+	// The domain read starts failing and the backend loses its
+	// selector (an Endpoints-managed Service): the shim routes by
+	// selector, so the backend is unusable whatever the domain says.
+	api.failDomainReads = true
+	selectorless := targetServiceJSON()
+	selectorless["spec"] = map[string]any{
+		"ports": []any{map[string]any{"name": "http", "port": 80, "targetPort": "webhttp"}},
+	}
+	api.seedService(selectorless)
+	marker := api.callCount()
+	if err := runPass(ctx, s); err != nil {
+		t.Fatalf("the selectorless-backend reconcile failed on the domain read instead of refusing on the backend: %v", err)
+	}
+	if api.service() != nil {
+		t.Fatal("the selectorless-backend refusal left the owned NodePort Service in place while the domain read failed")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonBackendShape {
+		t.Fatalf("condition = %+v, want Admitted/False with the backend-shape refusal", cond)
+	}
+	for _, call := range api.callsSince(marker) {
+		if call == "GET "+ingressControllerPath {
+			t.Errorf("the backend refusal consulted the domain read it does not need: %q", call)
 		}
 	}
 }

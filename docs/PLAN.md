@@ -3988,3 +3988,103 @@ Per-increment sections land below as the increments land.
    `sha256-7a0c44d3be8f45cc`) — present in the live runs' build and
    load logs, with scc-admission's `sha256-d9685d286ef035bb`
    unchanged.
+- Security round 2026-12-02, second (the revocation-ordering round:
+  one P1, plus the P2 both gates named folded in):
+
+   1. *A conclusively refused backend's revocation was held hostage by
+      the domain read.* The loop read the backend Service and then,
+      for a hostless Route, the IngressController domain — and a
+      domain read that failed for its own reasons (the domain-read
+      RoleBinding deleted, a 403, with the Route and Service
+      permissions still working) exited the reconcile before decide
+      could refuse. The owned NodePort carries a *copy* of the
+      backend's old selector and is owned by the Route, not the
+      backend, so deleting the backend Service left its pods exposed
+      and the Route marked Admitted until the read recovered; a
+      selectorless backend or an unresolved port had the same ordering
+      problem. Fix: the backend checks moved into `backendRefusal` —
+      decide's middle, the same checks and messages as before, one
+      source of truth — and the loop resolves that refusal right after
+      the backend read and before the domain read, through the same
+      ownership-checked removal and status path every refusal takes.
+      No domain value can change a verdict the backend's own state
+      settles (every refusal's status carries no host), so the
+      revocation no longer depends on an unrelated read's health at
+      all. decide's refusal order became the loop's resolution order —
+      the Route's face, then the backend, then the domain source — so
+      each refusal is settled by inputs the ones before it already
+      read; the one visible consequence is that a doubly-broken
+      hostless Route (backend gone AND domain source missing) now
+      reports the backend's reason, the author-actionable one, where
+      it reported NoDomainSource before. Read errors stay distinct
+      from absence on both reads: a backend GET that fails leaves the
+      verdict unknown (the exposure may still be legitimate — the
+      error propagates), and a domain GET that fails is an error,
+      never a missing source. Regressions, each proven to bite by
+      mutation via go test -overlay (the working tree untouched): with
+      the early resolution removed, both new loop tests fail exactly
+      as the finding describes — the reconcile fails on the 403 domain
+      read and the previously admitted NodePort stands; with decide's
+      order reverted (the no-domain check ahead of the backend
+      checks), the new decide entry "a missing backend outranks a
+      missing domain source" fails alone, returning NoDomainSource —
+      the ordering contract pinned; with the no-domain check leaked
+      into backendRefusal, the boundary test's healthy-backend entry
+      fails ("refused by the backend ... want no backend refusal: the
+      verdict needs the domain read") beside TestLoopCreatesAndConverges
+      and every hostless loop test — the hole the boundary exists to
+      prevent. The new tests: TestBackendRefusal (the face/input
+      boundary pinned at the new level), and two loop regressions —
+      TestLoopBackendLossIsRevokedWhenTheDomainReadFails (an admitted
+      hostless Route, its backend Service deleted while domain reads
+      403: revoked, Admitted=False/BackendNotFound, no domain GET
+      issued, and both failures healing converges the Route back to
+      Admitted=True, proving the early resolution leaves no wedge) and
+      TestLoopSelectorlessBackendIsRevokedWhenTheDomainReadFails (the
+      invalidation variant: a backend rewritten selectorless under a
+      failing domain read, refused UnsupportedBackend with the owned
+      NodePort gone).
+   2. *P2, from both gates: any Service GET error proved absence in
+      the integration suite.* The refusal table's owned-Service
+      assertion, both garbage-collection waits, and the no-domain
+      test's owned-Service assertion accepted any read error as proof
+      the Service was gone, so a transient API failure could satisfy
+      them. Every Service-absence assertion now requires
+      apierrors.IsNotFound and reports any other failure (the sibling
+      sites with the same shape were fixed with the two named ones:
+      four sites in route_shim_test.go).
+   3. *The live revocation-ordering proof.* TestCreateWithRouteShimLayer
+      grows the security round's own shape, sequenced so it tests the
+      ordering rather than the outcome: a fresh hostless Route over
+      the existing backend is admitted first (the premise); the
+      domain-read RoleBinding (`route-shim-controller-domain` in
+      openshift-ingress-operator) is deleted and the controller's own
+      log line ("reading the domain source") is waited for, proving
+      the 403 is live before anything else changes; only then is the
+      backend Service deleted — and the Route must be observed
+      Admitted=False/BackendNotFound with its owned Service NotFound,
+      while the domain read answers 403 throughout. Under the
+      pre-remedy code the refusal wait times out (the finding's exact
+      shape), which is what makes the PASS the proof.
+
+   Verified live (2026-12-02, Docker Desktop 28.1.1, the daemon idle —
+   0 containers — checked before the runs): the hermetic suite fresh
+   (`-count=1`) passes, golangci-lint reports 0 issues, `go vet` is
+   clean including the integration tag, check-pins exits 0 (the four
+   advisory drifts are the pre-existing ones — the openshift/api
+   stable payload, the two crane versions, the CO content tag —
+   untouched by this round), and the changed package passes under
+   `-race` (five repeated runs of the loop, decide, and boundary
+   tests). `TestCreateWithRouteShimLayer` PASS (87.4 s — the live
+   revocation-ordering section inline, each of its waits fatal within
+   two minutes), `TestRouteShimWithoutPlatformObjects` PASS (61.5 s),
+   and `TestCreateDefaultCountFullProfileAndVerify` PASS (141.3 s)
+   with all seven layers on both clusters, no leftover clusters or
+   containers after. The controller image's content hash rolled with
+   the controller source, as the content-hashed tag is designed to
+   make it: `sha256-9ef34cca889309f0` (was
+   `sha256-3aee2c55df33745a`) — present in the live run's build and
+   load logs, with scc-admission's hash unchanged. Scope held: the
+   round touches exactly the controller's decision core and loop, its
+   two test files, and the integration suite — no README, no pins, no
+   examples, no `.github/`.
