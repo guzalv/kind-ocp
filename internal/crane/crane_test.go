@@ -15,7 +15,7 @@ import (
 // leakingDockerConfig is a Docker config carrying a usable credential
 // for quay.io and a custom HTTP header, the material the crane
 // subprocess must never see.
-var leakingDockerConfig = []byte(`{"auths":{"quay.io":{"auth":"aG9zdGlsZTptYWludGFpbmVyLXNlY3JldA=="}},"HttpHeaders":{"X-Maintainer":"leak"}}`)
+var leakingDockerConfig = []byte(`{"auths":{"quay.io":{"auth":"aG9zdGlsZTptYWludGFpbmVyLXNlY3JldA=="}},"HttpHeaders":{"X-Maintainer":"leak"}}`) // # notsecret
 
 // hostileParentEnv builds a maintainer environment in which every
 // credential-bearing variable the pinned crane's keychain reads
