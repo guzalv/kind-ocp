@@ -294,8 +294,12 @@ func (l Layer) install(ctx context.Context, env layers.Env, client *kube.Client,
 
 // Verify checks the layer's postconditions and mutates nothing: a
 // live catalog delivery bound to the bytes this binary assembles
-// (the server pod present with its named pinned container and the
-// content identity, the ConfigMap immutable and matching, no
+// (the server pod present, not terminating, and Ready — the
+// readiness probe is the gRPC health check — with its named pinned
+// container and the content identity, the ConfigMap immutable and
+// matching, the Service the CatalogSource's address resolves to
+// carrying the catalog port and selecting the server pod, the
+// CatalogSource present and addressing the layer's server, no
 // retained CatalogSource image or Subscription config), the CSV
 // Succeeded, the operator Deployment Available with the committed
 // CSV's runtime inputs, the stored scrape RBAC exactly the layer's
@@ -320,33 +324,22 @@ func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	if err != nil {
 		return fmt.Errorf("building Kubernetes clients: %w", err)
 	}
-	return l.verifyCluster(ctx, client, assembled)
-}
-
-// verifyCluster is the cluster side of Verify after the client
-// construction, separate for the same reason install is: the unit
-// tests drive it against a fake apiserver (the kubeconfig load
-// refuses a non-private file), so every Verify refusal is a
-// regression through the Verify path itself.
-func (l Layer) verifyCluster(ctx context.Context, client *kube.Client, assembled *catalog.Assembled) error {
 	var problems []string
 	readCtx, cancel := context.WithTimeout(ctx, verifyReadTimeout)
 
-	// The delivery: a live, pinned catalog server bound to the bytes
+	// The delivery: a live, pinned catalog server, reachable at the
+	// address the install resolves against, and bound to the bytes
 	// this binary assembles. The pre-apply gate reads absence
 	// permissively because it is about to stage what is missing;
 	// Verify stages nothing, so the requirements are absolute.
 	problems = append(problems, catalogDeliveryProblems(readCtx, client, assembled)...)
 
-	// The two retained-field refusals the pre-apply gates take, as
-	// Verify findings: a field another manager left on the live
-	// objects survives every re-apply, so a PASS must not report a
-	// cluster whose CatalogSource would make OLM run an unpinned
-	// registry pod or whose Subscription would inject operator inputs
-	// the committed catalog never vouched for.
-	if err := refuseRetainedCatalogSourceImage(readCtx, client.Dynamic); err != nil {
-		problems = append(problems, err.Error())
-	}
+	// The retained Subscription config the pre-apply gate refuses, as
+	// a Verify finding: a field another manager left on the live
+	// object survives every re-apply, so a PASS must not report a
+	// cluster whose operator would run inputs the committed catalog
+	// never vouched for. (The CatalogSource's retained image is read
+	// in the delivery block above, one read for both findings.)
 	if err := refuseRetainedSubscriptionConfig(readCtx, client.Dynamic); err != nil {
 		problems = append(problems, err.Error())
 	}

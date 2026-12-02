@@ -661,12 +661,20 @@ const (
 )
 
 // cannedAnswer is one scripted transport answer: a status with a
-// body, or a transport error.
+// body, a transport error, or a hang — an attempt that connects but
+// never answers, held until the caller cancels the request.
 type cannedAnswer struct {
 	status int
 	body   string
 	err    error
+	hang   bool
 }
+
+// hangFailSafe bounds a hanging answer whose request is never
+// canceled: longer than every test window, short of the suite's
+// patience, so a regression that lets an attempt outlive its bound
+// fails the test on the elapsed assertion instead of hanging it.
+const hangFailSafe = 5 * time.Second
 
 // flakyTransport serves a scripted sequence of answers per file
 // (keyed by the URL's last path element; the sequence's last answer
@@ -686,6 +694,17 @@ func (t *flakyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		answer = seq[0]
 		if len(seq) > 1 {
 			t.answers[name] = seq[1:]
+		}
+	}
+	if answer.hang {
+		// The attempt blocks until the caller cancels the request —
+		// the retry window's deadline must be what cuts it, and the
+		// error the cancellation produces is what the caller sees.
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(hangFailSafe):
+			return nil, errors.New("the hanging answer was never canceled: the request outlived every bound the caller set")
 		}
 	}
 	if answer.err != nil {
@@ -735,12 +754,17 @@ func TestFetchManifestWithRetryGivesUpAtItsBoundedWindow(t *testing.T) {
 // The window bounds every attempt, not just the waits: an attempt
 // that starts just before the deadline — a delivery that connects
 // but never answers — is cut at the deadline instead of spending a
-// whole request timeout beyond it.
+// whole request timeout beyond it. The hanging attempt blocks on its
+// request context, so the window's deadline must be the thing that
+// cancels it: the error the fetch returns is the deadline itself, and
+// an attempt handed an unbounded context instead rides the transport's
+// fail-safe and fails this test on both the error and the elapsed
+// time.
 func TestFetchManifestWithRetryDoesNotOutliveItsWindow(t *testing.T) {
 	tr := &flakyTransport{answers: map[string][]cannedAnswer{
 		crdsManifest: {
 			{status: 618, body: "jwt:expired"},
-			{err: context.DeadlineExceeded},
+			{hang: true},
 		},
 	}}
 	const url = "https://example.test/release/crds.yaml"
@@ -748,6 +772,9 @@ func TestFetchManifestWithRetryDoesNotOutliveItsWindow(t *testing.T) {
 	_, err := fetchManifestWithRetry(context.Background(), tr, url, 300*time.Millisecond, 20*time.Millisecond)
 	if err == nil {
 		t.Fatal("the hanging fetch must fail")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the window's deadline to have cut the in-flight attempt", err)
 	}
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Errorf("the fetch returned after %s, want the window's deadline to cut the attempt", elapsed)

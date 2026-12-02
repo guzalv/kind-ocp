@@ -4594,6 +4594,100 @@ Per-increment sections land below as the increments land.
   pins, no examples, no `.github/`, and the `.mutations/` overlays
   plus the locally built `assets/route-shim/route-shim` binary stay
   uncommitted scratch.
+- **The Verify liveness round** (the review round on the hardening
+  round) — the review reproduced five false PASS cases through
+  Verify's cluster path with fake-apiserver overlays: a failed
+  catalog pod, a terminating one, a missing CatalogSource, a missing
+  Service, and a CatalogSource pointing at the wrong port. The
+  hardening round's delivery check read the pod's spec — identity,
+  container, image — but never its liveness or the wiring behind the
+  address: a pod that is not Ready passed, a pod under deletion
+  passed (the verify gate's own P3: Kubernetes leaves the object
+  present with deletionTimestamp set for the seconds the kubelet
+  takes to kill it, and a Verify racing that window read a matching
+  spec), the catalog Service was never read, and the CatalogSource
+  was read only through the pre-apply guard, which treats absence as
+  normal because it is about to apply one — an already-running
+  Prometheus scrape cannot prove OLM still has a catalog. The fix
+  states the liveness and wiring requirements in
+  `catalogDeliveryProblems`: the pod must be non-terminating (a bare
+  pod has no replacement path, so the deletion or drain removing it
+  ends the delivery) and Ready (`podReady`, the leaf extracted from
+  the install's wait so the two read the same condition and cannot
+  drift — Apply's ready condition reused, not re-derived); the
+  Service the CatalogSource's address resolves to must be present,
+  carry the catalog port, and select the server pod
+  (`serviceCarriesPort`, `serviceSelectsPod` — the wiring that
+  routes the address's connections; an empty selector or one
+  matching nothing is a dead end, not a delivery); and the
+  CatalogSource must be present and address the layer's server
+  exactly (`catalogAddress`). The retained-image finding moved into
+  the same read as a shared leaf (`retainedCatalogSourceImageFinding`,
+  extracted from the pre-apply gate): one GET carries both the
+  delivery and the retained-field findings, the gate's
+  absence-permissive rule is unchanged, and Verify's read is
+  absolute. The review's blocking simplicity finding is taken the
+  same way: `verifyCluster` is inlined into `Verify` — the split
+  mirrored `install`, but `install` exists to skip the image build
+  and load in tests and Verify has no such side effects, and the
+  review's own overlay proved the public `Verify` runs whole against
+  the fake. The fake apiserver now writes a private kubeconfig (mode
+  0600 in `t.TempDir`) pointing at itself, so every Verify unit case
+  drives the public `Verify` through the whole path, the kubeconfig
+  load and client construction included. Seven new refusal cases
+  (a terminating pod, a not-Ready pod, the Service gone, without the
+  port, not selecting the pod, the CatalogSource gone, and one
+  addressing another port) join the ten the hardening round pinned,
+  each staged over the converged world and refused through the
+  public path; the converged world's fixture gained the catalog
+  Service and the pod's labels, the two objects the new checks read.
+  The olm layer's in-flight retry test was rewritten for realism,
+  the review's P2: the second attempt no longer returns
+  `context.DeadlineExceeded` immediately, which proved nothing — a
+  caller that handed the attempt an unbounded context would see the
+  same error. The transport's new hang answer blocks on
+  `req.Context().Done()` with a 5 s fail-safe, and the test requires
+  `errors.Is(err, context.DeadlineExceeded)`: the window's deadline
+  is what cut the attempt, and an attempt handed the parent context
+  instead rides the fail-safe and fails the test on both the error
+  and the elapsed time. Mutations, each proven to bite alone via
+  `go test -overlay` (the working tree untouched), each failing at
+  exactly its own subtests: the monitoring overlays regenerated
+  against the new file — ten now, the pod-required, identity,
+  container, and ConfigMap overlays re-derived, the terminating-,
+  Ready-, Service-, and CatalogSource-block overlays new, and the
+  image-refusal overlay renamed `verify-image-refusal` because its
+  target moved from Verify's body into the delivery check (the
+  config-refusal overlay still targets `monitoring.go`, the
+  Subscription call Verify kept) — and in the olm layer the four
+  prior overlays re-run plus the new `m5-parent-context` (the
+  attempt handed the parent context), which fails the rewritten test
+  at ~5 s through the fail-safe; `m4-unbounded` still hangs the
+  first bounded-window test to the package timeout, the window
+  remaining the only terminator of a never-clearing transient.
+  Verified live (2026-12-02, Docker Desktop 28.1.1, the daemon idle
+  — 0 containers, checked before and after each run): the hermetic
+  suite fresh (`-count=1`) passes, 38 packages, golangci-lint
+  reports 0 issues, `go vet` is clean plain and with the integration
+  tag, the changed packages (monitoring, olm) pass under `-race`,
+  and `make check-pins` exits 0 with the unchanged report (22
+  entries, 8 current, 5 drifted, 0 unknown, 9 excluded — no new
+  pins this round). `TestCreateWithMonitoringLayer` PASS (155.9 s)
+  with verify PASS through the new path on the real converged
+  cluster — the pod Ready and non-terminating, the Service present
+  with the catalog port and selecting the pod, the CatalogSource
+  addressing the layer's server — and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (325.4 s) with
+  all eight layers on both clusters, no leftover clusters or
+  containers after. Both runs installed OLM through
+  `fetchManifestWithRetry` against real GitHub; the olm layer's
+  production code is unchanged this round, the change there being
+  the test's realism. Scope held: the monitoring layer's Verify path
+  and its two test files, the olm test's transport and in-flight
+  case, the `.mutations/` overlays (uncommitted scratch), and this
+  record — no README, no pins, no examples, no `.github/`, and the
+  locally built `assets/route-shim/route-shim` binary stays
+  uncommitted scratch.
 
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 

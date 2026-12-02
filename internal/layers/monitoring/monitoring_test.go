@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -283,6 +285,36 @@ func (a *fakeAPIServer) client(t *testing.T) *kube.Client {
 	return client
 }
 
+// kubeconfig writes a kubeconfig the public Verify can load, pointing
+// at the fake apiserver: mode 0600 in the test's own private
+// temporary directory, the shape RESTConfig's private-file check
+// accepts, so the Verify unit cases run the whole path — the
+// kubeconfig load and client construction included.
+func (a *fakeAPIServer) kubeconfig(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	content := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: fake
+  cluster:
+    server: %s
+contexts:
+- name: fake
+  context:
+    cluster: fake
+    user: fake
+current-context: fake
+users:
+- name: fake
+  user: {}
+`, a.server.URL)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("writing the fake kubeconfig: %v", err)
+	}
+	return path
+}
+
 // assembledOnce is the committed catalog's single assembly, resolved
 // once so every case and assertion reads the same values a bundle
 // bump would move.
@@ -304,18 +336,23 @@ func mustAssemble() *catalog.Assembled {
 
 // fakePod builds the catalog server pod's fixed GET body, Ready,
 // carrying the given catalog identity in its spec (empty: none, the
-// shape an older revision of this layer staged) and the render's
-// one container under its name with the pinned image.
+// shape an older revision of this layer staged) and the render's one
+// container under its name with the pinned image. The labels are the
+// render's pod labels — what the catalog Service's selector matches.
 func fakePod(identity string) map[string]any {
 	status := map[string]any{"phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}
 	container := map[string]any{"name": catalogContainerName, "image": monitoringpins.CatalogServerImage}
 	if identity != "" {
 		container["env"] = []any{map[string]any{"name": catalogIdentityEnv, "value": identity}}
 	}
+	labels := map[string]any{}
+	for key, value := range catalogPodLabels() {
+		labels[key] = value
+	}
 	return map[string]any{
 		"kind":       "Pod",
 		"apiVersion": "v1",
-		"metadata":   map[string]any{"name": catalogServerName, "namespace": catalogNamespace},
+		"metadata":   map[string]any{"name": catalogServerName, "namespace": catalogNamespace, "labels": labels},
 		"spec":       map[string]any{"containers": []any{container}},
 		"status":     status,
 	}
@@ -330,6 +367,21 @@ func fakeCatalogSource() map[string]any {
 		"apiVersion": "operators.coreos.com/v1alpha1",
 		"metadata":   map[string]any{"name": catalogSourceName, "namespace": catalogNamespace},
 		"spec":       map[string]any{"sourceType": "grpc", "address": catalogAddress()},
+	}
+}
+
+// fakeCatalogService builds the catalog Service's fixed GET body: the
+// render's selector and the catalog port — the wiring that routes the
+// address's connections to the serving pod.
+func fakeCatalogService() map[string]any {
+	return map[string]any{
+		"kind":       "Service",
+		"apiVersion": "v1",
+		"metadata":   map[string]any{"name": catalogServerName, "namespace": catalogNamespace},
+		"spec": map[string]any{
+			"selector": map[string]any{"app": catalogServerName},
+			"ports":    []any{map[string]any{"name": "grpc", "port": catalogPort}},
+		},
 	}
 }
 
@@ -477,16 +529,17 @@ func rulesBody(groups ...string) string {
 // convergedWorld fixes the GET responses a fully converged cluster
 // serves: the catalog ConfigMap immutable and carrying the committed
 // stream, the catalog pod Ready and carrying the committed stream's
-// identity, the CatalogSource the render applies (address only), the
-// Subscription resolved to the committed CSV, that CSV Succeeded,
-// the operator Deployment rolled out with the committed runtime
-// inputs, the stored scrape Role and RoleBinding exactly the layer's
-// shape, the Prometheus instance Available, and the proof's proxy
-// answers. A failure case overrides exactly the response its
-// scenario breaks.
+// identity, the catalog Service selecting it on the catalog port, the
+// CatalogSource the render applies (address only), the Subscription
+// resolved to the committed CSV, that CSV Succeeded, the operator
+// Deployment rolled out with the committed runtime inputs, the stored
+// scrape Role and RoleBinding exactly the layer's shape, the
+// Prometheus instance Available, and the proof's proxy answers. A
+// failure case overrides exactly the response its scenario breaks.
 func (a *fakeAPIServer) convergedWorld(t *testing.T) {
 	a.respond(configMapPath(), fakeCatalogConfigMap(assembledOnce.Stream, true))
 	a.respond(podPath(), fakePod(committedDigest))
+	a.respond(corePath(catalogNamespace, "services", catalogServerName), fakeCatalogService())
 	a.respond(catalogSourcePath(), fakeCatalogSource())
 	a.respond(subscriptionPath(), fakeSubscription(committedCSVName))
 	a.respond(csvPath(committedCSVName), fakeCSV(committedCSVName, "Succeeded"))
@@ -541,6 +594,9 @@ func (a *fakeAPIServer) proofAnswer(samples ...[2]string) {
 }
 
 // layerEnv builds the Env the install runs under against the fake.
+// The kubeconfig path is a placeholder the install never reads (its
+// client is handed in); verifyAgainstFake overrides it with the
+// fake's own private kubeconfig for the public Verify.
 func layerEnv(t *testing.T) layers.Env {
 	t.Helper()
 	return layers.Env{
@@ -566,14 +622,16 @@ func installAgainstFake(t *testing.T, api *fakeAPIServer) error {
 	return l.install(ctx, env, client, assembledOnce, imageRef(), budgets{wait: 3 * time.Second})
 }
 
-// verifyAgainstFake drives the cluster side of Verify against the
-// fake apiserver, the same split the install tests use (the
-// kubeconfig load refuses a non-private file): every Verify refusal
-// below runs through the Verify path itself, and a refusal returns
-// at the problems gate before the live proof's wait.
+// verifyAgainstFake drives the public Verify against the fake
+// apiserver through a real kubeconfig load — the fake writes a
+// private kubeconfig pointing at itself, so every Verify refusal
+// below runs the whole path Verify itself drives, and a refusal
+// returns at the problems gate before the live proof's wait.
 func verifyAgainstFake(t *testing.T, api *fakeAPIServer) error {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return Layer{}.verifyCluster(ctx, api.client(t), assembledOnce)
+	env := layerEnv(t)
+	env.KubeconfigPath = api.kubeconfig(t)
+	return Layer{}.Verify(ctx, env)
 }

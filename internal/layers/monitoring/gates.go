@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -74,15 +75,28 @@ func refuseRetainedCatalogSourceImage(ctx context.Context, dyn dynamic.Interface
 		}
 		return fmt.Errorf("reading the %s CatalogSource: %w", catalogSourceName, err)
 	}
-	image, found, err := unstructured.NestedString(source.Object, "spec", "image")
-	if err != nil {
-		return fmt.Errorf("reading the %s CatalogSource's spec.image: %w", catalogSourceName, err)
-	}
-	if found && image != "" {
-		return fmt.Errorf("the live CatalogSource %s/%s carries spec.image — the CatalogSource this layer renders carries no image and addresses the layer's own serving Service, and a server-side apply owns exactly the fields its render carries, so the field survives every re-apply; the pinned OLM selects its image reconciler for a nonempty spec.image and runs its own registry pod from that image — an image this repo never pinned or verified — while deleting catalog pods by the olm.catalogSource label the layer's serving pod carries, so OLM would remove the layer's catalog server and run unpinned content beside it; have whoever manages the field remove it in place and re-run create, or delete and re-create the cluster (kind-ocp delete)",
-			catalogNamespace, catalogSourceName)
+	if finding := retainedCatalogSourceImageFinding(source); finding != "" {
+		return errors.New(finding)
 	}
 	return nil
+}
+
+// retainedCatalogSourceImageFinding reports the way a present
+// CatalogSource carries a spec.image the CatalogSource this layer
+// renders does not; "" when it carries none. Shared by the pre-apply
+// gate and Verify, so the two readings cannot drift apart. The
+// finding never reports the image value, which is another manager's
+// content.
+func retainedCatalogSourceImageFinding(source *unstructured.Unstructured) string {
+	image, found, err := unstructured.NestedString(source.Object, "spec", "image")
+	if err != nil {
+		return fmt.Sprintf("reading the %s CatalogSource's spec.image: %v", catalogSourceName, err)
+	}
+	if found && image != "" {
+		return fmt.Sprintf("the live CatalogSource %s/%s carries spec.image — the CatalogSource this layer renders carries no image and addresses the layer's own serving Service, and a server-side apply owns exactly the fields its render carries, so the field survives every re-apply; the pinned OLM selects its image reconciler for a nonempty spec.image and runs its own registry pod from that image — an image this repo never pinned or verified — while deleting catalog pods by the olm.catalogSource label the layer's serving pod carries, so OLM would remove the layer's catalog server and run unpinned content beside it; have whoever manages the field remove it in place and re-run create, or delete and re-create the cluster (kind-ocp delete)",
+			catalogNamespace, catalogSourceName)
+	}
+	return ""
 }
 
 // verifyCatalogBinding is the install's supply-chain gate: a reused

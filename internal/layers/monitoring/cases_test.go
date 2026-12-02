@@ -654,11 +654,11 @@ func TestRBACDriftProblems(t *testing.T) {
 	}
 }
 
-// The whole Verify path against the converged world: the delivery,
-// the two retained-field refusals, the CSV, the runtime inputs, the
-// stored RBAC, the pinned images, and the live scrape proof — all
-// through verifyCluster, the path Verify itself drives after its
-// client construction.
+// The whole Verify path against the converged world — the public
+// Verify through a real kubeconfig load: the delivery (pod Ready and
+// live, Service, CatalogSource), the retained-config refusal, the
+// CSV, the runtime inputs, the stored RBAC, the pinned images, and
+// the live scrape proof.
 func TestVerifyPassesTheConvergedWorld(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld(t)
@@ -671,12 +671,16 @@ func TestVerifyPassesTheConvergedWorld(t *testing.T) {
 // Verify's catalog-side refusals, each through the Verify path
 // itself. The pre-apply gate accepts a missing catalog pod beside a
 // matching ConfigMap because it is about to stage one; Verify stages
-// nothing, so the pod itself, its named pinned container, and the
-// ConfigMap binding are its requirements, and the two retained
-// fields the pre-apply gates refuse — a foreign CatalogSource image,
-// a Subscription config — are Verify findings too: a PASS must not
-// report a cluster whose catalog delivery OLM would replace with an
-// unpinned registry pod or whose operator would run injected inputs.
+// nothing, so the pod itself — live (not terminating, Ready), its
+// named pinned container, and the ConfigMap binding — the Service the
+// CatalogSource's address resolves to (present, carrying the catalog
+// port, selecting the server pod), and the CatalogSource (present,
+// addressing the layer's server, no retained image) are its
+// requirements, and the retained Subscription config the pre-apply
+// gate refuses is a Verify finding too: a PASS must not report a
+// cluster whose catalog delivery is dead or half-gone, whose
+// CatalogSource would make OLM run an unpinned registry pod, or whose
+// operator would run injected inputs.
 func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 	foreignImage := "quay.io/example/other@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	podContainer := func(pod map[string]any) map[string]any {
@@ -695,6 +699,24 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 				api.unrespond(podPath())
 			},
 			want: "the catalog server pod olm/prometheus-catalog is gone",
+		},
+		{
+			name: "a terminating catalog pod",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				pod := fakePod(committedDigest)
+				pod["metadata"].(map[string]any)["deletionTimestamp"] = "2026-12-02T00:00:00Z"
+				api.respond(podPath(), pod)
+			},
+			want: "is terminating",
+		},
+		{
+			name: "a catalog pod that is not Ready",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				pod := fakePod(committedDigest)
+				pod["status"] = map[string]any{"phase": "Pending", "conditions": []any{map[string]any{"type": "Ready", "status": "False"}}}
+				api.respond(podPath(), pod)
+			},
+			want: "is not Ready",
 		},
 		{
 			name: "a catalog pod with no identity",
@@ -748,6 +770,47 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 				api.unrespond(configMapPath())
 			},
 			want: "its catalog ConfigMap is gone",
+		},
+		{
+			name: "the catalog Service is gone",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.unrespond(corePath(catalogNamespace, "services", catalogServerName))
+			},
+			want: "the catalog Service olm/prometheus-catalog is gone",
+		},
+		{
+			name: "a catalog Service without the catalog port",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				service := fakeCatalogService()
+				service["spec"].(map[string]any)["ports"] = []any{map[string]any{"name": "grpc", "port": catalogPort + 1}}
+				api.respond(corePath(catalogNamespace, "services", catalogServerName), service)
+			},
+			want: fmt.Sprintf("carries no port %d", catalogPort),
+		},
+		{
+			name: "a catalog Service that does not select the server pod",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				service := fakeCatalogService()
+				service["spec"].(map[string]any)["selector"] = map[string]any{"app": "not-the-catalog"}
+				api.respond(corePath(catalogNamespace, "services", catalogServerName), service)
+			},
+			want: "does not match the catalog server pod's labels",
+		},
+		{
+			name: "the CatalogSource is gone",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.unrespond(catalogSourcePath())
+			},
+			want: "the CatalogSource olm/prometheus is gone",
+		},
+		{
+			name: "a CatalogSource addressing another port",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				source := fakeCatalogSource()
+				source["spec"].(map[string]any)["address"] = fmt.Sprintf("%s.%s.svc:%d", catalogServerName, catalogNamespace, catalogPort+1)
+				api.respond(catalogSourcePath(), source)
+			},
+			want: "want the layer's",
 		},
 		{
 			name: "a retained CatalogSource image",

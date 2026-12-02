@@ -11,6 +11,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
@@ -71,20 +72,28 @@ func exporterContainerImage(deployment *appsv1.Deployment) string {
 }
 
 // catalogDeliveryProblems is Verify's catalog check: the delivery a
-// PASS certifies is a live server bound to the bytes this binary
+// PASS certifies is a live server, reachable at the address the
+// install resolves against, and bound to the bytes this binary
 // assembles. The pre-apply gate reads absence permissively — it is
 // about to stage what is missing, so it accepts a missing pod beside
 // a matching ConfigMap — but Verify stages nothing, so the
 // requirements are absolute: the pod itself (a surviving ConfigMap
-// certifies nothing about what serves the catalog bytes), its content
-// identity and its container (the render's named one, running the
-// pinned opm image — the apply path gets both from the pod spec's
-// immutability, a foreign pod failing the apply, while a read-only
-// check must read them), and the ConfigMap present, immutable, and
-// carrying exactly the assembled bytes. The identity, ConfigMap, and
-// gone-ConfigMap findings are the shared leaves the pre-apply gate
-// refuses; read failures are problems naming the read, the way
-// Verify's other blocks report them.
+// certifies nothing about what serves the catalog bytes), not
+// terminating and Ready (a pod under deletion has no replacement
+// path — a bare pod is never rescheduled — and the readiness probe
+// is the gRPC health check, so only a Ready pod is serving), its
+// content identity and its container (the render's named one,
+// running the pinned opm image — the apply path gets both from the
+// pod spec's immutability, a foreign pod failing the apply, while a
+// read-only check must read them), the ConfigMap present, immutable,
+// and carrying exactly the assembled bytes, the Service the
+// CatalogSource's address resolves to (present, carrying the catalog
+// port, and selecting the server pod — the wiring that routes the
+// address's connections to the server), and the CatalogSource itself
+// present and addressing the layer's server. The identity, ConfigMap,
+// gone-ConfigMap, and retained-image findings are the shared leaves
+// the pre-apply gate refuses; read failures are problems naming the
+// read, the way Verify's other blocks report them.
 func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled *catalog.Assembled) []string {
 	var problems []string
 	pod, podErr := client.Clientset.CoreV1().Pods(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
@@ -93,6 +102,12 @@ func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled
 		return []string{fmt.Sprintf("the catalog server pod %s/%s is gone — Verify requires the live server this layer stages: a surviving ConfigMap certifies nothing about what serves the catalog bytes", catalogNamespace, catalogServerName)}
 	case podErr != nil:
 		return []string{fmt.Sprintf("reading the catalog server pod %s/%s: %v", catalogNamespace, catalogServerName, podErr)}
+	}
+	if pod.DeletionTimestamp != nil {
+		problems = append(problems, fmt.Sprintf("the catalog server pod %s/%s is terminating (deletionTimestamp set) — a bare pod has no replacement path, so the deletion or drain removing it ends this delivery, and a pod still counted Ready meanwhile certifies nothing", catalogNamespace, catalogServerName))
+	}
+	if !podReady(pod) {
+		problems = append(problems, fmt.Sprintf("the catalog server pod %s/%s is not Ready (%s) — the readiness probe is the gRPC health check, so a pod that is not Ready is not serving the catalog", catalogNamespace, catalogServerName, podObservation(pod)))
 	}
 	if finding := podIdentityFinding(pod, assembled); finding != "" {
 		problems = append(problems, finding)
@@ -111,7 +126,64 @@ func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled
 	default:
 		problems = append(problems, configMapFindings(configMap, assembled)...)
 	}
+	service, svcErr := client.Clientset.CoreV1().Services(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(svcErr):
+		problems = append(problems, fmt.Sprintf("the catalog Service %s/%s is gone — the CatalogSource's address resolves to it, so without it the install's resolution has nothing to connect to", catalogNamespace, catalogServerName))
+	case svcErr != nil:
+		problems = append(problems, fmt.Sprintf("reading the catalog Service %s/%s: %v", catalogNamespace, catalogServerName, svcErr))
+	default:
+		if !serviceCarriesPort(service, catalogPort) {
+			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s carries no port %d — the address the CatalogSource resolves against would connect to nothing", catalogNamespace, catalogServerName, catalogPort))
+		}
+		if !serviceSelectsPod(service, pod) {
+			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s selects %v, which does not match the catalog server pod's labels — the address's connections have no pod to route to", catalogNamespace, catalogServerName, service.Spec.Selector))
+		}
+	}
+	source, srcErr := client.Dynamic.Resource(catalogSourceGVR).Namespace(catalogNamespace).Get(ctx, catalogSourceName, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(srcErr):
+		problems = append(problems, fmt.Sprintf("the CatalogSource %s/%s is gone — Verify requires the install's resolution input: OLM resolves the Subscription against the address it carries, and an already-running operator certifies nothing about the catalog behind it", catalogNamespace, catalogSourceName))
+	case srcErr != nil:
+		problems = append(problems, fmt.Sprintf("reading the %s CatalogSource: %v", catalogSourceName, srcErr))
+	default:
+		if finding := retainedCatalogSourceImageFinding(source); finding != "" {
+			problems = append(problems, finding)
+		}
+		address, _, addrErr := unstructured.NestedString(source.Object, "spec", "address")
+		if addrErr != nil {
+			problems = append(problems, fmt.Sprintf("reading the %s CatalogSource's spec.address: %v", catalogSourceName, addrErr))
+		} else if address != catalogAddress() {
+			problems = append(problems, fmt.Sprintf("the CatalogSource %s/%s addresses %q, want the layer's %q — the address is where OLM connects to resolve the Subscription, and one pointing elsewhere resolves a catalog this layer never staged", catalogNamespace, catalogSourceName, address, catalogAddress()))
+		}
+	}
 	return problems
+}
+
+// serviceCarriesPort reports whether the Service exposes the port the
+// catalog address names.
+func serviceCarriesPort(service *corev1.Service, port int32) bool {
+	for i := range service.Spec.Ports {
+		if service.Spec.Ports[i].Port == port {
+			return true
+		}
+	}
+	return false
+}
+
+// serviceSelectsPod reports whether the Service's selector matches
+// the pod's labels — the wiring that routes the Service's connections
+// to that pod. An empty selector selects nothing.
+func serviceSelectsPod(service *corev1.Service, pod *corev1.Pod) bool {
+	if len(service.Spec.Selector) == 0 {
+		return false
+	}
+	for key, value := range service.Spec.Selector {
+		if pod.Labels[key] != value {
+			return false
+		}
+	}
+	return true
 }
 
 // catalogContainerImage returns the image of the catalog server

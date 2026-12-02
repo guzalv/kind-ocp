@@ -37,14 +37,25 @@ func waitForCatalogServer(ctx context.Context, cs kubernetes.Interface, timeout 
 			if err != nil {
 				return false, fmt.Sprintf("reading the catalog server pod: %v", err)
 			}
-			for i := range pod.Status.Conditions {
-				cond := pod.Status.Conditions[i]
-				if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-					return true, ""
-				}
+			if podReady(pod) {
+				return true, ""
 			}
 			return false, podObservation(pod)
 		})
+}
+
+// podReady reports whether the pod reports its PodReady condition
+// True — the readiness probe's verdict, so only a Ready pod is
+// serving. Shared by the install's wait and Verify, so the two
+// readings cannot drift apart.
+func podReady(pod *corev1.Pod) bool {
+	for i := range pod.Status.Conditions {
+		cond := pod.Status.Conditions[i]
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 // podObservation describes a pod that is not Ready.
