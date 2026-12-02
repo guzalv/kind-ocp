@@ -5325,6 +5325,64 @@ Per-increment sections land below as the increments land.
   and the `.mutations/` overlays plus the locally built
   `assets/route-shim/route-shim` binary stay uncommitted scratch.
 
+- **The monitoring single-pass review round** (the code review on
+  the role-binding round, one blocking simplicity finding and one
+  P2, both taken) — the blocking finding: the shape check and the
+  slot reads traversed the same deployments in two helpers, the
+  second indexing `Containers[0]` and `Args[1]` without checking
+  their lengths because the first had run earlier — a contract held
+  by call order and doc comments, not by the code's own shape. The
+  fix is one pass: `pinnedOperatorDeployments` checks each
+  deployment's process shape, then checks and collects its two
+  image slots in the same loop iteration, so the slot reads' bounds
+  are the checks above them, not a call order elsewhere (the
+  no-containers refusal case still guards the local ordering — a
+  refactor that hoists the reads above the count check fails there,
+  loudly). Every refusal message, the nonempty-list refusal, the
+  exact role checks and their tests, and the live Command
+  comparison are unchanged; no manifest or pin-value change. The
+  P2: docs/maintenance.md and the check-pins inventory's monitoring
+  bundle entry directed maintainers to edit `ImagePins`, which is
+  now derived from the named definitions — both name
+  `OperatorImagePin` and `ReloaderImagePin` as the edit points,
+  stating why: the validator binds each slot to its own pin, so
+  editing only the table would not update the check. Verified
+  (2026-12-02): hermetic suite fresh (`-count=1`) 38 packages ok,
+  `go vet` clean plain and with the integration tag, golangci-lint
+  0 issues, `-race` clean on the changed packages (monitoring,
+  monitoring/catalog, pin-monitoring-catalog), `make check-pins`
+  exit 0 with the unchanged report (22 entries, 8 current, 5
+  drifted, 0 unknown, 9 excluded — no new pins, the committed CSV
+  untouched). Live on Docker Desktop 28.1.1, the daemon idle with 0
+  containers and 0 clusters checked before, between, and after:
+  `TestCreateWithMonitoringLayer` PASS (151.6 s) and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (285.4 s) with
+  all eight layers on both clusters. Mutations, each proven to bite
+  alone via `go test -overlay` with the tree untouched, each
+  regenerated against the merged function as a minimal
+  single-check removal: shape-check-removed (the whole shape pass
+  gone) failing all ten shape subtests and aborting at the
+  no-containers case with index out of range — the abort itself
+  proof the count check is load-bearing for the container read
+  below it; the init, count, and command per-arm overlays failing
+  exactly their own case (count aborting at no-containers the same
+  way); the operator-slot overlay failing exactly its three cases
+  and the reloader-slot overlay exactly its two, the both-swapped
+  case passing under each single arm by design and failing only
+  under image-slots-removed, which fails all six image cases and
+  the committed-images test; and the standing tool-insert-removed,
+  rollout-command-removed, verify-scope, and
+  monitoring-config-refusal overlays re-run and still biting at
+  their own subtests. The verify-selector overlay's staleness stays
+  open as before — verify.go is untouched this round. Scope held:
+  the catalog package's validator and its test comment,
+  docs/maintenance.md's procedure, the check-pins inventory's
+  monitoring bundle entry, and this record — no README, no pin
+  values, no committed CSV bytes, no examples (stackrox
+  `env.openshift=false` intact), no `.github/`, no pushes, no tags,
+  and the `.mutations/` overlays plus the locally built
+  `assets/route-shim/route-shim` binary stay uncommitted scratch.
+
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 
 - Six new check-pins inventory entries, every pin value read from

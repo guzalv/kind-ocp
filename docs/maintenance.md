@@ -63,7 +63,10 @@ The pin table itself lives in the root README ("Defaults and pins").
   bundle. A bundle bump is: resolve the new operatorhub.io bundle
   digest (the prometheus package's beta channel head), edit
   `BundleImage` and `OperatorVersion` together with the CSV image
-  digests in `ImagePins`, read the new bundle's operator
+  digests in `OperatorImagePin` and `ReloaderImagePin` (`ImagePins`
+  is built from the two, and the validator binds each slot to its
+  own pin, so editing only the table would not update the check),
+  read the new bundle's operator
   compatibility-matrix default for the operand (`PrometheusImage`
   and `PrometheusImageTag` move together), run
   `make pin-monitoring-catalog` (it hash-verifies the bundle against

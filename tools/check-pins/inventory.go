@@ -339,8 +339,8 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				monitoringpins.BundleImage,
 				fmt.Sprintf("operator/CSV version %s", monitoringpins.OperatorVersion),
 			}, monitoringImagePins...),
-			enforcing: "internal/layers/monitoring/monitoringpins/pins.go (BundleImage, OperatorVersion, ImagePins)",
-			bump:      "resolve the new operatorhub.io bundle digest (the prometheus package's beta channel head), edit BundleImage and OperatorVersion together with the CSV image digests in ImagePins, run make pin-monitoring-catalog, commit the regenerated manifests, then delete and re-create the clusters before running create again: the binding gate refuses a delivery staged from different bytes",
+			enforcing: "internal/layers/monitoring/monitoringpins/pins.go (BundleImage, OperatorVersion, OperatorImagePin, ReloaderImagePin)",
+			bump:      "resolve the new operatorhub.io bundle digest (the prometheus package's beta channel head), edit BundleImage and OperatorVersion together with the CSV image digests in OperatorImagePin and ReloaderImagePin (ImagePins is built from the two, and the validator binds each slot to its own pin, so editing only the table would not update the check), run make pin-monitoring-catalog, commit the regenerated manifests, then delete and re-create the clusters before running create again: the binding gate refuses a delivery staged from different bytes",
 			outcome: result{
 				state:  stateExcluded,
 				reason: "the bundle digest is the operatorhub.io catalog's prometheus beta channel head — digest-only, no tag to compare, and the catalog image is a multi-gigabyte read the weekly check does not make — and the CSV image digests ride it as one unit: the assembly binds the committed manifests to the rewrite table in both directions, and make pin-monitoring-catalog re-derives the set (re-resolving every floating tag and refusing one that moved under its pin), so the digests cannot drift from the committed content unnoticed",

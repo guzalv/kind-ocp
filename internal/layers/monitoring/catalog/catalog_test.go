@@ -402,9 +402,9 @@ func TestValidateRefusals(t *testing.T) {
 		},
 		{
 			// The count check's other side, staged last: the slot
-			// reads index the one container the shape check pins, so
-			// this case also guards the call order — a refactor that
-			// reads the slots before the shape fails here, loudly.
+			// reads sit below the count check in the same loop
+			// iteration, indexing the one container it pins — a
+			// refactor that hoists them above it fails here, loudly.
 			name: "a deployment with no containers",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {

@@ -200,13 +200,7 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		return nil, fmt.Errorf("%s owns no CustomResourceDefinitions — OLM's resolver needs the provided APIs", csvName)
 	}
 
-	// The shape first, then the two image slots the shape leaves: the
-	// slot reads index the one container and its three arguments, so
-	// they are safe only after the shape has pinned them.
-	if err := operatorProcessShapeIsPinned(parsed); err != nil {
-		return nil, err
-	}
-	images, err := pinnedDeploymentImages(parsed)
+	images, err := pinnedOperatorDeployments(parsed)
 	if err != nil {
 		return nil, err
 	}
@@ -220,8 +214,11 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	}, nil
 }
 
-// operatorProcessShapeIsPinned refuses a CSV whose operator
-// Deployment is not exactly the pinned bundle's process shape: a
+// pinnedOperatorDeployments refuses a CSV whose operator Deployments
+// are not exactly the pinned bundle's process shape, then checks and
+// collects each deployment's two image slots in the same pass — the
+// collected readings are the assembly's related images and the
+// regeneration tool's multi-arch check. The process shape: a
 // nonempty deployment list, and per deployment no init containers,
 // the one operator container, the image's own entrypoint, and
 // exactly the pinned bundle's three arguments — the kubelet-endpoints
@@ -240,63 +237,53 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 // flags (--prometheus-instance-namespaces and its siblings, v0.70.0
 // cmd/operator/main.go) take precedence over the allow list for their
 // operand's custom resources, so a namespace argument beyond the
-// scope silently widens the watch. The regeneration tool inserts the
-// scope argument (tools/pin-monitoring-catalog's checked splice);
-// this check is what makes the splice checked — a regenerated bundle
-// committed without the splice, or a hand edit touching the process
-// shape, fails here at assembly time, before anything reaches a
-// cluster.
-func operatorProcessShapeIsPinned(parsed csv) error {
-	if len(parsed.Spec.Install.Spec.Deployments) == 0 {
-		return errors.New("the CSV declares no install deployments — the rollout wait would poll nothing")
+// scope silently widens the watch. The image slots: the operator
+// container's image must be exactly the operator pin's digest, and
+// the config-reloader reference behind its second argument exactly
+// the reloader pin's — not membership in the rewrite table (both
+// pins are in it, so a role swap would pass a membership check),
+// because OLM renders the declared pod spec verbatim, so whatever
+// sits in a slot is the binary that runs there, and the live rollout
+// comparison takes its expectation from the accepted CSV, so it is
+// not an independent role check. The slot reads sit in the same
+// loop iteration as the shape checks, below the ones that pin the
+// one container and the three arguments — their bounds are the
+// checks above them, not a call order elsewhere. The regeneration
+// tool inserts the scope argument (tools/pin-monitoring-catalog's
+// checked splice); this pass is what makes the splice checked — a
+// regenerated bundle committed without the splice, or a hand edit
+// touching the process shape or an image slot, fails here at
+// assembly time, before anything reaches a cluster.
+func pinnedOperatorDeployments(parsed csv) ([]string, error) {
+	deployments := parsed.Spec.Install.Spec.Deployments
+	if len(deployments) == 0 {
+		return nil, errors.New("the CSV declares no install deployments — the rollout wait would poll nothing")
 	}
-	for _, d := range parsed.Spec.Install.Spec.Deployments {
+	var images []string
+	for _, d := range deployments {
 		if d.Name == "" {
-			return errors.New("the CSV declares a deployment with no name — the rollout wait would poll nothing")
+			return nil, errors.New("the CSV declares a deployment with no name — the rollout wait would poll nothing")
 		}
 		pod := d.Spec.Template.Spec
 		if len(pod.InitContainers) != 0 {
-			return fmt.Errorf("the CSV's deployment %s declares %d init containers, want none — the pinned bundle declares none, and a restartable one (restartPolicy Always, a native sidecar on this Kubernetes) runs beside the operator without stalling the rollout, so a watch can ride it unseen by the container checks; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", d.Name, len(pod.InitContainers))
+			return nil, fmt.Errorf("the CSV's deployment %s declares %d init containers, want none — the pinned bundle declares none, and a restartable one (restartPolicy Always, a native sidecar on this Kubernetes) runs beside the operator without stalling the rollout, so a watch can ride it unseen by the container checks; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", d.Name, len(pod.InitContainers))
 		}
 		if len(pod.Containers) != 1 {
-			return fmt.Errorf("the CSV's deployment %s declares %d containers, want exactly the one operator container the pinned bundle carries — the operator process is the only process in its pod this layer has reviewed, and the rollout proof compares this one container's runtime inputs; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", d.Name, len(pod.Containers))
+			return nil, fmt.Errorf("the CSV's deployment %s declares %d containers, want exactly the one operator container the pinned bundle carries — the operator process is the only process in its pod this layer has reviewed, and the rollout proof compares this one container's runtime inputs; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", d.Name, len(pod.Containers))
 		}
 		c := pod.Containers[0]
 		if c.Name == "" {
-			return fmt.Errorf("the CSV's deployment %s declares a nameless container — the rollout proof keys containers by name", d.Name)
+			return nil, fmt.Errorf("the CSV's deployment %s declares a nameless container — the rollout proof keys containers by name", d.Name)
 		}
 		if len(c.Command) != 0 {
-			return fmt.Errorf("the %s container of the CSV's deployment %s carries an explicit command, want the pinned image's own entrypoint — a command changes the process invocation without changing the arguments, so the argument shape would not see it; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", c.Name, d.Name)
+			return nil, fmt.Errorf("the %s container of the CSV's deployment %s carries an explicit command, want the pinned image's own entrypoint — a command changes the process invocation without changing the arguments, so the argument shape would not see it; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", c.Name, d.Name)
 		}
 		if len(c.Args) != 3 ||
 			c.Args[0] != kubeletServiceArg ||
 			!strings.HasPrefix(c.Args[1], ReloaderArgPrefix) ||
 			c.Args[2] != WatchScopeArg {
-			return fmt.Errorf("the %s container of the CSV's deployment %s carries the arguments %q, want exactly the pinned bundle's three — %q, the %s image argument, and %q scoping the operator's watch to %s — the pinned operator's operand-specific namespace flags (--prometheus-instance-namespaces and its siblings) take precedence over the allow list for their operand's custom resources, so no namespace argument may ride beside the scope, and any argument beyond the pinned shape is an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests with the watch-scope splice)", c.Name, d.Name, c.Args, kubeletServiceArg, ReloaderArgPrefix, WatchScopeArg, WatchNamespace)
+			return nil, fmt.Errorf("the %s container of the CSV's deployment %s carries the arguments %q, want exactly the pinned bundle's three — %q, the %s image argument, and %q scoping the operator's watch to %s — the pinned operator's operand-specific namespace flags (--prometheus-instance-namespaces and its siblings) take precedence over the allow list for their operand's custom resources, so no namespace argument may ride beside the scope, and any argument beyond the pinned shape is an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests with the watch-scope splice)", c.Name, d.Name, c.Args, kubeletServiceArg, ReloaderArgPrefix, WatchScopeArg, WatchNamespace)
 		}
-	}
-	return nil
-}
-
-// pinnedDeploymentImages reads the two image slots the pinned process
-// shape leaves — the operator container's own image, and the
-// config-reloader reference behind its second argument — and binds
-// each to its named pin exactly: not membership in the rewrite table
-// (both pins are in it, so a role swap would pass a membership
-// check), but the slot's own pin. The operator slot running the
-// reloader digest, or the reloader argument carrying the operator
-// digest, is a refusal here at assembly time — OLM renders the
-// declared pod spec verbatim, so whatever sits in a slot is the
-// binary that runs there, and the live rollout comparison takes its
-// expectation from the accepted CSV, so it is not an independent
-// role check. The shape check has already run, so the one container
-// and its three arguments are known to exist. The returned images
-// are the slots' own readings, for the assembly's related images and
-// the regeneration tool's multi-arch check.
-func pinnedDeploymentImages(parsed csv) ([]string, error) {
-	var images []string
-	for _, d := range parsed.Spec.Install.Spec.Deployments {
-		c := d.Spec.Template.Spec.Containers[0]
 		if c.Image != monitoringpins.OperatorImagePin.DigestRef() {
 			return nil, fmt.Errorf("the %s container of the CSV's deployment %s carries %q, want exactly the pinned operator image %s — the slot carries the operator pin, not any digest the rewrite table records, so a reloader digest here would run the reloader as the operator; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", c.Name, d.Name, c.Image, monitoringpins.OperatorImagePin.DigestRef())
 		}
