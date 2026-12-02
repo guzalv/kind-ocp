@@ -651,6 +651,16 @@ func findAdmitted(r route) *routeCond {
 	return nil
 }
 
+// statusReportsAdmission reports whether the Route's stored status
+// still claims an admitted exposure — the claim no owned NodePort may
+// be left backing, because the pass that revoked the exposure can
+// lose its status write to a conflict and defer the claim's
+// correction to a pass that must re-derive it from current state.
+func statusReportsAdmission(r route) bool {
+	cond := findAdmitted(r)
+	return cond != nil && cond.Status == "True"
+}
+
 // wildcardPolicy mirrors the spec's value, defaulting the way the CRD
 // does: None.
 func wildcardPolicy(r route) string {

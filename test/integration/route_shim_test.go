@@ -49,7 +49,10 @@ var (
 // why says which. The entry is returned for the fields beside the
 // conditions.
 func routeStatusIngress(live *unstructured.Unstructured) (entry, cond map[string]any, why string) {
-	ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+	ingress, _, err := unstructured.NestedSlice(live.Object, "status", "ingress")
+	if err != nil {
+		return nil, nil, fmt.Sprintf("reading status.ingress: %v", err)
+	}
 	if len(ingress) == 0 {
 		return nil, nil, "no status.ingress yet"
 	}
@@ -518,15 +521,18 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 			"port": map[string]any{"targetPort": "http"},
 		},
 	}}
-	if _, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Create(ctx, lost, metav1.CreateOptions{}); err != nil {
+	createdLost, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Create(ctx, lost, metav1.CreateOptions{})
+	if err != nil {
 		t.Fatalf("creating the lost-backend Route: %v", err)
 	}
+	lostUID := createdLost.GetUID()
 	t.Cleanup(func() {
 		_ = kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Delete(context.Background(), lost.GetName(), metav1.DeleteOptions{})
 	})
 	// The premise: the Route is admitted AND owns an allocated NodePort
-	// — the later NotFound assertion is only meaningful against an
-	// exposure this Route actually held.
+	// — the ownerReference naming this Route's UID proves the
+	// ownership — so the later NotFound assertion is only meaningful
+	// against an exposure this Route actually held.
 	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the lost-backend Route to be admitted", "the lost-backend Route was not admitted", func(ctx context.Context) (bool, string) {
 		live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, lost.GetName(), metav1.GetOptions{})
 		if err != nil {
@@ -545,6 +551,10 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 		}
 		if svc.Spec.Type != corev1.ServiceTypeNodePort || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].NodePort == 0 {
 			return false, fmt.Sprintf("the owned Service is not a NodePort carrying an allocated port: %+v", svc.Spec)
+		}
+		owners := svc.GetOwnerReferences()
+		if len(owners) != 1 || owners[0].Kind != "Route" || owners[0].UID != lostUID {
+			return false, fmt.Sprintf("the owned Service's ownerReferences = %+v, want the Route %q", owners, lostUID)
 		}
 		return true, ""
 	}); err != nil {

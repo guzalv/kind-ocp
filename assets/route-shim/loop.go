@@ -131,48 +131,45 @@ func (s *shim) domain(ctx context.Context) (domain, error) {
 }
 
 // resolveFailedDomainRead settles a hostless Route whose domain read
-// failed after its face and its backend settled nothing. The resolved
-// backend is in hand, so the exposure this Route owns is compared
-// against it: a NodePort that no longer serves the backend the Route
-// selects is drift this pass can see, and it is revoked through the
-// same ownership-checked removal every refusal takes, the status
-// recording the failed read as its own refusal — no replacement is
-// admitted, because its host is the value the failed read owed. A
-// matching exposure is legitimate and left standing; the read's own
-// failure propagates for the next pass to retry.
+// failed after its face and its backend settled nothing. One read of
+// the derived Service drives the whole resolution: a NodePort this
+// Route's UID owns that still serves the resolved backend (the same
+// serviceMatches the admit path converges through) is legitimate and
+// left standing — the failed read blocks the replacement's admission,
+// it does not revoke what still serves the backend the Route selects
+// — while one that no longer serves it is drift this pass revokes
+// through the shared deletion on the inspected object. A foreign or
+// stale object under the derived name is never drift this path may
+// revoke: it is decide's to refuse once the read succeeds. Once no
+// owned exposure stands, a stored Admitted=True is a claim this shim
+// no longer backs — most narrowly the pass whose status write lost a
+// conflict after the removal — so the refusal is re-derived from that
+// current state on every later pass until the write lands; the
+// conflict is never deferred to a removal that already happened.
+// Nothing is admitted in its place, because the replacement's host is
+// the value the failed read owed; the read's own failure propagates
+// for the next pass to retry exactly when there is nothing left to
+// settle.
 func (s *shim) resolveFailedDomainRead(ctx context.Context, r route, b backend, readErr error) error {
-	drift, err := s.ownedExposureDrifts(ctx, r, b)
-	if err != nil {
-		return err
-	}
-	if !drift {
-		return fmt.Errorf("reading the domain source (the IngressController default in openshift-ingress-operator): %w", readErr)
-	}
-	if err := s.removeOwnedService(ctx, r); err != nil {
-		return err
-	}
-	return s.writeStatus(ctx, r, refuse(reasonDomainReadFailed, fmt.Sprintf(
-		"reading the domain source (the IngressController default in openshift-ingress-operator) failed: %v — the owned NodePort no longer served the backend the Route selects, so it was removed; nothing is admitted in its place until the read succeeds", readErr)))
-}
-
-// ownedExposureDrifts reports whether the Service this Route owns, if
-// any, no longer serves the resolved backend — the same match the
-// admit path converges through. Only an exposure this Route's UID
-// owns counts: a foreign or stale object under the derived name is
-// decide's to refuse once the read succeeds, never drift this path
-// may revoke.
-func (s *shim) ownedExposureDrifts(ctx context.Context, r route, b backend) (bool, error) {
 	stored, err := s.getService(ctx, r.Metadata.Namespace, shimServiceName(r.Metadata.Name))
-	if err != nil {
-		if isNotFound(err) {
-			return false, nil
+	if err != nil && !isNotFound(err) {
+		return fmt.Errorf("reading the owned Service %s/%s: %w", r.Metadata.Namespace, shimServiceName(r.Metadata.Name), err)
+	}
+	revoked := false
+	if err == nil && ownershipOf(stored, r) == ownedByThisRoute {
+		if stored.serviceMatches(b) {
+			return fmt.Errorf("reading the domain source (the IngressController default in openshift-ingress-operator): %w", readErr)
 		}
-		return false, fmt.Errorf("reading the owned Service %s/%s: %w", r.Metadata.Namespace, shimServiceName(r.Metadata.Name), err)
+		if err := s.deleteOwnedService(ctx, r, stored); err != nil {
+			return err
+		}
+		revoked = true
 	}
-	if ownershipOf(stored, r) != ownedByThisRoute {
-		return false, nil
+	if revoked || statusReportsAdmission(r) {
+		return s.writeStatus(ctx, r, refuse(reasonDomainReadFailed, fmt.Sprintf(
+			"reading the domain source (the IngressController default in openshift-ingress-operator) failed: %v — this Route owns no NodePort that serves the backend it selects, and nothing is admitted in its place until the read succeeds", readErr)))
 	}
-	return !stored.serviceMatches(b), nil
+	return fmt.Errorf("reading the domain source (the IngressController default in openshift-ingress-operator): %w", readErr)
 }
 
 // reconcileRoute is one Route's whole path to convergence: gather the
@@ -318,9 +315,10 @@ func (s *shim) updateService(ctx context.Context, r route, stored serviceObject,
 
 // removeOwnedService deletes the NodePort Service this Route owns, so
 // a refused Route leaves no exposure. Only a Service owned by this
-// Route's UID is deleted, and the delete is preconditioned on that
-// Service's UID: a name reused by anything else is never removed by
-// the shim. A Service the Route does not own is left entirely alone.
+// Route's UID is deleted, with the delete preconditioned on the
+// inspected shape's UID and resourceVersion: a name reused by
+// anything else is never removed by the shim. A Service the Route
+// does not own is left entirely alone.
 func (s *shim) removeOwnedService(ctx context.Context, r route) error {
 	stored, err := s.getService(ctx, r.Metadata.Namespace, shimServiceName(r.Metadata.Name))
 	if err != nil {
@@ -332,14 +330,27 @@ func (s *shim) removeOwnedService(ctx context.Context, r route) error {
 	if ownershipOf(stored, r) != ownedByThisRoute {
 		return nil
 	}
+	return s.deleteOwnedService(ctx, r, stored)
+}
+
+// deleteOwnedService deletes the owned Service the caller inspected,
+// with the preconditions taken from that inspected shape: the UID is
+// the object's identity, the resourceVersion the version the
+// inspection saw. A Service rewritten under the read — a concurrent
+// repair, a shape re-owned — fails the apiserver's precondition
+// instead of being removed on stale knowledge, and the error
+// propagates for the next pass to re-decide on the current shape.
+func (s *shim) deleteOwnedService(ctx context.Context, r route, stored serviceObject) error {
 	metadata, _ := stored.raw["metadata"].(map[string]any)
 	uid, _ := metadata["uid"].(string)
+	preconditions := map[string]any{"uid": uid}
+	if rv, _ := metadata["resourceVersion"].(string); rv != "" {
+		preconditions["resourceVersion"] = rv
+	}
 	opts, err := json.Marshal(map[string]any{
-		"apiVersion": "v1",
-		"kind":       "DeleteOptions",
-		"preconditions": map[string]any{
-			"uid": uid,
-		},
+		"apiVersion":    "v1",
+		"kind":          "DeleteOptions",
+		"preconditions": preconditions,
 	})
 	if err != nil {
 		return err

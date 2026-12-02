@@ -39,6 +39,10 @@ type fakeAPI struct {
 	// the shape a deleted domain-read Role produces live, with the
 	// watched-namespace permissions still working.
 	failDomainReads bool
+	// conflictStatusPuts, when positive, makes that many Route status
+	// PUTs answer 409 — the shape a Route edited under the
+	// controller's read produces — without applying the write.
+	conflictStatusPuts int
 }
 
 func newFakeAPI(t *testing.T) (*fakeAPI, *apiClient) {
@@ -116,6 +120,12 @@ func (a *fakeAPI) putRouteStatus(w http.ResponseWriter, path string, body map[st
 		a.notFound(w, base)
 		return
 	}
+	if a.conflictStatusPuts > 0 {
+		a.conflictStatusPuts--
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"kind":"Status","message":"the object has been modified; please apply your changes to the latest version and try again"}`))
+		return
+	}
 	stored["status"] = body["status"]
 	stored["metadata"].(map[string]any)["resourceVersion"] = fmt.Sprintf("%d", len(a.calls))
 	a.write(w, stored)
@@ -150,6 +160,19 @@ func (a *fakeAPI) serveService(w http.ResponseWriter, r *http.Request, path stri
 				w.WriteHeader(http.StatusConflict)
 				_, _ = w.Write([]byte(`{"kind":"Status","message":"precondition failed: uid does not match"}`))
 				return
+			}
+			// The resourceVersion precondition, when the delete carries
+			// one, is the version the caller inspected: a rewrite under
+			// the read fails here rather than letting stale knowledge
+			// delete.
+			wantRV, _ := pre["resourceVersion"].(string)
+			if wantRV != "" {
+				storedRV, _ := obj["metadata"].(map[string]any)["resourceVersion"].(string)
+				if wantRV != storedRV {
+					w.WriteHeader(http.StatusConflict)
+					_, _ = w.Write([]byte(`{"kind":"Status","message":"precondition failed: resourceVersion does not match"}`))
+					return
+				}
 			}
 		}
 		delete(a.objects, path)
@@ -902,7 +925,13 @@ func TestLoopUnchangedBackendKeepsItsNodePortWhenTheDomainReadFails(t *testing.T
 // its own refusal (distinct from NoDomainSource — the source was
 // never read), and nothing is admitted until the read recovers, at
 // which point the Route converges on the NEW backend's selector and
-// port.
+// port. The revocation pass's status write can lose a conflict — the
+// shape a Route edited under the controller's read produces — and the
+// stale admission that leaves behind (the NodePort gone, the status
+// still claiming it) must not outlive it: a later pass re-derives the
+// refusal from current state, no owned exposure plus a stored
+// admission, instead of deferring to the removal that already
+// happened.
 func TestLoopChangedBackendIsRevokedWhenTheDomainReadFails(t *testing.T) {
 	api, client := newFakeAPI(t)
 	api.seedIngressController("apps.example.com")
@@ -926,7 +955,10 @@ func TestLoopChangedBackendIsRevokedWhenTheDomainReadFails(t *testing.T) {
 	// The domain read starts failing and the Route's backend changes
 	// to a different, valid Service: the mismatch on the owned
 	// NodePort is already decidable, so the reconcile must resolve it
-	// instead of dying on the read.
+	// instead of dying on the read. The status write that follows the
+	// removal loses one conflict, so the finding's stale state is live
+	// at the end of this pass: the exposure is gone while the status
+	// still admits it.
 	api.failDomainReads = true
 	changedBackend := map[string]any{
 		"apiVersion": "v1",
@@ -941,15 +973,43 @@ func TestLoopChangedBackendIsRevokedWhenTheDomainReadFails(t *testing.T) {
 	retargeted := testRoute("central", func(r *route) { r.Spec.To.Name = "web2" })
 	retargeted.Status = api.routeStatus().Status
 	api.seedRoute(retargeted)
+	api.conflictStatusPuts = 1
 	if err := runPass(ctx, s); err != nil {
 		t.Fatalf("the backend-changed Route's reconcile failed on the domain read instead of resolving the mismatch it can already see: %v", err)
 	}
 	if api.service() != nil {
 		t.Fatal("the backend-changed Route kept its NodePort Service while the domain read failed: it served a backend the Route no longer selected")
 	}
+	if cond := api.routeStatus().Status.Ingress[0].Conditions[0]; cond.Status != "True" {
+		t.Fatalf("premise broken: condition = %+v, want the stale admission still standing after the conflicted status write", cond)
+	}
+
+	// A later pass, the domain read still failing and no conflict
+	// injected: the refusal must be re-derived — no owned exposure, a
+	// stored admission — so the stale claim does not survive the
+	// outage it was revoked in.
+	if err := runPass(ctx, s); err != nil {
+		t.Fatalf("reconciling the stale-admitted Route over the failed domain read: %v", err)
+	}
+	if api.service() != nil {
+		t.Fatal("a NodePort Service exists for the revoked Route after the later pass")
+	}
 	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
 	if cond.Status != "False" || cond.Reason != reasonDomainReadFailed {
-		t.Fatalf("condition = %+v, want Admitted/False naming the failed domain read — a replacement must not be admitted before the read succeeds", cond)
+		t.Fatalf("condition = %+v, want Admitted=False naming the failed domain read — a lost status write must not leave the admission standing", cond)
+	}
+
+	// The refusal settles: the next pass costs only reads and the
+	// read's own failure, never another status write.
+	marker := api.callCount()
+	err := runPass(ctx, s)
+	if err == nil || !strings.Contains(err.Error(), "reading the domain source") {
+		t.Fatalf("err = %v, want the domain-read failure named for the next pass to retry", err)
+	}
+	for _, call := range api.callsSince(marker) {
+		if strings.HasPrefix(call, "POST") || strings.HasPrefix(call, "PUT") || strings.HasPrefix(call, "DELETE") {
+			t.Errorf("the settled refusal produced the write %q; only reads should happen", call)
+		}
 	}
 
 	// The domain read recovers: the Route is admitted again, now on
@@ -1158,6 +1218,112 @@ func TestLoopOwnedServiceDeleteIsPreconditioned(t *testing.T) {
 	}
 	if api.service() == nil {
 		t.Error("the reused object under the shim's name was deleted despite the precondition")
+	}
+}
+
+// The drift revocation deletes the Service on the shape the pass
+// inspected, and the inspection is the pass's only read of it. A
+// rewrite under the read — the uid keeps the object's identity, the
+// resourceVersion moves, and the spec is repaired onto the backend
+// the Route now selects — must fail the delete's precondition instead
+// of removing an exposure that no longer drifts: the error propagates
+// for the next pass, which re-reads the current shape, finds the
+// matching NodePort the concurrent repair left, and keeps it.
+func TestLoopDriftDeleteIsPreconditionedOnTheInspectedShape(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.checkDeletePreconditions = true
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", nil)) // hostless: the pass reads the domain
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	owned := api.service()
+	if owned == nil {
+		t.Fatal("setup: the owned Service was not created while the Route was admitted")
+	}
+
+	// The retarget under a failing domain read: the owned NodePort
+	// drifts, and between its inspection and the delete it is repaired
+	// onto the new backend — same uid, moved resourceVersion.
+	api.failDomainReads = true
+	changedBackend := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]any{"name": "web2", "namespace": "stackrox", "uid": "target-svc-uid-2"},
+		"spec": map[string]any{
+			"selector": map[string]any{"app": "web2"},
+			"ports":    []any{map[string]any{"name": "http", "port": 8080, "targetPort": "webhttp2"}},
+		},
+	}
+	api.seedService(changedBackend)
+	retargeted := testRoute("central", func(r *route) { r.Spec.To.Name = "web2" })
+	retargeted.Status = api.routeStatus().Status
+	api.seedRoute(retargeted)
+	ownedUID, _ := owned["metadata"].(map[string]any)["uid"].(string)
+	api.onDeleteSwap = func(path string) {
+		api.objects[path] = map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Service",
+			"metadata": map[string]any{
+				"name": "central-route-shim", "namespace": "stackrox", "uid": ownedUID,
+				"resourceVersion": "999",
+				"ownerReferences": []any{map[string]any{
+					"apiVersion": routeAPIVersion, "kind": routeKind, "uid": "route-uid-central",
+				}},
+			},
+			"spec": map[string]any{"type": "NodePort", "selector": map[string]any{"app": "web2"},
+				"ports": []any{map[string]any{"port": 8080, "targetPort": "webhttp2", "protocol": "TCP", "nodePort": 30112}}},
+		}
+	}
+
+	// The delete is refused on the inspected version and the failure
+	// is named; one read of the owned Service drove both the drift
+	// decision and the deletion it preconditioned.
+	marker := api.callCount()
+	err := runPass(ctx, s)
+	if err == nil || !strings.Contains(err.Error(), "deleting the owned Service") {
+		t.Fatalf("err = %v, want the preconditioned delete of the rewritten Service to fail and be named", err)
+	}
+	reads := 0
+	for _, call := range api.callsSince(marker) {
+		if call == "GET "+fmt.Sprintf(servicePath, testNamespace, shimServiceName("central")) {
+			reads++
+		}
+	}
+	if reads != 1 {
+		t.Errorf("the drift decision and its deletion read the owned Service %d times; one inspection must drive both", reads)
+	}
+	survivor := api.service()
+	if survivor == nil {
+		t.Fatal("the rewritten owned Service was deleted on the stale inspection: it serves the backend the Route selects")
+	}
+	if sel := survivor["spec"].(map[string]any)["selector"].(map[string]any); sel["app"] != "web2" {
+		t.Fatalf("the surviving Service's selector = %v, want the repaired shape", sel)
+	}
+
+	// The next pass re-reads the current shape: the exposure matches
+	// the resolved backend, so it stands — the read's own failure
+	// propagates and nothing is written.
+	marker = api.callCount()
+	err = runPass(ctx, s)
+	if err == nil || !strings.Contains(err.Error(), "reading the domain source") {
+		t.Fatalf("err = %v, want the domain-read failure named over the matching exposure", err)
+	}
+	for _, call := range api.callsSince(marker) {
+		if strings.HasPrefix(call, "POST") || strings.HasPrefix(call, "PUT") || strings.HasPrefix(call, "DELETE") {
+			t.Errorf("the matching exposure produced the write %q; only reads should happen", call)
+		}
+	}
+	if api.service() == nil {
+		t.Fatal("the matching owned Service did not survive the read failure")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "True" {
+		t.Fatalf("condition = %+v, want the standing admission kept: the repaired exposure serves the selected backend", cond)
 	}
 }
 

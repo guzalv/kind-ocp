@@ -4170,6 +4170,87 @@ Per-increment sections land below as the increments land.
    Scope held: the controller's loop and its two test files, the
    integration suite, and this record — no README, no pins, no
    examples, no `.github/`.
+- Review round 2026-12-02 (the gate's P1 on the security round above,
+   plus the P2, all fixed):
+
+   1. *A single conflict on the refusal's status write left the stale
+      admission standing for the rest of the domain outage.* The
+      revocation pass removes the drifted NodePort and PUTs
+      `Admitted=False/DomainSourceReadFailed`; a 409 there (a Route
+      edited under the controller's read) is swallowed and deferred to
+      the next pass — but the next pass finds no owned Service, and
+      the pre-fix `resolveFailedDomainRead` propagated the read error
+      without re-deriving anything, so the stored `Admitted=True`
+      outlived the exposure it claimed: the reviewer reproduced it on
+      a fake apiserver — deletion succeeded, the 409 was consumed, and
+      three more reconciles left the stale admission unchanged. Fix:
+      the refusal is now reconciled from current state, with no new
+      state
+      and no retry loop — once no owned exposure stands (this pass
+      revoked it, or none existed), a stored `Admitted=True`
+      (`statusReportsAdmission`) is a claim this shim no longer backs,
+      and every later pass re-derives the same refusal and re-PUTs it
+      with the fresh resourceVersion until the write lands; a matching
+      owned NodePort and its standing admission are kept exactly as
+      before, and a settled refusal costs only reads plus the read's
+      own propagating error. The same path was simplified per the
+      review: one derived-Service lookup now drives the whole
+      decision, and the inspected object is passed to the shared
+      deletion (`deleteOwnedService`), so the drift verdict and the
+      preconditions describe the same object — the previous second
+      GET re-checked ownership but not drift on the object it
+      actually deleted. The UID precondition is preserved and joined
+      by the inspected shape's resourceVersion, so a Service
+      rewritten under the read (same uid, moved version, a concurrent
+      repair onto the new backend) fails the apiserver's precondition
+      instead of being removed on stale knowledge; `removeOwnedService`
+      (the fresh-read wrapper every other refusal takes) inherits
+      both preconditions. Regressions, each proven to bite by
+      mutation via `go test -overlay` (the working tree untouched):
+      the changed-backend test now injects one 409 after the removal
+      and requires `Admitted=False/DomainSourceReadFailed` on a later
+      pass before the read recovers (with the re-derivation removed,
+      it fails alone at that exact assertion — the reconcile dies on
+      the 403 while the stale admission stands, the finding's
+      symptom); the prior round's two mutation proofs were re-run
+      after the restructure and still bite alone (drift resolution
+      removed → the changed-backend test fails at the revocation pass;
+      drift gate removed → the unchanged-backend test fails at its
+      first assertion); the new
+      `TestLoopDriftDeleteIsPreconditionedOnTheInspectedShape` pins
+      the inspected-shape deletion (with the resourceVersion
+      precondition removed, the rewritten matching Service is
+      wrongly deleted and the test fails alone; with the one-lookup
+      simplification reverted to a second fresh read, it fails alone
+      on the read count — one inspection must drive both the decision
+      and the deletion).
+   2. *P2, non-blocking, folded in: the live proof's ownership
+      premise and one swallowed error.* The lost-backend premise wait
+      now requires the owned NodePort's ownerReference to name the
+      created Route's UID before the RoleBinding and backend
+      deletions run, so the wait proves this Route's exposure, not
+      just a NodePort-typed Service under the derived name.
+      `routeStatusIngress` reports the `NestedSlice` error instead of
+      calling a malformed `status.ingress` absent.
+
+   Verified live (2026-12-02, Docker Desktop 28.1.1, the daemon idle —
+   0 containers — checked before each run): the hermetic suite fresh
+   (`-count=1`) passes, 38 packages, golangci-lint reports 0 issues,
+   `go vet` is clean plain and with the integration tag, the changed
+   package passes under `-race` (three repeated runs), and check-pins
+   exits 0 with the same four pre-existing advisory drifts.
+   `TestCreateWithRouteShimLayer` PASS (81.7 s — the
+   revocation-ordering proof inline, its premise now holding the
+   ownerReference), `TestRouteShimWithoutPlatformObjects` PASS
+   (62.4 s), and `TestCreateDefaultCountFullProfileAndVerify` PASS
+   (309.3 s) with all eight layers on both clusters and the
+   monitoring proof passed on both, no leftover clusters or
+   containers after. The controller image's content hash rolled with
+   the controller source: `sha256-271a93635e4c8d29` (was
+   `sha256-fddfbd6c9932a267`), built and loaded in the live runs.
+   Scope held: the controller's loop and decision core, its two test
+   files, the integration suite, and this record — no README, no
+   pins, no examples, no `.github/`.
 
 ### The monitoring layer (increment 4)
 
