@@ -83,20 +83,6 @@ const WatchScopeArg = watchNamespacesArgPrefix + WatchNamespace
 // kube-system Service either way).
 const kubeletServiceArg = "--kubelet-service=kube-system/kubelet"
 
-// operandNamespaceOverridePrefixes are the operator's operand-specific
-// namespace flags at the pin (v0.70.0 cmd/operator/main.go): each
-// takes precedence over --namespaces for its operand's custom
-// resources, so a container carrying one beside the allow list
-// reconciles that operand wherever the override points — the operator
-// runs normally, watching past the namespace the allow list scopes it
-// to. None of them belongs in this CSV.
-var operandNamespaceOverridePrefixes = []string{
-	"--prometheus-instance-namespaces=",
-	"--alertmanager-instance-namespaces=",
-	"--alertmanager-config-namespaces=",
-	"--thanos-ruler-instance-namespaces=",
-}
-
 // digestRefPattern matches an exact digest-pinned image reference, the
 // only shape a validated CSV may carry.
 var digestRefPattern = regexp.MustCompile(`^[^,@=\s]+@sha256:[0-9a-f]{64}$`)
@@ -178,9 +164,11 @@ type Validated struct {
 // floating reference anywhere the validator reads (deployment and
 // init-container images, the image-carrying argument) fails here — or
 // one whose image references disagree with the rewrite table's
-// digests, or one whose operator Deployment containers do not carry
-// exactly the pinned bundle's three arguments — the shape that
-// scopes the operator's watch to WatchNamespace. The layer's
+// digests, or one whose operator Deployment is not exactly the
+// pinned bundle's process shape — no init containers, the one
+// operator container, the image's own entrypoint, and the three
+// pinned arguments, the shape that scopes the operator's watch to
+// WatchNamespace. The layer's
 // assembly and the regeneration tool call the same function, so the
 // committed catalog, the tool's output, and the pin table cannot
 // drift apart.
@@ -239,7 +227,7 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	if len(images) == 0 {
 		return nil, fmt.Errorf("%s carries no image references at all — the shape the validator reads has changed", csvName)
 	}
-	if err := watchScopeIsScoped(parsed); err != nil {
+	if err := operatorProcessShapeIsPinned(parsed); err != nil {
 		return nil, err
 	}
 
@@ -252,44 +240,49 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	}, nil
 }
 
-// watchScopeIsScoped refuses a CSV whose operator Deployment
-// containers do not carry exactly the arguments that scope the
-// operator's watch to WatchNamespace. The pinned bundle's operator
-// container is a known three-argument shape — the kubelet-endpoints
-// Service target, the config-reloader image argument, and the watch
-// scope — so the check is the whole argument list, not only the
-// scope argument's presence: an operand-specific namespace override
-// (which at the pin takes precedence over the allow list for its
-// operand's custom resources, so the operator would run normally
-// while watching wherever the override points), a deny list (which
-// the pinned binary refuses to run beside an allow list), or any
-// other argument a regeneration preserved or a hand edit added is a
-// refusal, because the operator's watch is no longer the known
-// scoping. The regeneration tool inserts the scope argument
+// operatorProcessShapeIsPinned refuses a CSV whose operator
+// Deployment is not exactly the pinned bundle's process shape: no
+// init containers, the one operator container, the image's own
+// entrypoint, and exactly the pinned bundle's three arguments — the
+// kubelet-endpoints Service target, the config-reloader image
+// argument, and the watch scope. The whole shape is the check, not
+// only the scope argument's presence, because each field is a way to
+// run code the argument predicate never reads: the pinned OLM v0.46.0
+// renders the CSV's declared pod spec into the live Deployment
+// verbatim (its one env addition aside), and an init container with
+// restartPolicy Always — a native sidecar on the v1.36 clusters this
+// repo serves — starts before the operator container and runs beside
+// it for the pod's life without stalling the rollout, so a watch can
+// ride one; a second container is a process the layer never
+// reviewed; an explicit command changes the process invocation
+// without changing the arguments; and the pinned operator's
+// operand-specific namespace flags (--prometheus-instance-namespaces
+// and its siblings, v0.70.0 cmd/operator/main.go) take precedence
+// over the allow list for their operand's custom resources, so a
+// namespace argument beyond the scope silently widens the watch. The
+// regeneration tool inserts the scope argument
 // (tools/pin-monitoring-catalog's checked splice); this check is
 // what makes the splice checked — a regenerated bundle committed
-// without the splice, or a hand edit touching any argument, fails
-// here at assembly time, before anything reaches a cluster.
-func watchScopeIsScoped(parsed csv) error {
-	const denyNamespacesArgPrefix = "--deny-namespaces="
+// without the splice, or a hand edit touching the process shape,
+// fails here at assembly time, before anything reaches a cluster.
+func operatorProcessShapeIsPinned(parsed csv) error {
 	for _, d := range parsed.Spec.Install.Spec.Deployments {
-		for _, c := range d.Spec.Template.Spec.Containers {
-			for _, arg := range c.Args {
-				for _, prefix := range operandNamespaceOverridePrefixes {
-					if strings.HasPrefix(arg, prefix) {
-						return fmt.Errorf("the %s container of the CSV's deployment %s carries %q — the pinned operator's operand-specific namespace flags take precedence over the allow list for their operand's custom resources, so the operator would reconcile that operand wherever the override points, beyond %s; the flag must not ride beside %s", c.Name, d.Name, arg, WatchNamespace, WatchScopeArg)
-					}
-				}
-				if strings.HasPrefix(arg, denyNamespacesArgPrefix) {
-					return fmt.Errorf("the %s container of the CSV's deployment %s carries %q — the pinned operator refuses to run with a deny list beside an allow list, and a deny list would not scope the watch this layer requires (%s)", c.Name, d.Name, denyNamespacesArgPrefix+"…", WatchScopeArg)
-				}
-			}
-			if len(c.Args) != 3 ||
-				c.Args[0] != kubeletServiceArg ||
-				!strings.HasPrefix(c.Args[1], ReloaderArgPrefix) ||
-				c.Args[2] != WatchScopeArg {
-				return fmt.Errorf("the %s container of the CSV's deployment %s carries the arguments %q, want exactly the pinned bundle's three — %q, the %s image argument, and %q scoping the operator's watch to %s — a container running operator code with the CSV's cluster-wide RBAC must not watch namespaces beyond it, and any argument beyond the pinned shape is an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests with the watch-scope splice)", c.Name, d.Name, c.Args, kubeletServiceArg, ReloaderArgPrefix, WatchScopeArg, WatchNamespace)
-			}
+		pod := d.Spec.Template.Spec
+		if len(pod.InitContainers) != 0 {
+			return fmt.Errorf("the CSV's deployment %s declares %d init containers, want none — the pinned bundle declares none, and a restartable one (restartPolicy Always, a native sidecar on this Kubernetes) runs beside the operator without stalling the rollout, so a watch can ride it unseen by the container checks; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", d.Name, len(pod.InitContainers))
+		}
+		if len(pod.Containers) != 1 {
+			return fmt.Errorf("the CSV's deployment %s declares %d containers, want exactly the one operator container the pinned bundle carries — a second process in the operator's pod is upstream content this layer has not reviewed; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", d.Name, len(pod.Containers))
+		}
+		c := pod.Containers[0]
+		if len(c.Command) != 0 {
+			return fmt.Errorf("the %s container of the CSV's deployment %s carries an explicit command, want the pinned image's own entrypoint — a command changes the process invocation without changing the arguments, so the argument shape would not see it; an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests)", c.Name, d.Name)
+		}
+		if len(c.Args) != 3 ||
+			c.Args[0] != kubeletServiceArg ||
+			!strings.HasPrefix(c.Args[1], ReloaderArgPrefix) ||
+			c.Args[2] != WatchScopeArg {
+			return fmt.Errorf("the %s container of the CSV's deployment %s carries the arguments %q, want exactly the pinned bundle's three — %q, the %s image argument, and %q scoping the operator's watch to %s — the pinned operator's operand-specific namespace flags (--prometheus-instance-namespaces and its siblings) take precedence over the allow list for their operand's custom resources, so no namespace argument may ride beside the scope, and any argument beyond the pinned shape is an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests with the watch-scope splice)", c.Name, d.Name, c.Args, kubeletServiceArg, ReloaderArgPrefix, WatchScopeArg, WatchNamespace)
 		}
 	}
 	return nil

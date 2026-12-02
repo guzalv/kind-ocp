@@ -196,17 +196,17 @@ const injectedInputRemedy = "; an injection that arrived through a Subscription 
 
 // waitForOperatorDeployment waits until one CSV-declared Deployment is
 // both rolled out and running exactly the runtime inputs the
-// committed CSV declares: every container's image, args, env, envFrom,
-// and volume mounts, and the pod spec's volumes. These are the fields
-// through which code and content reach the operator process — the
-// args included, because this CSV carries the config-reloader image
-// inside them — and the fields a Subscription config or a direct
-// patch can change while every name-keyed wait stays satisfied: the
-// pinned OLM v0.46.0 injects a config's env, envFrom, volumes, and
-// volumeMounts independently of one another, and an image or arg
-// patch swaps the code the operator runs or the reloader every
-// Prometheus pod gets. Rollout completion alone proves the name and
-// the replica count, not any of that. Folding the comparison into the
+// committed CSV declares: every container's image, command, args,
+// env, envFrom, and volume mounts, and the pod spec's volumes. These
+// are the fields through which code and content reach the operator
+// process — the args included, because this CSV carries the
+// config-reloader image inside them — and the fields a Subscription
+// config or a direct patch can change while every name-keyed wait
+// stays satisfied: the pinned OLM v0.46.0 injects a config's env,
+// envFrom, volumes, and volumeMounts independently of one another,
+// and an image, command, or arg patch swaps the code the operator
+// runs or the reloader every Prometheus pod gets. Rollout completion
+// alone proves the name and the replica count, not any of that. Folding the comparison into the
 // wait covers OLM's re-render window: the wait holds until a
 // re-render rolls the difference away, and fails at its own bound
 // naming the field and the entry's name, never the contents — a value
@@ -251,10 +251,11 @@ func podInputsDifference(expected, live *corev1.PodSpec) string {
 // Deployment against the expected one. The comparison is ordered: the
 // pinned OLM preserves the CSV's container order when it renders, so
 // the first divergence names the injected, missing, or replaced
-// container. Each container's image and args compare exactly: the
-// apiserver never defaults either, so the live strings must be the
-// CSV's own declaration — a settled image-only or arg-only drift is
-// code or content the committed catalog never vouched for.
+// container. Each container's image, command, and args compare
+// exactly: the apiserver never defaults any of them, so the live
+// strings must be the CSV's own declaration — a settled image-only,
+// command-only, or arg-only drift is code or content the committed
+// catalog never vouched for.
 func containersDifference(expected, live []corev1.Container, noun string) string {
 	if len(live) != len(expected) {
 		return fmt.Sprintf("the Deployment runs %d %s(s) where the committed CSV declares %d", len(live), noun, len(expected))
@@ -265,6 +266,15 @@ func containersDifference(expected, live []corev1.Container, noun string) string
 		}
 		if live[i].Image != expected[i].Image {
 			return fmt.Sprintf("the %s %s carries a different image than the committed CSV declares", noun, expected[i].Name)
+		}
+		// The command compares as one field: the validator pins the
+		// declaration to the image's own entrypoint, so the expected
+		// list is empty by construction and any live entry is an
+		// injected override that changes the process invocation
+		// without changing the arguments. Semantic equality, so an
+		// absent field (nil) and an empty list read the same.
+		if !apiequality.Semantic.DeepEqual(expected[i].Command, live[i].Command) {
+			return fmt.Sprintf("the %s %s carries a different command than the committed CSV declares", noun, expected[i].Name)
 		}
 		if why := argsDifference(expected[i].Args, live[i].Args); why != "" {
 			return fmt.Sprintf("the %s %s %s", noun, expected[i].Name, why)
@@ -358,8 +368,9 @@ func envFromName(source corev1.EnvFromSource) string {
 // declares: the declared pod template spec with OLM's one fixed env
 // entry appended to every container (containers only — the pinned OLM
 // injects env into containers, never init containers). Nothing else
-// is modeled: the committed CSV declares no volumes, no volume
-// mounts, no envFrom, no init containers, and no fieldRef envs, and
+// is modeled: the committed CSV declares no command, no volumes, no
+// volume mounts, no envFrom, no init containers, and no fieldRef
+// envs, and
 // the apiserver adds nothing to the Deployment template's compared
 // fields (verified against the live operator Deployment the pin was
 // staged from, PLAN §11). A field the apiserver defaults beyond that

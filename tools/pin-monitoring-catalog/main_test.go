@@ -201,11 +201,13 @@ func TestScopeOperatorWatchReproducesTheCommittedCSV(t *testing.T) {
 	committed := committedManifestsForTool(t)
 	stripped := map[string][]byte{}
 	scopeLine := []byte("- " + catalog.WatchScopeArg)
+	occurrences := 0
 	for name, content := range committed {
 		lines := bytes.Split(content, []byte("\n"))
 		kept := lines[:0]
 		for _, line := range lines {
 			if bytes.Equal(bytes.TrimSpace(line), scopeLine) {
+				occurrences++
 				continue
 			}
 			kept = append(kept, line)
@@ -214,14 +216,6 @@ func TestScopeOperatorWatchReproducesTheCommittedCSV(t *testing.T) {
 	}
 	// The committed set carries the scope line exactly once; a set
 	// that does not makes this test's premise a lie.
-	occurrences := 0
-	for _, content := range committed {
-		for _, line := range bytes.Split(content, []byte("\n")) {
-			if bytes.Equal(bytes.TrimSpace(line), scopeLine) {
-				occurrences++
-			}
-		}
-	}
 	if occurrences != 1 {
 		t.Fatalf("the committed manifests carry the scope line %d times, want exactly one", occurrences)
 	}

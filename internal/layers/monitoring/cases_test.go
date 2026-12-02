@@ -254,6 +254,15 @@ func TestRolloutProofRefusesInjectedInputs(t *testing.T) {
 			},
 		},
 		{
+			// A command changes the process invocation without
+			// changing the arguments — the field the argument
+			// comparison never reads.
+			name: "an injected command",
+			stage: func(d *appsv1.Deployment) {
+				d.Spec.Template.Spec.Containers[0].Command = []string{"/an-injected-entrypoint"}
+			},
+		},
+		{
 			name: "a drifted argument",
 			stage: func(d *appsv1.Deployment) {
 				d.Spec.Template.Spec.Containers[0].Args[1] = "--prometheus-config-reloader=quay.io/example/other@sha256:1111111111111111111111111111111111111111111111111111111111111111"

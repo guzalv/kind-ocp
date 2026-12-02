@@ -4464,15 +4464,18 @@ Per-increment sections land below as the increments land.
 - The rollout wait is the runtime-inputs proof, monitoring-shaped:
   the expected side is the CSV's declared pod template plus OLM's one
   `OPERATOR_CONDITION_NAME` env append (containers only) — nothing
-  else, because this CSV declares no env, envFrom, volumes, mounts,
-  or init containers and the apiserver adds nothing to the compared
-  fields (verified against the live Deployment the rehearsal staged;
-  a future bundle needing more defaulting fails the wait closed,
-  named). The comparison covers what the Strimzi rounds established:
-  every container's image, args (the reloader digest lives here),
-  env, envFrom, and volume mounts, and the pod spec's volumes —
-  ordered, reporting entry names only, never contents. The args
-  compare by position and are never quoted in an observation.
+  else, because this CSV declares no command, no env, envFrom,
+  volumes, mounts, or init containers and the apiserver adds nothing
+  to the compared fields (verified against the live Deployment the
+  rehearsal staged; a future bundle needing more defaulting fails the
+  wait closed, named). The comparison covers what the Strimzi rounds
+  established: every container's image, command (one field, the
+  validator pins the declaration to the image's own entrypoint so
+  any live entry is an injection), args (the reloader digest lives
+  here), env, envFrom, and volume mounts, and the pod spec's
+  volumes — ordered, reporting entry names only, never contents.
+  The args compare by position and are never quoted in an
+  observation.
 - The layer has no settings: everything it applies is pinned content
   or fixed identity, no grounded consumer need has appeared for a
   knob, and any key under `layers.monitoring` is a validation error.
@@ -5127,6 +5130,98 @@ Per-increment sections land below as the increments land.
   pin values, no committed CSV bytes, no examples, no `.github/`,
   and the `.mutations/` overlays plus the locally built
   `assets/route-shim/route-shim` binary stay uncommitted scratch.
+
+- **The monitoring process-shape review round** (the code review on
+  the watch-scope round, one P1 on the validator's closure and one
+  blocking simplicity finding on its redundant diagnostics, both
+  taken with the review's two non-blocking P3s) — the P1: the
+  exact-argument check read only the operator *container*'s Args,
+  while the pinned OLM v0.46.0 renders the CSV's declared pod spec
+  into the live Deployment verbatim (read from its
+  `deploymentForSpec`: the declared spec is carried whole, the only
+  mutations being labels, annotations, owner refs, the
+  Subscription-config initializers, and the one env addition), so a
+  CSV carrying a restartable init container — `restartPolicy:
+  Always`, a native sidecar since Kubernetes 1.33 and on the v1.36
+  nodes this repo serves, starting before the operator container
+  and running beside it for the pod's life without stalling the
+  rollout — or an explicit `command` would pass validation, be
+  rendered by OLM, roll out, and be vouched for by the live
+  comparison, which compares only what the accepted CSV declares:
+  operator code and a watch riding a container the argument
+  predicate never read. The validator (now
+  `operatorProcessShapeIsPinned`) requires the pinned bundle's
+  whole process shape: no init containers, the one operator
+  container, the image's own entrypoint, and the three pinned
+  arguments — the digest check unchanged — and the rollout check
+  compares Command too, one field (the declaration is pinned to
+  the entrypoint, so any live entry is an injection; semantic
+  equality, so an absent field and an empty list read the same),
+  never quoting the value. The blocking simplicity finding, the
+  same closure from the diagnostic side: the explicit
+  operand-override prefix table, its nested scan, and the deny-list
+  branch are gone — the exact-argument predicate already refuses
+  every one of those inputs, so one finding states the required
+  shape and carries the one explanation that is not sugar (the
+  operand-specific namespace flags take precedence over the allow
+  list for their operand's custom resources, so no namespace
+  argument may ride beside the scope), the override test case now
+  asserts the refusal like every other argument-shape case instead
+  of redundant dedicated wording, and enforcing the one container
+  directly dropped the per-container scope loop. Regressions:
+  three new catalog refusal cases (the reordered arguments — the
+  verify round's carried P3, the order-sensitivity claim now staged
+  instead of only probed through the public API; the restartable
+  init container with the pinned image, the review's own overlay
+  shape, so every image check passes and the refusal is the init
+  container alone; the explicit command), the live-drift sibling
+  in the rollout-proof table (an injected command on the converged
+  operator Deployment, refused through the install path), and the
+  argument-shape cases restated against the one finding they now
+  share. The round-trip test's premise check counts the lines it
+  strips instead of scanning every file twice (the review's second
+  P3). Verified (2026-12-02): hermetic suite fresh (`-count=1`)
+  38 packages ok, `go vet` clean plain and with the integration
+  tag, golangci-lint 0 issues, `-race` clean on the changed
+  packages (monitoring, monitoring/catalog, pin-monitoring-catalog),
+  `make check-pins` exit 0 with the unchanged report (22 entries,
+  8 current, 5 drifted, 0 unknown, 9 excluded — no new pins: the
+  process-shape check is repo-authored logic over the same pinned
+  inputs, and the committed CSV is untouched, not regenerated, so
+  pre-existing clusters stay reusable). Live on Docker Desktop
+  28.1.1, the daemon idle with 0 containers and 0 clusters checked
+  before and after: `TestCreateWithMonitoringLayer` PASS (197.2 s —
+  the rollout wait holding with the new Command comparison against
+  the real OLM-rendered Deployment, the file-credential monitor
+  refused with the operator's own skip line, the inline negative
+  cases with their restores, and the full verify PASS) and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (301.8 s) with
+  all eight layers on both clusters and the full verify asserting
+  every CheckResult Pass. Mutations, each proven to bite alone via
+  `go test -overlay` with the tree untouched: the catalog
+  whole-check overlay regenerated against the new function (failing
+  at all nine shape subtests — the six argument cases, the init
+  container, the command, and the second container — with the
+  committed-catalog assembly passing under it), three new per-arm
+  catalog overlays (the init check removed fails exactly the
+  restartable-init case; the container-count check removed exactly
+  the second-container case; the command check removed exactly the
+  explicit-command case), a new waits overlay with the rollout
+  Command comparison removed (failing exactly the injected-command
+  case, the converged-world install passing under it), and the
+  standing tool-insert-removed overlay re-run and still failing
+  the splice test and the round trip; the standing verify-scope and
+  monitoring-config-refusal overlays re-run and still biting at
+  their own subtests; the operand-override-removed overlay is
+  retired with the check it mutated. Scope held: the catalog
+  package's validator and its tests, the monitoring layer's rollout
+  check and its test files, the regeneration tool's round-trip
+  test, docs/maintenance.md's procedure, the §11 rollout-wait
+  record, and this record — no README, no pin values, no committed
+  CSV bytes, no examples (stackrox `env.openshift=false` intact),
+  no `.github/`, and the `.mutations/` overlays plus the locally
+  built `assets/route-shim/route-shim` binary stay uncommitted
+  scratch.
 
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 

@@ -244,7 +244,7 @@ func TestValidateRefusals(t *testing.T) {
 					containers[0].(map[string]any)["args"] = scoped
 				})
 			}),
-			want: "must not watch namespaces beyond it",
+			want: "want exactly the pinned bundle's three",
 		},
 		{
 			name: "an operator Deployment scoped to another namespace",
@@ -262,6 +262,20 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the pinned bundle's three",
 		},
 		{
+			// The exact-shape predicate is order-sensitive: the same
+			// three arguments reordered is as much a shape change as
+			// a missing or extra one.
+			name: "an operator Deployment with the arguments reordered",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					args := containers[0].(map[string]any)["args"].([]any)
+					args[0], args[1] = args[1], args[0]
+				})
+			}),
+			want: "want exactly the pinned bundle's three",
+		},
+		{
 			name: "an operator Deployment carrying the deny list",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
@@ -270,7 +284,7 @@ func TestValidateRefusals(t *testing.T) {
 					containers[0].(map[string]any)["args"] = append(args, "--deny-namespaces=default")
 				})
 			}),
-			want: "refuses to run with a deny list",
+			want: "want exactly the pinned bundle's three",
 		},
 		{
 			name: "an operator Deployment carrying the scope twice",
@@ -284,6 +298,11 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the pinned bundle's three",
 		},
 		{
+			// The refusal is the exact-shape predicate's — the same
+			// finding every argument beyond the pinned three gets —
+			// and the finding itself carries why: the override takes
+			// precedence over the allow list for its operand's
+			// custom resources.
 			name: "an operator Deployment carrying an operand-specific namespace override",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
@@ -292,7 +311,37 @@ func TestValidateRefusals(t *testing.T) {
 					containers[0].(map[string]any)["args"] = append(args, "--prometheus-instance-namespaces=default")
 				})
 			}),
-			want: "take precedence over the allow list",
+			want: "want exactly the pinned bundle's three",
+		},
+		{
+			// The restartable shape the review staged: an init
+			// container with restartPolicy Always runs beside the
+			// operator as a native sidecar, so the pinned image makes
+			// every image check pass and the refusal is the init
+			// container alone.
+			name: "a restartable init container beside the operator",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					pod := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+					operator := pod["containers"].([]any)[0].(map[string]any)
+					pod["initContainers"] = []any{map[string]any{
+						"name":          "a-sidecar",
+						"image":         operator["image"],
+						"restartPolicy": "Always",
+					}}
+				})
+			}),
+			want: "want none",
+		},
+		{
+			name: "an explicit command on the operator container",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["command"] = []any{"/operator"}
+				})
+			}),
+			want: "want the pinned image's own entrypoint",
 		},
 		{
 			name: "a second container beside the operator",
@@ -302,15 +351,15 @@ func TestValidateRefusals(t *testing.T) {
 					containers := pod["containers"].([]any)
 					operator := containers[0].(map[string]any)
 					// The pinned operator image again, so the pin-table
-					// binding passes and the refusal is the sidecar's
-					// argument shape alone.
+					// binding passes and the refusal is the second
+					// container alone.
 					pod["containers"] = append(containers, map[string]any{
 						"name":  "a-sidecar",
 						"image": operator["image"],
 					})
 				})
 			}),
-			want: "the a-sidecar container",
+			want: "want exactly the one operator container",
 		},
 	}
 	for _, tc := range cases {

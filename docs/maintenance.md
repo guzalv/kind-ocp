@@ -71,12 +71,14 @@ The pin table itself lives in the root README ("Defaults and pins").
   Deployment's watch to `catalog.WatchNamespace` — the watch-scope
   splice, one argument line inserted beside the reloader argument
   line, checked by the shared CSV validator, which requires the
-  operator container's exact three-argument shape and refuses
-  anything beyond it (an operand-specific namespace override, which
-  at the pin takes precedence over the allow list for its operand's
-  custom resources; a deny list, which the pinned binary refuses to
-  run beside an allow list; any other argument: revisit the splice
-  and the check then), re-resolves every floating
+  operator Deployment's exact process shape — no init containers (a
+  restartable one runs beside the operator as a native sidecar,
+  unseen by the argument checks), the one operator container, the
+  image's own entrypoint, and the three pinned arguments — and
+  refuses everything beyond it (an operand-specific namespace
+  override, which at the pin takes precedence over the allow list
+  for its operand's custom resources, among the arguments: revisit
+  the splice and the check then), re-resolves every floating
   tag and refuses one that moved under its pin, and verifies
   linux/amd64 and linux/arm64 for every image that runs on a cluster
   plus the exporter's builder before writing), commit the
