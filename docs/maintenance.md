@@ -74,8 +74,12 @@ The pin table itself lives in the root README ("Defaults and pins").
   operator Deployment's exact process shape — no init containers (a
   restartable one runs beside the operator as a native sidecar,
   unseen by the argument checks), the one operator container, the
-  image's own entrypoint, and the three pinned arguments — and
-  refuses everything beyond it (an operand-specific namespace
+  image's own entrypoint, and the three pinned arguments — and binds
+  each of the two image slots to its own named pin
+  (`OperatorImagePin` in the container, `ReloaderImagePin` behind
+  the reloader argument), so a floating reference, a foreign digest,
+  or a role swap between the pins is a refusal, and refuses
+  everything beyond the process shape (an operand-specific namespace
   override, which at the pin takes precedence over the allow list
   for its operand's custom resources, among the arguments: revisit
   the splice and the check then), re-resolves every floating

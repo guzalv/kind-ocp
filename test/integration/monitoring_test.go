@@ -232,8 +232,8 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading the operator Deployment: %v", err)
 	}
-	if image := deployment.Spec.Template.Spec.Containers[0].Image; image != monitoringpins.ImagePins[0].DigestRef() {
-		t.Fatalf("the operator Deployment's image is %q, want the pinned %q", image, monitoringpins.ImagePins[0].DigestRef())
+	if image := deployment.Spec.Template.Spec.Containers[0].Image; image != monitoringpins.OperatorImagePin.DigestRef() {
+		t.Fatalf("the operator Deployment's image is %q, want the pinned %q", image, monitoringpins.OperatorImagePin.DigestRef())
 	}
 	scoped := 0
 	for _, arg := range deployment.Spec.Template.Spec.Containers[0].Args {

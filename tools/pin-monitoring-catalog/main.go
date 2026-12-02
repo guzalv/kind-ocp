@@ -153,12 +153,13 @@ func run() error {
 	}
 
 	// The CSV validation the layer's assembly shares: version, the
-	// digest rule, the pin-table binding, and the watch scope.
+	// process shape, the two image slots' own pins, and the watch
+	// scope.
 	validated, err := catalog.ValidateManifests(scoped)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("validated the CSV %s (version %s): every image reference carries a digest the pin table records, and the operator's watch is scoped to %s\n", validated.Name, validated.Version, catalog.WatchNamespace)
+	fmt.Printf("validated the CSV %s (version %s): the two image slots carry their own named pins, and the operator's watch is scoped to %s\n", validated.Name, validated.Version, catalog.WatchNamespace)
 
 	// The effective workload references — what the rewritten CSV
 	// carries, not what the pin table says — verified the same way: a

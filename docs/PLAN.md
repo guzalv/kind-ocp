@@ -5223,6 +5223,108 @@ Per-increment sections land below as the increments land.
   built `assets/route-shim/route-shim` binary stay uncommitted
   scratch.
 
+- **The monitoring role-binding review round** (the code review on
+  the process-shape round, one P1 on the image checks' closure and
+  one blocking simplicity finding on the paths the supported shape
+  had already subsumed, both taken) — the P1: the reloader argument
+  was only prefix-checked and the image check read membership in an
+  unordered pin set, so the review passed the committed manifests
+  back through `ValidateManifests` with only the reloader changed to
+  the operator digest, then with both image roles swapped — both
+  validated, because both digests are in the rewrite table and the
+  prefix was present; assembly would accept a catalog that runs the
+  reloader as the operator or injects the operator binary into every
+  Prometheus pod as its config reloader, and the live rollout
+  comparison takes its expectation from the accepted CSV, so it is
+  not an independent role check. The fix is the slot's own pin, not
+  table membership: the two rewrite-table rows are now the named
+  definitions `OperatorImagePin` and `ReloaderImagePin` (`ImagePins`
+  is built from them, so the regeneration table and the checks read
+  one source), and the validator's new `pinnedDeploymentImages`
+  reads the two known image slots directly — the operator
+  container's image must be exactly the operator pin's digest, the
+  reloader argument's value exactly the reloader pin's — so a
+  floating reference, a foreign digest, or a role swap between the
+  slots is a refusal at assembly time. The blocking simplicity
+  finding, the same closure from the diagnostic side: the deployment
+  shape is validated first, the nonempty deployment list included
+  and the name checks folded in, and the generic membership scan is
+  gone with the digest-shape pattern and the init-container
+  traversal it served — the zero-container check is subsumed by the
+  one-container shape, and the slot reads index the one container
+  and the three arguments the shape pinned (the call order is the
+  contract, stated in both doc comments and guarded by the
+  no-containers case, which fails loudly if a refactor ever reads
+  the slots first). Regressions: four new catalog refusal cases
+  (the review's two probes — the reloader argument carrying the
+  operator image, and both image roles swapped, whose want is the
+  clause both slot findings carry so either arm alone refuses the
+  swap and the case fails only when both slot checks are gone; the
+  operator container running the reloader image; a CSV with no
+  install deployments, the vacuous pass the nonempty check closes),
+  the floating reloader case restaged to drift only its value
+  (three arguments kept, so it reaches the slot check instead of
+  the argument shape), the floating-image and foreign-image cases
+  restated against the slot finding, the no-containers case moved
+  beside the second-container case at the table's end (the count
+  arm's two sides together, the call-order guard last), and the
+  committed-images test strengthened from table membership to
+  exactly the two named pins in their slots. The tool's validation
+  print names the slot binding, and the integration test's
+  independent read of the live operator Deployment's image names
+  `OperatorImagePin` instead of `ImagePins[0]`. Verified
+  (2026-12-02): hermetic suite fresh (`-count=1`) 38 packages ok,
+  `go vet` clean plain and with the integration tag, golangci-lint
+  0 issues, `-race` clean on the changed packages (monitoring,
+  monitoring/catalog, pin-monitoring-catalog), `make check-pins`
+  exit 0 with the unchanged report (22 entries, 8 current, 5
+  drifted, 0 unknown, 9 excluded — no new pins: the named pins are
+  the same two rows the table already carried, and the committed
+  CSV is untouched, not regenerated, so pre-existing clusters stay
+  reusable). Live on Docker Desktop 28.1.1, the daemon idle with 0
+  containers and 0 clusters checked before and after:
+  `TestCreateWithMonitoringLayer` PASS (167.3 s — the converged
+  install validating through the new slot checks with the rollout
+  wait holding against the real OLM-rendered Deployment, the inline
+  negative cases with their restores, and the full verify PASS) and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (307.4 s) with
+  all eight layers on both clusters and the full verify asserting
+  every CheckResult Pass. Mutations, each proven to bite alone via
+  `go test -overlay` with the tree untouched: the shape whole-check
+  overlay regenerated and renamed (`shape-check-removed`, was
+  `watch-scope-removed`) failing all ten shape subtests cleanly and
+  aborting at the eleventh — the no-containers case, whose container
+  read the removed check guards, the abort itself proof the check
+  is load-bearing for the reads that follow it; the init, count,
+  and command per-arm overlays regenerated (the count arm failing
+  the second-container case and aborting at the no-containers case
+  the same way); two new per-arm slot overlays (the operator-slot
+  check removed fails exactly the three cases whose only refusing
+  arm is the operator slot; the reloader-slot check removed exactly
+  its two) and the image-slots whole-function overlay (failing all
+  six image cases and the committed-images test); the
+  tool-insert-removed overlay regenerated against the tool's new
+  print, still failing the splice test and the round trip; and the
+  standing rollout-command-removed, monitoring-config-refusal, and
+  verify-scope overlays re-run and still biting at their own
+  subtests — with both mutation runners now carrying per-overlay
+  targets and default patterns, closing the verify round's carried
+  note: the top-level run.sh had been targeting monitoring.go for
+  the waits overlay and defaulting verify-scope to a pattern that
+  never reaches its subtests (a silent no-op that reads as a pass),
+  and the monitoring-catalog overlays gained a runner of their own
+  that runs the whole package, so a stopped-biting overlay shows a
+  bare ok with zero FAIL lines. The verify-selector overlay's
+  staleness stays open as before — verify.go is untouched this
+  round. Scope held: the pins package's named definitions, the
+  catalog package's validator and its tests, the regeneration
+  tool's validation print, the integration test's image read,
+  docs/maintenance.md's procedure, and this record — no README, no
+  pin values, no committed CSV bytes, no examples (stackrox
+  `env.openshift=false` intact), no `.github/`, no pushes, no tags,
+  and the `.mutations/` overlays plus the locally built
+  `assets/route-shim/route-shim` binary stay uncommitted scratch.
+
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 
 - Six new check-pins inventory entries, every pin value read from

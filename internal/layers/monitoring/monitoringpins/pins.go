@@ -96,6 +96,29 @@ func (p ImagePin) DigestRef() string {
 	return rest + "@" + p.Digest
 }
 
+// OperatorImagePin is the operator Deployment's own image: the
+// binary the CSV's one container runs. Named, not only a row of the
+// rewrite table, because the slot carries exactly this pin — the
+// catalog validator requires the committed CSV's operator container
+// to run this digest, so a role swap (the reloader's digest in the
+// operator slot) is a refusal at assembly time, not a silently wrong
+// binary.
+var OperatorImagePin = ImagePin{
+	Floating: "quay.io/prometheus-operator/prometheus-operator:v0.70.0",
+	Digest:   "sha256:5ce078d4cd5d0b39bbb2d323a7902eb05680276e25a041115db9128f61b451c8",
+}
+
+// ReloaderImagePin is the config-reloader image, carried inside the
+// operator Deployment's args (--prometheus-config-reloader): the
+// image injected into every Prometheus pod the operator creates.
+// Named for the same reason as OperatorImagePin — the argument's
+// value carries exactly this pin, and the validator refuses any
+// other digest behind it.
+var ReloaderImagePin = ImagePin{
+	Floating: "quay.io/prometheus-operator/prometheus-config-reloader:v0.70.0",
+	Digest:   "sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43",
+}
+
 // ImagePins is the rewrite table: the CSV's floating image references,
 // closed to immutable digests in the committed manifests before
 // anything is applied — the CO proof's compare-and-rewrite pattern.
@@ -103,17 +126,4 @@ func (p ImagePin) DigestRef() string {
 // linux/amd64 and linux/arm64 before the rewritten manifests are
 // written, and verified again to be what the floating tag resolves to
 // today (same-tag drift is a refusal, not a silent rewrite).
-var ImagePins = []ImagePin{
-	{
-		// The operator Deployment's own image.
-		Floating: "quay.io/prometheus-operator/prometheus-operator:v0.70.0",
-		Digest:   "sha256:5ce078d4cd5d0b39bbb2d323a7902eb05680276e25a041115db9128f61b451c8",
-	},
-	{
-		// The config-reloader image, carried inside the operator
-		// Deployment's args (--prometheus-config-reloader): the image
-		// injected into every Prometheus pod the operator creates.
-		Floating: "quay.io/prometheus-operator/prometheus-config-reloader:v0.70.0",
-		Digest:   "sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43",
-	},
-}
+var ImagePins = []ImagePin{OperatorImagePin, ReloaderImagePin}

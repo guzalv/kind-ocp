@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -58,20 +59,13 @@ func TestAssembleCommittedCatalog(t *testing.T) {
 	}
 }
 
-// Every image the validated CSV carries is exactly a rewrite table
-// digest — the binding between the committed content and the pins.
+// The validated CSV's images are exactly the two named pins, each in
+// its own slot — the operator image in the container, the reloader
+// behind its argument.
 func TestCommittedImagesAreThePinnedDigests(t *testing.T) {
-	pinned := map[string]bool{}
-	for _, pin := range monitoringpins.ImagePins {
-		pinned[pin.DigestRef()] = true
-	}
-	if len(assembledOnce.CSV.Images) == 0 {
-		t.Fatal("the validated CSV carries no images")
-	}
-	for _, image := range assembledOnce.CSV.Images {
-		if !pinned[image] {
-			t.Errorf("the committed CSV carries %q, which the rewrite table does not record", image)
-		}
+	want := []string{monitoringpins.OperatorImagePin.DigestRef(), monitoringpins.ReloaderImagePin.DigestRef()}
+	if !slices.Equal(assembledOnce.CSV.Images, want) {
+		t.Errorf("the committed CSV carries the images %q, want exactly the two named pins %q", assembledOnce.CSV.Images, want)
 	}
 }
 
@@ -176,17 +170,21 @@ func TestValidateRefusals(t *testing.T) {
 					containers[0].(map[string]any)["image"] = "quay.io/prometheus-operator/prometheus-operator:v0.70.0"
 				})
 			}),
-			want: "not an exact digest-pinned image reference",
+			want: "want exactly the pinned operator image",
 		},
 		{
+			// The reloader value floating in place: the argument shape
+			// passes (the prefix is present, three arguments), so the
+			// refusal is the slot's own pin.
 			name: "a floating reloader argument",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
 					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
-					containers[0].(map[string]any)["args"] = []any{"--kubelet-service=kube-system/kubelet", "--prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader:v0.70.0"}
+					args := containers[0].(map[string]any)["args"].([]any)
+					args[1] = ReloaderArgPrefix + "quay.io/prometheus-operator/prometheus-config-reloader:v0.70.0"
 				})
 			}),
-			want: "not an exact digest-pinned image reference",
+			want: "want exactly the pinned config-reloader",
 		},
 		{
 			name: "a version the pin table does not record",
@@ -205,7 +203,49 @@ func TestValidateRefusals(t *testing.T) {
 					containers[0].(map[string]any)["image"] = "quay.io/example/unreviewed@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 				})
 			}),
-			want: "the pin table's rewrite entries do not record",
+			want: "want exactly the pinned operator image",
+		},
+		{
+			// The review's probe: the reloader argument carrying the
+			// operator digest. Both digests are in the rewrite table,
+			// so a membership check passes it — the slot's own pin is
+			// the check.
+			name: "the reloader argument carrying the operator image",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					args := containers[0].(map[string]any)["args"].([]any)
+					args[1] = ReloaderArgPrefix + monitoringpins.OperatorImagePin.DigestRef()
+				})
+			}),
+			want: "want exactly the pinned config-reloader",
+		},
+		{
+			name: "the operator container running the reloader image",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["image"] = monitoringpins.ReloaderImagePin.DigestRef()
+				})
+			}),
+			want: "want exactly the pinned operator image",
+		},
+		{
+			// The review's second probe: both image roles swapped. The
+			// want is the clause both slot findings carry, not one
+			// slot's name: either arm alone refuses the swap, so the
+			// case fails only when both slot checks are gone, and each
+			// single-slot drift is staged alone above.
+			name: "both image roles swapped",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["image"] = monitoringpins.ReloaderImagePin.DigestRef()
+					args := containers[0].(map[string]any)["args"].([]any)
+					args[1] = ReloaderArgPrefix + monitoringpins.OperatorImagePin.DigestRef()
+				})
+			}),
+			want: "not any digest the rewrite table records",
 		},
 		{
 			name: "no ClusterServiceVersion",
@@ -219,14 +259,13 @@ func TestValidateRefusals(t *testing.T) {
 			want: "carries no ClusterServiceVersion",
 		},
 		{
-			name: "a deployment with no containers",
+			name: "a CSV with no install deployments",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
-					pod := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
-					pod["containers"] = []any{}
+					delete(csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any), "deployments")
 				})
 			}),
-			want: "with no containers",
+			want: "no install deployments",
 		},
 		{
 			name: "an operator Deployment without the watch scope",
@@ -350,13 +389,27 @@ func TestValidateRefusals(t *testing.T) {
 					pod := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 					containers := pod["containers"].([]any)
 					operator := containers[0].(map[string]any)
-					// The pinned operator image again, so the pin-table
+					// The pinned operator image again, so the image-slot
 					// binding passes and the refusal is the second
 					// container alone.
 					pod["containers"] = append(containers, map[string]any{
 						"name":  "a-sidecar",
 						"image": operator["image"],
 					})
+				})
+			}),
+			want: "want exactly the one operator container",
+		},
+		{
+			// The count check's other side, staged last: the slot
+			// reads index the one container the shape check pins, so
+			// this case also guards the call order — a refactor that
+			// reads the slots before the shape fails here, loudly.
+			name: "a deployment with no containers",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					pod := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+					pod["containers"] = []any{}
 				})
 			}),
 			want: "want exactly the one operator container",
