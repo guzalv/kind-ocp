@@ -4688,6 +4688,84 @@ Per-increment sections land below as the increments land.
   record — no README, no pins, no examples, no `.github/`, and the
   locally built `assets/route-shim/route-shim` binary stays
   uncommitted scratch.
+- **The Verify routing round** (the review round on the liveness
+  round) — the review reproduced the remaining false PASS live on a
+  converged cluster: with only the catalog Service's `targetPort`
+  changed from 50051 to 51551, the EndpointSlice advertised 51551
+  for the Ready catalog pod and `layer:monitoring` still reported
+  PASS. The liveness round's wiring check read the front port
+  (`spec.ports[].port`) and the selector, but never where the port
+  forwards — the link that routes the connection to the port the
+  pod listens on — so a Service whose spec matched at the front
+  while forwarding elsewhere certified a delivery whose address
+  reached a port nothing listens on. The verify gate's same-family
+  findings folded in: a `targetPort` naming a string resolves
+  against a container port of that name (a name the pod does not
+  carry routes nowhere), and a Service retyped `ExternalName` keeps
+  the port and selector in its spec while the name it answers
+  diverts the address's DNS elsewhere. The fix replaces the
+  port-only predicate with `serviceRoutesPort`: one predicate over
+  the Service's routing fields — the ClusterIP type (so
+  ExternalName cannot satisfy it), the expected port over TCP, and
+  the numeric targetPort the render pins to the same number —
+  comparing only routing fields, not the whole defaulted Service
+  (clusterIP and sessionAffinity are apiserver noise here). The
+  check's claim is scoped honestly in its doc comment: it is the
+  expected wiring behind the address, not an end-to-end probe — it
+  proves the Service routes to the port the server listens on, the
+  same claim the selector check makes about the pod. The converged
+  world's fixture gained the routing fields the apiserver serves
+  (the defaulted ClusterIP type and TCP protocol, the numeric
+  targetPort), and four refusal cases join the table, each staged
+  over the converged world and refused through the public path:
+  the catalog port forwarded elsewhere (the review's live repro,
+  51551), a targetPort naming a port the pod does not carry, a
+  Service retyped ExternalName, and a port retyped UDP — beside the
+  no-port case, restaged to drift only its port number. The
+  review's P2 is taken with the gate's process note: the
+  integration test's verify step asserted only the returned error,
+  but a layer's verdict lands in the CheckResults with a nil
+  error, so the step now reads them through
+  `requireAllPassAndLayerChecks` (every check PASS, every profile
+  layer's check ran) — and the same result read drives a committed
+  live negative case in `TestCreateWithMonitoringLayer`: the test
+  retargets the catalog Service's `targetPort` on the converged
+  cluster, requires `layer:monitoring` to FAIL through its
+  CheckResult naming the numeric targetPort while every other
+  check passes, restores the wiring, and requires the full verify
+  to PASS again — the review's live case (baseline PASS,
+  broken-wiring FAIL) re-run as a regression, not a throwaway.
+  Mutations, each proven to bite alone via `go test -overlay` (the
+  tree untouched), each failing at exactly its own subtests: the
+  ten monitoring verify overlays regenerated against the new file
+  plus the new `verify-routing` (the routing finding removed, the
+  read and selector check kept), which fails at exactly the five
+  routing subtests while `TestVerifyPassesTheConvergedWorld` still
+  passes under it; `verify-service` now fails at seven subtests
+  (the Service block owns the routing and selector findings
+  beside the gone case); the unchanged `monitoring-config-refusal`
+  overlay re-run and still biting. Verified live (2026-12-02,
+  Docker Desktop 28.1.1, the daemon idle — 0 containers, checked
+  before and after each run): the hermetic suite fresh
+  (`-count=1`) passes, 38 packages, `go vet` clean plain and with
+  the integration tag, golangci-lint reports 0 issues, the
+  monitoring packages pass under `-race`, and `make check-pins`
+  exits 0 with the unchanged report (22 entries, 8 current, 5
+  drifted, 0 unknown, 9 excluded — no new pins this round).
+  `TestCreateWithMonitoringLayer` PASS (165.9 s) — the baseline
+  verify PASS through the CheckResults, the broken-wiring FAIL
+  naming the numeric targetPort with every other check passing,
+  and the restored PASS — and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (321.4 s) with
+  all eight layers on both clusters and the full verify asserting
+  every CheckResult Pass, including `layer:monitoring` through the
+  new predicate against the real served Service, no leftover
+  clusters or containers after. Scope held: the monitoring layer's
+  Verify predicate and its two test files, the integration test's
+  verify step, the `.mutations/` overlays (uncommitted scratch),
+  and this record — no README, no pins, no examples, no
+  `.github/`, and the locally built `assets/route-shim/route-shim`
+  binary stays uncommitted scratch.
 
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 

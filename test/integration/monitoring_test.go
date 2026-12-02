@@ -14,12 +14,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/kube"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/guzalv/kind-ocp/kindocp"
 )
 
 // monitoringProfileLayers is everything the monitoring layer builds
@@ -40,7 +42,8 @@ var (
 // TestCreateWithMonitoringLayer exercises the monitoring layer end to
 // end on a real Docker daemon: create with the three-layer profile
 // (the proof exporter image built and loaded at create, the operator
-// and Prometheus pulled from the pinned digests), verify passes, and
+// and Prometheus pulled from the pinned digests), verify passes —
+// read from the CheckResults, where a layer's verdict lands — and
 // the layer's claims hold independently of the layer's own proof —
 // the CSV Succeeded with the operator Deployment running the pinned
 // digest, the ten monitoring.coreos.com CRDs Established (the
@@ -88,10 +91,68 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	cs := kubeClient.Clientset
 
 	// 2. Verify passes: the layer's own postconditions and live
-	// proof.
-	if _, err := client.Verify(ctx, []string{cluster}); err != nil {
+	// proof. A layer's verdict lands in the CheckResults, not the
+	// returned error, so the assertion reads the results: every
+	// check PASS and every profile layer's check ran.
+	results, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
+	requireAllPassAndLayerChecks(t, results, monitoringProfileLayers, "after create")
+
+	// 2b. The wiring regression the routing round pinned, live on
+	// the converged cluster: the catalog Service's targetPort
+	// pointed elsewhere — the front port still matches, the selector
+	// still selects, the EndpointSlice even converges to the wrong
+	// port, but the address's connections reach a port nothing
+	// listens on — must FAIL layer:monitoring through its
+	// CheckResult (the call itself returns no error), and restoring
+	// the wiring must PASS it again. The namespace and name are the
+	// monitoring layer's unexported catalog constants.
+	const catalogSvcNamespace = "olm"
+	const catalogSvcName = "prometheus-catalog"
+	catalogSvc, err := cs.CoreV1().Services(catalogSvcNamespace).Get(ctx, catalogSvcName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the catalog Service: %v", err)
+	}
+	if len(catalogSvc.Spec.Ports) != 1 {
+		t.Fatalf("the catalog Service carries %d ports, want the render's one", len(catalogSvc.Spec.Ports))
+	}
+	catalogPort, portName := catalogSvc.Spec.Ports[0].Port, catalogSvc.Spec.Ports[0].Name
+	retarget := fmt.Sprintf(`{"spec":{"ports":[{"name":%q,"port":%d,"targetPort":%d}]}}`, portName, catalogPort, catalogPort+1000)
+	if _, err := cs.CoreV1().Services(catalogSvcNamespace).Patch(ctx, catalogSvcName, types.StrategicMergePatchType, []byte(retarget), metav1.PatchOptions{}); err != nil {
+		t.Fatalf("retargeting the catalog Service's targetPort: %v", err)
+	}
+	brokenResults, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify over the broken wiring: %v", err)
+	}
+	var monitoringCheck *kindocp.CheckResult
+	for i := range brokenResults {
+		r := &brokenResults[i]
+		if r.Check == "layer:"+monitoring.Name {
+			monitoringCheck = r
+			continue
+		}
+		if r.Status != kindocp.StatusPass && !singleClusterSkipOK(*r) {
+			t.Errorf("check %s/%s = %s (%s) over the broken wiring, want only layer:%s to FAIL", r.Cluster, r.Check, r.Status, r.Detail, monitoring.Name)
+		}
+	}
+	if monitoringCheck == nil || monitoringCheck.Status != kindocp.StatusFail {
+		t.Fatalf("verify over the broken wiring = %+v, want a FAIL for layer:%s", brokenResults, monitoring.Name)
+	}
+	if !strings.Contains(monitoringCheck.Detail, "numeric targetPort") {
+		t.Errorf("layer:%s FAIL detail = %q, want it to name the numeric targetPort the render pins", monitoring.Name, monitoringCheck.Detail)
+	}
+	restore := fmt.Sprintf(`{"spec":{"ports":[{"name":%q,"port":%d,"targetPort":%d}]}}`, portName, catalogPort, catalogPort)
+	if _, err := cs.CoreV1().Services(catalogSvcNamespace).Patch(ctx, catalogSvcName, types.StrategicMergePatchType, []byte(restore), metav1.PatchOptions{}); err != nil {
+		t.Fatalf("restoring the catalog Service's targetPort: %v", err)
+	}
+	restoredResults, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify after restoring the wiring: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, restoredResults, monitoringProfileLayers, "after restoring the wiring")
 
 	// 3. The CSV Succeeded, and the operator Deployment runs exactly
 	// the pinned operator digest — not a tag the apiserver could

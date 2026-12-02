@@ -370,17 +370,21 @@ func fakeCatalogSource() map[string]any {
 	}
 }
 
-// fakeCatalogService builds the catalog Service's fixed GET body: the
-// render's selector and the catalog port — the wiring that routes the
-// address's connections to the serving pod.
+// fakeCatalogService builds the catalog Service's fixed GET body:
+// the render's routing fields as the apiserver serves them — the
+// defaulted ClusterIP type and TCP protocol, the catalog port, and
+// the numeric targetPort the render pins to the same number — plus
+// the selector that routes the address's connections to the serving
+// pod.
 func fakeCatalogService() map[string]any {
 	return map[string]any{
 		"kind":       "Service",
 		"apiVersion": "v1",
 		"metadata":   map[string]any{"name": catalogServerName, "namespace": catalogNamespace},
 		"spec": map[string]any{
+			"type":     "ClusterIP",
 			"selector": map[string]any{"app": catalogServerName},
-			"ports":    []any{map[string]any{"name": "grpc", "port": catalogPort}},
+			"ports":    []any{map[string]any{"name": "grpc", "protocol": "TCP", "port": catalogPort, "targetPort": catalogPort}},
 		},
 	}
 }

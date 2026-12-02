@@ -673,8 +673,9 @@ func TestVerifyPassesTheConvergedWorld(t *testing.T) {
 // matching ConfigMap because it is about to stage one; Verify stages
 // nothing, so the pod itself — live (not terminating, Ready), its
 // named pinned container, and the ConfigMap binding — the Service the
-// CatalogSource's address resolves to (present, carrying the catalog
-// port, selecting the server pod), and the CatalogSource (present,
+// CatalogSource's address resolves to (present, routing the catalog
+// port to the numeric targetPort the render pins, selecting the
+// server pod), and the CatalogSource (present,
 // addressing the layer's server, no retained image) are its
 // requirements, and the retained Subscription config the pre-apply
 // gate refuses is a Verify finding too: a PASS must not report a
@@ -782,10 +783,59 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			name: "a catalog Service without the catalog port",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				service := fakeCatalogService()
-				service["spec"].(map[string]any)["ports"] = []any{map[string]any{"name": "grpc", "port": catalogPort + 1}}
+				service["spec"].(map[string]any)["ports"] = []any{map[string]any{"name": "grpc", "protocol": "TCP", "port": catalogPort + 1, "targetPort": catalogPort + 1}}
 				api.respond(corePath(catalogNamespace, "services", catalogServerName), service)
 			},
-			want: fmt.Sprintf("carries no port %d", catalogPort),
+			want: "routing TCP port",
+		},
+		{
+			// The review round's live repro: the front port still
+			// matches and the EndpointSlice converges to the wrong
+			// port, but the address's connections reach a port
+			// nothing listens on.
+			name: "a catalog Service forwarding the catalog port elsewhere",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				service := fakeCatalogService()
+				service["spec"].(map[string]any)["ports"] = []any{map[string]any{"name": "grpc", "protocol": "TCP", "port": catalogPort, "targetPort": catalogPort + 1000}}
+				api.respond(corePath(catalogNamespace, "services", catalogServerName), service)
+			},
+			want: "numeric targetPort",
+		},
+		{
+			// A named targetPort resolves against a container port of
+			// that name; the render pins the numeric form, and a name
+			// the pod does not carry routes nowhere.
+			name: "a catalog Service whose targetPort names a port the pod does not carry",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				service := fakeCatalogService()
+				service["spec"].(map[string]any)["ports"] = []any{map[string]any{"name": "grpc", "protocol": "TCP", "port": catalogPort, "targetPort": "a-port-the-pod-does-not-carry"}}
+				api.respond(corePath(catalogNamespace, "services", catalogServerName), service)
+			},
+			want: "numeric targetPort",
+		},
+		{
+			// An ExternalName Service keeps the port and selector in
+			// its spec while the name it answers diverts the
+			// address's DNS elsewhere.
+			name: "a catalog Service retyped ExternalName",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				service := fakeCatalogService()
+				service["spec"].(map[string]any)["type"] = "ExternalName"
+				service["spec"].(map[string]any)["externalName"] = "elsewhere.example.com"
+				api.respond(corePath(catalogNamespace, "services", catalogServerName), service)
+			},
+			want: `is type "ExternalName"`,
+		},
+		{
+			// The catalog speaks gRPC over TCP; a port retyped UDP
+			// carries none of it.
+			name: "a catalog Service speaking UDP on the catalog port",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				service := fakeCatalogService()
+				service["spec"].(map[string]any)["ports"] = []any{map[string]any{"name": "grpc", "protocol": "UDP", "port": catalogPort, "targetPort": catalogPort}}
+				api.respond(corePath(catalogNamespace, "services", catalogServerName), service)
+			},
+			want: "routing TCP port",
 		},
 		{
 			name: "a catalog Service that does not select the server pod",

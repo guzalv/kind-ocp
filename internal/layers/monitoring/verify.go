@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
@@ -87,9 +88,11 @@ func exporterContainerImage(deployment *appsv1.Deployment) string {
 // pod spec's immutability, a foreign pod failing the apply, while a
 // read-only check must read them), the ConfigMap present, immutable,
 // and carrying exactly the assembled bytes, the Service the
-// CatalogSource's address resolves to (present, carrying the catalog
-// port, and selecting the server pod — the wiring that routes the
-// address's connections to the server), and the CatalogSource itself
+// CatalogSource's address resolves to (present, routing the catalog
+// port to the numeric targetPort the render pins under the
+// ClusterIP type, and selecting the server pod — the expected
+// wiring behind the address, not an end-to-end probe of it), and
+// the CatalogSource itself
 // present and addressing the layer's server. The identity, ConfigMap,
 // gone-ConfigMap, and retained-image findings are the shared leaves
 // the pre-apply gate refuses; read failures are problems naming the
@@ -133,8 +136,8 @@ func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled
 	case svcErr != nil:
 		problems = append(problems, fmt.Sprintf("reading the catalog Service %s/%s: %v", catalogNamespace, catalogServerName, svcErr))
 	default:
-		if !serviceCarriesPort(service, catalogPort) {
-			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s carries no port %d — the address the CatalogSource resolves against would connect to nothing", catalogNamespace, catalogServerName, catalogPort))
+		if !serviceRoutesPort(service, catalogPort) {
+			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s is type %q with ports %+v, want the render's ClusterIP Service routing TCP port %d to the numeric targetPort %d — an ExternalName Service answers a DNS name instead of the server pod while its spec keeps the port and selector, and a targetPort pointing elsewhere or naming a container port the pod does not carry routes the address's connections to a port nothing listens on", catalogNamespace, catalogServerName, service.Spec.Type, service.Spec.Ports, catalogPort, catalogPort))
 		}
 		if !serviceSelectsPod(service, pod) {
 			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s selects %v, which does not match the catalog server pod's labels — the address's connections have no pod to route to", catalogNamespace, catalogServerName, service.Spec.Selector))
@@ -160,11 +163,29 @@ func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled
 	return problems
 }
 
-// serviceCarriesPort reports whether the Service exposes the port the
-// catalog address names.
-func serviceCarriesPort(service *corev1.Service, port int32) bool {
+// serviceRoutesPort reports whether the Service's routing fields
+// carry the shape the layer renders: the ClusterIP type, the
+// expected port over TCP, and the numeric targetPort the render
+// pins to the same number — the pod listens there. The type and
+// protocol sit in the same predicate because ExternalName keeps
+// the port and selector in its spec while the name it answers
+// diverts the address's DNS elsewhere, and a port that is not TCP
+// carries no gRPC: routing fields that match certify nothing about
+// where the connections go. A targetPort naming a string resolves
+// against a container port of that name, and the render pins the
+// numeric form — a name the pod does not carry routes nowhere.
+// This is the expected wiring behind the address, not an
+// end-to-end probe: it proves the Service routes to the port the
+// server listens on, the same claim serviceSelectsPod makes about
+// the pod.
+func serviceRoutesPort(service *corev1.Service, port int32) bool {
+	if service.Spec.Type != corev1.ServiceTypeClusterIP {
+		return false
+	}
 	for i := range service.Spec.Ports {
-		if service.Spec.Ports[i].Port == port {
+		p := service.Spec.Ports[i]
+		if p.Port == port && p.Protocol == corev1.ProtocolTCP &&
+			p.TargetPort.Type == intstr.Int && p.TargetPort.IntVal == port {
 			return true
 		}
 	}
