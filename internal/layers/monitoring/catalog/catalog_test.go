@@ -259,7 +259,7 @@ func TestValidateRefusals(t *testing.T) {
 					}
 				})
 			}),
-			want: "the operator's watch must scope to exactly",
+			want: "want exactly the pinned bundle's three",
 		},
 		{
 			name: "an operator Deployment carrying the deny list",
@@ -281,7 +281,36 @@ func TestValidateRefusals(t *testing.T) {
 					containers[0].(map[string]any)["args"] = append(args, WatchScopeArg)
 				})
 			}),
-			want: "want exactly one",
+			want: "want exactly the pinned bundle's three",
+		},
+		{
+			name: "an operator Deployment carrying an operand-specific namespace override",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					args := containers[0].(map[string]any)["args"].([]any)
+					containers[0].(map[string]any)["args"] = append(args, "--prometheus-instance-namespaces=default")
+				})
+			}),
+			want: "take precedence over the allow list",
+		},
+		{
+			name: "a second container beside the operator",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					pod := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+					containers := pod["containers"].([]any)
+					operator := containers[0].(map[string]any)
+					// The pinned operator image again, so the pin-table
+					// binding passes and the refusal is the sidecar's
+					// argument shape alone.
+					pod["containers"] = append(containers, map[string]any{
+						"name":  "a-sidecar",
+						"image": operator["image"],
+					})
+				})
+			}),
+			want: "the a-sidecar container",
 		},
 	}
 	for _, tc := range cases {

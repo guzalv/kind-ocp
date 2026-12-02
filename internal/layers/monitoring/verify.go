@@ -189,7 +189,7 @@ func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled
 			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s is type %q with ports %+v, want the render's ClusterIP Service routing TCP port %d to the numeric targetPort %d — the wiring that routes the address's connections to the port the server listens on", catalogNamespace, catalogServerName, service.Spec.Type, service.Spec.Ports, catalogPort, catalogPort))
 		}
 		if !serviceSelectsPod(service, pod) {
-			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s selects %v, which does not match the catalog server pod's labels — the address's connections have no pod to route to", catalogNamespace, catalogServerName, service.Spec.Selector))
+			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s selects %v, which does not match the catalog server pod's labels", catalogNamespace, catalogServerName, service.Spec.Selector))
 		}
 	}
 	source, srcErr := client.Dynamic.Resource(catalogSourceGVR).Namespace(catalogNamespace).Get(ctx, catalogSourceName, metav1.GetOptions{})

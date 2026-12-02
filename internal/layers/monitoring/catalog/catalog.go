@@ -66,11 +66,8 @@ const (
 // objects, so the consumer's own inputs are inside the boundary.
 const WatchNamespace = "openshift-monitoring"
 
-// The operator Deployment arguments the watch scope is carried
-// through. The allow list and the deny list are mutually exclusive in
-// the pinned binary (it exits rather than run with both), so a
-// committed CSV carrying the deny form is a refusal, not a drift to
-// forgive.
+// watchNamespacesArgPrefix is the operator's namespace allow-list
+// argument, the form the watch scope is carried through.
 const watchNamespacesArgPrefix = "--namespaces="
 
 // WatchScopeArg is the exact argument the committed CSV's operator
@@ -79,15 +76,40 @@ const watchNamespacesArgPrefix = "--namespaces="
 // different scopes.
 const WatchScopeArg = watchNamespacesArgPrefix + WatchNamespace
 
+// kubeletServiceArg is the first of the three arguments the committed
+// CSV's operator container carries: the kubelet-endpoints
+// controller's Service target, which the operator instantiates
+// independent of the namespace arguments (it keeps writing its
+// kube-system Service either way).
+const kubeletServiceArg = "--kubelet-service=kube-system/kubelet"
+
+// operandNamespaceOverridePrefixes are the operator's operand-specific
+// namespace flags at the pin (v0.70.0 cmd/operator/main.go): each
+// takes precedence over --namespaces for its operand's custom
+// resources, so a container carrying one beside the allow list
+// reconciles that operand wherever the override points — the operator
+// runs normally, watching past the namespace the allow list scopes it
+// to. None of them belongs in this CSV.
+var operandNamespaceOverridePrefixes = []string{
+	"--prometheus-instance-namespaces=",
+	"--alertmanager-instance-namespaces=",
+	"--alertmanager-config-namespaces=",
+	"--thanos-ruler-instance-namespaces=",
+}
+
 // digestRefPattern matches an exact digest-pinned image reference, the
 // only shape a validated CSV may carry.
 var digestRefPattern = regexp.MustCompile(`^[^,@=\s]+@sha256:[0-9a-f]{64}$`)
 
-// reloaderArgPrefix is the operator Deployment argument that carries
+// ReloaderArgPrefix is the operator Deployment argument that carries
 // the config-reloader image — the one image-carrying argument of this
 // CSV (read from the committed CSV; OLM renders args verbatim, so the
-// image every Prometheus pod's reloader sidecar runs is this value).
-const reloaderArgPrefix = "--prometheus-config-reloader="
+// image every Prometheus pod's reloader sidecar runs is this value),
+// and the second of the three arguments the validator requires.
+// Exported so the regeneration tool anchors its watch-scope splice on
+// the same argument the validator requires — the anchor and the
+// required shape cannot drift apart.
+const ReloaderArgPrefix = "--prometheus-config-reloader="
 
 // csv is the parsed shape of the bundle's ClusterServiceVersion — the
 // fields the validator and the assembly read. The install deployments
@@ -156,10 +178,12 @@ type Validated struct {
 // floating reference anywhere the validator reads (deployment and
 // init-container images, the image-carrying argument) fails here — or
 // one whose image references disagree with the rewrite table's
-// digests, or one whose operator Deployment containers do not scope
-// the operator's watch to WatchNamespace. The layer's assembly and
-// the regeneration tool call the same function, so the committed
-// catalog, the tool's output, and the pin table cannot drift apart.
+// digests, or one whose operator Deployment containers do not carry
+// exactly the pinned bundle's three arguments — the shape that
+// scopes the operator's watch to WatchNamespace. The layer's
+// assembly and the regeneration tool call the same function, so the
+// committed catalog, the tool's output, and the pin table cannot
+// drift apart.
 func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	var csvName string
 	for name, content := range manifests {
@@ -228,36 +252,43 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	}, nil
 }
 
-// watchScopeIsScoped refuses a CSV whose operator Deployment containers
-// do not scope the operator's watch to exactly WatchNamespace. Every
-// container of every declared deployment runs operator code with the
-// CSV's cluster-wide RBAC, so every one of them must carry the scoping
-// argument: exactly one --namespaces argument, naming WatchNamespace,
-// and no --deny-namespaces argument (the pinned binary refuses to run
-// with both, and a deny list would not scope anything the allow list
-// does not name). The regeneration tool inserts the argument
-// (tools/pin-monitoring-catalog's watch-scope transform); this check is
-// what makes the transform checked — a regenerated bundle committed
-// without the transform, or a hand edit removing the argument, fails
+// watchScopeIsScoped refuses a CSV whose operator Deployment
+// containers do not carry exactly the arguments that scope the
+// operator's watch to WatchNamespace. The pinned bundle's operator
+// container is a known three-argument shape — the kubelet-endpoints
+// Service target, the config-reloader image argument, and the watch
+// scope — so the check is the whole argument list, not only the
+// scope argument's presence: an operand-specific namespace override
+// (which at the pin takes precedence over the allow list for its
+// operand's custom resources, so the operator would run normally
+// while watching wherever the override points), a deny list (which
+// the pinned binary refuses to run beside an allow list), or any
+// other argument a regeneration preserved or a hand edit added is a
+// refusal, because the operator's watch is no longer the known
+// scoping. The regeneration tool inserts the scope argument
+// (tools/pin-monitoring-catalog's checked splice); this check is
+// what makes the splice checked — a regenerated bundle committed
+// without the splice, or a hand edit touching any argument, fails
 // here at assembly time, before anything reaches a cluster.
 func watchScopeIsScoped(parsed csv) error {
 	const denyNamespacesArgPrefix = "--deny-namespaces="
 	for _, d := range parsed.Spec.Install.Spec.Deployments {
 		for _, c := range d.Spec.Template.Spec.Containers {
-			scoped := 0
 			for _, arg := range c.Args {
-				switch {
-				case strings.HasPrefix(arg, denyNamespacesArgPrefix):
-					return fmt.Errorf("the %s container of the CSV's deployment %s carries %q — the pinned operator refuses to run with a deny list beside an allow list, and a deny list would not scope the watch this layer requires (%s)", c.Name, d.Name, denyNamespacesArgPrefix+"…", WatchScopeArg)
-				case strings.HasPrefix(arg, watchNamespacesArgPrefix):
-					if arg != WatchScopeArg {
-						return fmt.Errorf("the %s container of the CSV's deployment %s carries %q, want %q — the operator's watch must scope to exactly %s, the namespace the layer's proof objects and the charts' monitoring objects live in", c.Name, d.Name, arg, WatchScopeArg, WatchNamespace)
+				for _, prefix := range operandNamespaceOverridePrefixes {
+					if strings.HasPrefix(arg, prefix) {
+						return fmt.Errorf("the %s container of the CSV's deployment %s carries %q — the pinned operator's operand-specific namespace flags take precedence over the allow list for their operand's custom resources, so the operator would reconcile that operand wherever the override points, beyond %s; the flag must not ride beside %s", c.Name, d.Name, arg, WatchNamespace, WatchScopeArg)
 					}
-					scoped++
+				}
+				if strings.HasPrefix(arg, denyNamespacesArgPrefix) {
+					return fmt.Errorf("the %s container of the CSV's deployment %s carries %q — the pinned operator refuses to run with a deny list beside an allow list, and a deny list would not scope the watch this layer requires (%s)", c.Name, d.Name, denyNamespacesArgPrefix+"…", WatchScopeArg)
 				}
 			}
-			if scoped != 1 {
-				return fmt.Errorf("the %s container of the CSV's deployment %s carries %d %q arguments, want exactly one %q scoping the operator's watch to %s — a container running operator code with the CSV's cluster-wide RBAC must not watch namespaces beyond it (make pin-monitoring-catalog regenerates the committed manifests with the watch-scope transform)", c.Name, d.Name, scoped, watchNamespacesArgPrefix+"…", WatchScopeArg, WatchNamespace)
+			if len(c.Args) != 3 ||
+				c.Args[0] != kubeletServiceArg ||
+				!strings.HasPrefix(c.Args[1], ReloaderArgPrefix) ||
+				c.Args[2] != WatchScopeArg {
+				return fmt.Errorf("the %s container of the CSV's deployment %s carries the arguments %q, want exactly the pinned bundle's three — %q, the %s image argument, and %q scoping the operator's watch to %s — a container running operator code with the CSV's cluster-wide RBAC must not watch namespaces beyond it, and any argument beyond the pinned shape is an upstream change to revisit, not to forgive (make pin-monitoring-catalog regenerates the committed manifests with the watch-scope splice)", c.Name, d.Name, c.Args, kubeletServiceArg, ReloaderArgPrefix, WatchScopeArg, WatchNamespace)
 			}
 		}
 	}
@@ -296,12 +327,12 @@ func deploymentImages(parsed csv) ([]string, error) {
 		}
 		for _, c := range pod.Containers {
 			for _, arg := range c.Args {
-				value, found := strings.CutPrefix(arg, reloaderArgPrefix)
+				value, found := strings.CutPrefix(arg, ReloaderArgPrefix)
 				if !found {
 					continue
 				}
 				if !digestRefPattern.MatchString(value) {
-					return nil, fmt.Errorf("the %s container's %s argument carries %q, not an exact digest-pinned image reference — the config-reloader every Prometheus pod runs comes from this argument", c.Name, reloaderArgPrefix, value)
+					return nil, fmt.Errorf("the %s container's %s argument carries %q, not an exact digest-pinned image reference — the config-reloader every Prometheus pod runs comes from this argument", c.Name, ReloaderArgPrefix, value)
 				}
 				images = append(images, value)
 			}

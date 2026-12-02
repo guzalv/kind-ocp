@@ -129,10 +129,13 @@ func TestVerifyTagDigestRefusesAMovedTag(t *testing.T) {
 	}
 }
 
-// TestScopeOperatorWatch pins the watch-scope transform: the argument
-// is inserted as one new line beside the container's last argument,
-// everything else survives byte-for-byte, and the shapes the splice
-// must not guess at are refusals.
+// TestScopeOperatorWatch pins the watch-scope splice: the argument is
+// inserted as one new line beside the reloader argument line, at its
+// own indentation, everything else surviving byte-for-byte — and the
+// shapes the splice must not guess at (no anchor, the anchor twice)
+// are refusals. The structural questions — which manifest is the CSV,
+// the argument shape around the anchor — are the shared validator's,
+// pinned in internal/layers/monitoring/catalog.
 func TestScopeOperatorWatch(t *testing.T) {
 	base := `apiVersion: operators.coreos.com/v1alpha1
 kind: ClusterServiceVersion
@@ -153,6 +156,9 @@ spec:
                       - --kubelet-service=kube-system/kubelet
                       - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43
 `
+	reloaderLine := "                      - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43\n"
+	scopeLine := "                      - --namespaces=" + catalog.WatchNamespace + "\n"
+
 	got, err := scopeOperatorWatch(map[string][]byte{
 		"prometheusoperator.clusterserviceversion.yaml": []byte(base),
 		"other.yaml": []byte("unchanged"),
@@ -160,62 +166,82 @@ spec:
 	if err != nil {
 		t.Fatalf("scopeOperatorWatch: %v", err)
 	}
-	out := string(got["prometheusoperator.clusterserviceversion.yaml"])
-	wantLine := "                      - --namespaces=" + catalog.WatchNamespace
-	if !strings.Contains(out, wantLine+"\n") {
-		t.Fatalf("the transformed CSV does not carry the scope line %q:\n%s", wantLine, out)
-	}
-	// The scope line sits right after the last argument, at its own
-	// indentation, and everything else survives byte-for-byte.
-	want := strings.Replace(base,
-		"                      - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43\n",
-		"                      - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43\n"+wantLine+"\n", 1)
-	if out != want {
+	// The scope line sits right after the reloader argument line, at
+	// its own indentation, and everything else survives
+	// byte-for-byte.
+	want := strings.Replace(base, reloaderLine, reloaderLine+scopeLine, 1)
+	if out := string(got["prometheusoperator.clusterserviceversion.yaml"]); out != want {
 		t.Fatalf("the transformed CSV is not the bundle's bytes plus the one scope line:\n%s", out)
 	}
 	// The other manifests pass through untouched.
 	if !bytes.Equal(got["other.yaml"], []byte("unchanged")) {
-		t.Fatal("the transform touched a manifest that is not the CSV")
+		t.Fatal("the splice touched a manifest that carries no reloader argument line")
 	}
 
-	// A bundle whose CSV already carries a namespace argument is a
-	// shape change to revisit, not a value to overwrite.
-	for name, arg := range map[string]string{
-		"an allow list":    "--namespaces=somewhere-else",
-		"a deny list":      "--deny-namespaces=default",
-		"a second element": "--namespaces=" + catalog.WatchNamespace,
-	} {
-		carrier := strings.Replace(base, "                    args:\n", "                    args:\n                      - "+arg+"\n", 1)
-		if _, err := scopeOperatorWatch(map[string][]byte{"prometheusoperator.clusterserviceversion.yaml": []byte(carrier)}); err == nil {
-			t.Errorf("scopeOperatorWatch accepted a CSV already carrying %s", name)
-		}
-	}
-
-	// A container with no arguments leaves the transform no anchor.
-	argless := strings.Replace(base, "                    args:\n                      - --kubelet-service=kube-system/kubelet\n                      - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43\n", "", 1)
-	if _, err := scopeOperatorWatch(map[string][]byte{"prometheusoperator.clusterserviceversion.yaml": []byte(argless)}); err == nil {
-		t.Error("scopeOperatorWatch accepted a container with no arguments")
-	}
-
-	// A deployment with more than the one operator container is a
-	// shape the transform must not guess at.
-	sidecar := strings.Replace(base, "                    args:\n                      - --kubelet-service=kube-system/kubelet\n", "                    args:\n                      - --kubelet-service=kube-system/kubelet\n                  - name: a-sidecar\n                    image: quay.io/example/sidecar@sha256:1111111111111111111111111111111111111111111111111111111111111111\n", 1)
-	if _, err := scopeOperatorWatch(map[string][]byte{"prometheusoperator.clusterserviceversion.yaml": []byte(sidecar)}); err == nil {
-		t.Error("scopeOperatorWatch accepted a deployment with two containers")
-	}
-
-	// No CSV in the set is a refusal, not a no-op.
+	// No reloader argument line leaves the splice no anchor.
 	if _, err := scopeOperatorWatch(map[string][]byte{"a.yaml": []byte("kind: ConfigMap\n")}); err == nil {
-		t.Error("scopeOperatorWatch accepted a manifest set with no CSV")
+		t.Error("scopeOperatorWatch accepted a manifest set with no reloader argument line")
+	}
+
+	// The anchor appearing twice — here one file, the shape of an
+	// upstream bundle that carries the argument in two places — is a
+	// shape the splice must not guess at.
+	doubled := strings.Replace(base, "                    args:\n", "                    args:\n"+reloaderLine, 1)
+	if _, err := scopeOperatorWatch(map[string][]byte{"prometheusoperator.clusterserviceversion.yaml": []byte(doubled)}); err == nil {
+		t.Error("scopeOperatorWatch accepted a manifest set carrying the reloader argument line twice")
 	}
 }
 
-// TestThePinsPackageAndTheCommittedManifestsAgree is the tool-side
-// coherence test, resolved from the package directory: the committed
-// manifests the Makefile target regenerated validate against the pins
-// package — the offline half of what `make pin-monitoring-catalog`
-// re-proves against the registries.
-func TestThePinsPackageAndTheCommittedManifestsAgree(t *testing.T) {
+// TestScopeOperatorWatchReproducesTheCommittedCSV is the round trip a
+// bundle bump relies on: the committed manifests with the scope line
+// removed, spliced, are the committed manifests again,
+// byte-for-byte — regeneration inserts exactly the one line the
+// committed content carries, at exactly the place it sits.
+func TestScopeOperatorWatchReproducesTheCommittedCSV(t *testing.T) {
+	committed := committedManifestsForTool(t)
+	stripped := map[string][]byte{}
+	scopeLine := []byte("- " + catalog.WatchScopeArg)
+	for name, content := range committed {
+		lines := bytes.Split(content, []byte("\n"))
+		kept := lines[:0]
+		for _, line := range lines {
+			if bytes.Equal(bytes.TrimSpace(line), scopeLine) {
+				continue
+			}
+			kept = append(kept, line)
+		}
+		stripped[name] = bytes.Join(kept, []byte("\n"))
+	}
+	// The committed set carries the scope line exactly once; a set
+	// that does not makes this test's premise a lie.
+	occurrences := 0
+	for _, content := range committed {
+		for _, line := range bytes.Split(content, []byte("\n")) {
+			if bytes.Equal(bytes.TrimSpace(line), scopeLine) {
+				occurrences++
+			}
+		}
+	}
+	if occurrences != 1 {
+		t.Fatalf("the committed manifests carry the scope line %d times, want exactly one", occurrences)
+	}
+
+	regenerated, err := scopeOperatorWatch(stripped)
+	if err != nil {
+		t.Fatalf("scopeOperatorWatch over the committed set minus the scope line: %v", err)
+	}
+	for name, want := range committed {
+		if !bytes.Equal(regenerated[name], want) {
+			t.Errorf("regenerating %s did not reproduce the committed bytes:\n%s", name, regenerated[name])
+		}
+	}
+}
+
+// committedManifestsForTool reads the committed catalog manifests
+// from the package directory — the files the Makefile target
+// regenerates.
+func committedManifestsForTool(t *testing.T) map[string][]byte {
+	t.Helper()
 	entries, err := os.ReadDir(filepath.Join("..", "..", outputDir))
 	if err != nil {
 		t.Fatalf("reading the committed manifests: %v (was make pin-monitoring-catalog run?)", err)
@@ -231,10 +257,19 @@ func TestThePinsPackageAndTheCommittedManifestsAgree(t *testing.T) {
 		}
 		manifests[entry.Name()] = body
 	}
+	return manifests
+}
+
+// TestThePinsPackageAndTheCommittedManifestsAgree is the tool-side
+// coherence test, resolved from the package directory: the committed
+// manifests the Makefile target regenerated validate against the pins
+// package — the offline half of what `make pin-monitoring-catalog`
+// re-proves against the registries.
+func TestThePinsPackageAndTheCommittedManifestsAgree(t *testing.T) {
 	// The shared validator: version, digest rule, and pin-table
 	// binding, exactly as the layer's assembly reads them at create
 	// time.
-	if _, err := catalog.ValidateManifests(manifests); err != nil {
+	if _, err := catalog.ValidateManifests(committedManifestsForTool(t)); err != nil {
 		t.Fatalf("the committed manifests do not validate against the pins: %v", err)
 	}
 }

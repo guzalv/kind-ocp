@@ -5013,6 +5013,120 @@ Per-increment sections land below as the increments land.
   no examples, no `.github/`, and the `.mutations/` overlays plus
   the locally built `assets/route-shim/route-shim` binary stay
   uncommitted scratch.
+- **The monitoring watch-scope review round** (the code review on the
+  security round, one blocking finding on the validator's closure
+  and one on the regeneration tool's shape, both taken with the
+  review's two non-blocking findings and the verify round's carried
+  P3s) — the P1: the shared CSV validator required the
+  `--namespaces` argument but accepted anything else beside it, and
+  the pinned operator's operand-specific namespace flags
+  (`--prometheus-instance-namespaces`,
+  `--alertmanager-instance-namespaces`,
+  `--alertmanager-config-namespaces`,
+  `--thanos-ruler-instance-namespaces`, v0.70.0
+  cmd/operator/main.go) each take precedence over the allow list for
+  their operand's custom resources — so a CSV carrying one would run
+  the operator normally while it reconciled Prometheuses wherever
+  the override pointed, and the live rollout check would accept it,
+  because it compares the live Deployment against the accepted CSV.
+  The checked catalog now fails closed on the whole argument shape:
+  the operator container must carry exactly the pinned bundle's
+  three arguments (the kubelet-endpoints Service target, the
+  config-reloader image argument — its digest still bound to the pin
+  table by the image check — and the watch scope), the
+  operand-specific overrides are refused in their own words (the
+  precedence hazard is silent at run time, so the refusal names it),
+  and the deny list keeps its named refusal; anything beyond the
+  three, missing, doubled, or reordered, is a refusal. The blocking
+  simplicity finding on the tool, the same closure from the other
+  side: one argument line in one known CSV does not need a second
+  CSV model, a YAML discovery pass, and a multi-deployment splice
+  algorithm — the splice is now the checked byte-level edit the
+  review independently reproduced the committed bytes with: find the
+  reloader argument line (the prefix the validator itself requires,
+  `catalog.ReloaderArgPrefix`, exported so the anchor and the
+  required shape cannot drift apart), require exactly one across
+  the manifest set, insert the scope line beside it at its own
+  indentation. The structural questions the old transform screened
+  itself (a second container, a pre-existing namespace argument, an
+  argumentless container) are the shared validator's — which run()
+  calls on the splice's output before anything is written, and
+  which the exact-shape check now refuses with the container's name
+  in the finding. Regressions: two new catalog refusal cases (the
+  operand-specific override; a second container beside the
+  operator, the coverage the tool's own test used to carry), the
+  four scope cases restated against the exact-shape messages, the
+  tool's splice test rewritten to the anchor's own refusals (no
+  reloader line; the line twice in one file — the duplicate-anchor
+  case the verify round asked to stage), and a round-trip proof
+  over the committed manifests themselves: the committed set minus
+  the scope line, spliced, is the committed set byte-for-byte —
+  regeneration reproduces exactly the committed content, the
+  property a bundle bump relies on, now pinned hermetically against
+  the committed bytes instead of only re-proven live at each bump.
+  The review's P2, taken: the integration test's file-credential
+  case asserted only a one-shot up-sample count, which a newly
+  accepted target that has not emitted its first sample would also
+  satisfy — the rejection is now the operator's own, read from its
+  log (one line naming the skip, the monitor's namespace/name, and
+  the fs-access finding, the exact shape the pinned
+  resource_selector.go logs at warn level on every selection pass),
+  through a bounded poll after the rule-group witness that proves a
+  selection pass has run; the up-sample count stays as the end
+  state the rejection leaves. The review's P3, taken: the
+  unscoped-instance test cases that labeled a nil namespace
+  selector "cluster-wide" are renamed to the truth (the nil
+  selector selects only the instance's own namespace — the pinned
+  selection code says so — and equals the render's set only
+  because the instance lives in the namespace the render names, so
+  it is refused as drift, not as a broadening; the empty selector
+  is and stays the cluster-wide one), and the verify round's two
+  carried wording P3s are folded in (the catalog-Service selector
+  finding carries the facts alone, the non-match with the catalog
+  pod's labels; requireOnlyMonitoringLayerFails's comment claims
+  only what the assertion reads — a missing layer:monitoring
+  result, not a silently skipped sibling check). Verified
+  (2026-12-02): hermetic suite fresh (`-count=1`) 38 packages ok,
+  `go vet` clean plain and with the integration tag, golangci-lint
+  0 issues, `-race` clean on the changed packages (monitoring,
+  monitoring/catalog, pin-monitoring-catalog), `make check-pins`
+  exit 0 with the unchanged report (22 entries, 8 current, 5
+  drifted, 0 unknown, 9 excluded — no new pins: the argument-shape
+  check and the splice are repo-authored content over the same
+  pinned inputs, and the committed CSV itself is untouched, not
+  regenerated). Live on Docker Desktop 28.1.1, the daemon idle
+  with 0 containers and 0 clusters checked before and after:
+  `TestCreateWithMonitoringLayer` PASS (153.6 s — the baseline PASS
+  through the CheckResults, the targetPort and selector regressions
+  with their restores, the denial and input-surface drifts with their
+  restores, the out-of-scope operand ignored, the file-credential
+  monitor refused with the operator's own skip line witnessed
+  before the one-sample end state, and the full verify PASS after
+  the cleanup) and `TestCreateDefaultCountFullProfileAndVerify`
+  PASS (318.3 s) with all eight layers on both clusters and the
+  full verify asserting every CheckResult Pass through the scope
+  checks. Mutations, each proven to bite alone via `go test
+  -overlay` with the tree untouched: the catalog watch-scope
+  overlay regenerated against the new check (failing at all six
+  scope subtests, the two new cases included, with the converged
+  world and the seam test passing under it), a new catalog overlay
+  with only the operand-override loop removed (the override case
+  fails at its message, the exact-shape refusal still firing —
+  proving the case pins the named hazard, not just any refusal),
+  and the tool overlay with the insertion removed, regenerated
+  against the new splice (failing the splice test and the round
+  trip); the standing verify-scope, verify-selector, and
+  monitoring-config-refusal overlays re-run and still biting at
+  their own subtests under the renamed cases and the trimmed
+  message. Scope held: the catalog
+  package's validator and its tests, the regeneration tool's splice
+  and its tests, the monitoring layer's selector finding message,
+  the unscoped-instance test names and comment, the integration
+  test's file-credential case and result-read comment,
+  docs/maintenance.md's procedure, and this record — no README, no
+  pin values, no committed CSV bytes, no examples, no `.github/`,
+  and the `.mutations/` overlays plus the locally built
+  `assets/route-shim/route-shim` binary stay uncommitted scratch.
 
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 

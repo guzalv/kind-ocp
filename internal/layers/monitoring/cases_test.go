@@ -685,9 +685,15 @@ func TestVerifyPassesTheConvergedWorld(t *testing.T) {
 
 // The instance's input scope, refused through the Verify path: the
 // fs-access denial missing or false reopens the file-backed scrape
-// credentials, and a namespace selector broadened to every namespace
-// widens the input surface past the namespace the operator's watch
-// was scoped to.
+// credentials, and a namespace selector drifted from the render
+// changes the input surface — the empty selector selects every
+// namespace, past the one the operator's watch was scoped to, while
+// the nil selector selects only the instance's own namespace (the
+// pinned selection code: "If 'ServiceMonitorNamespaceSelector' is
+// nil only check own namespace"), a set that equals the render's
+// only because the instance lives in the namespace the render names
+// — so it is refused as drift from the rendered shape, not forgiven
+// for landing on the same set by accident.
 func TestVerifyRefusesAnUnscopedInstance(t *testing.T) {
 	specScope := func(field string, value any) func(map[string]any) {
 		return func(prom map[string]any) {
@@ -712,19 +718,19 @@ func TestVerifyRefusesAnUnscopedInstance(t *testing.T) {
 			want:  "arbitraryFSAccessThroughSMs.deny is false",
 		},
 		{
-			name: "the ServiceMonitor input surface cluster-wide",
+			name: "the ServiceMonitor input surface at the nil selector",
 			stage: func(prom map[string]any) {
 				delete(prom["spec"].(map[string]any), "serviceMonitorNamespaceSelector")
 			},
 			want: "serviceMonitorNamespaceSelector is <nil>",
 		},
 		{
-			name:  "the ServiceMonitor input surface cluster-wide at the empty selector",
+			name:  "the ServiceMonitor input surface at the empty selector",
 			stage: specScope("serviceMonitorNamespaceSelector", map[string]any{}),
 			want:  "an empty selector selects every namespace",
 		},
 		{
-			name: "the rule input surface cluster-wide",
+			name: "the rule input surface at the nil selector",
 			stage: func(prom map[string]any) {
 				delete(prom["spec"].(map[string]any), "ruleNamespaceSelector")
 			},

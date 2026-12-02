@@ -406,10 +406,22 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	// inputs created after both.
 	assertRuleGroupLoaded(t, ctx, cs, "rhacs.telemeter", 2*time.Minute)
 
-	// 6b. The file-credential ServiceMonitor was refused at selection:
-	// the exporter's up query still returns exactly one sample — the
-	// layer's own monitor's target. A selected ServiceMonitor pointing
-	// the instance at the exporter would scrape it a second time.
+	// 6b. The file-credential ServiceMonitor was refused at selection,
+	// and the refusal is the operator's own, read from its log: the
+	// pinned selection rejects the whole ServiceMonitor and logs
+	// "skipping servicemonitor" with the rejection's error at warn
+	// level on every pass (resource_selector.go at the pin), so a
+	// line naming this monitor and the fs-access finding is the
+	// explicit rejection — stronger than a sample count, which a
+	// newly accepted target that has not emitted its first up sample
+	// yet would also satisfy. The rule group loaded above is the
+	// witness that a selection pass has run over objects created
+	// after this monitor, so the skip is already logged.
+	assertOperatorRejectedFileCredentials(t, ctx, cs, fsTokenMonitor.GetName())
+	// The end state the rejection leaves behind: the exporter's up
+	// query still returns exactly one sample — the layer's own
+	// monitor's target. A selected ServiceMonitor pointing the
+	// instance at the exporter would scrape it a second time.
 	if samples := upSampleCount(t, ctx, cs); samples != 1 {
 		t.Fatalf("the exporter's up query returned %d samples, want exactly 1 — the file-credential ServiceMonitor must not be scraped (arbitraryFSAccessThroughSMs.deny)", samples)
 	}
@@ -498,11 +510,44 @@ func upSampleCount(t *testing.T, ctx context.Context, cs kubernetes.Interface) i
 	return len(answer.Data.Result)
 }
 
+// assertOperatorRejectedFileCredentials requires the operator's own
+// log to record the selection's rejection of the file-credential
+// ServiceMonitor: one line naming the skip, the monitor's
+// namespace/name key, and the fs-access finding — the shape the
+// pinned operator's ResourceSelector logs on every selection pass
+// (v0.70.0 resource_selector.go). The read is a bounded poll, so an
+// operator pod that restarted mid-test (whose fresh log re-records
+// the skip on its next pass) cannot fail the test vacuously.
+func assertOperatorRejectedFileCredentials(t *testing.T, ctx context.Context, cs kubernetes.Interface, monitor string) {
+	t.Helper()
+	pods, err := cs.CoreV1().Pods("openshift-monitoring").List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=prometheus-operator"})
+	if err != nil || len(pods.Items) == 0 {
+		t.Fatalf("listing the operator pod: %v (items %d)", err, len(pods.Items))
+	}
+	operatorPod := pods.Items[0].Name
+	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the operator to reject the file-credential ServiceMonitor", "the operator did not log the rejection", func(ctx context.Context) (bool, string) {
+		logs, err := podLogs(ctx, cs, "openshift-monitoring", operatorPod)
+		if err != nil {
+			return false, err.Error()
+		}
+		for _, line := range strings.Split(logs, "\n") {
+			if strings.Contains(line, "skipping servicemonitor") &&
+				strings.Contains(line, "openshift-monitoring/"+monitor) &&
+				strings.Contains(line, "bearer token file") {
+				return true, ""
+			}
+		}
+		return false, "no selection skip logged for " + monitor + " yet"
+	}); err != nil {
+		t.Fatalf("the file-credential ServiceMonitor was not rejected at selection: %v", err)
+	}
+}
+
 // requireOnlyMonitoringLayerFails reads a verify's CheckResults over
 // a cluster the test broke for the monitoring layer alone:
 // layer:monitoring FAILs with its detail naming wantSubstring, and
 // every other check passes — the same result read the passing steps
-// take, so a silently skipped check fails the test too.
+// take, so a missing layer:monitoring result fails the test too.
 func requireOnlyMonitoringLayerFails(t *testing.T, results []kindocp.CheckResult, wantSubstring, when string) {
 	t.Helper()
 	var monitoringCheck *kindocp.CheckResult

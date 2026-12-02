@@ -69,11 +69,14 @@ The pin table itself lives in the root README ("Defaults and pins").
   `make pin-monitoring-catalog` (it hash-verifies the bundle against
   its pin, rewrites through the table, scopes the operator
   Deployment's watch to `catalog.WatchNamespace` — the watch-scope
-  transform, one inserted argument line, checked by the shared CSV
-  validator, which refuses a bundle whose shape the transform cannot
-  splice (more than one container per deployment, a pre-existing
-  namespace argument, or no argument line to anchor on: revisit the
-  transform then), re-resolves every floating
+  splice, one argument line inserted beside the reloader argument
+  line, checked by the shared CSV validator, which requires the
+  operator container's exact three-argument shape and refuses
+  anything beyond it (an operand-specific namespace override, which
+  at the pin takes precedence over the allow list for its operand's
+  custom resources; a deny list, which the pinned binary refuses to
+  run beside an allow list; any other argument: revisit the splice
+  and the check then), re-resolves every floating
   tag and refuses one that moved under its pin, and verifies
   linux/amd64 and linux/arm64 for every image that runs on a cluster
   plus the exporter's builder before writing), commit the
