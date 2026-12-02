@@ -491,6 +491,7 @@ spec:
                   - args:
                       - --kubelet-service=kube-system/kubelet
                       - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43
+                      - --namespaces=openshift-monitoring
                     image: quay.io/prometheus-operator/prometheus-operator@sha256:5ce078d4cd5d0b39bbb2d323a7902eb05680276e25a041115db9128f61b451c8
                     name: prometheus-operator
                     ports:

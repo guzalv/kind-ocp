@@ -273,10 +273,15 @@ func catalogAddress() string {
 // (the global catalog namespace OLM resolves Subscriptions against),
 // and the OperatorGroup and Subscription in the proof namespace. The
 // OperatorGroup scopes the install to its own namespace — the
-// cluster-monitoring-like shape — while the CSV's clusterPermissions
-// stay cluster-scoped (OLM binds them with a ClusterRoleBinding), so
-// the operator can watch ServiceMonitors everywhere, which the
-// charts' namespaceSelector shape needs.
+// cluster-monitoring-like shape — but that is not a reconciliation
+// boundary: OLM binds the CSV's clusterPermissions with a
+// ClusterRoleBinding regardless of the group's scope, so the boundary
+// is the CSV's own --namespaces argument (validated with the
+// committed content), which scopes every informer the operator builds
+// to the proof namespace. The charts' namespaceSelector shape needs
+// nothing beyond it: that selector names the target namespaces the
+// Prometheus pods discover through their own API access, not
+// namespaces the operator watches.
 func installObjects() []*unstructured.Unstructured {
 	return []*unstructured.Unstructured{
 		catalogSource(),
@@ -535,13 +540,47 @@ func prometheusRule() *unstructured.Unstructured {
 	}}
 }
 
+// namespaceNameLabelKey is the immutable label every namespace carries
+// since Kubernetes 1.21, whose value is the namespace's own name: the
+// one label a LabelSelector can name a single namespace by.
+const namespaceNameLabelKey = "kubernetes.io/metadata.name"
+
+// namespaceNameSelector is the label selector that names exactly one
+// namespace — the shape real OpenShift's own instances use to scope
+// their inputs (cluster-monitoring matches its tenant label; the
+// layer, which labels no namespaces, matches the name label instead).
+func namespaceNameSelector(namespace string) map[string]any {
+	return map[string]any{
+		"matchLabels": map[string]any{namespaceNameLabelKey: namespace},
+	}
+}
+
 // prometheusInstance is the layer's one Prometheus: kind-scale
 // resources, one replica, the digest-pinned image (the operator's own
-// default version at this bundle pin), and empty selectors — select
-// every ServiceMonitor and PrometheusRule in every namespace, the
-// one-instance-serves-the-cluster shape. cluster-monitoring's
-// openshift.io/cluster-monitoring selector policy is deliberately not
-// reimplemented; the fidelity limits are recorded in PLAN §11.
+// default version at this bundle pin), and an input surface scoped to
+// the proof namespace — the namespace the charts' OpenShift mode lands
+// its ServiceMonitors and PrometheusRules in, so the consumer's own
+// objects stay inside the scope while everything else stays outside
+// it. The label selectors stay empty (every object in the scoped
+// namespace); the namespace selectors name openshift-monitoring alone,
+// so a ServiceMonitor or PrometheusRule written to any other namespace
+// is not an input to this instance — whoever can write one inside the
+// scope is the trusted writer, and the operator's watch (the CSV's
+// --namespaces argument, validated with the committed content) never
+// reaches beyond the same namespace either. The spec also denies
+// arbitrary filesystem access through ServiceMonitors: the operator
+// refuses a selected ServiceMonitor whose endpoints carry file-backed
+// scrape credentials (a bearerTokenFile, a TLS config naming files),
+// the channel through which a delegated ServiceMonitor writer could
+// otherwise point the instance's scrapes at files the Prometheus pod
+// can read — its mounted ServiceAccount token among them. What the
+// denial does not cover is recorded in PLAN §11: RBAC governs what
+// the Prometheus pods can discover through the Kubernetes API, not
+// what credentials a scrape configuration may name or what HTTP
+// destinations it may reach.
+// cluster-monitoring's openshift.io/cluster-monitoring selector policy
+// is deliberately not reimplemented; the fidelity limits are recorded
+// in PLAN §11.
 func prometheusInstance() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1",
@@ -555,9 +594,10 @@ func prometheusInstance() *unstructured.Unstructured {
 			"image":                           monitoringpins.PrometheusImage,
 			"serviceAccountName":              prometheusServiceAccountName,
 			"serviceMonitorSelector":          map[string]any{},
-			"serviceMonitorNamespaceSelector": map[string]any{},
+			"serviceMonitorNamespaceSelector": namespaceNameSelector(proofNamespace),
 			"ruleSelector":                    map[string]any{},
-			"ruleNamespaceSelector":           map[string]any{},
+			"ruleNamespaceSelector":           namespaceNameSelector(proofNamespace),
+			"arbitraryFSAccessThroughSMs":     map[string]any{"deny": true},
 			"retentionSize":                   "1GB",
 			"resources": map[string]any{
 				"requests": map[string]any{"cpu": "100m", "memory": "256Mi"},

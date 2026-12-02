@@ -3319,21 +3319,47 @@ Standing decisions, made up front:
   proxy — no extra client pod, no port-forward.
 - **Monitoring fidelity, recorded honestly** — the monitoring stack
   is not cluster-monitoring. One Prometheus instance serves the
-  cluster, selected against every ServiceMonitor in every namespace
-  (cluster-monitoring's `openshift.io/cluster-monitoring` selector
-  policy is not reimplemented — there is no tenant selector policy
-  at all: whoever can create a ServiceMonitor or PrometheusRule in
-  any namespace has that object selected by, and its rules loaded
-  into, this one instance, so a multi-tenant consumer must treat
-  monitoring.coreos.com creation cluster-wide as this instance's
-  input surface — the pods' scrape reach is still bounded by their
-  own RBAC, the chart-shaped Role in the one workload namespace, so
-  a ServiceMonitor pointing elsewhere is selected but its endpoints
-  cannot be read), the proof endpoint scrapes plain
-  HTTP (the charts' ServiceMonitor endpoints carry service-ca TLS
-  with certificate files mounted inside the platform Prometheus pod —
-  machinery that exists only in cluster-monitoring, so the TLS shape
-  is the recorded gap, not a half-imitation), and there is no
+  cluster, taking its ServiceMonitor and PrometheusRule inputs from
+  `openshift-monitoring` alone (namespace selectors on the
+  well-known `kubernetes.io/metadata.name` label —
+  cluster-monitoring's `openshift.io/cluster-monitoring` tenant
+  label is not reimplemented), and the operator's watch is scoped to
+  the same namespace through the committed CSV's `--namespaces`
+  argument, so the instance's input surface is exactly the trusted
+  namespace: whoever can create a ServiceMonitor or PrometheusRule
+  in `openshift-monitoring` controls what this instance scrapes and
+  which rules it evaluates, and a multi-tenant consumer must treat
+  monitoring.coreos.com creation there as it treats any other write
+  grant in that namespace. What that scoping does not bound is
+  recorded plainly: RBAC governs what the Prometheus pods can
+  discover through the Kubernetes API, never what credentials a
+  scrape configuration may use or what HTTP destinations it may
+  reach — a writer inside the scope can point the instance's
+  scrapes at anything the Prometheus pod can connect to. The
+  instance denies file-backed scrape credentials
+  (`arbitraryFSAccessThroughSMs.deny`: the operator refuses a
+  selected ServiceMonitor whose endpoints carry a `bearerTokenFile`
+  or a TLS config naming files — the channel to the files the
+  Prometheus pod reads, its mounted ServiceAccount token among
+  them), while secret-backed credentials and every other endpoint
+  field stay the writer's to choose. The operator keeps its
+  cluster-wide RBAC (the CSV's clusterPermissions, which OLM binds
+  with a ClusterRoleBinding regardless of the OperatorGroup's
+  scope) and its kubelet controller still writes its kube-system
+  Service: the watch scope bounds what the operator reconciles, not
+  what its identity may do, so `openshift-monitoring` itself must
+  be a trusted namespace on any consumer cluster. The denial is
+  the layer's one divergence from the platform instance's own
+  posture: real OpenShift's `prometheus-k8s` leaves it unset,
+  because the service-ca file machinery its pod mounts is exactly
+  what the charts' ServiceMonitors name — so the charts'
+  file-referencing monitor is accepted by the served CRDs here but
+  refused at selection, which is the service-ca fidelity gap
+  recorded below, not a half-imitation. The proof endpoint scrapes
+  plain HTTP (the charts' ServiceMonitor endpoints carry service-ca
+  TLS with certificate files mounted inside the platform Prometheus
+  pod — machinery that exists only in cluster-monitoring, so the TLS
+  shape is the recorded gap, not a half-imitation), and there is no
   Alertmanager, no telemetry stack, no user-workload monitoring
   split. What is proven: the CRDs the charts apply exist and accept
   their objects, a ServiceMonitor of the charts' shape is selected
@@ -4844,6 +4870,149 @@ Per-increment sections land below as the increments land.
   and this record — no README, no pins, no examples, no
   `.github/`, and the locally built `assets/route-shim/route-shim`
   binary stays uncommitted scratch.
+- **The monitoring security round** (the security round on the
+  selector round, closing its two findings on the layer's trust
+  boundary) — the findings, both grounded in the committed
+  configuration and the pinned operator's v0.70.0 source: the
+  instance selected ServiceMonitors cluster-wide while leaving
+  file-backed scrape credentials enabled, so a delegated
+  ServiceMonitor writer could point the instance's scrapes at files
+  the Prometheus pod reads — its mounted ServiceAccount token among
+  them; and the operator, given no namespace arguments, defaults to
+  NamespaceAll (`Namespaces.Finalize` inserts the all-namespaces
+  wildcard when no allow list is given) while OLM binds the CSV's
+  clusterPermissions cluster-wide regardless of the OperatorGroup's
+  OwnNamespace scope, so a writer of a workload-generating
+  monitoring CR in any other namespace could make the operator
+  create workloads there without holding any workload-creation
+  right of its own. Both fixes are the boundary real OpenShift
+  draws, read from its own source: CMO scopes its operator with
+  instance-namespace arguments, and its user-workload instance sets
+  `arbitraryFSAccessThroughSMs.deny: true` (the platform instance
+  deliberately does not, because the service-ca file machinery its
+  pod mounts is exactly what the charts' ServiceMonitors name —
+  the recorded reason this layer's denial is a divergence, not an
+  imitation). The operator's watch is scoped through a checked
+  catalog transform: the committed CSV now carries
+  `--namespaces=openshift-monitoring` on its operator container —
+  inserted by `make pin-monitoring-catalog`'s watch-scope transform
+  as one new argument line beside the container's last argument
+  (the splice is byte-level, so the rest of the file survives
+  byte-for-byte; the live re-run over the pinned bundle produced
+  exactly the one-line diff, and a second run was byte-identical),
+  refused loudly on every shape it must not guess at (a deployment
+  with more than the one operator container, a pre-existing
+  namespace argument, a container with no arguments to anchor on) —
+  and the shared CSV validator requires the argument on every
+  container (exactly one `--namespaces` naming
+  `catalog.WatchNamespace`, no `--deny-namespaces`, which the
+  pinned binary refuses to run beside an allow list), so a
+  regenerated bundle committed without the transform, or a hand
+  edit removing the argument, fails at assembly time. The
+  scoping is the operator's whole informer set — the Prometheus
+  and PrometheusAgent custom resources, the ServiceMonitors,
+  PodMonitors, Probes, and PrometheusRules, the Secrets and
+  ConfigMaps, the StatefulSets — read from the v0.70.0 controller
+  constructors; the kubelet controller still writes its
+  kube-system Service (it is instantiated independent of the
+  namespace arguments, unchanged behavior). The instance's input
+  surface is scoped to match: `serviceMonitorNamespaceSelector`
+  and `ruleNamespaceSelector` carry the well-known
+  `kubernetes.io/metadata.name` label naming openshift-monitoring
+  (the shape CMO's own instances use, on the name label because
+  this layer labels no namespaces with a tenant label), the label
+  selectors stay empty, and `arbitraryFSAccessThroughSMs.deny` is
+  set — the operator's `SelectServiceMonitors` rejects a selected
+  ServiceMonitor whose endpoints carry a `bearerTokenFile` or a
+  TLS config naming files (read from `resource_selector.go` at the
+  pin), so the credential channel is closed at selection. Verify
+  gained the matching findings: the denial missing or false, and
+  either namespace selector drifted from the render — through the
+  same Prometheus read the image check uses, compared exactly
+  against the render's shape. The §11 fidelity record is reworked
+  to state what the scoping does not bound: RBAC governs what the
+  Prometheus pods can discover through the Kubernetes API, never
+  what credentials a scrape configuration may use or what HTTP
+  destinations it may reach; secret-backed credentials and every
+  other endpoint field stay the writer's to choose; the operator
+  keeps its cluster-wide RBAC and the watch scope bounds
+  reconciliation, not the identity's rights, so openshift-monitoring
+  itself must be a trusted namespace. Regressions: four catalog
+  refusal cases (the scope argument missing, naming another
+  namespace, the deny list, doubled), the tool's transform test
+  (the one-line insertion byte-exact, every refused shape), the
+  layer-side seam test (the committed CSV's scope argument names
+  the proof namespace — the catalog validator pins the argument
+  to `catalog.WatchNamespace`, the seam test pins that namespace
+  to the layer's), six Verify refusal cases over the converged
+  world (the denial missing and false, each namespace selector
+  absent, empty, and naming another namespace), and the committed
+  live cases in `TestCreateWithMonitoringLayer`: the denial turned
+  off and the selector retargeted each FAIL `layer:monitoring`
+  through the CheckResults and restore PASSes again — one live
+  discovery recorded in the test: the field is
+  `x-kubernetes-map-type: atomic`, so a merge patch carrying the
+  empty object is a no-op at the apiserver, and the broadening
+  drift is staged by naming another namespace (the empty-map
+  shape stays covered hermetically, through the body the fake
+  serves) — plus the security round's two live negatives: a benign
+  one-replica Prometheus CR in a throwaway namespace is ignored by
+  the scoped operator (no StatefulSet, no pod, and no status
+  condition — the operator writes conditions on everything it
+  reconciles, so an empty status is its never having been
+  enqueued; the witness that the operator reconciled in-scope
+  objects created after it is the chart's rule group loading
+  through the instance's serving config), and a ServiceMonitor of
+  the layer's own shape except a `bearerTokenFile` naming the
+  Prometheus pod's ServiceAccount token is refused at selection —
+  the exporter's up query still returns exactly one sample, where
+  a selected monitor pointing at the same exporter would scrape
+  it twice; the chart's file-referencing monitor is still accepted
+  by the served CRDs and now refused at selection, recorded as
+  part of the service-ca gap. Mutations, each proven to bite alone
+  via `go test -overlay` (the tree untouched), each failing at
+  exactly its own subtests with
+  `TestVerifyPassesTheConvergedWorld` passing under every one: the
+  twelve monitoring verify overlays regenerated against the new
+  file plus the new `verify-scope` (the scope findings compiled
+  out, failing the six unscoped-instance subtests), the
+  `monitoring-config-refusal` overlay re-run and still biting, a
+  catalog overlay with the watch-scope check compiled out (failing
+  the four scope refusals), and a tool overlay with the
+  insertion removed (failing the transform test). Verified
+  (2026-12-02): the hermetic suite fresh (`-count=1`) passes, 38
+  packages, `go vet` clean plain and with the integration tag,
+  golangci-lint reports 0 issues, the changed packages (monitoring,
+  monitoring/catalog, pin-monitoring-catalog) pass under `-race`,
+  and `make check-pins` exits 0 with the unchanged report (22
+  entries, 8 current, 5 drifted, 0 unknown, 9 excluded — no new
+  pins: the watch scope is repo-authored content, checked by the
+  shared validator, not a pinned input). Live on Docker Desktop
+  28.1.1, the daemon idle with 0 containers and 0 clusters checked
+  before and after each run: `TestCreateWithMonitoringLayer` PASS
+  (164.3 s — the baseline PASS through the CheckResults, the
+  targetPort and selector regressions, the denial and
+  input-surface drifts with their restores, the out-of-scope
+  operand ignored, the file-credential monitor refused at exactly
+  one up sample, and the full verify PASS after the cleanup) and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (300.0 s) with
+  all eight layers on both clusters and the full verify asserting
+  every CheckResult Pass through the scope checks. Beyond the
+  committed tests, the drift shapes reproduced first-hand through
+  the real CLI on a fresh single-cluster monitoring profile: the
+  selector naming another namespace FAILs naming the input-surface
+  finding, the selector nulled FAILs, the denial false FAILs
+  naming the arbitraryFSAccessThroughSMs finding, and restoring
+  the rendered shape is all-PASS exit 0. Scope held: the monitoring
+  layer's render, Verify, package doc, and its three test files,
+  the catalog package's validator and the committed CSV (one line,
+  regenerated by the tool against the pinned bundle), the
+  regeneration tool and its tests, the integration test's live
+  cases, docs/maintenance.md's monitoring-catalog procedure, the
+  §11 fidelity record, and this record — no README, no pin values,
+  no examples, no `.github/`, and the `.mutations/` overlays plus
+  the locally built `assets/route-shim/route-shim` binary stay
+  uncommitted scratch.
 
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 

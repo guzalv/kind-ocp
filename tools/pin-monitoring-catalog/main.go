@@ -3,8 +3,11 @@
 // (internal/layers/monitoring/catalog/manifests) from the pinned
 // operatorhub.io bundle image: the bundle's /manifests content with
 // every floating image reference rewritten to an immutable digest
-// (the rewrite table in monitoringpins), so what OLM installs through
-// the layer's catalog is exactly what is committed here.
+// (the rewrite table in monitoringpins) and the operator Deployment's
+// watch scoped to catalog.WatchNamespace (the watch-scope transform,
+// inserted as one new argument line so the rest of the file survives
+// byte-for-byte), so what OLM installs through the layer's catalog is
+// exactly what is committed here.
 //
 // The registry reads go through the pinned crane (internal/crane):
 // built per run into a private directory, run in an explicitly empty
@@ -39,10 +42,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
+
+	goyaml "gopkg.in/yaml.v3"
+	sigsyaml "sigs.k8s.io/yaml"
 
 	"github.com/guzalv/kind-ocp/internal/crane"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/catalog"
@@ -140,13 +147,22 @@ func run() error {
 		return err
 	}
 
-	// The CSV validation the layer's assembly shares: version, the
-	// digest rule, and the pin-table binding.
-	validated, err := catalog.ValidateManifests(rewritten)
+	// The watch-scope transform: the committed CSV is the bundle's
+	// content with the operator's watch scoped, so a regeneration
+	// must reproduce the scoping or the shared validator below
+	// refuses the tool's own output.
+	scoped, err := scopeOperatorWatch(rewritten)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("validated the CSV %s (version %s): every image reference carries a digest the pin table records\n", validated.Name, validated.Version)
+
+	// The CSV validation the layer's assembly shares: version, the
+	// digest rule, the pin-table binding, and the watch scope.
+	validated, err := catalog.ValidateManifests(scoped)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("validated the CSV %s (version %s): every image reference carries a digest the pin table records, and the operator's watch is scoped to %s\n", validated.Name, validated.Version, catalog.WatchNamespace)
 
 	// The effective workload references — what the rewritten CSV
 	// carries, not what the pin table says — verified the same way: a
@@ -159,7 +175,7 @@ func run() error {
 	}
 	fmt.Printf("verified all %d image references the CSV carries are manifest lists on linux/amd64 and linux/arm64\n", len(crane.Dedupe(validated.Images)))
 
-	written, err := crane.WriteManifests(outputDir, rewritten)
+	written, err := crane.WriteManifests(outputDir, scoped)
 	if err != nil {
 		return err
 	}
@@ -251,4 +267,116 @@ func rewriteManifests(manifests map[string][]byte, pins []monitoringpins.ImagePi
 		}
 	}
 	return rewritten, nil
+}
+
+// scopedCSV is the slice of the bundle's ClusterServiceVersion the
+// watch-scope transform reads: the deployments' container arguments,
+// the same path the shared validator reads.
+type scopedCSV struct {
+	Spec struct {
+		Install struct {
+			Spec struct {
+				Deployments []struct {
+					Name string `json:"name"`
+					Spec struct {
+						Template struct {
+							Spec struct {
+								Containers []struct {
+									Name string   `json:"name"`
+									Args []string `json:"args"`
+								} `json:"containers"`
+							} `json:"spec"`
+						} `json:"template"`
+					} `json:"spec"`
+				} `json:"deployments"`
+			} `json:"spec"`
+		} `json:"install"`
+	} `json:"spec"`
+}
+
+// scopeOperatorWatch appends the watch-scope argument to the one
+// container of every deployment the bundle's CSV declares, so the
+// committed content is the bundle's manifests plus the scoping — the
+// shape the shared validator requires. The splice is byte-level: the
+// argument is inserted as a new sequence entry right after the
+// container's last argument line, with the same indentation, so
+// everything else in the file survives byte-for-byte (the committed
+// content stays the bundle's own bytes, rewritten and scoped, not a
+// re-serialization). The upstream bundle declares one container per
+// deployment — the operator itself — and every argument the transform
+// could misplace is a refusal instead: a deployment with more than one
+// container (which one runs the operator is a shape question this
+// transform must not guess), a container already carrying a namespace
+// argument (an upstream shape change to revisit, not a value to
+// overwrite), or a container with no arguments to anchor on.
+func scopeOperatorWatch(manifests map[string][]byte) (map[string][]byte, error) {
+	csvName := ""
+	for name, content := range manifests {
+		var doc struct {
+			Kind string `yaml:"kind"`
+		}
+		if err := goyaml.Unmarshal(content, &doc); err != nil || doc.Kind != "ClusterServiceVersion" {
+			continue
+		}
+		if csvName != "" {
+			return nil, fmt.Errorf("the manifest set carries two ClusterServiceVersions: %s and %s", csvName, name)
+		}
+		csvName = name
+	}
+	if csvName == "" {
+		return nil, errors.New("the manifest set carries no ClusterServiceVersion")
+	}
+
+	var parsed scopedCSV
+	if err := sigsyaml.Unmarshal(manifests[csvName], &parsed); err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", csvName, err)
+	}
+	content := manifests[csvName]
+	for _, d := range parsed.Spec.Install.Spec.Deployments {
+		if len(d.Spec.Template.Spec.Containers) != 1 {
+			return nil, fmt.Errorf("the bundle's deployment %s declares %d containers, want exactly the one operator container — the upstream shape changed; revisit the watch-scope transform", d.Name, len(d.Spec.Template.Spec.Containers))
+		}
+		c := d.Spec.Template.Spec.Containers[0]
+		for _, arg := range c.Args {
+			if strings.HasPrefix(arg, "--namespaces=") || strings.HasPrefix(arg, "--deny-namespaces=") {
+				return nil, fmt.Errorf("the %s container of the bundle's deployment %s already carries the namespace argument %q — the upstream shape changed; revisit the watch-scope transform", c.Name, d.Name, arg)
+			}
+		}
+		if len(c.Args) == 0 {
+			return nil, fmt.Errorf("the %s container of the bundle's deployment %s declares no arguments — the watch-scope transform has no anchor to insert beside; revisit it", c.Name, d.Name)
+		}
+		// The anchor is the container's last argument's line: the
+		// transform inserts the scope as the sequence's next entry,
+		// at the anchor's own indentation. An argument line that is
+		// not unique in the file is a shape the splice must not
+		// guess at.
+		anchor := "- " + c.Args[len(c.Args)-1]
+		at := -1
+		indent := ""
+		for i, line := range bytes.Split(content, []byte("\n")) {
+			if string(bytes.TrimSpace(line)) != anchor {
+				continue
+			}
+			if at >= 0 {
+				return nil, fmt.Errorf("the argument line %q appears more than once in %s — the watch-scope transform must not guess which to insert beside; revisit it", anchor, csvName)
+			}
+			at = i
+			indent = string(line[:len(line)-len(bytes.TrimLeft(line, " \t"))])
+		}
+		if at < 0 {
+			return nil, fmt.Errorf("the argument line %q does not appear as its own line in %s — the watch-scope transform must anchor on the bundle's own block style; revisit it", anchor, csvName)
+		}
+		lines := bytes.Split(content, []byte("\n"))
+		scoped := make([][]byte, 0, len(lines)+1)
+		scoped = append(scoped, lines[:at+1]...)
+		scoped = append(scoped, []byte(indent+"- "+catalog.WatchScopeArg))
+		scoped = append(scoped, lines[at+1:]...)
+		content = bytes.Join(scoped, []byte("\n"))
+	}
+	out := make(map[string][]byte, len(manifests))
+	for name, body := range manifests {
+		out[name] = body
+	}
+	out[csvName] = content
+	return out, nil
 }

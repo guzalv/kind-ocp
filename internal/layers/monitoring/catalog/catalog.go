@@ -2,10 +2,12 @@
 // the pinned operatorhub.io bundle's /manifests content, embedded here
 // as committed files with every floating image reference closed to an
 // immutable digest (the CO proof's compare-and-rewrite pattern, the
-// pin table in monitoringpins), the one CSV validator the layer's
-// assembly and the regeneration tool (tools/pin-monitoring-catalog)
-// share, and the assembly that renders the manifests into the
-// file-based-catalog stream the layer's catalog server serves.
+// pin table in monitoringpins) and the operator Deployment's watch
+// scoped to WatchNamespace (the regeneration tool's watch-scope
+// transform), the one CSV validator the layer's assembly and the
+// regeneration tool (tools/pin-monitoring-catalog) share, and the
+// assembly that renders the manifests into the file-based-catalog
+// stream the layer's catalog server serves.
 //
 // The bundle entry the assembly emits embeds the manifests inline and
 // carries no image reference of its own, so OLM resolves the
@@ -46,6 +48,36 @@ const (
 	Package        = "prometheus"
 	DefaultChannel = "beta"
 )
+
+// WatchNamespace is the one namespace the committed CSV scopes the
+// operator's reconciliation to. The pinned binary defaults to
+// NamespaceAll (its Finalize inserts the all-namespaces wildcard when
+// no allow list is given), and the CSV's clusterPermissions are bound
+// cluster-wide by OLM regardless of the OperatorGroup's scope — so
+// without this argument a writer of a workload-generating monitoring
+// CR in any other namespace could make the operator create workloads
+// there without holding any workload-creation right of its own. The
+// argument is the boundary: with it, every informer the operator
+// builds (the Prometheus and PrometheusAgent custom resources, the
+// ServiceMonitors, PodMonitors, Probes, and PrometheusRules, the
+// Secrets and ConfigMaps, the StatefulSets) is scoped to this one
+// namespace, and custom resources elsewhere are invisible to it. The
+// namespace is where the charts' OpenShift mode lands its monitoring
+// objects, so the consumer's own inputs are inside the boundary.
+const WatchNamespace = "openshift-monitoring"
+
+// The operator Deployment arguments the watch scope is carried
+// through. The allow list and the deny list are mutually exclusive in
+// the pinned binary (it exits rather than run with both), so a
+// committed CSV carrying the deny form is a refusal, not a drift to
+// forgive.
+const watchNamespacesArgPrefix = "--namespaces="
+
+// WatchScopeArg is the exact argument the committed CSV's operator
+// containers must carry. Exported so the regeneration tool inserts
+// the same argument the validator requires — the two cannot construct
+// different scopes.
+const WatchScopeArg = watchNamespacesArgPrefix + WatchNamespace
 
 // digestRefPattern matches an exact digest-pinned image reference, the
 // only shape a validated CSV may carry.
@@ -124,9 +156,10 @@ type Validated struct {
 // floating reference anywhere the validator reads (deployment and
 // init-container images, the image-carrying argument) fails here — or
 // one whose image references disagree with the rewrite table's
-// digests. The layer's assembly and the regeneration tool call the
-// same function, so the committed catalog, the tool's output, and the
-// pin table cannot drift apart.
+// digests, or one whose operator Deployment containers do not scope
+// the operator's watch to WatchNamespace. The layer's assembly and
+// the regeneration tool call the same function, so the committed
+// catalog, the tool's output, and the pin table cannot drift apart.
 func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	var csvName string
 	for name, content := range manifests {
@@ -182,6 +215,9 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	if len(images) == 0 {
 		return nil, fmt.Errorf("%s carries no image references at all — the shape the validator reads has changed", csvName)
 	}
+	if err := watchScopeIsScoped(parsed); err != nil {
+		return nil, err
+	}
 
 	return &Validated{
 		Name:        parsed.Metadata.Name,
@@ -190,6 +226,42 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 		Deployments: deployments,
 		OwnedCRDs:   parsed.Spec.CustomResourceDefinitions.Owned,
 	}, nil
+}
+
+// watchScopeIsScoped refuses a CSV whose operator Deployment containers
+// do not scope the operator's watch to exactly WatchNamespace. Every
+// container of every declared deployment runs operator code with the
+// CSV's cluster-wide RBAC, so every one of them must carry the scoping
+// argument: exactly one --namespaces argument, naming WatchNamespace,
+// and no --deny-namespaces argument (the pinned binary refuses to run
+// with both, and a deny list would not scope anything the allow list
+// does not name). The regeneration tool inserts the argument
+// (tools/pin-monitoring-catalog's watch-scope transform); this check is
+// what makes the transform checked — a regenerated bundle committed
+// without the transform, or a hand edit removing the argument, fails
+// here at assembly time, before anything reaches a cluster.
+func watchScopeIsScoped(parsed csv) error {
+	const denyNamespacesArgPrefix = "--deny-namespaces="
+	for _, d := range parsed.Spec.Install.Spec.Deployments {
+		for _, c := range d.Spec.Template.Spec.Containers {
+			scoped := 0
+			for _, arg := range c.Args {
+				switch {
+				case strings.HasPrefix(arg, denyNamespacesArgPrefix):
+					return fmt.Errorf("the %s container of the CSV's deployment %s carries %q — the pinned operator refuses to run with a deny list beside an allow list, and a deny list would not scope the watch this layer requires (%s)", c.Name, d.Name, denyNamespacesArgPrefix+"…", WatchScopeArg)
+				case strings.HasPrefix(arg, watchNamespacesArgPrefix):
+					if arg != WatchScopeArg {
+						return fmt.Errorf("the %s container of the CSV's deployment %s carries %q, want %q — the operator's watch must scope to exactly %s, the namespace the layer's proof objects and the charts' monitoring objects live in", c.Name, d.Name, arg, WatchScopeArg, WatchNamespace)
+					}
+					scoped++
+				}
+			}
+			if scoped != 1 {
+				return fmt.Errorf("the %s container of the CSV's deployment %s carries %d %q arguments, want exactly one %q scoping the operator's watch to %s — a container running operator code with the CSV's cluster-wide RBAC must not watch namespaces beyond it (make pin-monitoring-catalog regenerates the committed manifests with the watch-scope transform)", c.Name, d.Name, scoped, watchNamespacesArgPrefix+"…", WatchScopeArg, WatchNamespace)
+			}
+		}
+	}
+	return nil
 }
 
 // deploymentImages collects every image reference the CSV's install

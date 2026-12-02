@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/guzalv/kind-ocp/internal/crane"
@@ -125,6 +126,87 @@ func TestVerifyTagDigestRefusesAMovedTag(t *testing.T) {
 	}
 	if !bytes.Contains([]byte(err.Error()), []byte("the tag moved under the pin")) {
 		t.Fatalf("refusal = %q, want the moved-tag finding", err)
+	}
+}
+
+// TestScopeOperatorWatch pins the watch-scope transform: the argument
+// is inserted as one new line beside the container's last argument,
+// everything else survives byte-for-byte, and the shapes the splice
+// must not guess at are refusals.
+func TestScopeOperatorWatch(t *testing.T) {
+	base := `apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata:
+  name: prometheusoperator.v0.70.0
+spec:
+  install:
+    spec:
+      deployments:
+        - name: prometheus-operator
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: prometheus-operator
+                    image: quay.io/prometheus-operator/prometheus-operator@sha256:5ce078d4cd5d0b39bbb2d323a7902eb05680276e25a041115db9128f61b451c8
+                    args:
+                      - --kubelet-service=kube-system/kubelet
+                      - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43
+`
+	got, err := scopeOperatorWatch(map[string][]byte{
+		"prometheusoperator.clusterserviceversion.yaml": []byte(base),
+		"other.yaml": []byte("unchanged"),
+	})
+	if err != nil {
+		t.Fatalf("scopeOperatorWatch: %v", err)
+	}
+	out := string(got["prometheusoperator.clusterserviceversion.yaml"])
+	wantLine := "                      - --namespaces=" + catalog.WatchNamespace
+	if !strings.Contains(out, wantLine+"\n") {
+		t.Fatalf("the transformed CSV does not carry the scope line %q:\n%s", wantLine, out)
+	}
+	// The scope line sits right after the last argument, at its own
+	// indentation, and everything else survives byte-for-byte.
+	want := strings.Replace(base,
+		"                      - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43\n",
+		"                      - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43\n"+wantLine+"\n", 1)
+	if out != want {
+		t.Fatalf("the transformed CSV is not the bundle's bytes plus the one scope line:\n%s", out)
+	}
+	// The other manifests pass through untouched.
+	if !bytes.Equal(got["other.yaml"], []byte("unchanged")) {
+		t.Fatal("the transform touched a manifest that is not the CSV")
+	}
+
+	// A bundle whose CSV already carries a namespace argument is a
+	// shape change to revisit, not a value to overwrite.
+	for name, arg := range map[string]string{
+		"an allow list":    "--namespaces=somewhere-else",
+		"a deny list":      "--deny-namespaces=default",
+		"a second element": "--namespaces=" + catalog.WatchNamespace,
+	} {
+		carrier := strings.Replace(base, "                    args:\n", "                    args:\n                      - "+arg+"\n", 1)
+		if _, err := scopeOperatorWatch(map[string][]byte{"prometheusoperator.clusterserviceversion.yaml": []byte(carrier)}); err == nil {
+			t.Errorf("scopeOperatorWatch accepted a CSV already carrying %s", name)
+		}
+	}
+
+	// A container with no arguments leaves the transform no anchor.
+	argless := strings.Replace(base, "                    args:\n                      - --kubelet-service=kube-system/kubelet\n                      - --prometheus-config-reloader=quay.io/prometheus-operator/prometheus-config-reloader@sha256:e20576b76ffd85d2a28d62809092f47b339737320e80646ec6d0e7ac0f4c8e43\n", "", 1)
+	if _, err := scopeOperatorWatch(map[string][]byte{"prometheusoperator.clusterserviceversion.yaml": []byte(argless)}); err == nil {
+		t.Error("scopeOperatorWatch accepted a container with no arguments")
+	}
+
+	// A deployment with more than the one operator container is a
+	// shape the transform must not guess at.
+	sidecar := strings.Replace(base, "                    args:\n                      - --kubelet-service=kube-system/kubelet\n", "                    args:\n                      - --kubelet-service=kube-system/kubelet\n                  - name: a-sidecar\n                    image: quay.io/example/sidecar@sha256:1111111111111111111111111111111111111111111111111111111111111111\n", 1)
+	if _, err := scopeOperatorWatch(map[string][]byte{"prometheusoperator.clusterserviceversion.yaml": []byte(sidecar)}); err == nil {
+		t.Error("scopeOperatorWatch accepted a deployment with two containers")
+	}
+
+	// No CSV in the set is a refusal, not a no-op.
+	if _, err := scopeOperatorWatch(map[string][]byte{"a.yaml": []byte("kind: ConfigMap\n")}); err == nil {
+		t.Error("scopeOperatorWatch accepted a manifest set with no CSV")
 	}
 }
 

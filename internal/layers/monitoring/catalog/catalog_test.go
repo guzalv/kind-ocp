@@ -3,6 +3,7 @@ package catalog
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -226,6 +227,61 @@ func TestValidateRefusals(t *testing.T) {
 				})
 			}),
 			want: "with no containers",
+		},
+		{
+			name: "an operator Deployment without the watch scope",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					args := containers[0].(map[string]any)["args"].([]any)
+					scoped := make([]any, 0, len(args))
+					for _, arg := range args {
+						if strings.HasPrefix(fmt.Sprint(arg), "--namespaces=") {
+							continue
+						}
+						scoped = append(scoped, arg)
+					}
+					containers[0].(map[string]any)["args"] = scoped
+				})
+			}),
+			want: "must not watch namespaces beyond it",
+		},
+		{
+			name: "an operator Deployment scoped to another namespace",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					args := containers[0].(map[string]any)["args"].([]any)
+					for i, arg := range args {
+						if strings.HasPrefix(fmt.Sprint(arg), "--namespaces=") {
+							args[i] = "--namespaces=somewhere-else"
+						}
+					}
+				})
+			}),
+			want: "the operator's watch must scope to exactly",
+		},
+		{
+			name: "an operator Deployment carrying the deny list",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					args := containers[0].(map[string]any)["args"].([]any)
+					containers[0].(map[string]any)["args"] = append(args, "--deny-namespaces=default")
+				})
+			}),
+			want: "refuses to run with a deny list",
+		},
+		{
+			name: "an operator Deployment carrying the scope twice",
+			in: mutate(func(m map[string][]byte) {
+				replaceCSV(m, func(csv map[string]any) {
+					containers := csv["spec"].(map[string]any)["install"].(map[string]any)["spec"].(map[string]any)["deployments"].([]any)[0].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					args := containers[0].(map[string]any)["args"].([]any)
+					containers[0].(map[string]any)["args"] = append(args, WatchScopeArg)
+				})
+			}),
+			want: "want exactly one",
 		},
 	}
 	for _, tc := range cases {

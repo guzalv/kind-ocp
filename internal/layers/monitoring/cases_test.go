@@ -488,17 +488,32 @@ func TestProofObjectsShape(t *testing.T) {
 		t.Errorf("the recording rule is %+v, want the %s record", recording, recordedMetricName)
 	}
 
-	// The Prometheus instance: the pinned image, empty (non-nil)
-	// selectors, one replica.
+	// The Prometheus instance: the pinned image, the input scope —
+	// empty label selectors, namespace selectors naming
+	// openshift-monitoring alone, and the fs-access denial — and one
+	// replica. The scope expectations are hand-written, independent of
+	// the render's selector construction: the model the fixture and
+	// Verify share is pinned here.
 	promSpec := roundTripJSON(t, byKey["Prometheus/"+proofNamespace+"/"+prometheusName].Object)["spec"].(map[string]any)
 	if promSpec["image"] != monitoringpins.PrometheusImage {
 		t.Errorf("the Prometheus image is %v, want the pinned %s", promSpec["image"], monitoringpins.PrometheusImage)
 	}
-	for _, field := range []string{"serviceMonitorSelector", "serviceMonitorNamespaceSelector", "ruleSelector", "ruleNamespaceSelector"} {
+	for _, field := range []string{"serviceMonitorSelector", "ruleSelector"} {
 		value, ok := promSpec[field].(map[string]any)
 		if !ok || len(value) != 0 {
 			t.Errorf("the Prometheus %s is %v, want an empty non-nil selector (nil selects nothing)", field, promSpec[field])
 		}
+	}
+	for _, field := range []string{"serviceMonitorNamespaceSelector", "ruleNamespaceSelector"} {
+		value, _ := promSpec[field].(map[string]any)
+		labels, _ := value["matchLabels"].(map[string]any)
+		if len(value) != 1 || len(labels) != 1 || labels["kubernetes.io/metadata.name"] != proofNamespace {
+			t.Errorf("the Prometheus %s is %v, want the name-label selector scoping the input surface to %s", field, promSpec[field], proofNamespace)
+		}
+	}
+	deny, _ := promSpec["arbitraryFSAccessThroughSMs"].(map[string]any)
+	if deny["deny"] != true {
+		t.Errorf("the Prometheus arbitraryFSAccessThroughSMs is %v, want deny true (file-backed scrape credentials refused)", promSpec["arbitraryFSAccessThroughSMs"])
 	}
 	if promSpec["replicas"] != float64(1) {
 		t.Errorf("the Prometheus replicas is %v, want 1", promSpec["replicas"])
@@ -665,6 +680,106 @@ func TestVerifyPassesTheConvergedWorld(t *testing.T) {
 
 	if err := verifyAgainstFake(t, api); err != nil {
 		t.Fatalf("Verify refused the converged world: %v", err)
+	}
+}
+
+// The instance's input scope, refused through the Verify path: the
+// fs-access denial missing or false reopens the file-backed scrape
+// credentials, and a namespace selector broadened to every namespace
+// widens the input surface past the namespace the operator's watch
+// was scoped to.
+func TestVerifyRefusesAnUnscopedInstance(t *testing.T) {
+	specScope := func(field string, value any) func(map[string]any) {
+		return func(prom map[string]any) {
+			prom["spec"].(map[string]any)[field] = value
+		}
+	}
+	cases := []struct {
+		name  string
+		stage func(prom map[string]any)
+		want  string
+	}{
+		{
+			name: "the fs-access denial missing",
+			stage: func(prom map[string]any) {
+				delete(prom["spec"].(map[string]any), "arbitraryFSAccessThroughSMs")
+			},
+			want: "arbitraryFSAccessThroughSMs.deny is absent",
+		},
+		{
+			name:  "the fs-access denial false",
+			stage: specScope("arbitraryFSAccessThroughSMs", map[string]any{"deny": false}),
+			want:  "arbitraryFSAccessThroughSMs.deny is false",
+		},
+		{
+			name: "the ServiceMonitor input surface cluster-wide",
+			stage: func(prom map[string]any) {
+				delete(prom["spec"].(map[string]any), "serviceMonitorNamespaceSelector")
+			},
+			want: "serviceMonitorNamespaceSelector is <nil>",
+		},
+		{
+			name:  "the ServiceMonitor input surface cluster-wide at the empty selector",
+			stage: specScope("serviceMonitorNamespaceSelector", map[string]any{}),
+			want:  "an empty selector selects every namespace",
+		},
+		{
+			name: "the rule input surface cluster-wide",
+			stage: func(prom map[string]any) {
+				delete(prom["spec"].(map[string]any), "ruleNamespaceSelector")
+			},
+			want: "ruleNamespaceSelector is <nil>",
+		},
+		{
+			name:  "the rule input surface naming another namespace",
+			stage: specScope("ruleNamespaceSelector", namespaceNameSelector("default")),
+			want:  "ruleNamespaceSelector is",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPIServer(t)
+			api.convergedWorld(t)
+			prom := fakePrometheus(true)
+			tc.stage(prom)
+			api.respond(prometheusPath(), prom)
+
+			err := verifyAgainstFake(t, api)
+			if err == nil {
+				t.Fatal("Verify passed an instance whose input scope drifted")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refusal = %q, want it to name %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// The committed CSV's operator watches the namespace the layer's proof
+// objects land in — the seam between the catalog's watch-scope
+// argument and the layer's proof namespace, read from the committed
+// content so the two cannot drift apart silently (the catalog's own
+// validator pins the argument to catalog.WatchNamespace; this pins
+// that namespace to the layer's).
+func TestTheOperatorWatchesTheProofNamespace(t *testing.T) {
+	for _, d := range assembledOnce.CSV.Deployments {
+		for _, c := range d.Spec.Template.Spec.Containers {
+			scoped := 0
+			for _, arg := range c.Args {
+				if strings.HasPrefix(arg, "--namespaces=") {
+					scoped++
+					if arg != "--namespaces="+proofNamespace {
+						t.Errorf("the %s container's watch-scope argument is %q, want the proof namespace %s — the operator would ignore the layer's own proof objects", c.Name, arg, proofNamespace)
+					}
+				}
+				if strings.HasPrefix(arg, "--deny-namespaces=") {
+					t.Errorf("the %s container carries the deny-list argument %q", c.Name, arg)
+				}
+			}
+			if scoped != 1 {
+				t.Errorf("the %s container carries %d watch-scope arguments, want exactly one", c.Name, scoped)
+			}
+		}
 	}
 }
 

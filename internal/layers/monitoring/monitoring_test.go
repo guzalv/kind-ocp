@@ -477,13 +477,24 @@ func deploymentBody(t *testing.T, d *appsv1.Deployment) map[string]any {
 }
 
 // fakePrometheus builds the Prometheus CR's fixed GET body, with the
-// pinned image and the Available condition when set.
+// pinned image, the rendered input scope (the namespace selectors
+// naming the proof namespace alone and the fs-access denial), and the
+// Available condition when set. The scope fields use the render's own
+// selector construction — the same shared model Verify compares
+// against — so the shape is pinned independently by the render test's
+// hand-written expectation, the same compensation the Deployment
+// fixture's shared runtime-inputs model carries.
 func fakePrometheus(available bool) map[string]any {
 	prom := map[string]any{
 		"kind":       "Prometheus",
 		"apiVersion": "monitoring.coreos.com/v1",
 		"metadata":   map[string]any{"name": prometheusName, "namespace": proofNamespace},
-		"spec":       map[string]any{"image": monitoringpins.PrometheusImage},
+		"spec": map[string]any{
+			"image":                           monitoringpins.PrometheusImage,
+			"serviceMonitorNamespaceSelector": namespaceNameSelector(proofNamespace),
+			"ruleNamespaceSelector":           namespaceNameSelector(proofNamespace),
+			"arbitraryFSAccessThroughSMs":     map[string]any{"deny": true},
+		},
 	}
 	if available {
 		prom["status"] = map[string]any{"conditions": []any{

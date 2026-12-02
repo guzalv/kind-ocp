@@ -67,7 +67,13 @@ The pin table itself lives in the root README ("Defaults and pins").
   compatibility-matrix default for the operand (`PrometheusImage`
   and `PrometheusImageTag` move together), run
   `make pin-monitoring-catalog` (it hash-verifies the bundle against
-  its pin, rewrites through the table, re-resolves every floating
+  its pin, rewrites through the table, scopes the operator
+  Deployment's watch to `catalog.WatchNamespace` — the watch-scope
+  transform, one inserted argument line, checked by the shared CSV
+  validator, which refuses a bundle whose shape the transform cannot
+  splice (more than one container per deployment, a pre-existing
+  namespace argument, or no argument line to anchor on: revisit the
+  transform then), re-resolves every floating
   tag and refuses one that moved under its pin, and verifies
   linux/amd64 and linux/arm64 for every image that runs on a cluster
   plus the exporter's builder before writing), commit the

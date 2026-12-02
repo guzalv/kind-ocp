@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -34,9 +36,10 @@ var monitoringProfileLayers = []string{"node-labels", "olm", monitoring.Name}
 // The GVRs this test reads directly, independently of the layer's own
 // table.
 var (
-	itPrometheusGVR = schema.GroupVersionResource{Group: "monitoring.coreos.com", Version: "v1", Resource: "prometheuses"}
-	itCSVGVR        = schema.GroupVersionResource{Group: "operators.coreos.com", Version: "v1alpha1", Resource: "clusterserviceversions"}
-	itCRDGVR        = schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
+	itPrometheusGVR     = schema.GroupVersionResource{Group: "monitoring.coreos.com", Version: "v1", Resource: "prometheuses"}
+	itServiceMonitorGVR = schema.GroupVersionResource{Group: "monitoring.coreos.com", Version: "v1", Resource: "servicemonitors"}
+	itCSVGVR            = schema.GroupVersionResource{Group: "operators.coreos.com", Version: "v1alpha1", Resource: "clusterserviceversions"}
+	itCRDGVR            = schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
 )
 
 // TestCreateWithMonitoringLayer exercises the monitoring layer end to
@@ -166,9 +169,57 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	}
 	requireAllPassAndLayerChecks(t, restoredSelectorResults, monitoringProfileLayers, "after restoring the selector")
 
+	// 2d. The instance's input scope, live on the same converged
+	// cluster: the fs-access denial turned off, and the
+	// ServiceMonitor input surface pointed at another namespace —
+	// each must FAIL layer:monitoring through its CheckResult (the
+	// drift is a finding even though the proof still passes), and
+	// restoring the rendered shape must PASS the full verify again.
+	// The patches are spec edits on the live Prometheus custom
+	// resource, the same drift path a foreign manager would take.
+	// One live discovery shapes the second patch: the field is
+	// x-kubernetes-map-type atomic, so a merge patch carrying the
+	// empty object is a no-op at the apiserver — the broadening
+	// drift is staged by naming another namespace instead (a shape
+	// the hermetic refusal table also covers directly, through the
+	// body it serves).
+	patchPrometheus := func(patch string) {
+		t.Helper()
+		if _, err := kubeClient.Dynamic.Resource(itPrometheusGVR).Namespace("openshift-monitoring").Patch(ctx, "prometheus-k8s", types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
+			t.Fatalf("patching the Prometheus instance (%s): %v", patch, err)
+		}
+	}
+	patchPrometheus(`{"spec":{"arbitraryFSAccessThroughSMs":{"deny":false}}}`)
+	denialOff, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify over the disabled denial: %v", err)
+	}
+	requireOnlyMonitoringLayerFails(t, denialOff, "arbitraryFSAccessThroughSMs.deny is false", "over the disabled denial")
+	patchPrometheus(`{"spec":{"arbitraryFSAccessThroughSMs":{"deny":true}}}`)
+	denialRestored, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify after restoring the denial: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, denialRestored, monitoringProfileLayers, "after restoring the denial")
+	patchPrometheus(`{"spec":{"serviceMonitorNamespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"default"}}}}`)
+	retargeted, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify over the retargeted input surface: %v", err)
+	}
+	requireOnlyMonitoringLayerFails(t, retargeted, "want the render's scoping to openshift-monitoring", "over the retargeted input surface")
+	patchPrometheus(`{"spec":{"serviceMonitorNamespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshift-monitoring"}}}}`)
+	narrowed, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify after restoring the input surface: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, narrowed, monitoringProfileLayers, "after restoring the input surface")
+
 	// 3. The CSV Succeeded, and the operator Deployment runs exactly
 	// the pinned operator digest — not a tag the apiserver could
-	// re-resolve.
+	// re-resolve — with its watch scoped to openshift-monitoring, the
+	// boundary the committed CSV's --namespaces argument carries (the
+	// runtime-inputs wait enforces the declared args on the live
+	// Deployment; this reads them independently).
 	csv, err := kubeClient.Dynamic.Resource(itCSVGVR).Namespace("openshift-monitoring").Get(ctx, "prometheusoperator.v"+monitoringpins.OperatorVersion, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("reading the CSV: %v", err)
@@ -183,6 +234,18 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	}
 	if image := deployment.Spec.Template.Spec.Containers[0].Image; image != monitoringpins.ImagePins[0].DigestRef() {
 		t.Fatalf("the operator Deployment's image is %q, want the pinned %q", image, monitoringpins.ImagePins[0].DigestRef())
+	}
+	scoped := 0
+	for _, arg := range deployment.Spec.Template.Spec.Containers[0].Args {
+		if arg == "--namespaces=openshift-monitoring" {
+			scoped++
+		}
+		if strings.HasPrefix(arg, "--deny-namespaces=") {
+			t.Fatalf("the operator Deployment carries the deny-list argument %q", arg)
+		}
+	}
+	if scoped != 1 {
+		t.Fatalf("the operator Deployment carries %d --namespaces arguments, want exactly the one scoping its watch to openshift-monitoring", scoped)
 	}
 
 	// 4. The ten monitoring.coreos.com CRDs are Established — the
@@ -215,13 +278,77 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	// the Prometheus HTTP API behind the apiserver's service proxy.
 	assertScrapeProof(t, ctx, cs)
 
+	// 5b. The instance's input scope, live: a benign
+	// workload-generating operand outside openshift-monitoring must be
+	// ignored by the operator (its watch is the CSV's --namespaces
+	// argument, not the OperatorGroup's OwnNamespace scope — OLM binds
+	// the CSV's clusterPermissions cluster-wide either way, so without
+	// the argument a writer of a Prometheus custom resource in any
+	// namespace could make the operator create workloads there). The
+	// operand is a one-replica Prometheus in a throwaway namespace:
+	// benign today, and the exact escalation shape were the watch
+	// unscoped. Its verdict is read after the witness below — the
+	// chart's rule group loading through the instance's serving config
+	// proves the operator reconciled in-scope objects created after
+	// this one — so an ignored operand is an observed ignore, not an
+	// unpolled absence.
+	outOfScopeNamespace := "monitoring-out-of-scope"
+	if _, err := cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: outOfScopeNamespace}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("creating the out-of-scope namespace: %v", err)
+	}
+	outOfScope := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "monitoring.coreos.com/v1",
+		"kind":       "Prometheus",
+		"metadata":   map[string]any{"name": "out-of-scope", "namespace": outOfScopeNamespace},
+		"spec":       map[string]any{"replicas": int64(1)},
+	}}
+	if _, err := kubeClient.Dynamic.Resource(itPrometheusGVR).Namespace(outOfScopeNamespace).Create(ctx, outOfScope, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the out-of-scope Prometheus: %v", err)
+	}
+
+	// 5c. The instance refuses file-backed scrape credentials, live: a
+	// ServiceMonitor of the layer's own shape except that its endpoint
+	// carries a bearerTokenFile naming the path of the Prometheus
+	// pod's mounted ServiceAccount token — the disclosure channel the
+	// arbitraryFSAccessThroughSMs denial closes (the operator rejects
+	// the whole ServiceMonitor at selection, so no scrape
+	// configuration is generated from it). If it were selected, the
+	// exporter would be scraped twice and the up query below would
+	// return two samples.
+	fsTokenMonitor := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "monitoring.coreos.com/v1",
+		"kind":       "ServiceMonitor",
+		"metadata": map[string]any{
+			"name":      "monitoring-proof-exporter-fs-token",
+			"namespace": "openshift-monitoring",
+			"labels":    map[string]any{"app.kubernetes.io/part-of": "kind-ocp"},
+		},
+		"spec": map[string]any{
+			"endpoints": []any{map[string]any{
+				"interval":        "30s",
+				"path":            "metrics",
+				"port":            "metrics",
+				"bearerTokenFile": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+			}},
+			"selector":          map[string]any{"matchLabels": map[string]any{"app.kubernetes.io/component": "monitoring-proof"}},
+			"namespaceSelector": map[string]any{"matchNames": []string{"stackrox"}},
+		},
+	}}
+	if _, err := kubeClient.Dynamic.Resource(itServiceMonitorGVR).Namespace("openshift-monitoring").Create(ctx, fsTokenMonitor, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the file-credential ServiceMonitor: %v", err)
+	}
+
 	// 6. The exact ServiceMonitor and PrometheusRule shapes the
 	// pinned StackRox chart's OpenShift mode renders, accepted by the
 	// served CRDs — the motivation for the layer, proven against the
 	// consumer's own objects. The chart's ServiceMonitor carries
 	// service-ca tlsConfig (the recorded fidelity gap: the layer's
-	// proof endpoint scrapes plain HTTP), which the served schema
-	// must still accept.
+	// proof endpoint scrapes plain HTTP, and its instance denies
+	// file-backed scrape credentials, so the chart's monitor is
+	// accepted by the served schema and refused at selection — on a
+	// real cluster the platform instance accepts it because its pod
+	// mounts the very files it names), which the served schema must
+	// still accept.
 	chartMonitor := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1",
 		"kind":       "ServiceMonitor",
@@ -269,21 +396,64 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 		}
 	}
 	// The chart's rule group is loaded beside the layer's own — the
-	// instance selects every PrometheusRule in the namespace. The
+	// instance takes its rule inputs from openshift-monitoring. The
 	// operator needs a reconcile cycle and the Prometheus pod a
-	// config reload to serve it, so the read is a bounded poll.
+	// config reload to serve it, so the read is a bounded poll. The
+	// load is also the witness for the two negative cases above: a
+	// group created after the out-of-scope operand and the
+	// file-credential ServiceMonitor is served through the instance's
+	// config, so the operator has demonstrably reconciled in-scope
+	// inputs created after both.
 	assertRuleGroupLoaded(t, ctx, cs, "rhacs.telemeter", 2*time.Minute)
 
-	// Clean the chart objects up: they were this test's, and the
+	// 6b. The file-credential ServiceMonitor was refused at selection:
+	// the exporter's up query still returns exactly one sample — the
+	// layer's own monitor's target. A selected ServiceMonitor pointing
+	// the instance at the exporter would scrape it a second time.
+	if samples := upSampleCount(t, ctx, cs); samples != 1 {
+		t.Fatalf("the exporter's up query returned %d samples, want exactly 1 — the file-credential ServiceMonitor must not be scraped (arbitraryFSAccessThroughSMs.deny)", samples)
+	}
+
+	// 6c. The out-of-scope operand was ignored: no StatefulSet, no
+	// pod, and no status condition on the custom resource — the
+	// operator writes conditions on every Prometheus it reconciles,
+	// so an empty status is its never having been enqueued.
+	ignored, err := kubeClient.Dynamic.Resource(itPrometheusGVR).Namespace(outOfScopeNamespace).Get(ctx, "out-of-scope", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the out-of-scope Prometheus back: %v", err)
+	}
+	if conditions, found, err := unstructured.NestedSlice(ignored.Object, "status", "conditions"); err != nil {
+		t.Fatalf("reading the out-of-scope Prometheus's status: %v", err)
+	} else if found && len(conditions) > 0 {
+		t.Fatalf("the out-of-scope Prometheus carries status conditions %+v, want none — the operator reconciled a custom resource outside its watch scope", conditions)
+	}
+	if statefulsets, err := cs.AppsV1().StatefulSets(outOfScopeNamespace).List(ctx, metav1.ListOptions{}); err != nil {
+		t.Fatalf("listing the out-of-scope namespace's StatefulSets: %v", err)
+	} else if len(statefulsets.Items) != 0 {
+		t.Fatalf("the out-of-scope namespace carries StatefulSets %+v, want none — the operator created workloads outside its watch scope", statefulsets.Items)
+	}
+	if pods, err := cs.CoreV1().Pods(outOfScopeNamespace).List(ctx, metav1.ListOptions{}); err != nil {
+		t.Fatalf("listing the out-of-scope namespace's pods: %v", err)
+	} else if len(pods.Items) != 0 {
+		t.Fatalf("the out-of-scope namespace carries pods %+v, want none", pods.Items)
+	}
+
+	// Clean the foreign objects up: they were this test's, and the
 	// next run of the layer's own proof must not see them.
-	for _, obj := range []*unstructured.Unstructured{chartMonitor, chartRule} {
+	for _, obj := range []*unstructured.Unstructured{chartMonitor, chartRule, fsTokenMonitor} {
 		err := kubeClient.Dynamic.Resource(schema.GroupVersionResource{
 			Group: "monitoring.coreos.com", Version: "v1",
 			Resource: strings.ToLower(obj.GetKind()) + "s",
 		}).Namespace("openshift-monitoring").Delete(ctx, obj.GetName(), metav1.DeleteOptions{})
 		if err != nil {
-			t.Fatalf("cleaning up the chart's %s: %v", obj.GetKind(), err)
+			t.Fatalf("cleaning up the %s %s: %v", obj.GetKind(), obj.GetName(), err)
 		}
+	}
+	if err := kubeClient.Dynamic.Resource(itPrometheusGVR).Namespace(outOfScopeNamespace).Delete(ctx, "out-of-scope", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("cleaning up the out-of-scope Prometheus: %v", err)
+	}
+	if err := cs.CoreV1().Namespaces().Delete(ctx, outOfScopeNamespace, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("cleaning up the out-of-scope namespace: %v", err)
 	}
 
 	// 7. The exporter Deployment runs exactly the locally built
@@ -296,6 +466,36 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	if !strings.HasPrefix(c.Image, "localhost/kind-ocp/monitoring:sha256-") {
 		t.Fatalf("the exporter image is %q, want the locally built content-hashed reference", c.Image)
 	}
+
+	// 8. The full verify passes again after the cleanup: the foreign
+	// objects are gone, the layer's own proof is back to its single
+	// sample, and nothing the test staged survives as drift.
+	finalResults, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify after the cleanup: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, finalResults, monitoringProfileLayers, "after the cleanup")
+}
+
+// upSampleCount reads how many samples the exporter's up query
+// returns — one per scrape target selecting the exporter's Service.
+func upSampleCount(t *testing.T, ctx context.Context, cs kubernetes.Interface) int {
+	t.Helper()
+	body, err := cs.CoreV1().Services("openshift-monitoring").ProxyGet("http", "prometheus-operated", "web", "/api/v1/query", map[string]string{"query": `up{namespace="stackrox",service="monitoring-proof-exporter"}`}).DoRaw(ctx)
+	if err != nil {
+		t.Fatalf("reading the up query through the service proxy: %v", err)
+	}
+	var answer struct {
+		Data struct {
+			Result []struct {
+				Value []any `json:"value"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &answer); err != nil {
+		t.Fatalf("parsing the up query's answer: %v", err)
+	}
+	return len(answer.Data.Result)
 }
 
 // requireOnlyMonitoringLayerFails reads a verify's CheckResults over

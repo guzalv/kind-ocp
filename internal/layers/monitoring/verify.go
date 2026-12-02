@@ -3,6 +3,7 @@ package monitoring
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -70,6 +71,54 @@ func exporterContainerImage(deployment *appsv1.Deployment) string {
 		}
 	}
 	return ""
+}
+
+// prometheusScopeProblems reports every way the live Prometheus
+// instance's input surface drifts from the shape the layer renders, as
+// failure detail lines. The instance is the monitoring stack's input
+// surface: whoever can write a ServiceMonitor or PrometheusRule inside
+// its scope controls what it scrapes and which rules it evaluates, and
+// the scrape credentials and HTTP destinations a ServiceMonitor names
+// are the Prometheus pod's own reach, not something its RBAC bounds —
+// RBAC governs Kubernetes discovery, never what a scrape configuration
+// uses or where it connects. The rendered shape is therefore part of
+// the layer's security contract, and drift is a finding even though
+// the proof still passes: a namespace selector drifted from the
+// render changes which namespaces' objects become the instance's
+// inputs (an empty one selects every namespace, past the boundary the
+// operator's watch was scoped to), and a missing or false
+// arbitraryFSAccessThroughSMs.deny reopens the file-backed scrape
+// credentials the denial makes the operator refuse (a bearerTokenFile,
+// a TLS config naming files — the channel to the files the Prometheus
+// pod can read, its mounted ServiceAccount token among them).
+func prometheusScopeProblems(prom *unstructured.Unstructured) []string {
+	var problems []string
+	deny, found, err := unstructured.NestedBool(prom.Object, "spec", "arbitraryFSAccessThroughSMs", "deny")
+	switch {
+	case err != nil:
+		problems = append(problems, fmt.Sprintf("reading the %s Prometheus's spec.arbitraryFSAccessThroughSMs.deny: %v", prometheusName, err))
+	case !found || !deny:
+		problems = append(problems, fmt.Sprintf("the %s Prometheus's arbitraryFSAccessThroughSMs.deny is %s, want true — the protection that makes the operator refuse a selected ServiceMonitor carrying file-backed scrape credentials (a bearerTokenFile, a TLS config naming files); without it, whoever can write a ServiceMonitor inside the instance's scope can point the instance's scrapes at files the Prometheus pod can read, its mounted ServiceAccount token among them", prometheusName, boolWord(found, deny)))
+	}
+	for _, field := range []string{"serviceMonitorNamespaceSelector", "ruleNamespaceSelector"} {
+		want := namespaceNameSelector(proofNamespace)
+		got, found, err := unstructured.NestedFieldNoCopy(prom.Object, "spec", field)
+		switch {
+		case err != nil:
+			problems = append(problems, fmt.Sprintf("reading the %s Prometheus's spec.%s: %v", prometheusName, field, err))
+		case !found || !reflect.DeepEqual(got, want):
+			problems = append(problems, fmt.Sprintf("the %s Prometheus's %s is %+v, want the render's scoping to %s — the namespace selectors are the instance's input surface: a drifted one changes which namespaces' ServiceMonitors and PrometheusRules become this instance's inputs (an empty selector selects every namespace)", prometheusName, field, got, proofNamespace))
+		}
+	}
+	return problems
+}
+
+// boolWord renders a possibly-absent boolean for a failure line.
+func boolWord(found bool, value bool) string {
+	if !found {
+		return "absent"
+	}
+	return fmt.Sprintf("%t", value)
 }
 
 // catalogDeliveryProblems is Verify's catalog check: the delivery a
