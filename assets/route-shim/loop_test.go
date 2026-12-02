@@ -837,6 +837,148 @@ func TestLoopSelectorlessBackendIsRevokedWhenTheDomainReadFails(t *testing.T) {
 	}
 }
 
+// The same failed read over an UNCHANGED backend is not a revocation:
+// the standing NodePort still serves exactly what the Route selects,
+// so the reconcile reports the read's own failure for the next pass
+// to retry and writes nothing — the admission stands. The revocation
+// the changed-backend regression pins is drift-gated, not
+// read-failure-gated.
+func TestLoopUnchangedBackendKeepsItsNodePortWhenTheDomainReadFails(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", nil)) // hostless: the pass reads the domain
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created while the Route was admitted")
+	}
+
+	api.failDomainReads = true
+	marker := api.callCount()
+	err := runPass(ctx, s)
+	if err == nil || !strings.Contains(err.Error(), "reading the domain source") {
+		t.Fatalf("err = %v, want the domain-read failure named for the next pass to retry", err)
+	}
+	if api.service() == nil {
+		t.Fatal("the unchanged backend's NodePort was revoked by a read failure it survives")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "True" {
+		t.Fatalf("condition = %+v, want the standing admission kept: the exposure still serves the selected backend", cond)
+	}
+	for _, call := range api.callsSince(marker) {
+		if strings.HasPrefix(call, "POST") || strings.HasPrefix(call, "PUT") || strings.HasPrefix(call, "DELETE") {
+			t.Errorf("the failed read over a matching exposure produced the write %q; only reads should happen", call)
+		}
+	}
+
+	// The read recovers: the settled Route still costs nothing but
+	// reads.
+	api.failDomainReads = false
+	marker = api.callCount()
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range api.callsSince(marker) {
+		if strings.HasPrefix(call, "POST") || strings.HasPrefix(call, "PUT") || strings.HasPrefix(call, "DELETE") {
+			t.Errorf("the recovered pass produced the write %q; a settled Route costs only reads", call)
+		}
+	}
+}
+
+// An admitted hostless Route whose backend CHANGES to another valid
+// Service is revoked even while the domain read fails: nothing about
+// the new backend is refusable, so the only verdict the read gates is
+// the replacement's admission — and the old exposure must not survive
+// to serve a backend the Route no longer selects. The resolved
+// backend is in hand before the read, so the mismatch on the owned
+// NodePort is drift this pass can see: it is revoked through the
+// ownership-checked removal, the status records the failed read as
+// its own refusal (distinct from NoDomainSource — the source was
+// never read), and nothing is admitted until the read recovers, at
+// which point the Route converges on the NEW backend's selector and
+// port.
+func TestLoopChangedBackendIsRevokedWhenTheDomainReadFails(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", nil)) // hostless: the pass reads the domain
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	owned := api.service()
+	if owned == nil {
+		t.Fatal("setup: the owned Service was not created while the Route was admitted")
+	}
+	// The admitted exposure serves the original backend web.
+	if sel := owned["spec"].(map[string]any)["selector"].(map[string]any); sel["app"] != "web" {
+		t.Fatalf("setup: the owned Service's selector = %v, want the original backend's", sel)
+	}
+
+	// The domain read starts failing and the Route's backend changes
+	// to a different, valid Service: the mismatch on the owned
+	// NodePort is already decidable, so the reconcile must resolve it
+	// instead of dying on the read.
+	api.failDomainReads = true
+	changedBackend := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]any{"name": "web2", "namespace": "stackrox", "uid": "target-svc-uid-2"},
+		"spec": map[string]any{
+			"selector": map[string]any{"app": "web2"},
+			"ports":    []any{map[string]any{"name": "http", "port": 8080, "targetPort": "webhttp2"}},
+		},
+	}
+	api.seedService(changedBackend)
+	retargeted := testRoute("central", func(r *route) { r.Spec.To.Name = "web2" })
+	retargeted.Status = api.routeStatus().Status
+	api.seedRoute(retargeted)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatalf("the backend-changed Route's reconcile failed on the domain read instead of resolving the mismatch it can already see: %v", err)
+	}
+	if api.service() != nil {
+		t.Fatal("the backend-changed Route kept its NodePort Service while the domain read failed: it served a backend the Route no longer selected")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonDomainReadFailed {
+		t.Fatalf("condition = %+v, want Admitted/False naming the failed domain read — a replacement must not be admitted before the read succeeds", cond)
+	}
+
+	// The domain read recovers: the Route is admitted again, now on
+	// the new backend's selector and port.
+	api.failDomainReads = false
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	converged := api.service()
+	if converged == nil {
+		t.Fatal("the Route did not converge back after the domain read recovered")
+	}
+	spec := converged["spec"].(map[string]any)
+	if sel := spec["selector"].(map[string]any); sel["app"] != "web2" {
+		t.Errorf("selector = %v, want the new backend's", sel)
+	}
+	port := spec["ports"].([]any)[0].(map[string]any)
+	if port["port"].(float64) != 8080 || port["targetPort"] != "webhttp2" {
+		t.Errorf("port = %v, want the new backend's resolved port", port)
+	}
+	ing := api.routeStatus().Status.Ingress[0]
+	if ing.Conditions[0].Status != "True" {
+		t.Fatalf("condition = %+v, want Admitted/True after the heal", ing.Conditions[0])
+	}
+	if ing.Host != "central-stackrox.apps.example.com" {
+		t.Errorf("host = %q, want the domain-derived one after the heal", ing.Host)
+	}
+}
+
 // A backend change (the target Service's selector and port) converges
 // onto the owned Service, carrying the allocated nodePort.
 func TestLoopBackendUpdateConverges(t *testing.T) {

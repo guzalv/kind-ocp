@@ -42,6 +42,37 @@ var (
 	itICGVR    = schema.GroupVersionResource{Group: "operator.openshift.io", Version: "v1", Resource: "ingresscontrollers"}
 )
 
+// routeStatusIngress reads one live Route's status.ingress[0] and its
+// Admitted condition through checked reads, so a malformed status
+// fails the wait with a diagnostic instead of panicking. A nil
+// condition means none is written yet (or the shape is unreadable);
+// why says which. The entry is returned for the fields beside the
+// conditions.
+func routeStatusIngress(live *unstructured.Unstructured) (entry, cond map[string]any, why string) {
+	ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
+	if len(ingress) == 0 {
+		return nil, nil, "no status.ingress yet"
+	}
+	entry, ok := ingress[0].(map[string]any)
+	if !ok {
+		return nil, nil, fmt.Sprintf("status.ingress[0] is %T, want an object", ingress[0])
+	}
+	rawConditions, ok := entry["conditions"].([]any)
+	if !ok {
+		return nil, nil, fmt.Sprintf("status.ingress[0].conditions is %T, want a list", entry["conditions"])
+	}
+	for _, c := range rawConditions {
+		cond, ok := c.(map[string]any)
+		if !ok {
+			return nil, nil, fmt.Sprintf("a condition is %T, want an object", c)
+		}
+		if cond["type"] == "Admitted" {
+			return entry, cond, ""
+		}
+	}
+	return entry, nil, "no Admitted condition yet"
+}
+
 // TestCreateWithRouteShimLayer exercises the route-shim layer end to
 // end on a real Docker daemon: create with the three-layer profile
 // (the controller image built and loaded at create), verify passes,
@@ -206,27 +237,22 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 		if err != nil {
 			return false, err.Error()
 		}
-		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
-		if len(ingress) == 0 {
-			return false, "no status.ingress yet"
+		_, cond, why := routeStatusIngress(live)
+		if cond == nil {
+			return false, why
 		}
-		entry, _ := ingress[0].(map[string]any)
-		conditions, _ := entry["conditions"].([]any)
-		for _, c := range conditions {
-			cond, _ := c.(map[string]any)
-			if cond["type"] == "Admitted" && cond["status"] == "True" {
-				svc, err := cs.CoreV1().Services("stackrox").Get(ctx, "it-route-shim-route-shim", metav1.GetOptions{})
-				if err != nil {
-					return false, fmt.Sprintf("reading the owned Service: %v", err)
-				}
-				owned = svc
-				return true, ""
+		if cond["status"] == "True" {
+			svc, err := cs.CoreV1().Services("stackrox").Get(ctx, "it-route-shim-route-shim", metav1.GetOptions{})
+			if err != nil {
+				return false, fmt.Sprintf("reading the owned Service: %v", err)
 			}
-			if cond["type"] == "Admitted" && cond["status"] == "False" {
-				return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
-			}
+			owned = svc
+			return true, ""
 		}
-		return false, "no Admitted condition yet"
+		if cond["status"] == "False" {
+			return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
+		}
+		return false, fmt.Sprintf("Admitted=%v", cond["status"])
 	}); err != nil {
 		t.Fatalf("the route-shim controller did not serve the Route: %v", err)
 	}
@@ -237,8 +263,10 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
-	entry := ingress[0].(map[string]any)
+	entry, _, why := routeStatusIngress(live)
+	if entry == nil {
+		t.Fatalf("reading the served Route's status: %s", why)
+	}
 	wantHost := "it-route-shim-stackrox." + domain
 	if host, _ := entry["host"].(string); host != wantHost {
 		t.Errorf("status.ingress[0].host = %q, want the domain-derived %q", host, wantHost)
@@ -431,23 +459,14 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 			if err != nil {
 				return false, err.Error()
 			}
-			ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
-			if len(ingress) == 0 {
-				return false, "no status.ingress yet"
+			_, cond, why := routeStatusIngress(live)
+			if cond == nil {
+				return false, why
 			}
-			entry, _ := ingress[0].(map[string]any)
-			conditions, _ := entry["conditions"].([]any)
-			for _, c := range conditions {
-				cond, _ := c.(map[string]any)
-				if cond["type"] != "Admitted" {
-					continue
-				}
-				if cond["status"] == "False" && cond["reason"] == r.wantReason {
-					return true, ""
-				}
-				return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
+			if cond["status"] == "False" && cond["reason"] == r.wantReason {
+				return true, ""
 			}
-			return false, "no Admitted condition yet"
+			return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
 		}); err != nil {
 			t.Fatalf("the %s Route was not refused with %s: %v", r.name, r.wantReason, err)
 		}
@@ -505,34 +524,36 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 	t.Cleanup(func() {
 		_ = kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Delete(context.Background(), lost.GetName(), metav1.DeleteOptions{})
 	})
-	// The premise: the Route is admitted, with its owned NodePort.
+	// The premise: the Route is admitted AND owns an allocated NodePort
+	// — the later NotFound assertion is only meaningful against an
+	// exposure this Route actually held.
 	if err := kube.WaitForCondition(ctx, 2*time.Minute, "the lost-backend Route to be admitted", "the lost-backend Route was not admitted", func(ctx context.Context) (bool, string) {
 		live, err := kubeClient.Dynamic.Resource(itRouteGVR).Namespace("stackrox").Get(ctx, lost.GetName(), metav1.GetOptions{})
 		if err != nil {
 			return false, err.Error()
 		}
-		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
-		if len(ingress) == 0 {
-			return false, "no status.ingress yet"
+		_, cond, why := routeStatusIngress(live)
+		if cond == nil {
+			return false, why
 		}
-		entry, _ := ingress[0].(map[string]any)
-		for _, c := range entry["conditions"].([]any) {
-			cond, _ := c.(map[string]any)
-			if cond["type"] != "Admitted" {
-				continue
-			}
-			if cond["status"] != "True" {
-				return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
-			}
-			return true, ""
+		if cond["status"] != "True" {
+			return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
 		}
-		return false, "no Admitted condition yet"
+		svc, err := cs.CoreV1().Services("stackrox").Get(ctx, lost.GetName()+"-route-shim", metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Sprintf("reading the owned Service: %v", err)
+		}
+		if svc.Spec.Type != corev1.ServiceTypeNodePort || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].NodePort == 0 {
+			return false, fmt.Sprintf("the owned Service is not a NodePort carrying an allocated port: %+v", svc.Spec)
+		}
+		return true, ""
 	}); err != nil {
 		t.Fatalf("the lost-backend Route was not admitted first: %v", err)
 	}
 	// The domain read goes forbidden, and the controller's own log
-	// line proves the failure is live before the backend goes: only
-	// then does the deletion test the ordering rather than the
+	// line proves the failure is live before the backend goes: the
+	// line must name this Route's reconcile dying on the 403 read —
+	// only then does the deletion test the ordering rather than the
 	// outcome.
 	if err := cs.RbacV1().RoleBindings("openshift-ingress-operator").Delete(ctx, "route-shim-controller-domain", metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("deleting the domain-read RoleBinding: %v", err)
@@ -547,10 +568,14 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 		if err != nil {
 			return false, err.Error()
 		}
-		if strings.Contains(logs, "reading the domain source") {
-			return true, ""
+		for _, line := range strings.Split(logs, "\n") {
+			if strings.Contains(line, "reconciling Route stackrox/"+lost.GetName()+":") &&
+				strings.Contains(line, "reading the domain source") &&
+				strings.Contains(line, "403") {
+				return true, ""
+			}
 		}
-		return false, "no domain-read failure logged yet"
+		return false, "no 403 domain-read failure logged for this Route yet"
 	}); err != nil {
 		t.Fatalf("the domain read kept succeeding after the RoleBinding deletion: %v", err)
 	}
@@ -565,22 +590,14 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 		if err != nil {
 			return false, err.Error()
 		}
-		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
-		if len(ingress) == 0 {
-			return false, "no status.ingress yet"
+		_, cond, why := routeStatusIngress(live)
+		if cond == nil {
+			return false, why
 		}
-		entry, _ := ingress[0].(map[string]any)
-		for _, c := range entry["conditions"].([]any) {
-			cond, _ := c.(map[string]any)
-			if cond["type"] != "Admitted" {
-				continue
-			}
-			if cond["status"] == "False" && cond["reason"] == "BackendNotFound" {
-				return true, ""
-			}
-			return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
+		if cond["status"] == "False" && cond["reason"] == "BackendNotFound" {
+			return true, ""
 		}
-		return false, "no Admitted condition yet"
+		return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
 	}); err != nil {
 		t.Fatalf("the backend-lost Route was not refused while the domain read failed: %v", err)
 	}
@@ -752,25 +769,17 @@ func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 		if err != nil {
 			return false, err.Error()
 		}
-		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
-		if len(ingress) == 0 {
-			return false, "no status.ingress yet"
+		entry, cond, why := routeStatusIngress(live)
+		if cond == nil {
+			return false, why
 		}
-		entry, _ := ingress[0].(map[string]any)
-		for _, c := range entry["conditions"].([]any) {
-			cond, _ := c.(map[string]any)
-			if cond["type"] != "Admitted" {
-				continue
-			}
-			if cond["status"] != "False" || cond["reason"] != "NoDomainSource" {
-				return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
-			}
-			if host, _ := entry["host"].(string); host != "" {
-				return false, fmt.Sprintf("a hostless Route was given host %q with no domain source", host)
-			}
-			return true, ""
+		if cond["status"] != "False" || cond["reason"] != "NoDomainSource" {
+			return false, fmt.Sprintf("Admitted=%v reason=%v", cond["status"], cond["reason"])
 		}
-		return false, "no Admitted condition yet"
+		if host, _ := entry["host"].(string); host != "" {
+			return false, fmt.Sprintf("a hostless Route was given host %q with no domain source", host)
+		}
+		return true, ""
 	}); err != nil {
 		t.Fatalf("the no-domain refusal did not hold live: %v", err)
 	}
@@ -815,30 +824,22 @@ func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 		if err != nil {
 			return false, err.Error()
 		}
-		ingress, _, _ := unstructured.NestedSlice(live.Object, "status", "ingress")
-		if len(ingress) == 0 {
-			return false, "no status.ingress yet"
+		_, cond, why := routeStatusIngress(live)
+		if cond == nil {
+			return false, why
 		}
-		entry, _ := ingress[0].(map[string]any)
-		for _, c := range entry["conditions"].([]any) {
-			cond, _ := c.(map[string]any)
-			if cond["type"] != "Admitted" {
-				continue
-			}
-			if cond["status"] != "True" {
-				return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
-			}
-			svc, err := cs.CoreV1().Services("stackrox").Get(ctx, hosted.GetName()+"-route-shim", metav1.GetOptions{})
-			if err != nil {
-				return false, fmt.Sprintf("reading the owned Service: %v", err)
-			}
-			if svc.Spec.Type != corev1.ServiceTypeNodePort || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].NodePort == 0 {
-				return false, fmt.Sprintf("the owned Service is not a NodePort carrying an allocated port: %+v", svc.Spec)
-			}
-			nodePort = svc.Spec.Ports[0].NodePort
-			return true, ""
+		if cond["status"] != "True" {
+			return false, fmt.Sprintf("not admitted: %v %v", cond["reason"], cond["message"])
 		}
-		return false, "no Admitted condition yet"
+		svc, err := cs.CoreV1().Services("stackrox").Get(ctx, hosted.GetName()+"-route-shim", metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Sprintf("reading the owned Service: %v", err)
+		}
+		if svc.Spec.Type != corev1.ServiceTypeNodePort || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].NodePort == 0 {
+			return false, fmt.Sprintf("the owned Service is not a NodePort carrying an allocated port: %+v", svc.Spec)
+		}
+		nodePort = svc.Spec.Ports[0].NodePort
+		return true, ""
 	}); err != nil {
 		t.Fatalf("the explicit-host Route was not admitted in the no-domain profile: %v", err)
 	}

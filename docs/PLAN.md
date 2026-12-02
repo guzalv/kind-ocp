@@ -4090,6 +4090,86 @@ Per-increment sections land below as the increments land.
    round touches exactly the controller's decision core and loop, its
    two test files, and the integration suite — no README, no pins, no
    examples, no `.github/`.
+- Security round 2026-12-02 (the gate's P1, one residual gap in the
+  round above, plus the P2s, all fixed):
+
+   1. *A failed domain read still left a NodePort serving a backend
+      the Route no longer selects.* The round above moved every
+      conclusive refusal ahead of the domain read, but the
+      changed-backend case is not a refusal: a Route retargeted from
+      one valid Service to another passes `backendRefusal`, and the
+      read error then exited `reconcileRoute` before the owned
+      NodePort was ever inspected — the mismatch was already decidable
+      (the resolved backend was in hand), yet the old exposure stood
+      with its copied selector and the Route stayed Admitted=True
+      until the read recovered. The verify gate's repro (committed
+      folded into the house tests, below) demonstrated all three
+      symptoms on the fake-apiserver harness. Fix: the resolved
+      backend `backendRefusal` returns now feeds
+      `resolveFailedDomainRead` — under a failed read, the Service
+      this Route's UID owns is compared against it
+      (`ownedExposureDrifts`, the same `serviceMatches` the admit path
+      converges through, ownership-gated so a foreign or stale object
+      under the derived name is decide's to refuse, never drift this
+      path may revoke). A mismatched exposure is revoked through the
+      same ownership-checked, UID-preconditioned removal every refusal
+      takes, and the status records the failed read as its own
+      refusal, `DomainSourceReadFailed` — distinct from
+      `NoDomainSource`, which names a source that was read and found
+      empty. Nothing is admitted in its place: the replacement's host
+      is the value the failed read owed. A matching exposure is
+      legitimate and left standing — the failed read blocks the
+      replacement's admission, it does not revoke what still serves
+      the backend the Route selects; the read's own error propagates
+      for the next pass to retry, exactly as before. Regressions, each
+      proven to bite by mutation via `go test -overlay` (the working
+      tree untouched): `TestLoopChangedBackendIsRevokedWhenTheDomainReadFails`
+      — the gate's repro folded into the house style, asserting the
+      revocation while the read fails (Admitted=False/
+      DomainSourceReadFailed, owned Service gone) and the heal onto
+      the NEW backend's selector and port with the domain-derived host
+      once the read recovers; with the drift resolution removed (the
+      pre-fix plain error return) it fails alone, reproducing the
+      finding's exact symptom — the reconcile dies on the 403 read
+      while the old NodePort stands. `TestLoopUnchangedBackendKeepsItsNodePortWhenTheDomainReadFails`
+      pins the gate's other edge — an unchanged backend keeps its
+      exposure, its standing admission, and costs only reads while the
+      read fails and after it recovers; with the drift gate removed
+      (revoke on every failed read) it fails alone at the first
+      assertion, proving the revocation is drift-gated, not
+      read-failure-gated.
+   2. *P2, both gates: the live revocation regression's premise and
+      reads.* The premise wait now proves the specific Route owns an
+      allocated NodePort (a NodePort-typed Service with one allocated
+      port) before the RoleBinding and backend deletions run — the
+      later NotFound assertion can no longer pass vacuously. The
+      domain-read log wait matches the lost-backend Route's name,
+      "reading the domain source", and the 403 on one log line, so a
+      domain-read error from any other Route can no longer stand in
+      for the proof. Every status-reading wait in the suite (and the
+      served-Route host read after it) now goes through one shared
+      checked read, `routeStatusIngress` — a malformed
+      status.ingress or conditions shape fails with a diagnostic
+      instead of panicking on the unchecked `[]any` casts.
+
+   Verified live (2026-12-02, Docker Desktop 28.1.1, the daemon idle —
+   0 containers — checked before the runs): the hermetic suite fresh
+   (`-count=1`) passes, 38 packages, golangci-lint reports 0 issues,
+   `go vet` is clean plain and with the integration tag, the changed
+   package passes under `-race`, and check-pins exits 0 with the same
+   four pre-existing advisory drifts. `TestCreateWithRouteShimLayer`
+   PASS (81.6 s — the hardened revocation-ordering proof inline: the
+   premise wait held the allocated NodePort, the same-line 403 log
+   match held, the refusal and NotFound assertions held),
+   `TestRouteShimWithoutPlatformObjects` PASS (60.0 s), and
+   `TestCreateDefaultCountFullProfileAndVerify` PASS (275.5 s) with
+   all eight layers on both clusters, no leftover clusters or
+   containers after. The controller image's content hash rolled with
+   the controller source: `sha256-fddfbd6c9932a267` (was
+   `sha256-9ef34cca889309f0`), built and loaded in the live runs.
+   Scope held: the controller's loop and its two test files, the
+   integration suite, and this record — no README, no pins, no
+   examples, no `.github/`.
 
 ### The monitoring layer (increment 4)
 

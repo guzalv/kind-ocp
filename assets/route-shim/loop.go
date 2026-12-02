@@ -130,6 +130,51 @@ func (s *shim) domain(ctx context.Context) (domain, error) {
 	return domain(ic.Spec.Domain), nil
 }
 
+// resolveFailedDomainRead settles a hostless Route whose domain read
+// failed after its face and its backend settled nothing. The resolved
+// backend is in hand, so the exposure this Route owns is compared
+// against it: a NodePort that no longer serves the backend the Route
+// selects is drift this pass can see, and it is revoked through the
+// same ownership-checked removal every refusal takes, the status
+// recording the failed read as its own refusal — no replacement is
+// admitted, because its host is the value the failed read owed. A
+// matching exposure is legitimate and left standing; the read's own
+// failure propagates for the next pass to retry.
+func (s *shim) resolveFailedDomainRead(ctx context.Context, r route, b backend, readErr error) error {
+	drift, err := s.ownedExposureDrifts(ctx, r, b)
+	if err != nil {
+		return err
+	}
+	if !drift {
+		return fmt.Errorf("reading the domain source (the IngressController default in openshift-ingress-operator): %w", readErr)
+	}
+	if err := s.removeOwnedService(ctx, r); err != nil {
+		return err
+	}
+	return s.writeStatus(ctx, r, refuse(reasonDomainReadFailed, fmt.Sprintf(
+		"reading the domain source (the IngressController default in openshift-ingress-operator) failed: %v — the owned NodePort no longer served the backend the Route selects, so it was removed; nothing is admitted in its place until the read succeeds", readErr)))
+}
+
+// ownedExposureDrifts reports whether the Service this Route owns, if
+// any, no longer serves the resolved backend — the same match the
+// admit path converges through. Only an exposure this Route's UID
+// owns counts: a foreign or stale object under the derived name is
+// decide's to refuse once the read succeeds, never drift this path
+// may revoke.
+func (s *shim) ownedExposureDrifts(ctx context.Context, r route, b backend) (bool, error) {
+	stored, err := s.getService(ctx, r.Metadata.Namespace, shimServiceName(r.Metadata.Name))
+	if err != nil {
+		if isNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading the owned Service %s/%s: %w", r.Metadata.Namespace, shimServiceName(r.Metadata.Name), err)
+	}
+	if ownershipOf(stored, r) != ownedByThisRoute {
+		return false, nil
+	}
+	return !stored.serviceMatches(b), nil
+}
+
 // reconcileRoute is one Route's whole path to convergence: gather the
 // inputs, decide, then make the cluster agree. A refusal removes the
 // owned NodePort first and says why in the status — never admitted
@@ -171,7 +216,8 @@ func (s *shim) reconcileRoute(ctx context.Context, r route) error {
 	// own reasons — the Role deleted, an apiserver error — must not
 	// leave standing an exposure the backend already refuses. The
 	// removal and status paths are the same ones every refusal takes.
-	if v, _, refused := backendRefusal(r, svc); refused {
+	v, b, refused := backendRefusal(r, svc)
+	if refused {
 		if err := s.removeOwnedService(ctx, r); err != nil {
 			return err
 		}
@@ -181,11 +227,17 @@ func (s *shim) reconcileRoute(ctx context.Context, r route) error {
 	if r.Spec.Host == "" {
 		d, err := s.domain(ctx)
 		if err != nil {
-			return fmt.Errorf("reading the domain source (the IngressController default in openshift-ingress-operator): %w", err)
+			// The read failed, but the resolved backend is already in
+			// hand: a standing NodePort it no longer serves is drift
+			// this pass can see and revoke, while a matching exposure
+			// is legitimate — the failed read blocks the replacement's
+			// admission, it does not revoke what still serves the
+			// backend the Route selects.
+			return s.resolveFailedDomainRead(ctx, r, b, err)
 		}
 		dom = d
 	}
-	v := decide(r, svc, dom)
+	v = decide(r, svc, dom)
 
 	if !v.admitted {
 		if err := s.removeOwnedService(ctx, r); err != nil {

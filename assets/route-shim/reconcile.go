@@ -36,6 +36,7 @@ const (
 // can act on; the message under it says exactly what the shim lacks.
 const (
 	reasonNoDomainSource   = "NoDomainSource"
+	reasonDomainReadFailed = "DomainSourceReadFailed"
 	reasonUnsupportedTLS   = "UnsupportedTermination"
 	reasonUnsupportedName  = "UnsupportedRouteName"
 	reasonBackendMissing   = "BackendNotFound"
