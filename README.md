@@ -130,7 +130,7 @@ records, _ := client.Create(ctx)   // create-or-reuse, layers applied
   `docker.io` (the pinned kind node image and the scc-admission builder
   image), `quay.io` (the OLM operator image), `github.com` (the OLM
   release manifests, on every full-profile create), and
-  `raw.githubusercontent.com` (the 18 OpenShift API CRDs, at the pinned
+  `raw.githubusercontent.com` (the 19 OpenShift API CRDs, at the pinned
   `openshift/api` commit). The install line uses `github.com` and
   `raw.githubusercontent.com` for the same content.
 - **umask 002** (the Debian `usergroups` default): other tooling on
@@ -205,24 +205,26 @@ The public surface is at the repo root: `kindocp/` (the provisioning
 façade), `config/`, `layers/` (the layer framework), and `provider/`
 (the runtime boundary future runtimes plug into). Implementations are
 under `internal/`: kind-as-library (`internal/provider/kind/`, pinned in
-go.mod), state, kube helpers, and `internal/layers/<name>/` for the six
-builtin layers. Supporting trees: `assets/` (embedded manifests +
-webhook source), `tools/` (regeneration and pinning tools),
-`test/integration/`, `examples/stackrox` and `examples/strimzi`
+go.mod), state, kube helpers, and `internal/layers/<name>/` for the
+eight builtin layers. Supporting trees: `assets/` (embedded manifests +
+webhook and controller source), `tools/` (regeneration and pinning
+tools), `test/integration/`, `examples/stackrox` and `examples/strimzi`
 (example only), and
 `internal/verify/` (the CO proof, imported only by tests, never by
 create).
 
-### The six layers (profile `full`, in apply order)
+### The eight layers (profile `full`, in apply order)
 
 | # | Layer | What it does | Verify check |
 |---|---|---|---|
 | 1 | `config-openshift` | 13 placeholder `config.openshift.io` CRDs + the 3 singletons (APIServer, Infrastructure, ClusterVersion), Infrastructure status via the status subresource | `Infrastructure/cluster` readable with `status.platformStatus` |
 | 2 | `node-labels` | labels control-plane nodes `node-role.kubernetes.io/master=""` (the exact value OLM's CSV nodeSelectors match) | every control-plane node carries the label |
 | 3 | `olm` | upstream OLM (digest-verified release manifests, SSA for the CRDs, rollout waits); drops the floating community catalog and pins the catalog-operator's `:latest` image reference | both deployments Available, `operators.coreos.com/v1alpha1` served |
-| 4 | `openshift-api-crds` | the 18 real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, cached per state root | all 18 Established **and** carrying the real schema (a placeholder swap FAILs) |
-| 5 | `platform-objects` | ~20 singleton objects (namespaces, ConfigMaps, ClusterOperators…) + the `restricted-v2`/`privileged` SCCs, ported from OpenShift and regenerable from pinned upstream commits | both SCCs, the four control-plane ConfigMaps, singletons with populated status |
+| 4 | `openshift-api-crds` | the 19 real OpenShift CRDs (config, operator, security, and route groups), fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, cached per state root | all 19 Established **and** carrying the real schema (a placeholder swap FAILs) |
+| 5 | `platform-objects` | ~20 singleton objects (namespaces, ConfigMaps, ClusterOperators…) + the standard SCC set (13, `nonroot-v2` included), ported from OpenShift and regenerable from pinned upstream commits | every SCC of the set, the four control-plane ConfigMaps, singletons with populated status |
 | 6 | `scc-admission` | a Go mutating webhook that emulates SCC UID injection — see [What is proven](#what-is-proven); its image is built at create time and loaded into each cluster | a probe pod in a watched namespace runs with the injected UID |
+| 7 | `route-shim` | a Go controller that gives Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route; `status.ingress` populated the way the real router shapes it); its image is built at create time and loaded into each cluster | a throwaway Route over a serving pod is fetched back through its NodePort, and everything is cleaned up |
+| 8 | `monitoring` | the `monitoring.coreos.com/v1` CRDs plus the prometheus operator through a pinned OLM catalog, and one kind-scale Prometheus instance in `openshift-monitoring` — the surface a deploying consumer's OpenShift mode needs (the StackRox charts' ServiceMonitors and PrometheusRules land there); the instance's web listener is closed to workloads by a default-deny NetworkPolicy on the governing Service's pod set (the pinned operand's CVE-2026-42154 has no fixed release inside the pinned operator's matrix — the boundary is the compensating control) | a proof exporter is scraped through a chart-shaped ServiceMonitor, a chart-shaped PrometheusRule's group is loaded and evaluated, both read through the Prometheus HTTP API, and the web listener's closure is proven live: one benign dialer pod from the workload namespace runs a control dial that must connect and a verdict dial the boundary must refuse |
 
 `minimal` applies none (a plain kind cluster). Custom profiles select any
 subset; per-cluster overrides can run one cluster differently (for example
@@ -490,10 +492,14 @@ procedure. All of them are covered by the same weekly
 | kind node image | `kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed` | `kindNodeImage` |
 | OLM release | `v0.46.0` (release manifests verified against reviewed SHA-256 digests `2ecd51a3…`, `3a6cd5ca…`) | `layers.olm.version` (an override has no reviewed digest) |
 | OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` |
-| openshift/api CRDs (18) | the exact commit go.mod pins (`v0.0.0-20260317165824-54a3998d81eb`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
+| openshift/api CRDs (19) | the exact commit go.mod pins (`v0.0.0-20260317165824-54a3998d81eb`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
 | platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
 | scc-admission scope | watched namespace `scc-probe`, injected UID `1001` | `layers.scc-admission.*` |
+| route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
+| route-shim scope | watched namespace `stackrox` (where the StackRox example releases its charts) | `layers.route-shim.*` |
+| monitoring catalog (layer) | the operatorhub.io bundle `prometheus@sha256:edcb67e4…` (CSV `0.70.0`; the operator and config-reloader images digest-pinned through its rewrite table, the Prometheus operand `v2.48.0` pinned beside them), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `internal/layers/monitoring/catalog` | constants in `internal/layers/monitoring/monitoringpins` — `make pin-monitoring-catalog` |
+| monitoring proof exporter builder | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's and route-shim's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
 | kind-ocp release (consumer actions) | `v0.1.1` via `go install` | `kind_ocp_version` action input |
 | Go toolchain (consumer actions) | `1.27.4` (the pinned release's go.mod minimum) | `go_version` action input |
 | actions used by the consumer actions | `actions/setup-go v7.1.0` (create + delete), `actions/checkout v7.0.1` (self-test), SHA-pinned | edit `.github/actions/{create,delete}/action.yml` and
@@ -511,41 +517,50 @@ Bump procedures for every pin, and the CI policy, live in
 
 Measured on this repo's development machine — Apple M4 Pro, macOS 27.2.1,
 Docker Desktop (daemon 28.1.1, 14 CPUs, 7.65 GiB RAM, overlayfs) — with
-the default `create` (2 clusters, profile `full`) unless noted. Your
+the default `create` (2 clusters, profile `full`, all eight layers)
+unless noted. Your
 numbers will differ; the shape is what transfers.
 
 | Operation | Measured |
 |---|---|
-| cold `create` (node + builder images pulled, fresh state root) | 105 s |
-| warm `create` (images cached, fresh state root) | 85 s |
-| re-run `create` over the same prefix (full reuse — the recovery path) | 8 s |
+| cold `create` (node + builder images pulled, fresh state root) | 279 s |
+| warm `create` (images cached, fresh state root) | 273 s |
+| re-run `create` over the same prefix (full reuse — the recovery path) | 20 s |
 | `delete` (2 clusters + all state) | ~1 s |
-| `verify` (2 clusters, all checks) | 17 s |
-| `create --count 1` (profile `full`, image-cached, fresh state root) | 54 s |
-| `create --count 6` (profile `full`, image-cached, fresh state root) | 109 s |
-| full integration suite, cold CO image pulls | ~17 min |
+| `verify` (2 clusters, all checks) | 27 s |
+| `create --count 1` (profile `full`, image-cached, fresh state root) | 125 s |
+| `create --count 6` (profile `full`, image-cached, fresh state root) | 446 s |
+| full integration suite, cold CO image pulls | ~26.5 min |
 
 The last two `create` rows are the anchors for other counts: cluster 1
 is created alone and clusters 2..N concurrently, so wall time grows
 with the count but well under proportionally until the daemon's CPU
-and RAM saturate — interpolate between 54 s (1 cluster) and 109 s
+and RAM saturate — interpolate between 125 s (1 cluster) and 446 s
 (6 clusters), and treat the daemon's capacity, not kind-ocp's 64-count
-cap, as the real limit.
+cap, as the real limit. Cold and warm have converged at this layer
+count: the dominant cost sits inside the ephemeral node containers,
+where every fresh node pulls the OLM, prometheus operator, reloader,
+and Prometheus images into its own containerd — the daemon-level node
+image is most of what cold adds.
 
 Steady-state cost per cluster, measured with `docker stats` on idle
-clusters: about **1 GiB RAM** and **15–20 % of one CPU** per node
-container (of the 14 the daemon sees). Disk per cluster: a **~1.5 GB**
-anonymous volume (etcd, containerd, logs — it grows with images loaded
-into the cluster) plus a **~4 MB** container layer; the pinned node
-image (~1.3 GB) is pulled once and shared by every cluster on the
-daemon, as is the ~15 MB scc-admission image.
+clusters: about **1.8–2.0 GiB RAM** and **8–20 % of one CPU** per node
+container (of the 14 the daemon sees) — the monitoring stack (one
+Prometheus, the operator, the catalog server, per cluster) roughly
+doubled the six-layer-era ~1 GiB. Disk per cluster: **~1.8 GB** in-node
+containerd storage (etcd, logs, and the images every fresh node pulls
+— it grows with images loaded into the cluster) plus a **~4 MB**
+container layer; the pinned node image (~1.3 GB) is pulled once and
+shared by every cluster on the daemon, as are the three locally built
+layer images (scc-admission, route-shim, monitoring exporter, ~43 MB
+together).
 
-Totals for the default 2-cluster run: roughly **5 GB of images** (the
-node, OLM, builder, and webhook images above — pulled once and shared
-by every cluster on the daemon) plus **~1.5 GB per cluster** in
-volumes. A small disk caps the practical cluster count well below the
-64 limit: budget the shared image set plus ~1.5 GB per cluster, and
-check `docker system df` before raising `--count`.
+A small disk caps the practical cluster count well below the
+64 limit: budget the shared image set plus ~1.8 GB per cluster, and
+check `docker system df` before raising `--count`. With the monitoring
+stack's per-cluster RAM, the daemon's memory — not the 64-count cap —
+is the binding limit well before six full clusters on a 7.65 GiB
+daemon.
 
 `--count` is **hard-capped at 64**: create refuses a larger count up
 front. Within the cap, clusters 2..N are created concurrently with no
@@ -555,12 +570,20 @@ concurrency limiter, so the practical bound is the daemon's capacity.
 
 - Not OpenShift: no OAuth, console, marketplace, image builds,
   MachineConfig remediation, OpenShift routing, or integrated image
-  registry. Routing is absent as a stack — no `Route` API is applied
-  and no router exists to serve one (the applied `ingress` CRDs are
-  API objects only), and the registry's operator and API are not
-  applied at all. `rhcos4-*` node scans cannot work on kind nodes. The
-  layers cover the API surface and admission behavior the targeted
-  workloads need — no more.
+  registry. The `Route` API is served (the real CRD, digest-verified)
+  and a Route carries real reachability — a shim controller programs
+  a NodePort Service behind each admitted Route, selecting the
+  Route's backend, reachable on the cluster node's address — but it
+  is not openshift/router: no router-side TLS termination (`edge`
+  Routes are refused; a `reencrypt` Route is admitted with
+  passthrough semantics, so the client sees the backend's own
+  certificate), the published host is a name only (no DNS resolves
+  it; the reachable address is the NodePort), and nothing stands
+  between Route creation and exposure the way the router's admission
+  and cluster network policy do on a real cluster. The registry's
+  operator and API are not applied at all. `rhcos4-*` node scans
+  cannot work on kind nodes. The layers cover the API surface and
+  admission behavior the targeted workloads need — no more.
 - No StackRox Central/Sensor or Compliance Operator deployment as
   product functionality (example and verification only). Consumers own
   their e2e test suites.

@@ -129,6 +129,37 @@ func TestUpstreamArgumentsRecordedFixturesPass(t *testing.T) {
 	}
 }
 
+// TestAssembleSCCsAssetRefusals pins the assembly's drift refusals: a
+// set member with no manifest, and a manifest for an SCC outside the
+// set, are both errors naming the culprit — the writer and the checker
+// fail loudly when the pin table and the caller drift apart instead of
+// silently dropping or passing content.
+func TestAssembleSCCsAssetRefusals(t *testing.T) {
+	fixtures := func() map[string][]byte {
+		manifests := make(map[string][]byte, len(UpstreamSCCNames))
+		for _, name := range UpstreamSCCNames {
+			manifests[name] = upstreamFixture(t, "scc-"+name+".yaml")
+		}
+		return manifests
+	}
+	t.Run("a missing set member is refused, naming it", func(t *testing.T) {
+		manifests := fixtures()
+		delete(manifests, "nonroot-v2")
+		_, err := AssembleSCCsAsset(manifests)
+		if err == nil || !strings.Contains(err.Error(), "carries no nonroot-v2 manifest") {
+			t.Fatalf("AssembleSCCsAsset(missing nonroot-v2) = %v, want a refusal naming nonroot-v2", err)
+		}
+	})
+	t.Run("a manifest outside the standard set is refused, naming it", func(t *testing.T) {
+		manifests := fixtures()
+		manifests["phantom"] = upstreamFixture(t, "scc-restricted-v2.yaml")
+		_, err := AssembleSCCsAsset(manifests)
+		if err == nil || !strings.Contains(err.Error(), "outside the standard set (phantom)") {
+			t.Fatalf("AssembleSCCsAsset(extra phantom) = %v, want a refusal naming phantom", err)
+		}
+	})
+}
+
 // TestValidateSCCManifest pins the shared SCC identity gate: the
 // pinned commits' real manifests pass, and a body that is not the one
 // SecurityContextConstraints it claims to be is refused naming the
@@ -136,14 +167,10 @@ func TestUpstreamArgumentsRecordedFixturesPass(t *testing.T) {
 // time, so the checker must not report them as drift either.
 func TestValidateSCCManifest(t *testing.T) {
 	restricted := string(upstreamFixture(t, "scc-restricted-v2.yaml"))
-	privileged := string(upstreamFixture(t, "scc-privileged.yaml"))
 
 	t.Run("the recorded fixtures pass", func(t *testing.T) {
-		for name, body := range map[string]string{
-			"restricted-v2": restricted,
-			"privileged":    privileged,
-		} {
-			if err := ValidateSCCManifest([]byte(body), name); err != nil {
+		for _, name := range UpstreamSCCNames {
+			if err := ValidateSCCManifest(upstreamFixture(t, "scc-"+name+".yaml"), name); err != nil {
 				t.Errorf("ValidateSCCManifest(%s): %v", name, err)
 			}
 		}

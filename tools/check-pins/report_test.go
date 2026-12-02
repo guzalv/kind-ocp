@@ -53,7 +53,7 @@ func TestReportRendering(t *testing.T) {
 			bump:      "edit it, then make test",
 			outcome: result{
 				state:   stateDrifted,
-				details: []driftDetail{{kind: driftContent, text: "3 of the 18 consumed manifests changed"}},
+				details: []driftDetail{{kind: driftContent, text: "3 of the 19 consumed manifests changed"}},
 			},
 		},
 		{
@@ -114,7 +114,7 @@ content-drifted entry
   enforcing: somewhere.go (SomeConst)
   bump:      edit it, then make test
   status:    drifted
-    - content change: 3 of the 18 consumed manifests changed
+    - content change: 3 of the 19 consumed manifests changed
 
 unknown entry
   pinned:    pin

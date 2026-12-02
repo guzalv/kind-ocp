@@ -10,9 +10,11 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
+	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
@@ -31,7 +33,7 @@ func fixtureInventory(t *testing.T) []entry {
 // entry fails here (AC-1.1, AC-1.4).
 func TestInventoryEntrySet(t *testing.T) {
 	want := []string{
-		"openshift/api CRDs (18 consumed manifests)",
+		"openshift/api CRDs (19 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
@@ -44,7 +46,13 @@ func TestInventoryEntrySet(t *testing.T) {
 		"Strimzi catalog server image (example)",
 		"Strimzi crane (registry reader)",
 		"Strimzi bundle and CSV image digests (example)",
+		"monitoring crane (registry reader)",
+		"monitoring catalog server image",
+		"monitoring Prometheus operand image",
+		"monitoring bundle and CSV image digests",
 		"scc-admission builder image",
+		"route-shim builder image",
+		"monitoring builder image",
 		"kind-ocp release (consumer actions)",
 		"consumer-action toolchain pins (setup-go, checkout, go_version)",
 	}
@@ -143,19 +151,90 @@ func TestInventoryRecordsTheStrimziCSVDigestExclusion(t *testing.T) {
 	}
 }
 
+// TestInventoryRecordsTheMonitoringBundleExclusion pins the
+// monitoring bundle entry's recorded decision: the bundle and CSV
+// image digests are excluded — no checker wired — with a reason
+// naming the evidence (the operatorhub.io catalog's channel head,
+// digest-only, multi-gigabyte read) and the re-derivation path (make
+// pin-monitoring-catalog, which re-resolves every floating tag and
+// refuses one that moved under its pin).
+func TestInventoryRecordsTheMonitoringBundleExclusion(t *testing.T) {
+	var bundle entry
+	for _, e := range fixtureInventory(t) {
+		if e.name == "monitoring bundle and CSV image digests" {
+			bundle = e
+			break
+		}
+	}
+	if bundle.name == "" {
+		t.Fatal("no inventory entry named \"monitoring bundle and CSV image digests\"")
+	}
+	if bundle.check != nil {
+		t.Error("the monitoring bundle entry wires a checker; the recorded decision is an exclusion")
+	}
+	if bundle.outcome.state != stateExcluded {
+		t.Fatalf("the monitoring bundle entry outcome is %v, want excluded", bundle.outcome.state)
+	}
+	for _, want := range []string{"operatorhub.io catalog", "digest-only", "no tag to compare", "make pin-monitoring-catalog", "re-derives", "both directions"} {
+		if !strings.Contains(bundle.outcome.reason, want) {
+			t.Errorf("the exclusion reason does not name %q: %s", want, bundle.outcome.reason)
+		}
+	}
+}
+
+// TestInventoryRecordsTheBuilderExclusions pins the two new builder
+// entries' recorded decision: the route-shim and monitoring builder
+// images are excluded per-pin — not folded into the scc-admission
+// entry — because each pin is its own layer's constant, deliberately
+// independent (same value today, bumpable alone), and each exclusion
+// names the scc-admission decision it follows.
+func TestInventoryRecordsTheBuilderExclusions(t *testing.T) {
+	cases := []struct{ name, enforcing string }{
+		{"route-shim builder image", "internal/layers/routeshim/render.go"},
+		{"monitoring builder image", "internal/layers/monitoring/monitoringpins/pins.go"},
+	}
+	for _, tc := range cases {
+		var builder entry
+		for _, e := range fixtureInventory(t) {
+			if e.name == tc.name {
+				builder = e
+				break
+			}
+		}
+		if builder.name == "" {
+			t.Fatalf("no inventory entry named %q", tc.name)
+		}
+		if builder.check != nil {
+			t.Errorf("%s: the entry wires a checker; the recorded decision is an exclusion", tc.name)
+		}
+		if builder.outcome.state != stateExcluded {
+			t.Fatalf("%s: the entry outcome is %v, want excluded", tc.name, builder.outcome.state)
+		}
+		if !strings.Contains(builder.enforcing, tc.enforcing) {
+			t.Errorf("%s: enforcing %q does not name %q", tc.name, builder.enforcing, tc.enforcing)
+		}
+		for _, want := range []string{"no reviewed source policy", "scc-admission builder exclusion", "bumpable alone"} {
+			if !strings.Contains(builder.outcome.reason, want) {
+				t.Errorf("%s: the exclusion reason does not name %q: %s", tc.name, want, builder.outcome.reason)
+			}
+		}
+	}
+}
+
 // TestInventoryWiresTheLandedCheckers pins the checker wiring: the
-// ten landed source checks are attached to their entries with their
-// own host allowlists, and only those. Each wired checker runs
+// thirteen landed source checks are attached to their entries with
+// their own host allowlists, and only those. Each wired checker runs
 // through the driver's own construction against the canned sources,
-// and classifies: seven current against the real pinned bytes, and
-// OLM, the Quay :master pins, and the Strimzi catalog server image
+// and classifies: eight current against the real pinned bytes, and
+// OLM, the Quay :master pins, the Strimzi catalog server image, and
+// the monitoring catalog server and Prometheus operand images
 // drifted — their synthetic canned bodies cannot hash to the
 // production reviewed digests.
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
 	wantState := map[string]state{
-		"openshift/api CRDs (18 consumed manifests)":       stateCurrent,
+		"openshift/api CRDs (19 consumed manifests)":       stateCurrent,
 		"kind node image and kind library":                 stateCurrent,
 		"OLM release and its configmap registry image":     stateDrifted,
 		"platform-objects managed content":                 stateCurrent,
@@ -165,6 +244,9 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"Strimzi operator release (example)":               stateCurrent,
 		"Strimzi catalog server image (example)":           stateDrifted,
 		"Strimzi crane (registry reader)":                  stateCurrent,
+		"monitoring crane (registry reader)":               stateCurrent,
+		"monitoring catalog server image":                  stateDrifted,
+		"monitoring Prometheus operand image":              stateDrifted,
 	}
 	var wired []string
 	for _, e := range entries {
@@ -185,7 +267,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		}
 	}
 	want := []string{
-		"openshift/api CRDs (18 consumed manifests)",
+		"openshift/api CRDs (19 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
@@ -195,6 +277,9 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"Strimzi operator release (example)",
 		"Strimzi catalog server image (example)",
 		"Strimzi crane (registry reader)",
+		"monitoring crane (registry reader)",
+		"monitoring catalog server image",
+		"monitoring Prometheus operand image",
 	}
 	if !slices.Equal(wired, want) {
 		t.Errorf("entries carrying a wired checker:\n got  %v\n want %v", wired, want)
@@ -206,8 +291,8 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 // lives in, not the package directory around it.
 func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 	cases := []struct{ entry, file string }{
-		{"openshift/api CRDs (18 consumed manifests)", "internal/layers/openshiftapicrds/pin_gen.go"},
-		{"openshift/api CRDs (18 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
+		{"openshift/api CRDs (19 consumed manifests)", "internal/layers/openshiftapicrds/pin_gen.go"},
+		{"openshift/api CRDs (19 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
 		{"OLM release and its configmap registry image", "internal/layers/olm/olm.go"},
 		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
 		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
@@ -219,7 +304,13 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 		{"Strimzi catalog server image (example)", "examples/strimzi/strimizipins/pins.go"},
 		{"Strimzi crane (registry reader)", "examples/strimzi/strimizipins/pins.go"},
 		{"Strimzi bundle and CSV image digests (example)", "examples/strimzi/strimizipins/pins.go"},
+		{"monitoring crane (registry reader)", "internal/layers/monitoring/monitoringpins/pins.go"},
+		{"monitoring catalog server image", "internal/layers/monitoring/monitoringpins/pins.go"},
+		{"monitoring Prometheus operand image", "internal/layers/monitoring/monitoringpins/pins.go"},
+		{"monitoring bundle and CSV image digests", "internal/layers/monitoring/monitoringpins/pins.go"},
 		{"scc-admission builder image", "internal/layers/sccadmission/render.go"},
+		{"route-shim builder image", "internal/layers/routeshim/render.go"},
+		{"monitoring builder image", "internal/layers/monitoring/monitoringpins/pins.go"},
 		{"kind-ocp release (consumer actions)", ".github/actions/create/action.yml"},
 		{"consumer-action toolchain pins (setup-go, checkout, go_version)", ".github/workflows/action-self-test.yaml"},
 	}
@@ -248,13 +339,13 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 func TestInventoryAttributesCRDSourcesToItsFile(t *testing.T) {
 	var enforcing string
 	for _, e := range fixtureInventory(t) {
-		if e.name == "openshift/api CRDs (18 consumed manifests)" {
+		if e.name == "openshift/api CRDs (19 consumed manifests)" {
 			enforcing = e.enforcing
 			break
 		}
 	}
 	if enforcing == "" {
-		t.Fatal("no inventory entry named \"openshift/api CRDs (18 consumed manifests)\"")
+		t.Fatal("no inventory entry named \"openshift/api CRDs (19 consumed manifests)\"")
 	}
 	if !strings.Contains(enforcing, "openshiftapicrds.go (CRDSources)") {
 		t.Errorf("the enforcing line does not attribute CRDSources to openshiftapicrds.go: %q", enforcing)
@@ -331,9 +422,9 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 		}
 	}
 
-	assertContains("openshift/api CRDs (18 consumed manifests)",
+	assertContains("openshift/api CRDs (19 consumed manifests)",
 		openshiftapicrds.ModuleVersion+" (commit "+openshiftapicrds.ModuleCommit+")")
-	assertContains("openshift/api CRDs (18 consumed manifests)",
+	assertContains("openshift/api CRDs (19 consumed manifests)",
 		strconv.Itoa(len(openshiftapicrds.ModuleDigests))+" CRD manifest digests")
 	assertContains("kind node image and kind library", config.DefaultKindNodeImage)
 	assertContains("kind node image and kind library", "sigs.k8s.io/kind v0.33.0")
@@ -360,6 +451,16 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 	assertContains("Strimzi crane (registry reader)", strimizipins.CraneModule+" "+strimizipins.CraneVersion)
 	assertContains("Strimzi bundle and CSV image digests (example)", strimizipins.BundleImage)
 	assertContains("Strimzi bundle and CSV image digests (example)", strimizipins.KafkaVersion+" -> "+strimizipins.KafkaImage)
+	assertContains("monitoring crane (registry reader)", monitoringpins.CraneModule+" "+monitoringpins.CraneVersion)
+	assertContains("monitoring catalog server image", monitoringpins.CatalogServerImage)
+	assertContains("monitoring Prometheus operand image", monitoringpins.PrometheusImage+" ("+monitoringpins.PrometheusImageTag+")")
+	assertContains("monitoring bundle and CSV image digests", monitoringpins.BundleImage)
+	assertContains("monitoring bundle and CSV image digests", monitoringpins.OperatorVersion)
+	for _, pin := range monitoringpins.ImagePins {
+		assertContains("monitoring bundle and CSV image digests", pin.Floating+" -> "+pin.Digest)
+	}
+	assertContains("route-shim builder image", routeshim.DefaultBuilderImage)
+	assertContains("monitoring builder image", monitoringpins.BuilderImage)
 
 	// The consumer-action pins come from the fixture files, whose
 	// values differ from the checked-in ones.

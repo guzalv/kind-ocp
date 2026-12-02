@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -166,7 +167,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	if err != nil {
 		return fmt.Errorf("building Kubernetes clients: %w", err)
 	}
-	objs, err := fetchRelease(ctx, http.DefaultTransport, s.Version)
+	objs, err := fetchRelease(ctx, http.DefaultTransport, s.Version, fetchRetryWindow, fetchRetryInterval)
 	if err != nil {
 		return err
 	}
@@ -242,17 +243,20 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Dura
 
 // fetchRelease downloads both manifests of the pinned release,
 // verifies them against the reviewed digests before decoding, and
-// decodes them into objects, CRD manifest first. The transport is a
-// parameter so the fetch and verification are unit-testable against a
-// replaying transport.
-func fetchRelease(ctx context.Context, transport http.RoundTripper, version string) ([]*unstructured.Unstructured, error) {
+// decodes them into objects, CRD manifest first. Each manifest's
+// GET goes through fetchManifestWithRetry — a transient failure of
+// one delivery no longer deletes a half-built cluster. The retry
+// budgets are parameters the unit tests shorten, the verify split's
+// pattern. The transport is a parameter so the fetch and
+// verification are unit-testable against a replaying transport.
+func fetchRelease(ctx context.Context, transport http.RoundTripper, version string, retryWindow, retryInterval time.Duration) ([]*unstructured.Unstructured, error) {
 	var objs []*unstructured.Unstructured
 	for _, file := range []string{crdsManifest, olmManifest} {
 		url, err := releaseManifestURL(version, file)
 		if err != nil {
 			return nil, err
 		}
-		body, err := kube.FetchManifest(ctx, transport, fetchTimeout, url)
+		body, err := fetchManifestWithRetry(ctx, transport, url, retryWindow, retryInterval)
 		if err != nil {
 			return nil, err
 		}
@@ -266,6 +270,74 @@ func fetchRelease(ctx context.Context, transport http.RoundTripper, version stri
 		objs = append(objs, fileObjs...)
 	}
 	return objs, nil
+}
+
+// fetchRetryWindow bounds one manifest fetch's whole retry sequence —
+// every attempt and every wait alike, the route-shim fetch mode's
+// rule: a final attempt that starts just before the deadline cannot
+// spend a request timeout beyond it, because the window's own
+// deadline is the attempt's context.
+const fetchRetryWindow = 2 * time.Minute
+
+// fetchRetryInterval spaces the manifest fetch's retries.
+const fetchRetryInterval = 5 * time.Second
+
+// fetchManifestWithRetry performs one release-manifest GET with the
+// bounded retry the route-shim fetch mode established, widened by one
+// recorded difference: the fetch mode retries dial failures only,
+// because there an HTTP answer is a verdict, while this fetch's
+// observed create failures were delivered statuses — a GitHub CDN
+// `618 jwt:expired`, twice within one week, each failing a create
+// run ~28 s in with the half-built cluster deleted — so a
+// dial-only rule would not cover them. Retrying a delivered GET is
+// safe here because the GET is idempotent and every 200 answer is
+// verified against the reviewed digest before anything is applied:
+// a corrupted or re-served body cannot pass as the reviewed bytes.
+// The retry set: dial failures (the request never left), 408 and
+// 429 (the server's own retry signals), the 5xx class, and 618 (the
+// observed nonstandard status, outside both classes). Everything
+// else — 403, 404, a body over the cap, a decoding failure — fails
+// exactly once. The window and interval are parameters so the unit
+// tests can drive the loop with short budgets.
+func fetchManifestWithRetry(ctx context.Context, transport http.RoundTripper, url string, window, interval time.Duration) ([]byte, error) {
+	retryCtx, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+	for {
+		body, err := kube.FetchManifest(retryCtx, transport, fetchTimeout, url)
+		if err == nil {
+			return body, nil
+		}
+		if !retryableFetchError(err) || retryCtx.Err() != nil {
+			return nil, err
+		}
+		select {
+		case <-retryCtx.Done():
+			return nil, err
+		case <-time.After(interval):
+		}
+	}
+}
+
+// retryableFetchError classifies one manifest-fetch failure for the
+// bounded retry: the dial failures and transient statuses
+// fetchManifestWithRetry documents, and nothing else.
+func retryableFetchError(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	var statusErr *kube.StatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch {
+	case statusErr.Code == http.StatusRequestTimeout,
+		statusErr.Code == http.StatusTooManyRequests,
+		statusErr.Code >= 500 && statusErr.Code <= 599,
+		statusErr.Code == 618:
+		return true
+	}
+	return false
 }
 
 // reviewedReleaseDigests maps the default release's manifest files to

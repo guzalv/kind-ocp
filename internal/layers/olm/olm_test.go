@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -573,7 +576,7 @@ func TestFetchRelease(t *testing.T) {
 			crdsManifest: "not the reviewed crds.yaml",
 			olmManifest:  "not the reviewed olm.yaml",
 		}}
-		_, err := fetchRelease(context.Background(), tr, DefaultVersion)
+		_, err := fetchRelease(context.Background(), tr, DefaultVersion, testRetryWindow, testRetryInterval)
 		if err == nil || !strings.Contains(err.Error(), "digest") {
 			t.Fatalf("fetchRelease(default, unreviewed bytes) = %v, want a digest mismatch", err)
 		}
@@ -590,7 +593,7 @@ func TestFetchRelease(t *testing.T) {
 			crdsManifest: "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n",
 			olmManifest:  "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n",
 		}}
-		objs, err := fetchRelease(context.Background(), tr, "v0.47.0")
+		objs, err := fetchRelease(context.Background(), tr, "v0.47.0", testRetryWindow, testRetryInterval)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -605,6 +608,214 @@ func TestFetchRelease(t *testing.T) {
 			t.Errorf("requests = %v, want %v", tr.requests, want)
 		}
 	})
+
+	t.Run("a transient delivery is retried within the window", func(t *testing.T) {
+		// The observed create failure, replayed: a GitHub CDN
+		// 618 jwt:expired — a delivered status, not a dial failure —
+		// twice, then the manifest. An overridden version keeps the
+		// fetch off the digest table so the canned bodies decode
+		// directly.
+		tr := &flakyTransport{answers: map[string][]cannedAnswer{
+			crdsManifest: {
+				{status: 618, body: "jwt:expired"},
+				{status: 618, body: "jwt:expired"},
+				{status: http.StatusOK, body: "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n"},
+			},
+			olmManifest: {
+				{status: http.StatusOK, body: "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"},
+			},
+		}}
+		objs, err := fetchRelease(context.Background(), tr, "v0.47.0", testRetryWindow, testRetryInterval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(objs) != 2 || objs[0].GetKind() != "CustomResourceDefinition" || objs[1].GetName() != "olm" {
+			t.Fatalf("objects = %v, want the CRD then the namespace in fetch order", objNames(objs))
+		}
+		if got := countRequestsFor(tr.requests, crdsManifest); got != 3 {
+			t.Errorf("%s was requested %d times, want 3 (two transient deliveries, then the manifest)", crdsManifest, got)
+		}
+	})
+
+	t.Run("a permanent status fails exactly once", func(t *testing.T) {
+		tr := &flakyTransport{answers: map[string][]cannedAnswer{
+			crdsManifest: {{status: http.StatusNotFound, body: "Not Found"}},
+		}}
+		_, err := fetchRelease(context.Background(), tr, "v0.47.0", testRetryWindow, testRetryInterval)
+		if err == nil || !strings.Contains(err.Error(), "404") {
+			t.Fatalf("fetchRelease(404) = %v, want the status named", err)
+		}
+		if got := countRequestsFor(tr.requests, crdsManifest); got != 1 {
+			t.Errorf("%s was requested %d times, want 1 (a permanent status is never retried)", crdsManifest, got)
+		}
+	})
+}
+
+// testRetryWindow and testRetryInterval shorten the fetch retry's
+// budgets for the unit suite: what the tests pin is the loop's shape
+// — which failures retry, which fail once, what bounds the whole
+// sequence — not the production minutes.
+const (
+	testRetryWindow   = 2 * time.Second
+	testRetryInterval = 20 * time.Millisecond
+)
+
+// cannedAnswer is one scripted transport answer: a status with a
+// body, a transport error, or a hang — an attempt that connects but
+// never answers, held until the caller cancels the request.
+type cannedAnswer struct {
+	status int
+	body   string
+	err    error
+	hang   bool
+}
+
+// hangFailSafe bounds a hanging answer whose request is never
+// canceled: longer than every test window, short of the suite's
+// patience, so a regression that lets an attempt outlive its bound
+// fails the test on the elapsed assertion instead of hanging it.
+const hangFailSafe = 5 * time.Second
+
+// flakyTransport serves a scripted sequence of answers per file
+// (keyed by the URL's last path element; the sequence's last answer
+// repeats when exhausted, and a file with no sequence answers 404),
+// recording every request — the transient deliveries the bounded
+// retry must recover from and the permanent ones it must not retry.
+type flakyTransport struct {
+	answers  map[string][]cannedAnswer
+	requests []string
+}
+
+func (t *flakyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	name := path.Base(req.URL.Path)
+	t.requests = append(t.requests, name)
+	answer := cannedAnswer{status: http.StatusNotFound, body: "Not Found"}
+	if seq := t.answers[name]; len(seq) > 0 {
+		answer = seq[0]
+		if len(seq) > 1 {
+			t.answers[name] = seq[1:]
+		}
+	}
+	if answer.hang {
+		// The attempt blocks until the caller cancels the request —
+		// the retry window's deadline must be what cuts it, and the
+		// error the cancellation produces is what the caller sees.
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(hangFailSafe):
+			return nil, errors.New("the hanging answer was never canceled: the request outlived every bound the caller set")
+		}
+	}
+	if answer.err != nil {
+		return nil, answer.err
+	}
+	return &http.Response{
+		StatusCode: answer.status,
+		Status:     fmt.Sprintf("%d %s", answer.status, http.StatusText(answer.status)),
+		Header:     http.Header{"Content-Type": []string{"application/yaml"}},
+		Body:       io.NopCloser(strings.NewReader(answer.body)),
+		Request:    req,
+	}, nil
+}
+
+// countRequestsFor counts one file's recorded requests.
+func countRequestsFor(requests []string, name string) int {
+	n := 0
+	for _, r := range requests {
+		if r == name {
+			n++
+		}
+	}
+	return n
+}
+
+// A transient delivery that never clears still fails, naming the
+// status — and the window bounds the whole sequence: the attempts
+// and the waits between them cannot outlive it.
+func TestFetchManifestWithRetryGivesUpAtItsBoundedWindow(t *testing.T) {
+	tr := &flakyTransport{answers: map[string][]cannedAnswer{
+		crdsManifest: {{status: 618, body: "jwt:expired"}},
+	}}
+	const url = "https://example.test/release/crds.yaml"
+	started := time.Now()
+	_, err := fetchManifestWithRetry(context.Background(), tr, url, 300*time.Millisecond, 20*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "618") {
+		t.Fatalf("err = %v, want the transient status named after the window", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Errorf("the retry gave up after %s, want the bounded window", elapsed)
+	}
+	if got := len(tr.requests); got < 2 {
+		t.Errorf("%d requests, want the transient status retried within the window", got)
+	}
+}
+
+// The window bounds every attempt, not just the waits: an attempt
+// that starts just before the deadline — a delivery that connects
+// but never answers — is cut at the deadline instead of spending a
+// whole request timeout beyond it. The hanging attempt blocks on its
+// request context, so the window's deadline must be the thing that
+// cancels it: the error the fetch returns is the deadline itself, and
+// an attempt handed an unbounded context instead rides the transport's
+// fail-safe and fails this test on both the error and the elapsed
+// time.
+func TestFetchManifestWithRetryDoesNotOutliveItsWindow(t *testing.T) {
+	tr := &flakyTransport{answers: map[string][]cannedAnswer{
+		crdsManifest: {
+			{status: 618, body: "jwt:expired"},
+			{hang: true},
+		},
+	}}
+	const url = "https://example.test/release/crds.yaml"
+	started := time.Now()
+	_, err := fetchManifestWithRetry(context.Background(), tr, url, 300*time.Millisecond, 20*time.Millisecond)
+	if err == nil {
+		t.Fatal("the hanging fetch must fail")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the window's deadline to have cut the in-flight attempt", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Errorf("the fetch returned after %s, want the window's deadline to cut the attempt", elapsed)
+	}
+}
+
+// The retry set itself: dial failures and the transient statuses
+// retry; every other delivered answer, and every non-status failure,
+// fails exactly once.
+func TestRetryableFetchError(t *testing.T) {
+	statusErr := func(code int) error {
+		return fmt.Errorf("fetching manifest: %w", &kube.StatusError{URL: "https://example.test/x", Code: code, Status: fmt.Sprintf("%d", code)})
+	}
+	dialErr := func(op string) error {
+		return fmt.Errorf("fetching manifest: %w", &url.Error{Op: "Get", URL: "https://example.test/x", Err: &net.OpError{Op: op, Net: "tcp", Err: errors.New("refused")}})
+	}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"dial failure", dialErr("dial"), true},
+		{"a read failure is not a dial", dialErr("read"), false},
+		{"408 request timeout", statusErr(http.StatusRequestTimeout), true},
+		{"429 too many requests", statusErr(http.StatusTooManyRequests), true},
+		{"500 internal server error", statusErr(http.StatusInternalServerError), true},
+		{"503 service unavailable", statusErr(http.StatusServiceUnavailable), true},
+		{"599 upper edge of the 5xx class", statusErr(599), true},
+		{"618 jwt:expired, the observed CDN status", statusErr(618), true},
+		{"403 forbidden", statusErr(http.StatusForbidden), false},
+		{"404 not found", statusErr(http.StatusNotFound), false},
+		{"302 is never a StatusError answer", fmt.Errorf("fetching manifest: some other failure"), false},
+		{"context cancelled", context.Canceled, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := retryableFetchError(tc.err); got != tc.want {
+				t.Errorf("retryableFetchError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestVerifyReviewedDigest(t *testing.T) {

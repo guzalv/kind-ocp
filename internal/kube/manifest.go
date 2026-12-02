@@ -22,6 +22,20 @@ const maxManifestBytes = 64 << 20
 // maxRedirects bounds the redirect chain of one manifest fetch.
 const maxRedirects = 10
 
+// StatusError is FetchManifest's refusal for a non-200 answer,
+// carrying the status code structurally so a caller can classify
+// transient statuses without parsing the message.
+type StatusError struct {
+	URL     string
+	Code    int
+	Status  string
+	Excerpt string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("fetching manifest %s: unexpected status %s%s", e.URL, e.Status, e.Excerpt)
+}
+
 // FetchManifest GETs one manifest file from rawURL and returns its
 // bytes, undecoded (digest verification and caching need the exact
 // bytes). The URL — and every URL the fetch is redirected to — must
@@ -57,8 +71,12 @@ func FetchManifest(ctx context.Context, transport http.RoundTripper, timeout tim
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetching manifest %s: unexpected status %s%s",
-			rawURL, resp.Status, bodyExcerpt(resp.Body))
+		return nil, &StatusError{
+			URL:     rawURL,
+			Code:    resp.StatusCode,
+			Status:  resp.Status,
+			Excerpt: bodyExcerpt(resp.Body),
+		}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
 	if err != nil {

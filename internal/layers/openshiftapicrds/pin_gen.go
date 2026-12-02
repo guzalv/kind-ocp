@@ -32,6 +32,7 @@ var ModuleDigests = map[string]string{
 	"oauths.config.openshift.io":                       "3a1d6b18025731572477a1e1ef0f357cbe880c7653863e2396e456a34a4ef9d6",
 	"openshiftapiservers.operator.openshift.io":        "7c3a8f559118d16a6775c9914ea864e602329787b6bc9b1b293aa4560bc688e9",
 	"proxies.config.openshift.io":                      "83695e904764ae39616c5e19e35ea00b32d4daf9b5c1f03a39c93fc55ae4ecc9",
+	"routes.route.openshift.io":                        "d35625a8448d4cdc0768a3860dc9b92af946026a699024faf9e1d4918e42c647",
 	"schedulers.config.openshift.io":                   "3817505a908e7ba0dbdd1c9761c0cf41cfa4714b54a0c77db9070de00c4ff489",
 	"securitycontextconstraints.security.openshift.io": "4194732f477a0a113da682ee3685f9edc6fc9df506ec4802575455db51a133c2",
 }

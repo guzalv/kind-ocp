@@ -21,6 +21,7 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
@@ -350,8 +351,6 @@ func platformUpstreamFiles(t *testing.T, mutate func(path string, atHead bool, b
 	}
 	kasConfig := fixture("kas-defaultconfig.yaml")
 	kcmConfig := fixture("kcm-defaultconfig.yaml")
-	restricted := fixture("scc-restricted-v2.yaml")
-	privileged := fixture("scc-privileged.yaml")
 	for repo, config := range map[string][]byte{
 		platformobjects.KubeAPIServerOperatorRepo:         kasConfig,
 		platformobjects.KubeControllerManagerOperatorRepo: kcmConfig,
@@ -364,32 +363,26 @@ func platformUpstreamFiles(t *testing.T, mutate func(path string, atHead bool, b
 		serve(repo, upstreamHeadRef, platformobjects.UpstreamDefaultConfigPath, config)
 	}
 	for _, name := range managedSCCNames {
-		body := restricted
-		if name == "privileged" {
-			body = privileged
-		}
-		serve(platformobjects.KubeAPIServerOperatorRepo, platformobjects.KubeAPIServerOperatorCommit, sccPath(name), body)
-		serve(platformobjects.KubeAPIServerOperatorRepo, upstreamHeadRef, sccPath(name), body)
+		serve(platformobjects.KubeAPIServerOperatorRepo, platformobjects.KubeAPIServerOperatorCommit, sccPath(name), fixture("scc-"+name+".yaml"))
+		serve(platformobjects.KubeAPIServerOperatorRepo, upstreamHeadRef, sccPath(name), fixture("scc-"+name+".yaml"))
 	}
 	return files
 }
 
-// pinnedSCCFixtures reads the two recorded upstream SCC fixtures —
-// the pinned commits' real bytes — keyed by SCC name, the shape
+// pinnedSCCFixtures reads the recorded upstream SCC fixtures — the
+// pinned commit's real bytes — keyed by SCC name, the shape
 // sccsIntegrityDetail compares.
 func pinnedSCCFixtures(t *testing.T) map[string][]byte {
 	t.Helper()
-	read := func(name string) []byte {
-		b, err := os.ReadFile(filepath.Join("..", "regenerate", "testdata", name))
+	fixtures := make(map[string][]byte, len(managedSCCNames))
+	for _, name := range managedSCCNames {
+		b, err := os.ReadFile(filepath.Join("..", "regenerate", "testdata", "scc-"+name+".yaml"))
 		if err != nil {
-			t.Fatalf("reading the recorded upstream fixture %s: %v", name, err)
+			t.Fatalf("reading the recorded upstream fixture scc-%s.yaml: %v", name, err)
 		}
-		return b
+		fixtures[name] = b
 	}
-	return map[string][]byte{
-		"restricted-v2": read("scc-restricted-v2.yaml"),
-		"privileged":    read("scc-privileged.yaml"),
-	}
+	return fixtures
 }
 
 // githubReleaseJSON renders one GitHub releases-API payload with the
@@ -624,11 +617,15 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 
 // cannedSourcesTransport serves canned sources under which every
 // landed check completes a real comparison against the real pins:
-// seven checkers classify current; OLM, the Quay :master pins, and
-// the Strimzi catalog server image classify drifted (synthetic
-// bodies cannot hash to the production reviewed digests), pinning
-// the contract that a drifted entry still completes the report, exit
-// 0.
+// eight checkers classify current; OLM, the Quay :master pins, the
+// Strimzi catalog server image, and the monitoring catalog server
+// and Prometheus operand images classify drifted (synthetic bodies
+// cannot hash to the production reviewed digests), pinning the
+// contract that a drifted entry still completes the report, exit 0.
+// The monitoring opm pin holds the same value as the Strimzi
+// example's, so its manifest URL is already served; the monitoring
+// crane pin holds the same module and version as the CO proof's, so
+// the one crane listing serves all three entries.
 func cannedSourcesTransport(t *testing.T) *fakeTransport {
 	return &fakeTransport{
 		queues: cincinnatiQueues(openshiftapicrds.ModuleCommit),
@@ -641,7 +638,28 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 			craneCannedFiles(),
 			strimziReleaseFiles(strimziCurrentListing()),
 			strimziOPMCannedFiles(t),
+			monitoringPrometheusCannedFiles(t),
 		),
+	}
+}
+
+// monitoringPrometheusCannedFiles serves one synthetic manifest at
+// the pinned Prometheus operand tag's manifest URL — a valid
+// registry manifest whose bytes cannot hash to the production
+// digest, so the canned source classifies the entry drifted (the
+// same contract the Strimzi opm and Quay :master fixtures pin).
+func monitoringPrometheusCannedFiles(t *testing.T) map[string]fakeResponse {
+	t.Helper()
+	name, _, found := strings.Cut(monitoringpins.PrometheusImage, "@")
+	if !found {
+		t.Fatalf("the pinned Prometheus image %q carries no @sha256 digest", monitoringpins.PrometheusImage)
+	}
+	url, err := registryManifestURL(name, monitoringpins.PrometheusImageTag)
+	if err != nil {
+		t.Fatalf("building the pinned Prometheus manifest URL: %v", err)
+	}
+	return map[string]fakeResponse{
+		url: {status: 200, body: manifestWithLayers("canned monitoring prometheus fixture body")},
 	}
 }
 

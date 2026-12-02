@@ -1,12 +1,15 @@
 // Package platformobjects implements the platform-objects layer: the
 // namespaces, config.openshift.io and operator.openshift.io singletons,
 // the misc objects some ocp4-cis rules probe, the four control-plane
-// ConfigMaps, and the two real SecurityContextConstraints — everything
-// the Compliance Operator's api-resource-collector needs so ocp4
-// platform checks evaluate instead of reporting NOT-APPLICABLE. It
-// registers after openshift-api-crds: the singletons are objects of
-// the real CRDs' kinds and the SCCs only validate against the real
-// security.openshift.io CRD.
+// ConfigMaps, and the standard set of real
+// SecurityContextConstraints (13, nonroot-v2 included — what the
+// pinned kube-apiserver-operator commit's bootkube bindata ships) —
+// everything the Compliance Operator's api-resource-collector needs
+// so ocp4 platform checks evaluate instead of reporting
+// NOT-APPLICABLE, and the SCCs a deploying consumer's OpenShift mode
+// binds to. It registers after openshift-api-crds: the singletons are
+// objects of the real CRDs' kinds and the SCCs only validate against
+// the real security.openshift.io CRD.
 //
 // Three apply semantics carry the corner cases. Singletons that carry
 // status get it written through the status subresource — a
@@ -114,9 +117,9 @@ func (Layer) Name() string { return Name }
 // Apply converges the cluster to the layer's desired state: server-side
 // apply the objects asset in document order (namespaces first), write
 // the status-bearing singletons' status — through the status
-// subresource where the kind serves one — then install the two SCCs
-// with create semantics, deleting and re-creating an existing one so
-// the nulls the CRD requires survive.
+// subresource where the kind serves one — then install the standard
+// SCC set with create semantics, deleting and re-creating an existing
+// one so the nulls the CRD requires survive.
 func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	objects, sccs, err := loadAssets()
 	if err != nil {
@@ -186,7 +189,7 @@ func applySCCs(ctx context.Context, client *kube.Client, sccs []*unstructured.Un
 // Verify checks the layer's postconditions and mutates nothing: every
 // object in the assets is readable, the four ConfigMaps carry the data
 // keys they apply, the status-bearing singletons carry a populated
-// status, and both SCCs carry the fields the CRD requires even when
+// status, and every SCC carries the fields the CRD requires even when
 // null.
 func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	return l.verify(ctx, env, readTimeout)

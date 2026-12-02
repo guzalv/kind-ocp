@@ -54,9 +54,17 @@ var wantObjectRefs = []string{
 	"ConfigMap openshift-etcd/etcd-pod",
 }
 
-// wantSCCRefs is the SCC asset's object set: the two real SCCs, in the
-// fixed order the regeneration tool writes them.
-var wantSCCRefs = []string{"SecurityContextConstraints restricted-v2", "SecurityContextConstraints privileged"}
+// wantSCCRefs is the SCC asset's object set: the standard SCC set, in
+// the fixed order the regeneration tool writes it — read from the
+// pins' enforcing location so the asset, the tool, and this pin
+// cannot drift apart.
+var wantSCCRefs = func() []string {
+	refs := make([]string, 0, len(UpstreamSCCNames))
+	for _, name := range UpstreamSCCNames {
+		refs = append(refs, "SecurityContextConstraints "+name)
+	}
+	return refs
+}()
 
 // wantStatusRefs is the set of objects the asset gives a status to.
 var wantStatusRefs = []string{"Infrastructure cluster", "Network cluster", "Image cluster", "ClusterOperator kube-apiserver"}
@@ -88,9 +96,34 @@ func TestLoadAssets(t *testing.T) {
 		}
 	})
 
-	t.Run("decodes the two real SCCs", func(t *testing.T) {
+	t.Run("decodes the standard SCC set", func(t *testing.T) {
 		if !slices.Equal(refs(sccs), wantSCCRefs) {
 			t.Errorf("SCC refs = %v, want %v", refs(sccs), wantSCCRefs)
+		}
+		// An independent membership anchor: the recorded upstream
+		// fixtures on disk, not the shared name list. Dropping a name
+		// from UpstreamSCCNames and regenerating shrinks the asset and
+		// wantSCCRefs above together; the stale scc-*.yaml fixture the
+		// omission leaves behind (tools/regenerate never deletes one)
+		// fails here.
+		entries, err := os.ReadDir(filepath.Join("..", "..", "..", "tools", "regenerate", "testdata"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fixtureNames []string
+		for _, e := range entries {
+			if name, ok := strings.CutPrefix(e.Name(), "scc-"); ok && strings.HasSuffix(name, ".yaml") {
+				fixtureNames = append(fixtureNames, strings.TrimSuffix(name, ".yaml"))
+			}
+		}
+		assetNames := make([]string, 0, len(sccs))
+		for _, scc := range sccs {
+			assetNames = append(assetNames, scc.GetName())
+		}
+		slices.Sort(fixtureNames)
+		slices.Sort(assetNames)
+		if !slices.Equal(assetNames, fixtureNames) {
+			t.Errorf("the SCC asset carries %v, but the recorded fixture inventory is %v — one side drifted", assetNames, fixtureNames)
 		}
 		for _, scc := range sccs {
 			if scc.GetAPIVersion() != "security.openshift.io/v1" {
@@ -643,12 +676,12 @@ func TestApply(t *testing.T) {
 		}
 	})
 
-	t.Run("creates both SCCs with their nulls intact", func(t *testing.T) {
+	t.Run("creates every SCC with its nulls intact", func(t *testing.T) {
 		api.mu.Lock()
 		creates, deletes := api.sccCreates, api.sccDeletes
 		api.mu.Unlock()
-		if creates != 2 || deletes != 0 {
-			t.Fatalf("SCC creates = %d, deletes = %d, want 2 creates and no deletes on a fresh cluster", creates, deletes)
+		if creates != len(UpstreamSCCNames) || deletes != 0 {
+			t.Fatalf("SCC creates = %d, deletes = %d, want %d creates and no deletes on a fresh cluster", creates, deletes, len(UpstreamSCCNames))
 		}
 		scc := api.mustStored(t, "/apis/security.openshift.io/v1/securitycontextconstraints/restricted-v2")
 		for _, field := range RequiredSCCFields {
@@ -700,9 +733,9 @@ func TestApplyRecreatesExistingSCCs(t *testing.T) {
 	api.mu.Lock()
 	creates, deletes := api.sccCreates, api.sccDeletes
 	api.mu.Unlock()
-	// restricted-v2: create (409) → delete → create; privileged: create.
-	if creates != 3 || deletes != 1 {
-		t.Fatalf("SCC creates = %d, deletes = %d, want the existing SCC deleted (1) and both created (3 creates: the refused one, its re-create, and the fresh privileged)", creates, deletes)
+	// restricted-v2: create (409) → delete → create; the other twelve: create.
+	if creates != len(UpstreamSCCNames)+1 || deletes != 1 {
+		t.Fatalf("SCC creates = %d, deletes = %d, want the existing SCC deleted (1) and the whole set created (%d creates: the refused one, its re-create, and the fresh rest)", creates, deletes, len(UpstreamSCCNames)+1)
 	}
 	var deleteCall bool
 	for _, call := range api.objectCalls() {
@@ -729,7 +762,7 @@ func TestApplySCCCreateFailureIsAnError(t *testing.T) {
 	api.mu.Unlock()
 	env := testEnv(writeKubeconfig(t, api.server.URL))
 	err := (Layer{}).Apply(context.Background(), env)
-	if err == nil || !strings.Contains(err.Error(), "creating the SecurityContextConstraints restricted-v2") {
+	if err == nil || !strings.Contains(err.Error(), "creating the SecurityContextConstraints "+UpstreamSCCNames[0]) {
 		t.Fatalf("Apply with a failing SCC create = %v, want an error naming the SCC", err)
 	}
 }

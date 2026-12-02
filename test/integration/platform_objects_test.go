@@ -116,10 +116,11 @@ func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 		t.Fatalf("building kube client: %v", err)
 	}
 
-	// Both SCCs, with every field the CRD requires still present —
-	// the live proof of the create-semantics gotcha (an apply path
-	// strips the explicit nulls and the CRD then rejects the object).
-	for _, name := range []string{"restricted-v2", "privileged"} {
+	// Every SCC of the standard set, with every field the CRD requires
+	// still present — the live proof of the create-semantics gotcha
+	// (an apply path strips the explicit nulls and the CRD then
+	// rejects the object).
+	for _, name := range platformobjects.UpstreamSCCNames {
 		scc, err := kubeClient.Dynamic.Resource(sccGVR).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("reading the %s SCC: %v", name, err)
@@ -170,8 +171,8 @@ func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 	}
 
 	// 4. Re-running create reconciles, exercising the SCC delete+recreate
-	// path live: both SCCs exist, the creates report AlreadyExists, and
-	// the layer deletes and re-creates them.
+	// path live: the whole set exists, the creates report
+	// AlreadyExists, and the layer deletes and re-creates them.
 	retryRecords, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("reconcile create: %v", err)

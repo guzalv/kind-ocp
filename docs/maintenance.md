@@ -57,6 +57,62 @@ that guards them. The pin table itself lives in the root README
   catalog server image (quay same-tag), and the crane pin; the
   bundle/Kafka digests are recorded exclusions there (digest-only,
   re-derived by the regeneration).
+- **Monitoring catalog (layer)**: the bundle, CSV version, the CSV
+  image digests, the Prometheus operand, the catalog server image,
+  the crane pin, and the proof exporter's builder all live in
+  `internal/layers/monitoring/monitoringpins` and move with the
+  bundle. A bundle bump is: resolve the new operatorhub.io bundle
+  digest (the prometheus package's beta channel head), edit
+  `BundleImage` and `OperatorVersion` together with the CSV image
+  digests in `OperatorImagePin` and `ReloaderImagePin` (`ImagePins`
+  is built from the two, and the validator binds each slot to its
+  own pin, so editing only the table would not update the check),
+  read the new bundle's operator
+  compatibility-matrix default for the operand (`PrometheusImage`
+  and `PrometheusImageTag` move together), run
+  `make pin-monitoring-catalog` (it hash-verifies the bundle against
+  its pin, rewrites through the table, scopes the operator
+  Deployment's watch to `catalog.WatchNamespace` — the watch-scope
+  splice, one argument line inserted beside the reloader argument
+  line, checked by the shared CSV validator, which requires the
+  operator Deployment's exact process shape — no init containers (a
+  restartable one runs beside the operator as a native sidecar,
+  unseen by the argument checks), the one operator container, the
+  image's own entrypoint, and the three pinned arguments — and binds
+  each of the two image slots to its own named pin
+  (`OperatorImagePin` in the container, `ReloaderImagePin` behind
+  the reloader argument), so a floating reference, a foreign digest,
+  or a role swap between the pins is a refusal, and refuses
+  everything beyond the process shape (an operand-specific namespace
+  override, which at the pin takes precedence over the allow list
+  for its operand's custom resources, among the arguments: revisit
+  the splice and the check then), re-resolves every floating
+  tag and refuses one that moved under its pin, and verifies
+  linux/amd64 and linux/arm64 for every image that runs on a cluster
+  plus the exporter's builder before writing), commit the
+  regenerated `internal/layers/monitoring/catalog` manifests, run
+  `make test`, then delete and re-create the clusters before
+  running create again — the layer's binding gate refuses a delivery
+  staged from different bytes. `CatalogServerImage` is retied only
+  when the OLM release moves (the operator-registry release that
+  release's go.mod names); `CraneVersion` bumps alone, re-running
+  `make pin-monitoring-catalog` expecting byte-identical output.
+  The weekly staleness report covers the crane pin (GitHub listing),
+  the catalog server image and the Prometheus operand (quay
+  same-tag, the operand against the tag the pin records); the
+  bundle/CSV digests are a recorded exclusion there (re-derived by
+  the regeneration, bound to the committed manifests at assembly
+  time in both directions).
+- **Layer builder images (scc-admission, route-shim, monitoring)**:
+  the three Docker Hub golang builder pins are each layer's own
+  constant, deliberately independent (same digest today, bumpable
+  alone), and move with go.mod's Go version — the built controllers
+  and the proof exporter compile with the toolchain that tests them.
+  A bump is: edit the layer's constant, run `make test` and the
+  integration suite. The route-shim and monitoring image tags derive
+  from the rendered build context, so a bump rolls the built image;
+  the weekly staleness report carries all three as recorded
+  exclusions (no reviewed Docker Hub source policy).
 - **Consumer actions**: the `kind_ocp_version` input default
   (kept identical in `.github/actions/create/action.yml` and
   `.github/actions/delete/action.yml`), the `go_version` default (must satisfy

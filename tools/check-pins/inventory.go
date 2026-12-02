@@ -9,9 +9,11 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
+	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
@@ -116,9 +118,14 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 		quayPins = append(quayPins, fmt.Sprintf("%s -> %s", pin.Floating, pin.Digest))
 	}
 
+	monitoringImagePins := make([]string, 0, len(monitoringpins.ImagePins))
+	for _, pin := range monitoringpins.ImagePins {
+		monitoringImagePins = append(monitoringImagePins, fmt.Sprintf("%s -> %s", pin.Floating, pin.Digest))
+	}
+
 	return []entry{
 		{
-			name: "openshift/api CRDs (18 consumed manifests)",
+			name: "openshift/api CRDs (19 consumed manifests)",
 			pins: []string{
 				fmt.Sprintf("module github.com/openshift/api %s (commit %s)", openshiftapicrds.ModuleVersion, openshiftapicrds.ModuleCommit),
 				fmt.Sprintf("%d CRD manifest digests, verified at fetch", len(openshiftapicrds.ModuleDigests)),
@@ -290,6 +297,56 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			},
 		},
 		{
+			name: "monitoring crane (registry reader)",
+			pins: []string{
+				monitoringpins.CraneModule + " " + monitoringpins.CraneVersion,
+			},
+			enforcing: "internal/layers/monitoring/monitoringpins/pins.go (CraneModule, CraneVersion)",
+			bump:      "read the release notes, bump CraneVersion in internal/layers/monitoring/monitoringpins/pins.go, re-run make pin-monitoring-catalog expecting byte-identical output; reassess the GO-2026-6865 advisory recorded on the pin (the layer's copy is independent of the CO proof's and the Strimzi example's)",
+			check:     &sourceCheck{check: checkMonitoringCrane, hosts: craneHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name:      "monitoring catalog server image",
+			pins:      []string{monitoringpins.CatalogServerImage},
+			enforcing: "internal/layers/monitoring/monitoringpins/pins.go (CatalogServerImage)",
+			bump:      "retie CatalogServerImage in internal/layers/monitoring/monitoringpins/pins.go to the operator-registry release the pinned OLM release's go.mod names (the plain quay.io/operator-framework/opm image — multi-arch, unlike the configmap-operator-registry image), then make pin-monitoring-catalog and the integration suite; the layer's binding gate refuses a cluster whose catalog server was staged from different bytes, so the bump is delete-and-recreate for the clusters",
+			check:     &sourceCheck{check: checkMonitoringOPM, hosts: quayPinsHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "monitoring Prometheus operand image",
+			pins: []string{
+				monitoringpins.PrometheusImage + " (" + monitoringpins.PrometheusImageTag + ")",
+			},
+			enforcing: "internal/layers/monitoring/monitoringpins/pins.go (PrometheusImage, PrometheusImageTag)",
+			bump:      "the operand version follows the pinned operator's compatibility matrix, not the newest upstream release: read the matrix default at the new bundle pin from the pinned operator's source, edit PrometheusImage and PrometheusImageTag together in internal/layers/monitoring/monitoringpins/pins.go, then make pin-monitoring-catalog (verifies the digest is a multi-arch index the tag still resolves to) and the integration suite; reassess the CVE-2026-42154 advisory recorded on the pin (unauthenticated remote-read denial of service, fixed upstream only in 3.5.3/3.11.3 — both outside this operator pin's matrix, whose last entry is the pinned 2.48.0): the compensating control is the layer's ingress boundary NetworkPolicy plus its live dial probe (PLAN §11 records the design), and a bundle bump whose matrix includes a fixed release should take it and record whether the boundary stays",
+			check:     &sourceCheck{check: checkMonitoringPrometheus, hosts: quayPinsHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "monitoring bundle and CSV image digests",
+			pins: append([]string{
+				monitoringpins.BundleImage,
+				fmt.Sprintf("operator/CSV version %s", monitoringpins.OperatorVersion),
+			}, monitoringImagePins...),
+			enforcing: "internal/layers/monitoring/monitoringpins/pins.go (BundleImage, OperatorVersion, OperatorImagePin, ReloaderImagePin)",
+			bump:      "resolve the new operatorhub.io bundle digest (the prometheus package's beta channel head), edit BundleImage and OperatorVersion together with the CSV image digests in OperatorImagePin and ReloaderImagePin (ImagePins is built from the two, and the validator binds each slot to its own pin, so editing only the table would not update the check), run make pin-monitoring-catalog, commit the regenerated manifests, then delete and re-create the clusters before running create again: the binding gate refuses a delivery staged from different bytes",
+			outcome: result{
+				state:  stateExcluded,
+				reason: "the bundle digest is the operatorhub.io catalog's prometheus beta channel head — digest-only, no tag to compare, and the catalog image is a multi-gigabyte read the weekly check does not make — and the CSV image digests ride it as one unit: the assembly binds the committed manifests to the rewrite table in both directions, and make pin-monitoring-catalog re-derives the set (re-resolving every floating tag and refusing one that moved under its pin), so the digests cannot drift from the committed content unnoticed",
+			},
+		},
+		{
 			name:      "scc-admission builder image",
 			pins:      []string{sccadmission.DefaultBuilderImage},
 			enforcing: "internal/layers/sccadmission/render.go (DefaultBuilderImage)",
@@ -297,6 +354,26 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			outcome: result{
 				state:  stateExcluded,
 				reason: "no reviewed source policy; a Docker Hub same-tag check would be a seventh policy — promote one if wanted",
+			},
+		},
+		{
+			name:      "route-shim builder image",
+			pins:      []string{routeshim.DefaultBuilderImage},
+			enforcing: "internal/layers/routeshim/render.go (DefaultBuilderImage)",
+			bump:      "edit DefaultBuilderImage in internal/layers/routeshim/render.go together with go.mod's Go version (the controller compiles with the toolchain that tests it), then make test and the integration suite; the image tag derives from the build context, so a bump rolls the controller Deployment",
+			outcome: result{
+				state:  stateExcluded,
+				reason: "no reviewed source policy; the scc-admission builder exclusion's decision, same shape — a Docker Hub same-tag check would be one more policy, promote one if wanted. The pin is this layer's own constant, deliberately independent of the other two builders' (same value today, bumpable alone)",
+			},
+		},
+		{
+			name:      "monitoring builder image",
+			pins:      []string{monitoringpins.BuilderImage},
+			enforcing: "internal/layers/monitoring/monitoringpins/pins.go (BuilderImage)",
+			bump:      "edit BuilderImage in internal/layers/monitoring/monitoringpins/pins.go together with go.mod's Go version (the exporter compiles with the toolchain that tests it), then make pin-monitoring-catalog and the integration suite",
+			outcome: result{
+				state:  stateExcluded,
+				reason: "no reviewed source policy; the scc-admission builder exclusion's decision, same shape — a Docker Hub same-tag check would be one more policy, promote one if wanted. The pin is this layer's own constant, deliberately independent of the other two builders' (same value today, bumpable alone), and make pin-monitoring-catalog verifies the digest is a multi-arch index before writing",
 			},
 		},
 		{

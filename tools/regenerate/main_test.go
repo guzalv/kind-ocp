@@ -43,7 +43,7 @@ func fixtureBytes(t *testing.T, name string) []byte {
 func recordedFixtures(t *testing.T) map[string][]byte {
 	t.Helper()
 	fetched := map[string][]byte{}
-	for _, name := range fixtureNames {
+	for _, name := range fixtureNames() {
 		fetched[name] = fixtureBytes(t, name)
 	}
 	return fetched
@@ -81,12 +81,14 @@ func replayFixtures(t *testing.T) http.RoundTripper {
 // address — recorded fixtures verbatim, or a mutated copy a regression
 // wants the command path to see.
 func fixtureTransportFor(fetched map[string][]byte) http.RoundTripper {
-	return fixtureTransport{responses: map[string][]byte{
-		rawURL(kasRepo, kasCommit, defaultConfigPath):                             fetched["kas-defaultconfig.yaml"],
-		rawURL(kcmRepo, kcmCommit, defaultConfigPath):                             fetched["kcm-defaultconfig.yaml"],
-		rawURL(kasRepo, kasCommit, fmt.Sprintf(sccPathTemplate, "restricted-v2")): fetched["scc-restricted-v2.yaml"],
-		rawURL(kasRepo, kasCommit, fmt.Sprintf(sccPathTemplate, "privileged")):    fetched["scc-privileged.yaml"],
-	}}
+	responses := map[string][]byte{
+		rawURL(kasRepo, kasCommit, defaultConfigPath): fetched["kas-defaultconfig.yaml"],
+		rawURL(kcmRepo, kcmCommit, defaultConfigPath): fetched["kcm-defaultconfig.yaml"],
+	}
+	for _, scc := range platformobjects.UpstreamSCCNames {
+		responses[rawURL(kasRepo, kasCommit, fmt.Sprintf(sccPathTemplate, scc))] = fetched["scc-"+scc+".yaml"]
+	}
+	return fixtureTransport{responses: responses}
 }
 
 // TestRun drives the command path end to end, offline: the recorded
@@ -200,7 +202,7 @@ func TestRun(t *testing.T) {
 				t.Errorf("run rewrote %s on in-sync pins; the committed file is not what the pins produce — run `make regenerate`", name)
 			}
 		}
-		for _, name := range fixtureNames {
+		for _, name := range fixtureNames() {
 			b, err := os.ReadFile(filepath.Join(root, "tools", "regenerate", "testdata", name))
 			if err != nil {
 				t.Errorf("run did not record the %s fixture: %v", name, err)
@@ -726,14 +728,25 @@ extendedArguments:
 `
 )
 
-// syntheticFetched mirrors the real fetch set with the synthetic fixtures.
+// syntheticSCC is the synthetic restricted-v2 body renamed: every
+// field the pinned CRD marks required, the name of the SCC it stands
+// in for.
+func syntheticSCC(name string) string {
+	return strings.Replace(syntheticRestricted, "name: restricted-v2", "name: "+name, 1)
+}
+
+// syntheticFetched mirrors the real fetch set with the synthetic
+// fixtures: one synthetic SCC per entry of the standard set, plus the
+// two operator configs.
 func syntheticFetched() map[string][]byte {
-	return map[string][]byte{
-		"scc-restricted-v2.yaml": []byte(syntheticRestricted),
-		"scc-privileged.yaml":    []byte(syntheticPrivileged),
+	fetched := map[string][]byte{
 		"kas-defaultconfig.yaml": []byte(syntheticKASConfig),
 		"kcm-defaultconfig.yaml": []byte(syntheticKCMConfig),
 	}
+	for _, scc := range platformobjects.UpstreamSCCNames {
+		fetched["scc-"+scc+".yaml"] = []byte(syntheticSCC(scc))
+	}
+	return fetched
 }
 
 // syntheticObjects is an objects.yaml stand-in carrying both marker
@@ -820,7 +833,7 @@ data:
 `
 
 func TestAssembleSCCs(t *testing.T) {
-	t.Run("builds the header, both manifests verbatim, and the separator", func(t *testing.T) {
+	t.Run("builds the header, every manifest verbatim, and the separators", func(t *testing.T) {
 		content, err := assembleSCCs(syntheticFetched())
 		if err != nil {
 			t.Fatalf("assembleSCCs: %v", err)
@@ -832,8 +845,17 @@ func TestAssembleSCCs(t *testing.T) {
 		if !strings.Contains(got, "tools/regenerate -- do not hand-edit") {
 			t.Error("the header does not say the file is regenerated")
 		}
-		if !strings.Contains(got, syntheticRestricted+"---\n"+syntheticPrivileged) {
-			t.Error("the two manifests are not concatenated verbatim around the separator")
+		for _, scc := range platformobjects.UpstreamSCCNames {
+			if !strings.Contains(got, fmt.Sprintf(sccPathTemplate, scc)) {
+				t.Errorf("the header does not record the %s manifest's source path", scc)
+			}
+		}
+		bodies := make([]string, 0, len(platformobjects.UpstreamSCCNames))
+		for _, scc := range platformobjects.UpstreamSCCNames {
+			bodies = append(bodies, syntheticSCC(scc))
+		}
+		if !strings.Contains(got, strings.Join(bodies, "---\n")) {
+			t.Error("the manifests are not concatenated verbatim, in set order, around the separators")
 		}
 	})
 

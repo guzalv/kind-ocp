@@ -32,7 +32,7 @@ import (
 // openshift-api-crds.
 var crdProfileLayers = []string{"config-openshift", "node-labels", "olm", "openshift-api-crds"}
 
-// openshiftAPICRDNames is the 18 CRDs this test expects the layer to have
+// openshiftAPICRDNames is the 19 CRDs this test expects the layer to have
 // installed, written out independently of the layer's table so a table
 // drift fails here, not only in the layer's own checks.
 var openshiftAPICRDNames = []string{
@@ -54,6 +54,7 @@ var openshiftAPICRDNames = []string{
 	"networks.operator.openshift.io",
 	"openshiftapiservers.operator.openshift.io",
 	"securitycontextconstraints.security.openshift.io",
+	"routes.route.openshift.io",
 }
 
 // crdGVR addresses CustomResourceDefinition objects for direct reads.
@@ -65,7 +66,7 @@ var crdGVR = schema.GroupVersionResource{
 
 // TestCreateWithOpenshiftAPICRDsLayer exercises the openshift-api-crds
 // layer end to end on a real Docker daemon: create with the
-// four-layer profile, fetch-and-stage the 18 real CRDs from the
+// four-layer profile, fetch-and-stage the 19 real CRDs from the
 // pinned openshift/api commit into the state root's cache, supersede
 // the config-openshift placeholders under the same field manager,
 // verify passes every layer check, the singletons survive the
@@ -88,7 +89,7 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = client.Delete(ctx) })
 
-	// 1. First run against a cold cache: the 18 manifests are fetched
+	// 1. First run against a cold cache: the 19 manifests are fetched
 	// from the pinned commit over the network.
 	records, err := client.Create(ctx)
 	if err != nil {
@@ -146,8 +147,50 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 		t.Errorf("Infrastructure/cluster status.platformStatus lost across the CRD supersede")
 	}
 
+	// The Route API is usable, not merely Established: a Route of the
+	// shape a deploying consumer's OpenShift mode creates round-trips
+	// through the served schema — spec preserved (host, backend, TLS
+	// termination), status empty, because this profile runs no router
+	// (route-shim is not applied here; its layer's own integration
+	// test proves the served path).
+	routeGVR := schema.GroupVersionResource{Group: "route.openshift.io", Version: "v1", Resource: "routes"}
+	route := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "route.openshift.io/v1",
+		"kind":       "Route",
+		"metadata":   map[string]any{"name": "crd-smoke", "namespace": "default"},
+		"spec": map[string]any{
+			"host": "crd-smoke.apps.kind-platform.example.com",
+			"to":   map[string]any{"kind": "Service", "name": "crd-smoke"},
+			"tls":  map[string]any{"termination": "passthrough"},
+		},
+	}}
+	if _, err := kubeClient.Dynamic.Resource(routeGVR).Namespace("default").Create(ctx, route, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating a Route through the new CRD: %v", err)
+	}
+	created, err := kubeClient.Dynamic.Resource(routeGVR).Namespace("default").Get(ctx, "crd-smoke", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the smoke Route back: %v", err)
+	}
+	if host, _, err := unstructured.NestedString(created.Object, "spec", "host"); err != nil || host != "crd-smoke.apps.kind-platform.example.com" {
+		t.Errorf("the smoke Route's spec.host did not round-trip: %q (%v)", host, err)
+	}
+	if backend, _, err := unstructured.NestedString(created.Object, "spec", "to", "name"); err != nil || backend != "crd-smoke" {
+		t.Errorf("the smoke Route's spec.to.name did not round-trip: %q (%v)", backend, err)
+	}
+	if termination, _, err := unstructured.NestedString(created.Object, "spec", "tls", "termination"); err != nil || termination != "passthrough" {
+		t.Errorf("the smoke Route's spec.tls.termination did not round-trip: %q (%v)", termination, err)
+	}
+	if ingress, found, err := unstructured.NestedSlice(created.Object, "status", "ingress"); err != nil {
+		t.Errorf("reading the smoke Route's status.ingress: %v", err)
+	} else if found && len(ingress) > 0 {
+		t.Errorf("the smoke Route carries status.ingress with no router serving it: %v", ingress)
+	}
+	if err := kubeClient.Dynamic.Resource(routeGVR).Namespace("default").Delete(ctx, "crd-smoke", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("deleting the smoke Route: %v", err)
+	}
+
 	// 4. The cache holds what was fetched: the pinned commit's directory
-	// with all 18 manifests, each carrying exactly the bytes the pin
+	// with all 19 manifests, each carrying exactly the bytes the pin
 	// expects, under the prefix's state root, inside kind-ocp's
 	// verified state tree.
 	cacheDir := filepath.Join(client.StateRoot(), "cache", openshiftapicrds.Name, openshiftapicrds.ModuleCommit)
