@@ -43,6 +43,11 @@ const (
 
 	catalogServerName = "prometheus-catalog"
 
+	// catalogContainerName is the catalog server pod's one container,
+	// the name the delivery checks read the pinned image under — by
+	// name, not position.
+	catalogContainerName = "catalog"
+
 	// catalogSourceName names the CatalogSource and the pod label that
 	// admits it through OLM's ingress policy; it is the catalog's
 	// published package name, so the two cannot drift.
@@ -207,7 +212,7 @@ func catalogServerPod(streamSHA256 string) *unstructured.Unstructured {
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
 			Containers: []corev1.Container{{
-				Name:            "catalog",
+				Name:            catalogContainerName,
 				Image:           monitoringpins.CatalogServerImage,
 				ImagePullPolicy: corev1.PullIfNotPresent,
 				// The identity env binds the pod to the exact catalog

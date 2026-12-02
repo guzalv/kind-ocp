@@ -654,26 +654,133 @@ func TestRBACDriftProblems(t *testing.T) {
 	}
 }
 
-// Verify's own pieces against the converged world: the binding gate
-// and the scrape proof, the two checks Verify's body drives with its
-// own client construction (the kubeconfig load refuses a non-private
-// file, so against the fake the client is built directly).
-func TestVerifyPiecesAgainstTheConvergedWorld(t *testing.T) {
+// The whole Verify path against the converged world: the delivery,
+// the two retained-field refusals, the CSV, the runtime inputs, the
+// stored RBAC, the pinned images, and the live scrape proof — all
+// through verifyCluster, the path Verify itself drives after its
+// client construction.
+func TestVerifyPassesTheConvergedWorld(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld(t)
 
-	client := api.client(t)
-	readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	if err := verifyAgainstFake(t, api); err != nil {
+		t.Fatalf("Verify refused the converged world: %v", err)
+	}
+}
 
-	var problems []string
-	if err := verifyCatalogBinding(readCtx, client, assembledOnce); err != nil {
-		problems = append(problems, err.Error())
+// Verify's catalog-side refusals, each through the Verify path
+// itself. The pre-apply gate accepts a missing catalog pod beside a
+// matching ConfigMap because it is about to stage one; Verify stages
+// nothing, so the pod itself, its named pinned container, and the
+// ConfigMap binding are its requirements, and the two retained
+// fields the pre-apply gates refuse — a foreign CatalogSource image,
+// a Subscription config — are Verify findings too: a PASS must not
+// report a cluster whose catalog delivery OLM would replace with an
+// unpinned registry pod or whose operator would run injected inputs.
+func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
+	foreignImage := "quay.io/example/other@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	podContainer := func(pod map[string]any) map[string]any {
+		return pod["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 	}
-	if problems != nil {
-		t.Fatalf("Verify's binding gate refused the converged world: %v", problems)
+	cases := []struct {
+		name  string
+		stage func(api *fakeAPIServer, t *testing.T)
+		want  string
+	}{
+		{
+			name: "the catalog server is gone, its ConfigMap still matching",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				// The finding's exact shape: the shape the pre-apply
+				// gate legitimately accepts, and Verify must not.
+				api.unrespond(podPath())
+			},
+			want: "the catalog server pod olm/prometheus-catalog is gone",
+		},
+		{
+			name: "a catalog pod with no identity",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.respond(podPath(), fakePod(""))
+			},
+			want: "carries no KIND_OCP_CATALOG_SHA256 identity",
+		},
+		{
+			name: "a catalog pod with a foreign identity",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.respond(podPath(), fakePod("sha256:0000000000000000000000000000000000000000000000000000000000000000"))
+			},
+			want: "but this run assembled",
+		},
+		{
+			name: "no container named catalog",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				pod := fakePod(committedDigest)
+				podContainer(pod)["name"] = "sidecar"
+				api.respond(podPath(), pod)
+			},
+			want: "carries no container named catalog",
+		},
+		{
+			name: "a foreign catalog container image",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				pod := fakePod(committedDigest)
+				podContainer(pod)["image"] = foreignImage
+				api.respond(podPath(), pod)
+			},
+			want: "want the pinned",
+		},
+		{
+			name: "a mutable catalog ConfigMap",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.respond(configMapPath(), fakeCatalogConfigMap(assembledOnce.Stream, false))
+			},
+			want: "is mutable",
+		},
+		{
+			name: "a catalog ConfigMap with different bytes",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.respond(configMapPath(), fakeCatalogConfigMap("not the committed stream", true))
+			},
+			want: "different catalog bytes",
+		},
+		{
+			name: "a pod whose ConfigMap is gone",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.unrespond(configMapPath())
+			},
+			want: "its catalog ConfigMap is gone",
+		},
+		{
+			name: "a retained CatalogSource image",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				source := fakeCatalogSource()
+				source["spec"].(map[string]any)["image"] = "quay.io/example/unreviewed:latest"
+				api.respond(catalogSourcePath(), source)
+			},
+			want: "carries spec.image",
+		},
+		{
+			name: "a retained Subscription config",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				sub := fakeSubscription(committedCSVName)
+				sub["spec"] = map[string]any{"config": map[string]any{"env": []any{map[string]any{"name": "X", "value": "y"}}}}
+				api.respond(subscriptionPath(), sub)
+			},
+			want: "carries spec.config",
+		},
 	}
-	if err := waitForScrapeProof(readCtx, client.Clientset, 3*time.Second); err != nil {
-		t.Fatalf("Verify's scrape proof refused the converged world: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPIServer(t)
+			api.convergedWorld(t)
+			tc.stage(api, t)
+
+			err := verifyAgainstFake(t, api)
+			if err == nil {
+				t.Fatal("Verify passed a broken catalog delivery")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refusal = %q, want it to name %q", err, tc.want)
+			}
+		})
 	}
 }

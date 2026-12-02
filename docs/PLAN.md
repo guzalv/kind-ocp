@@ -3218,7 +3218,16 @@ Standing decisions, made up front:
   Route (termination reencrypt) is still admitted — the NodePort
   carries the backend's own TLS untouched, which is exactly
   passthrough semantics applied to a reencrypt Route; recorded as
-  the gap it is.
+  the gap it is. The exposure authorization follows from the
+  reachability model: whoever can create a Route in a watched
+  namespace can expose any same-namespace Service the Route can
+  name, through a NodePort reachable from outside the cluster —
+  Route creation is itself the exposure grant, where real OpenShift
+  stands the router's admission and cluster network policy between.
+  The layer's own RBAC grants Route creation to no one (the
+  controller reads and updates; the self-test probe's throwaway
+  Route is applied through the admin credentials, not a grant), so
+  who may expose what is the consumer's grant to make.
 - **Monitoring sourcing** — the prometheus operator comes through
   OLM from a pinned operatorhub.io community-operators bundle, the
   Strimzi pattern whole: bundle digest pinned, `/manifests`
@@ -3255,7 +3264,15 @@ Standing decisions, made up front:
   is not cluster-monitoring. One Prometheus instance serves the
   cluster, selected against every ServiceMonitor in every namespace
   (cluster-monitoring's `openshift.io/cluster-monitoring` selector
-  policy is not reimplemented), the proof endpoint scrapes plain
+  policy is not reimplemented — there is no tenant selector policy
+  at all: whoever can create a ServiceMonitor or PrometheusRule in
+  any namespace has that object selected by, and its rules loaded
+  into, this one instance, so a multi-tenant consumer must treat
+  monitoring.coreos.com creation cluster-wide as this instance's
+  input surface — the pods' scrape reach is still bounded by their
+  own RBAC, the chart-shaped Role in the one workload namespace, so
+  a ServiceMonitor pointing elsewhere is selected but its endpoints
+  cannot be read), the proof endpoint scrapes plain
   HTTP (the charts' ServiceMonitor endpoints carry service-ca TLS
   with certificate files mounted inside the platform Prometheus pod —
   machinery that exists only in cluster-monitoring, so the TLS shape
@@ -4246,8 +4263,11 @@ Per-increment sections land below as the increments land.
    (309.3 s) with all eight layers on both clusters and the
    monitoring proof passed on both, no leftover clusters or
    containers after. The controller image's content hash rolled with
-   the controller source: `sha256-271a93635e4c8d29` (was
-   `sha256-fddfbd6c9932a267`), built and loaded in the live runs.
+   the controller source: `sha256-4c76e9b2db070519` (was
+   `sha256-fddfbd6c9932a267`), built and loaded in the live runs
+   (recorded as `sha256-271a93635e4c8d29` at the time — the correct
+   value for that commit was verified independently by two gates
+   after the round, and this line now carries it).
    Scope held: the controller's loop and decision core, its two test
    files, the integration suite, and this record — no README, no
    pins, no examples, no `.github/`.
@@ -4440,3 +4460,80 @@ Per-increment sections land below as the increments land.
   the shared `stackrox` namespace (disjoint object names, one
   namespace object each applies under its own field manager). No
   leftover clusters or containers after the runs.
+- **The Verify hardening round** — Verify's catalog check was the
+  pre-apply gate's permissive read: a missing server pod beside a
+  matching ConfigMap passed it, because the gate is about to stage
+  the pod and Verify merely re-ran the gate. A PASS therefore
+  certified a delivery whose server was gone — a surviving ConfigMap
+  proves nothing about what serves the catalog bytes, and the
+  retained `spec.image`/`spec.config` fields, which survive every
+  re-apply, were not Verify findings at all. The round closes both:
+  `verifyCluster` is now the cluster side of Verify behind the
+  client construction (the same split `install` takes, so every
+  Verify refusal is a regression through the Verify path itself
+  against the fake apiserver), and `catalogDeliveryProblems` states
+  the absolute requirements a read-only check owes: the pod present,
+  its content identity matching the assembled stream, its
+  `catalog`-named container running the pinned opm image (by name,
+  not position — the scc-admission and route-shim rounds' lesson;
+  the apply path gets both from the pod spec's immutability, while a
+  read-only check must read them), and the ConfigMap present,
+  immutable, and byte-identical. The two retained-field refusals the
+  pre-apply gates take are Verify findings too: a PASS must not
+  report a cluster whose CatalogSource would make OLM run an
+  unpinned registry pod or whose Subscription would inject operator
+  inputs the committed catalog never vouched for. The shared leaves
+  (`podIdentityFinding`, `configMapFindings`,
+  `configMapGoneFinding`) are one code path for the gate and Verify,
+  so the two readings cannot drift apart. Two fidelity paragraphs
+  were recorded beside the fixes: the route-shim section's exposure
+  authorization (Route creation is itself the exposure grant under
+  the NodePort reachability model — real OpenShift stands the
+  router's admission and cluster network policy between), and the
+  monitoring section's tenant-selector truth (there is no tenant
+  selector policy at all: whoever can create a ServiceMonitor or
+  PrometheusRule in any namespace has that object selected by this
+  one instance — the pods' scrape reach is still bounded by their
+  own RBAC — so a multi-tenant consumer must treat
+  monitoring.coreos.com creation cluster-wide as the instance's
+  input surface).
+  Verified live (2026-12-02, Docker Desktop 28.1.1, the daemon idle
+  — 0 containers, two stale clusters from an earlier aborted run
+  deleted first — checked before each run): the hermetic suite fresh
+  (`-count=1`) passes, 38 packages, golangci-lint reports 0 issues,
+  `go vet` is clean plain and with the integration tag, the changed
+  package passes under `-race`, and check-pins exits 0 with the
+  same four pre-existing advisory drifts. Six mutations, each
+  proven to bite alone via `go test -overlay` (the working tree
+  untouched), each failing at exactly its own subtest and nothing
+  else: the pod-required check compiled out → the
+  catalog-server-gone case passes Verify; the identity finding
+  compiled out → the no-identity and foreign-identity cases pass;
+  the container check compiled out → the no-container-named-catalog
+  and foreign-image cases pass; the ConfigMap block compiled out →
+  the mutable, different-bytes, and ConfigMap-gone cases pass; the
+  retained-image refusal compiled out of Verify → the
+  retained-CatalogSource-image case passes; the retained-config
+  refusal compiled out → the retained-Subscription-config case
+  passes. Live: `TestCreateWithMonitoringLayer` PASS (168.8 s —
+  verify PASS through the new path) and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (279.7 s) with
+  all eight layers on both clusters and the monitoring proof passed
+  on both, no leftover clusters or containers after. The route-shim
+  controller's doc comment for `resolveFailedDomainRead` was
+  reworded to the shape the last round's code took (comment-only,
+  no behavior change); because the image tag hashes the build
+  context by bytes, the content hash rolls anyway —
+  `sha256-6106676bba772d96` (was `sha256-4c76e9b2db070519`, the
+  corrected value for the previous round's commit, whose message
+  had recorded `sha256-271a93635e4c8d29` — two gates verified the
+  correct value independently after that round) — built and loaded
+  in this round's live runs, and the previous round's record above
+  now carries the corrected value. The full-profile run exercised
+  the route-shim layer on both clusters under the new hash with
+  verify PASS. Scope held: the monitoring layer's Verify path and
+  its two test files, the render's container-name constant, the
+  route-shim loop's doc comment, and this record — no README, no
+  pins, no examples, no `.github/`, and the `.mutations/` overlays
+  plus the locally built `assets/route-shim/route-shim` binary stay
+  uncommitted scratch.

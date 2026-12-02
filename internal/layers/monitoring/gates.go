@@ -110,29 +110,63 @@ func verifyCatalogBinding(ctx context.Context, client *kube.Client, assembled *c
 		return fmt.Errorf("reading the catalog server pod %s/%s: %w", catalogNamespace, catalogServerName, podErr)
 	}
 	if podErr == nil {
-		if identity := catalogIdentity(pod); identity != assembled.StreamSHA256 {
-			if identity == "" {
-				return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s carries no %s identity — it was staged by a shape of this layer that did not bind one", catalogNamespace, catalogServerName, catalogIdentityEnv))
-			}
-			return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s carries the catalog identity %q, but this run assembled %s", catalogNamespace, catalogServerName, identity, assembled.StreamSHA256))
+		if finding := podIdentityFinding(pod, assembled); finding != "" {
+			return bindingRefusal(finding)
 		}
 	}
 	configMap, cmErr := client.Clientset.CoreV1().ConfigMaps(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
 	if cmErr != nil && !apierrors.IsNotFound(cmErr) {
 		return fmt.Errorf("reading the catalog ConfigMap %s/%s: %w", catalogNamespace, catalogServerName, cmErr)
 	}
-	switch {
-	case cmErr != nil:
+	if cmErr != nil {
 		if podErr == nil {
-			return bindingRefusal(fmt.Sprintf("the catalog server pod %s/%s exists, but its catalog ConfigMap is gone — what the pod serves can no longer be traced to any bytes", catalogNamespace, catalogServerName))
+			return bindingRefusal(configMapGoneFinding())
 		}
 		return requireNoSurvivingInstall(ctx, client.Dynamic, assembled)
-	case configMap.Immutable == nil || !*configMap.Immutable:
-		return bindingRefusal(fmt.Sprintf("the catalog ConfigMap %s/%s is mutable — its content could have changed under the running server, so the bytes the pod serves cannot be verified", catalogNamespace, catalogServerName))
-	case configMap.Data[catalogDataKey] != assembled.Stream:
-		return bindingRefusal(fmt.Sprintf("the catalog ConfigMap %s/%s carries different catalog bytes than this run assembled", catalogNamespace, catalogServerName))
+	}
+	if findings := configMapFindings(configMap, assembled); len(findings) > 0 {
+		return bindingRefusal(findings[0])
 	}
 	return nil
+}
+
+// podIdentityFinding reports the way a present catalog server pod
+// fails to bind to the bytes this run assembled, through the content
+// identity in its immutable spec; "" when it binds. Shared by the
+// pre-apply gate and Verify, so the two readings cannot drift apart.
+func podIdentityFinding(pod *corev1.Pod, assembled *catalog.Assembled) string {
+	identity := catalogIdentity(pod)
+	if identity == assembled.StreamSHA256 {
+		return ""
+	}
+	if identity == "" {
+		return fmt.Sprintf("the catalog server pod %s/%s carries no %s identity — it was staged by a shape of this layer that did not bind one", catalogNamespace, catalogServerName, catalogIdentityEnv)
+	}
+	return fmt.Sprintf("the catalog server pod %s/%s carries the catalog identity %q, but this run assembled %s", catalogNamespace, catalogServerName, identity, assembled.StreamSHA256)
+}
+
+// configMapGoneFinding names the one absence a present catalog server
+// pod can be left in: its ConfigMap deleted, so what the pod serves
+// can no longer be traced to any bytes. Shared by the pre-apply gate
+// and Verify.
+func configMapGoneFinding() string {
+	return fmt.Sprintf("the catalog server pod %s/%s exists, but its catalog ConfigMap is gone — what the pod serves can no longer be traced to any bytes", catalogNamespace, catalogServerName)
+}
+
+// configMapFindings reports every way a present catalog ConfigMap
+// fails to bind to the bytes this run assembled: mutability first
+// (its content could have changed under the running server), then
+// content drift. Shared by the pre-apply gate and Verify; the gate
+// refuses at the first, Verify reports all.
+func configMapFindings(configMap *corev1.ConfigMap, assembled *catalog.Assembled) []string {
+	var findings []string
+	if configMap.Immutable == nil || !*configMap.Immutable {
+		findings = append(findings, fmt.Sprintf("the catalog ConfigMap %s/%s is mutable — its content could have changed under the running server, so the bytes the pod serves cannot be verified", catalogNamespace, catalogServerName))
+	}
+	if configMap.Data[catalogDataKey] != assembled.Stream {
+		findings = append(findings, fmt.Sprintf("the catalog ConfigMap %s/%s carries different catalog bytes than this run assembled", catalogNamespace, catalogServerName))
+	}
+	return findings
 }
 
 // requireNoSurvivingInstall settles the one shape the catalog pair

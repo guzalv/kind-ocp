@@ -131,25 +131,15 @@ func (s *shim) domain(ctx context.Context) (domain, error) {
 }
 
 // resolveFailedDomainRead settles a hostless Route whose domain read
-// failed after its face and its backend settled nothing. One read of
-// the derived Service drives the whole resolution: a NodePort this
-// Route's UID owns that still serves the resolved backend (the same
-// serviceMatches the admit path converges through) is legitimate and
-// left standing — the failed read blocks the replacement's admission,
-// it does not revoke what still serves the backend the Route selects
-// — while one that no longer serves it is drift this pass revokes
-// through the shared deletion on the inspected object. A foreign or
-// stale object under the derived name is never drift this path may
-// revoke: it is decide's to refuse once the read succeeds. Once no
-// owned exposure stands, a stored Admitted=True is a claim this shim
-// no longer backs — most narrowly the pass whose status write lost a
-// conflict after the removal — so the refusal is re-derived from that
-// current state on every later pass until the write lands; the
-// conflict is never deferred to a removal that already happened.
-// Nothing is admitted in its place, because the replacement's host is
-// the value the failed read owed; the read's own failure propagates
-// for the next pass to retry exactly when there is nothing left to
-// settle.
+// failed after its face and its backend settled nothing, under two
+// invariants: a matching owned exposure is preserved — the failed
+// read blocks the replacement's admission, it does not revoke what
+// still serves the backend the Route selects — and once no owned
+// exposure stands, a stored Admitted=True is re-derived as the
+// refusal on every later pass until the status write lands.
+// Anything else found under the derived name is decide's to refuse
+// once the read succeeds, and the read's own failure propagates for
+// the next pass to retry.
 func (s *shim) resolveFailedDomainRead(ctx context.Context, r route, b backend, readErr error) error {
 	stored, err := s.getService(ctx, r.Metadata.Namespace, shimServiceName(r.Metadata.Name))
 	if err != nil && !isNotFound(err) {

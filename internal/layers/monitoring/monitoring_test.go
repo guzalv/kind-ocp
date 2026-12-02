@@ -15,6 +15,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
@@ -222,6 +223,14 @@ func (a *fakeAPIServer) respond(path string, body any) {
 	a.responses[path] = body
 }
 
+// unrespond drops one fixed GET response, staging that object's
+// absence over the converged world.
+func (a *fakeAPIServer) unrespond(path string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.responses, path)
+}
+
 func (a *fakeAPIServer) notFound(w http.ResponseWriter, key string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusNotFound)
@@ -295,10 +304,11 @@ func mustAssemble() *catalog.Assembled {
 
 // fakePod builds the catalog server pod's fixed GET body, Ready,
 // carrying the given catalog identity in its spec (empty: none, the
-// shape an older revision of this layer staged).
+// shape an older revision of this layer staged) and the render's
+// one container under its name with the pinned image.
 func fakePod(identity string) map[string]any {
 	status := map[string]any{"phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}
-	container := map[string]any{"name": "catalog"}
+	container := map[string]any{"name": catalogContainerName, "image": monitoringpins.CatalogServerImage}
 	if identity != "" {
 		container["env"] = []any{map[string]any{"name": catalogIdentityEnv, "value": identity}}
 	}
@@ -308,6 +318,18 @@ func fakePod(identity string) map[string]any {
 		"metadata":   map[string]any{"name": catalogServerName, "namespace": catalogNamespace},
 		"spec":       map[string]any{"containers": []any{container}},
 		"status":     status,
+	}
+}
+
+// fakeCatalogSource builds the CatalogSource's fixed GET body: the
+// address-only shape the render applies, no image — the layer serves
+// its own catalog.
+func fakeCatalogSource() map[string]any {
+	return map[string]any{
+		"kind":       "CatalogSource",
+		"apiVersion": "operators.coreos.com/v1alpha1",
+		"metadata":   map[string]any{"name": catalogSourceName, "namespace": catalogNamespace},
+		"spec":       map[string]any{"sourceType": "grpc", "address": catalogAddress()},
 	}
 }
 
@@ -375,7 +397,10 @@ func fakeDeployment(spec catalog.DeploymentSpec, rolledOut bool) *appsv1.Deploym
 		},
 	}
 	if rolledOut {
-		d.Status = appsv1.DeploymentStatus{Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
+		d.Status = appsv1.DeploymentStatus{
+			Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1,
+			Conditions: []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}},
+		}
 	}
 	return d
 }
@@ -452,17 +477,27 @@ func rulesBody(groups ...string) string {
 // convergedWorld fixes the GET responses a fully converged cluster
 // serves: the catalog ConfigMap immutable and carrying the committed
 // stream, the catalog pod Ready and carrying the committed stream's
-// identity, the Subscription resolved to the committed CSV, that CSV
-// Succeeded, the operator Deployment rolled out with the committed
-// runtime inputs, the Prometheus instance Available, and the proof's
-// proxy answers. A failure case overrides exactly the response its
+// identity, the CatalogSource the render applies (address only), the
+// Subscription resolved to the committed CSV, that CSV Succeeded,
+// the operator Deployment rolled out with the committed runtime
+// inputs, the stored scrape Role and RoleBinding exactly the layer's
+// shape, the Prometheus instance Available, and the proof's proxy
+// answers. A failure case overrides exactly the response its
 // scenario breaks.
 func (a *fakeAPIServer) convergedWorld(t *testing.T) {
 	a.respond(configMapPath(), fakeCatalogConfigMap(assembledOnce.Stream, true))
 	a.respond(podPath(), fakePod(committedDigest))
+	a.respond(catalogSourcePath(), fakeCatalogSource())
 	a.respond(subscriptionPath(), fakeSubscription(committedCSVName))
 	a.respond(csvPath(committedCSVName), fakeCSV(committedCSVName, "Succeeded"))
 	a.respond(operatorDeploymentPath(), deploymentBody(t, fakeDeployment(committedDeployments[0], true)))
+	roleBody, roleErr := runtime.DefaultUnstructuredConverter.ToUnstructured(proofRole())
+	bindingBody, bindingErr := runtime.DefaultUnstructuredConverter.ToUnstructured(proofRoleBinding())
+	if roleErr != nil || bindingErr != nil {
+		t.Fatalf("converting the scrape RBAC: %v, %v", roleErr, bindingErr)
+	}
+	a.respond(groupPath("rbac.authorization.k8s.io/v1", exporterNamespace, "roles", proofRoleName), roleBody)
+	a.respond(groupPath("rbac.authorization.k8s.io/v1", exporterNamespace, "rolebindings", proofRoleName), bindingBody)
 	a.respond(prometheusPath(), fakePrometheus(true))
 	a.respond(exporterDeploymentPath(), deploymentBody(t, &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{Kind: "Deployment", APIVersion: "apps/v1"},
@@ -470,7 +505,10 @@ func (a *fakeAPIServer) convergedWorld(t *testing.T) {
 		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: exporterContainer, Image: imageRef(), ImagePullPolicy: corev1.PullNever}},
 		}}},
-		Status: appsv1.DeploymentStatus{Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1},
+		Status: appsv1.DeploymentStatus{
+			Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1,
+			Conditions: []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}},
+		},
 	}))
 	a.proofAnswer([2]string{"up", "1"}, [2]string{exporterGaugeName, "1"}, [2]string{recordedMetricName, "1"})
 }
@@ -526,4 +564,16 @@ func installAgainstFake(t *testing.T, api *fakeAPIServer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return l.install(ctx, env, client, assembledOnce, imageRef(), budgets{wait: 3 * time.Second})
+}
+
+// verifyAgainstFake drives the cluster side of Verify against the
+// fake apiserver, the same split the install tests use (the
+// kubeconfig load refuses a non-private file): every Verify refusal
+// below runs through the Verify path itself, and a refusal returns
+// at the problems gate before the live proof's wait.
+func verifyAgainstFake(t *testing.T, api *fakeAPIServer) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return Layer{}.verifyCluster(ctx, api.client(t), assembledOnce)
 }
