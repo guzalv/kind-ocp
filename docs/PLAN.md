@@ -4434,6 +4434,52 @@ Per-increment sections land below as the increments land.
   workload namespace granting get/list/watch on services, endpoints,
   and pods to the layer's `prometheus-k8s` ServiceAccount — exactly
   what `central-prometheus-k8s` grants on a real cluster.
+- The instance's web listener is closed to workloads by a
+  NetworkPolicy in `openshift-monitoring` — the ingress boundary the
+  2026-12 security round demanded (CVE-2026-42154: the pinned
+  operand's remote-read endpoint allocates from a snappy-declared
+  length before validation, an unauthenticated denial of service
+  rated High, and no fixed release exists inside the pinned
+  operator's compatibility matrix — its last entry is the pinned
+  2.48.0 itself, read from the operator's source at the tag, while
+  the fixes are 3.5.3 and 3.11.3 only; the advisory's own workaround
+  is a firewall in front of the endpoint, which is what this is).
+  The policy selects the governing Service's own pod selector
+  (`app.kubernetes.io/name: prometheus`, read from the pinned
+  operator's `makeStatefulSetService`), so the pods the affected
+  listener is reachable through are exactly the pods it bounds, and
+  it allows ingress only from the live nodes' own addresses — each
+  node's InternalIP and its pod-CIDR gateway as single-host CIDRs,
+  read from the cluster at apply time (a node missing either is a
+  loud refusal, not a skipped allow entry). The kubelet's probes and
+  the apiserver's service proxy are the two node-local processes
+  that must keep reaching the listener, and both survive — the
+  probes decide the pod's readiness and the proxy is the verifier's
+  own read path, proven by the scrape proof that runs beside the
+  boundary. The rule carries no port filter: the node's processes
+  are the kubelet and the apiserver, both trusted, and a port list
+  would couple the boundary to the operand's probe ports for no
+  security gain. Enforcement was established first-hand on the
+  substrate (a default-deny on a kind cluster blocks a
+  cross-namespace client while the apiserver's service proxy and the
+  kubelet's liveness probes keep working; kindnet's nftables table
+  queues pod-destined traffic to a userspace verdict and its
+  `meta skuid 0 accept` rule exempts the node's own root processes —
+  the kubelet and the apiserver — which is why the node paths
+  survive regardless of the allow list, and why the ipBlock entries
+  are the portable form rather than the load-bearing one here). The
+  layer proves the closure live on every create and every verify:
+  its own exporter image, in a dial mode (the route-shim `fetch`
+  precedent — the image the cluster already carries, pull policy
+  Never), run as a throwaway pod in the workload namespace outside
+  the bounded one; the probe first dials the exporter's own Service
+  (the instrument check — a broken probe certifies nothing), then
+  dials the governing Service's web port and requires the failure to
+  be a policy verdict (`i/o timeout` or `connection refused`, never
+  a name that does not resolve and never a connection), cleaning up
+  both pods with UID-preconditioned deletes and confirmed removal.
+  What the boundary is not is recorded with the fidelity limits
+  below.
 - The proof objects are the charts' shapes, grounded in the pinned
   chart tarballs (read 2026-12-02): the ServiceMonitor in
   `openshift-monitoring` with `namespaceSelector.matchNames`
@@ -4489,14 +4535,32 @@ Per-increment sections land below as the increments land.
   telemetry stack, no user-workload monitoring split, the proof
   endpoint scrapes plain HTTP where the charts' carry service-ca TLS,
   and the platform's scrape-RBAC shape is one Role in one workload
-  namespace rather than cluster-monitoring's own machinery. What is
+  namespace rather than cluster-monitoring's own machinery. The
+  ingress boundary has its own divergences from the platform
+  posture: real OpenShift's platform Prometheus requires
+  authentication for its web endpoint (the bearer token the
+  `cluster-monitoring-view` role grants), while this substrate
+  bounds the same endpoint at ingress — deny-by-default to
+  everything that is not the node's own processes — because nothing
+  in the layer can stand in front of the listener the way OCP's
+  serving machinery does; whoever can write a NetworkPolicy in
+  `openshift-monitoring` can re-open what the boundary closed (the
+  same namespace trust the tenant-selector truth records — the
+  namespace is the trust boundary, and a multi-tenant consumer must
+  treat NetworkPolicy creation there as inside it); and a pod that
+  could spoof a node's source address would pass the allow list,
+  which takes pod-level privileges this substrate's own workloads do
+  not carry and is the standard residual risk of an ipBlock allow
+  list. What is
   proven: the ten monitoring.coreos.com CRDs the charts apply exist
   and accept their exact objects (the integration suite applies the
   chart's own ServiceMonitor — tlsConfig included — and PrometheusRule
   shapes and reads the chart's rule group back through the loaded
   rules), a ServiceMonitor of the charts' shape is selected and
-  scraped, and a PrometheusRule of the charts' shape is loaded and
-  evaluated.
+  scraped, a PrometheusRule of the charts' shape is loaded and
+  evaluated, and the web listener is refused from an unrelated
+  workload while the verifier's own apiserver-proxy reads keep
+  answering.
 - Verified live (2026-12-02, Docker Desktop 28.1.1): the design was
   rehearsed end to end on a throwaway cluster before the layer
   existed — the hand-assembled catalog served by opm, the
@@ -5382,6 +5446,173 @@ Per-increment sections land below as the increments land.
   `env.openshift=false` intact), no `.github/`, no pushes, no tags,
   and the `.mutations/` overlays plus the locally built
   `assets/route-shim/route-shim` binary stay uncommitted scratch.
+
+- **The monitoring ingress-boundary security round** (the security
+  review on the single-pass round, one blocking P1, taken) — the
+  finding: the layer's Prometheus instance serves its web API with
+  no authentication behind the operator-created governing Service,
+  which every pod in the cluster can dial, and the pinned operand
+  v2.48.0 is an affected release of CVE-2026-42154 (the remote-read
+  endpoint allocates from a snappy-declared length before
+  validation; unauthenticated denial of service, upstream High,
+  CVSS 7.5 AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H). The preferred
+  remedy — a fixed, digest-pinned release compatible with the
+  pinned operator — does not exist: the operator v0.70.0's
+  compatibility matrix (read from its source at the tag) tops out
+  at the pinned 2.48.0 itself, and the advisory's fixed releases
+  are 3.5.3 and 3.11.3 only, both outside the matrix and both
+  postdating the operator pin by a year; the 2.x line has no fix.
+  The boundary the advisory's own workaround names is what shipped:
+  a NetworkPolicy in `openshift-monitoring` selecting the governing
+  Service's own pod selector (`app.kubernetes.io/name: prometheus`,
+  read from the pinned operator's `makeStatefulSetService` — the
+  pods the affected listener is reachable through are exactly the
+  pods the policy bounds) and allowing ingress only from the live
+  nodes' addresses, each node's InternalIP and its pod-CIDR gateway
+  as single-host CIDRs read from the cluster at apply time (the
+  kubelet's probes and the apiserver's service proxy are the two
+  node-local processes that must keep reaching the listener; a node
+  missing either address is a loud refusal, not a skipped entry).
+  Enforcement was established first-hand before the design was
+  committed: on a minimal kind cluster, a default-deny selecting one
+  pod blocked a cross-namespace client both through its Service and
+  by direct pod IP, while the apiserver's service proxy answered
+  and the kubelet's liveness probes kept the pod Ready — and
+  kindnet's mechanism was read from the node's nftables table: the
+  `kindnet-network-policies` table queues pod-destined traffic to a
+  userspace verdict while `meta skuid 0 accept` exempts the node's
+  own root processes (the kubelet and the apiserver), so the node
+  paths survive regardless of the allow list and the ipBlock
+  entries are the portable form of the rule rather than the
+  load-bearing one on this substrate. The boundary is applied with
+  the proof objects, before the instance exists, so no Prometheus
+  pod is ever scheduled outside it; the rule carries no port filter
+  (the node's processes are trusted, and a port list would couple
+  the boundary to the operand's probe ports for no security gain —
+  a coupling the reviewer would have to justify against nothing).
+  The closure is proven live on every create and every verify, not
+  merely rendered: the layer's own exporter image gained a dial
+  mode (the route-shim `fetch` precedent — the cluster's own local
+  image, pull policy Never, stdlib-only), and the probe runs it as
+  a throwaway pod in the workload namespace outside the bounded
+  one — first a control dial to the exporter's own Service (the
+  instrument check: a probe that cannot connect anywhere
+  certifies nothing), then the verdict dial to the governing
+  Service's web port, required to fail as a policy verdict
+  (`i/o timeout` or `connection refused` — never a name that does
+  not resolve, which is a broken probe, and never a connection,
+  which is the security finding itself); both pods are removed with
+  UID-preconditioned deletes and confirmed removal, the
+  scc-admission transient-probe precedent, and a leftover from an
+  interrupted run is cleared at the next probe's start (the probe's
+  leftovers are inert finished pods, not exposures — the route-shim
+  age-gated sweep's machinery is not warranted, and a name
+  collision with a concurrent run fails loudly at the wait, never
+  with a wrong verdict). Verify gained the shape findings for the
+  same contract — the policy present, selecting the governing
+  Service's pod set, policing Ingress, and allowing exactly the
+  live nodes' addresses (a broadened or foreign CIDR is the hole; a
+  source set disagreeing with the live nodes either has the hole or
+  would starve a node's own probes) — beside the live probe that
+  runs after the problems gate, and the exporter image read in
+  Verify is the locally derived `imageRef()`, so a drifted
+  deployment fails before the probe could run against an image the
+  cluster does not carry. The fidelity record states what the
+  boundary is not: real OpenShift authenticates the platform
+  Prometheus's web endpoint (the bearer token
+  `cluster-monitoring-view` grants) where this substrate bounds the
+  same endpoint at ingress, because nothing in the layer can stand
+  in front of the listener the way OCP's serving machinery does;
+  whoever can write a NetworkPolicy in `openshift-monitoring` can
+  re-open what the boundary closed (the namespace is the trust
+  boundary, the same truth the tenant-selector paragraph records);
+  and a pod that could spoof a node's source address would pass
+  the allow list — pod-level privileges this substrate's own
+  workloads do not carry, the standard residual risk of an ipBlock
+  allow list. The check-pins inventory's monitoring operand entry
+  now carries the advisory the crane entries' style records
+  (reassess at every bump; a bundle bump whose matrix includes a
+  fixed release should take it and record whether the boundary
+  stays), and the root README's layer table states the boundary
+  and its live proof beside the layer's other claims. One carried
+  note closed: the verify-selector overlay's staleness — verify.go
+  changed this round, so all twelve standing `verify-*` overlays
+  and `monitoring-config-refusal` (a full copy of the changed
+  monitoring.go) were regenerated against the current files as
+  minimal single-check removals, each re-proven to bite at exactly
+  its own subtests with the converged world passing under every
+  one. Regressions: seven Verify refusal cases (the boundary gone,
+  selecting another pod set, not policing ingress, a foreign CIDR,
+  a missing node address, a pod source, and a node the allow list
+  never covered), the probe's verdict cases through both the public
+  Verify and the install path (the verdict dial connecting, a
+  failure that is not a policy verdict, the control dial broken,
+  and a probe pod that never finishes), the source computation's
+  shapes and refusals (single-host CIDR forms, the sort, the
+  de-duplication, the missing-InternalIP, missing-pod-CIDR, and
+  empty-node-list refusals), the rendered policy's shape, the
+  install-path assertion that the boundary is among the applied
+  objects, and the integration suite's boundary section — the
+  policy's shape read independently against the live node list, a
+  benign dialer pod (the exporter image, dial mode) proving the
+  control connects and the governing Service's web port refuses,
+  and the drift negative: the policy deleted FAILs layer:monitoring
+  through the CheckResults naming the gone finding, restored it
+  PASSes again. The fake apiserver gained what the probe needs —
+  POST and DELETE handling (a create stores under its own name
+  with a UID the cleanup's preconditions read; a delete removes
+  the stored object and any fixed GET response, the apiserver's
+  own 404-after-delete semantics), a registered-answer kubelet for
+  created probe pods (a created pod with an answer lands in its
+  terminal phase with its dial log; one without never finishes),
+  and the nodes list — and its client builder now sets the JSON
+  content type the way RESTConfig does for real kubeconfigs, the
+  first typed-clientset request body in the layer's tests having
+  arrived as protobuf otherwise. The exporter image's content hash
+  rolled with the dial mode (the hash is the build context's). No
+  new pinned input: the policy and the probe are repo-authored
+  content. Verified: hermetic suite fresh (`-count=1`) 38 packages
+  ok, `go vet` clean plain and with the integration tag,
+  golangci-lint 0 issues, race ok on the changed packages
+  (monitoring, monitoring-exporter), `make check-pins` exit 0 with
+  the unchanged 22-entry report (8 current, 5 drifted, 0 unknown,
+  9 excluded). Mutations, each proven to bite alone via `go test
+  -overlay` with the tree untouched, each failing at exactly its
+  own subtests with the converged world passing under every one:
+  the new verify-boundary (the shape findings compiled out, failing
+  the seven boundary refusals), the new boundary-verdict-removed
+  (the verdict dial's discrimination removed, failing the
+  connecting and not-a-policy-verdict cases through Verify and the
+  open-boundary case through the install path, the control-dial
+  and leftover cases still passing under it), the new
+  boundary-apply-removed (the policy dropped from the applied set,
+  failing the install-path assertion), and the twelve regenerated
+  `verify-*` overlays plus the regenerated
+  `monitoring-config-refusal` and the standing
+  `rollout-command-removed` re-run and still biting at their own
+  subtests. Live on Docker Desktop 28.1.1, the daemon idle with 0
+  containers and 0 clusters checked before and after:
+  `TestCreateWithMonitoringLayer` PASS 300.6 s — the create
+  building and loading the rolled exporter image, the layer's
+  boundary probe holding on the real cluster (the control dial
+  connecting, the governing Service's web port refusing the
+  workload-namespace dialer), the inline negative cases with their
+  restores including the new boundary-deleted FAIL and restore
+  PASS, and the test's own dialer pair confirming the refusal
+  independently of the layer's probe — and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS 356.3 s with
+  all eight layers on both clusters and the full verify asserting
+  every CheckResult Pass, the boundary probe included on each, no
+  leftover clusters or containers after. Scope held: the monitoring
+  layer's render, Verify, install, and package doc, the new
+  boundary probe, the exporter's dial mode and its tests, the test
+  fakes, the integration test's boundary section, the check-pins
+  inventory's operand entry, the root README's layer-table row, the
+  §11 design and fidelity records, and this record — no pin values,
+  no committed CSV bytes, no examples (stackrox `env.openshift=false`
+  intact), no `.github/`, no pushes, no tags, and the `.mutations/`
+  overlays plus the locally built `assets/route-shim/route-shim`
+  binary stay uncommitted scratch.
 
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 

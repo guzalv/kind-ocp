@@ -1,11 +1,15 @@
 package monitoring
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/assets"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/catalog"
@@ -71,6 +76,29 @@ const (
 	prometheusServiceAccountName = "prometheus-k8s"
 	prometheusOperatedService    = "prometheus-operated"
 	prometheusOperatedPortName   = "web"
+	// prometheusOperatedPort is the governing Service's web port —
+	// the number the operator's makeStatefulSetService pins at v0.70.0
+	// and the boundary probe dials.
+	prometheusOperatedPort = int32(9090)
+
+	// prometheusPodSelectorKey/Val are the governing Service's pod
+	// selector, read from the pinned operator's makeStatefulSetService
+	// (v0.70.0): the pods the Service makes reachable are exactly the
+	// pods the layer's ingress boundary must bound, so the boundary
+	// selects by the same labels rather than its own.
+	prometheusPodSelectorKey = "app.kubernetes.io/name"
+	prometheusPodSelectorVal = "prometheus"
+
+	// ingressBoundaryName names the NetworkPolicy that closes the
+	// Prometheus web listener to workloads. The listener serves the
+	// query and remote-read APIs with no authentication of their own —
+	// the operator's governing Service exposes it to every pod in the
+	// cluster — and the pinned operand (v2.48.0, the pinned operator's
+	// compatibility-matrix default) is an affected release of
+	// CVE-2026-42154 with no fixed release inside the matrix, so the
+	// boundary is the compensating control the advisory itself names:
+	// a firewall in front of the endpoint.
+	ingressBoundaryName = "prometheus-web-ingress"
 
 	exporterName         = "monitoring-proof-exporter"
 	exporterContainer    = "exporter"
@@ -603,6 +631,126 @@ func prometheusInstance() *unstructured.Unstructured {
 				"requests": map[string]any{"cpu": "100m", "memory": "256Mi"},
 				"limits":   map[string]any{"memory": "512Mi"},
 			},
+		},
+	}}
+}
+
+// nodeIngressSources reads the live nodes and returns the sorted,
+// de-duplicated /32 (or /128) CIDRs the boundary allows ingress from:
+// for every node, its InternalIP and the gateway of its pod CIDR. The
+// kubelet's probes and the apiserver's service proxy are the two
+// node-local processes that must keep reaching the Prometheus web
+// listener — the probes decide the pod's readiness, and the proxy is
+// the verifier's own read path — and on this substrate both appear as
+// one of these two addresses: the node's primary address when the
+// route leaves the node, and the pod-CIDR gateway the node's veth
+// carries when it does not. Anything else — every pod, in any
+// namespace — is denied. A node missing either address is a refusal,
+// not a skip: a skipped node would leave its pods' probes outside the
+// allow list, and a boundary with a silent hole in it is worse than a
+// loud failure at install time.
+func nodeIngressSources(ctx context.Context, cs kubernetes.Interface) ([]string, error) {
+	nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("listing the nodes: %w", err)
+	}
+	if len(nodes.Items) == 0 {
+		return nil, errors.New("the cluster reports no nodes")
+	}
+	seen := map[string]bool{}
+	var sources []string
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		internal := ""
+		for _, addr := range node.Status.Addresses {
+			if addr.Type == corev1.NodeInternalIP {
+				internal = addr.Address
+				break
+			}
+		}
+		if internal == "" {
+			return nil, fmt.Errorf("the node %s carries no InternalIP address", node.Name)
+		}
+		cidr, err := hostPrefix(internal)
+		if err != nil {
+			return nil, fmt.Errorf("reading the node %s's InternalIP: %w", node.Name, err)
+		}
+		if !seen[cidr] {
+			seen[cidr] = true
+			sources = append(sources, cidr)
+		}
+		if node.Spec.PodCIDR == "" {
+			return nil, fmt.Errorf("the node %s carries no pod CIDR", node.Name)
+		}
+		gateway, err := podCIDRGateway(node.Spec.PodCIDR)
+		if err != nil {
+			return nil, fmt.Errorf("reading the node %s's pod CIDR: %w", node.Name, err)
+		}
+		if !seen[gateway] {
+			seen[gateway] = true
+			sources = append(sources, gateway)
+		}
+	}
+	sort.Strings(sources)
+	return sources, nil
+}
+
+// hostPrefix renders one address as the single-host CIDR an ipBlock
+// rule reads.
+func hostPrefix(addr string) (string, error) {
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return "", err
+	}
+	return netip.PrefixFrom(ip, ip.BitLen()).String(), nil
+}
+
+// podCIDRGateway returns the first host address of a pod CIDR as the
+// single-host CIDR an ipBlock rule reads — the address the node's own
+// end of a pod's veth carries, which is what node-local traffic to a
+// pod on that node appears as.
+func podCIDRGateway(cidr string) (string, error) {
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return "", err
+	}
+	gateway := prefix.Masked().Addr().Next()
+	if gateway.IsValid() && prefix.Contains(gateway) {
+		return netip.PrefixFrom(gateway, gateway.BitLen()).String(), nil
+	}
+	return "", fmt.Errorf("the pod CIDR %s has no host addresses", cidr)
+}
+
+// ingressBoundaryPolicy renders the NetworkPolicy that closes the
+// Prometheus web listener to workloads: the pods it selects are the
+// governing Service's own selection, so every pod the affected
+// listener is reachable through is a pod the policy bounds, and the
+// only ingress it allows is from the nodes' own addresses. The rule
+// carries no port filter: the node's processes are the kubelet and
+// the apiserver, both trusted, and a port list would have to track
+// the operand's probe ports to keep the pod schedulable — a coupling
+// with no security gain, since the sources alone already exclude
+// every pod. What this is not is recorded in PLAN §11: it is not
+// cluster-monitoring's authenticated API (real OpenShift requires a
+// bearer token for the platform Prometheus's web endpoint; this
+// substrate bounds the same endpoint at ingress instead), and it does
+// not stop whoever can write a NetworkPolicy in the namespace from
+// re-opening what it closed.
+func ingressBoundaryPolicy(sources []string) *unstructured.Unstructured {
+	from := make([]any, 0, len(sources))
+	for _, cidr := range sources {
+		from = append(from, map[string]any{"ipBlock": map[string]any{"cidr": cidr}})
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata":   map[string]any{"name": ingressBoundaryName, "namespace": proofNamespace},
+		"spec": map[string]any{
+			"podSelector": map[string]any{
+				"matchLabels": map[string]any{prometheusPodSelectorKey: prometheusPodSelectorVal},
+			},
+			"policyTypes": []any{"Ingress"},
+			"ingress":     []any{map[string]any{"from": from}},
 		},
 	}}
 }

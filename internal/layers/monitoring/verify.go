@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -119,6 +121,59 @@ func boolWord(found bool, value bool) string {
 		return "absent"
 	}
 	return fmt.Sprintf("%t", value)
+}
+
+// ingressBoundaryProblems reports every way the stored ingress
+// boundary drifts from the shape the layer renders, as failure detail
+// lines. The boundary is the compensating control for the pinned
+// operand's CVE-2026-42154 exposure: the Prometheus web listener
+// serves its APIs unauthenticated, and without the policy every pod
+// in the cluster reaches it through the governing Service. A PASS
+// must therefore certify the policy as rendered — selecting the
+// governing Service's own pods (a drifted selector bounds some other
+// pod set, leaving the listener open behind it), policing Ingress
+// (an egress-only policy is not a boundary), and allowing exactly the
+// live nodes' addresses (a broadened CIDR is the hole; a source set
+// that disagrees with the live nodes either has the hole or would
+// starve a node's own probes). What the check cannot see is recorded
+// in PLAN §11: another policy selecting the same pods can re-open
+// what this one closed, and the trust boundary for that is the
+// namespace — whoever can write a NetworkPolicy in
+// openshift-monitoring is inside it.
+func ingressBoundaryProblems(ctx context.Context, cs kubernetes.Interface) []string {
+	var problems []string
+	policy, err := cs.NetworkingV1().NetworkPolicies(proofNamespace).Get(ctx, ingressBoundaryName, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return []string{fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s is gone — without it every pod in the cluster reaches the Prometheus web listener through the governing Service, and the pinned operand's remote-read endpoint is an affected release of CVE-2026-42154 (the boundary is the compensating control; re-run create to restore it)", proofNamespace, ingressBoundaryName)}
+	case err != nil:
+		return []string{fmt.Sprintf("reading the ingress boundary NetworkPolicy %s/%s: %v (was the %s layer applied?)", proofNamespace, ingressBoundaryName, err, Name)}
+	}
+	wantSelector := map[string]string{prometheusPodSelectorKey: prometheusPodSelectorVal}
+	if !reflect.DeepEqual(policy.Spec.PodSelector.MatchLabels, wantSelector) {
+		problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s selects %v, want exactly %v — the governing Service's own pod selector (read from the pinned operator), so a drifted selector bounds some other pod set and leaves the web listener open behind it", proofNamespace, ingressBoundaryName, policy.Spec.PodSelector.MatchLabels, wantSelector))
+	}
+	if !slices.Contains(policy.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) {
+		problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s polices %v, want Ingress among its policy types — a policy that does not police ingress bounds nothing about who may connect", proofNamespace, ingressBoundaryName, policy.Spec.PolicyTypes))
+	}
+	var stored []string
+	for _, rule := range policy.Spec.Ingress {
+		for _, peer := range rule.From {
+			if peer.IPBlock == nil {
+				problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s allows ingress from %v, want ipBlock sources only — a pod- or namespace-selected source is a pod, and pods are what the boundary exists to refuse", proofNamespace, ingressBoundaryName, peer))
+				continue
+			}
+			stored = append(stored, peer.IPBlock.CIDR)
+		}
+	}
+	sort.Strings(stored)
+	live, err := nodeIngressSources(ctx, cs)
+	if err != nil {
+		problems = append(problems, fmt.Sprintf("reading the live nodes against the ingress boundary's sources: %v", err))
+	} else if !slices.Equal(stored, live) {
+		problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s allows ingress from %v, want exactly the live nodes' addresses %v — the boundary's allow list is the nodes alone (the kubelet's probes and the apiserver's service proxy), so a broadened or foreign CIDR is the hole and a missing one starves a node's own probes", proofNamespace, ingressBoundaryName, stored, live))
+	}
+	return problems
 }
 
 // catalogDeliveryProblems is Verify's catalog check: the delivery a

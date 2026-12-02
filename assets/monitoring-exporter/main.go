@@ -13,11 +13,24 @@
 // The gauge it serves is the assertion's content check: the layer
 // queries the metric through the Prometheus HTTP API, so a scrape
 // that delivered no content cannot pass as one that did.
+//
+// Modes: with no argument the exporter serves. "dial HOST:PORT" is
+// the layer's ingress-boundary probe: it attempts one TCP connection
+// under a bounded deadline, prints "connected" and exits 0 when the
+// connection opens, and exits 1 naming the dial error when it does
+// not — the error text is the probe's verdict (a dropped packet
+// reads "i/o timeout", a refused one "connection refused", a name
+// that does not resolve "no such host").
 package main
 
 import (
+	"errors"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"os"
+	"time"
 )
 
 // listenAddr is the exporter's address; internal/layers/monitoring
@@ -33,6 +46,20 @@ kind_ocp_monitoring_proof_up 1
 `
 
 func main() {
+	switch {
+	case len(os.Args) == 1:
+		runServe()
+	case os.Args[1] == "dial" && len(os.Args) == 3:
+		if err := runDial(os.Args[2]); err != nil {
+			log.Fatal(err)
+		}
+	default:
+		log.Fatal("usage: monitoring-proof-exporter | monitoring-proof-exporter dial HOST:PORT")
+	}
+}
+
+// runServe is the exporter's default mode: the metrics endpoint.
+func runServe() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -43,4 +70,25 @@ func main() {
 	})
 	log.Printf("monitoring-proof-exporter serving on %s", listenAddr)
 	log.Fatal(http.ListenAndServe(listenAddr, mux))
+}
+
+// dialTimeout bounds one dial attempt. A refused or unreachable
+// address is the probe's expected verdict, so the bound must outlive
+// a dropped packet's silence without hanging the probe's pod.
+var dialTimeout = 10 * time.Second
+
+// runDial attempts one TCP connection under the bounded deadline. It
+// is the boundary probe's whole payload: the connection opening is
+// "connected" on stdout and exit 0, and every failure is the error
+// text on stderr and exit 1 — the shapes the probe's assertions read.
+func runDial(addr string) error {
+	conn, err := net.DialTimeout("tcp", addr, dialTimeout)
+	if err != nil {
+		return fmt.Errorf("dialing %s: %w", addr, err)
+	}
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return fmt.Errorf("closing the dialed %s: %w", addr, err)
+	}
+	fmt.Printf("connected %s\n", addr)
+	return nil
 }

@@ -44,6 +44,36 @@ type fakeAPIServer struct {
 	calls          []string                  // "METHOD path" of every object request, in order
 	serveOLM       bool                      // lists operators.coreos.com in discovery when set
 	patchCount     int
+	createCount    int
+
+	// podAnswers is the fake's kubelet for the boundary probe: what
+	// a created pod named X does — the terminal phase it lands in and
+	// the log it leaves. Registered by the fixture or a case; a
+	// created pod with no registered answer never finishes, which is
+	// itself a case (the probe's wait is load-bearing).
+	podAnswers map[string]podAnswer
+}
+
+// podAnswer is one created probe pod's simulated execution.
+type podAnswer struct {
+	phase string
+	log   string
+}
+
+// answerDialPod registers what a created probe pod does once it runs.
+func (a *fakeAPIServer) answerDialPod(name, phase, log string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.podAnswers[name] = podAnswer{phase: phase, log: log}
+}
+
+// clearDialPodAnswer unregisters a probe pod's answer: a created pod
+// with no registered answer never finishes, which is itself a case
+// (the probe's wait is load-bearing).
+func (a *fakeAPIServer) clearDialPodAnswer(name string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.podAnswers, name)
 }
 
 func newFakeAPIServer(t *testing.T) *fakeAPIServer {
@@ -52,6 +82,7 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 		store:          map[string]map[string]any{},
 		responses:      map[string]any{},
 		queryResponses: map[string]string{},
+		podAnswers:     map[string]podAnswer{},
 		serveOLM:       true,
 	}
 	mux := http.NewServeMux()
@@ -63,6 +94,7 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	mux.HandleFunc("/apis", func(w http.ResponseWriter, _ *http.Request) {
 		groups := `{"name":"apps","versions":[{"groupVersion":"apps/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apps/v1","version":"v1"}},
 		{"name":"rbac.authorization.k8s.io","versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}},
+		{"name":"networking.k8s.io","versions":[{"groupVersion":"networking.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"networking.k8s.io/v1","version":"v1"}},
 		{"name":"monitoring.coreos.com","versions":[{"groupVersion":"monitoring.coreos.com/v1","version":"v1"}],"preferredVersion":{"groupVersion":"monitoring.coreos.com/v1","version":"v1"}}`
 		if api.serveOLM {
 			groups += `,{"name":"operators.coreos.com","versions":[{"groupVersion":"operators.coreos.com/v1alpha1","version":"v1alpha1"},{"groupVersion":"operators.coreos.com/v1","version":"v1"}],"preferredVersion":{"groupVersion":"operators.coreos.com/v1alpha1","version":"v1alpha1"}}`
@@ -73,7 +105,8 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 		api.write(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[
 		{"name":"namespaces","singularName":"namespace","namespaced":false,"kind":"Namespace","verbs":["get","patch"]},
 		{"name":"configmaps","singularName":"configmap","namespaced":true,"kind":"ConfigMap","verbs":["get","patch"]},
-		{"name":"pods","singularName":"pod","namespaced":true,"kind":"Pod","verbs":["get","patch"]},
+		{"name":"pods","singularName":"pod","namespaced":true,"kind":"Pod","verbs":["get","list","patch","create","delete"]},
+		{"name":"nodes","singularName":"node","namespaced":false,"kind":"Node","verbs":["get","list"]},
 		{"name":"services","singularName":"service","namespaced":true,"kind":"Service","verbs":["get","patch"]},
 		{"name":"serviceaccounts","singularName":"serviceaccount","namespaced":true,"kind":"ServiceAccount","verbs":["get","patch"]}]}`)
 	})
@@ -83,6 +116,8 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 		"/apis/rbac.authorization.k8s.io/v1": `{"kind":"APIResourceList","groupVersion":"rbac.authorization.k8s.io/v1","resources":[
 		{"name":"roles","singularName":"role","namespaced":true,"kind":"Role","verbs":["get","patch"]},
 		{"name":"rolebindings","singularName":"rolebinding","namespaced":true,"kind":"RoleBinding","verbs":["get","patch"]}]}`,
+		"/apis/networking.k8s.io/v1": `{"kind":"APIResourceList","groupVersion":"networking.k8s.io/v1","resources":[
+		{"name":"networkpolicies","singularName":"networkpolicy","namespaced":true,"kind":"NetworkPolicy","verbs":["get","patch"]}]}`,
 		"/apis/monitoring.coreos.com/v1": `{"kind":"APIResourceList","groupVersion":"monitoring.coreos.com/v1","resources":[
 		{"name":"prometheuses","singularName":"prometheus","namespaced":true,"kind":"Prometheus","verbs":["get","patch"]},
 		{"name":"servicemonitors","singularName":"servicemonitor","namespaced":true,"kind":"ServiceMonitor","verbs":["get","patch"]},
@@ -146,6 +181,19 @@ func exporterDeploymentPath() string {
 	return groupPath("apps/v1", exporterNamespace, "deployments", exporterName)
 }
 
+// nodesListPath is the collection the node-source read lists.
+func nodesListPath() string { return "/api/v1/nodes" }
+
+// networkPolicyPath is the ingress boundary's object path.
+func networkPolicyPath() string {
+	return groupPath("networking.k8s.io/v1", proofNamespace, "networkpolicies", ingressBoundaryName)
+}
+
+// boundaryProbePath is one boundary probe pod's object path.
+func boundaryProbePath(name string) string {
+	return corePath(exporterNamespace, "pods", name)
+}
+
 // proxyPath is the apiserver's service-proxy path for one Prometheus
 // API path — the URL client-go's ProxyGet builds.
 func proxyPath(apiPath string) string {
@@ -153,8 +201,12 @@ func proxyPath(apiPath string) string {
 }
 
 // handleObject serves one object request: applies are stored (and
-// echoed), reads are served from the fixed per-case responses first
-// and the applied objects second, and anything else is a 404.
+// echoed), creates are stored under their own name with a UID the
+// cleanup's preconditions read, deletes remove the stored object and
+// any fixed GET response for the path (the apiserver 404s a deleted
+// object, and a fixed response would keep serving it), reads are
+// served from the fixed per-case responses first and the applied
+// objects second, and anything else is a 404.
 func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSuffix(r.URL.Path, "/")
 
@@ -172,6 +224,47 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		a.store[key] = obj
 		a.patchCount++
 		a.write(w, rawJSON(obj))
+	case http.MethodPost:
+		var obj map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&obj); err != nil {
+			http.Error(w, fmt.Sprintf("decoding request body: %v", err), http.StatusBadRequest)
+			return
+		}
+		a.createCount++
+		meta, _ := obj["metadata"].(map[string]any)
+		if meta == nil || meta["name"] == nil {
+			http.Error(w, "create without a metadata.name", http.StatusBadRequest)
+			return
+		}
+		uid := fmt.Sprintf("fake-uid-%d", a.createCount)
+		meta["uid"] = uid
+		meta["resourceVersion"] = "1"
+		objPath := key + "/" + fmt.Sprint(meta["name"])
+		a.store[objPath] = obj
+		// The fake's kubelet: a created pod with a registered answer
+		// executes it, landing in the terminal phase with the log its
+		// dial mode would leave.
+		if strings.HasSuffix(key, "/pods") {
+			if answer, ok := a.podAnswers[fmt.Sprint(meta["name"])]; ok {
+				a.responses[objPath] = map[string]any{
+					"apiVersion": "v1", "kind": "Pod",
+					"metadata": map[string]any{
+						"name": meta["name"], "namespace": meta["namespace"], "uid": uid,
+					},
+					"status": map[string]any{"phase": answer.phase},
+				}
+				a.responses[objPath+"/log"] = answer.log
+			}
+		}
+		a.write(w, rawJSON(obj))
+	case http.MethodDelete:
+		delete(a.store, key)
+		// The apiserver answers 404 for a deleted object; a case's
+		// fixed GET response must not outlive the delete — nor the
+		// executed pod's log.
+		delete(a.responses, key)
+		delete(a.responses, key+"/log")
+		a.write(w, `{"kind":"Status","apiVersion":"v1","status":"Success"}`)
 	case http.MethodGet:
 		if fixed, ok := a.responses[key]; ok {
 			a.writeAny(w, fixed)
@@ -274,10 +367,13 @@ func (a *fakeAPIServer) appliedCount() int {
 }
 
 // client builds the layer's client against the fake apiserver, the
-// same redirect-refusing construction Apply uses.
+// same redirect-refusing construction Apply uses. The JSON content
+// type is set the way RESTConfig sets it for real kubeconfigs: the
+// clientset's default protobuf negotiation would put request bodies
+// on a wire format the fake does not speak.
 func (a *fakeAPIServer) client(t *testing.T) *kube.Client {
 	t.Helper()
-	cfg := &rest.Config{Host: a.server.URL}
+	cfg := &rest.Config{Host: a.server.URL, ContentType: "application/json"}
 	client, err := kube.NewNoRedirectClientFromConfig(cfg)
 	if err != nil {
 		t.Fatalf("building the fake client: %v", err)
@@ -549,8 +645,11 @@ func rulesBody(groups ...string) string {
 // resolved to the committed CSV, that CSV Succeeded, the operator
 // Deployment rolled out with the committed runtime inputs, the stored
 // scrape Role and RoleBinding exactly the layer's shape, the
-// Prometheus instance Available, and the proof's proxy answers. A
-// failure case overrides exactly the response its scenario breaks.
+// Prometheus instance Available, the nodes the boundary reads, the
+// ingress boundary as the layer renders it over those nodes, the
+// boundary probe's two dials answering as a held boundary does, and
+// the proof's proxy answers. A failure case overrides exactly the
+// response its scenario breaks.
 func (a *fakeAPIServer) convergedWorld(t *testing.T) {
 	a.respond(configMapPath(), fakeCatalogConfigMap(assembledOnce.Stream, true))
 	a.respond(podPath(), fakePod(committedDigest))
@@ -567,6 +666,10 @@ func (a *fakeAPIServer) convergedWorld(t *testing.T) {
 	a.respond(groupPath("rbac.authorization.k8s.io/v1", exporterNamespace, "roles", proofRoleName), roleBody)
 	a.respond(groupPath("rbac.authorization.k8s.io/v1", exporterNamespace, "rolebindings", proofRoleName), bindingBody)
 	a.respond(prometheusPath(), fakePrometheus(true))
+	a.respond(nodesListPath(), fakeNodes())
+	a.respond(networkPolicyPath(), fakeNetworkPolicy())
+	a.answerDialPod(boundaryControlPodName, "Succeeded", "connected "+boundaryControlAddr()+"\n")
+	a.answerDialPod(boundaryDenyPodName, "Failed", "dialing "+boundaryDenyAddr()+": dial tcp 10.244.0.7:9090: i/o timeout\n")
 	a.respond(exporterDeploymentPath(), deploymentBody(t, &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{Kind: "Deployment", APIVersion: "apps/v1"},
 		ObjectMeta: metav1.ObjectMeta{Name: exporterName, Namespace: exporterNamespace},
@@ -606,6 +709,55 @@ func (a *fakeAPIServer) proofAnswer(samples ...[2]string) {
 		}
 	}
 	a.respond(proxyPath("/api/v1/rules"), rulesBody(ruleGroupName))
+}
+
+// fakeNodes is the node list the boundary's source read lists: one
+// node with an InternalIP and a pod CIDR — the shapes
+// nodeIngressSources turns into the allow list.
+func fakeNodes() map[string]any {
+	return map[string]any{
+		"kind": "NodeList", "apiVersion": "v1",
+		"items": []any{map[string]any{
+			"metadata": map[string]any{"name": "fake-control-plane"},
+			"spec":     map[string]any{"podCIDR": "10.244.0.0/24"},
+			"status": map[string]any{
+				"addresses": []any{map[string]any{"type": "InternalIP", "address": "172.18.0.2"}},
+			},
+		}},
+	}
+}
+
+// fakeNetworkPolicy is the ingress boundary as the layer renders it
+// over fakeNodes' cluster: the governing Service's pod selector, the
+// Ingress policy type, and exactly the two node addresses.
+func fakeNetworkPolicy() map[string]any {
+	return map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata":   map[string]any{"name": ingressBoundaryName, "namespace": proofNamespace},
+		"spec": map[string]any{
+			"podSelector": map[string]any{
+				"matchLabels": map[string]any{prometheusPodSelectorKey: prometheusPodSelectorVal},
+			},
+			"policyTypes": []any{"Ingress"},
+			"ingress": []any{map[string]any{
+				"from": []any{
+					map[string]any{"ipBlock": map[string]any{"cidr": "10.244.0.1/32"}},
+					map[string]any{"ipBlock": map[string]any{"cidr": "172.18.0.2/32"}},
+				},
+			}},
+		},
+	}
+}
+
+// fakeDialPod is a staged boundary probe pod body: a pod sitting in
+// one terminal phase, the shape a leftover or a squatter holds.
+func fakeDialPod(phase string) map[string]any {
+	return map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{"name": "staged", "namespace": exporterNamespace, "uid": "staged-uid"},
+		"status":   map[string]any{"phase": phase},
+	}
 }
 
 // layerEnv builds the Env the install runs under against the fake.

@@ -326,7 +326,7 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				monitoringpins.PrometheusImage + " (" + monitoringpins.PrometheusImageTag + ")",
 			},
 			enforcing: "internal/layers/monitoring/monitoringpins/pins.go (PrometheusImage, PrometheusImageTag)",
-			bump:      "the operand version follows the pinned operator's compatibility matrix, not the newest upstream release: read the matrix default at the new bundle pin from the pinned operator's source, edit PrometheusImage and PrometheusImageTag together in internal/layers/monitoring/monitoringpins/pins.go, then make pin-monitoring-catalog (verifies the digest is a multi-arch index the tag still resolves to) and the integration suite",
+			bump:      "the operand version follows the pinned operator's compatibility matrix, not the newest upstream release: read the matrix default at the new bundle pin from the pinned operator's source, edit PrometheusImage and PrometheusImageTag together in internal/layers/monitoring/monitoringpins/pins.go, then make pin-monitoring-catalog (verifies the digest is a multi-arch index the tag still resolves to) and the integration suite; reassess the CVE-2026-42154 advisory recorded on the pin (unauthenticated remote-read denial of service, fixed upstream only in 3.5.3/3.11.3 — both outside this operator pin's matrix, whose last entry is the pinned 2.48.0): the compensating control is the layer's ingress boundary NetworkPolicy plus its live dial probe (PLAN §11 records the design), and a bundle bump whose matrix includes a fixed release should take it and record whether the boundary stays",
 			check:     &sourceCheck{check: checkMonitoringPrometheus, hosts: quayPinsHosts},
 			outcome: result{
 				state:  stateUnknown,

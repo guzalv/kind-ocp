@@ -6,12 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/netip"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -478,6 +483,145 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	if !strings.HasPrefix(c.Image, "localhost/kind-ocp/monitoring:sha256-") {
 		t.Fatalf("the exporter image is %q, want the locally built content-hashed reference", c.Image)
 	}
+
+	// 7b. The ingress boundary, live and independently of the layer's
+	// own probe: the policy selects the governing Service's pod set
+	// with the Ingress policy type and allows exactly the live nodes'
+	// addresses, and a benign dialer from the workload namespace —
+	// the layer's own exporter image in its dial mode — cannot reach
+	// the web listener through the governing Service while the
+	// control dial to the exporter's own Service connects. Then the
+	// drift negative the shape check pins: the policy deleted fails
+	// layer:monitoring through its CheckResult, and restoring it
+	// passes the full verify again.
+	boundaryNamespace := "openshift-monitoring"
+	boundaryName := "prometheus-web-ingress"
+	policy, err := cs.NetworkingV1().NetworkPolicies(boundaryNamespace).Get(ctx, boundaryName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the ingress boundary: %v", err)
+	}
+	if got := policy.Spec.PodSelector.MatchLabels["app.kubernetes.io/name"]; got != "prometheus" {
+		t.Fatalf("the boundary selects app.kubernetes.io/name=%q, want the governing Service's prometheus", got)
+	}
+	if !slices.Contains(policy.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) {
+		t.Fatalf("the boundary polices %v, want Ingress", policy.Spec.PolicyTypes)
+	}
+	nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("listing the nodes: %v", err)
+	}
+	wantSources := map[string]bool{}
+	for i := range nodes.Items {
+		for _, addr := range nodes.Items[i].Status.Addresses {
+			if addr.Type == corev1.NodeInternalIP {
+				wantSources[addr.Address+"/32"] = true
+			}
+		}
+		if gateway, err := netip.ParsePrefix(nodes.Items[i].Spec.PodCIDR); err != nil {
+			t.Fatalf("parsing the node %s's pod CIDR %q: %v", nodes.Items[i].Name, nodes.Items[i].Spec.PodCIDR, err)
+		} else if host := gateway.Masked().Addr().Next(); host.IsValid() && gateway.Contains(host) {
+			wantSources[host.String()+"/32"] = true
+		}
+	}
+	gotSources := map[string]bool{}
+	for _, rule := range policy.Spec.Ingress {
+		for _, peer := range rule.From {
+			if peer.IPBlock == nil {
+				t.Fatalf("the boundary allows a non-ipBlock source %+v, want the nodes' addresses only", peer)
+			}
+			gotSources[peer.IPBlock.CIDR] = true
+		}
+	}
+	if !reflect.DeepEqual(gotSources, wantSources) {
+		t.Fatalf("the boundary allows %v, want exactly the live nodes' addresses %v", gotSources, wantSources)
+	}
+
+	runDialer := func(name, addr string) (string, error) {
+		t.Helper()
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "stackrox"},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{{
+					Name:            "dial",
+					Image:           c.Image,
+					ImagePullPolicy: corev1.PullNever,
+					Args:            []string{"dial", addr},
+				}},
+			},
+		}
+		if err := cs.CoreV1().Pods("stackrox").Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			t.Fatalf("pre-cleaning the dialer pod: %v", err)
+		}
+		if err := kube.WaitForCondition(ctx, time.Minute, "the dialer name to be free", "the dialer name is held", func(ctx context.Context) (bool, string) {
+			_, err := cs.CoreV1().Pods("stackrox").Get(ctx, name, metav1.GetOptions{})
+			return apierrors.IsNotFound(err), "held"
+		}); err != nil {
+			t.Fatalf("freeing the dialer name: %v", err)
+		}
+		created, err := cs.CoreV1().Pods("stackrox").Create(ctx, pod, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("creating the dialer pod: %v", err)
+		}
+		t.Cleanup(func() { _ = cs.CoreV1().Pods("stackrox").Delete(context.Background(), name, metav1.DeleteOptions{}) })
+		if err := kube.WaitForCondition(ctx, 2*time.Minute, "the dialer pod to finish", "the dialer pod did not finish", func(ctx context.Context) (bool, string) {
+			pod, err := cs.CoreV1().Pods("stackrox").Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return false, err.Error()
+			}
+			switch pod.Status.Phase {
+			case corev1.PodSucceeded, corev1.PodFailed:
+				return true, ""
+			default:
+				return false, string(pod.Status.Phase)
+			}
+		}); err != nil {
+			t.Fatalf("waiting for the dialer pod: %v", err)
+		}
+		stream, err := cs.CoreV1().Pods("stackrox").GetLogs(name, &corev1.PodLogOptions{Container: "dial"}).Stream(ctx)
+		if err != nil {
+			t.Fatalf("reading the dialer log: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+		body, err := io.ReadAll(stream)
+		if err != nil {
+			t.Fatalf("reading the dialer log: %v", err)
+		}
+		return string(body), cs.CoreV1().Pods("stackrox").Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &created.UID}})
+	}
+	controlLog, err := runDialer("it-boundary-control", "monitoring-proof-exporter.stackrox.svc:8080")
+	if err != nil {
+		t.Fatalf("the control dialer: %v", err)
+	}
+	if !strings.Contains(controlLog, "connected ") {
+		t.Fatalf("the control dial to the exporter Service did not connect (log %q) — the test's own instrument is broken", controlLog)
+	}
+	denyLog, err := runDialer("it-boundary-deny", "prometheus-operated.openshift-monitoring.svc:9090")
+	if err != nil {
+		t.Fatalf("the deny dialer: %v", err)
+	}
+	if !strings.Contains(denyLog, "i/o timeout") && !strings.Contains(denyLog, "connection refused") {
+		t.Fatalf("an unrelated workload reached the Prometheus web listener (log %q) — the boundary the security round demands is not enforced", denyLog)
+	}
+
+	if err := cs.NetworkingV1().NetworkPolicies(boundaryNamespace).Delete(ctx, boundaryName, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("deleting the ingress boundary: %v", err)
+	}
+	boundaryGone, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify over the deleted boundary: %v", err)
+	}
+	requireOnlyMonitoringLayerFails(t, boundaryGone, "the ingress boundary NetworkPolicy openshift-monitoring/prometheus-web-ingress is gone", "over the deleted boundary")
+	restoredPolicy := policy.DeepCopy()
+	restoredPolicy.ResourceVersion = ""
+	if _, err := cs.NetworkingV1().NetworkPolicies(boundaryNamespace).Create(ctx, restoredPolicy, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("restoring the ingress boundary: %v", err)
+	}
+	boundaryRestored, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify after restoring the boundary: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, boundaryRestored, monitoringProfileLayers, "after restoring the boundary")
 
 	// 8. The full verify passes again after the cleanup: the foreign
 	// objects are gone, the layer's own proof is back to its single
