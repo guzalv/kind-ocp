@@ -4766,6 +4766,84 @@ Per-increment sections land below as the increments land.
   and this record — no README, no pins, no examples, no
   `.github/`, and the locally built `assets/route-shim/route-shim`
   binary stays uncommitted scratch.
+- **The Verify selector round** (the review round on the routing
+  round) — the review reproduced the remaining false PASS live on a
+  converged cluster: adding only `review-absent: ""` to the catalog
+  Service's selector emptied the EndpointSlices (one endpoint to
+  zero) while `layer:monitoring` still reported PASS. The routing
+  round's selector check read each selector key with a
+  single-result map lookup, where a key absent from the pod's
+  labels reads as the empty string — so a selector naming a label
+  the pod does not carry, at the empty value, read as a subset
+  match. Kubernetes requires the key to exist: an equality-based
+  selector naming an absent key selects nothing, which is what the
+  empty EndpointSlices said. The fix is the two-result lookup —
+  `serviceSelectsPod` now requires both presence and equality,
+  keeping the subset matching (a selector naming a subset of the
+  pod's labels still selects the pod) and the empty-selector
+  guard, with the presence rule stated in the doc comment. The
+  review's P3 folded in: the routing finding's message now carries
+  the facts alone — the actual type and ports, the expected TCP
+  port and numeric targetPort — where it used to narrate
+  ExternalName and named-targetPort behavior even for a wrong
+  protocol or a missing front port; the wiring-versus-probing
+  distinction stays in the predicate's doc comment, where the
+  explanations belong. Regressions: a new refusal case joins
+  `TestVerifyRefusesBrokenDeliveries`, staged exactly as the
+  review's live repro (the matching `app` key kept, one absent key
+  at the empty value added) and refused through the public Verify
+  path, and the same drift is a committed live negative case in
+  `TestCreateWithMonitoringLayer` beside the targetPort one — the
+  test patches the catalog Service's selector on the converged
+  cluster, requires `layer:monitoring` to FAIL through its
+  CheckResult naming the pod-labels finding while every other
+  check passes, removes the key, and requires the full verify to
+  PASS again (the shared result read refactored into
+  `requireOnlyMonitoringLayerFails`, both live cases driving it).
+  Mutations, each proven to bite alone via `go test -overlay` (the
+  tree untouched), each failing at exactly its own subtests: the
+  ten monitoring verify overlays regenerated against the new file
+  plus the new `verify-selector` (the two-result lookup reverted
+  to the single-result read), which fails at exactly the new
+  absent-label subtest while
+  `TestVerifyPassesTheConvergedWorld` still passes under it;
+  `verify-service` now fails at eight subtests (the Service block
+  owns the gone case, the five routing cases, and both selector
+  refusals); the unchanged `monitoring-config-refusal` overlay
+  re-run and still biting, and the five olm overlays re-run under
+  this commit (m1/m2/m3 at their own subtests, m5-parent-context
+  at 5 s, m4-unbounded hanging to the package timeout). Verified
+  (2026-12-02): the hermetic suite fresh (`-count=1`) passes, 38
+  packages, `go vet` clean plain and with the integration tag,
+  golangci-lint reports 0 issues, the monitoring packages pass
+  under `-race`, and `make check-pins` exits 0 with the unchanged
+  report (22 entries, 8 current, 5 drifted, 0 unknown, 9 excluded
+  — no new pins this round). Live on Docker Desktop 28.1.1 (the
+  daemon idle — 0 containers and 0 clusters, checked before and
+  after): `TestCreateWithMonitoringLayer` PASS (164.5 s — the
+  baseline PASS, the broken-targetPort FAIL, the restored PASS,
+  the broken-selector FAIL, and the restored PASS, all through the
+  CheckResults) and
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (279.3 s) with
+  all eight layers on both clusters and the full verify asserting
+  every CheckResult Pass through the tightened selector, no
+  leftover clusters or containers after. Beyond the committed
+  tests, the review's live case reproduced first-hand through the
+  real CLI on a fresh single-cluster monitoring profile: baseline
+  all-PASS exit 0, the absent-key selector added (the
+  EndpointSlices observed empty, one endpoint to zero), verify
+  FAIL naming the pod-labels finding over the selector
+  `map[app:prometheus-catalog review-absent:]`, the key removed
+  and verify all-PASS exit 0 — and, closing the loop in the other
+  direction, the pre-fix binary (built from the `verify-selector`
+  mutation) run over the same broken selector reported
+  `layer:monitoring` PASS, the false PASS itself observed live.
+  Scope held: the monitoring layer's selector predicate and
+  finding message, its two test files, the integration test's live
+  negative case, the `.mutations/` overlays (uncommitted scratch),
+  and this record — no README, no pins, no examples, no
+  `.github/`, and the locally built `assets/route-shim/route-shim`
+  binary stays uncommitted scratch.
 
 ### The pins inventory, docs, and budget round (the ocpmode item's increment 5)
 

@@ -137,7 +137,7 @@ func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled
 		problems = append(problems, fmt.Sprintf("reading the catalog Service %s/%s: %v", catalogNamespace, catalogServerName, svcErr))
 	default:
 		if !serviceRoutesPort(service, catalogPort) {
-			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s is type %q with ports %+v, want the render's ClusterIP Service routing TCP port %d to the numeric targetPort %d — an ExternalName Service answers a DNS name instead of the server pod while its spec keeps the port and selector, and a targetPort pointing elsewhere or naming a container port the pod does not carry routes the address's connections to a port nothing listens on", catalogNamespace, catalogServerName, service.Spec.Type, service.Spec.Ports, catalogPort, catalogPort))
+			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s is type %q with ports %+v, want the render's ClusterIP Service routing TCP port %d to the numeric targetPort %d — the wiring that routes the address's connections to the port the server listens on", catalogNamespace, catalogServerName, service.Spec.Type, service.Spec.Ports, catalogPort, catalogPort))
 		}
 		if !serviceSelectsPod(service, pod) {
 			problems = append(problems, fmt.Sprintf("the catalog Service %s/%s selects %v, which does not match the catalog server pod's labels — the address's connections have no pod to route to", catalogNamespace, catalogServerName, service.Spec.Selector))
@@ -194,13 +194,17 @@ func serviceRoutesPort(service *corev1.Service, port int32) bool {
 
 // serviceSelectsPod reports whether the Service's selector matches
 // the pod's labels — the wiring that routes the Service's connections
-// to that pod. An empty selector selects nothing.
+// to that pod. An empty selector selects nothing, and a selector key
+// the pod's labels do not carry is not a match even at the empty
+// value: an equality-based selector requires the key to exist, so
+// that selector selects nothing either.
 func serviceSelectsPod(service *corev1.Service, pod *corev1.Pod) bool {
 	if len(service.Spec.Selector) == 0 {
 		return false
 	}
 	for key, value := range service.Spec.Selector {
-		if pod.Labels[key] != value {
+		podValue, ok := pod.Labels[key]
+		if !ok || podValue != value {
 			return false
 		}
 	}

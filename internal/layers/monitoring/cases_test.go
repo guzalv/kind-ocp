@@ -847,6 +847,21 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "does not match the catalog server pod's labels",
 		},
 		{
+			// The review round's live repro: a selector key the pod's
+			// labels do not carry, at the empty value. A single-result
+			// map read sees the absent key as "" and matches, but an
+			// equality-based selector requires the key to exist — the
+			// EndpointSlices carry no endpoint while the selector
+			// reads as a subset match.
+			name: "a catalog Service selecting a label the pod does not carry",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				service := fakeCatalogService()
+				service["spec"].(map[string]any)["selector"] = map[string]any{"app": catalogServerName, "review-absent": ""}
+				api.respond(corePath(catalogNamespace, "services", catalogServerName), service)
+			},
+			want: "does not match the catalog server pod's labels",
+		},
+		{
 			name: "the CatalogSource is gone",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				api.unrespond(catalogSourcePath())

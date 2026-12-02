@@ -127,23 +127,7 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify over the broken wiring: %v", err)
 	}
-	var monitoringCheck *kindocp.CheckResult
-	for i := range brokenResults {
-		r := &brokenResults[i]
-		if r.Check == "layer:"+monitoring.Name {
-			monitoringCheck = r
-			continue
-		}
-		if r.Status != kindocp.StatusPass && !singleClusterSkipOK(*r) {
-			t.Errorf("check %s/%s = %s (%s) over the broken wiring, want only layer:%s to FAIL", r.Cluster, r.Check, r.Status, r.Detail, monitoring.Name)
-		}
-	}
-	if monitoringCheck == nil || monitoringCheck.Status != kindocp.StatusFail {
-		t.Fatalf("verify over the broken wiring = %+v, want a FAIL for layer:%s", brokenResults, monitoring.Name)
-	}
-	if !strings.Contains(monitoringCheck.Detail, "numeric targetPort") {
-		t.Errorf("layer:%s FAIL detail = %q, want it to name the numeric targetPort the render pins", monitoring.Name, monitoringCheck.Detail)
-	}
+	requireOnlyMonitoringLayerFails(t, brokenResults, "numeric targetPort", "over the broken wiring")
 	restore := fmt.Sprintf(`{"spec":{"ports":[{"name":%q,"port":%d,"targetPort":%d}]}}`, portName, catalogPort, catalogPort)
 	if _, err := cs.CoreV1().Services(catalogSvcNamespace).Patch(ctx, catalogSvcName, types.StrategicMergePatchType, []byte(restore), metav1.PatchOptions{}); err != nil {
 		t.Fatalf("restoring the catalog Service's targetPort: %v", err)
@@ -153,6 +137,34 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 		t.Fatalf("verify after restoring the wiring: %v", err)
 	}
 	requireAllPassAndLayerChecks(t, restoredResults, monitoringProfileLayers, "after restoring the wiring")
+
+	// 2c. The selector regression the review round after the
+	// routing one pinned, live on the same converged cluster: a selector key the catalog pod's
+	// labels do not carry, at the empty value — a single-result map
+	// read sees the absent key as "" and matches, but an
+	// equality-based selector requires the key to exist, so the
+	// EndpointSlices carry no endpoint — must FAIL layer:monitoring
+	// through its CheckResult, and removing the key must PASS the
+	// full verify again.
+	const absentSelectorKey = "kind-ocp-verify-absent"
+	addAbsentKey := fmt.Sprintf(`{"spec":{"selector":{%q:""}}}`, absentSelectorKey)
+	if _, err := cs.CoreV1().Services(catalogSvcNamespace).Patch(ctx, catalogSvcName, types.StrategicMergePatchType, []byte(addAbsentKey), metav1.PatchOptions{}); err != nil {
+		t.Fatalf("adding a selector key the pod does not carry: %v", err)
+	}
+	brokenSelectorResults, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify over the broken selector: %v", err)
+	}
+	requireOnlyMonitoringLayerFails(t, brokenSelectorResults, "does not match the catalog server pod's labels", "over the broken selector")
+	removeAbsentKey := fmt.Sprintf(`{"spec":{"selector":{%q:null}}}`, absentSelectorKey)
+	if _, err := cs.CoreV1().Services(catalogSvcNamespace).Patch(ctx, catalogSvcName, types.StrategicMergePatchType, []byte(removeAbsentKey), metav1.PatchOptions{}); err != nil {
+		t.Fatalf("removing the selector key the pod does not carry: %v", err)
+	}
+	restoredSelectorResults, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify after restoring the selector: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, restoredSelectorResults, monitoringProfileLayers, "after restoring the selector")
 
 	// 3. The CSV Succeeded, and the operator Deployment runs exactly
 	// the pinned operator digest — not a tag the apiserver could
@@ -283,6 +295,32 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	c := exporter.Spec.Template.Spec.Containers[0]
 	if !strings.HasPrefix(c.Image, "localhost/kind-ocp/monitoring:sha256-") {
 		t.Fatalf("the exporter image is %q, want the locally built content-hashed reference", c.Image)
+	}
+}
+
+// requireOnlyMonitoringLayerFails reads a verify's CheckResults over
+// a cluster the test broke for the monitoring layer alone:
+// layer:monitoring FAILs with its detail naming wantSubstring, and
+// every other check passes — the same result read the passing steps
+// take, so a silently skipped check fails the test too.
+func requireOnlyMonitoringLayerFails(t *testing.T, results []kindocp.CheckResult, wantSubstring, when string) {
+	t.Helper()
+	var monitoringCheck *kindocp.CheckResult
+	for i := range results {
+		r := &results[i]
+		if r.Check == "layer:"+monitoring.Name {
+			monitoringCheck = r
+			continue
+		}
+		if r.Status != kindocp.StatusPass && !singleClusterSkipOK(*r) {
+			t.Errorf("check %s/%s = %s (%s) %s, want only layer:%s to FAIL", r.Cluster, r.Check, r.Status, r.Detail, when, monitoring.Name)
+		}
+	}
+	if monitoringCheck == nil || monitoringCheck.Status != kindocp.StatusFail {
+		t.Fatalf("verify %s = %+v, want a FAIL for layer:%s", when, results, monitoring.Name)
+	}
+	if !strings.Contains(monitoringCheck.Detail, wantSubstring) {
+		t.Errorf("layer:%s FAIL detail %s = %q, want it to name %q", monitoring.Name, when, monitoringCheck.Detail, wantSubstring)
 	}
 }
 
