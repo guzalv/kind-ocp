@@ -377,7 +377,7 @@ func TestNewDefaultsRegistry(t *testing.T) {
 	}
 	// The builtin registry's layer set is deliberate; assert its
 	// current shape so a new registration extends it deliberately.
-	want := []string{"config-openshift", "node-labels", "olm", "openshift-api-crds", "platform-objects", "scc-admission", "route-shim"}
+	want := []string{"config-openshift", "node-labels", "olm", "openshift-api-crds", "platform-objects", "scc-admission", "route-shim", "monitoring"}
 	if names := c.reg.Names(); !slices.Equal(names, want) {
 		t.Fatalf("default registry = %v, want the builtin registry %v", names, want)
 	}

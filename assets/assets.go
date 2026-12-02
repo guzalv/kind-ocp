@@ -80,3 +80,12 @@ var RouteShimControllerReconcile string
 //
 //go:embed route-shim/loop.go
 var RouteShimControllerLoop string
+
+// MonitoringProofExporterMain is the monitoring layer's proof
+// exporter, the source file of the image the layer builds at create
+// time. In place a normal, tested package of this repo; copied into
+// the build context, a standalone stdlib-only module, so the image
+// carries exactly the reviewed source.
+//
+//go:embed monitoring-exporter/main.go
+var MonitoringProofExporterMain string

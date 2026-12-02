@@ -44,7 +44,7 @@ internal/provider/kind/  kind-as-library implementation
 internal/state/          per-prefix state root, permissions, cluster records (internal: create results surface through kindocp.Record)
 internal/kube/           k8s helpers: REST config, SSA apply, CRD/deployment waits, node readiness, cluster instance ID
 internal/shell/          POSIX shell quoting for printed command lines
-internal/layers/<name>/  the six builtin layer implementations
+internal/layers/<name>/  the builtin layer implementations
 internal/builtin/        builtin.go — registers builtin layers (the ONLY file touched when adding a layer)
 internal/verify/         CO fitness proof (imported only by tests/examples, never by create)
 assets/                  embedded manifests + webhook source
@@ -96,19 +96,21 @@ because the identifier is also the registry and config key.
 - Adding or removing a layer = new package under `internal/layers/` + one
   registration line in `internal/builtin/builtin.go`. The provisioning loop in
   `kindocp` never changes.
-- Registration order = apply order for the six builtins:
+- Registration order = apply order for the eight builtins:
   `config-openshift` → `node-labels` → `olm` → `openshift-api-crds` →
-  `platform-objects` → `scc-admission`. Reasons: OLM-created deployments
-  need the master label (node-labels before olm) — and the value must be
-  the empty string, which the CSV nodeSelectors match exactly (a
-  non-empty value schedules them nowhere); the real CRDs from
-  openshift/api supersede the placeholder CRDs (config-openshift before
-  openshift-api-crds) — the placeholders are create-only, never
-  server-side applied over an existing CRD, so a failed real-CRD fetch
-  cannot overwrite them; SCCs only validate against the real SCC CRD
-  (openshift-api-crds before platform-objects). The scc-admission
-  webhook scopes itself to its configured namespaces, which it creates,
-  and depends on no other layer; it is last by convention.
+  `platform-objects` → `scc-admission` → `route-shim` → `monitoring`.
+  The order is dependency-safe and documented at the registration site:
+  OLM-created deployments need the master label (node-labels before
+  olm) — and the value must be the empty string, which the CSV
+  nodeSelectors match exactly (a non-empty value schedules them
+  nowhere); the real CRDs from openshift/api supersede the placeholder
+  CRDs (config-openshift before openshift-api-crds) — the placeholders
+  are create-only, never server-side applied over an existing CRD, so
+  a failed real-CRD fetch cannot overwrite them; SCCs only validate
+  against the real SCC CRD (openshift-api-crds before
+  platform-objects); route-shim needs the Route CRD
+  (openshift-api-crds before route-shim); monitoring installs through
+  OLM (olm before monitoring).
 
   Layers that consume upstream releases never trust a tag: OLM release
   assets are mutable under a tag, so the release's manifests and the
@@ -1485,7 +1487,7 @@ Decisions beyond the sources:
     integration suite proves the exposure path independently. The
     layer registers after openshift-api-crds; hermetic unit tests
     drive the reconcile, status, and Service logic.
-  - [ ] 4. **Monitoring layer.** A new builtin layer, `monitoring`,
+  - [x] 4. **Monitoring layer.** A new builtin layer, `monitoring`,
     that makes the charts' OpenShift mode apply and scrape for real:
     the prometheus operator through a pinned OLM catalog (the
     Strimzi/CO pattern — digest-pinned operatorhub.io bundle, the
@@ -4088,3 +4090,192 @@ Per-increment sections land below as the increments land.
    round touches exactly the controller's decision core and loop, its
    two test files, and the integration suite — no README, no pins, no
    examples, no `.github/`.
+
+### The monitoring layer (increment 4)
+
+- The bundle is the operatorhub.io catalog's `prometheus` package,
+  `beta` channel head `prometheusoperator.v0.70.0`
+  (`quay.io/operatorhubio/prometheus@sha256:edcb67e4…`,
+  live-probed 2026-12-02 from the catalog's own published FBC — the
+  same grounding the Strimzi pin used). The choice is the channel
+  head, not the newest prometheus-operator GitHub release: the
+  operatorhub.io feed is what a real OLM consumer would resolve, and
+  the bundle's CSV is what the catalog vouches for. 0.70.0 is a
+  2024-04 release; the feed lags the project's own releases, and the
+  lag is accepted — the pin is a set, not a race.
+- The CSV ships two floating image references — the operator's own
+  image and, inside the operator Deployment's args, the
+  config-reloader injected into every Prometheus pod — so the
+  Strimzi verbatim-commit pattern alone cannot hold: the committed
+  manifests are the bundle's `/manifests` closed through a
+  compare-and-rewrite table (the CO proof's pattern,
+  `monitoringpins.ImagePins`), and the regeneration tool re-resolves
+  every floating tag and refuses one that moved under its pin
+  (same-tag drift is a respin, not a silent rewrite). The shared
+  validator binds the committed content to the table in the other
+  direction too: every image reference the CSV carries must be one
+  the table records, so a table edit without regeneration — or a
+  regeneration committed without the table — fails at assembly time,
+  before anything reaches a cluster. The validator reads the
+  image-carrying arg by its exact `--prometheus-config-reloader=`
+  name (the one such arg of this CSV, read from the committed
+  content); the thanos reference inside the CSV's alm-examples
+  annotation is documentation JSON, not an operational reference, and
+  is outside the rule.
+- The assembled file-based catalog measures 801,637 bytes against the
+  pinned bundle (2026-12-02: the bundle's 12 manifests, ~26k lines of
+  CRD YAML) — inside one ConfigMap with ~181 KB of headroom over the
+  64 KiB margin, so the delivery keeps the CO proof's exact shape
+  (one immutable ConfigMap, one key, subPath-mounted as the single
+  file in an otherwise-empty served directory, the opm server pod,
+  the `olm.catalogSource` pod label, the gRPC health probe). The
+  delivery gates ride with it verbatim: the identity env
+  (`KIND_OCP_CATALOG_SHA256`) in the pod's immutable spec, the
+  immutable-ConfigMap-plus-bytes binding read before anything is
+  applied, the both-absent surviving-install check (the Subscription
+  and the CSV a live install leaves behind), the retained
+  CatalogSource `spec.image` refusal (first, because the unpinned
+  registry pod OLM would run deletes the delivery the binding gate
+  reads), and the retained Subscription `spec.config` refusal. The
+  opm pin is the same operator-registry release the CO proof and the
+  Strimzi example run (the layer's own constant, bumpable alone).
+- The OperatorGroup is OwnNamespace-scoped to `openshift-monitoring`
+  (the cluster-monitoring-like shape), verified live: OLM v0.46.0
+  binds the CSV's clusterPermissions with a ClusterRoleBinding
+  regardless of the group's scope, so the operator's cluster-wide
+  watches — which the charts' namespaceSelector shape needs — work
+  under it.
+- The Prometheus instance is `prometheus-k8s` in
+  `openshift-monitoring`: the name real OpenShift's cluster-monitoring
+  gives its platform instance, and the ServiceAccount name the
+  StackRox charts bind their workload-namespace scrape Role to
+  (`central-prometheus-k8s` binds `prometheus-k8s` from
+  `openshift-monitoring`) — so the consumer's own RoleBinding grants
+  this instance its scrape access verbatim. The render sets
+  `spec.image` to the digest-pinned `quay.io/prometheus/prometheus`
+  at v2.48.0 — the operator's compatibility-matrix default at this
+  bundle pin, read from the pinned operator's source — so the operand
+  never floats; the config-reloader sidecar is pinned through the
+  CSV's rewritten arg. The selectors are empty maps, not nil: a nil
+  selector selects nothing (LabelSelectorAsSelector semantics), and
+  the empty map selects everything — one instance serving every
+  ServiceMonitor and PrometheusRule in every namespace.
+- The operator at this pin generates `kubernetes_sd_configs` with the
+  **endpoints** role for ServiceMonitors (its `endpointSliceSupported`
+  flag is hard-false at v0.70.0), so the scrape discovery is the
+  Prometheus pods' own API access — verified live that k8s 1.36
+  still populates the deprecated Endpoints API for selector Services
+  (mirrored), which is what makes the whole path work. The proof
+  therefore includes the chart's own RBAC shape: a Role in the
+  workload namespace granting get/list/watch on services, endpoints,
+  and pods to the layer's `prometheus-k8s` ServiceAccount — exactly
+  what `central-prometheus-k8s` grants on a real cluster.
+- The proof objects are the charts' shapes, grounded in the pinned
+  chart tarballs (read 2026-12-02): the ServiceMonitor in
+  `openshift-monitoring` with `namespaceSelector.matchNames`
+  [stackrox], a `selector` on the workload's component label, a
+  `/metrics` endpoint at a 30s interval; the PrometheusRule in
+  `openshift-monitoring` carrying a recording-rule group. One
+  recorded divergence: the charts' endpoint carries service-ca TLS
+  (tlsConfig with certificate files mounted inside the platform
+  Prometheus pod — machinery that exists only in cluster-monitoring),
+  so the proof endpoint scrapes plain HTTP. The proof target is the
+  layer's own exporter — embedded stdlib-only source, digest-pinned
+  builder, content-hashed tag, imagePullPolicy Never (the
+  scc-admission precedent), one gauge served on /metrics — so the
+  scrape assertion depends on nothing the layer does not own, and
+  the gauge is the content check: a scrape that delivered no content
+  cannot pass as one that did.
+- The proof's assertions run through the Prometheus HTTP API behind
+  the apiserver's service proxy — through the operator-created
+  `prometheus-operated` governing Service (observed live: the
+  apiserver's proxy routes it, `ProxyGet` on `http`,
+  `prometheus-operated:web`), no extra client pod, no port-forward.
+  Four conditions under one bounded wait: the target's `up` is 1,
+  the exporter's gauge is 1, the rule group is loaded (`/api/v1/rules`),
+  and the recorded series evaluates to 1 — the last two proving the
+  rule path is real, not merely CRD-accepted. The client is the
+  redirect-refusing construction (`NewNoRedirectClientFromConfig`),
+  one client for the whole layer.
+- The rollout wait is the runtime-inputs proof, monitoring-shaped:
+  the expected side is the CSV's declared pod template plus OLM's one
+  `OPERATOR_CONDITION_NAME` env append (containers only) — nothing
+  else, because this CSV declares no env, envFrom, volumes, mounts,
+  or init containers and the apiserver adds nothing to the compared
+  fields (verified against the live Deployment the rehearsal staged;
+  a future bundle needing more defaulting fails the wait closed,
+  named). The comparison covers what the Strimzi rounds established:
+  every container's image, args (the reloader digest lives here),
+  env, envFrom, and volume mounts, and the pod spec's volumes —
+  ordered, reporting entry names only, never contents. The args
+  compare by position and are never quoted in an observation.
+- The layer has no settings: everything it applies is pinned content
+  or fixed identity, no grounded consumer need has appeared for a
+  knob, and any key under `layers.monitoring` is a validation error.
+  The proof exporter runs in `stackrox` — the grounded consumer's
+  namespace, the route-shim precedent — so the ServiceMonitor's
+  namespaceSelector exercises exactly the chart's cross-namespace
+  path.
+- Fidelity, recorded honestly: the monitoring stack is not
+  cluster-monitoring. No `openshift.io/cluster-monitoring` selector
+  policy (empty selectors select everything), no Alertmanager, no
+  telemetry stack, no user-workload monitoring split, the proof
+  endpoint scrapes plain HTTP where the charts' carry service-ca TLS,
+  and the platform's scrape-RBAC shape is one Role in one workload
+  namespace rather than cluster-monitoring's own machinery. What is
+  proven: the ten monitoring.coreos.com CRDs the charts apply exist
+  and accept their exact objects (the integration suite applies the
+  chart's own ServiceMonitor — tlsConfig included — and PrometheusRule
+  shapes and reads the chart's rule group back through the loaded
+  rules), a ServiceMonitor of the charts' shape is selected and
+  scraped, and a PrometheusRule of the charts' shape is loaded and
+  evaluated.
+- Verified live (2026-12-02, Docker Desktop 28.1.1): the design was
+  rehearsed end to end on a throwaway cluster before the layer
+  existed — the hand-assembled catalog served by opm, the
+  OwnNamespace OperatorGroup, the CSV Succeeded, the operator
+  Deployment running the digest-rewritten image and reloader arg
+  verbatim (the live-vs-declaration diff that pinned the
+  runtime-inputs model), the Prometheus instance running with the
+  digest-pinned operand, the chart-shaped ServiceMonitor scraped
+  (`up` 1, the target discovered through the mirrored Endpoints
+  API), the chart-shaped PrometheusRule group loaded and its
+  recording rule evaluated, and the Prometheus HTTP API answering
+  through the apiserver's service proxy over the headless
+  `prometheus-operated` Service. The layer's own runs followed: the
+  hermetic suite fresh (`-count=1`) passes with the layer's 7 new
+  test-bearing packages, golangci-lint reports 0 issues, `go vet` is
+  clean including the integration tag, and the changed packages pass
+  under `-race`. Four mutations, each proven to bite alone via
+  `go test -overlay`: with the runtime-inputs comparison compiled
+  out, all six injected-input rollout cases report an unexpected
+  success; with the binding gate's identity check compiled out, both
+  identity cases install; with the gauge content check compiled out,
+  the gauge-not-delivered chain passes; with the validator's
+  pin-table binding compiled out, the unrecorded-image case passes.
+  `make check-pins` exits 0 with the same 16 entries as before the
+  increment (the monitoring pins' inventory entries are increment
+  5's). `go run ./tools/pin-monitoring-catalog` re-derived the
+  committed manifests live from the registries — every pin verified
+  multi-arch, every floating tag still resolving to its recorded
+  digest — and the write was byte-identical to what is committed
+  (a no-op). Live: `TestCreateWithMonitoringLayer` PASS (165 s) on
+  the three-layer slice [node-labels, olm, monitoring] — the
+  exporter image built at create (4.6 s) and loaded, the operator
+  installed through the layer's catalog, the proof passed, and
+  independently of the layer's own proof the test observed the CSV
+  Succeeded, the operator Deployment running the pinned digest, the
+  ten CRDs Established, the scrape proof's four conditions through
+  the proxy, the pinned chart's exact ServiceMonitor (service-ca
+  tlsConfig included) and PrometheusRule shapes accepted by the
+  served CRDs with the chart's `rhacs.telemeter` rule group loaded
+  beside the layer's own, and the exporter Deployment running the
+  content-hashed local image;
+  `TestCreateDefaultCountFullProfileAndVerify` PASS (245 s) with all
+  eight layers on both clusters (monitoring's install and proof
+  green on each, verify PASS); `TestCreateWithRouteShimLayer` PASS
+  (75 s) and `TestRouteShimWithoutPlatformObjects` PASS (61 s) —
+  the route-shim slice is unaffected, and the two layers coexist on
+  the shared `stackrox` namespace (disjoint object names, one
+  namespace object each applies under its own field manager). No
+  leftover clusters or containers after the runs.

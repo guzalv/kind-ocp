@@ -5,12 +5,13 @@
 // config-openshift placeholders; SCCs validate only against the real
 // SCC CRD (openshift-api-crds before platform-objects); scc-admission
 // depends on nothing; route-shim needs the Route CRD
-// (openshift-api-crds before route-shim); monitoring will need OLM
-// (olm before monitoring, when it lands).
+// (openshift-api-crds before route-shim); monitoring installs through
+// OLM (olm before monitoring).
 package builtin
 
 import (
 	"github.com/guzalv/kind-ocp/internal/layers/configopenshift"
+	"github.com/guzalv/kind-ocp/internal/layers/monitoring"
 	"github.com/guzalv/kind-ocp/internal/layers/nodelabels"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
@@ -31,6 +32,7 @@ func NewRegistry() *layers.Registry {
 	mustRegister(reg, platformobjects.Layer{})
 	mustRegister(reg, sccadmission.Layer{})
 	mustRegister(reg, routeshim.Layer{})
+	mustRegister(reg, monitoring.Layer{})
 	return reg
 }
 

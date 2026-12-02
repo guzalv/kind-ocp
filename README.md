@@ -135,14 +135,14 @@ façade), `config/`, `layers/` (the layer framework), and `provider/`
 (the runtime boundary future runtimes plug into). Implementations are
 under `internal/`: kind-as-library (`internal/provider/kind/`, pinned in
 go.mod), state, kube helpers, and `internal/layers/<name>/` for the
-seven builtin layers. Supporting trees: `assets/` (embedded manifests +
+eight builtin layers. Supporting trees: `assets/` (embedded manifests +
 webhook and controller source), `tools/` (regeneration and pinning
 tools), `test/integration/`, `examples/stackrox` and `examples/strimzi`
 (example only), and
 `internal/verify/` (the CO proof, imported only by tests, never by
 create).
 
-### The seven layers (profile `full`, in apply order)
+### The eight layers (profile `full`, in apply order)
 
 | # | Layer | What it does | Verify check |
 |---|---|---|---|
@@ -153,6 +153,7 @@ create).
 | 5 | `platform-objects` | ~20 singleton objects (namespaces, ConfigMaps, ClusterOperators…) + the standard SCC set (13, `nonroot-v2` included), ported from OpenShift and regenerable from pinned upstream commits | every SCC of the set, the four control-plane ConfigMaps, singletons with populated status |
 | 6 | `scc-admission` | a Go mutating webhook that emulates SCC UID injection — see [What is proven](#what-is-proven); its image is built at create time and loaded into each cluster | a probe pod in a watched namespace runs with the injected UID |
 | 7 | `route-shim` | a Go controller that gives Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route; `status.ingress` populated the way the real router shapes it); its image is built at create time and loaded into each cluster | a throwaway Route over a serving pod is fetched back through its NodePort, and everything is cleaned up |
+| 8 | `monitoring` | the `monitoring.coreos.com/v1` CRDs plus the prometheus operator through a pinned OLM catalog, and one kind-scale Prometheus instance in `openshift-monitoring` — the surface a deploying consumer's OpenShift mode needs (the StackRox charts' ServiceMonitors and PrometheusRules land there) | a proof exporter is scraped through a chart-shaped ServiceMonitor, and a chart-shaped PrometheusRule's group is loaded and evaluated, both read through the Prometheus HTTP API |
 
 `minimal` applies none (a plain kind cluster). Custom profiles select any
 subset; per-cluster overrides can run one cluster differently (for example
@@ -392,6 +393,8 @@ struct for its own.
 | CO catalog (proof only) | committed manifests in `internal/verify/compliance/catalog`, every image digest-pinned, served by `ghcr.io/complianceascode/compliance-operator-catalog@sha256:b5ad7b09…` | `make pin-compliance-catalog` |
 | StackRox charts (example only) | `stackrox-{central,secured-cluster-services} 500.0.0`, tarballs SHA-256-verified | constants in `examples/stackrox/chartpins` |
 | Strimzi catalog (example only) | the OperatorHub community bundle `strimzi-kafka-operator@sha256:85796fd7…` (CSV `1.3.2`, Kafka `4.3.2` digest-pinned from its image map), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `examples/strimzi/catalog` | constants in `examples/strimzi/strimizipins` — `make pin-strimzi-catalog` |
+| monitoring catalog (layer) | the operatorhub.io bundle `prometheus@sha256:edcb67e4…` (CSV `0.70.0`; the operator and config-reloader images digest-pinned through its rewrite table, the Prometheus operand `v2.48.0` pinned beside them), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `internal/layers/monitoring/catalog` | constants in `internal/layers/monitoring/monitoringpins` — `make pin-monitoring-catalog` |
+| monitoring proof exporter builder | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's and route-shim's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
 | kind-ocp release (consumer actions) | `v0.1.1` via `go install` | `kind_ocp_version` action input |
 | Go toolchain (consumer actions) | `1.27.4` (the pinned release's go.mod minimum) | `go_version` action input |
 | actions used by the consumer actions | `actions/setup-go v7.1.0` (create + delete), `actions/checkout v7.0.1` (self-test), SHA-pinned | edit `.github/actions/{create,delete}/action.yml` and
