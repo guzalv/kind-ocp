@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -130,16 +129,16 @@ func boolWord(found bool, value bool) string {
 // serves its APIs unauthenticated, and without the policy every pod
 // in the cluster reaches it through the governing Service. A PASS
 // must therefore certify the policy as rendered — selecting the
-// governing Service's own pods (a drifted selector bounds some other
-// pod set, leaving the listener open behind it), policing Ingress
-// (an egress-only policy is not a boundary), and allowing exactly the
-// live nodes' addresses (a broadened CIDR is the hole; a source set
-// that disagrees with the live nodes either has the hole or would
-// starve a node's own probes). What the check cannot see is recorded
-// in PLAN §11: another policy selecting the same pods can re-open
-// what this one closed, and the trust boundary for that is the
-// namespace — whoever can write a NetworkPolicy in
-// openshift-monitoring is inside it.
+// governing Service's own pods (the whole selector, labels and
+// expressions: either half can broaden the selected pod set and
+// leave the listener open behind it), policing Ingress (an
+// egress-only policy is not a boundary), and allowing no ingress
+// rule at all: the rendered boundary is a default-deny, any rule is
+// an allowance, and a rule with no from matches every source. What
+// the check cannot see is recorded in PLAN §11: another policy
+// selecting the same pods can re-open what this one closed, and the
+// trust boundary for that is the namespace — whoever can write a
+// NetworkPolicy in openshift-monitoring is inside it.
 func ingressBoundaryProblems(ctx context.Context, cs kubernetes.Interface) []string {
 	var problems []string
 	policy, err := cs.NetworkingV1().NetworkPolicies(proofNamespace).Get(ctx, ingressBoundaryName, metav1.GetOptions{})
@@ -150,28 +149,14 @@ func ingressBoundaryProblems(ctx context.Context, cs kubernetes.Interface) []str
 		return []string{fmt.Sprintf("reading the ingress boundary NetworkPolicy %s/%s: %v (was the %s layer applied?)", proofNamespace, ingressBoundaryName, err, Name)}
 	}
 	wantSelector := map[string]string{prometheusPodSelectorKey: prometheusPodSelectorVal}
-	if !reflect.DeepEqual(policy.Spec.PodSelector.MatchLabels, wantSelector) {
-		problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s selects %v, want exactly %v — the governing Service's own pod selector (read from the pinned operator), so a drifted selector bounds some other pod set and leaves the web listener open behind it", proofNamespace, ingressBoundaryName, policy.Spec.PodSelector.MatchLabels, wantSelector))
+	if !reflect.DeepEqual(policy.Spec.PodSelector.MatchLabels, wantSelector) || len(policy.Spec.PodSelector.MatchExpressions) > 0 {
+		problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s selects %v with expressions %v, want exactly %v and no expressions — the governing Service's own pod selector (read from the pinned operator), so a drifted selector bounds some other pod set and leaves the web listener open behind it", proofNamespace, ingressBoundaryName, policy.Spec.PodSelector.MatchLabels, policy.Spec.PodSelector.MatchExpressions, wantSelector))
 	}
 	if !slices.Contains(policy.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) {
 		problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s polices %v, want Ingress among its policy types — a policy that does not police ingress bounds nothing about who may connect", proofNamespace, ingressBoundaryName, policy.Spec.PolicyTypes))
 	}
-	var stored []string
-	for _, rule := range policy.Spec.Ingress {
-		for _, peer := range rule.From {
-			if peer.IPBlock == nil {
-				problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s allows ingress from %v, want ipBlock sources only — a pod- or namespace-selected source is a pod, and pods are what the boundary exists to refuse", proofNamespace, ingressBoundaryName, peer))
-				continue
-			}
-			stored = append(stored, peer.IPBlock.CIDR)
-		}
-	}
-	sort.Strings(stored)
-	live, err := nodeIngressSources(ctx, cs)
-	if err != nil {
-		problems = append(problems, fmt.Sprintf("reading the live nodes against the ingress boundary's sources: %v", err))
-	} else if !slices.Equal(stored, live) {
-		problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s allows ingress from %v, want exactly the live nodes' addresses %v — the boundary's allow list is the nodes alone (the kubelet's probes and the apiserver's service proxy), so a broadened or foreign CIDR is the hole and a missing one starves a node's own probes", proofNamespace, ingressBoundaryName, stored, live))
+	if len(policy.Spec.Ingress) > 0 {
+		problems = append(problems, fmt.Sprintf("the ingress boundary NetworkPolicy %s/%s carries %d ingress rule(s) (%+v), want none — the boundary is a default-deny: any rule is an allowance, and a rule with no from matches every source", proofNamespace, ingressBoundaryName, len(policy.Spec.Ingress), policy.Spec.Ingress))
 	}
 	return problems
 }

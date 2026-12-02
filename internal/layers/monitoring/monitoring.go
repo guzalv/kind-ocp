@@ -21,15 +21,21 @@
 // instance's input surface is the trusted namespace and nothing
 // beyond it: the operator's reconciliation and the instance's
 // selection are scoped to the same boundary. The instance's web
-// listener is closed to workloads by a NetworkPolicy allowing only
-// the nodes' own addresses — the kubelet's probes and the apiserver's
-// service proxy — because the pinned operand is an affected release
-// of CVE-2026-42154 (remote-read denial of service) with no fixed
-// release inside the pinned operator's compatibility matrix; the
-// layer proves the closure live, its own exporter image in dial mode
-// from the workload namespace failing to connect where the boundary
-// says nothing may. The proof is the
-// layer's own: a tiny exporter it builds from embedded source
+// listener is closed to workloads by a default-deny NetworkPolicy
+// selecting the governing Service's own pods, because the pinned
+// operand is an affected release of CVE-2026-42154 (remote-read
+// denial of service) with no fixed release inside the pinned
+// operator's compatibility matrix — the node-local paths that must
+// survive the deny (the kubelet's probes, the apiserver's service
+// proxy) do so because this substrate's CNI exempts the node's own
+// root processes, a behavior read from the node and proven live. The
+// layer proves the closure live on every create and verify: its own
+// exporter image, in a dial mode, run as one throwaway pod in the
+// workload namespace outside the bounded one — a control dial that
+// must connect and a verdict dial that the boundary must refuse, the
+// two outcomes reported as a classified protocol so a resolution
+// failure can never masquerade as a policy verdict. The proof is
+// the layer's own: a tiny exporter it builds from embedded source
 // (digest-pinned builder, content-hashed tag), a ServiceMonitor and
 // PrometheusRule shaped like the charts' OpenShift mode, and live
 // assertions through the Prometheus HTTP API behind the apiserver's
@@ -294,20 +300,24 @@ func (l Layer) install(ctx context.Context, env layers.Env, client *kube.Client,
 	}
 	env.Log.Info("the prometheus operator is running", "csv", csv)
 
-	// The proof objects, the instance, and the ingress boundary, then
-	// the live proofs. The exporter Deployment carries the local image
-	// reference; the ServiceMonitor and PrometheusRule are the charts'
-	// OpenShift-mode shapes; the Prometheus instance is kind-scale and
-	// digest-pinned; the boundary closes the web listener the operator
-	// would otherwise leave open to every pod in the cluster — applied
-	// before the instance so no Prometheus pod is ever scheduled
-	// outside it.
-	sources, err := nodeIngressSources(ctx, client.Clientset)
-	if err != nil {
-		return fmt.Errorf("reading the nodes for the Prometheus ingress boundary: %w", err)
+	// The ingress boundary before the proof objects: the policy
+	// object is on the cluster before the Prometheus CR is written,
+	// so the operator cannot be handed the instance ahead of the
+	// boundary that bounds it, and a boundary apply that fails writes
+	// no proof object at all. The object's presence is not its
+	// enforcement — the CNI programs the rule in its own time — which
+	// is what the live probe below proves once the instance runs.
+	env.Log.Info("applying the Prometheus ingress boundary", "policy", ingressBoundaryName, "namespace", proofNamespace)
+	if err := client.Apply(ctx, manager, []*unstructured.Unstructured{ingressBoundaryPolicy()}); err != nil {
+		return fmt.Errorf("applying the Prometheus ingress boundary: %w", err)
 	}
+
+	// The proof objects and the instance, then the live proofs. The
+	// exporter Deployment carries the local image reference; the
+	// ServiceMonitor and PrometheusRule are the charts' OpenShift-mode
+	// shapes; the Prometheus instance is kind-scale and digest-pinned.
 	env.Log.Info("applying the monitoring proof objects", "prometheus", prometheusName, "namespace", proofNamespace)
-	if err := client.Apply(ctx, manager, append(proofObjects(exporterImage), ingressBoundaryPolicy(sources))); err != nil {
+	if err := client.Apply(ctx, manager, proofObjects(exporterImage)); err != nil {
 		return fmt.Errorf("applying the monitoring layer's proof objects: %w", err)
 	}
 	if err := waitForPrometheusAvailable(ctx, client.Dynamic, b.wait); err != nil {
@@ -338,12 +348,13 @@ func (l Layer) install(ctx context.Context, env layers.Env, client *kube.Client,
 // the rendered input scope (the namespace selectors naming
 // openshift-monitoring alone, and the arbitraryFSAccessThroughSMs
 // denial of file-backed scrape credentials), the ingress boundary
-// present with exactly the rendered shape — and the live proofs: the
-// exporter scraped and the rule group loaded and evaluated through
-// the Prometheus HTTP API, and the web listener refused from an
-// unrelated workload. The boundary probe's two pods are the one
-// transient mutation a check here may need; they are removed, and
-// their removal confirmed, within the check.
+// present with exactly the rendered shape — the governing Service's
+// pod selector, the Ingress policy type, and no ingress rules — and
+// the live proofs: the exporter scraped and the rule group loaded
+// and evaluated through the Prometheus HTTP API, and the web
+// listener refused from an unrelated workload. The boundary probe's
+// one pod is the only transient mutation a check here makes; it is
+// removed, and its removal confirmed, within the check.
 func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	if err := decodeSettings(env); err != nil {
 		return err

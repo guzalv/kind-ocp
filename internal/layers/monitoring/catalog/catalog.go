@@ -218,42 +218,26 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 // are not exactly the pinned bundle's process shape, then checks and
 // collects each deployment's two image slots in the same pass — the
 // collected readings are the assembly's related images and the
-// regeneration tool's multi-arch check. The process shape: a
-// nonempty deployment list, and per deployment no init containers,
-// the one operator container, the image's own entrypoint, and
-// exactly the pinned bundle's three arguments — the kubelet-endpoints
-// Service target, the config-reloader image argument, and the watch
-// scope. The whole shape is the check, not only the scope argument's
-// presence, because each field is a way to run code the argument
-// predicate never reads: the pinned OLM v0.46.0 renders the CSV's
-// declared pod spec into the live Deployment verbatim (its one env
-// addition aside), and an init container with restartPolicy Always —
-// a native sidecar on the v1.36 clusters this repo serves — starts
-// before the operator container and runs beside it for the pod's life
-// without stalling the rollout, so a watch can ride one; a second
-// container is a process the layer never reviewed; an explicit
-// command changes the process invocation without changing the
-// arguments; and the pinned operator's operand-specific namespace
-// flags (--prometheus-instance-namespaces and its siblings, v0.70.0
-// cmd/operator/main.go) take precedence over the allow list for their
-// operand's custom resources, so a namespace argument beyond the
-// scope silently widens the watch. The image slots: the operator
-// container's image must be exactly the operator pin's digest, and
-// the config-reloader reference behind its second argument exactly
-// the reloader pin's — not membership in the rewrite table (both
-// pins are in it, so a role swap would pass a membership check),
-// because OLM renders the declared pod spec verbatim, so whatever
-// sits in a slot is the binary that runs there, and the live rollout
-// comparison takes its expectation from the accepted CSV, so it is
-// not an independent role check. The slot reads sit in the same
-// loop iteration as the shape checks, below the ones that pin the
-// one container and the three arguments — their bounds are the
-// checks above them, not a call order elsewhere. The regeneration
-// tool inserts the scope argument (tools/pin-monitoring-catalog's
-// checked splice); this pass is what makes the splice checked — a
-// regenerated bundle committed without the splice, or a hand edit
-// touching the process shape or an image slot, fails here at
-// assembly time, before anything reaches a cluster.
+// regeneration tool's multi-arch check. The whole shape is the
+// check, not only the scope argument's presence, because the pinned
+// OLM renders the CSV's declared pod spec into the live Deployment
+// verbatim, so every field the argument predicate never reads is a
+// way to run unreviewed code that rolls out without failing the
+// wait: an init container with restartPolicy Always (a native sidecar
+// on the v1.36 nodes this repo serves), a second container, an
+// explicit command, and the pinned operator's operand-specific
+// namespace flags, which silently widen the watch past the allow
+// list. The image slots are bound to their named pins, not to
+// membership in the rewrite table (both pins are in it, so a role
+// swap would pass), because the live rollout comparison takes its
+// expectation from the accepted CSV and is not an independent role
+// check. The slot reads sit in the same loop iteration as the shape
+// checks, below the ones that pin the one container and the three
+// arguments — their bounds are the checks above them, not a call
+// order elsewhere. The regeneration tool inserts the scope argument;
+// this pass is what makes that splice checked, so a regenerated
+// bundle committed without it, or a hand edit touching the process
+// shape or an image slot, fails here at assembly time.
 func pinnedOperatorDeployments(parsed csv) ([]string, error) {
 	deployments := parsed.Spec.Install.Spec.Deployments
 	if len(deployments) == 0 {

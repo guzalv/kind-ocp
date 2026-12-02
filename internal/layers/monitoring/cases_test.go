@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -65,6 +67,53 @@ func TestInstallAgainstTheConvergedWorld(t *testing.T) {
 	}
 	if got, wantCount := len(applied), len(want); got != wantCount {
 		t.Errorf("the install applied %d distinct objects, want exactly the %d the layer renders", got, wantCount)
+	}
+
+	// The boundary's apply precedes the proof objects' — the
+	// Prometheus CR last among them: the policy object must be on the
+	// cluster before the operator can be handed the instance it
+	// bounds.
+	calls := api.recordedCalls()
+	indexOf := func(path string) int {
+		for i, call := range calls {
+			if call == "PATCH "+path {
+				return i
+			}
+		}
+		return -1
+	}
+	policyAt, prometheusAt := indexOf(networkPolicyPath()), indexOf(prometheusPath())
+	if policyAt < 0 || prometheusAt < 0 {
+		t.Fatalf("the install's calls carry the boundary at %d and the Prometheus CR at %d, want both applied", policyAt, prometheusAt)
+	}
+	if policyAt > prometheusAt {
+		t.Errorf("the boundary was applied at call %d, after the Prometheus CR at %d — the policy object must precede the instance it bounds", policyAt, prometheusAt)
+	}
+}
+
+// A boundary apply that fails writes no Prometheus CR: the install
+// must stop at the boundary, because the CR is what hands the
+// operator the instance the boundary exists to bound — a run that
+// continued past a failed boundary could schedule a pod the boundary
+// never bounded.
+func TestInstallStopsWhenTheBoundaryApplyFails(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.convergedWorld(t)
+	api.failPatch(networkPolicyPath(), http.StatusForbidden)
+
+	err := installAgainstFake(t, api)
+	if err == nil {
+		t.Fatal("the install passed a failed boundary apply")
+	}
+	if !strings.Contains(err.Error(), "applying the Prometheus ingress boundary") {
+		t.Fatalf("refusal = %q, want the boundary apply's failure named", err)
+	}
+	for _, path := range []string{prometheusPath(), exporterDeploymentPath()} {
+		for _, call := range api.recordedCalls() {
+			if call == "PATCH "+path {
+				t.Errorf("the install wrote %s despite the failed boundary apply", path)
+			}
+		}
 	}
 }
 
@@ -1046,6 +1095,21 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "want exactly map[app.kubernetes.io/name:prometheus]",
 		},
 		{
+			// The selector's expression half: the labels can match
+			// while an expression broadens the selected pod set past
+			// the governing Service's own pods.
+			name: "an ingress boundary selecting through expressions",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				policy := fakeNetworkPolicy()
+				policy["spec"].(map[string]any)["podSelector"] = map[string]any{
+					"matchLabels":      map[string]any{prometheusPodSelectorKey: prometheusPodSelectorVal},
+					"matchExpressions": []any{map[string]any{"key": "other", "operator": "Exists"}},
+				}
+				api.respond(networkPolicyPath(), policy)
+			},
+			want: "and no expressions",
+		},
+		{
 			name: "an ingress boundary not policing ingress",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				policy := fakeNetworkPolicy()
@@ -1055,61 +1119,30 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "want Ingress among its policy types",
 		},
 		{
-			name: "an ingress boundary allowing a foreign CIDR",
+			// Any ingress rule is an allowance, whatever its source.
+			name: "an ingress boundary carrying an allow rule",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				policy := fakeNetworkPolicy()
 				policy["spec"].(map[string]any)["ingress"] = []any{map[string]any{
-					"from": []any{
-						map[string]any{"ipBlock": map[string]any{"cidr": "0.0.0.0/0"}},
-					},
+					"from": []any{map[string]any{"ipBlock": map[string]any{"cidr": "0.0.0.0/0"}}},
 				}}
 				api.respond(networkPolicyPath(), policy)
 			},
-			want: "want exactly the live nodes' addresses",
+			want: "want none",
 		},
 		{
-			name: "an ingress boundary missing a node's address",
+			// The review's false-PASS probe: a rule with no from
+			// matches every source, so the shape check must refuse
+			// rules rather than read their sources.
+			name: "an ingress boundary carrying a rule with no source",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				policy := fakeNetworkPolicy()
 				policy["spec"].(map[string]any)["ingress"] = []any{map[string]any{
-					"from": []any{map[string]any{"ipBlock": map[string]any{"cidr": "172.18.0.2/32"}}},
+					"ports": []any{map[string]any{"port": int32(9090), "protocol": "TCP"}},
 				}}
 				api.respond(networkPolicyPath(), policy)
 			},
-			want: "want exactly the live nodes' addresses",
-		},
-		{
-			// A pod- or namespace-selected source is a pod, and pods
-			// are what the boundary exists to refuse.
-			name: "an ingress boundary allowing a pod source",
-			stage: func(api *fakeAPIServer, t *testing.T) {
-				policy := fakeNetworkPolicy()
-				policy["spec"].(map[string]any)["ingress"] = []any{map[string]any{
-					"from": []any{
-						map[string]any{"podSelector": map[string]any{"matchLabels": map[string]any{"app": "any"}}},
-					},
-				}}
-				api.respond(networkPolicyPath(), policy)
-			},
-			want: "want ipBlock sources only",
-		},
-		{
-			// The allow list is the live nodes' addresses; a node
-			// added after the boundary was rendered is drift either
-			// way — the stored list cannot be right against it.
-			name: "a node the boundary's allow list never covered",
-			stage: func(api *fakeAPIServer, t *testing.T) {
-				nodes := fakeNodes()
-				nodes["items"] = append(nodes["items"].([]any), map[string]any{
-					"metadata": map[string]any{"name": "fake-worker"},
-					"spec":     map[string]any{"podCIDR": "10.244.1.0/24"},
-					"status": map[string]any{
-						"addresses": []any{map[string]any{"type": "InternalIP", "address": "172.18.0.3"}},
-					},
-				})
-				api.respond(nodesListPath(), nodes)
-			},
-			want: "want exactly the live nodes' addresses",
+			want: "want none",
 		},
 	}
 	for _, tc := range cases {
@@ -1130,10 +1163,11 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 }
 
 // The boundary probe's verdicts through the public Verify: each
-// staged dial answer is a live refusal shape, and each must fail
+// staged probe answer is a live refusal shape, and each must fail
 // Verify with the finding that names it — an open boundary is the
-// security finding itself, and a probe that cannot read its
-// instrument certifies nothing.
+// security finding itself, a probe that cannot read its instrument
+// certifies nothing, and a verdict whose target never resolved (a DNS
+// timeout included) is a broken probe, never a pass.
 func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -1143,23 +1177,44 @@ func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 		{
 			name: "the verdict dial connects",
 			stage: func(api *fakeAPIServer, t *testing.T) {
-				api.answerDialPod(boundaryDenyPodName, "Succeeded", "connected "+boundaryDenyAddr()+"\n")
+				api.answerProbePod("Succeeded", "control connected "+boundaryControlAddr()+"\nverdict connected "+boundaryDenyAddr()+"\n")
 			},
 			want: "the ingress boundary is open",
 		},
 		{
+			// The review's false-PASS probe: a DNS timeout's raw
+			// error text reads "i/o timeout", but the probe protocol
+			// classifies it resolve-failed — resolution happens
+			// before the dial, so a timeout class can only describe
+			// a TCP attempt.
+			name: "the verdict dial's target never resolved",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.answerProbePod("Failed", "control connected "+boundaryControlAddr()+"\nverdict resolve-failed "+boundaryDenyAddr()+": lookup prometheus-operated.openshift-monitoring.svc: i/o timeout\n")
+			},
+			want: "could not resolve",
+		},
+		{
 			name: "the verdict dial fails in a shape that is not a policy verdict",
 			stage: func(api *fakeAPIServer, t *testing.T) {
-				api.answerDialPod(boundaryDenyPodName, "Failed", "dialing "+boundaryDenyAddr()+": lookup prometheus-operated.openshift-monitoring.svc: no such host\n")
+				api.answerProbePod("Failed", "control connected "+boundaryControlAddr()+"\nverdict error "+boundaryDenyAddr()+": dial tcp: network unreachable\n")
 			},
 			want: "not a policy verdict",
 		},
 		{
 			name: "the control dial does not connect",
 			stage: func(api *fakeAPIServer, t *testing.T) {
-				api.answerDialPod(boundaryControlPodName, "Failed", "dialing "+boundaryControlAddr()+": dial tcp: i/o timeout\n")
+				api.answerProbePod("Failed", "control timeout "+boundaryControlAddr()+": dial tcp: i/o timeout\n")
 			},
 			want: "the probe's own instrument is broken",
+		},
+		{
+			// A log with no protocol line at all — a crashed dial —
+			// has no verdict to read.
+			name: "the probe pod crashed before reporting",
+			stage: func(api *fakeAPIServer, t *testing.T) {
+				api.answerProbePod("Failed", "panic: runtime error\n")
+			},
+			want: "never reported its control dial",
 		},
 	}
 	for _, tc := range cases {
@@ -1180,14 +1235,17 @@ func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 }
 
 // The install path runs the same probe: an open boundary fails the
-// install the same way it fails Verify, and a leftover from an
-// interrupted probe run does not wedge the next one — the pre-clean
-// clears the reserved name and the probe proceeds.
+// install the same way it fails Verify, a probe pod that never
+// finishes fails the install at its own wait — and a pod the run did
+// not create is never deleted, the data-loss shape the review's
+// round refused: the probe's own name is generated, its cleanup is
+// UID-preconditioned, and an unrelated workload holding a name the
+// old fixed-name probe would have taken survives the probe untouched.
 func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 	t.Run("an open boundary fails the install", func(t *testing.T) {
 		api := newFakeAPIServer(t)
 		api.convergedWorld(t)
-		api.answerDialPod(boundaryDenyPodName, "Succeeded", "connected "+boundaryDenyAddr()+"\n")
+		api.answerProbePod("Succeeded", "control connected "+boundaryControlAddr()+"\nverdict connected "+boundaryDenyAddr()+"\n")
 
 		err := installAgainstFake(t, api)
 		if err == nil {
@@ -1198,15 +1256,31 @@ func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 		}
 	})
 
-	t.Run("a leftover probe pod is cleared, not wedged", func(t *testing.T) {
+	t.Run("an unrelated workload pod is never deleted", func(t *testing.T) {
 		api := newFakeAPIServer(t)
 		api.convergedWorld(t)
-		// An interrupted run's leftover: a finished dial pod holding
-		// the reserved name.
-		api.respond(boundaryProbePath(boundaryControlPodName), fakeDialPod("Succeeded"))
+		// The old probe's fixed names and one arbitrary workload
+		// name: none of these is this run's pod, so none may be
+		// touched — the probe creates its own generated name and
+		// deletes only what it created.
+		unrelated := []string{"monitoring-boundary-control", "monitoring-boundary-deny", "an-unrelated-workload"}
+		for _, name := range unrelated {
+			api.respond(boundaryProbePath(name), fakeUnrelatedPod(name, "Succeeded"))
+		}
 
 		if err := installAgainstFake(t, api); err != nil {
-			t.Fatalf("install with a leftover probe pod: %v", err)
+			t.Fatalf("install beside an unrelated pod: %v", err)
+		}
+		calls := api.recordedCalls()
+		for _, name := range unrelated {
+			for _, call := range calls {
+				if call == "DELETE "+boundaryProbePath(name) {
+					t.Errorf("the probe deleted the unrelated pod %s — a pod the run did not create", name)
+				}
+			}
+			if _, err := api.client(t).Clientset.CoreV1().Pods(exporterNamespace).Get(context.Background(), name, metav1.GetOptions{}); err != nil {
+				t.Errorf("the unrelated pod %s is gone after the probe: %v", name, err)
+			}
 		}
 	})
 
@@ -1216,7 +1290,7 @@ func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 		// A created pod with no registered answer never lands in a
 		// terminal phase: the probe's wait is the only thing that
 		// ends it, naming its own budget.
-		api.clearDialPodAnswer(boundaryControlPodName)
+		api.clearProbePodAnswer()
 
 		err := installAgainstFake(t, api)
 		if err == nil {
@@ -1228,89 +1302,12 @@ func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 	})
 }
 
-// The boundary's inputs: the node-source computation is the allow
-// list's whole content, so its shapes and refusals are pinned here —
-// the single-host CIDR forms, the sort, the de-duplication of two
-// nodes sharing an address, and the loud refusals for a node the
-// allow list cannot cover.
-func TestIngressBoundarySources(t *testing.T) {
-	nodes := func(entries ...map[string]any) map[string]any {
-		return map[string]any{"kind": "NodeList", "apiVersion": "v1", "items": entries}
-	}
-	node := func(name, ip, podCIDR string) map[string]any {
-		return map[string]any{
-			"metadata": map[string]any{"name": name},
-			"spec":     map[string]any{"podCIDR": podCIDR},
-			"status":   map[string]any{"addresses": []any{map[string]any{"type": "InternalIP", "address": ip}}},
-		}
-	}
-
-	t.Run("one node yields its two addresses as single-host CIDRs", func(t *testing.T) {
-		api := newFakeAPIServer(t)
-		api.respond(nodesListPath(), nodes(node("n1", "172.18.0.2", "10.244.0.0/24")))
-		got, err := nodeIngressSources(context.Background(), api.client(t).Clientset)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := []string{"10.244.0.1/32", "172.18.0.2/32"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("sources = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("two nodes sort, and a shared address is not listed twice", func(t *testing.T) {
-		api := newFakeAPIServer(t)
-		api.respond(nodesListPath(), nodes(
-			node("n2", "172.18.0.3", "10.244.1.0/24"),
-			node("n1", "172.18.0.3", "10.244.0.0/24"),
-		))
-		got, err := nodeIngressSources(context.Background(), api.client(t).Clientset)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := []string{"10.244.0.1/32", "10.244.1.1/32", "172.18.0.3/32"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("sources = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("a node without an InternalIP is a refusal", func(t *testing.T) {
-		api := newFakeAPIServer(t)
-		n := node("n1", "172.18.0.2", "10.244.0.0/24")
-		n["status"] = map[string]any{"addresses": []any{map[string]any{"type": "Hostname", "address": "n1"}}}
-		api.respond(nodesListPath(), nodes(n))
-		_, err := nodeIngressSources(context.Background(), api.client(t).Clientset)
-		if err == nil || !strings.Contains(err.Error(), "carries no InternalIP") {
-			t.Fatalf("err = %v, want the missing InternalIP named", err)
-		}
-	})
-
-	t.Run("a node without a pod CIDR is a refusal", func(t *testing.T) {
-		api := newFakeAPIServer(t)
-		n := node("n1", "172.18.0.2", "")
-		api.respond(nodesListPath(), nodes(n))
-		_, err := nodeIngressSources(context.Background(), api.client(t).Clientset)
-		if err == nil || !strings.Contains(err.Error(), "carries no pod CIDR") {
-			t.Fatalf("err = %v, want the missing pod CIDR named", err)
-		}
-	})
-
-	t.Run("a cluster with no nodes is a refusal", func(t *testing.T) {
-		api := newFakeAPIServer(t)
-		api.respond(nodesListPath(), nodes())
-		_, err := nodeIngressSources(context.Background(), api.client(t).Clientset)
-		if err == nil || !strings.Contains(err.Error(), "no nodes") {
-			t.Fatalf("err = %v, want the empty node list named", err)
-		}
-	})
-}
-
 // The boundary policy's rendered shape: the governing Service's own
-// selector, the Ingress policy type, and the allow list rendered as
-// one ipBlock per source — the object the install applies and
-// Verify's shape check reads.
+// selector, the Ingress policy type, and no ingress rules at all —
+// the default-deny object the install applies before the Prometheus
+// CR and Verify's shape check reads.
 func TestIngressBoundaryPolicyShape(t *testing.T) {
-	policy := ingressBoundaryPolicy([]string{"10.244.0.1/32", "172.18.0.2/32"})
+	policy := ingressBoundaryPolicy()
 	if policy.GetAPIVersion() != "networking.k8s.io/v1" || policy.GetKind() != "NetworkPolicy" {
 		t.Fatalf("the boundary is %s %s, want a networking.k8s.io/v1 NetworkPolicy", policy.GetAPIVersion(), policy.GetKind())
 	}
@@ -1321,64 +1318,15 @@ func TestIngressBoundaryPolicyShape(t *testing.T) {
 	if err != nil || !found || selector != prometheusPodSelectorVal {
 		t.Fatalf("the boundary's pod selector = (%q, %v, %v), want the governing Service's %q", selector, found, err, prometheusPodSelectorVal)
 	}
+	if expressions, found, _ := unstructured.NestedSlice(policy.Object, "spec", "podSelector", "matchExpressions"); found || expressions != nil {
+		t.Fatalf("the boundary's pod selector carries expressions %v, want none — either half of a selector can broaden the selected pod set", expressions)
+	}
 	types, _, _ := unstructured.NestedStringSlice(policy.Object, "spec", "policyTypes")
 	if !slices.Equal(types, []string{"Ingress"}) {
 		t.Fatalf("the boundary's policyTypes = %v, want [Ingress]", types)
 	}
-	ingress, _, _ := unstructured.NestedSlice(policy.Object, "spec", "ingress")
-	if len(ingress) != 1 {
-		t.Fatalf("the boundary carries %d ingress rules, want exactly one", len(ingress))
-	}
-	rule := ingress[0].(map[string]any)
-	from, _, _ := unstructured.NestedSlice(rule, "from")
-	if len(from) != 2 {
-		t.Fatalf("the rule carries %d sources, want the two node addresses", len(from))
-	}
-	for i, cidr := range []string{"10.244.0.1/32", "172.18.0.2/32"} {
-		got, _, _ := unstructured.NestedString(from[i].(map[string]any), "ipBlock", "cidr")
-		if got != cidr {
-			t.Fatalf("source[%d] = %q, want %q", i, got, cidr)
-		}
-	}
-	// The rule carries no port filter: the node's processes are
-	// trusted, and a port list would couple the boundary to the
-	// operand's probe ports.
-	if ports, found, _ := unstructured.NestedSlice(rule, "ports"); found || ports != nil {
-		t.Fatalf("the rule carries a port filter %v, want none — the sources alone exclude every pod", ports)
-	}
-}
-
-// The single-host CIDR helpers: the forms the allow list reads.
-func TestHostPrefixAndPodCIDRGateway(t *testing.T) {
-	cases := []struct {
-		cidr, want string
-	}{
-		{"10.244.0.0/24", "10.244.0.1/32"},
-		{"10.244.0.0/16", "10.244.0.1/32"},
-		{"192.168.0.0/30", "192.168.0.1/32"},
-	}
-	for _, tc := range cases {
-		got, err := podCIDRGateway(tc.cidr)
-		if err != nil {
-			t.Fatalf("podCIDRGateway(%s): %v", tc.cidr, err)
-		}
-		if got != tc.want {
-			t.Fatalf("podCIDRGateway(%s) = %q, want %q", tc.cidr, got, tc.want)
-		}
-	}
-	// A /31's second address is a usable host; only a /32 — the
-	// network address alone — has none beyond itself for the gateway
-	// position the node's veth would take.
-	if _, err := podCIDRGateway("10.244.0.0/32"); err == nil {
-		t.Fatal("podCIDRGateway accepted a /32 with no host address")
-	}
-	if got, err := hostPrefix("172.18.0.2"); err != nil || got != "172.18.0.2/32" {
-		t.Fatalf("hostPrefix = (%q, %v), want 172.18.0.2/32", got, err)
-	}
-	if _, err := hostPrefix("not-an-address"); err == nil {
-		t.Fatal("hostPrefix accepted a malformed address")
-	}
-	if _, err := podCIDRGateway("not-a-cidr"); err == nil {
-		t.Fatal("podCIDRGateway accepted a malformed CIDR")
+	ingress, found, _ := unstructured.NestedSlice(policy.Object, "spec", "ingress")
+	if found || ingress != nil {
+		t.Fatalf("the boundary carries %d ingress rule(s) (%v), want none — a default-deny, where any rule is an allowance", len(ingress), ingress)
 	}
 }

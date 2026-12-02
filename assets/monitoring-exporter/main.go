@@ -14,13 +14,21 @@
 // queries the metric through the Prometheus HTTP API, so a scrape
 // that delivered no content cannot pass as one that did.
 //
-// Modes: with no argument the exporter serves. "dial HOST:PORT" is
-// the layer's ingress-boundary probe: it attempts one TCP connection
-// under a bounded deadline, prints "connected" and exits 0 when the
-// connection opens, and exits 1 naming the dial error when it does
-// not — the error text is the probe's verdict (a dropped packet
-// reads "i/o timeout", a refused one "connection refused", a name
-// that does not resolve "no such host").
+// Modes: with no argument the exporter serves. "dial CONTROL VERDICT"
+// is the layer's ingress-boundary probe: one process, two TCP dials
+// under bounded deadlines. Each dial resolves its target first and
+// dials the resolved address, then prints one classified line —
+// "control connected ADDR" or
+// "verdict timeout ADDR: dial tcp ...: i/o timeout". The classes are
+// the probe's protocol: "connected" (the TCP attempt opened),
+// "timeout" and "refused" (the packet was dropped or rejected — the
+// two policy verdicts), "resolve-failed" (the target's name never
+// resolved, a DNS timeout included — a broken probe, not a verdict;
+// resolution runs before the dial precisely so a timeout class can
+// only describe a TCP attempt), and "error" (anything else). The
+// verdict dial runs only after the control dial connected, and the
+// exit code is 0 only when the control connected and the verdict was
+// a policy verdict.
 package main
 
 import (
@@ -30,6 +38,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"syscall"
 	"time"
 )
 
@@ -49,12 +58,12 @@ func main() {
 	switch {
 	case len(os.Args) == 1:
 		runServe()
-	case os.Args[1] == "dial" && len(os.Args) == 3:
-		if err := runDial(os.Args[2]); err != nil {
+	case os.Args[1] == "dial" && len(os.Args) == 4:
+		if err := runDial(os.Args[2], os.Args[3]); err != nil {
 			log.Fatal(err)
 		}
 	default:
-		log.Fatal("usage: monitoring-proof-exporter | monitoring-proof-exporter dial HOST:PORT")
+		log.Fatal("usage: monitoring-proof-exporter | monitoring-proof-exporter dial CONTROL VERDICT")
 	}
 }
 
@@ -77,18 +86,75 @@ func runServe() {
 // a dropped packet's silence without hanging the probe's pod.
 var dialTimeout = 10 * time.Second
 
-// runDial attempts one TCP connection under the bounded deadline. It
-// is the boundary probe's whole payload: the connection opening is
-// "connected" on stdout and exit 0, and every failure is the error
-// text on stderr and exit 1 — the shapes the probe's assertions read.
-func runDial(addr string) error {
-	conn, err := net.DialTimeout("tcp", addr, dialTimeout)
+// runDial runs the boundary probe's two dials: the control target
+// that must connect and the verdict target the boundary must refuse.
+// Each dial prints its own classified protocol line; the verdict dial
+// runs only when the control connected — a broken instrument has no
+// verdict to read.
+func runDial(control, verdict string) error {
+	if class := probeOne("control", control); class != "connected" {
+		return fmt.Errorf("the control dial to %s %s", control, class)
+	}
+	switch class := probeOne("verdict", verdict); class {
+	case "timeout", "refused":
+		return nil
+	default:
+		return fmt.Errorf("the verdict dial to %s %s", verdict, class)
+	}
+}
+
+// probeOne resolves and dials one target, printing its classified
+// protocol line ("role class addr", the classifying error appended
+// when there is one) and returning the class.
+func probeOne(role, addr string) string {
+	class, err := probeAddr(addr)
 	if err != nil {
-		return fmt.Errorf("dialing %s: %w", addr, err)
+		fmt.Printf("%s %s %s: %v\n", role, class, addr, err)
+		return class
+	}
+	fmt.Printf("%s %s %s\n", role, class, addr)
+	return class
+}
+
+// probeAddr resolves host:port and dials the resolved address under
+// the deadline, returning the probe protocol's classification and the
+// error it classifies. Resolution happens before the dial so the
+// "timeout" class can only describe a TCP attempt: a DNS timeout is
+// "resolve-failed", never a policy verdict.
+func probeAddr(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "error", fmt.Errorf("splitting %q: %w", addr, err)
+	}
+	ips, err := net.LookupHost(host)
+	if err != nil {
+		return "resolve-failed", fmt.Errorf("resolving %s: %w", host, err)
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ips[0], port), dialTimeout)
+	if err != nil {
+		return classifyDialError(err), err
 	}
 	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		return fmt.Errorf("closing the dialed %s: %w", addr, err)
+		return "error", fmt.Errorf("closing the dialed %s: %w", addr, err)
 	}
-	fmt.Printf("connected %s\n", addr)
-	return nil
+	return "connected", nil
+}
+
+// classifyDialError names a failed dial for the probe protocol. The
+// DNS check is defense in depth — probeAddr dials a resolved IP, but
+// a DNS error here must never classify as a timeout, because a
+// lookup that never reached TCP is not a policy verdict.
+func classifyDialError(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "resolve-failed"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return "refused"
+	}
+	return "error"
 }
