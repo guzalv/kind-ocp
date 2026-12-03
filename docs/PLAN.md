@@ -1858,6 +1858,67 @@ Decisions beyond the sources:
   checkouts, user-directed); its actual dependency, release
   binaries, had landed.
 
+- [ ] **Service-serving-cert layer (reuse the real service-ca-operator).** Unblocked
+  by the deployment-mode work above. The StackRox example's
+  `env.openshift: false` pin (examples/stackrox/helm.go) stays until
+  the platform mints service-serving certificates: with
+  `monitoring.openshift.enabled`, the chart's central and
+  scanner-v4 pods mount `*-ocp-tls`/`monitoring-tls` secrets that
+  only the platform's service-ca creates from
+  `service.beta.openshift.io/serving-cert-secret-name` Service
+  annotations, and its ServiceMonitors assume the
+  `serving-certs-ca-bundle` ConfigMap CA-bundle injection (proven
+  live, 2026-12-03: everything else openshift-mode touches — SCC
+  admission, route-shim exposure, ServiceMonitor/PrometheusRule
+  creation — worked on a kind-ocp cluster; the missing signer was
+  the sole mode-specific blocker). Design stance, settled with the
+  user 2026-12-03: reuse the real operand, not a reimplementation.
+  The origin service-ca-operator image is public on quay.io,
+  multi-arch, digest-pinnable, and its serving-cert signer plus
+  ConfigMap CA-bundle injector are exactly the two mechanisms the
+  charts consume. It is a CVO-managed core component with no OLM
+  bundle, so the reuse path is the platform-objects layer's pattern
+  (render the operator's own manifests from a pinned upstream
+  commit, digest-pinned image), not the monitoring layer's OLM
+  path. A minimal signer of our own is the documented fallback
+  only if the real operator refuses to run CVO-less.
+
+  Increment checklist (one gated increment per pass; this roadmap item
+  is checked off only when every increment below has landed). Design
+  record: §14.
+
+  - [ ] 1. **The real operator runs CVO-less.** Render the
+    service-ca-operator's Deployment/RBAC from the pinned upstream
+    commit, deploy with the digest-pinned
+    `quay.io/openshift/origin-service-ca-operator` image, pre-create
+    whatever status objects it requires (the `config.openshift.io`
+    ClusterOperator CRD is already among the 19), and prove the
+    annotation contract live: an annotated Service yields its named
+    secret with a cert chaining to the CA, and an annotated
+    ConfigMap gets the `service-ca.crt` bundle injected. Record
+    everything the operator required beyond its own manifests. If
+    it cannot run without the CVO after genuine effort, stop and
+    record the fallback decision (a minimal signer with the same
+    annotation contract) as a separate pass.
+  - [ ] 2. **The layer.** Behind the probe's verdict: the
+    rendered-manifests layer wiring the pinned operator, or the
+    recorded fallback. Verify proves the annotation contract and
+    the CA bundle. Scope note: the StackRox charts' ServiceMonitor
+    TLS scrape path (`caFile`, `metrics-client-certs`) also assumes
+    real cluster-monitoring client certs — this increment proves
+    what works and records what remains unproven, rather than
+    silently claiming parity.
+  - [ ] 3. **Flip the example's pin.** With the layer proven,
+    change `env.openshift: false` to true in
+    examples/stackrox/helm.go, keeping or dropping
+    `monitoring.openshift.enabled` per what the layer actually
+    proved, and re-run the StackRox install end to end on a
+    kind-ocp cluster (the 2026-12-03 experiment's method: temp
+    script copy, `--set env.openshift=true`; central rollout
+    complete is the bar). The example's shrunken resource requests
+    stand — chart defaults (~20.5 Gi of requests) not fitting a
+    7.65 GiB daemon is a chart property, not a substrate gap.
+
 ## 10. Strimzi operator starter — design record
 
 Grounded decisions for the increments above. Live-probe dates inline;
