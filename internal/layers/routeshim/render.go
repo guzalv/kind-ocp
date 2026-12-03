@@ -57,11 +57,11 @@ const (
 	servePort = int32(8080)
 )
 
-// defaultWatchedNamespace is the grounded consumer's namespace: the
-// StackRox example releases its charts there, and the deploying
-// consumer's OpenShift mode lands its Routes with them. A consumer
-// releasing elsewhere overrides watchedNamespaces.
-const defaultWatchedNamespace = "stackrox"
+// defaultWatchedNamespace is the Kubernetes default namespace: the
+// one namespace every cluster carries, so the layer's default names
+// no consumer. A consumer releasing its Routes elsewhere overrides
+// watchedNamespaces.
+const defaultWatchedNamespace = "default"
 
 // DefaultBuilderImage is the pinned builder stage of the controller
 // image's docker build — the image's only pinned external input. The

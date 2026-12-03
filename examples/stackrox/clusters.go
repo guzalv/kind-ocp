@@ -20,6 +20,7 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/fscheck"
 	"github.com/guzalv/kind-ocp/kindocp"
+	"gopkg.in/yaml.v3"
 )
 
 // resolveConfig resolves the example's flags through kind-ocp's own
@@ -37,7 +38,21 @@ func resolveConfig(prefix, stateRoot *string, count *int) (*config.Config, error
 	if *stateRoot != "" {
 		flags.StateRoot = stateRoot
 	}
-	return config.Resolve(flags, config.Env{})
+	cfg, err := config.Resolve(flags, config.Env{})
+	if err != nil {
+		return nil, err
+	}
+	// The route-shim layer's default watched namespace is
+	// consumer-neutral; this recipe's charts release into stackrox,
+	// so the scope follows them explicitly.
+	var routeShim struct {
+		RouteShim yaml.Node `yaml:"route-shim"`
+	}
+	if err := yaml.Unmarshal([]byte(fmt.Sprintf("route-shim:\n  watchedNamespaces: [%s]\n", stackroxNamespace)), &routeShim); err != nil {
+		return nil, err
+	}
+	cfg.Layers["route-shim"] = routeShim.RouteShim
+	return cfg, nil
 }
 
 // ensureClusters creates or reuses the prefix's clusters through the

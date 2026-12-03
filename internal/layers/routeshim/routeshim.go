@@ -37,8 +37,9 @@
 // nothing about.
 //
 // Settings (`layers.route-shim`, all optional): watchedNamespaces
-// (default [stackrox], created if absent — the scope of both the
-// controller's poll and its RBAC). The controller image's builder is
+// (default [default], the consumer-neutral Kubernetes namespace,
+// created if absent — the scope of both the controller's poll and
+// its RBAC). The controller image's builder is
 // not a setting: it is the layer's own digest pin (DefaultBuilderImage
 // in render.go), bumped with go.mod's Go version, and the image tag
 // derives from the rendered build context, so a bump rolls the image.

@@ -183,8 +183,8 @@ watches: the shim controller admits a Route by programming a
 NodePort Service that selects the Route's backend, reachable on the
 cluster node's address. Two things keep this example on `nodeport`
 listeners all the same. The shim's default watched-namespace scope
-is the StackRox example's (`stackrox`), not this example's
-`strimzi`, and the example does not broaden it. And the shim is not
+is the consumer-neutral `default`, not this example's `strimzi`,
+and the example does not broaden it. And the shim is not
 openshift/router: a route listener's advertised hostnames are names
 no DNS resolves (the reachable address is the NodePort), and there
 is no router-side TLS termination — `edge` Routes are refused, and

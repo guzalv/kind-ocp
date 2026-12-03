@@ -22,6 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/kube"
 	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
@@ -34,6 +36,21 @@ import (
 // (platform-objects). The profile is not "full" — this test is only
 // about the route-shim slice.
 var routeShimProfileLayers = []string{"openshift-api-crds", "platform-objects", routeshim.Name}
+
+// stackroxScopeSettings is the layer-settings node scoping the
+// controller to stackrox, where both route-shim tests create their
+// Routes. The layer's default watched namespace is consumer-neutral,
+// so the tests set the scope the way a consumer does.
+func stackroxScopeSettings(t *testing.T) yaml.Node {
+	t.Helper()
+	var s struct {
+		RouteShim yaml.Node `yaml:"route-shim"`
+	}
+	if err := yaml.Unmarshal([]byte("route-shim:\n  watchedNamespaces: [stackrox]\n"), &s); err != nil {
+		t.Fatal(err)
+	}
+	return s.RouteShim
+}
 
 // The GVRs this test reads directly, independently of the layer's own
 // table.
@@ -98,6 +115,7 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 	tweak := func(cfg *config.Config) {
 		cfg.Profiles = map[string]config.Profile{"route-shim-slice": {Layers: routeShimProfileLayers}}
 		cfg.Profile = "route-shim-slice"
+		cfg.Layers = map[string]yaml.Node{routeshim.Name: stackroxScopeSettings(t)}
 	}
 	client, _ := testClientAt(t, prefix, stateRoot, tweak, nil)
 	if _, err := client.Delete(ctx); err != nil {
@@ -154,7 +172,7 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 		t.Errorf("imagePullPolicy = %q, want Never (the image exists only on the node)", deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy)
 	}
 	if env := deployment.Spec.Template.Spec.Containers[0].Env; len(env) != 1 || env[0].Name != "ROUTE_SHIM_WATCHED_NAMESPACES" || env[0].Value != "stackrox" {
-		t.Errorf("controller env = %+v, want the watched-namespace wiring for the default scope", deployment.Spec.Template.Spec.Containers[0].Env)
+		t.Errorf("controller env = %+v, want the watched-namespace wiring for the configured scope", deployment.Spec.Template.Spec.Containers[0].Env)
 	}
 
 	// The domain source the hostless-Route host is derived from.
@@ -659,6 +677,7 @@ func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 	tweak := func(cfg *config.Config) {
 		cfg.Profiles = map[string]config.Profile{"route-shim-no-domain": {Layers: profileLayers}}
 		cfg.Profile = "route-shim-no-domain"
+		cfg.Layers = map[string]yaml.Node{routeshim.Name: stackroxScopeSettings(t)}
 	}
 	client, _ := testClientAt(t, prefix, stateRoot, tweak, nil)
 	if _, err := client.Delete(ctx); err != nil {

@@ -234,8 +234,7 @@ func (a *fakeAPI) seedRoute(r route) {
 	a.objects[fmt.Sprintf("/apis/route.openshift.io/v1/namespaces/%s/routes/%s", r.Metadata.Namespace, r.Metadata.Name)] = obj
 }
 
-// testNamespace is the namespace every loop test reconciles in (the
-// default watched namespace's shape).
+// testNamespace is the namespace every loop test reconciles in.
 const testNamespace = "stackrox"
 
 // routeStatus reads the central Route's stored status back as a route

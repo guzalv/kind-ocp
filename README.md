@@ -497,7 +497,7 @@ procedure. All of them are covered by the same weekly
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
 | scc-admission scope | watched namespace `scc-probe`, injected UID `1001` | `layers.scc-admission.*` |
 | route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
-| route-shim scope | watched namespace `stackrox` (where the StackRox example releases its charts) | `layers.route-shim.*` |
+| route-shim scope | watched namespace `default` (consumer-neutral; the StackRox example overrides it to `stackrox`, where its charts release) | `layers.route-shim.*` |
 | monitoring catalog (layer) | the operatorhub.io bundle `prometheus@sha256:edcb67e4…` (CSV `0.70.0`; the operator and config-reloader images digest-pinned through its rewrite table, the Prometheus operand `v2.48.0` pinned beside them), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `internal/layers/monitoring/catalog` | constants in `internal/layers/monitoring/monitoringpins` — `make pin-monitoring-catalog` |
 | monitoring proof exporter builder | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's and route-shim's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
 | kind-ocp release (consumer actions) | `v0.1.1` via `go install` | `kind_ocp_version` action input |

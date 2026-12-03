@@ -4,9 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -57,6 +59,29 @@ func TestResolveConfigAppliesOverrides(t *testing.T) {
 	}
 	if cfg.Prefix != "stackrox-demo" || cfg.Count != 3 || cfg.StateRoot != "/tmp/example-state" {
 		t.Errorf("overrides not applied: %q/%d/%q", cfg.Prefix, cfg.Count, cfg.StateRoot)
+	}
+}
+
+// The route-shim layer's default watched namespace is consumer-neutral,
+// so the recipe must scope the layer to the namespace its charts
+// release into instead of relying on the default.
+func TestResolveConfigScopesRouteShimToTheChartsNamespace(t *testing.T) {
+	cfg, err := resolveConfig(new(string), new(string), new(int))
+	if err != nil {
+		t.Fatalf("resolveConfig = %v", err)
+	}
+	b, err := yaml.Marshal(cfg.Layers["route-shim"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s struct {
+		WatchedNamespaces []string `yaml:"watchedNamespaces"`
+	}
+	if err := yaml.Unmarshal(b, &s); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.WatchedNamespaces, []string{stackroxNamespace}) {
+		t.Errorf("route-shim watchedNamespaces = %v, want [%s]", s.WatchedNamespaces, stackroxNamespace)
 	}
 }
 

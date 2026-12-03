@@ -4576,13 +4576,14 @@ Per-increment sections land below as the increments land.
   security-relevant drift a passing probe says nothing about), and
   binds its probe to the cluster instance exactly as scc-admission
   does.
-- Scope: `watchedNamespaces` (default `[stackrox]`, created if
-  absent — the namespace the StackRox example releases its charts
-  into, the deploying consumer this layer exists for; a consumer
-  releasing elsewhere overrides it). The RBAC, the poll, and the
-  probe are all scoped to that list. A namespace that leaves the
-  list keeps its Role and objects, merely unwatched — the layer
-  never deletes a namespace (the scc-admission precedent).
+- Scope: `watchedNamespaces` (default `[default]` — the consumer-
+  neutral Kubernetes namespace, created if absent; a consumer
+  releasing its Routes elsewhere overrides it, and the StackRox
+  example sets `stackrox`, where its charts release). The RBAC, the
+  poll, and the probe are all scoped to that list. A namespace that
+  leaves the list keeps its Role and objects, merely unwatched —
+  the layer never deletes a namespace (the scc-admission
+  precedent).
 - The strimzi example's workload wording carry-over from
   increment 2's review was left for increment 5's README/docs pass;
   the smoke-Route assertions carry-over (backend name, passthrough
@@ -6893,10 +6894,11 @@ Per-increment sections land below as the increments land.
   nothing standing between Route creation and exposure the way the
   router's admission and cluster network policy do. The Strimzi
   README's two sections carry the same truth plus the example's own
-  scope: the shim's default watched namespace is `stackrox`, not the
-  example's `strimzi`, and the example does not broaden it; the
-  cross-cluster listener stays `nodeport` because the replication
-  proof needs dialable advertised addresses. The root's
+  scope: the shim's default watched namespace is the consumer-
+  neutral `default`, not the example's `strimzi`, and the example
+  does not broaden it; the cross-cluster listener stays `nodeport`
+  because the replication proof needs dialable advertised
+  addresses. The root's
   `env.openshift: false` line about the StackRox example stays —
   the pin is unchanged, the recorded follow-up decision.
 - docs/maintenance.md gained the monitoring-catalog bump procedure
