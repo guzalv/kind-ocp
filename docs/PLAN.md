@@ -7594,3 +7594,27 @@ the rewritten integration test, the check-pins entry and checker, the
 CRD-table move, README/maintenance/this record, and the §7 checkbox —
 no example, profile, or consumer-action changes (increment 3 flips the
 example's pin).
+
+**The verify round's test-expectation fixes.** The increment's own
+work verified clean; the tagged suite was red exactly where the
+increment's report had flagged un-run risk — the full-profile tests
+still pinned the eight-layer count and the singular `scc-probe`
+default. All four regressions were test code; the layer and every
+product path needed nothing. The multicluster records no longer pin a
+count: both assertions compare the record's layers with the builtin
+registry's names resolved through the same profile path create uses,
+so a missing or extra layer is named, not miscounted — the
+deliberate-extension pin stays where it already was, builtin_test.go's
+registration-order test. The scc-admission test pins the two-name
+default (`scc-probe` plus `openshift-service-ca`) beside the other
+names it reads independently of the layer, and the drifted-scope
+failure expects the default list the layer actually names. Live
+(Docker Desktop 28.1.1, aarch64 host, 2026-12-04):
+TestCreateDefaultCountFullProfileAndVerify PASS 197.4 s — two
+full-profile clusters, nine layers each — and
+TestCreateWithSCCAdmissionLayer PASS 60.6 s;
+TestCreateCountThreeConcurrent was not re-run, its layers assertion
+being the same helper as the confirmed one, per the verify round's
+instruction. Hermetic suite green (`make test`), `go vet` clean plain
+and with the integration tag, golangci-lint 0 issues.
+

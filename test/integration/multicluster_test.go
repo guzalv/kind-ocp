@@ -20,9 +20,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/builtin"
 	"github.com/guzalv/kind-ocp/internal/kube"
 	kindprov "github.com/guzalv/kind-ocp/internal/provider/kind"
 	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/guzalv/kind-ocp/layers"
 )
 
 // testLogger is the integration suite's logger: kind's progress and
@@ -52,6 +54,20 @@ func defaultProfileClient(t *testing.T, prefix string, count int) (*kindocp.Clie
 		t.Fatal(err)
 	}
 	return client, cfg
+}
+
+// profileLayers resolves the layers the resolved configuration's
+// profile must apply — for the default full profile, the builtin
+// registry's names in registration order — so the record assertions
+// below name a missing or extra layer instead of a count that rots
+// with every layer added.
+func profileLayers(t *testing.T, cfg *config.Config) []string {
+	t.Helper()
+	names, err := layers.LayerNamesForProfile(builtin.NewRegistry(), cfg.Profile, cfg.Profiles)
+	if err != nil {
+		t.Fatalf("resolving profile %s: %v", cfg.Profile, err)
+	}
+	return names
 }
 
 // podLevelNodePortImage is the one tool the pod-level reachability
@@ -175,9 +191,10 @@ func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, 
 }
 
 // TestCreateDefaultCountFullProfileAndVerify is the canonical run:
-// the default count with the default profile (full, all eight layers)
-// on a real Docker daemon — what the bare `kind-ocp create` builds.
-// Every record is complete with all eight layers and fronts exactly
+// the default count with the default profile (full, every registered
+// layer) on a real Docker daemon — what the bare `kind-ocp create`
+// builds. Every record is complete with the full profile's layers and
+// fronts exactly
 // its own live instance, every check passes on the cluster, and the
 // cross-cluster NodePort check — the one check that needs a peer —
 // takes its designed SKIP: the default count leaves the prefix
@@ -189,6 +206,7 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	client, cfg := defaultProfileClient(t, prefix, config.DefaultCount)
+	wantLayers := profileLayers(t, cfg)
 
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
@@ -208,8 +226,8 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 		if rec.Name != want || rec.Status != kindocp.RecordStatusComplete {
 			t.Errorf("records[%d] = %+v, want complete %s", i, rec, want)
 		}
-		if len(rec.Layers) != 8 {
-			t.Errorf("records[%d] layers = %v, want all eight of the full profile", i, rec.Layers)
+		if !slices.Equal(rec.Layers, wantLayers) {
+			t.Errorf("records[%d] layers = %v, want the full profile's %v", i, rec.Layers, wantLayers)
 		}
 		if rec.InstanceID == "" || seen[rec.InstanceID] {
 			t.Errorf("records[%d] instance %q is empty or repeated; every cluster is its own instance", i, rec.InstanceID)
@@ -289,7 +307,8 @@ func TestCreateCountThreeConcurrent(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
-	client, _ := defaultProfileClient(t, prefix, 3)
+	client, cfg := defaultProfileClient(t, prefix, 3)
+	wantLayers := profileLayers(t, cfg)
 
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
@@ -307,8 +326,11 @@ func TestCreateCountThreeConcurrent(t *testing.T) {
 	seen := map[string]bool{}
 	for i, rec := range records {
 		want := fmt.Sprintf("%s-%d", prefix, i+1)
-		if rec.Name != want || rec.Status != kindocp.RecordStatusComplete || len(rec.Layers) != 8 {
-			t.Errorf("records[%d] = %+v, want complete %s with all eight layers", i, rec, want)
+		if rec.Name != want || rec.Status != kindocp.RecordStatusComplete {
+			t.Errorf("records[%d] = %+v, want complete %s", i, rec, want)
+		}
+		if !slices.Equal(rec.Layers, wantLayers) {
+			t.Errorf("records[%d] layers = %v, want the full profile's %v", i, rec.Layers, wantLayers)
 		}
 		if rec.InstanceID == "" || seen[rec.InstanceID] {
 			t.Errorf("records[%d] instance %q is empty or repeated; three clusters must be three distinct instances", i, rec.InstanceID)

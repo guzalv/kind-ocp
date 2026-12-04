@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,6 +32,13 @@ const (
 	sccWatchedNamespace = "scc-probe"
 	sccNameLabel        = "kubernetes.io/metadata.name"
 )
+
+// sccDefaultWatchedNamespaces pins the layer's default watched list —
+// scc-probe for the neutral probe, plus openshift-service-ca, the
+// service-ca layer's operand namespace whose pods need the UID
+// injected at admission. The layer keeps its default unexported, so a
+// change there must be mirrored here.
+var sccDefaultWatchedNamespaces = []string{sccWatchedNamespace, "openshift-service-ca"}
 
 // TestCreateWithSCCAdmissionLayer exercises the scc-admission layer
 // end to end on a real Docker daemon: create with the scc-admission
@@ -118,8 +126,8 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 		t.Fatalf("namespaceSelector = %+v, want one match expression and no match labels", selector)
 	}
 	expr := selector.MatchExpressions[0]
-	if expr.Key != sccNameLabel || expr.Operator != "In" || !slices.Equal(expr.Values, []string{sccWatchedNamespace}) {
-		t.Errorf("match expression = %s %s %v, want the built-in name label matched with In against [%s]", expr.Key, expr.Operator, expr.Values, sccWatchedNamespace)
+	if expr.Key != sccNameLabel || expr.Operator != "In" || !slices.Equal(expr.Values, sccDefaultWatchedNamespaces) {
+		t.Errorf("match expression = %s %s %v, want the built-in name label matched with In against the default %v", expr.Key, expr.Operator, expr.Values, sccDefaultWatchedNamespaces)
 	}
 	secret, err := cs.CoreV1().Secrets(sccWebhookNamespace).Get(ctx, "scc-admission-tls", metav1.GetOptions{})
 	if err != nil {
@@ -317,9 +325,12 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 	if layerCheck == nil || layerCheck.Status != kindocp.StatusFail {
 		t.Fatalf("verify with the retired configuration = %+v, want a FAIL for layer:%s", corruptResults, sccadmission.Name)
 	}
+	// The layer renders the configured list with %v, so the pinned
+	// default renders as "[scc-probe openshift-service-ca]".
+	wantDefaultList := fmt.Sprintf("want exactly the configured watched namespaces %v", sccDefaultWatchedNamespaces)
 	for _, want := range []string{
 		"namespaceSelector selects [" + switchedNamespace + "]",
-		"want exactly the configured watched namespaces [" + sccWatchedNamespace + "]",
+		wantDefaultList,
 		"the admission probe did not run",
 	} {
 		if !strings.Contains(layerCheck.Detail, want) {
