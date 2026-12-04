@@ -333,9 +333,7 @@ func (l Layer) install(ctx context.Context, env layers.Env, client *kube.Client,
 	if err := waitForScrapeProof(ctx, client.Clientset, b.wait); err != nil {
 		return err
 	}
-	probeCtx, probeCancel := context.WithTimeout(ctx, b.wait)
-	defer probeCancel()
-	if err := runBoundaryProbeConverging(probeCtx, client.Clientset, exporterImage, b.wait); err != nil {
+	if err := runBoundaryProbeConverging(ctx, client.Clientset, exporterImage, b.wait); err != nil {
 		return fmt.Errorf("the Prometheus ingress boundary did not hold: %w", err)
 	}
 	env.Log.Info("the monitoring proof passed: the exporter is scraped, the rule group is loaded and evaluated, and the web listener is closed to workloads")
@@ -491,9 +489,7 @@ func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	// certifies nothing. An open-boundary verdict is re-probed within
 	// the convergence budget: a policy re-applied moments before is
 	// not yet enforced on the node.
-	boundaryCtx, boundaryCancel := context.WithTimeout(ctx, boundaryConvergenceBudget)
-	defer boundaryCancel()
-	if err := runBoundaryProbeConverging(boundaryCtx, client.Clientset, imageRef(), boundaryConvergenceBudget); err != nil {
+	if err := runBoundaryProbeConverging(ctx, client.Clientset, imageRef(), boundaryConvergenceBudget); err != nil {
 		return fmt.Errorf("the Prometheus ingress boundary did not hold: %w", err)
 	}
 	return nil

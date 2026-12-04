@@ -134,30 +134,41 @@ var probeOnce = runBoundaryProbe
 var boundaryReprobePause = 10 * time.Second
 
 // runBoundaryProbeConverging runs the boundary probe, re-probing an
-// open-boundary verdict until the caller's context ends: a
-// NetworkPolicy the API accepted is not enforced on the node until
-// the policy controller converges, so the one verdict that can
-// change on its own — the control dial connected, so the instrument
-// works — is re-probed before it fails, the convergence tolerance
-// every other Verify read already has. Every other refusal fails
-// immediately.
+// open-boundary verdict within the budget: a NetworkPolicy the API
+// accepted is not enforced on the node until the policy controller
+// converges, so the one verdict that can change on its own — the
+// control dial connected, so the instrument works — is re-probed
+// before it fails, the convergence tolerance every other Verify read
+// already has. Every other refusal fails immediately. The loop's
+// context carries the budget plus the probe cleanup timeout — the
+// same slack one probe already runs with — so a probe's wait expires
+// strictly inside the loop's bound and a never-converging pod fails
+// naming the wait's own refusal, never a context error racing the
+// deadline; a re-probe's budget shrinks to what still fits, the
+// re-probe pause reserved beside it.
 func runBoundaryProbeConverging(ctx context.Context, cs kubernetes.Interface, image string, budget time.Duration) error {
-	var lastErr error
-	for {
-		retryable, err := probeOnce(ctx, cs, image, budget)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if !retryable {
-			return err
-		}
+	loopCtx, cancel := context.WithTimeout(ctx, budget+boundaryProbeCleanupTimeout)
+	defer cancel()
+
+	retryable, err := probeOnce(loopCtx, cs, image, budget)
+	for err != nil && retryable {
 		select {
-		case <-ctx.Done():
-			return lastErr
+		case <-loopCtx.Done():
+			return err
 		case <-time.After(boundaryReprobePause):
 		}
+		probeBudget := budget
+		if deadline, ok := loopCtx.Deadline(); ok {
+			if remaining := time.Until(deadline) - boundaryReprobePause; remaining < probeBudget {
+				probeBudget = remaining
+			}
+		}
+		if probeBudget <= 0 {
+			return err
+		}
+		retryable, err = probeOnce(loopCtx, cs, image, probeBudget)
 	}
+	return err
 }
 
 // createdProbePod is the probe's own pod — the only object its
