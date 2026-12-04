@@ -80,10 +80,12 @@ reachability (every Sensor is a workload pod on one cluster that reached
 a NodePort service on another and stayed connected), and every Sensor
 cluster registered and reporting `HEALTHY` in Central.
 
-Not proven: anything needing real OpenShift, or a Central-driven
-scan-to-results round trip — see the root README's
-[what is proven](../../README.md#what-is-proven) (and
-[why the Sensors do not run in OpenShift mode](#why-the-sensors-do-not-run-in-openshift-mode)).
+Not proven: the ServiceMonitors' authenticated TLS scrape — the
+platform's cluster-monitoring client certificates, which this substrate
+does not mint (see
+[OpenShift mode and what it does not prove](#openshift-mode-and-what-it-does-not-prove))
+— or a Central-driven scan-to-results round trip — see the root README's
+[what is proven](../../README.md#what-is-proven).
 
 ## Pointing the example at your own images
 
@@ -170,17 +172,32 @@ itself — by default:
 rm -rf ~/.local/state/kind-ocp-stackrox-example/<prefix>
 ```
 
-## Why the Sensors do not run in OpenShift mode
+## OpenShift mode and what it does not prove
 
-The clusters look like OpenShift to workloads that read the API (that is
-the layers' purpose), and the chart would auto-detect that. The example
-pins `env.openshift: false` for the StackRox charts themselves: StackRox's
-OpenShift deployment mode builds shapes these clusters do not serve (SCC
-binding for its own pods, Routes). The OpenShift-ness is for the monitored
-workloads — the Compliance Operator's ProfileBundles and
-api-resource-collector — not for StackRox's own deployment plumbing. The
-Compliance Operator fitness proof (`internal/verify/compliance`) covers
-that half.
+The charts run in OpenShift mode (`env.openshift: true` for both). The
+clusters serve the platform APIs that mode consumes — the SCC set, the
+Route API, the `monitoring.coreos.com/v1` CRDs — and the full profile's
+service-ca layer mints the service-serving certificates the mode's pods
+mount: the charts annotate their Services
+(`service.beta.openshift.io/serving-cert-secret-name`), and the layer's
+operator turns each annotation into the `*-ocp-tls`/`monitoring-tls`
+secret the central and sensor pods mount. Without that layer the pods
+never start — the missing signer was the sole mode-specific blocker
+before it landed.
+
+What the mode's monitoring half does **not** get: the authenticated
+TLS scrape. The charts' ServiceMonitors (created in
+`openshift-monitoring`) assume real cluster-monitoring — a scraping
+Prometheus carrying the platform's client certificates
+(`metrics-client-certs`) and its CA-bundle mount. This substrate mints
+no such client certificates, and its monitoring layer's Prometheus
+instance refuses file-referencing TLS configurations at selection, so
+the monitors are created but never scraped. Central's
+client-certificate authentication on its metrics endpoint is therefore
+unproven here — reported as unsupported, not weakened to a pass. The
+serving half the service-ca layer owns (the minted certificates, the
+CA-bundle injection the scrape's `caFile` assumes) is what that layer's
+check proves live on every full-profile cluster.
 
 ## Known limitations
 

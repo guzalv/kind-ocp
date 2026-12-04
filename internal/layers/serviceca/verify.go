@@ -149,7 +149,7 @@ func checkDeployment(ctx context.Context, client *kube.Client, namespace, name, 
 		return fmt.Sprintf("the %s Deployment's rollout is not complete: %s", ref, why)
 	}
 	if d.Status.AvailableReplicas <= 0 {
-		return fmt.Sprintf("the %s Deployment has no available replicas — a Deployment scaled to zero reports both a completed rollout and Available (zero satisfies zero desired), valid Kubernetes but not a running service-ca; refused, not probed", ref)
+		return fmt.Sprintf("the %s Deployment has no available replicas", ref)
 	}
 	for i := range d.Spec.Template.Spec.Containers {
 		c := &d.Spec.Template.Spec.Containers[i]

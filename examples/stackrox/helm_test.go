@@ -64,8 +64,11 @@ func TestWriteCentralValues(t *testing.T) {
 	if values["scannerV4"].(map[string]any)["disable"] != true {
 		t.Error("scannerV4 is not disabled")
 	}
-	if values["env"].(map[string]any)["openshift"] != false {
-		t.Error("env.openshift is not pinned to false")
+	if values["env"].(map[string]any)["openshift"] != true {
+		t.Error("env.openshift is not pinned to true")
+	}
+	if values["monitoring"].(map[string]any)["openshift"].(map[string]any)["enabled"] != true {
+		t.Error("monitoring.openshift.enabled is not true: the service-ca layer mints the secrets the mode's pods mount")
 	}
 	requests := central["resources"].(map[string]any)["requests"].(map[string]any)
 	if requests["cpu"] != "500m" || requests["memory"] != "1Gi" {
@@ -102,6 +105,12 @@ func TestWriteSensorValues(t *testing.T) {
 	}
 	if values["centralEndpoint"] != "https://172.18.0.2:31443" {
 		t.Errorf("centralEndpoint = %v", values["centralEndpoint"])
+	}
+	if values["env"].(map[string]any)["openshift"] != true {
+		t.Error("env.openshift is not pinned to true")
+	}
+	if values["monitoring"].(map[string]any)["openshift"].(map[string]any)["enabled"] != true {
+		t.Error("monitoring.openshift.enabled is not true: the service-ca layer mints the secrets the mode's pods mount")
 	}
 	if values["collector"].(map[string]any)["collectionMethod"] != "NO_COLLECTION" {
 		t.Error("the collector is not disabled (collectionMethod NO_COLLECTION)")

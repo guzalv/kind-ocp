@@ -1615,7 +1615,9 @@ Decisions beyond the sources:
   the Route CRD round, the route-shim section with its review and
   security rounds, the monitoring section with its Verify-hardening
   round, and the increment-5 record at the end). The `env.openshift:
-  false` pin stays by the recorded follow-up decision.
+  false` pin stayed by the recorded follow-up decision at the time;
+  that follow-up has since landed — §14's increment-3 record flipped
+  it.
 
   Increment checklist (one gated increment per pass; this roadmap item
   is checked off only when every increment below has landed). Design
@@ -1860,7 +1862,7 @@ Decisions beyond the sources:
   checkouts, user-directed); its actual dependency, release
   binaries, had landed.
 
-- [ ] **Service-serving-cert layer (reuse the real service-ca-operator).** Unblocked
+- [x] **Service-serving-cert layer (reuse the real service-ca-operator).** Unblocked
   by the deployment-mode work above. The StackRox example's
   `env.openshift: false` pin (examples/stackrox/helm.go) stays until
   the platform mints service-serving certificates: with
@@ -1885,6 +1887,11 @@ Decisions beyond the sources:
   commit, digest-pinned image), not the monitoring layer's OLM
   path. A minimal signer of our own is the documented fallback
   only if the real operator refuses to run CVO-less.
+
+  Delivered — all three increments below landed through their gates;
+  the design record is §14, whose increment-3 record covers the pin
+  flip (the example now runs both charts in OpenShift mode) and the
+  end-to-end rerun.
 
   Increment checklist (one gated increment per pass; this roadmap item
   is checked off only when every increment below has landed). Design
@@ -1929,7 +1936,7 @@ Decisions beyond the sources:
     scc-admission default extended to the operand namespace, the
     CRD-table move, the check-pins wiring, and the fidelity limits
     re-recorded with their reasons.
-  - [ ] 3. **Flip the example's pin.** With the layer proven,
+  - [x] 3. **Flip the example's pin.** With the layer proven,
     change `env.openshift: false` to true in
     examples/stackrox/helm.go, keeping or dropping
     `monitoring.openshift.enabled` per what the layer actually
@@ -1940,6 +1947,15 @@ Decisions beyond the sources:
     2026-12-04; central rollout complete is the bar). The example's shrunken resource requests
     stand — chart defaults (~20.5 Gi of requests) not fitting a
     7.65 GiB daemon is a chart property, not a substrate gap.
+    Landed as §14's increment-3 record: the flip (both charts,
+    `monitoring.openshift.enabled` kept true — the layer proves
+    exactly the annotation contract the mode's pods consume), the
+    end-to-end rerun with central rolled out and the sensor
+    cluster HEALTHY, and the ServiceMonitor TLS scrape recorded
+    as unsupported (the platform client certs are absent and the
+    substrate's Prometheus refuses the file-referencing monitors
+    at selection — the operator's own skip line, not a weakened
+    check).
 
 ## 10. Strimzi operator starter — design record
 
@@ -7927,3 +7943,137 @@ positive. Hermetic suite green (`make test`, 40 packages), vet clean
 plain and with the integration tag, golangci-lint 0 issues, `-race`
 clean on serviceca and check-pins, `make check-pins` exit 0 with the
 service-ca entry current.
+
+### Increment 3: the example's pin flipped, and the end-to-end run
+
+**The flip.** Both values writers in examples/stackrox/helm.go now
+pin `env.openshift: true`, and `monitoring.openshift.enabled` stayed
+true — the decision the increment left to "what the layer actually
+proved". The mode's pod-blocking half is exactly the layer's
+contract: with the flag on, the charts annotate their Services
+(`central`/`central-ocp`/`sensor`/`sensor-proxy`/
+`admission-control`, each
+`service.beta.openshift.io/serving-cert-secret-name`) and mount the
+named secrets, which nothing but a service-ca mints — the 2026-12-03
+experiment's sole mode-specific blocker. The scrape half the flag
+also turns on is recorded as unsupported, below, not claimed. The
+pinned chart (500.0.0) carries the same machinery the live run
+exercised (verified against the extracted chart's templates:
+`01-central-15-ocp-service.yaml`, the `monitoring-tls`/`ocp-tls`
+volume mounts, the `99-*-openshift-monitoring.yaml` ServiceMonitors
+with `metrics-client-certs` TLS configs), so the flip applies to what
+the example actually deploys. helm_test.go pins both flags true for
+both charts (the old assertion pinned the false); both READMEs'
+OpenShift-mode sections state the new mode and its limits.
+
+**The end-to-end rerun, by the 2026-12-03 experiment's method** (a
+temp copy of the user's `~/scripts/install-stackrox.sh` +
+`stackrox-common.sh`, `--set env.openshift=true` and
+`--set monitoring.openshift.enabled=true` on both charts,
+`--latest`): on a fresh default full-profile cluster (`svcert3-1`,
+all nine layers, every check PASS including `layer:service-ca`),
+the chart detected OpenShift mode ("OpenShift Cluster: 4"), and:
+
+- **Central rollout complete — the increment's bar.** `deployment
+  "central" successfully rolled out` (the script's own rollout
+  gate), central 1/1 Running on the multi-arch `--latest` CI images
+  (main 5.1.x-783-g911218bbea, central-db 5.1.x-784), central-db
+  2/2, config-controller 1/1. The script then ran to completion
+  (exit 0, "Deployment complete."): the CRS revoked and regenerated
+  through Central's live API over the port-forward, the sensor
+  release installed, and the sensor cluster `remote` reports
+  HEALTHY in Central (`/v1/clusters`, sensorHealthStatus HEALTHY) —
+  the same end state the example's own run proves, in OpenShift
+  mode. Central readiness and the sensor's health are workload
+  facts; the TLS-scrape verdict is the separate fact below.
+- **The service-ca layer minted every annotated secret the mode's
+  pods mount.** All five Secrets exist as `kubernetes.io/tls`,
+  created at the install minute, each `openssl verify`-clean against
+  the published `openshift-service-ca/signing-cabundle` CA, each
+  with exactly the operand's SAN shape (`<service>.stackrox.svc`
+  and `.svc.cluster.local`), valid to 2028-12-03 (the 26-month
+  service-ca lifetime): `central-monitoring-tls`,
+  `central-ocp-tls` (the SNI Service the mode adds),
+  `sensor-monitoring-tls`, `sensor-proxy-tls`,
+  `admission-control-monitoring-tls`. This is the increment's
+  causal claim made concrete: without the layer these secrets do
+  not exist and the mode's pods never leave ContainerCreating.
+- **The ServiceMonitor TLS scrape verdict: unsupported on this
+  substrate, reported as such — nothing weakened.** The charts'
+  ServiceMonitors and PrometheusRules landed in openshift-monitoring
+  (`central-monitor-stackrox`, `sensor-monitor-stackrox`,
+  `admission-control-monitor-stackrox`; `central-telemeter-*`,
+  `sensor-telemeter-*`). Two independent facts close the scrape:
+  the platform client certificates the monitors' `certFile`/
+  `keyFile` assume do not exist (`secrets "metrics-client-certs"
+  not found` in openshift-monitoring — nothing on this substrate
+  mints them), and the monitoring layer's Prometheus instance
+  refuses file-referencing TLS configurations at selection, so the
+  monitors are created but never scraped — the pinned prometheus
+  operator's own log line, verbatim: `skipping servicemonitor … "it
+  accesses file system via tls config which Prometheus
+  specification prohibits"` for all three chart monitors. Central's
+  client-certificate authentication on its metrics endpoint (the
+  `SeedMetricsAuthProvider` path that trusts the
+  extension-apiserver-authentication client CA) is therefore
+  unproven here, exactly as the review and security rounds directed:
+  Central rollout and the authenticated scrape are recorded as two
+  separate facts, and the scrape is not forced to a pass. The
+  serving half the service-ca layer owns — the minted certificates,
+  and the CA-bundle injection the `caFile` assumes — is what that
+  layer's check proves live on every full-profile cluster.
+
+**The script-side deviations the rerun needed, each a chart or
+script property, not a substrate gap** (the same framing the
+increment gave the stale image tag and the ~20.5 Gi requests —
+the rerun applied the example's shrunk requests so the install
+fits the 7.65 Gi daemon):
+
+1. central-db's tag: `fetch_latest_tag`'s `limit=5` window over
+   quay.io/stackrox-io/central-db currently holds only 4.11.x/5.0.x
+   release-branch and arch-specific tags, so `DBS_TAG` resolved
+   empty and central-db's image was `quay.io/stackrox-io/central-db:`
+   (InvalidImageName). The temp copy widens that one fetch to
+   `limit=100`; the first run's failure (central waiting on a DB
+   that could never pull) is the script's, not the substrate's.
+2. Expired certificates: the user's `generated-values.yaml` carries
+   seven service certificates generated 2025-06-26 with one-year
+   lifetimes — all expired 2026-06-26 (central's DB connection
+   failed TLS verification against the DB's expired cert; the CA,
+   valid to 2030, is fine). The temp values copy drops the seven
+   blocks so the fresh install regenerates them, and the central
+   release's re-runs set `central.{,db.}serviceTLS.generate=true`
+   (the chart expects install-generated certs re-supplied on
+   upgrade — that file is what it is for).
+3. Env duplication on the current chart: the script's
+   `customize.collector.envVars.ROX_METRICS_PORT` and
+   `customize.sensor.envVars`/`customize.envVars.ROX_VIRTUAL_MACHINES`
+   sets duplicate env entries the chart now hard-codes (the
+   compliance container's `ROX_METRICS_PORT`, the sensor
+   container's `ROX_VIRTUAL_MACHINES`), and helm's server-side
+   apply refuses the release. The temp copy drops the colliding
+   sets and uses the chart's own `virtualMachines.enabled` knob.
+
+**The P3s from the passed gates, taken in the same pass** (both
+non-blocking): verify.go's scale-to-zero diagnostic is shortened to
+name the Deployment and its zero available replicas (the
+Kubernetes explanation stays in the comment above it, and the
+regression test's substring assertion still bites), and the README
+layer-table row now says operators must reserve both service-ca
+namespaces for admins and managed components because the manifests
+grant the operator cluster-admin and enforce no admin-only
+boundary.
+
+Verified: the hermetic suite green (`make test`, 40 packages), `go
+vet` clean plain and with the integration tag, golangci-lint 0
+issues repo-wide, `-race` clean on the changed packages (stackrox
+example, serviceca), and the example's values tests assert both
+pins true for both charts. Live (Docker Desktop 28.1.1, aarch64,
+daemon idle 0/0 before the run): the create ~2.5 min, all nine
+layers, `verify` all checks PASS before and after the StackRox
+install (the substrate's own checks green with the OpenShift-mode
+workload on top), the script's full run as recorded above, the
+cluster deleted in cleanup. Scope held: the example's two values
+writers and their tests, the two READMEs' mode sections, the two
+P3 wordings, this record, and the §7 checkboxes — no layer,
+profile, pin, or workflow changes.
