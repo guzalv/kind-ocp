@@ -16,9 +16,15 @@ const (
 	// database. The pinned graph carries a known advisory
 	// (GO-2026-6865, klauspost/compress) with no reachable path in
 	// this use — it must be reassessed at the next bump of this pin
-	// or the bundle.
+	// or the bundle. Reassessed at v0.22.1, 2026-12-04: the release
+	// still pins compress v1.19.2 (fix is v1.20.2), and the
+	// no-reachable-path claim holds — the advisory's fse/huff0
+	// symbols are zstd codecs, every layer the regeneration reads is
+	// gzip (checked in every pinned image's manifest on both
+	// platforms), and govulncheck's trace into the symbols enters
+	// through the `crane blob` subcommand the tools never run.
 	CraneModule  = "github.com/google/go-containerregistry/cmd/crane"
-	CraneVersion = "v0.21.5"
+	CraneVersion = "v0.22.1"
 
 	// BundleImage is the digest-pinned bundle image the committed
 	// catalog manifests are extracted from. The extraction requires
@@ -48,15 +54,15 @@ func (p ImagePin) DigestRef() string {
 var ImagePins = []ImagePin{
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-dev:master",
-		Digest:   "sha256:db7d55544de2621d0c5c423763b8cba1d41538e00307b9cf66358c0258d9939c",
+		Digest:   "sha256:28fe3dde52e0bb827a68ea64630200fa54dc6d4113df776d1703c84465be6d1d",
 	},
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-openscap-dev:master",
-		Digest:   "sha256:f031084ff31a17f33c8e58a0566665d1c1325ed8928c26d679a0985165b32036",
+		Digest:   "sha256:3392d8001a4c100b888cb381bbc92442f5e0e44f1939273e92e9ba0d6f7db1e3",
 	},
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev:master",
-		Digest:   "sha256:d798f32ebb3e726e2f0231364e583d5d10485ac7d7396d5bdb34206c89a1f6e2",
+		Digest:   "sha256:0f284805ded014b7ad84b2774dce9ac823983787b95f22a159d8308aa2c33f52",
 	},
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-must-gather-dev:master",
