@@ -1876,7 +1876,8 @@ Decisions beyond the sources:
   the sole mode-specific blocker). Design stance, settled with the
   user 2026-12-03: reuse the real operand, not a reimplementation.
   The origin service-ca-operator image is public on quay.io,
-  multi-arch, digest-pinnable, and its serving-cert signer plus
+  digest-pinnable (single-arch — linux/amd64; §14 covers what that
+  means on an arm64 host), and its serving-cert signer plus
   ConfigMap CA-bundle injector are exactly the two mechanisms the
   charts consume. It is a CVO-managed core component with no OLM
   bundle, so the reuse path is the platform-objects layer's pattern
@@ -1889,7 +1890,7 @@ Decisions beyond the sources:
   is checked off only when every increment below has landed). Design
   record: §14.
 
-  - [ ] 1. **The real operator runs CVO-less.** Render the
+  - [x] 1. **The real operator runs CVO-less.** Render the
     service-ca-operator's Deployment/RBAC from the pinned upstream
     commit, deploy with the digest-pinned
     `quay.io/openshift/origin-service-ca-operator` image, pre-create
@@ -7045,4 +7046,292 @@ Per-increment sections land below as the increments land.
   docs/maintenance.md, §5.1, §5.2, the §7 checkboxes, and this
   record — no workflow config, no `.github/`, no example code
   changes, no new layers.
+
+## 14. Service-serving-cert layer — design record
+
+The §7 roadmap item as built. The problem it solves: a consumer
+that *deploys* in OpenShift mode needs platform service-serving
+certificates — the StackRox charts' `env.openshift: true` mounts
+`*-ocp-tls`/`monitoring-tls` secrets that only the platform's
+service-ca creates from
+`service.beta.openshift.io/serving-cert-secret-name` Service
+annotations, and their ServiceMonitors assume the
+`serving-certs-ca-bundle` ConfigMap CA-bundle injection (proven
+live, 2026-12-03: the missing signer was the sole mode-specific
+blocker). The stance, settled with the user 2026-12-03: reuse the
+real operand, not a reimplementation. A minimal signer of our own
+is the documented fallback only if the real operator refuses to run
+CVO-less; §14's increment-1 record is where that verdict lands.
+
+Standing decisions, made up front:
+
+- **The pins and their limit** — the operator is
+  `github.com/openshift/service-ca-operator` (renamed from
+  cluster-service-ca-operator) at a full 40-hex commit on the
+  release-4.22 branch, and the image is
+  `quay.io/openshift/origin-service-ca-operator@sha256:…` (the 4.22
+  tag's linux/amd64 platform-manifest digest, re-probed at pin time;
+  see the architecture bullet for why the platform manifest and not
+  the list). The two pins are NOT cryptographically bound to each
+  other: origin CI tags are not commit-mapped, so the pairing is the
+  4.22-era convention (release-branch commit + same-era tag digest),
+  recorded here as the provenance limit it is. The upstream operator
+  manifests float TWO image references — the Deployment's
+  `spec…image` and the `CONTROLLER_IMAGE` env the operand Deployment
+  inherits (the operand is the same image, `service-ca-operator
+  controller`) — and the render digest-pins both (§3.2
+  never-trust-a-tag).
+- **The image's architecture, corrected from the roadmap** — the
+  roadmap called the image multi-arch; it is not. Every
+  quay.io/openshift/origin-service-ca-operator tag probed
+  (4.19–4.22, 4.22.0, 5.0–5.2, latest, 2026-12-03/04) is a Docker
+  manifest list carrying linux/amd64 only. That fact cuts deeper
+  than run speed: containerd refuses to PULL a manifest-list digest
+  whose platforms do not include the node's — "no match for platform
+  in manifest: not found", observed live on the arm64 kind node
+  (2026-12-04), 15 minutes of ImagePullBackOff — so the render pins
+  the linux/amd64 PLATFORM MANIFEST digest inside the 4.22 tag's
+  list (the list digest stays recorded beside it for provenance). A
+  single-manifest digest pulls on any node: native on amd64 (CI),
+  under binfmt emulation on arm64 (Docker Desktop ships the qemu
+  interpreters; the proof showed both pods Ready on Apple Silicon,
+  below).
+- **The render set** — the operator's own `manifests/` files the
+  probe applies, verbatim from the pinned commit except the two
+  digest-pinned image refs: the two namespaces (operator and
+  operand), each namespace's NetworkPolicy pair, the cluster-admin
+  ClusterRoleBinding, the operator ServiceAccount, the metrics
+  Service, the operator-config ConfigMap, the operator Deployment,
+  the ServiceCA `cluster` CR, and the ClusterOperator `service-ca`.
+  Excluded, with reasons: `image-references` (the ImageStream is
+  OpenShift's image-resolution machinery, replaced by our digest
+  pinning), `05_deploy-ibm-cloud-managed.yaml` (a different
+  platform's Deployment variant), and the three `0000_90_*`
+  monitoring manifests (cluster-monitoring scraping plumbing —
+  PrometheusRole/RoleBinding in openshift-monitoring and a
+  ServiceMonitor — which serve metrics collection, not the signing
+  contract this item is about).
+- **The NetworkPolicies, included deliberately** — upstream ships a
+  default-deny-all plus an allow policy per namespace, and kindnet
+  enforces NetworkPolicy here (first-hand, §13's record). The allow
+  policies' egress rules include an unrestricted rule (`- {}`, the
+  "Kubernetes API server; no port restriction" entry), so the
+  operand's and operator's needs — apiserver egress, DNS on kind's
+  CoreDNS, no required ingress beyond metrics — survive enforcement.
+  Excluding them would drift from what a real cluster runs for no
+  gain; including them is what the probe proves live.
+- **The servicecas CRD, in-probe for increment 1** — the operator's
+  pre-required ServiceCA CR is `operator.openshift.io/v1` and needs
+  the `servicecas.operator.openshift.io` CRD, which the pinned
+  openshift/api module carries
+  (`operator/v1/zz_generated.crd-manifests/0000_50_service-ca_02_servicecas.crd.yaml`)
+  but the openshift-api-crds layer's 19-CRD table does not include.
+  The probe applies the CRD itself — committed bytes, digest-pinned
+  against the same openshift/api commit the repo already pins —
+  because increment 1 changes no layer. Increment 2 (the layer)
+  moves it into CRDSources per the Route-CRD precedent, updating
+  every "19 CRDs" reference.
+- **The CVO-less preconditions, read from the operator's source at
+  the pinned commit** — beyond its own manifests the operator
+  requires: the `servicecas` CRD (above); a ClusterVersion `version`
+  whose status carries a desired version, and a FeatureGate
+  `cluster` whose status carries a featureGates entry for that
+  version — the library-go FeatureGateAccess the operator's startup
+  blocks on exits empty-handed when either object is missing
+  ("timed out waiting for FeatureGate detection" after one minute,
+  a hard startup failure, not a degraded condition); and the
+  `openshift-config-managed` namespace, the destination the
+  operator's resource-sync controller publishes the CA bundle
+  ConfigMap into (`openshift-config-managed/service-ca`, copied
+  from `openshift-service-ca/signing-cabundle`). The probe
+  pre-creates all of these; the config-openshift layer's spec-only
+  ClusterVersion gets its status written through the status
+  subresource under the probe's own field manager. The ClusterOperator
+  `service-ca` is pre-created per the upstream manifest although the
+  operator's status controller would create it itself; the
+  `openshift-config` namespace the operator watches is created too
+  (its informers tolerate absence, but the namespace exists on any
+  real cluster).
+- **What the operator does NOT need CVO-less** — the operand is the
+  same image's `controller` subcommand and needs only standard kube
+  APIs (Services, Secrets, ConfigMaps, APIServices, CRDs, webhook
+  configurations) plus the two volumes the operator itself creates
+  (the `signing-key` Secret and the `signing-cabundle` ConfigMap in
+  openshift-service-ca). The operand's ClusterVersion/FeatureGate/
+  PKI informers exist only behind the ConfigurablePKI feature gate,
+  which stays off. Two upstream manifest shapes, though, do not
+  survive a CVO-less apply and the render rewrites them: the
+  ClusterOperator carries no `spec`, which the real clusteroperators
+  CRD requires (the CVO's own apply path supplies one on a real
+  cluster; the render splices the same empty spec the
+  platform-objects layer's ClusterOperator carries), and the
+  ClusterVersion status write must satisfy the real CRD's required
+  fields (desired, availableUpdates, observedGeneration,
+  versionHash) once a status is written at all — discovered live,
+  the first proof run failed on both. The operand Deployment the
+  operator self-applies sets `runAsNonRoot` without a UID and the
+  image has no USER directive, so on a real cluster the platform's
+  SCC admission (the `openshift.io/required-scc: restricted-v2`
+  annotation's target) must inject one — without it the kubelet
+  refuses the container ("runAsNonRoot and image will run as root",
+  observed live). The proof's consumer points the scc-admission
+  layer's watchedNamespaces at the operand namespace when it creates
+  the cluster, the same arrangement the Compliance Operator proof
+  uses for its scanner pods; the operator Deployment itself carries
+  an explicit runAsUser and needs nothing. The Deployment's
+  `priorityClassName: system-cluster-critical` is a kube-apiserver
+  built-in kind serves; the node selectors match the node-labels
+  layer's `node-role.kubernetes.io/master: ""` label, and the
+  Infrastructure status the config-openshift layer writes
+  (controlPlaneTopology HighlyAvailable) keeps the operand on the
+  master role label rather than clearing its selector.
+- **The annotation contract the proof asserts** — a Service
+  annotated `service.beta.openshift.io/serving-cert-secret-name`
+  yields the named Secret with `tls.crt`/`tls.key` whose SANs are
+  exactly `<service>.<namespace>.svc` and
+  `<service>.<namespace>.svc.cluster.local` (the operand's
+  `certSubjectsForService`, dnsSuffix `cluster.local`), and whose
+  certificate cryptographically chains to the CA published in the
+  `openshift-service-ca/signing-cabundle` ConfigMap's `ca-bundle.crt`
+  key — verified as a chain, not as mere existence. A ConfigMap
+  annotated `service.beta.openshift.io/inject-cabundle: "true"`
+  gets the `service-ca.crt` key injected with the same bundle.
+- **CA rotation stays untested** — the probe proves the initial
+  signing path only. Rotation (the 13-month automated rotation, the
+  intermediate CA bridge) is a fidelity gap recorded here, not
+  something the probe claims.
+
+### The CVO-less probe (increment 1)
+
+The verdict the increment exists to produce: **the real
+service-ca-operator runs CVO-less and serves the annotation
+contract.** No fallback signer is needed. The probe lives in
+`internal/verify/serviceca` — a deployment proof in the compliance
+proof's shape (own field manager, unreachable from the create path,
+enforced by an import-boundary test; one consumer, the tagged
+integration test `TestServiceCACVOLessProof`), but re-runnable where
+the compliance proof is one-shot: every apply is an idempotent
+server-side apply, the CRD is created only when absent, and the
+contract half deletes its throwaway namespace first so no wait can be
+satisfied by an earlier run's state. The committed content: the 13
+upstream source manifests verbatim (per-file SHA-256 pinned in
+`SourceDigests`), the deterministic render's output committed beside
+them (a test proves rendering the sources reproduces it
+byte-identically), and the servicecas CRD from the same openshift/api
+commit the repo already pins (digest-pinned).
+
+The pins, as landed:
+
+- repo `github.com/openshift/service-ca-operator`, commit
+  `1c5d0ed7b268f2b091446dc0b7312f281354dd60` (release-4.22, probed
+  2026-12-04);
+- image
+  `quay.io/openshift/origin-service-ca-operator@sha256:55908dffa0fd4194486f5c2415830e67e1d120cb265d0ebc8f971135e161c487`
+  (the 4.22 tag's linux/amd64 platform manifest; the tag's manifest
+  list is
+  `sha256:01de9dfd326156e3a311012ee12ceb4f62ffc8986bb6e36362e727528784e8d6`,
+  re-probed 2026-12-04 and carrying linux/amd64 only);
+- payload version `4.22.0` — the version string the proof's
+  ClusterVersion status and FeatureGate status entry share.
+
+The render set (upstream filename order, the CVO's own): the operand
+namespace and its two NetworkPolicies, the operator namespace and its
+two, the cluster-admin ClusterRoleBinding, the metrics Service, the
+operator-config ConfigMap, the ServiceCA CR, the operator
+ServiceAccount, the operator Deployment, the ClusterOperator.
+Excluded: `image-references` (replaced by digest pinning),
+`05_deploy-ibm-cloud-managed.yaml` (another platform's variant), and
+the three `0000_90_*` cluster-monitoring manifests (metrics-scraping
+plumbing, not the signing contract). The render's two rewrites, both
+refused rather than silently adapted when their anchors move: the
+Deployment's exactly-two floating image refs → the platform digest,
+and the ClusterOperator's spec-less status block → `spec: {}` (the
+real CRD requires a spec; first live run failed on it).
+
+The beyond-manifests requirements, each discovered by reading the
+pinned source first and then confirmed live (two of them as real
+first-run failures, the rest as passing behavior):
+
+1. the `servicecas.operator.openshift.io` CRD (applied in-probe from
+   the pinned openshift/api bytes — the choice for this increment;
+   the layer increment moves it into CRDSources per the Route-CRD
+   precedent and updates every "19 CRDs" reference);
+2. ClusterVersion `version` status and FeatureGate `cluster` with a
+   status entry for the same version — the library-go
+   FeatureGateAccess the operator's startup blocks on returns
+   empty-handed when either is missing, and the operator exits after
+   one minute with "timed out waiting for FeatureGate detection";
+   the FeatureGate entry registers ShortCertRotation and
+   ConfigurablePKI as disabled (their Default-featureSet state, and
+   the accessor's Enabled panics on unregistered names). The
+   ClusterVersion status write must carry the CRD's full required
+   set (desired, availableUpdates, observedGeneration, versionHash)
+   — the first live run failed on the required fields;
+3. the `openshift-config-managed` namespace (the resource-sync
+   destination the operator publishes the CA bundle copy into,
+   `openshift-config-managed/service-ca`) and `openshift-config`
+   (watched; the operator tolerates its absence, but any real
+   cluster has it);
+4. SCC-admission UID injection over the operand namespace: the
+   operand Deployment self-applied by the operator sets
+   runAsNonRoot with no UID and the image runs as root, so the
+   kubelet refuses the container without an injected UID — the
+   proof's consumer points the scc-admission layer's
+   watchedNamespaces at `openshift-service-ca` at cluster-create
+   time, the compliance proof's own arrangement for its scanner
+   pods.
+
+What the probe observed live (Docker Desktop 28.1.1, aarch64 host,
+kind node v1.36.4 arm64, 2026-12-04, full-profile cluster, all eight
+layers including the monitoring proof): the operator Deployment
+Ready ~8 s after apply — a 168 MB linux/amd64 image pulled and
+started under qemu emulation — the operand Deployment the
+operator self-applied from bindata Ready ~1 s later, ClusterOperator
+`service-ca` reporting `Available=True Degraded=False Upgradeable=True`
+(Progressing True at first read, False within a minute — the status
+controller's own settle), the CA published as
+`CN=openshift-service-serving-signer@1796388498` valid to
+2029-02-01 (the 26-month/790-day lifetime the pinned source
+computes) in `openshift-service-ca/signing-cabundle`, and both
+contract halves proven within one poll interval: the annotated
+Service's secret minted with tls.crt = leaf plus issuing CA (the
+issuer's chain-writing, read from source and mirrored in the
+contract tests), SANs exactly `proof.service-ca-proof.svc` and
+`proof.service-ca-proof.svc.cluster.local`, x509 verification against
+the published CA, the private key pairing with the leaf; the
+annotated ConfigMap's `service-ca.crt` injected as the same
+certificate set as the published bundle and verifying the minted
+leaf. The whole test — cluster create, eight layers, operator,
+operand, contract — 141.9 s. The integrated run log is the evidence
+(`go test -tags integration -run TestServiceCACVOLessProof`).
+
+The guards, proven to bite via working-tree mutations (three, each
+restored, tree verified clean after): weakening the render's
+exactly-two-refs check fails the changed-upstream-refs refusal test;
+forcing the contract's cert-set comparison true fails the
+foreign-chain refusal test; loosening the digest-ref pattern fails
+four tests (the pin-shape, the undigested-pin refusal, the
+tagged-asset refusal, and the byte-identity render). The hermetic
+suite passes fresh (`-count=1`), `go vet` is clean plain and with
+the integration tag, golangci-lint reports 0 issues repo-wide, and
+the new package passes under `-race`. (`go test -overlay` was tried
+first, the §13-style method, but this Go install silently ignores
+the flag — a broken-file overlay still builds — so the mutations ran
+against the working tree with verified restore.)
+
+Fidelity limits, recorded: CA rotation (the 13-month automated
+rotation, the intermediate-CA bridge, the stale-bundle client path
+the issuer's chain-writing exists for) is untested; the
+ClusterVersion/FeatureGate status the probe writes is synthetic
+(it mirrors the CVO's shape, not its content); the operator's
+metrics ServiceMonitor path is not applied; and the proof's cluster
+carries the scc-admission layer watching the operand namespace,
+which a default-created cluster does not — the layer increment must
+decide whether that watching becomes part of the layer's default or
+stays the consumer's setting.
+
+Scope held: the probe package, its committed manifests, the tagged
+integration test, this record, and the §7 checkbox — no layer,
+registry, profile, example, or tooling changes, no signer code.
+
 
