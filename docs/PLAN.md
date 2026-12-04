@@ -7086,14 +7086,18 @@ Standing decisions, made up front:
 - **The pins and their limit** — the operator is
   `github.com/openshift/service-ca-operator` (renamed from
   cluster-service-ca-operator) at a full 40-hex commit on the
-  release-4.22 branch, and the image is
-  `quay.io/openshift/origin-service-ca-operator@sha256:…` (the 4.22
+  release-5.2 branch, and the image is
+  `quay.io/openshift/origin-service-ca-operator@sha256:…` (the 5.2
   tag's linux/amd64 platform-manifest digest, re-probed at pin time;
   see the architecture bullet for why the platform manifest and not
   the list). The two pins are NOT cryptographically bound to each
-  other: origin CI tags are not commit-mapped, so the pairing is the
-  4.22-era convention (release-branch commit + same-era tag digest),
-  recorded here as the provenance limit it is. The upstream operator
+  other: origin CI tags are not commit-mapped. What binds them here
+  is the image's own build metadata — its vcs-ref labels name
+  `65de774e…`, the same commit the manifests are pinned at — a
+  pairing the pre-5.2 "same-era tag" convention could not make (the
+  4.22-era pins the record started with were paired by era alone;
+  the 2026-12-04 security round moved both pins to the image's own
+  commit, see its record below). The upstream operator
   manifests float TWO image references — the Deployment's
   `spec…image` and the `CONTROLLER_IMAGE` env the operand Deployment
   inherits (the operand is the same image, `service-ca-operator
@@ -7108,14 +7112,14 @@ Standing decisions, made up front:
   whose platforms do not include the node's — "no match for platform
   in manifest: not found", observed live on the arm64 kind node
   (2026-12-04), 15 minutes of ImagePullBackOff — so the render pins
-  the linux/amd64 PLATFORM MANIFEST digest inside the 4.22 tag's
+  the linux/amd64 PLATFORM MANIFEST digest inside the pinned tag's
   list (the list digest stays recorded beside it for provenance). A
   single-manifest digest pulls on any node: native on amd64 (CI),
   under binfmt emulation on arm64 (Docker Desktop ships the qemu
   interpreters; the proof showed both pods Ready on Apple Silicon,
   below).
 - **The render set** — the operator's own `manifests/` files the
-  probe applies, verbatim from the pinned commit except the two
+  layer applies, verbatim from the pinned commit except the two
   digest-pinned image refs: the two namespaces (operator and
   operand), each namespace's NetworkPolicy pair, the cluster-admin
   ClusterRoleBinding, the operator ServiceAccount, the metrics
@@ -7124,7 +7128,12 @@ Standing decisions, made up front:
   Excluded, with reasons: `image-references` (the ImageStream is
   OpenShift's image-resolution machinery, replaced by our digest
   pinning), `05_deploy-ibm-cloud-managed.yaml` (a different
-  platform's Deployment variant), and the three `0000_90_*`
+  platform's Deployment variant), `02_crd.yaml` (the servicecas CRD
+  the 5.2 line added to the operator's own manifest set — the
+  openshift-api-crds layer's CRDSources table owns that CRD, and one
+  object has one owner; at the 2026-12-04 repin the two copies were
+  verified byte-identical, so the split carries no schema drift
+  today), and the three `0000_90_*`
   monitoring manifests (cluster-monitoring scraping plumbing —
   PrometheusRole/RoleBinding in openshift-monitoring and a
   ServiceMonitor — which serve metrics collection, not the signing
@@ -7610,11 +7619,198 @@ default (`scc-probe` plus `openshift-service-ca`) beside the other
 names it reads independently of the layer, and the drifted-scope
 failure expects the default list the layer actually names. Live
 (Docker Desktop 28.1.1, aarch64 host, 2026-12-04):
-TestCreateDefaultCountFullProfileAndVerify PASS 197.4 s — two
-full-profile clusters, nine layers each — and
+TestCreateDefaultCountFullProfileAndVerify PASS 197.4 s — the
+default-count (one) full-profile cluster, nine layers — and
 TestCreateWithSCCAdmissionLayer PASS 60.6 s;
 TestCreateCountThreeConcurrent was not re-run, its layers assertion
 being the same helper as the confirmed one, per the verify round's
 instruction. Hermetic suite green (`make test`), `go vet` clean plain
 and with the integration tag, golangci-lint 0 issues.
 
+### The security round (increment 2, the repin onto the TLS-fixed
+### image)
+
+The security review blocked increment 2 on one P1: the deployed
+image digest (`sha256:55908dff…`, built 2026-06-29) contains Go
+1.25.9, an affected release of GO-2026-6090 / CVE-2026-56862 — a
+malicious TLS client keeps sending post-handshake KeyUpdate messages
+to force indefinite key-derivation work (server CPU exhaustion;
+fixed in go1.25.13 and go1.26.6) — and the operator's metrics
+listener is exactly such a server, reached by the reviewer without
+credentials: a pod in the default namespace negotiated TLS 1.3 with
+both service-ca pod IPs on 8443 and the operator metrics Service on
+443, the any-source TCP/8443 ingress rules in both upstream
+NetworkPolicies being the open door.
+
+**The remedy, per the security round's own preference order: a
+digest-pinned real service-ca image verified to contain the fix.**
+The search, live 2026-12-04: the 4.22.22 OCP payload's ART component
+(`ocp-v4.0-art-dev@sha256:54047c5b…`, commit `4ece8310…`) is not
+anonymously pullable — quay answers UNAUTHORIZED, re-verified this
+round with crane and skopeo — so it cannot be the pin of a hermetic
+build. The origin 4.22 tag was re-published 2026-12-04 with its
+digest unchanged (the same June 29 build; the same-tag digest check
+would have flagged a change, there was none), so the 4.22 line has
+no fixed public image. The 5.2 tag does: re-published 2026-12-03
+from commit `65de774e…` (the head of release-5.2, release-5.1, and
+main at probe time), built `2026-12-03T21:11:43Z` on the "OpenShift
+Base RHEL10" base (CentOS Stream 10, build-date 20261130, buildah
+1.39.7, origin CI build `ci-op-twj87yyg/service-ca-operator-amd64`),
+carrying `go1.26.10 (Red Hat 1.26.10-1.el9_8,
+X:strictfipsruntime)` — past the go1.26.6 fix. The repin moved BOTH
+pins to that commit: the manifests to `65de774e` (release-5.2) and
+the image to the 5.2 tag's linux/amd64 platform manifest
+(`sha256:9606cda7…`; the tag's list `sha256:1bcd58b3…` recorded for
+provenance, the check-pins fixture re-recorded from the registry and
+asserted to hash to it), `PayloadVersion` to `5.2.0`. The pairing
+the record carried as its provenance limit — "the 4.22-era
+convention", tag-era but not commit-mapped — tightened with it: the
+image's own build labels name vcs-ref `65de774e…`, the same commit
+the manifests are pinned at. Still not a cryptographic binding; the
+staleness check now tracks the release-5.2 branch.
+
+**The scan of the actual executable, recorded as the supply-chain
+P2 demands on every repin** (the standing procedure is now in
+docs/maintenance.md): the binary reports
+`mod github.com/openshift/service-ca-operator
+v0.0.0-20261126130223-65de774e51f5+dirty`, `go1.26.10`, x/net
+`v0.63.0`, k8s.io/apiserver `v0.37.2`. Binary-mode govulncheck:
+GO-2026-6090 clean; CVE-2026-33814 (the x/net http2 transport
+infinite loop on a zero SETTINGS_MAX_FRAME_SIZE, fixed in x/net
+v0.53.0) clean at v0.63.0 — the June image carried v0.47.0 without
+it, the security round's supply-chain note, an HTTP/2 *client* issue
+for which no untrusted peer on the stock configuration was
+established. Four findings remain, each recorded with its
+reachability reasoning rather than waived: GO-2026-6859
+(CVE-2026-97054, an HTTP/1 server crash racing MaxBytesReader's
+"Connection: close" against a handler header write) needs a handler
+that limits request bodies with MaxBytesReader/MaxBytesHandler and
+reads the body concurrently with writing the response header — the
+operator's 8443 server serves metrics and healthz through
+k8s.io/component-base and uses neither; GO-2026-6975 and
+GO-2026-6974 (memory amplification in otel's W3C baggage parsing)
+are reachable only through otel propagation on served requests,
+which the operator does not configure; GO-2026-6505 (otlptrace
+exporter config logging may leak endpoint URLs) needs an exporter
+the operator does not configure. The binary-mode caveat stands
+beside them: a stripped-binary scan cannot prove symbol-level
+reachability the way a source scan can, which is why the reasoning
+is recorded with the scan and re-done at every repin.
+
+**What the new commit changed, read at `65de774e` before anything
+landed.** Thirty-four commits sit between the old and new pins. The
+manifest deltas are two lines: `03_cm.yaml` gains
+`config.openshift.io/inject-tls: "true"` (the platform apiserver's
+centralized-TLS injection into the operator-config ConfigMap on a
+real cluster; CVO-less nobody injects, the ServiceCA CR's
+observedConfig stays empty, and the operand's controller-config
+keeps its defaults — `sync_common.go` sets only fields actually
+observed) and `05_deploy.yaml` gains
+`--terminate-on-files=/var/run/configmaps/config/operator-config.yaml`
+(a restart trigger when the ConfigMap changes, inert unless it
+does). The operand's bindata Deployment is unchanged where the
+layer depends on it: `required-scc: restricted-v2`, `runAsNonRoot`
+without a UID, the master node selector — the scc-admission default
+and its tests carry over untouched. Upstream's manifest set gained
+`02_crd.yaml` (the servicecas CRD, byte-identical to the
+openshift-api-crds layer's copy from openshift/api `54a3998d` —
+verified before the move, so the single-owner split carries no
+schema drift today); it stays excluded from the render set, the
+exclusion reason now recorded with the render-set decision above.
+One new CVO-less precondition: the config observer the 5.2 line
+added queries `TLSGroupPreferences` through library-go's
+`featureGate.Enabled`, which panics on a name the FeatureGate
+status entry does not register — the layer's entry now registers it
+disabled alongside ShortCertRotation and ConfigurablePKI (all three
+at their Default-featureSet state, read from the pinned commit's
+vendored openshift/api: enable sets are DevPreview/TechPreview only,
+ShortCertRotation none), pinned by a unit test whose guard mutation
+(the gate dropped from the entry) fails it naming the panic
+mechanic. The APIServer object the observer reads is tolerated
+absent (`observe_tlssecurityprofile.go` warns and proceeds with an
+empty spec), and the `apiservers.config.openshift.io` CRD is already
+in the openshift-api-crds table. The ClusterOperator gained an
+`EvaluationConditionsDetected=Unknown` condition (NoData) alongside
+the verdict conditions — the health criterion is unchanged and the
+live run reports all of them for the record.
+
+**The cleanup P2, fixed with its regression.**
+`deleteNamespaceAndWait` gave the fixture cleanup a fresh timeout
+but inherited the caller's cancellation — a caller canceling after
+the namespace create succeeded stranded the namespace until some
+later run's age-gated sweep. The cleanup now runs under
+`context.WithoutCancel(ctx)` with its own cleanupTimeout deadline:
+detached from the caller's cancellation, still bounded, still
+UID-preconditioned. The regression test cancels the caller exactly
+between the fixture namespace's create and the next request (a hook
+on the fake's Service-create path) and requires the cleanup to
+still delete; under the reverted code it fails three ways — the
+error names the cleanup failure, the namespace stays, the delete
+never happened.
+
+**The CVE-2026-92828 documentation** (the supply-chain P2's other
+half): the deliberate upstream cluster-admin grant is now recorded
+as the condition that CVE (OCPBUGS-111304, Important, assigned)
+tracks — in the layer's package doc and the README layer-table row —
+with the standing instruction that both service-ca namespaces stay
+reserved for managed components.
+
+The check-pins P3s taken in the same pass: the service-ca checker
+compares pinned and branch bytes in the same iteration without
+retaining two maps (the early unknown on any failed fetch preserved
+— an incomplete comparison still never classifies), and the
+`serviceCAManifestURL` comment no longer claims a validation the
+plain concatenation never performed. The verify and review rounds'
+doc corrections landed here: the verify-round record above now says
+one full-profile cluster (the count default; the CLI action's
+count-input default of 2 is a different knob), the README sample
+config carries the two-name watchedNamespaces default (an override
+replaces the whole list — without `openshift-service-ca` in it the
+full profile cannot converge), the README platform section states
+the amd64 emulation prerequisite, the README performance table
+labels its pre-service-ca rows as eight-layer-era measurements, and
+this file's trailing blank line is gone (`git diff --check` clean).
+
+Live evidence (Docker Desktop 28.1.1, aarch64 host, kind node
+v1.36.4 arm64, 2026-12-04, daemon checked idle — 0 containers, 0
+clusters — before and after, the leftover container from a prior
+node's crashed run removed as housekeeping): `TestServiceCALayer`
+PASS in 195.6 s — the default full-profile create, all nine layers,
+the pinned digest `9606cda7…` in the applied asset, the
+preconditions applied at payloadVersion 5.2.0, the operator
+Deployment Ready ~8 s after apply, the operand ~2 s later, the
+ClusterOperator reporting `Available=True Degraded=False
+Upgradeable=True` (`Progressing=True` at the apply-time read,
+settled `False` five seconds later, the new
+`EvaluationConditionsDetected=Unknown (NoData)` beside them), and
+every check PASS with `layer:service-ca` present — the read-only
+gates plus the live annotation-contract proof. A second live proof
+through the CLI path: `create --count 1` (full profile) 175.9 s,
+`verify` 26.5 s with all checks passed, `delete` ~1.5 s, no
+leftover containers or clusters. Hermetic suite green (`make test`,
+40 packages), `go vet` clean plain and with the integration tag,
+golangci-lint 0 issues repo-wide, `-race` clean on the changed
+packages (serviceca, check-pins), `make check-pins` exit 0 with the
+service-ca entry current (the pinned commit's 13 manifests hash to
+the pin table, release-5.2 serves byte-identical manifests, the 5.2
+tag resolves to both pinned digests). Guard mutations under
+`go test -overlay`, each proven to bite alone at exactly its own
+test: the TLSGroupPreferences registration dropped fails
+TestFeatureGateStatusRegistersEveryQueriedGate; the WithoutCancel
+reverted fails TestVerifyCleansUpWhenTheCallerCancelsAfterTheCreate
+three ways; the OperatorImage mutated fails
+TestRenderReproducesCommittedAsset (the standing render guard,
+re-proven after the repin). One method note for whoever runs
+mutations next: the overlay JSON needs the `{"Replace": {…}}`
+envelope and absolute path keys — a flat top-level map is silently
+ignored, with relative or absolute keys, which is the shape of
+every inert-overlay surprise this repo has recorded.
+
+Scope held: the layer's pins, its two changed sources and re-rendered
+asset, the FeatureGate registration and its test, the cleanup
+detachment and its regression, the check-pins checker's comparison
+shape and re-recorded fixture, the package/README/maintenance/this
+record, and the doc corrections above — no boundary NetworkPolicy
+rendered (the preferred remedy made it unnecessary), no example,
+profile, or consumer-action changes (increment 3 stays: the
+StackRox pin flip and its live run).

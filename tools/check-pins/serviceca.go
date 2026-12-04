@@ -5,8 +5,8 @@ package main
 // the pin table must describe the commit it names) and against the
 // pinned release branch (staleness: a pin bump inside the release
 // cycle would pick up changed bytes), plus the image digest pair
-// re-read from the 4.22 tag on quay.io (same-tag digest change). The
-// committed bytes' binding to the pin table and the render's
+// re-read from the pinned tag on quay.io (same-tag digest change).
+// The committed bytes' binding to the pin table and the render's
 // reproducibility are hermetic build-time tests (render_test); what
 // only the weekly check can see is the upstream side.
 //
@@ -18,6 +18,12 @@ package main
 // Drift is reported only when bytes actually differ: a branch that
 // moved without changing the consumed manifests is noise, exactly
 // like the openshift/api checker's bare commit movement.
+//
+// The comparisons run per manifest in one pass: fetch the pinned
+// bytes, hash them against the pin table, fetch the branch bytes,
+// compare. Any fetch failure returns the unknown result immediately —
+// details already collected are dropped with it, so an incomplete
+// comparison never classifies.
 import (
 	"context"
 	"crypto/sha256"
@@ -51,11 +57,6 @@ func checkServiceCA(ctx context.Context, c *boundedClient) (result, error) {
 	}
 
 	var details []driftDetail
-	// Both sides of every comparison are fetched before any drift is
-	// reported: one unreadable file makes the whole entry unknown —
-	// an incomplete comparison never classifies.
-	pinnedBytes := make(map[string][]byte, len(names))
-	branchBytes := make(map[string][]byte, len(names))
 	for _, name := range names {
 		want, ok := serviceca.SourceDigests[name]
 		if !ok {
@@ -76,10 +77,7 @@ func checkServiceCA(ctx context.Context, c *boundedClient) (result, error) {
 		if err != nil {
 			return unknownResult("fetching the %s manifest at the %s branch: %v", name, serviceca.OperatorBranch, err), nil
 		}
-		pinnedBytes[name], branchBytes[name] = pinned, branch
-	}
-	for _, name := range names {
-		if string(pinnedBytes[name]) != string(branchBytes[name]) {
+		if string(pinned) != string(branch) {
 			details = append(details, driftDetail{
 				kind: driftContent,
 				text: fmt.Sprintf("the %s branch moved: its %s differs from the pinned %s — a pin bump inside the release cycle would pick it up", serviceca.OperatorBranch, name, abbrev(serviceca.OperatorCommit)),
@@ -87,7 +85,7 @@ func checkServiceCA(ctx context.Context, c *boundedClient) (result, error) {
 		}
 	}
 
-	// The image: the 4.22 tag's manifest list re-read from quay.io,
+	// The image: the pinned tag's manifest list re-read from quay.io,
 	// both recorded digests compared — the list digest for
 	// provenance, and the linux/amd64 platform manifest digest the
 	// layer actually deploys.
@@ -111,8 +109,7 @@ func checkServiceCA(ctx context.Context, c *boundedClient) (result, error) {
 // serviceCAManifestURL builds the raw-content URL for one source
 // manifest at the pinned commit or the release branch. The names come
 // from the layer's own pin table, and the path segments are plain
-// file names, but the URL is still built, not interpolated, so a
-// malformed table entry is refused rather than fetched.
+// file names joined into the fixed prefix and path shape.
 func serviceCAManifestURL(ref, name string) string {
 	return serviceCARawBase + "/" + ref + "/manifests/" + name
 }

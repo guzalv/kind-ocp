@@ -145,7 +145,11 @@ records, _ := client.Create(ctx)   // create-or-reuse, layers applied
   (`--state-root`, or `XDG_STATE_HOME`) — the error carries both
   remedies.
 - Platforms: linux/amd64 and macOS (Docker Desktop). On macOS the
-  Linux-only host tunings degrade to notes, never failures.
+  Linux-only host tunings degrade to notes, never failures. The
+  service-ca layer's operator image is linux/amd64-only: on
+  Apple-Silicon hosts its pods run under Docker Desktop's built-in
+  qemu emulation — nothing to install, but the rollout waits cover
+  the slower emulation path.
 - **macOS pitfalls** (environment constraints, not kind-ocp defects):
   - `/var/run/docker.sock` is a symlink to the Docker Desktop daemon's
     socket, and that symlink's target has been observed to change (it
@@ -235,7 +239,7 @@ create).
 | 4 | `openshift-api-crds` | the 20 real OpenShift CRDs (config, operator, security, and route groups), fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, cached per state root | all 20 Established **and** carrying the real schema (a placeholder swap FAILs) |
 | 5 | `platform-objects` | ~20 singleton objects (namespaces, ConfigMaps, ClusterOperators…) + the standard SCC set (13, `nonroot-v2` included), ported from OpenShift and regenerable from pinned upstream commits | every SCC of the set, the four control-plane ConfigMaps, singletons with populated status |
 | 6 | `scc-admission` | a Go mutating webhook that emulates SCC UID injection — see [What is proven](#what-is-proven); its image is built at create time and loaded into each cluster; its default watched namespaces are the neutral `scc-probe` and `openshift-service-ca` (the service-ca layer's operand, whose pods need a UID injected to run — an override replaces the whole list) | a probe pod in a watched namespace runs with the injected UID |
-| 7 | `service-ca` | the real origin service-ca-operator rendered verbatim from its pinned upstream manifests (both image refs digest-pinned), installed CVO-less — the FeatureGate/ClusterVersion status its startup blocks on and the namespaces it writes into are the layer's own applies; both service-ca namespaces are admin-only (upstream cluster-admin binding; the operand mounts the cluster's signing key) | both Deployments Available on the pinned image, the ClusterOperator reporting Available=True and Degraded=False explicitly, the published CA bundle a valid in-window CA, and the annotation contract proven live in a fixture namespace the check removes |
+| 7 | `service-ca` | the real origin service-ca-operator rendered verbatim from its pinned upstream manifests (both image refs digest-pinned onto the image containing the GO-2026-6090 TLS fix), installed CVO-less — the FeatureGate/ClusterVersion status its startup blocks on and the namespaces it writes into are the layer's own applies; both service-ca namespaces are admin-only (the deliberate upstream cluster-admin grant CVE-2026-92828 tracks; the operand mounts the cluster's signing key) | both Deployments Available on the pinned image, the ClusterOperator reporting Available=True and Degraded=False explicitly, the published CA bundle a valid in-window CA, and the annotation contract proven live in a fixture namespace the check removes |
 | 8 | `route-shim` | a Go controller that gives Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route; `status.ingress` populated the way the real router shapes it); its image is built at create time and loaded into each cluster | a throwaway Route over a serving pod is fetched back through its NodePort, and everything is cleaned up |
 | 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs plus the prometheus operator through a pinned OLM catalog, and one kind-scale Prometheus instance in `openshift-monitoring` — the surface a deploying consumer's OpenShift mode needs (the StackRox charts' ServiceMonitors and PrometheusRules land there); the instance's web listener is closed to workloads by a default-deny NetworkPolicy on the governing Service's pod set (the pinned operand's CVE-2026-42154 has no fixed release inside the pinned operator's matrix — the boundary is the compensating control) | a proof exporter is scraped through a chart-shaped ServiceMonitor, a chart-shaped PrometheusRule's group is loaded and evaluated, both read through the Prometheus HTTP API, and the web listener's closure is proven live: one benign dialer pod from the workload namespace runs a control dial that must connect and a verdict dial the boundary must refuse |
 
@@ -338,7 +342,7 @@ layers:                     # per-layer settings; each layer documents its own
   olm:
     version: v0.46.0
   scc-admission:
-    watchedNamespaces: [scc-probe]
+    watchedNamespaces: [scc-probe, openshift-service-ca]
     runAsUser: 1001
 ```
 
@@ -507,7 +511,7 @@ procedure. All of them are covered by the same weekly
 | OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` |
 | openshift/api CRDs (20) | the exact commit go.mod pins (`v0.0.0-20260317165824-54a3998d81eb`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
 | platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
-| service-ca operator (layer) | `github.com/openshift/service-ca-operator@1c5d0ed7…` (release-4.22), image `origin-service-ca-operator@sha256:55908dff…` (the 4.22 tag's linux/amd64 platform manifest; the tag's manifest list `sha256:01de9dfd…` recorded for provenance), payload version `4.22.0`; the 13 source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests`, the rendered asset pinned byte-for-byte by its test | constants in `internal/layers/serviceca/pins.go` — see [docs/maintenance.md](docs/maintenance.md) |
+| service-ca operator (layer) | `github.com/openshift/service-ca-operator@65de774e…` (release-5.2 — the pinned image's own build labels name the same commit), image `origin-service-ca-operator@sha256:9606cda7…` (the 5.2 tag's linux/amd64 platform manifest, containing the GO-2026-6090 TLS fix — go1.26.10; the tag's manifest list `sha256:1bcd58b3…` recorded for provenance), payload version `5.2.0`; the 13 source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests`, the rendered asset pinned byte-for-byte by its test | constants in `internal/layers/serviceca/pins.go` — see [docs/maintenance.md](docs/maintenance.md) |
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
 | scc-admission scope | watched namespaces `scc-probe` and `openshift-service-ca` (the service-ca layer's operand — its pods need the UID injection to run; an override replaces the whole list), injected UID `1001` | `layers.scc-admission.*` |
 | route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
@@ -533,21 +537,26 @@ Bump procedures for every pin, and the CI policy, live in
 
 Measured on this repo's development machine — Apple M4 Pro, macOS 27.2.1,
 Docker Desktop (daemon 28.1.1, 14 CPUs, 7.65 GiB RAM, overlayfs) — with
-`create --count 2` (profile `full`, all nine layers) unless noted. Those
-2-cluster rows were measured at what was then the default count. The
-default became 1 on 2026-12-04, and the `create --count 1` row below is
-today's default warm create. Your
-numbers will differ; the shape is what transfers.
+`create --count 2` (profile `full`) unless noted. The count-2 and
+count-6 rows were measured before the service-ca layer existed (the
+eight-layer profile; the service-ca image pull and rollouts are not
+in them) and at what was then the default count — re-measure before
+quoting them against today's nine-layer profile. The default became 1
+on 2026-12-04; the `create --count 1` row below is the nine-layer
+default create (measured 2026-12-04, after the service-ca layer and
+the TLS-fix repin landed; `verify` after it passes all checks in
+26 s, `delete` takes ~1.5 s). Your numbers will
+differ; the shape is what transfers.
 
 | Operation | Measured |
 |---|---|
-| cold `create --count 2` (node + builder images pulled, fresh state root) | 279 s |
-| warm `create --count 2` (images cached, fresh state root) | 273 s |
-| re-run `create --count 2` over the same prefix (full reuse — the recovery path) | 20 s |
+| cold `create --count 2` (node + builder images pulled, fresh state root; eight-layer era) | 279 s |
+| warm `create --count 2` (images cached, fresh state root; eight-layer era) | 273 s |
+| re-run `create --count 2` over the same prefix (full reuse — the recovery path; eight-layer era) | 20 s |
 | `delete` after `create --count 2` (2 clusters + all state) | ~1 s |
-| `verify` after `create --count 2` (2 clusters, all checks) | 27 s |
-| `create --count 1` (profile `full`, image-cached, fresh state root) | 125 s |
-| `create --count 6` (profile `full`, image-cached, fresh state root) | 446 s |
+| `verify` after `create --count 2` (2 clusters, all checks; eight-layer era) | 27 s |
+| `create --count 1` (profile `full`, all nine layers, node image cached, fresh state root) | 176 s |
+| `create --count 6` (profile `full`, image-cached, fresh state root; eight-layer era) | 446 s |
 | full integration suite, cold CO image pulls | ~26.5 min |
 
 The last two `create` rows are the anchors for other counts: cluster 1

@@ -360,10 +360,15 @@ func waitForInjectedBundle(ctx context.Context, client *kube.Client, namespace s
 // its create returned and waits until that instance no longer serves
 // under the name — a DELETE call's return is a request, not a result,
 // and the proof the check left no state behind is a read. Both steps
-// run under a fresh deadline of their own, so a probe whose budget is
-// exhausted still cleans up bounded.
+// run under a fresh deadline of their own, detached from the caller's
+// cancellation: the cleanup's whole point is that a caller whose
+// budget expired or who canceled after the create succeeded must not
+// strand the fixture namespace — the age-gated sweep would recover it
+// only at some later run. Bounded, not unbounded: its own
+// cleanupTimeout deadline still applies, and the delete keeps the UID
+// precondition.
 func deleteNamespaceAndWait(ctx context.Context, client *kube.Client, namespace string, uid types.UID) error {
-	cleanupCtx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	if err := deleteNamespace(cleanupCtx, client, namespace, uid); err != nil {
 		return fmt.Errorf("cleaning up the %s fixture namespace: %w", namespace, err)

@@ -28,22 +28,37 @@ that guards them. The pin table itself lives in the root README
 - **service-ca operator (layer)**: the operator commit, the image
   digests, and the payload version all live in
   `internal/layers/serviceca/pins.go` and move together — origin CI
-  tags are not commit-mapped, so a bump re-probes the new commit's
-  era tag on quay.io and records its linux/amd64 platform-manifest
-  digest (`OperatorImage`, the digest containerd will actually pull —
-  the image is amd64-only, so a manifest-list digest is refused at
-  pull time on arm64 nodes) with the tag's list digest beside it for
-  provenance. A bump is: edit `OperatorCommit`, `OperatorImage`,
-  `OperatorImageListDigest`, and `PayloadVersion` together, re-fetch
-  the 13 source manifests at the new commit into
-  `internal/layers/serviceca/manifests/sources`, rewrite
+  tags are not commit-mapped (though the image's build labels name
+  its vcs-ref, which the pin records), so a bump re-probes the new
+  commit's era tag on quay.io and records its linux/amd64
+  platform-manifest digest (`OperatorImage`, the digest containerd
+  will actually pull — the image is amd64-only, so a manifest-list
+  digest is refused at pull time on arm64 nodes) with the tag's list
+  digest beside it for provenance, and re-records
+  `tools/check-pins/testdata/service-ca-<tag>-manifest-list.json`
+  from the registry (the fixture test asserts it hashes to the pinned
+  list digest). A bump is: edit `OperatorCommit`, `OperatorImage`,
+  `OperatorImageListDigest`, `OperatorImageTag`, and `PayloadVersion`
+  together, re-fetch the rendered source manifests at the new commit
+  into `internal/layers/serviceca/manifests/sources` (the render set
+  is 13 files today — upstream's `manifests/` may carry more, like
+  the 5.2 line's `02_crd.yaml`; the servicecas CRD stays excluded
+  because the openshift-api-crds layer owns it), rewrite
   `SourceDigests` from them, re-render `manifests/operator.yaml` (the
   render test pins it byte-for-byte, so a hand-edit fails the build),
-  review the manifest diff like any vendored content, then `make
-  test` and the integration suite (the live layer proof). The weekly
-  staleness report covers the pin table's honesty about its commit,
-  the release branch's movement, and both quay digests under the
-  pinned tag.
+  read the new commit's starter and config-observation code for the
+  feature gates it queries and make the layer's FeatureGate status
+  entry register exactly those (library-go's Enabled panics on an
+  unregistered name), scan the new image's actual executable and
+  record the result in PLAN §14 (`crane export` the pinned digest,
+  `go version` and `go version -m` on `usr/bin/service-ca-operator`
+  for the toolchain and module versions, `govulncheck -mode binary`
+  for the findings with their reachability reasoned — the 2026-12-04
+  round's record is the shape to follow), review the manifest diff
+  like any vendored content, then `make test` and the integration
+  suite (the live layer proof). The weekly staleness report covers
+  the pin table's honesty about its commit, the release branch's
+  movement, and both quay digests under the pinned tag.
 - **CO catalog**: `make pin-compliance-catalog` re-derives the committed
   manifests from the pinned bundle/image digests (through a pinned crane,
   digest-verifying every read); a bump is a new bundle digest plus a

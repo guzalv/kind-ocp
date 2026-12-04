@@ -36,7 +36,9 @@
 // namespaces is tenant isolation — the upstream NetworkPolicies
 // (included verbatim) allow all egress to the API server, and the SCC
 // UID injection is a runAsUser default, not restricted-v2 enforcement.
-// Reserve them for managed components.
+// That grant is deliberate upstream design, and it is the condition
+// CVE-2026-92828 (OCPBUGS-111304) tracks; reserve both namespaces for
+// managed components.
 //
 // Fidelity limits, recorded in PLAN §14: CA rotation (the automated
 // 13-month rotation and intermediate-CA bridge) is untested; the
@@ -258,10 +260,10 @@ func requireMasterLabeledNode(ctx context.Context, client *kube.Client) error {
 //     spec-only singleton the config-openshift layer applies gets its
 //     status written through the subresource.
 //   - FeatureGate/cluster: a status entry for PayloadVersion with the
-//     two gates the operator queries registered as disabled — their
-//     Default-featureSet state on a real 4.22 cluster, and the
-//     accessor's Enabled panics on an unregistered name, so an empty
-//     entry would crash the operator instead of defaulting it.
+//     three gates the operator queries registered as disabled — their
+//     Default-featureSet state on a real 5.2 cluster, and the
+//     accessor's Enabled panics on an unregistered name, so an entry
+//     missing one would crash the operator instead of defaulting it.
 //   - openshift-config-managed, the resource-sync destination the
 //     operator publishes the CA bundle copy into, and openshift-config,
 //     the user-config namespace it watches.
@@ -353,8 +355,14 @@ func featureGate() *unstructured.Unstructured {
 }
 
 // featureGateStatus builds the FeatureGate status-only apply: one
-// featureGates entry for PayloadVersion with both gates the operator
-// queries disabled — their state under the Default feature set.
+// featureGates entry for PayloadVersion with the three gates the
+// pinned commit's operator queries registered disabled — their state
+// under the Default feature set. The registration is load-bearing,
+// not documentation: library-go's featureGate.Enabled panics on a
+// name the entry does not carry, and the pinned commit's starter
+// queries ShortCertRotation and ConfigurablePKI while its config
+// observer queries TLSGroupPreferences — a gate dropped here crashes
+// the operator at its first sync instead of defaulting it.
 func featureGateStatus() *unstructured.Unstructured {
 	gate := func(name string) map[string]any { return map[string]any{"name": name} }
 	return &unstructured.Unstructured{Object: map[string]any{
@@ -365,7 +373,7 @@ func featureGateStatus() *unstructured.Unstructured {
 			"featureGates": []any{map[string]any{
 				"version":  PayloadVersion,
 				"enabled":  []any{},
-				"disabled": []any{gate("ShortCertRotation"), gate("ConfigurablePKI")},
+				"disabled": []any{gate("ShortCertRotation"), gate("ConfigurablePKI"), gate("TLSGroupPreferences")},
 			}},
 		},
 	}}

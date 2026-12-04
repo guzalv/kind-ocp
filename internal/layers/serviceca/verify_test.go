@@ -164,6 +164,11 @@ type fakeAPIServer struct {
 	// fixture Service's leaf; a var so the wrong-SAN regression can
 	// override it.
 	mintSANs func(namespace string) []string
+	// onServiceCreate, when set, runs while the fixture Service's
+	// create is being served — the point after the fixture
+	// namespace's create has fully succeeded and before anything
+	// else, where the cancellation regression cancels the caller.
+	onServiceCreate func()
 	// failNamespaceDeletes makes every namespace delete fail, for the
 	// cleanup-failure regression.
 	failNamespaceDeletes bool
@@ -304,6 +309,9 @@ func (a *fakeAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if ns, ok := strings.CutPrefix(path, "/api/v1/namespaces/"); ok {
 			if strings.HasSuffix(ns, "/services") || strings.HasSuffix(ns, "/configmaps") {
+				if strings.HasSuffix(ns, "/services") && a.onServiceCreate != nil {
+					a.onServiceCreate()
+				}
 				meta := obj["metadata"].(map[string]any)
 				meta["uid"] = "obj-uid"
 				meta["creationTimestamp"] = time.Now().UTC().Format(time.RFC3339)
@@ -565,6 +573,49 @@ func TestVerifyRefusesToProbeAReplacedCluster(t *testing.T) {
 	}
 	if left := api.fixtureNamespacesLeft(); left != 0 {
 		t.Errorf("fixture namespaces = %d, want 0 (no probe against an unverified cluster)", left)
+	}
+}
+
+// The security round's cleanup finding, as a Verify-level regression:
+// a caller that cancels after the fixture namespace's create has
+// succeeded must not strand the namespace. The cancellation lands
+// while the fixture Service's create is being served — the namespace
+// create has fully returned by then — so the contract proof fails on
+// the canceled context, and the cleanup must still delete the
+// namespace under its own detached, bounded context. Under the old
+// inherited-cancellation cleanup this test fails twice over: the
+// error names the cleanup failure, and the namespace stays.
+func TestVerifyCleansUpWhenTheCallerCancelsAfterTheCreate(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.healthy(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	api.mu.Lock()
+	api.onServiceCreate = cancel
+	api.mu.Unlock()
+	err := (Layer{}).Verify(ctx, api.envFor(t))
+	cancel()
+	if err == nil {
+		t.Fatal("Verify with a mid-probe cancellation = nil, want the contract failure")
+	}
+	if !strings.Contains(err.Error(), "context canceled") {
+		t.Errorf("Verify = %v, want the contract failure naming the canceled context", err)
+	}
+	if strings.Contains(err.Error(), "failed to clean up") {
+		t.Errorf("Verify = %v, want the cleanup to run detached from the canceled caller, not to fail with it", err)
+	}
+	if left := api.fixtureNamespacesLeft(); left != 0 {
+		t.Errorf("fixture namespaces left = %d, want 0 — the cleanup must survive the caller's cancellation", left)
+	}
+	deleted := false
+	api.mu.Lock()
+	for _, name := range api.deletedNames {
+		if strings.HasPrefix(name, probePrefix) {
+			deleted = true
+		}
+	}
+	api.mu.Unlock()
+	if !deleted {
+		t.Error("the fixture namespace was not deleted — the cleanup did not run")
 	}
 }
 

@@ -49,7 +49,7 @@ func serviceCACommittedSources(t *testing.T) map[string][]byte {
 // asserts.
 func recordedServiceCAManifestList(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", "service-ca-4.22-manifest-list.json"))
+	b, err := os.ReadFile(filepath.Join("testdata", "service-ca-5.2-manifest-list.json"))
 	if err != nil {
 		t.Fatalf("reading the recorded service-ca manifest list: %v", err)
 	}
