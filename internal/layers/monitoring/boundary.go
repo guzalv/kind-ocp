@@ -80,11 +80,15 @@ func boundaryDenyAddr() string {
 // context keeps one cleanup window of headroom beyond it, so a wait
 // that exhausts its budget reports its own deadline instead of racing
 // the context's cancellation.
-func runBoundaryProbe(ctx context.Context, cs kubernetes.Interface, image string, budget time.Duration) error {
+// runBoundaryProbe runs the boundary probe once, reporting whether
+// the refusal is retryable — an open boundary whose node enforcement
+// can still converge — alongside the error.
+func runBoundaryProbe(ctx context.Context, cs kubernetes.Interface, image string, budget time.Duration) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, budget+boundaryProbeCleanupTimeout)
 	defer cancel()
 
 	var pod *createdProbePod
+	retryable := false
 	probeErr := func() error {
 		created, err := createBoundaryProbePod(ctx, cs, image)
 		if err != nil {
@@ -95,11 +99,65 @@ func runBoundaryProbe(ctx context.Context, cs kubernetes.Interface, image string
 		if err != nil {
 			return err
 		}
+		retryable = verdictRetryable(result)
 		return boundaryVerdict(result)
 	}()
 
 	cleanupErr := cleanupBoundaryProbe(ctx, cs, pod)
-	return errors.Join(probeErr, cleanupErr)
+	return retryable, errors.Join(probeErr, cleanupErr)
+}
+
+// boundaryOpenExitCode is the exporter dial mode's boundary-open
+// exit (assets/monitoring-exporter): the control dial connected and
+// the verdict dial connected too. Distinct from every
+// broken-instrument exit, so the convergence loop can re-probe
+// exactly the refusal a policy's node enforcement can still change,
+// without reading the classified lines.
+const boundaryOpenExitCode = 3
+
+// verdictRetryable reports whether a probe refusal can still
+// converge: an open boundary — the rendered-shape gate has already
+// refused a missing policy, so the object is in place and only its
+// node enforcement can lag. A broken instrument never converges.
+func verdictRetryable(t *corev1.ContainerStateTerminated) bool {
+	return t.ExitCode == boundaryOpenExitCode
+}
+
+// probeOnce is runBoundaryProbe as a var so the convergence loop's
+// tests can stage verdict sequences without a cluster.
+var probeOnce = runBoundaryProbe
+
+// boundaryReprobePause spaces the convergence loop's re-probes: a
+// policy's node enforcement converges on the policy controller's own
+// sync period, so a faster re-probe only re-reads the same
+// unconverged state. A var so the loop's tests need no real pause.
+var boundaryReprobePause = 10 * time.Second
+
+// runBoundaryProbeConverging runs the boundary probe, re-probing an
+// open-boundary verdict until the caller's context ends: a
+// NetworkPolicy the API accepted is not enforced on the node until
+// the policy controller converges, so the one verdict that can
+// change on its own — the control dial connected, so the instrument
+// works — is re-probed before it fails, the convergence tolerance
+// every other Verify read already has. Every other refusal fails
+// immediately.
+func runBoundaryProbeConverging(ctx context.Context, cs kubernetes.Interface, image string, budget time.Duration) error {
+	var lastErr error
+	for {
+		retryable, err := probeOnce(ctx, cs, image, budget)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return lastErr
+		case <-time.After(boundaryReprobePause):
+		}
+	}
 }
 
 // createdProbePod is the probe's own pod — the only object its

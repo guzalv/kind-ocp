@@ -107,6 +107,13 @@ const (
 
 	// verifyReadTimeout bounds each of Verify's reads.
 	verifyReadTimeout = 2 * time.Minute
+
+	// boundaryConvergenceBudget bounds the ingress-boundary probe's
+	// re-probes: a NetworkPolicy the API accepted is enforced on the
+	// node only after the policy controller converges — slower than
+	// any API read on a loaded node — so the probe's budget is its
+	// own, not the read timeout's.
+	boundaryConvergenceBudget = 5 * time.Minute
 )
 
 // budgets carries the install's wait bound, so the unit tests can
@@ -326,7 +333,9 @@ func (l Layer) install(ctx context.Context, env layers.Env, client *kube.Client,
 	if err := waitForScrapeProof(ctx, client.Clientset, b.wait); err != nil {
 		return err
 	}
-	if err := runBoundaryProbe(ctx, client.Clientset, exporterImage, b.wait); err != nil {
+	probeCtx, probeCancel := context.WithTimeout(ctx, b.wait)
+	defer probeCancel()
+	if err := runBoundaryProbeConverging(probeCtx, client.Clientset, exporterImage, b.wait); err != nil {
 		return fmt.Errorf("the Prometheus ingress boundary did not hold: %w", err)
 	}
 	env.Log.Info("the monitoring proof passed: the exporter is scraped, the rule group is loaded and evaluated, and the web listener is closed to workloads")
@@ -479,10 +488,12 @@ func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	// The boundary's live proof, after the scrape proof: the same
 	// probe Apply ran, proving on the converged cluster that the
 	// listener is still closed to workloads — a policy object alone
-	// certifies nothing.
-	boundaryCtx, boundaryCancel := context.WithTimeout(ctx, verifyReadTimeout)
+	// certifies nothing. An open-boundary verdict is re-probed within
+	// the convergence budget: a policy re-applied moments before is
+	// not yet enforced on the node.
+	boundaryCtx, boundaryCancel := context.WithTimeout(ctx, boundaryConvergenceBudget)
 	defer boundaryCancel()
-	if err := runBoundaryProbe(boundaryCtx, client.Clientset, imageRef(), verifyReadTimeout); err != nil {
+	if err := runBoundaryProbeConverging(boundaryCtx, client.Clientset, imageRef(), boundaryConvergenceBudget); err != nil {
 		return fmt.Errorf("the Prometheus ingress boundary did not hold: %w", err)
 	}
 	return nil

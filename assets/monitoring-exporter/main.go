@@ -26,10 +26,13 @@
 // included — a broken probe, not a verdict; resolution runs before
 // the dial precisely so a timeout class can only describe a TCP
 // attempt), and "error" (anything else). The verdict dial runs only
-// after the control dial connected, and the exit code is 0 only when
-// the control connected and the verdict was a policy verdict. The
-// exit code is the verdict — the one thing the layer reads, from the
-// container's termination result — and the classified lines are the
+// after the control dial connected. The exit code is the verdict —
+// the one thing the layer reads, from the container's termination
+// result: 0, the boundary held (the control connected and the
+// verdict was a policy verdict); 3, the boundary is open (both dials
+// connected) — the one refusal a just-applied policy's node
+// enforcement can still converge out of; 1, a broken instrument. The
+// classified lines are the
 // diagnostic beside it: the probe container runs with
 // FallbackToLogsOnError, so they land in the termination message.
 package main
@@ -63,6 +66,10 @@ func main() {
 		runServe()
 	case os.Args[1] == "dial" && len(os.Args) == 4:
 		if err := runDial(os.Args[2], os.Args[3]); err != nil {
+			if errors.Is(err, errBoundaryOpen) {
+				log.Print(err)
+				os.Exit(boundaryOpenExitCode)
+			}
 			log.Fatal(err)
 		}
 	default:
@@ -111,10 +118,23 @@ func runDial(control, verdict string) error {
 	switch class := probeOne("verdict", verdict); class {
 	case "timeout", "refused":
 		return nil
+	case "connected":
+		return fmt.Errorf("the verdict dial to %s connected: %w", verdict, errBoundaryOpen)
 	default:
 		return fmt.Errorf("the verdict dial to %s %s", verdict, class)
 	}
 }
+
+// errBoundaryOpen is the dial mode's boundary-open verdict: the
+// control dial connected and the verdict dial connected too. It is
+// the one refusal a just-applied policy's node enforcement can still
+// converge out of, so it carries its own exit code and the layer can
+// re-probe it without reading the classified lines.
+var errBoundaryOpen = errors.New("the boundary is open")
+
+// boundaryOpenExitCode is the dial mode's exit for an open boundary;
+// 1, log.Fatal's, stays every broken-instrument exit.
+const boundaryOpenExitCode = 3
 
 // probeOne resolves and dials one target, printing its classified
 // protocol line ("role class addr", the classifying error appended

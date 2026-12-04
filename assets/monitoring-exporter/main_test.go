@@ -160,6 +160,9 @@ func TestDialReportsAnOpenBoundary(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "the verdict dial") || !strings.Contains(err.Error(), "connected") {
 		t.Fatalf("err = %v, want the connected verdict dial named", err)
 	}
+	if !errors.Is(err, errBoundaryOpen) {
+		t.Fatalf("err = %v, want the boundary-open verdict carried by its sentinel", err)
+	}
 	if !strings.Contains(out.String(), "verdict connected "+listener.Addr().String()) {
 		t.Fatalf("the probe printed %q, want the verdict connected line", out.String())
 	}
