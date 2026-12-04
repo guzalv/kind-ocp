@@ -15,6 +15,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
@@ -180,6 +181,22 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			enforcing: "internal/layers/platformobjects/pins.go (KubeAPIServerOperatorCommit, KubeControllerManagerOperatorCommit)",
 			bump:      "edit the two commit pins in internal/layers/platformobjects/pins.go, then make regenerate; review the diff like vendored content",
 			check:     &sourceCheck{check: checkPlatformObjects, hosts: platformObjectsHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "service-ca operator (layer)",
+			pins: []string{
+				fmt.Sprintf("%s@%s (the %s branch)", serviceca.OperatorRepo, serviceca.OperatorCommit, serviceca.OperatorBranch),
+				"operator image " + serviceca.OperatorImage,
+				fmt.Sprintf("tag %s manifest list %s (provenance)", serviceca.OperatorImageTag, serviceca.OperatorImageListDigest),
+				fmt.Sprintf("payload version %s", serviceca.PayloadVersion),
+			},
+			enforcing: "internal/layers/serviceca/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, PayloadVersion, SourceDigests), internal/layers/serviceca/manifests/sources/*",
+			bump:      "edit OperatorCommit and OperatorImage together in internal/layers/serviceca/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move PayloadVersion to the matching release, and review the manifest diff like vendored content; make test and the integration suite (the live layer proof)",
+			check:     &sourceCheck{check: checkServiceCA, hosts: serviceCAHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",

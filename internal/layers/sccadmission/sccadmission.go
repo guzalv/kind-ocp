@@ -22,10 +22,14 @@
 // cluster.
 //
 // Settings (`layers.scc-admission`, all optional): watchedNamespaces
-// (default [scc-probe], created if absent), runAsUser
-// (default 1001), and builderImage — which must be one valid image
-// reference carrying a sha256 digest, because the value is
-// interpolated into the Dockerfile of a cluster-admin build.
+// (default [scc-probe, openshift-service-ca] — the neutral probe
+// namespace plus the service-ca layer's operand namespace, whose pods
+// need a UID injected to run; an override replaces the whole list, so
+// keep openshift-service-ca in it wherever the service-ca layer is
+// also applied), runAsUser (default 1001), and builderImage — which
+// must be one valid image reference carrying a sha256 digest, because
+// the value is interpolated into the Dockerfile of a cluster-admin
+// build.
 package sccadmission
 
 import (
@@ -62,7 +66,9 @@ type settings struct {
 
 func defaultSettings() settings {
 	return settings{
-		WatchedNamespaces: []string{defaultWatchedNamespace},
+		// Copied, not shared: a caller mutating its resolved settings
+		// must not reach into the package default.
+		WatchedNamespaces: append([]string(nil), defaultWatchedNamespaces...),
 		RunAsUser:         defaultRunAsUser,
 		BuilderImage:      DefaultBuilderImage,
 	}

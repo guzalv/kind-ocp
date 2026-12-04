@@ -1903,7 +1903,7 @@ Decisions beyond the sources:
     it cannot run without the CVO after genuine effort, stop and
     record the fallback decision (a minimal signer with the same
     annotation contract) as a separate pass.
-  - [ ] 2. **The layer.** Behind the probe's verdict: the
+  - [x] 2. **The layer.** Behind the probe's verdict: the
     rendered-manifests layer wiring the pinned operator, or the
     recorded fallback. Verify proves the annotation contract and
     the CA bundle. Scope note: the StackRox charts' ServiceMonitor
@@ -1923,7 +1923,12 @@ Decisions beyond the sources:
     injection — §14's open fidelity question); and revisit the
     recorded fidelity limits the layer can lift — the synthetic
     FeatureGate/ClusterVersion status, the excluded 0000_90
-    monitoring manifests, and CA rotation (untested).
+    monitoring manifests, and CA rotation (untested). Landed as
+    §14's increment-2 record: the service-ca layer (the probe's
+    machinery moved into it, the proof package superseded), the
+    scc-admission default extended to the operand namespace, the
+    CRD-table move, the check-pins wiring, and the fidelity limits
+    re-recorded with their reasons.
   - [ ] 3. **Flip the example's pin.** With the layer proven,
     change `env.openshift: false` to true in
     examples/stackrox/helm.go, keeping or dropping
@@ -7434,3 +7439,158 @@ checks — the genuine signer CA satisfies the distinct-CA requirement,
 as the source read said it would. 171.2 s including the cluster
 create and the verify baseline; the run's cluster deleted in
 cleanup, no leftover containers.
+
+### The layer (increment 2)
+
+The layer the probe's verdict bought: **the service-ca layer** —
+`internal/layers/serviceca`, layer name `service-ca`, registered after
+scc-admission and before route-shim. The probe's machinery moved into
+it rather than being forked: the 13 committed source manifests, the
+deterministic render and its byte-identity pin, the pins
+(`OperatorCommit`, `OperatorImage`, `OperatorImageListDigest`,
+`PayloadVersion`, `SourceDigests`), the CVO-less preconditions, and
+the contract checks all relocated from `internal/verify/serviceca`,
+and the proof package itself is gone — its subject became a layer, and
+keeping both would have been two installers of one operator. With it
+went the import-boundary test: a layer is shipped code by design, and
+the boundary it enforced (a deployment proof must not ship in the
+binary) has no subject left. The tagged integration test was rewritten
+as `TestServiceCALayer`: a default full-profile create — no layer
+settings, the exact path a consumer's `create --profile full` takes —
+then every check passes with every registered layer's check asserted
+present (`requireAllPassAndLayerChecks`, the review round's P3), and
+the operator's own conditions read directly for the record.
+
+What Apply does, all under the layer's own field manager: preflight
+(config.openshift.io served, a master-labeled node, the servicecas CRD
+Established — the fast refusals naming the missing platform layer),
+the CVO-less preconditions (the FeatureGate/ClusterVersion status pair
+and the two namespaces, exactly the probe's), the validated rendered
+asset, the ClusterOperator status through the subresource, the two
+rollout waits, and the ClusterOperator health wait. What Verify does:
+the read-only gates (both Deployments Available on exactly the pinned
+image — a drifted reference is refused, not probed; the ClusterOperator
+verdict; the published CA bundle parsed and required to be an in-window
+CA), the cluster-instance binding, and the live contract proof in a
+fixture namespace the check creates (token-named, labeled), proves
+both annotation halves in, and removes — with an age-gated leftover
+sweep for runs interrupted before their cleanup (the route-shim probe
+pattern, at namespace granularity: label plus token-derived reserved
+name plus age gate, deletes UID-preconditioned), and a cleanup failure
+an error, never a PASS.
+
+**The scc-admission decision, settled: the watching became the
+layer's default.** `scc-admission`'s default `watchedNamespaces` is
+now `[scc-probe, openshift-service-ca]` — the neutral probe namespace
+plus the service-ca layer's operand namespace. The plan's question was
+"becomes the layer's default or stays the consumer's setting", and
+"stays the consumer's setting" is not viable: the full profile must
+converge with no consumer configuration, and the operand pod cannot
+run without a UID injected at admission. The one alternative that
+would have kept the default neutral — the layer pinning `runAsUser`
+onto the operand Deployment itself under its own field manager — is
+dead on arrival against this operator: read at the pinned commit, its
+`ApplyDeploymentWithForce` (library-go `resourceapply`, the operand
+Deployment's only writer) replaces the whole spec with the bindata
+shape on every write it makes (`toWrite.Spec = *required.Spec.DeepCopy()`,
+`pkg/operator/sync_common.go`), and a generation mismatch triggers
+exactly that write — so a layer-owned `runAsUser` would survive one
+operator sync at most and then be reverted, leaving the operand down
+and the layer's own rollout wait a lie. Admission-time mutation is the
+only injection the operator cannot fight (it never re-writes pods),
+which is the webhook. The coupling the default accepts is one name,
+documented in both layers' docs: `openshift-service-ca` is a platform
+operand namespace that exists on every real cluster and is
+SCC-covered there — not a consumer's namespace, the shape the
+route-shim and scc-admission neutral-default rounds removed. The
+override trap is real and documented the same places: an override
+replaces the whole list, so a consumer setting `watchedNamespaces`
+must keep `openshift-service-ca` in it wherever this layer is applied
+(the compliance proof's integration test now sets the union; the
+layer's operand rollout failure names the cause and the fix). The
+scc-admission probe runs in the operand namespace under its
+default-deny-all NetworkPolicy without trouble — the probe pod needs
+no networking to reach Running.
+
+**The review and security rounds' carried items, landed.** The P2:
+the ClusterOperator wait — now the layer's health check, in both Apply
+and Verify — requires Available=True *and* Degraded=False explicitly;
+an absent or Unknown Degraded is a failure naming "the operator's
+status controller has not written its full verdict", unit-tested at
+the table level (absent, Unknown, True, and the Available variants)
+and as a Verify-level regression (both cases FAIL with the probe
+skipped). The security round's contract tightenings: a CA certificate
+offered as the serving leaf is refused by name (not trusted because it
+verifies), and SANs beyond the DNS names — IP, email, URI — are
+refused rather than trusted on the one dimension the check constrains;
+both carry committed regression tests. The admin-only boundary is the
+package doc's and README's standing statement: the operator's
+cluster-admin ClusterRoleBinding is upstream's own, the operand mounts
+the cluster's signing key with cluster-wide Secret read/write, and
+neither the upstream all-egress NetworkPolicies nor the SCC shim's UID
+injection is tenant isolation. Persistent Verify and the mutating
+install are separate by construction now: Verify's only mutation is
+the transient fixture namespace, removed within the check, while the
+install is the create path's Apply. The integration test's pre-delete
+is gone (the P3 security note): the random prefix makes a collision
+fail the create loudly instead of being deleted around.
+
+**The carried checklist, closed.** The servicecas CRD moved into
+`CRDSources` per the Route-CRD precedent (a separate commit:
+`operator/v1/zz_generated.crd-manifests/0000_50_service-ca_02_servicecas.crd.yaml`,
+the generated pin file's new entry `d5c09f53…` verified byte-identical
+to the probe's committed copy before the move, every "19 CRDs"
+current-state reference updated — layer docs, cache comments, the pin
+test's count, check-pins' inventory name and fixtures, the cincinnati
+and integration tests, README, this plan's standing records; historical
+records keep the counts they observed). The check-pins inventory gained
+the "service-ca operator (layer)" entry with a wired checker: the
+pinned commit's 13 manifests re-hashed against `SourceDigests` (the
+bump-without-refetch mistake), the same files at the `release-4.22`
+branch head (staleness — a bump inside the cycle would pick it up),
+and both quay digests under the 4.22 tag re-read through the registry
+API (same-tag re-publish), each refusal path pinned by fixture tests
+and the live tag's manifest list recorded as testdata. README and
+docs/maintenance.md carry the pins table row, the layer table's ninth
+row, the scc-admission scope row, and the bump procedure.
+
+**The fidelity limits, revisited.** The synthetic
+FeatureGate/ClusterVersion status stays, now as the layer's documented
+behavior rather than the probe's trick: without a CVO nothing else
+writes them, and the layer's synthetic content is the honest statement
+(the desired version and payload image are the layer's own pins). The
+three `0000_90_*` cluster-monitoring manifests stay excluded, with the
+reason sharpened: they are selected by the real cluster-monitoring
+stack's labels, which this substrate does not run, so applying them
+would create dangling objects; the StackRox charts' ServiceMonitor TLS
+scrape path therefore splits exactly as the plan's scope note demanded
+— the CA-bundle injection its `caFile` assumes is what this layer
+proves live (the inject-cabundle contract half), while the scrape
+itself, which assumes the platform's cluster-monitoring client certs
+this substrate does not mint, is recorded as unproven for increment
+3's example run to confirm against. CA rotation stays untested (the
+initial signing path is what the check proves).
+
+Live evidence (Docker Desktop 28.1.1, aarch64 host, kind node v1.36.4
+arm64, 2026-12-04, default full profile, no layer settings):
+`TestServiceCALayer` PASS in 209.0 s — all nine layers applied (the
+service-ca layer between scc-admission and route-shim), the operator
+Ready ~8 s after apply, the operand ~1 s later, the ClusterOperator
+reporting `Available=True Degraded=False` (`Progressing=True` at the
+first read, `False` when the test read it for the record), every layer
+check PASS with `layer:service-ca` asserted present — the read-only
+gates plus the live contract proof in the removed fixture namespace —
+and the CRD cache staging 20 entries. The compliance proof's
+integration test, whose watchedNamespaces override now carries the
+union, re-ran PASS in 229.8 s on the same default full profile with
+the service-ca layer in it (ocp4-cis: 28 PASS, 8 FAIL results). Both
+runs' clusters deleted in cleanup. Hermetic suite green
+(`make test`), golangci-lint 0 issues repo-wide, `go vet` clean plain
+and with the integration tag, the new package clean under `-race`.
+
+Scope held: the layer package and its moved machinery, the
+scc-admission default and its tests, the compliance test's override,
+the rewritten integration test, the check-pins entry and checker, the
+CRD-table move, README/maintenance/this record, and the §7 checkbox —
+no example, profile, or consumer-action changes (increment 3 flips the
+example's pin).

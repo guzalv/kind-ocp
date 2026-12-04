@@ -12,13 +12,13 @@ import (
 // The render's contract, pinned hermetically: the committed sources
 // are the pinned bytes, the committed asset is exactly what rendering
 // them produces, and every refusal the render owns actually refuses.
-// What these tests cannot check — that the committed sources are the
-// bytes the pinned upstream commit serves — is the pins-staleness
-// job, wired in the layer increment.
+// What these tests cannot check — that the pinned commit's upstream
+// bytes are the committed sources and that the release branch moved —
+// is the pins-staleness job's service-ca entry (tools/check-pins).
 
 // TestSourcesMatchPinnedDigests pins every committed source against
 // its recorded digest: a hand-edit or a bad re-fetch fails the build,
-// not a proof run.
+// not a create run.
 func TestSourcesMatchPinnedDigests(t *testing.T) {
 	sources, err := sourceManifests()
 	if err != nil {
@@ -41,13 +41,6 @@ func TestSourcesMatchPinnedDigests(t *testing.T) {
 		if _, ok := SourceDigests[name]; !ok {
 			t.Errorf("the %s source file carries no pin-table entry", name)
 		}
-	}
-}
-
-// TestServiceCASCRDMatchesPinnedDigest pins the committed CRD bytes.
-func TestServiceCASCRDMatchesPinnedDigest(t *testing.T) {
-	if got := sha256Hex([]byte(servicecasCRD)); got != ServiceCASCRDDigest {
-		t.Errorf("the committed servicecas CRD carries sha256:%s, want the pinned sha256:%s", got, ServiceCASCRDDigest)
 	}
 }
 

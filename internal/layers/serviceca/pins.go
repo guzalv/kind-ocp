@@ -1,6 +1,6 @@
 package serviceca
 
-// The upstream provenance of the proof's managed content. The operator
+// The upstream provenance of the layer's managed content. The operator
 // is the real origin service-ca-operator at a full 40-hex commit (the
 // release-4.22 branch), and its image is the 4.22 tag's manifest-list
 // digest, re-probed the day the pin was taken. The two pins are NOT
@@ -14,6 +14,11 @@ const (
 	// openshift's own service-ca-operator (renamed from
 	// cluster-service-ca-operator).
 	OperatorRepo = "github.com/openshift/service-ca-operator"
+
+	// OperatorBranch is the release branch the pin tracks — the branch
+	// the weekly staleness check compares the pinned commit against
+	// (a bump inside the same release cycle picks up its changes).
+	OperatorBranch = "release-4.22"
 
 	// OperatorCommit pins OperatorRepo: release-4.22, probed
 	// 2026-12-04. Every source under manifests/sources is this
@@ -34,9 +39,12 @@ const (
 	// manifest", observed live on the arm64 kind node, 2026-12-04).
 	// A single-manifest digest pulls on any node: natively on amd64
 	// (CI), under binfmt emulation on arm64 (the dev machine), where
-	// the proof must show the pods Ready or record emulation as the
-	// blocker.
+	// the rollout waits must show the pods Ready or fail naming.
 	OperatorImage = "quay.io/openshift/origin-service-ca-operator@sha256:55908dffa0fd4194486f5c2415830e67e1d120cb265d0ebc8f971135e161c487"
+
+	// OperatorImageTag is the quay.io tag the pinned digests were read
+	// from — the tag the weekly same-tag digest check re-reads.
+	OperatorImageTag = "4.22"
 
 	// OperatorImageListDigest is the 4.22 tag's manifest-list digest,
 	// recorded for provenance: the list whose only platform manifest
@@ -52,21 +60,33 @@ const (
 	// the build instead of silently floating.
 	UpstreamFloatingImage = "quay.io/openshift/origin-service-ca-operator:v4.0"
 
-	// PayloadVersion is the version the proof's ClusterVersion
-	// status and FeatureGate status entry carry. The operator's
-	// startup blocks on library-go's FeatureGateAccess until a
-	// FeatureGate/cluster status entry matches the version the
-	// ClusterVersion status reports — both are written under this
-	// one constant so they cannot drift apart. 4.22.0 pairs with the
-	// pinned release-4.22 commit.
+	// PayloadVersion is the version the layer's ClusterVersion status
+	// and FeatureGate status entry carry. The operator's startup
+	// blocks on library-go's FeatureGateAccess until a FeatureGate/
+	// cluster status entry matches the version the ClusterVersion
+	// status reports — both are written under this one constant so
+	// they cannot drift apart. 4.22.0 pairs with the pinned
+	// release-4.22 commit.
 	PayloadVersion = "4.22.0"
+
+	// ServiceCASCRDName is the servicecas CRD the operator's
+	// pre-required ServiceCA CR needs. The openshift-api-crds layer
+	// owns the CRD (its CRDSources table, digest-pinned against the
+	// same openshift/api commit go.mod pins); the layer's preflight
+	// reads it by this name and refuses to run before it is
+	// Established, so a missing platform layer fails in seconds with
+	// the reason, not at the asset apply.
+	ServiceCASCRDName = "servicecas.operator.openshift.io"
 )
 
 // SourceDigests is the SHA-256 of every committed source manifest,
 // keyed by its file name under manifests/sources. The render test
 // pins the committed bytes against this table — a hand-edit or a
-// bad re-fetch fails the build, not a proof run. A bump of
-// OperatorCommit re-fetches the sources and rewrites this table.
+// bad re-fetch fails the build, not a create run — and the weekly
+// staleness check re-reads the pinned commit's bytes against it, so
+// a pin bumped without re-fetching the sources is reported, not
+// silently honored. A bump of OperatorCommit re-fetches the sources
+// and rewrites this table.
 var SourceDigests = map[string]string{
 	"0000_10_openshift_service-ca_00_namespace.yaml":                      "fde3d7949b07d7a15c102231ee0686453097305dd4985c548d87ec9090133daf",
 	"0000_10_openshift_service-ca_01_networkpolicy.yaml":                  "52018d93ca77e0f1f30bbe71d8c105f85e280998f8d3e05521e67be16f3e027d",
@@ -82,20 +102,3 @@ var SourceDigests = map[string]string{
 	"05_deploy.yaml":          "a47d0d964d8b84e211787f054b5376bea3619f4442cad0525a1ea95499f607a0",
 	"07_clusteroperator.yaml": "931f5641c611c752318973b5d89f1615503031228971b6bf9b870e6f864140a6",
 }
-
-// ServiceCASCRD is the servicecas.operator.openshift.io CRD's identity:
-// the pinned openshift/api module's manifest — the same module the
-// openshift-api-crds layer pins (its commit is recorded there, in
-// pin_gen.go) — committed verbatim under manifests/, with the digest
-// that binds the committed bytes. The layer's 19-CRD table does not
-// carry this CRD, so the proof applies it itself; the layer increment
-// moves it into the table.
-const (
-	// ServiceCASCRDName is the CRD's metadata.name.
-	ServiceCASCRDName = "servicecas.operator.openshift.io"
-
-	// ServiceCASCRDDigest is the SHA-256 of the committed
-	// manifests/servicecas.crd.yaml, computed from the pinned
-	// openshift/api module's bytes.
-	ServiceCASCRDDigest = "d5c09f53951271fa946392657a3b76055b332ff7d50c3de9c215c6afa70db96e"
-)

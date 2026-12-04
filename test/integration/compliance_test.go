@@ -13,6 +13,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
@@ -33,16 +34,19 @@ func TestComplianceOperatorFitness(t *testing.T) {
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 
-	// The layer's default watched namespace is deliberately generic
-	// (the layer's own probe, no consumer), while the proof's scanner
-	// pods need the UID injection in the proof's own operator
-	// namespace — so this test's clusters set watchedNamespaces there
-	// explicitly, through the exported constant, never by relying on
-	// the layer's default.
+	// The layer's default watched namespaces are the neutral probe
+	// namespace and the service-ca layer's operand namespace (the
+	// platform pod whose admission needs a UID), while the proof's
+	// scanner pods need the UID injection in the proof's own operator
+	// namespace too — so this test's clusters set watchedNamespaces to
+	// the union, through the exported constants, never by relying on
+	// the layer's default: an override replaces the whole list, and
+	// dropping openshift-service-ca would fail the service-ca layer
+	// this full-profile cluster also applies.
 	var scc struct {
 		SCC yaml.Node `yaml:"scc-admission"`
 	}
-	if err := yaml.Unmarshal([]byte("scc-admission:\n  watchedNamespaces: ["+compliance.OperatorNamespace+"]\n"), &scc); err != nil {
+	if err := yaml.Unmarshal([]byte("scc-admission:\n  watchedNamespaces: ["+compliance.OperatorNamespace+", "+serviceca.OperandNamespace+"]\n"), &scc); err != nil {
 		t.Fatal(err)
 	}
 	client, cfg := testClientAt(t, prefix, filepath.Join(t.TempDir(), "state"), func(cfg *config.Config) {

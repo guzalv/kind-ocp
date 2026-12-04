@@ -1,9 +1,9 @@
 package serviceca
 
-// The committed manifests: the upstream sources the render assembles,
-// the servicecas CRD, and the rendered operator asset. Embedded and
-// read through the loader in serviceca.go; the render test pins every
-// committed byte against the pin tables.
+// The committed manifests: the upstream sources the render assembles
+// and the rendered operator asset. Embedded and read through the
+// loader in serviceca.go; the render test pins every committed byte
+// against the pin tables.
 
 import (
 	"embed"
@@ -15,9 +15,6 @@ var sourceFS embed.FS
 
 //go:embed manifests/operator.yaml
 var operatorAsset string
-
-//go:embed manifests/servicecas.crd.yaml
-var servicecasCRD string
 
 // assetPath is the operator asset's path inside this package, for
 // error messages.

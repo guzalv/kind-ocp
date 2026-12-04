@@ -1,6 +1,6 @@
 package serviceca
 
-// The contract checks: everything the proof asserts about the bytes
+// The contract checks: everything the layer asserts about the bytes
 // the service-ca mints, verified cryptographically — a certificate
 // that chains to the published CA, SANs that are exactly the two
 // service DNS names, a key that pairs with the certificate, and an
@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -30,7 +29,7 @@ const (
 // ClusterIP service's certificate: the two service DNS names, short
 // and cluster-local (the operand's certSubjectsForService with the
 // dnsSuffix it is started with, "cluster.local"). A headless service
-// would add the pod wildcards; the proof's Service is ClusterIP.
+// would add the pod wildcards; the check's Service is ClusterIP.
 func expectedSANs(service, namespace string) []string {
 	return []string{
 		fmt.Sprintf("%s.%s.svc", service, namespace),
@@ -43,13 +42,15 @@ func expectedSANs(service, namespace string) []string {
 // the serving certificate and whose remaining certs are the published
 // CA (the issuer writes the leaf followed by its issuing CA, so
 // clients with a stale bundle still trust it), the leaf's SAN set is
-// exactly the two expected service DNS names, it is inside its
-// validity window and usable for server auth, it chains to the
-// published CA (a verified x509 path to a CA in the bundle that is
-// distinct from the leaf — not mere byte existence, and not the leaf
-// anchoring itself), and the private key pairs with the leaf's public
-// key.
-func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte) error {
+// exactly the two expected service DNS names and nothing else (no IP,
+// email, or URI SANs, and not a CA certificate itself — a CA offered
+// as the serving leaf is refused, not trusted because it verifies),
+// it is inside its validity window and usable for server auth, it
+// chains to the published CA (a verified x509 path to a CA in the
+// bundle that is distinct from the leaf — not mere byte existence,
+// and not the leaf anchoring itself), and the private key pairs with
+// the leaf's public key.
+func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace string) error {
 	chain, err := parseCerts(crtPEM, "tls.crt")
 	if err != nil {
 		return err
@@ -62,15 +63,21 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte) error {
 	if len(chain) > 1 && !sameCertSet(chain[1:], published) {
 		return errors.New("tls.crt carries chain certificates that are not the published CA bundle (the issuer writes the leaf followed by its issuing CA)")
 	}
-	want := expectedSANs(ProofService, ProofNamespace)
+	want := expectedSANs(service, namespace)
 	if !sameNames(leaf.DNSNames, want) {
 		return fmt.Errorf("the certificate's SANs are %v, want exactly %v", leaf.DNSNames, want)
+	}
+	if len(leaf.IPAddresses) > 0 || len(leaf.EmailAddresses) > 0 || len(leaf.URIs) > 0 {
+		return fmt.Errorf("the certificate carries SANs beyond the DNS names (IPs: %d, emails: %d, URIs: %d): the issuer writes DNS names only, so only DNS names are constrained", len(leaf.IPAddresses), len(leaf.EmailAddresses), len(leaf.URIs))
+	}
+	if leaf.IsCA {
+		return errors.New("the serving certificate is itself a CA — a CA offered as the serving leaf is refused, not trusted because it verifies")
 	}
 	now := time.Now()
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 		return fmt.Errorf("the certificate is outside its validity window (%s to %s)", leaf.NotBefore, leaf.NotAfter)
 	}
-	if err := verifyServingPath(leaf, published, now); err != nil {
+	if err := verifyServingPath(leaf, published, now, service, namespace); err != nil {
 		return fmt.Errorf("the certificate does not chain to the published CA: %w", err)
 	}
 	// tls.X509KeyPair pairs tls.key with tls.crt's first certificate
@@ -87,7 +94,7 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte) error {
 // published CA (the same certificate set, compared by DER), and it
 // anchors the serving certificate through a verified x509 path to a
 // CA distinct from the leaf — the two halves of the contract meeting.
-func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte) error {
+func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte, service, namespace string) error {
 	injected, err := parseCerts(injectedPEM, "the injected service-ca.crt bundle")
 	if err != nil {
 		return err
@@ -103,7 +110,7 @@ func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyServingPath(chain[0], injected, time.Now()); err != nil {
+	if err := verifyServingPath(chain[0], injected, time.Now(), service, namespace); err != nil {
 		return fmt.Errorf("the injected bundle does not anchor the minted serving certificate: %w", err)
 	}
 	return nil
@@ -118,7 +125,7 @@ func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte) error {
 // serving leaf would otherwise anchor itself. The signer the operand
 // mints is a real CA (IsCA, BasicConstraintsValid — library-go's CA
 // template), so requiring a CA root costs the genuine bundle nothing.
-func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now time.Time) error {
+func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now time.Time, service, namespace string) error {
 	for _, cert := range bundle {
 		if cert.Equal(leaf) {
 			return errors.New("the bundle carries the serving certificate itself — a CA bundle must anchor the serving certificate, not be it")
@@ -129,7 +136,7 @@ func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now t
 		pool.AddCert(cert)
 	}
 	chains, err := leaf.Verify(x509.VerifyOptions{
-		DNSName:     expectedSANs(ProofService, ProofNamespace)[0],
+		DNSName:     expectedSANs(service, namespace)[0],
 		Roots:       pool,
 		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		CurrentTime: now,
@@ -208,19 +215,4 @@ func sameCertSet(a, b []*x509.Certificate) bool {
 		}
 	}
 	return true
-}
-
-// subjectLine renders one certificate's subject for the proof's log
-// record.
-func subjectLine(cert *x509.Certificate) string {
-	return cert.Subject.String() + " valid " + cert.NotAfter.Format(time.RFC3339)
-}
-
-// renderSubjects renders a bundle's subjects for logs.
-func renderSubjects(certs []*x509.Certificate) string {
-	var parts []string
-	for _, cert := range certs {
-		parts = append(parts, subjectLine(cert))
-	}
-	return strings.Join(parts, "; ")
 }

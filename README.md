@@ -178,13 +178,25 @@ proven by neither:
   (`env.openshift: false` for both charts): StackRox's OpenShift
   deployment mode — the SCC and Route paths — is not exercised and not
   supported by the example.
+- The **service-ca layer's check** proves the service-serving-cert
+  annotation contract live on every full-profile cluster: an annotated
+  Service's minted secret chains cryptographically to the published
+  CA, and an annotated ConfigMap's injected bundle anchors it — from
+  a fixture namespace the check removes before returning.
 - The **Strimzi example** deploys the Strimzi Kafka operator through
   OLM from its own pinned community catalog on every cluster, a source
   Kafka on cluster 1, and a target Kafka plus one MirrorMaker 2 on
   every cluster 2..N, and proves the replication end to end: a topic
   produced on cluster 1's source Kafka is readable — exactly this
   run's messages — from every target cluster's own Kafka.
-- **Not proven by anything**: a Central-driven scan-to-results round
+- **Not proven by anything**: CA rotation on the service-ca layer (the
+  automated 13-month rotation and intermediate-CA bridge are untested;
+  the initial signing path is what the check proves), and the
+  StackRox charts' ServiceMonitor TLS scrape path against the
+  platform's cluster-monitoring client certs (the CA-bundle injection
+  it assumes is proven; the scrape itself is not — kind-ocp's
+  monitoring layer is not the platform's cluster-monitoring stack). A
+  Central-driven scan-to-results round
   trip (a user requesting a scan in Central and Compliance results
   flowing back). No test drives a scan from Central. The scans that run
   in the proofs are operator-driven, not Central-driven.
@@ -206,14 +218,14 @@ façade), `config/`, `layers/` (the layer framework), and `provider/`
 (the runtime boundary future runtimes plug into). Implementations are
 under `internal/`: kind-as-library (`internal/provider/kind/`, pinned in
 go.mod), state, kube helpers, and `internal/layers/<name>/` for the
-eight builtin layers. Supporting trees: `assets/` (embedded manifests +
+nine builtin layers. Supporting trees: `assets/` (embedded manifests +
 webhook and controller source), `tools/` (regeneration and pinning
 tools), `test/integration/`, `examples/stackrox` and `examples/strimzi`
 (example only), and
 `internal/verify/` (the CO proof, imported only by tests, never by
 create).
 
-### The eight layers (profile `full`, in apply order)
+### The nine layers (profile `full`, in apply order)
 
 | # | Layer | What it does | Verify check |
 |---|---|---|---|
@@ -222,9 +234,10 @@ create).
 | 3 | `olm` | upstream OLM (digest-verified release manifests, SSA for the CRDs, rollout waits); drops the floating community catalog and pins the catalog-operator's `:latest` image reference | both deployments Available, `operators.coreos.com/v1alpha1` served |
 | 4 | `openshift-api-crds` | the 20 real OpenShift CRDs (config, operator, security, and route groups), fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, cached per state root | all 20 Established **and** carrying the real schema (a placeholder swap FAILs) |
 | 5 | `platform-objects` | ~20 singleton objects (namespaces, ConfigMaps, ClusterOperators…) + the standard SCC set (13, `nonroot-v2` included), ported from OpenShift and regenerable from pinned upstream commits | every SCC of the set, the four control-plane ConfigMaps, singletons with populated status |
-| 6 | `scc-admission` | a Go mutating webhook that emulates SCC UID injection — see [What is proven](#what-is-proven); its image is built at create time and loaded into each cluster | a probe pod in a watched namespace runs with the injected UID |
-| 7 | `route-shim` | a Go controller that gives Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route; `status.ingress` populated the way the real router shapes it); its image is built at create time and loaded into each cluster | a throwaway Route over a serving pod is fetched back through its NodePort, and everything is cleaned up |
-| 8 | `monitoring` | the `monitoring.coreos.com/v1` CRDs plus the prometheus operator through a pinned OLM catalog, and one kind-scale Prometheus instance in `openshift-monitoring` — the surface a deploying consumer's OpenShift mode needs (the StackRox charts' ServiceMonitors and PrometheusRules land there); the instance's web listener is closed to workloads by a default-deny NetworkPolicy on the governing Service's pod set (the pinned operand's CVE-2026-42154 has no fixed release inside the pinned operator's matrix — the boundary is the compensating control) | a proof exporter is scraped through a chart-shaped ServiceMonitor, a chart-shaped PrometheusRule's group is loaded and evaluated, both read through the Prometheus HTTP API, and the web listener's closure is proven live: one benign dialer pod from the workload namespace runs a control dial that must connect and a verdict dial the boundary must refuse |
+| 6 | `scc-admission` | a Go mutating webhook that emulates SCC UID injection — see [What is proven](#what-is-proven); its image is built at create time and loaded into each cluster; its default watched namespaces are the neutral `scc-probe` and `openshift-service-ca` (the service-ca layer's operand, whose pods need a UID injected to run — an override replaces the whole list) | a probe pod in a watched namespace runs with the injected UID |
+| 7 | `service-ca` | the real origin service-ca-operator rendered verbatim from its pinned upstream manifests (both image refs digest-pinned), installed CVO-less — the FeatureGate/ClusterVersion status its startup blocks on and the namespaces it writes into are the layer's own applies; both service-ca namespaces are admin-only (upstream cluster-admin binding; the operand mounts the cluster's signing key) | both Deployments Available on the pinned image, the ClusterOperator reporting Available=True and Degraded=False explicitly, the published CA bundle a valid in-window CA, and the annotation contract proven live in a fixture namespace the check removes |
+| 8 | `route-shim` | a Go controller that gives Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route; `status.ingress` populated the way the real router shapes it); its image is built at create time and loaded into each cluster | a throwaway Route over a serving pod is fetched back through its NodePort, and everything is cleaned up |
+| 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs plus the prometheus operator through a pinned OLM catalog, and one kind-scale Prometheus instance in `openshift-monitoring` — the surface a deploying consumer's OpenShift mode needs (the StackRox charts' ServiceMonitors and PrometheusRules land there); the instance's web listener is closed to workloads by a default-deny NetworkPolicy on the governing Service's pod set (the pinned operand's CVE-2026-42154 has no fixed release inside the pinned operator's matrix — the boundary is the compensating control) | a proof exporter is scraped through a chart-shaped ServiceMonitor, a chart-shaped PrometheusRule's group is loaded and evaluated, both read through the Prometheus HTTP API, and the web listener's closure is proven live: one benign dialer pod from the workload namespace runs a control dial that must connect and a verdict dial the boundary must refuse |
 
 `minimal` applies none (a plain kind cluster). Custom profiles select any
 subset; per-cluster overrides can run one cluster differently (for example
@@ -494,8 +507,9 @@ procedure. All of them are covered by the same weekly
 | OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` |
 | openshift/api CRDs (20) | the exact commit go.mod pins (`v0.0.0-20260317165824-54a3998d81eb`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
 | platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
+| service-ca operator (layer) | `github.com/openshift/service-ca-operator@1c5d0ed7…` (release-4.22), image `origin-service-ca-operator@sha256:55908dff…` (the 4.22 tag's linux/amd64 platform manifest; the tag's manifest list `sha256:01de9dfd…` recorded for provenance), payload version `4.22.0`; the 13 source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests`, the rendered asset pinned byte-for-byte by its test | constants in `internal/layers/serviceca/pins.go` — see [docs/maintenance.md](docs/maintenance.md) |
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
-| scc-admission scope | watched namespace `scc-probe`, injected UID `1001` | `layers.scc-admission.*` |
+| scc-admission scope | watched namespaces `scc-probe` and `openshift-service-ca` (the service-ca layer's operand — its pods need the UID injection to run; an override replaces the whole list), injected UID `1001` | `layers.scc-admission.*` |
 | route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
 | route-shim scope | watched namespace `default` (consumer-neutral; the StackRox example overrides it to `stackrox`, where its charts release) | `layers.route-shim.*` |
 | monitoring catalog (layer) | the operatorhub.io bundle `prometheus@sha256:edcb67e4…` (CSV `0.70.0`; the operator and config-reloader images digest-pinned through its rewrite table, the Prometheus operand `v2.48.0` pinned beside them), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `internal/layers/monitoring/catalog` | constants in `internal/layers/monitoring/monitoringpins` — `make pin-monitoring-catalog` |
@@ -508,7 +522,9 @@ procedure. All of them are covered by the same weekly
 Defaults in this table are this checkout's (`main`). A released binary
 carries its tag's defaults: v0.2.0 and earlier still default the
 scc-admission scope to `openshift-compliance` — the neutral `scc-probe`
-default ships with the next release.
+default ships with the next release, as does the service-ca layer (and
+with it the `scc-probe` + `openshift-service-ca` watched-namespace
+default and the service-ca row above).
 
 Bump procedures for every pin, and the CI policy, live in
 [docs/maintenance.md](docs/maintenance.md).
@@ -517,7 +533,7 @@ Bump procedures for every pin, and the CI policy, live in
 
 Measured on this repo's development machine — Apple M4 Pro, macOS 27.2.1,
 Docker Desktop (daemon 28.1.1, 14 CPUs, 7.65 GiB RAM, overlayfs) — with
-`create --count 2` (profile `full`, all eight layers) unless noted. Those
+`create --count 2` (profile `full`, all nine layers) unless noted. Those
 2-cluster rows were measured at what was then the default count. The
 default became 1 on 2026-12-04, and the `create --count 1` row below is
 today's default warm create. Your
