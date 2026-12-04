@@ -29,9 +29,12 @@ const (
 	// example's crane pins (same tool, same GO-2026-6865 advisory, no
 	// reachable path in this use); this layer carries its own copy so
 	// the three pins can bump independently, and each is covered by
-	// its own staleness entry.
+	// its own staleness entry. The advisory was reassessed at
+	// v0.22.1, 2026-12-04: the release still pins compress v1.19.2
+	// (fix is v1.20.2), and this layer's reads stay gzip-only, so the
+	// claim holds.
 	CraneModule  = "github.com/google/go-containerregistry/cmd/crane"
-	CraneVersion = "v0.21.5"
+	CraneVersion = "v0.22.1"
 
 	// BundleImage is the digest-pinned operatorhub.io bundle the
 	// committed catalog manifests are extracted from — the digest the
