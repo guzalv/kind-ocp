@@ -1914,8 +1914,9 @@ Decisions beyond the sources:
     `monitoring.openshift.enabled` per what the layer actually
     proved, and re-run the StackRox install end to end on a
     kind-ocp cluster (the 2026-12-03 experiment's method: temp
-    script copy, `--set env.openshift=true`; central rollout
-    complete is the bar). The example's shrunken resource requests
+    script copy, `--set env.openshift=true` and `--latest` — the
+    script's pinned image tag is stale on Quay, user direction
+    2026-12-04; central rollout complete is the bar). The example's shrunken resource requests
     stand — chart defaults (~20.5 Gi of requests) not fitting a
     7.65 GiB daemon is a chart property, not a substrate gap.
 
