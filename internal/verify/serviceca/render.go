@@ -18,8 +18,6 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-
-	"github.com/guzalv/kind-ocp/internal/kube"
 )
 
 // renderOrder is the sources' assembly order — upstream's own filename
@@ -158,20 +156,16 @@ func extraSourceNames(sources map[string][]byte) []string {
 	return extra
 }
 
-// ValidateOperatorAsset checks the assembled asset the way the writer
-// means it: it decodes, the decoded objects are exactly the expected
-// sequence in order, and every image reference the Deployment carries
-// — the container's image and the CONTROLLER_IMAGE env — is an exact
-// digest ref. This is the belt-and-braces read of the rendered bytes:
-// the render already refuses to produce a non-digest output, and this
-// check refuses one regardless of how the bytes came to be, so a
-// hand-edit or a tooling regression fails here instead of at a pod
-// image pull.
-func ValidateOperatorAsset(asset []byte) error {
-	objs, err := kube.DecodeManifests(strings.NewReader(string(asset)))
-	if err != nil {
-		return fmt.Errorf("the operator asset does not decode: %w", err)
-	}
+// ValidateOperatorAsset checks the decoded asset the way the writer
+// means it: the objects are exactly the expected sequence in order,
+// and the operator Deployment carries the pinned image wiring — one
+// container, no init containers, its image and its single
+// CONTROLLER_IMAGE env both exactly the pinned digest. This is the
+// belt-and-braces read of the rendered bytes: the render already
+// refuses to produce a non-digest output, and this check refuses one
+// regardless of how the bytes came to be, so a hand-edit or a tooling
+// regression fails here instead of at a pod image pull.
+func ValidateOperatorAsset(objs []*unstructured.Unstructured) error {
 	want := expectedObjects()
 	if len(objs) != len(want) {
 		return fmt.Errorf("the operator asset carries %d objects, want %d", len(objs), len(want))
@@ -221,28 +215,37 @@ func expectedObjects() []objectRefLike {
 	}
 }
 
-// validateDeploymentImages reads one decoded Deployment and refuses
-// every image reference that is not an exact digest ref: the one
-// container's image and the CONTROLLER_IMAGE env's value. Both are the
-// paths upstream floats v4.0 through, so both are the paths this
-// gates.
+// validateDeploymentImages reads one decoded Deployment and enforces
+// the pinned image wiring: exactly one container and no init
+// containers (the upstream shape the render knows), and both image
+// paths — the container's image and the single CONTROLLER_IMAGE env
+// the operand inherits — exactly the pinned digest. Equality to the
+// pin subsumes the digest shape (a test pins OperatorImage's own
+// shape), so a tag or a different digest fails here; a second
+// container, a second CONTROLLER_IMAGE, or an init container is a
+// shape change upstream might make, refused rather than silently
+// passed.
 func validateDeploymentImages(obj *unstructured.Unstructured) error {
+	if init, found, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "initContainers"); found && len(init) > 0 {
+		return fmt.Errorf("the operator Deployment %s carries %d init containers, want none (the pinned upstream shape)", objectRef(obj), len(init))
+	}
 	containers, found, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
-	if err != nil || !found || len(containers) == 0 {
-		return fmt.Errorf("the operator Deployment %s carries no containers", objectRef(obj))
+	if err != nil || !found || len(containers) != 1 {
+		return fmt.Errorf("the operator Deployment %s carries %d containers, want exactly 1 (the pinned upstream shape)", objectRef(obj), len(containers))
 	}
 	container, ok := containers[0].(map[string]any)
 	if !ok {
 		return fmt.Errorf("the operator Deployment %s's container 0 is not an object", objectRef(obj))
 	}
 	image, _, _ := unstructured.NestedString(container, "image")
-	if !digestRefPattern.MatchString(image) {
-		return fmt.Errorf("the operator Deployment %s's container image %q is not an exact digest reference", objectRef(obj), image)
+	if image != OperatorImage {
+		return fmt.Errorf("the operator Deployment %s's container image %q is not the pinned %q", objectRef(obj), image, OperatorImage)
 	}
 	env, found, err := unstructured.NestedSlice(container, "env")
 	if err != nil || !found {
 		return fmt.Errorf("the operator Deployment %s carries no env", objectRef(obj))
 	}
+	controllerImageEntries := 0
 	for _, e := range env {
 		entry, ok := e.(map[string]any)
 		if !ok {
@@ -252,13 +255,16 @@ func validateDeploymentImages(obj *unstructured.Unstructured) error {
 		if name != "CONTROLLER_IMAGE" {
 			continue
 		}
+		controllerImageEntries++
 		value, _, _ := unstructured.NestedString(entry, "value")
-		if !digestRefPattern.MatchString(value) {
-			return fmt.Errorf("the operator Deployment %s's CONTROLLER_IMAGE env %q is not an exact digest reference", objectRef(obj), value)
+		if value != OperatorImage {
+			return fmt.Errorf("the operator Deployment %s's CONTROLLER_IMAGE env %q is not the pinned %q", objectRef(obj), value, OperatorImage)
 		}
-		return nil
 	}
-	return fmt.Errorf("the operator Deployment %s carries no CONTROLLER_IMAGE env (has upstream changed its image wiring?)", objectRef(obj))
+	if controllerImageEntries != 1 {
+		return fmt.Errorf("the operator Deployment %s carries %d CONTROLLER_IMAGE env entries, want exactly 1 (has upstream changed its image wiring?)", objectRef(obj), controllerImageEntries)
+	}
+	return nil
 }
 
 // objectRef renders one object reference for error messages:

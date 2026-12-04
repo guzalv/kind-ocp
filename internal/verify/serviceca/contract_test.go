@@ -21,9 +21,10 @@ import (
 // way the operand encodes serving secrets: tls.crt carries the leaf
 // followed by the issuing CA.
 type testCA struct {
-	caPEM   []byte
-	leafPEM []byte
-	leafKey []byte
+	caPEM       []byte
+	leafPEM     []byte
+	leafOnlyPEM []byte
+	leafKey     []byte
 }
 
 // mintTestCA mints a self-signed CA and a leaf certificate carrying
@@ -75,11 +76,12 @@ func mintTestCA(t *testing.T, sans []string) testCA {
 		t.Fatal(err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	leafOnlyPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
 	return testCA{
-		caPEM:   caPEM,
-		leafPEM: append(leafPEM, caPEM...),
-		leafKey: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+		caPEM:       caPEM,
+		leafPEM:     append(leafOnlyPEM, caPEM...),
+		leafOnlyPEM: leafOnlyPEM,
+		leafKey:     pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
 	}
 }
 
@@ -90,10 +92,15 @@ func TestVerifyServingSecretAcceptsWellFormedPair(t *testing.T) {
 	}
 }
 
+// TestVerifyServingSecretRefusesWrongCA pins the path-verification
+// half: tls.crt carries the leaf alone (no appended chain, so the
+// cert-set comparison has nothing to compare) and the bundle is a CA
+// that did not sign it — the refusal must come from x509 signature
+// and path verification, not from an earlier set comparison.
 func TestVerifyServingSecretRefusesWrongCA(t *testing.T) {
 	ca := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))
 	other := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))
-	if err := verifyServingSecret(ca.leafPEM, ca.leafKey, other.caPEM); err == nil {
+	if err := verifyServingSecret(ca.leafOnlyPEM, ca.leafKey, other.caPEM); err == nil {
 		t.Error("a certificate verified against a CA that did not sign it was accepted")
 	}
 }
@@ -122,6 +129,37 @@ func TestVerifyServingSecretRefusesMismatchedKey(t *testing.T) {
 	}
 }
 
+// TestVerifyServingSecretRefusesCertificateAsKey pins the key-pairing
+// check's refusal of a non-key PEM: a certificate block where the
+// private key belongs is not a private key.
+func TestVerifyServingSecretRefusesCertificateAsKey(t *testing.T) {
+	ca := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))
+	if err := verifyServingSecret(ca.leafPEM, ca.leafOnlyPEM, ca.caPEM); err == nil {
+		t.Error("a certificate PEM was accepted as the private key")
+	}
+}
+
+// TestVerifyRefusesLeafAsItsOwnCA is the regression test for the
+// review-round false positive: the serving leaf itself, with its real
+// key and no appended chain, used as the bundle. Go's x509
+// verification accepts a one-certificate path when the leaf sits in
+// the trust pool, so before the distinct-CA requirement both checks
+// accepted this fixture. A CA bundle must anchor the serving
+// certificate, not be it.
+func TestVerifyServingSecretRefusesLeafAsItsOwnCA(t *testing.T) {
+	ca := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))
+	if err := verifyServingSecret(ca.leafOnlyPEM, ca.leafKey, ca.leafOnlyPEM); err == nil {
+		t.Error("the serving certificate was accepted as its own CA bundle")
+	}
+}
+
+func TestVerifyInjectedBundleRefusesLeafAsItsOwnCA(t *testing.T) {
+	ca := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))
+	if err := verifyInjectedBundle(ca.leafOnlyPEM, ca.leafOnlyPEM, ca.leafOnlyPEM); err == nil {
+		t.Error("the serving certificate was accepted as its own injected CA bundle")
+	}
+}
+
 func TestVerifyInjectedBundleAcceptsPublishedBundle(t *testing.T) {
 	ca := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))
 	if err := verifyInjectedBundle(ca.caPEM, ca.caPEM, ca.leafPEM); err != nil {
@@ -147,17 +185,9 @@ func TestParseCertsRefusesNonCertificatePEM(t *testing.T) {
 	}
 }
 
-func TestKeyPairsRefusesNonKeyPEM(t *testing.T) {
-	ca := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))
-	certs, err := parseCerts(ca.leafPEM, "the test chain")
-	if err != nil || len(certs) == 0 {
-		t.Fatalf("the test chain does not parse: %v", err)
-	}
-	if err := keyPairs(ca.leafPEM, certs[0], "tls.crt as key"); err == nil {
-		t.Error("a certificate PEM was accepted as a private key")
-	}
-}
-
+// TestVerifyServingSecretRefusesForeignChain pins the cert-set
+// comparison: tls.crt whose appended chain cert is not the published
+// CA.
 func TestVerifyServingSecretRefusesForeignChain(t *testing.T) {
 	ca := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))
 	other := mintTestCA(t, expectedSANs(ProofService, ProofNamespace))

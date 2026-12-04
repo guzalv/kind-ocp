@@ -11,11 +11,13 @@
 // (TestNothingImportsTheProofOutsideItsConsumers enforces that), and
 // its one consumer is the tagged integration test.
 //
-// Unlike the compliance proof it is re-runnable: every apply is a
-// server-side apply under the proof's own field manager, the CRD is
-// created only when absent, and the contract half deletes its own
-// throwaway namespace first, so no wait can be satisfied by an earlier
-// run's stale state.
+// Unlike the compliance proof its applies are idempotent: every apply
+// is a server-side apply under the proof's own field manager and the
+// CRD is created only when absent, so the operator half re-applies
+// cleanly. The contract half proves in a fixture namespace it creates
+// itself and refuses to run where that name is already taken: no wait
+// can be satisfied by an earlier run's stale state, and nothing of
+// anyone else's is deleted to get there.
 package serviceca
 
 import (
@@ -109,27 +111,7 @@ const (
 	clusterOperatorTimeout = 5 * time.Minute
 
 	contractTimeout = 5 * time.Minute
-
-	namespaceGoneTimeout = 2 * time.Minute
 )
-
-// budgets carries every wait's bound, so the unit tests can drive the
-// proof against a fake apiserver with budgets the test can out-live.
-type budgets struct {
-	preflight, crdEstablished, operatorRollout, operandRollout, clusterOperator, contract, namespaceGone time.Duration
-}
-
-func defaultBudgets() budgets {
-	return budgets{
-		preflight:       preflightTimeout,
-		crdEstablished:  crdEstablishedTimeout,
-		operatorRollout: operatorRolloutTimeout,
-		operandRollout:  operandRolloutTimeout,
-		clusterOperator: clusterOperatorTimeout,
-		contract:        contractTimeout,
-		namespaceGone:   namespaceGoneTimeout,
-	}
-}
 
 // Options configures one proof run.
 type Options struct {
@@ -152,10 +134,6 @@ type Options struct {
 // deployment proof, not a check); the caller owns the cluster's
 // lifecycle around it.
 func Prove(ctx context.Context, opts Options) error {
-	return prove(ctx, opts, defaultBudgets())
-}
-
-func prove(ctx context.Context, opts Options, b budgets) error {
 	if opts.KubeconfigPath == "" {
 		return errors.New("service-ca proof: KubeconfigPath is required")
 	}
@@ -178,7 +156,7 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 
 	// Preflight: a cluster without the platform layers fails here, in
 	// seconds with the reason, not at a rollout wait's timeout.
-	preflightCtx, cancel := context.WithTimeout(ctx, b.preflight)
+	preflightCtx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	served, err := kube.GroupVersionServed(preflightCtx, client.Discovery, "config.openshift.io/v1")
 	cancel()
 	if err != nil {
@@ -187,12 +165,12 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	if !served {
 		return fmt.Errorf("API config.openshift.io/v1 is not served: the operator's FeatureGate and ClusterVersion preconditions need the real CRDs — was the full-profile create run first?")
 	}
-	if err := requireMasterLabeledNode(ctx, client, b.preflight); err != nil {
+	if err := requireMasterLabeledNode(ctx, client); err != nil {
 		return err
 	}
 
 	// The servicecas CRD before the ServiceCA CR that is its kind.
-	if err := applyServiceCASCRD(ctx, client, log, b.crdEstablished); err != nil {
+	if err := applyServiceCASCRD(ctx, client, log); err != nil {
 		return err
 	}
 
@@ -207,12 +185,13 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	}
 
 	// The rendered operator asset: the pinned commit's own manifests,
-	// both image refs digest-pinned, in the CVO's order.
+	// both image refs digest-pinned, in the CVO's order — decoded once
+	// for both the validation and the apply.
 	asset, err := kube.DecodeManifests(strings.NewReader(operatorAsset))
 	if err != nil {
 		return fmt.Errorf("decoding the committed operator asset (%s): %w", assetPath, err)
 	}
-	if err := ValidateOperatorAsset([]byte(operatorAsset)); err != nil {
+	if err := ValidateOperatorAsset(asset); err != nil {
 		return fmt.Errorf("the committed operator asset (%s): %w", assetPath, err)
 	}
 	log.Info("applying the service-ca-operator", "objects", len(asset),
@@ -232,33 +211,33 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	}
 
 	// The operator, then the operand it self-applies from bindata.
-	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, OperatorDeployment, b.operatorRollout); err != nil {
+	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, OperatorDeployment, operatorRolloutTimeout); err != nil {
 		return fmt.Errorf("the service-ca-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w", err)
 	}
 	log.Info("the service-ca-operator is running", "namespace", OperatorNamespace)
 
-	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperandNamespace, OperandDeployment, b.operandRollout); err != nil {
+	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperandNamespace, OperandDeployment, operandRolloutTimeout); err != nil {
 		return fmt.Errorf("the service-ca operand Deployment did not roll out (the operator applies it from its own bindata — read the operator pod's log for the apply error): %w", err)
 	}
 	log.Info("the service-ca operand is running", "namespace", OperandNamespace)
 
 	// The ClusterOperator the way a consumer reads it: conditions
 	// observed and recorded, Available required.
-	conditions, err := waitForClusterOperator(ctx, client, b.clusterOperator)
+	conditions, err := waitForClusterOperator(ctx, client)
 	if err != nil {
 		return err
 	}
 	log.Info("the ClusterOperator reports", "name", ClusterOperatorName, "conditions", conditions)
 
-	return proveContract(ctx, client, log, b)
+	return proveContract(ctx, client, log)
 }
 
 // requireMasterLabeledNode fails fast when no node carries the master
 // role label both Deployments select: the node-labels layer's
 // contract, checked before a rollout wait can burn its budget on a
 // Deployment that can never schedule.
-func requireMasterLabeledNode(ctx context.Context, client *kube.Client, budget time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, budget)
+func requireMasterLabeledNode(ctx context.Context, client *kube.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
 	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -277,7 +256,7 @@ func requireMasterLabeledNode(ctx context.Context, client *kube.Client, budget t
 // bootstrap's own CRD writes — and waits for it to reach Established:
 // the ServiceCA CR apply that follows is refused until the apiserver
 // serves the kind.
-func applyServiceCASCRD(ctx context.Context, client *kube.Client, log *slog.Logger, budget time.Duration) error {
+func applyServiceCASCRD(ctx context.Context, client *kube.Client, log *slog.Logger) error {
 	if got := sha256Hex([]byte(servicecasCRD)); got != ServiceCASCRDDigest {
 		return fmt.Errorf("the committed %s carries sha256:%s, want the pinned sha256:%s — the CRD bytes and the pin have drifted apart", "manifests/servicecas.crd.yaml", got, ServiceCASCRDDigest)
 	}
@@ -292,7 +271,7 @@ func applyServiceCASCRD(ctx context.Context, client *kube.Client, log *slog.Logg
 	if !created {
 		log.Info("the servicecas CRD is already present; leaving it as installed", "name", ServiceCASCRDName)
 	}
-	if err := kube.WaitForCRDsEstablished(ctx, client.Dynamic, budget, []string{ServiceCASCRDName}); err != nil {
+	if err := kube.WaitForCRDsEstablished(ctx, client.Dynamic, crdEstablishedTimeout, []string{ServiceCASCRDName}); err != nil {
 		return fmt.Errorf("the %s CRD did not reach Established: %w", ServiceCASCRDName, err)
 	}
 	return nil
@@ -421,9 +400,9 @@ func featureGateStatus() *unstructured.Unstructured {
 // conditions, then requires Available=True and Degraded=False — the
 // operator's own verdict on its CVO-less run — and returns the
 // conditions as observed for the record.
-func waitForClusterOperator(ctx context.Context, client *kube.Client, budget time.Duration) (string, error) {
+func waitForClusterOperator(ctx context.Context, client *kube.Client) (string, error) {
 	var observed string
-	err := kube.WaitForCondition(ctx, budget,
+	err := kube.WaitForCondition(ctx, clusterOperatorTimeout,
 		fmt.Sprintf("the ClusterOperator %s to report conditions", ClusterOperatorName),
 		fmt.Sprintf("the ClusterOperator %s reported no conditions", ClusterOperatorName),
 		func(ctx context.Context) (bool, string) {
@@ -511,10 +490,11 @@ func renderConditions(conditions []any) string {
 // proveContract proves the annotation contract live from a fresh
 // namespace: the annotated Service's named secret with a certificate
 // chaining to the published CA, and the annotated ConfigMap's injected
-// CA bundle. The namespace is deleted first — a leftover from an
-// interrupted run must not satisfy the waits with stale state.
-func proveContract(ctx context.Context, client *kube.Client, log *slog.Logger, b budgets) error {
-	if err := resetProofNamespace(ctx, client, b.namespaceGone); err != nil {
+// CA bundle. The namespace is created by this run — if the name is
+// already taken, the proof fails there rather than proving into (or
+// deleting) someone else's state.
+func proveContract(ctx context.Context, client *kube.Client, log *slog.Logger) error {
+	if err := createProofNamespace(ctx, client); err != nil {
 		return err
 	}
 	log.Info("proving the serving-cert annotation contract",
@@ -523,7 +503,7 @@ func proveContract(ctx context.Context, client *kube.Client, log *slog.Logger, b
 		return fmt.Errorf("applying the proof's contract objects: %w", err)
 	}
 
-	crt, key, err := waitForServingSecret(ctx, client, b.contract)
+	crt, key, err := waitForServingSecret(ctx, client)
 	if err != nil {
 		return err
 	}
@@ -543,7 +523,7 @@ func proveContract(ctx context.Context, client *kube.Client, log *slog.Logger, b
 		"secret", ProofSecretName, "sans", strings.Join(expectedSANs(ProofService, ProofNamespace), ","))
 
 	log.Info("proving the CA-bundle injection contract", "configmap", ProofConfigMap)
-	injected, err := waitForInjectedBundle(ctx, client, b.contract)
+	injected, err := waitForInjectedBundle(ctx, client)
 	if err != nil {
 		return err
 	}
@@ -554,32 +534,20 @@ func proveContract(ctx context.Context, client *kube.Client, log *slog.Logger, b
 	return nil
 }
 
-// resetProofNamespace deletes a leftover proof namespace and waits for
-// the name to be free, then creates a fresh one: the contract waits
-// must observe this run's objects, not an earlier run's.
-func resetProofNamespace(ctx context.Context, client *kube.Client, budget time.Duration) error {
-	if err := client.Clientset.CoreV1().Namespaces().Delete(ctx, ProofNamespace, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("deleting a leftover %s namespace: %w", ProofNamespace, err)
-	}
-	if err := kube.WaitForCondition(ctx, budget,
-		fmt.Sprintf("the %s namespace to be gone", ProofNamespace),
-		fmt.Sprintf("the %s namespace is still held", ProofNamespace),
-		func(ctx context.Context) (bool, string) {
-			_, err := client.Clientset.CoreV1().Namespaces().Get(ctx, ProofNamespace, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return true, ""
-			}
-			if err != nil {
-				return false, err.Error()
-			}
-			return false, "an object holds the namespace's deletion"
-		}); err != nil {
-		return err
-	}
+// createProofNamespace creates the fixed fixture namespace the
+// contract is proven in, refusing when the name is already taken: the
+// proof runs on a disposable cluster its consumer owns, so an existing
+// namespace of that name is state this run did not create — deleting
+// it would be destructive without ownership, and proving into it
+// could satisfy the contract waits with a stale secret.
+func createProofNamespace(ctx context.Context, client *kube.Client) error {
 	_, err := client.Clientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: ProofNamespace},
 	}, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("the %s namespace already exists — this proof creates its own fixture namespace and must not prove into (or delete) state it did not create; was the cluster not disposed after an earlier run?", ProofNamespace)
+		}
 		return fmt.Errorf("creating the %s namespace: %w", ProofNamespace, err)
 	}
 	return nil
@@ -626,8 +594,8 @@ func contractObjects() []*unstructured.Unstructured {
 
 // waitForServingSecret waits until the annotated Service's named
 // secret exists with both TLS keys, and returns their bytes.
-func waitForServingSecret(ctx context.Context, client *kube.Client, budget time.Duration) (crt, key []byte, err error) {
-	err = kube.WaitForCondition(ctx, budget,
+func waitForServingSecret(ctx context.Context, client *kube.Client) (crt, key []byte, err error) {
+	err = kube.WaitForCondition(ctx, contractTimeout,
 		fmt.Sprintf("the %s secret to be minted", ProofSecretName),
 		fmt.Sprintf("the %s secret was not minted", ProofSecretName),
 		func(ctx context.Context) (bool, string) {
@@ -662,9 +630,9 @@ func readPublishedCA(ctx context.Context, client *kube.Client) ([]byte, error) {
 
 // waitForInjectedBundle waits until the annotated ConfigMap carries
 // the service-ca.crt key, and returns its bytes.
-func waitForInjectedBundle(ctx context.Context, client *kube.Client, budget time.Duration) ([]byte, error) {
+func waitForInjectedBundle(ctx context.Context, client *kube.Client) ([]byte, error) {
 	var injected []byte
-	err := kube.WaitForCondition(ctx, budget,
+	err := kube.WaitForCondition(ctx, contractTimeout,
 		fmt.Sprintf("the %s ConfigMap to get its CA bundle injected", ProofConfigMap),
 		fmt.Sprintf("the %s ConfigMap got no CA bundle injected", ProofConfigMap),
 		func(ctx context.Context) (bool, string) {

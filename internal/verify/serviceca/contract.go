@@ -8,6 +8,7 @@ package serviceca
 // would prove nothing about who signed what.
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -44,9 +45,10 @@ func expectedSANs(service, namespace string) []string {
 // clients with a stale bundle still trust it), the leaf's SAN set is
 // exactly the two expected service DNS names, it is inside its
 // validity window and usable for server auth, it chains to the
-// published CA (verified with x509 verification against the bundle as
-// the trust roots, matching one of the SANs — not mere byte
-// existence), and the private key pairs with the leaf's public key.
+// published CA (a verified x509 path to a CA in the bundle that is
+// distinct from the leaf — not mere byte existence, and not the leaf
+// anchoring itself), and the private key pairs with the leaf's public
+// key.
 func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte) error {
 	chain, err := parseCerts(crtPEM, "tls.crt")
 	if err != nil {
@@ -68,20 +70,14 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte) error {
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 		return fmt.Errorf("the certificate is outside its validity window (%s to %s)", leaf.NotBefore, leaf.NotAfter)
 	}
-	roots := x509.NewCertPool()
-	for _, cert := range published {
-		roots.AddCert(cert)
+	if err := verifyServingPath(leaf, published, now); err != nil {
+		return fmt.Errorf("the certificate does not chain to the published CA: %w", err)
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{
-		DNSName:     want[0],
-		Roots:       roots,
-		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		CurrentTime: now,
-	}); err != nil {
-		return fmt.Errorf("the certificate does not chain to the published CA (x509 verification): %w", err)
-	}
-	if err := keyPairs(keyPEM, leaf, "tls.key"); err != nil {
-		return err
+	// tls.X509KeyPair pairs tls.key with tls.crt's first certificate
+	// (the leaf), in every key form the operand writes, without this
+	// package owning key parsing.
+	if _, err := tls.X509KeyPair(crtPEM, keyPEM); err != nil {
+		return fmt.Errorf("tls.key does not pair with the certificate: %w", err)
 	}
 	return nil
 }
@@ -89,8 +85,8 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte) error {
 // verifyInjectedBundle checks the bundle the injector wrote into the
 // annotated ConfigMap: it parses as a certificate bundle, it is the
 // published CA (the same certificate set, compared by DER), and it
-// verifies the serving certificate — the two halves of the contract
-// meeting, the injected bundle actually anchoring the minted cert.
+// anchors the serving certificate through a verified x509 path to a
+// CA distinct from the leaf — the two halves of the contract meeting.
 func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte) error {
 	injected, err := parseCerts(injectedPEM, "the injected service-ca.crt bundle")
 	if err != nil {
@@ -103,20 +99,47 @@ func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte) error {
 	if !sameCertSet(injected, published) {
 		return errors.New("the injected bundle is not the published CA bundle (the certificate sets differ)")
 	}
-	pool := x509.NewCertPool()
-	for _, cert := range injected {
-		pool.AddCert(cert)
-	}
 	chain, err := parseCerts(crtPEM, "tls.crt")
 	if err != nil {
 		return err
 	}
-	if _, err := chain[0].Verify(x509.VerifyOptions{
-		DNSName:   expectedSANs(ProofService, ProofNamespace)[0],
-		Roots:     pool,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}); err != nil {
-		return fmt.Errorf("the injected bundle does not verify the minted serving certificate: %w", err)
+	if err := verifyServingPath(chain[0], injected, time.Now()); err != nil {
+		return fmt.Errorf("the injected bundle does not anchor the minted serving certificate: %w", err)
+	}
+	return nil
+}
+
+// verifyServingPath runs the x509 path verification of the serving
+// leaf against a bundle and requires the verified path to end at a CA
+// in the bundle that is distinct from the leaf. The distinct-CA
+// requirement is load-bearing: Go accepts a one-certificate path when
+// the leaf itself sits in the trust pool — no signature check, the
+// pool cert is the anchor — so a bundle whose certificate is the
+// serving leaf would otherwise anchor itself. The signer the operand
+// mints is a real CA (IsCA, BasicConstraintsValid — library-go's CA
+// template), so requiring a CA root costs the genuine bundle nothing.
+func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now time.Time) error {
+	for _, cert := range bundle {
+		if cert.Equal(leaf) {
+			return errors.New("the bundle carries the serving certificate itself — a CA bundle must anchor the serving certificate, not be it")
+		}
+	}
+	pool := x509.NewCertPool()
+	for _, cert := range bundle {
+		pool.AddCert(cert)
+	}
+	chains, err := leaf.Verify(x509.VerifyOptions{
+		DNSName:     expectedSANs(ProofService, ProofNamespace)[0],
+		Roots:       pool,
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		CurrentTime: now,
+	})
+	if err != nil {
+		return err
+	}
+	root := chains[0][len(chains[0])-1]
+	if len(chains[0]) < 2 || !root.IsCA || !root.BasicConstraintsValid {
+		return errors.New("no verified path from the serving certificate to a CA in the bundle that is distinct from it")
 	}
 	return nil
 }
@@ -144,38 +167,6 @@ func parseCerts(body []byte, what string) ([]*x509.Certificate, error) {
 		return nil, fmt.Errorf("%s carries no PEM certificate", what)
 	}
 	return certs, nil
-}
-
-// keyPairs checks that keyPEM is the private key of cert: parsed as
-// one of the key forms the operand writes, and equal in public key to
-// the certificate's.
-func keyPairs(keyPEM []byte, cert *x509.Certificate, what string) error {
-	block, _ := pem.Decode(keyPEM)
-	if block == nil {
-		return fmt.Errorf("%s carries no PEM block", what)
-	}
-	var public any
-	if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
-		public = key.Public()
-	} else if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-		public = key.Public()
-	} else if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
-		public = key
-	} else {
-		return fmt.Errorf("%s is neither an ECDSA nor an RSA private key", what)
-	}
-	if !publicKeysEqual(public, cert.PublicKey) {
-		return fmt.Errorf("%s does not pair with the certificate's public key", what)
-	}
-	return nil
-}
-
-// publicKeysEqual compares two public keys through their encoded
-// forms: the crypto interfaces carry no equality.
-func publicKeysEqual(a, b any) bool {
-	aDER, errA := x509.MarshalPKIXPublicKey(a)
-	bDER, errB := x509.MarshalPKIXPublicKey(b)
-	return errA == nil && errB == nil && string(aDER) == string(bDER)
 }
 
 // sameNames reports whether got is exactly want as a set.

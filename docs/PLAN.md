@@ -1910,7 +1910,20 @@ Decisions beyond the sources:
     TLS scrape path (`caFile`, `metrics-client-certs`) also assumes
     real cluster-monitoring client certs — this increment proves
     what works and records what remains unproven, rather than
-    silently claiming parity.
+    silently claiming parity. Carried into this increment, recorded
+    here so planning from this checklist alone cannot drop them:
+    move the servicecas CRD into the openshift-api-crds layer's
+    CRDSources per the Route-CRD precedent, updating every
+    "19 CRDs" reference (the in-probe apply was increment 1's
+    no-layer scope, §14); the check-pins inventory and
+    README/maintenance entries for the new pins, deferred from
+    increment 1 per the scope brief; decide whether the scc-admission
+    layer watching openshift-service-ca becomes the layer's default
+    or stays the consumer's setting (the operand needs SCC UID
+    injection — §14's open fidelity question); and revisit the
+    recorded fidelity limits the layer can lift — the synthetic
+    FeatureGate/ClusterVersion status, the excluded 0000_90
+    monitoring manifests, and CA rotation (untested).
   - [ ] 3. **Flip the example's pin.** With the layer proven,
     change `env.openshift: false` to true in
     examples/stackrox/helm.go, keeping or dropping
@@ -7209,11 +7222,13 @@ contract.** No fallback signer is needed. The probe lives in
 `internal/verify/serviceca` — a deployment proof in the compliance
 proof's shape (own field manager, unreachable from the create path,
 enforced by an import-boundary test; one consumer, the tagged
-integration test `TestServiceCACVOLessProof`), but re-runnable where
-the compliance proof is one-shot: every apply is an idempotent
-server-side apply, the CRD is created only when absent, and the
-contract half deletes its throwaway namespace first so no wait can be
-satisfied by an earlier run's state. The committed content: the 13
+integration test `TestServiceCACVOLessProof`). Every apply is an
+idempotent server-side apply under the proof's own field manager and
+the CRD is created only when absent, so the operator half re-applies
+cleanly; the contract half proves in a fixture namespace it creates
+itself and refuses to run where that name is already taken (the
+review round replaced increment 1's delete-first reset — see the
+review-round record below). The committed content: the 13
 upstream source manifests verbatim (per-file SHA-256 pinned in
 `SourceDigests`), the deterministic render's output committed beside
 them (a test proves rendering the sources reproduces it
@@ -7314,10 +7329,12 @@ four tests (the pin-shape, the undigested-pin refusal, the
 tagged-asset refusal, and the byte-identity render). The hermetic
 suite passes fresh (`-count=1`), `go vet` is clean plain and with
 the integration tag, golangci-lint reports 0 issues repo-wide, and
-the new package passes under `-race`. (`go test -overlay` was tried
-first, the §13-style method, but this Go install silently ignores
-the flag — a broken-file overlay still builds — so the mutations ran
-against the working tree with verified restore.)
+the new package passes under `-race`. (An increment-1 note here
+claimed `go test -overlay` was silently ignored by this Go install;
+that was wrong — go1.27.4 darwin/arm64 honors the flag, re-proved
+both by the verification pass and by the review round's mutations
+below. Why the first overlay attempt appeared inert is unknown; the
+working-tree mutation evidence was and remains valid.)
 
 Fidelity limits, recorded: CA rotation (the 13-month automated
 rotation, the intermediate-CA bridge, the stale-bundle client path
@@ -7334,4 +7351,86 @@ Scope held: the probe package, its committed manifests, the tagged
 integration test, this record, and the §7 checkbox — no layer,
 registry, profile, example, or tooling changes, no signer code.
 
+### The review round (increment 1)
 
+The verification pass approved with four non-blocking record-accuracy
+findings (all folded into this round: the overlay-method correction
+above, the stale serviceca.go comment claiming fake-apiserver unit
+tests — the struct it documented is now gone, the deferred-task
+checklist now written into §7's increment 2, and the test-count
+hygiene). The review requested changes: one P1 on the contract
+checks, one simplicity gate. Both landed within the same scope.
+
+**The P1: the leaf as its own CA.** The review reproduced a real hole
+in both contract checks: the serving leaf itself — its real key, no
+appended chain — offered as the published and injected bundle passed
+both. Go's x509 verification accepts a one-certificate path when the
+certificate sits in the trust pool (a pool cert is an anchor; no
+signature is checked), so the leaf's presence in the bundle was
+effectively self-anchoring. The fix is one helper both checks share
+(`verifyServingPath`): the bundle must not carry the serving
+certificate at all, the x509 path verification must succeed, and the
+verified chain must end at a CA in the bundle that is distinct from
+the leaf — `IsCA` and `BasicConstraintsValid`, which library-go's CA
+template sets on the signer the operand mints (read at the pinned
+commit, `pkg/operator/rotate.go` → `crypto.MakeSelfSignedCAConfigForSubject`
+→ the CA template), so the genuine bundle pays nothing for the
+requirement. The failing fixture is a committed regression test for
+both halves, and the wrong-CA test now drives a leaf-only tls.crt so
+its refusal must come from x509 signature verification rather than
+the earlier cert-set comparison. The key-pairing check is
+`tls.X509KeyPair` — the standard library pairs tls.key with tls.crt's
+first certificate in every key form the operand writes — replacing
+the package's own key parsing, which no requirement needed.
+
+**The simplicity gate.** The budgets struct and the prove wrapper it
+fed had no caller the package constants could not serve directly:
+gone, with the stale comment about fake-apiserver unit tests. The
+contract half no longer deletes-then-polls an arbitrary existing
+namespace: it creates the fixed fixture namespace and fails if the
+name is taken. The proof's consumer owns a disposable cluster, so an
+existing `service-ca-proof` namespace is state this run did not
+create — deleting it was destructive without ownership, and proving
+into it could satisfy the contract waits with a stale secret. The
+applies stay idempotent server-side applies under the proof's field
+manager and the CRD is still created only when absent, so the
+operator half re-applies cleanly; a same-cluster re-run now fails
+fast at the namespace create instead of silently resetting it (the
+verification pass's double-Probe re-runnability observation was made
+against the old delete-first shape and is superseded). The asset
+decodes once for validation and apply. The image validator enforces
+the pinned wiring instead of sampling it: exactly one container, no
+init containers, and both image paths — the container image and
+exactly one CONTROLLER_IMAGE env — equal to the package's pin
+(equality subsumes the digest shape, which a test pins on the
+constant itself). The committed integration test now asserts the
+full-profile Verify baseline on the created cluster before the proof
+runs, so the proof is never what makes the cluster's own checks
+pass.
+
+Guard mutations under `go test -overlay` (the method this Go install
+honors, per the correction above): a weakened `verifyServingPath` —
+plain Verify, no distinct-CA requirement, no leaf-in-bundle refusal —
+fails both leaf-as-own-CA regression tests while the wrong-CA test
+still passes, proving that test's refusal comes from x509 signature
+verification; deleting the validator's container-count check fails
+the two-containers refusal; dropping the CONTROLLER_IMAGE count fails
+the doubled-entry refusal. The hermetic suite after the round: 24
+tests in the package, fresh `-count=1`; the repo suite green; `go
+vet` clean plain and with the integration tag; golangci-lint 0
+issues repo-wide; `-race` clean on the package.
+
+Live re-run after the round (same host and method as increment 1,
+2026-12-04, full profile, scc-admission watching the operand
+namespace): the pre-probe verify baseline passes with every
+registered layer's check run — the test asserts presence, not just
+the absence of failures; the operator Ready ~9 s after apply, the
+operand ~1 s later, ClusterOperator `Available=True
+Degraded=False` (`Progressing=False` already settled at the first
+read this run), the CA published as
+`CN=openshift-service-serving-signer@1796392325` valid to
+2029-02-01, and both contract halves verified under the strengthened
+checks — the genuine signer CA satisfies the distinct-CA requirement,
+as the source read said it would. 171.2 s including the cluster
+create and the verify baseline; the run's cluster deleted in
+cleanup, no leftover containers.

@@ -3,6 +3,10 @@ package serviceca
 import (
 	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/guzalv/kind-ocp/internal/kube"
 )
 
 // The render's contract, pinned hermetically: the committed sources
@@ -47,6 +51,16 @@ func TestServiceCASCRDMatchesPinnedDigest(t *testing.T) {
 	}
 }
 
+// decodeAsset decodes the committed asset for the validator tests.
+func decodeAsset(t *testing.T) []*unstructured.Unstructured {
+	t.Helper()
+	objs, err := kube.DecodeManifests(strings.NewReader(operatorAsset))
+	if err != nil {
+		t.Fatalf("decoding the committed asset: %v", err)
+	}
+	return objs
+}
+
 // TestRenderReproducesCommittedAsset is the regeneration guarantee:
 // rendering the committed sources with the pinned image reproduces
 // the committed operator asset byte-identically. The committed asset
@@ -65,7 +79,11 @@ func TestRenderReproducesCommittedAsset(t *testing.T) {
 	if string(rendered) != operatorAsset {
 		t.Errorf("rendering the committed sources does not reproduce the committed %s byte-identically (%d rendered bytes, %d committed)", assetPath, len(rendered), len(operatorAsset))
 	}
-	if err := ValidateOperatorAsset(rendered); err != nil {
+	renderedObjs, err := kube.DecodeManifests(strings.NewReader(string(rendered)))
+	if err != nil {
+		t.Fatalf("decoding the rendered asset: %v", err)
+	}
+	if err := ValidateOperatorAsset(renderedObjs); err != nil {
 		t.Errorf("the rendered asset failed its own validation: %v", err)
 	}
 }
@@ -196,20 +214,114 @@ func TestRenderRefusesMissingAndExtraSources(t *testing.T) {
 // came to be: the container image and the CONTROLLER_IMAGE env are
 // both gated, on the decoded object.
 func TestValidateOperatorAssetRefusesTaggedRefs(t *testing.T) {
+	validate := func(asset string) error {
+		t.Helper()
+		objs, err := kube.DecodeManifests(strings.NewReader(asset))
+		if err != nil {
+			t.Fatalf("decoding the mutated asset: %v", err)
+		}
+		return ValidateOperatorAsset(objs)
+	}
+
 	tagged := strings.ReplaceAll(operatorAsset, OperatorImage, "quay.io/openshift/origin-service-ca-operator:v4.0")
-	if err := ValidateOperatorAsset([]byte(tagged)); err == nil {
+	if err := validate(tagged); err == nil {
 		t.Error("validating an asset whose image refs carry a tag succeeded, want refused")
 	}
 
 	// One ref pinned, one floating: still refused.
 	oneFloating := strings.Replace(operatorAsset, "          value: "+OperatorImage, "          value: quay.io/openshift/origin-service-ca-operator:v4.0", 1)
-	if err := ValidateOperatorAsset([]byte(oneFloating)); err == nil {
+	if err := validate(oneFloating); err == nil {
 		t.Error("validating an asset whose CONTROLLER_IMAGE env carries a tag succeeded, want refused")
 	}
 
 	// A dropped object changes the sequence: refused.
 	dropped := strings.Replace(operatorAsset, "---\napiVersion: operator.openshift.io/v1\nkind: ServiceCA\nmetadata:\n  name: cluster\n  annotations:", "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: not-the-cr\n  annotations:", 1)
-	if err := ValidateOperatorAsset([]byte(dropped)); err == nil {
+	if err := validate(dropped); err == nil {
 		t.Error("validating an asset whose object sequence changed succeeded, want refused")
+	}
+
+	// A well-formed digest that is not the pin: refused — the
+	// validator demands the exact pin, so a stale or foreign digest
+	// cannot ride the shape check.
+	foreign := strings.ReplaceAll(operatorAsset, OperatorImage, "quay.io/openshift/origin-service-ca-operator@sha256:"+strings.Repeat("0", 64))
+	if err := validate(foreign); err == nil {
+		t.Error("validating an asset whose image refs carry a digest other than the pin succeeded, want refused")
+	}
+}
+
+// mutateDeployment applies fn to objs's operator Deployment, failing
+// the test when the asset carries none.
+func mutateDeployment(t *testing.T, objs []*unstructured.Unstructured, fn func(deploy *unstructured.Unstructured)) {
+	t.Helper()
+	for _, obj := range objs {
+		if obj.GetKind() != "Deployment" {
+			continue
+		}
+		fn(obj)
+		return
+	}
+	t.Fatal("the committed asset carries no Deployment")
+}
+
+// TestValidateOperatorAssetRefusesChangedImageWiring pins the pinned
+// one-container shape: a second container, an init container, or a
+// second CONTROLLER_IMAGE entry is a wiring change the validator
+// refuses, not one it silently passes because it only read the first
+// container and the first matching env entry.
+func TestValidateOperatorAssetRefusesChangedImageWiring(t *testing.T) {
+	// A second container: refused.
+	objs := decodeAsset(t)
+	mutateDeployment(t, objs, func(deploy *unstructured.Unstructured) {
+		containers, _, _ := unstructured.NestedSlice(deploy.Object, "spec", "template", "spec", "containers")
+		if err := unstructured.SetNestedSlice(deploy.Object, append(containers, containers[0]), "spec", "template", "spec", "containers"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := ValidateOperatorAsset(objs); err == nil {
+		t.Error("an asset with two containers was accepted, want the pinned one-container shape")
+	}
+
+	// An init container: refused.
+	objs = decodeAsset(t)
+	mutateDeployment(t, objs, func(deploy *unstructured.Unstructured) {
+		containers, _, _ := unstructured.NestedSlice(deploy.Object, "spec", "template", "spec", "containers")
+		if err := unstructured.SetNestedSlice(deploy.Object, containers[:1:1], "spec", "template", "spec", "initContainers"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := ValidateOperatorAsset(objs); err == nil {
+		t.Error("an asset with an init container was accepted, want the pinned no-init-container shape")
+	}
+
+	// Two CONTROLLER_IMAGE entries: refused. (NestedSlice returns a
+	// deep copy in this apimachinery, so the mutated container is
+	// written back through the object.)
+	objs = decodeAsset(t)
+	mutateDeployment(t, objs, func(deploy *unstructured.Unstructured) {
+		containers, _, _ := unstructured.NestedSlice(deploy.Object, "spec", "template", "spec", "containers")
+		container, ok := containers[0].(map[string]any)
+		if !ok {
+			t.Fatal("the committed Deployment's container 0 is not an object")
+		}
+		env, _, _ := unstructured.NestedSlice(container, "env")
+		for _, e := range env {
+			entry, ok := e.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, _, _ := unstructured.NestedString(entry, "name"); name == "CONTROLLER_IMAGE" {
+				if err := unstructured.SetNestedSlice(container, append(env, entry), "env"); err != nil {
+					t.Fatal(err)
+				}
+				if err := unstructured.SetNestedSlice(deploy.Object, containers, "spec", "template", "spec", "containers"); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+		t.Fatal("the committed Deployment carries no CONTROLLER_IMAGE env entry")
+	})
+	if err := ValidateOperatorAsset(objs); err == nil {
+		t.Error("an asset with two CONTROLLER_IMAGE entries was accepted, want exactly one")
 	}
 }
