@@ -68,10 +68,10 @@ description: >-
 inputs:
   count:
     description: >-
-      Number of clusters to create. Empty (the default) passes no
-      --count flag, so the config file or the built-in default (2)
-      governs.
-    default: ''
+      Number of clusters to create. Default 2, pinned here so the
+      action's behavior does not follow the kind-ocp release's
+      built-in default (1 since v0.2.1); set it to change the count.
+    default: '2'
   profile:
     description: >-
       Layer profile for create (full, minimal, or a custom profile
