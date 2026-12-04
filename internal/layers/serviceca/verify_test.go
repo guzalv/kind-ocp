@@ -174,6 +174,10 @@ type fakeAPIServer struct {
 	failNamespaceDeletes bool
 	namespaceDeletes     int
 	deletedNames         []string
+	// namespaceCreates counts the namespace creations served — the
+	// proof a regression's probe never ran, which a namespaces-left
+	// count cannot prove once a probe that ran also cleaned up.
+	namespaceCreates int
 }
 
 func newFakeAPIServer(t *testing.T) *fakeAPIServer {
@@ -299,6 +303,7 @@ func (a *fakeAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if path == "/api/v1/namespaces" {
+			a.namespaceCreates++
 			meta := obj["metadata"].(map[string]any)
 			meta["uid"] = "ns-uid-" + fmt.Sprint(len(a.store))
 			meta["creationTimestamp"] = time.Now().UTC().Format(time.RFC3339)
@@ -556,12 +561,12 @@ func TestVerifyFailsWhenTheOperatorImageDrifted(t *testing.T) {
 	}
 }
 
-// The review round's P1, as a Verify-level regression: mid-rollout a
-// Deployment reports Available from its old template's replica while
-// its spec already carries the pin, so the pinned-reference check
-// alone says nothing about what serves — the check FAILs on the
-// incomplete rollout and the probe never runs. Here 2 replicas with
-// 1 updated and 1 available: the available replica is the old image.
+// Mid-rollout a Deployment reports Available from its old template's
+// replica while its spec already carries the pin, so the
+// pinned-reference check alone says nothing about what serves: the
+// check FAILs on the incomplete rollout and the probe never runs.
+// Here 2 replicas with 1 updated and 1 available — the available
+// replica is the old image.
 func TestVerifyFailsWhileAnOldReplicaIsStillAvailable(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.healthy(t)
@@ -589,8 +594,45 @@ func TestVerifyFailsWhileAnOldReplicaIsStillAvailable(t *testing.T) {
 	if !strings.Contains(err.Error(), "probe did not run") {
 		t.Errorf("Verify = %v, want the skipped probe named", err)
 	}
-	if left := api.fixtureNamespacesLeft(); left != 0 {
-		t.Errorf("fixture namespaces = %d, want 0 (no probe against a mid-rollout Deployment)", left)
+	if creates := api.namespaceCreates; creates != 0 {
+		t.Errorf("fixture namespace creates = %d, want 0 — the probe never ran against a mid-rollout Deployment", creates)
+	}
+}
+
+// A Deployment scaled to zero reports both a completed rollout and
+// Available — zero available satisfies zero desired, which is why a
+// real cluster writes MinimumReplicasAvailable — so neither the
+// Available condition nor the rollout gate catches it: the
+// available-replica count does, and the probe never runs.
+func TestVerifyFailsWhenTheOperatorIsScaledToZero(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.healthy(t)
+	api.seed("/apis/apps/v1/namespaces/"+OperatorNamespace+"/deployments/"+OperatorDeployment, map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"name": OperatorDeployment, "namespace": OperatorNamespace, "generation": 1},
+		"spec": map[string]any{
+			"replicas": 0,
+			"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "service-ca-operator", "image": OperatorImage}},
+			}},
+		},
+		"status": map[string]any{
+			"observedGeneration": 1, "replicas": 0, "updatedReplicas": 0, "availableReplicas": 0,
+			"conditions": []any{map[string]any{"type": "Available", "status": "True", "reason": "MinimumReplicasAvailable"}},
+		},
+	})
+	err := (Layer{}).Verify(context.Background(), api.envFor(t))
+	if err == nil {
+		t.Fatal("Verify with the operator scaled to zero = nil, want the refusal")
+	}
+	if !strings.Contains(err.Error(), "no available replicas") {
+		t.Errorf("Verify = %v, want the zero-replica refusal named", err)
+	}
+	if !strings.Contains(err.Error(), "probe did not run") {
+		t.Errorf("Verify = %v, want the skipped probe named", err)
+	}
+	if creates := api.namespaceCreates; creates != 0 {
+		t.Errorf("fixture namespace creates = %d, want 0 — the probe never ran against a scaled-to-zero operator", creates)
 	}
 }
 

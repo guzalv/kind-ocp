@@ -7478,8 +7478,9 @@ and the two namespaces, exactly the probe's), the validated rendered
 asset, the ClusterOperator status through the subresource, the two
 rollout waits, and the ClusterOperator health wait. What Verify does:
 the read-only gates (both Deployments Available with their rollout
-complete on exactly the pinned image — a drifted reference or an
-incomplete rollout is refused, not probed; the ClusterOperator
+complete and at least one available replica each, on exactly the
+pinned image — a drifted reference, an incomplete rollout, or a
+Deployment scaled to zero is refused, not probed; the ClusterOperator
 verdict; the published CA bundle parsed and required to be an in-window
 CA), the cluster-instance binding, and the live contract proof in a
 fixture namespace the check creates (token-named, labeled), proves
@@ -7845,8 +7846,12 @@ that shape (generation observed, 2 replicas, 1 updated, 1
 available). `checkDeployment` now requires the completed rollout
 besides the pin, reusing `kube.DeploymentRolledOut` — the same
 condition Apply's rollout waits enforce — with the Available check
-kept beside it because a scale-to-zero rollout completes with
-nothing available. The regression
+kept beside it. That Available check was then believed to refuse a
+scale-to-zero rollout; the review round after this one disproved the
+belief on the live kind node (a zero-replica Deployment reports
+Available=True, `MinimumReplicasAvailable`, because zero available
+satisfies zero desired) and its record below carries the
+available-replica gate that closed it. The regression
 (`TestVerifyFailsWhileAnOldReplicaIsStillAvailable`) seeds exactly
 the reviewer's shape and requires FAIL, the probe unrun, no fixture
 namespace; under the reverted code through `go test -overlay` it is
@@ -7877,3 +7882,48 @@ now carries the rollout gate. Hermetic suite green (`make test`, 40
 packages), vet clean plain and with the integration tag,
 golangci-lint 0 issues, `-race` clean on serviceca and check-pins,
 `make check-pins` exit 0 with the service-ca entry current.
+
+**The scale-to-zero review round, landed.** Its P1: the rollout gate
+above still PASSed a pinned operator Deployment scaled to zero. The
+reviewer proved it on the repository's own pinned kind node
+(Kubernetes v1.36.4): a real zero-replica Deployment reports both a
+completed rollout and `Available=True` (`MinimumReplicasAvailable`),
+because zero available satisfies zero desired, and fed to Verify that
+status returned nil and ran the annotation probe — the Available
+condition is a liar at zero, exactly the shape the round before
+believed it refused. The shared rollout helper is unchanged — a
+rollout to zero is valid Kubernetes and other consumers of
+`kube.DeploymentRolledOut` may legitimately wait one out — but it is
+not a healthy service-ca. `checkDeployment` now requires
+`Status.AvailableReplicas > 0` for each Deployment after the
+Available condition and the rollout gate, before the pinned-image
+reference is trusted and the probe may run. The new Verify-level
+regression (`TestVerifyFailsWhenTheOperatorIsScaledToZero`) seeds
+the reviewer's shape — operator at zero, generation observed,
+`Available=True` carrying the reason a real cluster writes, operand
+otherwise healthy — and requires FAIL with the probe unrun, proven
+by the fake apiserver's namespace-POST count (zero). Under the
+reverted code through `go test -overlay` (the scratch copy outside
+the module tree, per the verify round's method note) the new test is
+the package's only failing test, failing on Verify's nil return —
+the reviewer's finding reproduced. The P2 in the same pass: the
+old-replica regression proves "the probe never ran" the same way
+now — by the POST count, not by namespaces left, which a probe that
+ran and cleaned up also satisfies — and its comment states the
+standing invariant rather than the review history that motivated it.
+The summaries that name the gate chain (the package comment,
+Verify's doc, the README's layer-table row, and the
+What-Verify-does paragraph above) now say "at least one available
+replica each" beside the rollout. Live re-run of the check the P1
+gates (Docker Desktop, daemon idle 0/0 before and after):
+`TestServiceCALayer` PASS in 198.4 s — nine layers, the pinned
+digest and commit in the applied asset, operator running ~8 s after
+apply, operand ~1 s later, ClusterOperator `Available=True
+Degraded=False` with `Progressing` settled False, and the
+`layer:service-ca` check PASS through the verify path that now
+carries the zero-replica gate — the healthy cluster's
+one-available-replica Deployments pass it, so the gate adds no false
+positive. Hermetic suite green (`make test`, 40 packages), vet clean
+plain and with the integration tag, golangci-lint 0 issues, `-race`
+clean on serviceca and check-pins, `make check-pins` exit 0 with the
+service-ca entry current.
