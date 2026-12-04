@@ -1226,7 +1226,7 @@ func TestVerifyCountAssertionUsesThePersistedExpectationNotTheConfig(t *testing.
 		t.Fatal(err)
 	}
 
-	// A plain verify resolves a different count (2, the default); the
+	// A plain verify resolves a different count (2); the
 	// assertion must still expect all three clusters.
 	verifyCfg := testConfig(t, 2, "minimal")
 	verifyCfg.StateRoot = createCfg.StateRoot

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/testscratch"
 )
 
@@ -20,16 +19,17 @@ func TestMain(m *testing.M) {
 }
 
 // TestParseFlagsCountPath pins the parse-to-validation path the ≥2
-// rule lives on: an omitted count resolves to kind-ocp's default, and
-// an explicit zero is a real zero the guard refuses — never the
-// unset-default sentinel in disguise.
+// rule lives on: an omitted count is the recipe's own default (2, the
+// topology's floor — not kind-ocp's), and an explicit zero is a real
+// zero the guard refuses — never the unset-default sentinel in
+// disguise.
 func TestParseFlagsCountPath(t *testing.T) {
 	cfg, err := parseFlags(nil, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags with no flags = %v", err)
 	}
-	if cfg.Count != config.DefaultCount {
-		t.Errorf("omitted count = %d, want kind-ocp's default %d", cfg.Count, config.DefaultCount)
+	if cfg.Count != 2 {
+		t.Errorf("omitted count = %d, want the recipe's default 2", cfg.Count)
 	}
 
 	for _, tc := range []struct {

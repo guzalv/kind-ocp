@@ -98,7 +98,7 @@ func parseFlags(args []string, helpOutput io.Writer) (*config.Config, error) {
 	flags := flag.NewFlagSet("strimzi-example", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	prefix := flags.String("prefix", "", "cluster name prefix (default kind-ocp)")
-	count := flags.Int("count", config.DefaultCount, "number of clusters; the operator installs on every one")
+	count := flags.Int("count", 2, "number of clusters; the operator installs on every one")
 	stateRoot := flags.String("state-root", "", "kind-ocp state root (default $XDG_STATE_HOME/kind-ocp)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

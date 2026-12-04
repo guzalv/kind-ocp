@@ -5,7 +5,7 @@ and the decisions that shaped it.
 
 ## 1. Objective
 
-`kind-ocp` is a Go CLI and importable library that creates N (default 2)
+`kind-ocp` is a Go CLI and importable library that creates N (default 1)
 OCP-like kind clusters: plain kind clusters plus a configurable set of
 OpenShift layers. After `create` finishes, the clusters carry the
 OpenShift API surface, admission behavior, and OLM that workloads
@@ -700,8 +700,10 @@ wrapping.
 
 On the development machine (Docker Desktop 28.1.1), re-measured
 2026-12-02 with all eight layers: create 279 s cold and 273 s warm
-for the default 2-cluster full-profile run — cold and warm have
-converged, because the dominant cost now sits inside the ephemeral
+for a `--count 2` full-profile run — 2 was the count default until
+2026-12-04, when it became 1, and the re-run, verify, and delete
+numbers in this list are from the same 2-cluster runs — cold and warm
+have converged, because the dominant cost now sits inside the ephemeral
 node containers (every fresh node pulls the OLM, prometheus
 operator, reloader, and Prometheus images into its own containerd;
 the daemon-level node image, 1.28 GB, is most of what cold adds);

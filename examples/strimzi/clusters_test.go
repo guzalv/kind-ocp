@@ -9,12 +9,14 @@ import (
 )
 
 func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {
-	cfg, err := resolveConfig("", "", config.DefaultCount)
+	// The count is the recipe's own default (2), as parseFlags hands
+	// it over for an omitted --count.
+	cfg, err := resolveConfig("", "", 2)
 	if err != nil {
 		t.Fatalf("resolveConfig with no flags = %v", err)
 	}
-	if cfg.Prefix != config.DefaultPrefix || cfg.Count != config.DefaultCount || cfg.Profile != config.DefaultProfile {
-		t.Errorf("defaults = %q/%d/%q, want kind-ocp's own", cfg.Prefix, cfg.Count, cfg.Profile)
+	if cfg.Prefix != config.DefaultPrefix || cfg.Count != 2 || cfg.Profile != config.DefaultProfile {
+		t.Errorf("defaults = %q/%d/%q, want kind-ocp's prefix and profile and the recipe's count", cfg.Prefix, cfg.Count, cfg.Profile)
 	}
 	if cfg.KindNodeImage != config.DefaultKindNodeImage {
 		t.Error("the example does not run on the pinned node image")

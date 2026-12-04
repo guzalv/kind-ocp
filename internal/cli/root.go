@@ -47,7 +47,7 @@ func newRootCmd(build clientBuilder) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "kind-ocp",
 		Short: "Create N OCP-like kind clusters.",
-		Long: `kind-ocp creates N (default 2) kind clusters and applies a configurable
+		Long: `kind-ocp creates N (default 1) kind clusters and applies a configurable
 set of OpenShift layers to each, so work that targets OpenShift — operators,
 charts and manifests, admission behavior — has a cheap, fast, disposable place
 to run against the OpenShift API surface.
@@ -68,7 +68,7 @@ flag is parsed, on every command.`,
 	pf.StringVar(&vals.configPath, "config", "", "path to the config file (env KIND_OCP_CONFIG); an explicitly empty value disables file lookup")
 	pf.StringVar(&vals.prefix, "prefix", "", "cluster name prefix; clusters are <prefix>-<i> (env KIND_OCP_PREFIX; default kind-ocp)")
 	pf.StringVar(&vals.stateRoot, "state-root", "", "state root directory (default $XDG_STATE_HOME/kind-ocp)")
-	pf.IntVar(&vals.count, "count", 0, "number of clusters to create (env KIND_OCP_COUNT; default 2; create only)")
+	pf.IntVar(&vals.count, "count", 0, "number of clusters to create (env KIND_OCP_COUNT; default 1; create only)")
 	pf.StringVar(&vals.profile, "profile", "", "layer profile for create (env KIND_OCP_PROFILE; default full; create only)")
 
 	root.AddCommand(

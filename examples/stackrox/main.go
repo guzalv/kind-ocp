@@ -51,7 +51,7 @@ const (
 
 func main() {
 	prefix := flag.String("prefix", "", "cluster name prefix (default kind-ocp)")
-	count := flag.Int("count", 0, "number of clusters; Central on 1, Sensor on 2..N (default 2)")
+	count := flag.Int("count", 2, "number of clusters; Central on 1, Sensor on 2..N")
 	stateRoot := flag.String("state-root", "", "kind-ocp state root (default $XDG_STATE_HOME/kind-ocp)")
 	centralValues := flag.String("central-values", "", "optional helm values file overlaid on the generated Central values (helm merges later files over earlier ones)")
 	sensorValues := flag.String("sensor-values", "", "optional helm values file overlaid on every cluster's generated Sensor values (later files win)")

@@ -15,8 +15,9 @@ const (
 	// kind-<name>.
 	DefaultPrefix = "kind-ocp"
 
-	// DefaultCount matches the product statement: N clusters, default 2.
-	DefaultCount = 2
+	// DefaultCount is one cluster: the right out-of-the-box cost for
+	// a first try. N remains available via --count, up to maxCount.
+	DefaultCount = 1
 
 	// DefaultProfile enables every registered layer.
 	DefaultProfile = "full"

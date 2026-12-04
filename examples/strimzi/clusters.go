@@ -15,9 +15,9 @@ import (
 // resolution path. The example never reads a config file or KIND_OCP_*
 // environment: it is a recipe with its own shape (always profile
 // full), and an ambient config would change what it deploys. --count
-// carries kind-ocp's own default, so it always overlays: an explicit
-// zero stays a zero the ≥2 guard refuses — never the unset-default
-// sentinel an empty default would force.
+// carries the recipe's own default (2, the topology's floor), not
+// kind-ocp's, so it always overlays: an explicit zero stays a zero
+// the ≥2 guard refuses — never a default in disguise.
 func resolveConfig(prefix, stateRoot string, count int) (*config.Config, error) {
 	flags := config.Flags{Count: &count}
 	if prefix != "" {

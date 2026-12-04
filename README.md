@@ -1,7 +1,7 @@
 # kind-ocp — N OCP-like kind clusters
 
 `kind-ocp` is a Go CLI and importable library that turns one Docker
-daemon into N (default 2) OCP-like clusters in minutes: each is a plain
+daemon into N (default 1) OCP-like clusters in minutes: each is a plain
 kind cluster plus a configurable set of OpenShift layers — the real
 `openshift/api` CRDs, OLM, the platform singletons and SCCs, and
 SCC-style UID admission. Work that targets OpenShift — operators,
@@ -15,7 +15,7 @@ run.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
 export PATH="$HOME/.local/bin:$PATH"   # default install dir; the installer prints this hint when it is off PATH
-kind-ocp create                    # 2 clusters: kind-ocp-1, kind-ocp-2, profile full
+kind-ocp create                    # 1 cluster: kind-ocp-1, profile full
 kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get nodes
 ```
 
@@ -517,17 +517,19 @@ Bump procedures for every pin, and the CI policy, live in
 
 Measured on this repo's development machine — Apple M4 Pro, macOS 27.2.1,
 Docker Desktop (daemon 28.1.1, 14 CPUs, 7.65 GiB RAM, overlayfs) — with
-the default `create` (2 clusters, profile `full`, all eight layers)
-unless noted. Your
+`create --count 2` (profile `full`, all eight layers) unless noted. Those
+2-cluster rows were measured at what was then the default count. The
+default became 1 on 2026-12-04, and the `create --count 1` row below is
+today's default warm create. Your
 numbers will differ; the shape is what transfers.
 
 | Operation | Measured |
 |---|---|
-| cold `create` (node + builder images pulled, fresh state root) | 279 s |
-| warm `create` (images cached, fresh state root) | 273 s |
-| re-run `create` over the same prefix (full reuse — the recovery path) | 20 s |
-| `delete` (2 clusters + all state) | ~1 s |
-| `verify` (2 clusters, all checks) | 27 s |
+| cold `create --count 2` (node + builder images pulled, fresh state root) | 279 s |
+| warm `create --count 2` (images cached, fresh state root) | 273 s |
+| re-run `create --count 2` over the same prefix (full reuse — the recovery path) | 20 s |
+| `delete` after `create --count 2` (2 clusters + all state) | ~1 s |
+| `verify` after `create --count 2` (2 clusters, all checks) | 27 s |
 | `create --count 1` (profile `full`, image-cached, fresh state root) | 125 s |
 | `create --count 6` (profile `full`, image-cached, fresh state root) | 446 s |
 | full integration suite, cold CO image pulls | ~26.5 min |

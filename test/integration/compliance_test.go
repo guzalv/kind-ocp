@@ -17,7 +17,7 @@ import (
 )
 
 // TestComplianceOperatorFitness is the CO fitness proof, run per
-// cluster: the default count (2) of full-profile clusters is created,
+// cluster: the default count (1) of full-profile clusters is created,
 // and on each cluster the proof installs a real Compliance Operator
 // through OLM and drives one ocp4-cis scan to real PASS and FAIL
 // results — the workload shape this whole repo exists to host, proven

@@ -32,8 +32,8 @@ func testLogger() *slog.Logger {
 }
 
 // defaultProfileClient resolves the configuration with no overrides —
-// the same defaults the bare `kind-ocp create` uses (count 2, profile
-// full) — repointed at an isolated prefix and state root.
+// the same defaults the bare `kind-ocp create` uses (profile full) —
+// repointed at an isolated prefix, state root, and count.
 func defaultProfileClient(t *testing.T, prefix string, count int) (*kindocp.Client, *config.Config) {
 	t.Helper()
 	cfg, err := config.Resolve(config.Flags{}, config.Env{})
@@ -175,13 +175,15 @@ func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, 
 }
 
 // TestCreateDefaultCountFullProfileAndVerify is the canonical run:
-// the default count (2) with the default profile (full, all eight
-// layers) on a real Docker daemon. Both clusters come up (cluster 1
-// first, cluster 2 concurrently — the create path's fan-out), every
-// layer's check passes on both, the cross-cluster NodePort check
-// passes in both directions, and the pod-level property — a pod on
-// cluster 1 reaching a NodePort service on cluster 2 by node IP — is
-// proven directly with a client pod.
+// the default count with the default profile (full, all eight layers)
+// on a real Docker daemon — what the bare `kind-ocp create` builds.
+// Every record is complete with all eight layers and fronts exactly
+// its own live instance, every check passes on the cluster, and the
+// cross-cluster NodePort check — the one check that needs a peer —
+// takes its designed SKIP: the default count leaves the prefix
+// without one. The multi-cluster body of the same path (the
+// concurrent fan-out, cross-cluster PASS, the pod-level property) is
+// TestCreateCountThreeConcurrent's.
 func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
@@ -197,9 +199,10 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create (default count %d, profile %s): %v", cfg.Count, cfg.Profile, err)
 	}
-	if len(records) != 2 {
-		t.Fatalf("records = %d, want the default count 2", len(records))
+	if len(records) != cfg.Count {
+		t.Fatalf("records = %d, want the resolved default count %d", len(records), cfg.Count)
 	}
+	seen := map[string]bool{}
 	for i, rec := range records {
 		want := fmt.Sprintf("%s-%d", prefix, i+1)
 		if rec.Name != want || rec.Status != kindocp.RecordStatusComplete {
@@ -208,9 +211,12 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 		if len(rec.Layers) != 8 {
 			t.Errorf("records[%d] layers = %v, want all eight of the full profile", i, rec.Layers)
 		}
+		if rec.InstanceID == "" || seen[rec.InstanceID] {
+			t.Errorf("records[%d] instance %q is empty or repeated; every cluster is its own instance", i, rec.InstanceID)
+		}
+		seen[rec.InstanceID] = true
 	}
 
-	var instanceIDs []string
 	for _, rec := range records {
 		kc, err := client.Kubeconfig(ctx, rec.Name)
 		if err != nil {
@@ -224,48 +230,46 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 		if err != nil {
 			t.Fatalf("instance ID for %s: %v", rec.Name, err)
 		}
-		instanceIDs = append(instanceIDs, id)
-		if records[0].InstanceID != id && rec.Name == records[0].Name {
-			t.Errorf("record instance %q does not match live %q", records[0].InstanceID, id)
+		if id != rec.InstanceID {
+			t.Errorf("%s: kubeconfig fronts instance %q, its record says %q", rec.Name, id, rec.InstanceID)
 		}
-	}
-	if instanceIDs[0] == instanceIDs[1] {
-		t.Errorf("both clusters report instance %q; two clusters must be two instances", instanceIDs[0])
 	}
 
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
+	// The cross-cluster check needs two clusters in the prefix; at
+	// the default count its one line per cluster is the designed
+	// SKIP, not a failure.
+	crossStatus := kindocp.StatusSkipped
+	if len(records) >= 2 {
+		crossStatus = kindocp.StatusPass
+	}
 	cross := 0
 	for _, r := range results {
-		if r.Status != kindocp.StatusPass {
+		if r.Status != kindocp.StatusPass &&
+			!(r.Check == "cross-cluster-nodeport" && r.Status == crossStatus) {
 			t.Errorf("check %s/%s = %s (%s), want PASS", r.Cluster, r.Check, r.Status, r.Detail)
 		}
 		if r.Check == "cross-cluster-nodeport" {
 			cross++
 		}
 	}
-	if cross != 2 {
-		t.Errorf("cross-cluster lines = %d, want one per cluster (2)", cross)
+	if cross != cfg.Count {
+		t.Errorf("cross-cluster lines = %d, want one per cluster (%d)", cross, cfg.Count)
 	}
-
-	kc1, err := client.Kubeconfig(ctx, prefix+"-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	kc2, err := client.Kubeconfig(ctx, prefix+"-2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertPodLevelNodePortReachable(ctx, t, prefix+"-1", prefix+"-2", kc1, kc2)
 
 	deleted, err := client.Delete(ctx)
 	if err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if !slices.Equal(deleted, []string{prefix + "-1", prefix + "-2"}) {
-		t.Errorf("deleted = %v, want both clusters", deleted)
+	names := make([]string, len(records))
+	for i, rec := range records {
+		names[i] = rec.Name
+	}
+	if !slices.Equal(deleted, names) {
+		t.Errorf("deleted = %v, want every created cluster %v", deleted, names)
 	}
 	if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
 		t.Error("state dir must be gone after delete")
@@ -277,7 +281,10 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 // clusters 2 and 3 are created concurrently with the full profile —
 // concurrent layer application included (the PoC's parallel-deploy
 // lesson) — and no per-cluster state corrupts: three complete records,
-// three distinct live instances, all checks green, and cleanup whole.
+// three distinct live instances, all checks green, the pod-level
+// cross-cluster property (a pod on cluster 1 reaching a NodePort
+// service on cluster 2 by node IP) proven directly with a client pod,
+// and cleanup whole.
 func TestCreateCountThreeConcurrent(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
@@ -347,6 +354,19 @@ func TestCreateCountThreeConcurrent(t *testing.T) {
 	if cross != 3 {
 		t.Errorf("cross-cluster lines = %d, want one per cluster (3)", cross)
 	}
+
+	// The pod-level property on the same prefix: a client pod on
+	// cluster 1 reaching a NodePort service on cluster 2 by node IP —
+	// the Central-to-Sensor shape with a probe pod.
+	kc1, err := client.Kubeconfig(ctx, prefix+"-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc2, err := client.Kubeconfig(ctx, prefix+"-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPodLevelNodePortReachable(ctx, t, prefix+"-1", prefix+"-2", kc1, kc2)
 
 	deleted, err := client.Delete(ctx)
 	if err != nil {

@@ -26,14 +26,14 @@ import (
 // resolveConfig resolves the example's flags through kind-ocp's own
 // resolution path. The example never reads a config file or KIND_OCP_*
 // environment: it is a recipe with its own shape (always profile
-// full), and an ambient config would change what it deploys.
+// full), and an ambient config would change what it deploys. --count
+// carries the recipe's own default (2, the topology's floor), not
+// kind-ocp's, so it always overlays: an explicit zero stays a zero
+// the ≥2 guard refuses — never a default in disguise.
 func resolveConfig(prefix, stateRoot *string, count *int) (*config.Config, error) {
-	flags := config.Flags{}
+	flags := config.Flags{Count: count}
 	if *prefix != "" {
 		flags.Prefix = prefix
-	}
-	if *count != 0 {
-		flags.Count = count
 	}
 	if *stateRoot != "" {
 		flags.StateRoot = stateRoot

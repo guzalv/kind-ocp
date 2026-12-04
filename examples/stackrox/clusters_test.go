@@ -36,18 +36,33 @@ func mustConfig(t *testing.T, prefix, stateRoot string) *config.Config {
 }
 
 func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {
-	cfg, err := resolveConfig(new(string), new(string), new(int))
+	// The count is the flag's own default (2), as main hands it over:
+	// the recipe's Central-plus-Sensor floor, independent of
+	// kind-ocp's default.
+	cfg, err := resolveConfig(new(string), new(string), intPtr(2))
 	if err != nil {
 		t.Fatalf("resolveConfig with no flags = %v", err)
 	}
-	if cfg.Prefix != config.DefaultPrefix || cfg.Count != config.DefaultCount || cfg.Profile != config.DefaultProfile {
-		t.Errorf("defaults = %q/%d/%q, want kind-ocp's own", cfg.Prefix, cfg.Count, cfg.Profile)
+	if cfg.Prefix != config.DefaultPrefix || cfg.Count != 2 || cfg.Profile != config.DefaultProfile {
+		t.Errorf("defaults = %q/%d/%q, want kind-ocp's prefix and profile and the recipe's count", cfg.Prefix, cfg.Count, cfg.Profile)
 	}
 	if cfg.KindNodeImage != config.DefaultKindNodeImage {
 		t.Error("the example does not run on the pinned node image")
 	}
 	if cfg.StateRoot == "" {
 		t.Error("the state root did not resolve")
+	}
+}
+
+// The count always overlays: an explicit --count 0 is a real zero the
+// ≥2 guard refuses — never kind-ocp's default in disguise.
+func TestResolveConfigKeepsAnExplicitZeroCount(t *testing.T) {
+	cfg, err := resolveConfig(new(string), new(string), intPtr(0))
+	if err != nil {
+		t.Fatalf("resolveConfig with an explicit zero count = %v", err)
+	}
+	if cfg.Count != 0 {
+		t.Errorf("count = %d, want the explicit zero kept for the ≥2 guard to refuse", cfg.Count)
 	}
 }
 
