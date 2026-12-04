@@ -1,9 +1,10 @@
 package serviceca
 
 // The layer's Verify: the read-only postconditions (both Deployments
-// Available on the pinned image, the ClusterOperator's explicit
-// verdict, the published CA bundle a valid in-window CA) and the live
-// annotation-contract proof — a fixture namespace this check creates,
+// Available with their rollout complete on the pinned image, the
+// ClusterOperator's explicit verdict, the published CA bundle a valid
+// in-window CA) and the live annotation-contract proof — a fixture
+// namespace this check creates,
 // proves the two annotation halves in, and removes, with a leftover
 // sweep for the runs that were interrupted before they could. The
 // probe is Verify's one transient mutation; everything it leaves is
@@ -56,8 +57,9 @@ const (
 )
 
 // Verify checks the layer's postconditions and mutates nothing that
-// outlives the check: both Deployments Available on the pinned image,
-// the ClusterOperator reporting Available=True and Degraded=False
+// outlives the check: both Deployments Available with their rollout
+// complete on the pinned image, the ClusterOperator reporting
+// Available=True and Degraded=False
 // (explicitly — an absent or Unknown Degraded is not health), the
 // published CA bundle a parseable CA inside its validity window, and
 // the annotation contract proven live — an annotated Service's minted
@@ -117,10 +119,17 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Durat
 }
 
 // checkDeployment reads one of the layer's Deployments and returns ""
-// when it is Available at its current generation and runs the pinned
-// image, or the failure named. The image check is the drift gate: the
-// probe and every consumer trust what runs, and a Deployment patched
-// onto another reference is refused, not probed.
+// when it is Available, its current generation's rollout complete, and
+// its named container running the pinned image, or the failure named.
+// Rollout completion is part of the image check's evidence: mid-rollout
+// the Available condition is carried by the old template's replicas, so
+// a Deployment whose spec carries the pin can report Available while
+// the previous image still serves — only a completed rollout makes the
+// pinned-reference check a statement about what runs. The Available
+// check stays beside the rollout check because a scale-to-zero rollout
+// completes with nothing available. The image check is the drift gate:
+// the probe and every consumer trust what runs, and a Deployment
+// patched onto another reference is refused, not probed.
 func checkDeployment(ctx context.Context, client *kube.Client, namespace, name, containerName string) string {
 	ref := namespace + "/" + name
 	d, err := client.Clientset.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -129,6 +138,9 @@ func checkDeployment(ctx context.Context, client *kube.Client, namespace, name, 
 	}
 	if available, why := kube.DeploymentAvailable(d); !available {
 		return fmt.Sprintf("the %s Deployment is not Available: %s", ref, why)
+	}
+	if rolledOut, why := kube.DeploymentRolledOut(d); !rolledOut {
+		return fmt.Sprintf("the %s Deployment's rollout is not complete: %s", ref, why)
 	}
 	for i := range d.Spec.Template.Spec.Containers {
 		c := &d.Spec.Template.Spec.Containers[i]

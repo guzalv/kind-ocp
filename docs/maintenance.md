@@ -36,10 +36,13 @@ that guards them. The pin table itself lives in the root README
   digest is refused at pull time on arm64 nodes) with the tag's list
   digest beside it for provenance, and re-records
   `tools/check-pins/testdata/service-ca-<tag>-manifest-list.json`
-  from the registry (the fixture test asserts it hashes to the pinned
-  list digest). A bump is: edit `OperatorCommit`, `OperatorImage`,
+  from the registry (the path derives from `OperatorImageTag`, so a
+  tag bump reads the new tag's fixture name; the fixture test asserts
+  it hashes to the pinned list digest). A bump is: edit `OperatorCommit`, `OperatorImage`,
   `OperatorImageListDigest`, `OperatorImageTag`, and `PayloadVersion`
-  together, re-fetch the rendered source manifests at the new commit
+  together — and `OperatorBranch` when the bump crosses release lines
+  (a same-cycle bump keeps it; the staleness check compares the pinned
+  commit against that branch), re-fetch the rendered source manifests at the new commit
   into `internal/layers/serviceca/manifests/sources` (the render set
   is 13 files today — upstream's `manifests/` may carry more, like
   the 5.2 line's `02_crd.yaml`; the servicecas CRD stays excluded

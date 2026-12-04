@@ -239,7 +239,7 @@ create).
 | 4 | `openshift-api-crds` | the 20 real OpenShift CRDs (config, operator, security, and route groups), fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, cached per state root | all 20 Established **and** carrying the real schema (a placeholder swap FAILs) |
 | 5 | `platform-objects` | ~20 singleton objects (namespaces, ConfigMaps, ClusterOperators…) + the standard SCC set (13, `nonroot-v2` included), ported from OpenShift and regenerable from pinned upstream commits | every SCC of the set, the four control-plane ConfigMaps, singletons with populated status |
 | 6 | `scc-admission` | a Go mutating webhook that emulates SCC UID injection — see [What is proven](#what-is-proven); its image is built at create time and loaded into each cluster; its default watched namespaces are the neutral `scc-probe` and `openshift-service-ca` (the service-ca layer's operand, whose pods need a UID injected to run — an override replaces the whole list) | a probe pod in a watched namespace runs with the injected UID |
-| 7 | `service-ca` | the real origin service-ca-operator rendered verbatim from its pinned upstream manifests (both image refs digest-pinned onto the image containing the GO-2026-6090 TLS fix), installed CVO-less — the FeatureGate/ClusterVersion status its startup blocks on and the namespaces it writes into are the layer's own applies; both service-ca namespaces are admin-only (the deliberate upstream cluster-admin grant CVE-2026-92828 tracks; the operand mounts the cluster's signing key) | both Deployments Available on the pinned image, the ClusterOperator reporting Available=True and Degraded=False explicitly, the published CA bundle a valid in-window CA, and the annotation contract proven live in a fixture namespace the check removes |
+| 7 | `service-ca` | the real origin service-ca-operator rendered verbatim from its pinned upstream manifests (both image refs digest-pinned onto the image containing the GO-2026-6090 TLS fix), installed CVO-less — the FeatureGate/ClusterVersion status its startup blocks on and the namespaces it writes into are the layer's own applies; both service-ca namespaces are admin-only (the deliberate upstream cluster-admin grant CVE-2026-92828 tracks; the operand mounts the cluster's signing key) | both Deployments Available with their rollout complete on the pinned image, the ClusterOperator reporting Available=True and Degraded=False explicitly, the published CA bundle a valid in-window CA, and the annotation contract proven live in a fixture namespace the check removes |
 | 8 | `route-shim` | a Go controller that gives Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route; `status.ingress` populated the way the real router shapes it); its image is built at create time and loaded into each cluster | a throwaway Route over a serving pod is fetched back through its NodePort, and everything is cleaned up |
 | 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs plus the prometheus operator through a pinned OLM catalog, and one kind-scale Prometheus instance in `openshift-monitoring` — the surface a deploying consumer's OpenShift mode needs (the StackRox charts' ServiceMonitors and PrometheusRules land there); the instance's web listener is closed to workloads by a default-deny NetworkPolicy on the governing Service's pod set (the pinned operand's CVE-2026-42154 has no fixed release inside the pinned operator's matrix — the boundary is the compensating control) | a proof exporter is scraped through a chart-shaped ServiceMonitor, a chart-shaped PrometheusRule's group is loaded and evaluated, both read through the Prometheus HTTP API, and the web listener's closure is proven live: one benign dialer pod from the workload namespace runs a control dial that must connect and a verdict dial the boundary must refuse |
 
@@ -559,12 +559,12 @@ differ; the shape is what transfers.
 | `create --count 6` (profile `full`, image-cached, fresh state root; eight-layer era) | 446 s |
 | full integration suite, cold CO image pulls | ~26.5 min |
 
-The last two `create` rows are the anchors for other counts: cluster 1
-is created alone and clusters 2..N concurrently, so wall time grows
-with the count but well under proportionally until the daemon's CPU
-and RAM saturate — interpolate between 125 s (1 cluster) and 446 s
-(6 clusters), and treat the daemon's capacity, not kind-ocp's 64-count
-cap, as the real limit. Cold and warm have converged at this layer
+The `create` rows show the shape of scaling: cluster 1 is created
+alone and clusters 2..N concurrently, so wall time grows with the
+count but well under proportionally until the daemon's CPU and RAM
+saturate. Re-measure rather than interpolate — only the count-1 row
+is a nine-layer figure — and treat the daemon's capacity, not
+kind-ocp's 64-count cap, as the real limit. Cold and warm have converged at this layer
 count: the dominant cost sits inside the ephemeral node containers,
 where every fresh node pulls the OLM, prometheus operator, reloader,
 and Prometheus images into its own containerd — the daemon-level node

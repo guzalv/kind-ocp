@@ -7477,8 +7477,9 @@ the CVO-less preconditions (the FeatureGate/ClusterVersion status pair
 and the two namespaces, exactly the probe's), the validated rendered
 asset, the ClusterOperator status through the subresource, the two
 rollout waits, and the ClusterOperator health wait. What Verify does:
-the read-only gates (both Deployments Available on exactly the pinned
-image — a drifted reference is refused, not probed; the ClusterOperator
+the read-only gates (both Deployments Available with their rollout
+complete on exactly the pinned image — a drifted reference or an
+incomplete rollout is refused, not probed; the ClusterOperator
 verdict; the published CA bundle parsed and required to be an in-window
 CA), the cluster-instance binding, and the live contract proof in a
 fixture namespace the check creates (token-named, labeled), proves
@@ -7687,10 +7688,20 @@ reachability reasoning rather than waived: GO-2026-6859
 that limits request bodies with MaxBytesReader/MaxBytesHandler and
 reads the body concurrently with writing the response header — the
 operator's 8443 server serves metrics and healthz through
-k8s.io/component-base and uses neither; GO-2026-6975 and
-GO-2026-6974 (memory amplification in otel's W3C baggage parsing)
-are reachable only through otel propagation on served requests,
-which the operator does not configure; GO-2026-6505 (otlptrace
+k8s.io/component-base and uses neither; GO-2026-6975
+(CVE-2026-128086, memory allocation amplification in otel's W3C
+baggage parsing — `baggage.Parse`/`propagation.Baggage.Extract`) is
+reachable only through a baggage propagator extracting headers on
+served requests, and no such propagator is wired — the operator's
+own code (the 46 Go files outside vendor/ and test/ at the pinned
+commit, each checked) references no
+otel at all; GO-2026-6974 (CVE-2026-128085, the otel trace SDK's
+AttributeValueLengthLimit bypass via U+FFFD runes — the
+`autoTracer.Start` and autoSpan attribute paths) is reachable only
+through code recording attributes on spans under an otel
+TracerProvider, and the operator wires no TracerProvider and creates
+no spans — otel reaches the binary only through vendored
+k8s.io/component-base; GO-2026-6505 (otlptrace
 exporter config logging may leak endpoint URLs) needs an exporter
 the operator does not configure. The binary-mode caveat stands
 beside them: a stripped-binary scan cannot prove symbol-level
@@ -7784,7 +7795,17 @@ Upgradeable=True` (`Progressing=True` at the apply-time read,
 settled `False` five seconds later, the new
 `EvaluationConditionsDetected=Unknown (NoData)` beside them), and
 every check PASS with `layer:service-ca` present — the read-only
-gates plus the live annotation-contract proof. A second live proof
+gates plus the live annotation-contract proof. The operator pod
+restarts exactly once, ~80 s after its first start — upstream
+design, not a crash: the operator bootstraps with self-signed
+certs, the operand mints its serving-cert secret ~2 s in, the
+kubelet projects it ~1 min later, and library-go's serving-cert
+watcher exits 0 onto the platform-signed cert (the verify round
+read the trigger from the pod log: "Restart triggered because of
+file /var/run/secrets/serving-cert/tls.crt was created"). One-time,
+self-healed, and not the `--terminate-on-files` path above — a
+future `restarts=1` read is this restart, not a crash loop. A
+second live proof
 through the CLI path: `create --count 1` (full profile) 175.9 s,
 `verify` 26.5 s with all checks passed, `delete` ~1.5 s, no
 leftover containers or clusters. Hermetic suite green (`make test`,
@@ -7814,3 +7835,45 @@ record, and the doc corrections above — no boundary NetworkPolicy
 rendered (the preferred remedy made it unnecessary), no example,
 profile, or consumer-action changes (increment 3 stays: the
 StackRox pin flip and its live run).
+
+**The review round on the repin, landed.** Its P1: Verify's
+deployment check took an Available condition plus the pinned spec
+reference as proof that the pinned image serves — mid-rollout both
+hold while the old image's replica is the available one, and the
+reviewer's fake-API overlay proved Verify PASSed and probed exactly
+that shape (generation observed, 2 replicas, 1 updated, 1
+available). `checkDeployment` now requires the completed rollout
+besides the pin, reusing `kube.DeploymentRolledOut` — the same
+condition Apply's rollout waits enforce — with the Available check
+kept beside it because a scale-to-zero rollout completes with
+nothing available. The regression
+(`TestVerifyFailsWhileAnOldReplicaIsStillAvailable`) seeds exactly
+the reviewer's shape and requires FAIL, the probe unrun, no fixture
+namespace; under the reverted code through `go test -overlay` it is
+the package's only failing test. The P2s/P3s in the same pass: the
+scan record above separates GO-2026-6974 (the otel trace SDK's
+AttributeValueLengthLimit bypass — reachable only through span
+creation under a TracerProvider) from GO-2026-6975 (the W3C
+baggage-parsing amplification — reachable only through a baggage
+propagator), grounded by reading the pinned commit's own Go files
+outside vendor/ and test/ (46, each
+checked): none references otel or component-base/tracing, so otel
+reaches the binary only through vendored k8s.io/component-base; the
+one-time serving-cert restart is recorded in the live-evidence
+paragraph above; the README's performance section says re-measure,
+not interpolate, where it pointed at eight-layer-era counts;
+pins.go's provenance comment says platform-manifest digest where it
+said manifest-list; and the maintenance procedure records
+`OperatorBranch` on release-line crossings, with the check-pins
+fixture path now derived from `OperatorImageTag` (the hardcoded
+`service-ca-5.2-…` filename is gone). Live re-run of the check the
+P1 gates (Docker Desktop 28.1.1, aarch64, daemon idle 0/0 before
+and after): `TestServiceCALayer` PASS in 199.3 s — nine layers, the
+pinned digest and commit in the applied asset, operator running ~8 s
+after apply, operand ~1 s later, ClusterOperator
+`Available=True Degraded=False` with `Progressing` settled False,
+and the `layer:service-ca` check PASS through the verify path that
+now carries the rollout gate. Hermetic suite green (`make test`, 40
+packages), vet clean plain and with the integration tag,
+golangci-lint 0 issues, `-race` clean on serviceca and check-pins,
+`make check-pins` exit 0 with the service-ca entry current.

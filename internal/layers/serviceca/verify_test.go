@@ -556,6 +556,44 @@ func TestVerifyFailsWhenTheOperatorImageDrifted(t *testing.T) {
 	}
 }
 
+// The review round's P1, as a Verify-level regression: mid-rollout a
+// Deployment reports Available from its old template's replica while
+// its spec already carries the pin, so the pinned-reference check
+// alone says nothing about what serves — the check FAILs on the
+// incomplete rollout and the probe never runs. Here 2 replicas with
+// 1 updated and 1 available: the available replica is the old image.
+func TestVerifyFailsWhileAnOldReplicaIsStillAvailable(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.healthy(t)
+	api.seed("/apis/apps/v1/namespaces/"+OperatorNamespace+"/deployments/"+OperatorDeployment, map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"name": OperatorDeployment, "namespace": OperatorNamespace, "generation": 1},
+		"spec": map[string]any{
+			"replicas": 2,
+			"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "service-ca-operator", "image": OperatorImage}},
+			}},
+		},
+		"status": map[string]any{
+			"observedGeneration": 1, "replicas": 2, "updatedReplicas": 1, "availableReplicas": 1,
+			"conditions": []any{map[string]any{"type": "Available", "status": "True"}},
+		},
+	})
+	err := (Layer{}).Verify(context.Background(), api.envFor(t))
+	if err == nil {
+		t.Fatal("Verify with an old replica still available = nil, want the refusal")
+	}
+	if !strings.Contains(err.Error(), "rollout is not complete") || !strings.Contains(err.Error(), "updated replicas") {
+		t.Errorf("Verify = %v, want the incomplete rollout named with its reason", err)
+	}
+	if !strings.Contains(err.Error(), "probe did not run") {
+		t.Errorf("Verify = %v, want the skipped probe named", err)
+	}
+	if left := api.fixtureNamespacesLeft(); left != 0 {
+		t.Errorf("fixture namespaces = %d, want 0 (no probe against a mid-rollout Deployment)", left)
+	}
+}
+
 // The mutating probe is bound to the cluster instance the embedding
 // validated: a kubeconfig pointing at a replaced cluster is refused
 // before anything is created.

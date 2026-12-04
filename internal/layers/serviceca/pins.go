@@ -3,7 +3,9 @@ package serviceca
 // The upstream provenance of the layer's managed content. The operator
 // is the real origin service-ca-operator at a full 40-hex commit (the
 // release-5.2 branch, the branch of the quay tag the image was read
-// from), and its image is that tag's manifest-list digest, re-probed
+// from), and its image is that tag's linux/amd64 platform-manifest
+// digest — the digest containerd will actually pull — with the tag's
+// manifest-list digest recorded beside it for provenance, re-probed
 // the day the pin was taken. The two pins are not cryptographically
 // bound, but the image's own build labels name the commit the
 // manifests are pinned at (vcs-ref 65de774e…, the same OperatorCommit

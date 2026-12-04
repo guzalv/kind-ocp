@@ -45,13 +45,15 @@ func serviceCACommittedSources(t *testing.T) map[string][]byte {
 
 // recordedServiceCAManifestList reads the recorded live registry
 // response for the pinned image tag (re-record together with a pin
-// bump). Its bytes hash to the pinned list digest, which the loader
-// asserts.
+// bump; the path derives from OperatorImageTag, so a tag bump reads
+// the new tag's fixture name). Its bytes hash to the pinned list
+// digest, which the loader asserts.
 func recordedServiceCAManifestList(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", "service-ca-5.2-manifest-list.json"))
+	path := filepath.Join("testdata", "service-ca-"+serviceca.OperatorImageTag+"-manifest-list.json")
+	b, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("reading the recorded service-ca manifest list: %v", err)
+		t.Fatalf("reading the recorded manifest list for the pinned tag at %s: %v — re-record the fixture together with the pin bump", path, err)
 	}
 	if got := "sha256:" + sha256HexOf(b); got != serviceca.OperatorImageListDigest {
 		t.Fatalf("the recorded manifest list for tag %s hashes to %s, not the pinned %s — re-record the fixture together with the pin bump", serviceca.OperatorImageTag, got, serviceca.OperatorImageListDigest)
