@@ -1,14 +1,15 @@
 // Package openshiftapicrds implements the openshift-api-crds layer: the
-// 19 real OpenShift platform CRDs — the config.openshift.io,
+// 20 real OpenShift platform CRDs — the config.openshift.io,
 // operator.openshift.io, security.openshift.io, and route.openshift.io
 // groups — that the Compliance Operator's ocp4 checks read, that the
-// platform-objects layer builds its singletons and SCCs on, and that
-// give a deploying consumer's OpenShift mode the Route API to target
+// platform-objects layer builds its singletons and SCCs on, that give
+// a deploying consumer's OpenShift mode the Route API to target
 // (reachability behind Routes is the route-shim layer's work, not this
-// layer's). The config-openshift layer applies placeholder CRDs under
-// the config group's names first; this layer supersedes them with the
-// real schemas. The Route CRD supersedes no placeholder — nothing
-// served a Route API before it.
+// layer's), and that carry the ServiceCA kind the service-ca layer's
+// operator reconciles. The config-openshift layer applies placeholder
+// CRDs under the config group's names first; this layer supersedes
+// them with the real schemas. The Route and ServiceCA CRDs supersede
+// no placeholder — nothing served those APIs before them.
 //
 // Sourcing: no committed CRD copies. The github.com/openshift/api
 // module this repo's go.mod pins is the single source of truth; a
@@ -51,14 +52,14 @@ const rawBaseURL = "https://raw.githubusercontent.com/openshift/api"
 
 // Wait and fetch budgets: fixed constants, not settings (AC-3.1).
 const (
-	// crdEstablishedTimeout bounds the wait for the 19 real CRDs to
+	// crdEstablishedTimeout bounds the wait for the 20 real CRDs to
 	// reach Established: real openshift/api schemas are orders of
 	// magnitude larger than the placeholders, and the apiserver's CRD
 	// controller establishes them alongside a cluster that has just
 	// booted.
 	crdEstablishedTimeout = 5 * time.Minute
 
-	// readTimeout bounds Verify's read of the 19 CRDs.
+	// readTimeout bounds Verify's read of the 20 CRDs.
 	readTimeout = 2 * time.Minute
 
 	// fetchTimeout bounds one CRD manifest download.
@@ -85,7 +86,7 @@ type CRDSource struct {
 	Path string
 }
 
-// CRDSources is the 19-CRD path map, in fetch/apply/verify order:
+// CRDSources is the 20-CRD path map, in fetch/apply/verify order:
 // the config group first, then operator, then security, then route.
 // Several config/v1 and operator/v1 types ship one manifest per
 // FeatureSet; the Default (standard self-managed) variant is the one a
@@ -110,6 +111,7 @@ var CRDSources = []CRDSource{
 	{Name: "kubeapiservers.operator.openshift.io", Path: "operator/v1/zz_generated.crd-manifests/0000_20_kube-apiserver_01_kubeapiservers-Default.crd.yaml"},
 	{Name: "networks.operator.openshift.io", Path: "operator/v1/zz_generated.crd-manifests/0000_70_network_01_networks.crd.yaml"},
 	{Name: "openshiftapiservers.operator.openshift.io", Path: "operator/v1/zz_generated.crd-manifests/0000_30_openshift-apiserver_01_openshiftapiservers.crd.yaml"},
+	{Name: "servicecas.operator.openshift.io", Path: "operator/v1/zz_generated.crd-manifests/0000_50_service-ca_02_servicecas.crd.yaml"},
 	{Name: "securitycontextconstraints.security.openshift.io", Path: "security/v1/zz_generated.crd-manifests/0000_03_config-operator_01_securitycontextconstraints.crd.yaml"},
 	{Name: "routes.route.openshift.io", Path: "route/v1/zz_generated.crd-manifests/routes.crd.yaml"},
 }
@@ -152,9 +154,9 @@ type Layer struct{}
 func (Layer) Name() string { return Name }
 
 // Apply converges the cluster to the pinned openshift/api CRDs: load
-// the 19 manifests from the layer's content cache — fetching the
+// the 20 manifests from the layer's content cache — fetching the
 // missing or corrupt entries from the pinned commit — server-side
-// apply them, then wait for all 19 to be Established.
+// apply them, then wait for all 20 to be Established.
 func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	crds, cached, err := loadCRDs(ctx, env, http.DefaultTransport)
 	if err != nil {
@@ -188,7 +190,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 // (realCRDSchema).
 const realCRDAnnotation = "api-approved.openshift.io"
 
-// Verify checks the layer's postconditions and mutates nothing: all 19
+// Verify checks the layer's postconditions and mutates nothing: all 20
 // CRDs exist, report Established, and carry the real openshift/api
 // schema. Established alone does not distinguish them (placeholders
 // establish too), and neither does the annotation; the root schemas

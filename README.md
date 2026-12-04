@@ -130,7 +130,7 @@ records, _ := client.Create(ctx)   // create-or-reuse, layers applied
   `docker.io` (the pinned kind node image and the scc-admission builder
   image), `quay.io` (the OLM operator image), `github.com` (the OLM
   release manifests, on every full-profile create), and
-  `raw.githubusercontent.com` (the 19 OpenShift API CRDs, at the pinned
+  `raw.githubusercontent.com` (the 20 OpenShift API CRDs, at the pinned
   `openshift/api` commit). The install line uses `github.com` and
   `raw.githubusercontent.com` for the same content.
 - **umask 002** (the Debian `usergroups` default): other tooling on
@@ -220,7 +220,7 @@ create).
 | 1 | `config-openshift` | 13 placeholder `config.openshift.io` CRDs + the 3 singletons (APIServer, Infrastructure, ClusterVersion), Infrastructure status via the status subresource | `Infrastructure/cluster` readable with `status.platformStatus` |
 | 2 | `node-labels` | labels control-plane nodes `node-role.kubernetes.io/master=""` (the exact value OLM's CSV nodeSelectors match) | every control-plane node carries the label |
 | 3 | `olm` | upstream OLM (digest-verified release manifests, SSA for the CRDs, rollout waits); drops the floating community catalog and pins the catalog-operator's `:latest` image reference | both deployments Available, `operators.coreos.com/v1alpha1` served |
-| 4 | `openshift-api-crds` | the 19 real OpenShift CRDs (config, operator, security, and route groups), fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, cached per state root | all 19 Established **and** carrying the real schema (a placeholder swap FAILs) |
+| 4 | `openshift-api-crds` | the 20 real OpenShift CRDs (config, operator, security, and route groups), fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, cached per state root | all 20 Established **and** carrying the real schema (a placeholder swap FAILs) |
 | 5 | `platform-objects` | ~20 singleton objects (namespaces, ConfigMaps, ClusterOperators…) + the standard SCC set (13, `nonroot-v2` included), ported from OpenShift and regenerable from pinned upstream commits | every SCC of the set, the four control-plane ConfigMaps, singletons with populated status |
 | 6 | `scc-admission` | a Go mutating webhook that emulates SCC UID injection — see [What is proven](#what-is-proven); its image is built at create time and loaded into each cluster | a probe pod in a watched namespace runs with the injected UID |
 | 7 | `route-shim` | a Go controller that gives Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route; `status.ingress` populated the way the real router shapes it); its image is built at create time and loaded into each cluster | a throwaway Route over a serving pod is fetched back through its NodePort, and everything is cleaned up |
@@ -492,7 +492,7 @@ procedure. All of them are covered by the same weekly
 | kind node image | `kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed` | `kindNodeImage` |
 | OLM release | `v0.46.0` (release manifests verified against reviewed SHA-256 digests `2ecd51a3…`, `3a6cd5ca…`) | `layers.olm.version` (an override has no reviewed digest) |
 | OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` |
-| openshift/api CRDs (19) | the exact commit go.mod pins (`v0.0.0-20260317165824-54a3998d81eb`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
+| openshift/api CRDs (20) | the exact commit go.mod pins (`v0.0.0-20260317165824-54a3998d81eb`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
 | platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
 | scc-admission scope | watched namespace `scc-probe`, injected UID `1001` | `layers.scc-admission.*` |

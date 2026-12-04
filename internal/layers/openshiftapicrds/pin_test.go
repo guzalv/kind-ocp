@@ -83,8 +83,8 @@ func isHex(s string) bool {
 // this validates the runtime fetch's paths and expectations without
 // the network.
 func TestCRDSourcesAgainstModule(t *testing.T) {
-	if len(CRDSources) != 19 {
-		t.Errorf("CRDSources has %d entries, want the 19 platform CRDs", len(CRDSources))
+	if len(CRDSources) != 20 {
+		t.Errorf("CRDSources has %d entries, want the 20 platform CRDs", len(CRDSources))
 	}
 	if len(ModuleDigests) != len(CRDSources) {
 		t.Errorf("ModuleDigests has %d entries, want one per CRD source (%d) — regenerate the pin file", len(ModuleDigests), len(CRDSources))

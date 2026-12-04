@@ -52,7 +52,7 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	// Every entry appears, whatever its state; nothing is silently
 	// absent (AC-1.1).
 	for _, name := range []string{
-		"openshift/api CRDs (19 consumed manifests)",
+		"openshift/api CRDs (20 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
