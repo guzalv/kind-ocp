@@ -51,7 +51,7 @@ inputs:
       are). Must be a single token of letters, digits, and
       . _ ~ ^ + < > / = - (CR/LF and every workflow-command byte
       refused).
-    default: 'v0.1.1'
+    default: 'v0.2.1'
   go_version:
     description: >-
       Go toolchain for the install; must satisfy the pinned release's
