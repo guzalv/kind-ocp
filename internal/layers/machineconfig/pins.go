@@ -10,6 +10,9 @@ package machineconfig
 // operator asset, re-scan both executables (docs/maintenance.md's
 // machine-config procedure), and review the diff like any vendored
 // content.
+
+import "github.com/guzalv/kind-ocp/internal/payload"
+
 const (
 	// OperatorRepo is the repository behind the rendered manifests.
 	OperatorRepo = "github.com/openshift/machine-config-operator"
@@ -91,12 +94,14 @@ const (
 	// PayloadVersion is the version every version-matched surface of
 	// the run carries: the operator Deployment's --payload-version,
 	// the images.json and os-image ConfigMaps' releaseVersion, and
-	// the FeatureGate status entry's version — one constant so they
-	// cannot drift apart, because the operator refuses to read a
-	// images.json or os-image ConfigMap whose version differs from
+	// the FeatureGate status entry's version. One source with the
+	// service-ca layer's pin — internal/payload's Version — because
+	// both layers write the same version-keyed FeatureGate entry and
+	// their versions cannot move apart. The operator refuses to read
+	// an images.json or os-image ConfigMap whose version differs from
 	// its own, and its FeatureGate accessor blocks on a status entry
 	// matching this version.
-	PayloadVersion = "5.2.0"
+	PayloadVersion = payload.Version
 )
 
 // SourceDigests is the SHA-256 of every committed source manifest,

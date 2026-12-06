@@ -39,10 +39,13 @@ that guards them. The pin table itself lives in the root README
   from the registry (the path derives from `OperatorImageTag`, so a
   tag bump reads the new tag's fixture name; the fixture test asserts
   it hashes to the pinned list digest). A bump is: edit `OperatorCommit`, `OperatorImage`,
-  `OperatorImageListDigest`, `OperatorImageTag`, and `PayloadVersion`
+  `OperatorImageListDigest`, and `OperatorImageTag`
   together — and `OperatorBranch` when the bump crosses release lines
   (a same-cycle bump keeps it; the staleness check compares the pinned
-  commit against that branch), re-fetch the rendered source manifests at the new commit
+  commit against that branch), move `internal/payload`'s `Version` to
+  the matching release (the layer's `PayloadVersion` aliases it — one
+  source with the machine-config layer's, because both layers write
+  the same version-keyed FeatureGate entry), re-fetch the rendered source manifests at the new commit
   into `internal/layers/serviceca/manifests/sources` (the render set
   is 13 files today — upstream's `manifests/` may carry more, like
   the 5.2 line's `02_crd.yaml`; the servicecas CRD stays excluded
@@ -50,14 +53,15 @@ that guards them. The pin table itself lives in the root README
   `SourceDigests` from them, re-render `manifests/operator.yaml` (the
   render test pins it byte-for-byte, so a hand-edit fails the build),
   read the new commit's starter and config-observation code for the
-  feature gates it queries and make the layer's FeatureGate status
+  feature gates it queries and make the shared FeatureGate status
   entry register them (library-go's Enabled panics on an unregistered
-  name) — the entry is the payload-wide union shared with the
-  machine-config layer's entry (both layers' operators read the same
+  name) — the entry is built once in `internal/payload`
+  (`FeatureGateStatus`), the payload-wide union shared with the
+  machine-config layer: both layers' operators read the same
   version-keyed entry, and a server-side apply of the list is
-  all-or-nothing, so the two layers must write the same union or
-  whichever applies last crashes the other's operator; a hermetic test
-  in the machine-config layer pins the two entries equal), scan the
+  all-or-nothing, so a gate either operator queries must be
+  registered there, in its Default-feature-set state, or that
+  operator crashes, scan the
   new image's actual executable and
   record the result in PLAN §14 (`crane export` the pinned digest,
   `go version` and `go version -m` on `usr/bin/service-ca-operator`
@@ -68,11 +72,15 @@ that guards them. The pin table itself lives in the root README
   suite (the live layer proof). The weekly staleness report covers
   the pin table's honesty about its commit, the release branch's
   movement, and both quay digests under the pinned tag.
-- **machine-config operator (layer)**: the operator commit, its image
-  digests, the payload version, and the FeatureGate gate set all live
-  in `internal/layers/machineconfig/pins.go`; the kube-rbac-proxy
-  sidecar pair lives beside them and moves on its own cadence (the
-  brancz registry's upstream releases, not origin tags). The operator
+- **machine-config operator (layer)**: the operator commit and its
+  image digests live in `internal/layers/machineconfig/pins.go`; the
+  payload version and the FeatureGate gate set live in
+  `internal/payload` (the layer's `PayloadVersion` aliases
+  `payload.Version` — one source with the service-ca layer's, because
+  both layers write the same version-keyed FeatureGate entry); the
+  kube-rbac-proxy sidecar pair lives in pins.go and moves on its own
+  cadence (the brancz registry's upstream releases, not origin
+  tags). The operator
   bump: edit `OperatorCommit` and `OperatorImage` together — origin CI
   tags are not commit-mapped (though the image's build labels name its
   vcs-ref, which the pin records), so re-probe the new commit's era
@@ -85,16 +93,17 @@ that guards them. The pin table itself lives in the root README
   `internal/layers/machineconfig/manifests/sources` (the render set is
   8 files today), rewrite `SourceDigests` from them, re-render
   `manifests/operator.yaml` (the render test pins it byte-for-byte),
-  move `PayloadVersion` to the matching release, and re-read the new
-  commit's operator/controller/daemon source for the feature gates it
-  queries and make the layer's FeatureGate status entry register them
-  (library-go's Enabled panics on an unregistered name) — the entry
-  is the payload-wide union shared with the service-ca layer's entry
-  (both layers' operators read the same version-keyed entry, and a
-  server-side apply of the list is all-or-nothing, so the two layers
-  must write the same union or whichever applies last crashes the
-  other's operator; a hermetic test in the machine-config layer pins
-  the two entries equal). The sidecar bump: re-pin only from the same project's
+  move `internal/payload`'s `Version` to the matching release, and
+  re-read the new commit's operator/controller/daemon source for the
+  feature gates it queries and make the shared FeatureGate status
+  entry register them (library-go's Enabled panics on an unregistered
+  name) — the entry is built once in `internal/payload`
+  (`FeatureGateStatus`), the payload-wide union shared with the
+  service-ca layer: both layers' operators read the same
+  version-keyed entry, and a server-side apply of the list is
+  all-or-nothing, so a gate either operator queries must be
+  registered there, in its Default-feature-set state, or that
+  operator crashes. The sidecar bump: re-pin only from the same project's
   releases, and re-scan the executable on every repin per the §14
   procedure — `crane export` the pinned digest, `go version -m` for
   the toolchain and module versions, `govulncheck -mode binary` for

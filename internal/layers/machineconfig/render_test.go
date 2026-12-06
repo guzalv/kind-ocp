@@ -7,7 +7,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
+	"github.com/guzalv/kind-ocp/internal/payload"
 )
 
 // The render's contract, pinned hermetically: the committed sources
@@ -332,6 +332,9 @@ func TestValidateOperatorAssetRefusesTaggedRefs(t *testing.T) {
 // from the pinned commit's source (every Enabled(features.…) call in
 // pkg/ and cmd/); library-go's accessor panics on an unregistered
 // name, so a dropped gate crashes the operator at its first query.
+// The entry is internal/payload's one shared builder — this test is
+// this layer's half of the contract (the service-ca layer's test
+// pins its own operator's three gates against the same entry).
 func TestFeatureGateStatusRegistersQueriedGates(t *testing.T) {
 	queried := []string{
 		"AdditionalStorageConfig",
@@ -349,7 +352,7 @@ func TestFeatureGateStatusRegistersQueriedGates(t *testing.T) {
 		"TLSGroupPreferences",
 		"UnifiedClusterManagedDNSAndLB",
 	}
-	status := featureGateStatus()
+	status := payload.FeatureGateStatus()
 	entries, found, err := unstructured.NestedSlice(status.Object, "status", "featureGates")
 	if err != nil || !found || len(entries) != 1 {
 		t.Fatalf("the FeatureGate status does not carry exactly one entry")
@@ -382,54 +385,6 @@ func TestFeatureGateStatusRegistersQueriedGates(t *testing.T) {
 	}
 	if len(enabled)+len(disabled) != len(queried)+1 {
 		t.Errorf("the entry registers %d gates, want the payload-wide %d (the MCO's %d plus the service-ca operator's ShortCertRotation — its other two overlap)", len(enabled)+len(disabled), len(queried)+1, len(queried))
-	}
-}
-
-// TestFeatureGateStatusMatchesTheServiceCALayer pins the two layers'
-// FeatureGate status entries to the same gate set: both layers'
-// operators read the SAME version-keyed entry, and server-side apply
-// of the status.featureGates list is all-or-nothing — whichever
-// layer applies last takes the whole list, so the two entries must
-// carry the same union or that layer crashes the other's operator on
-// its next gate query (observed live before this pin: the service-ca
-// operator exit 1, "graceful termination failed, controllers
-// terminated prematurely"). The test imports the service-ca layer's
-// own status builder — the one source of its gate set — so a bump on
-// either side that breaks the union fails this build, not a cluster.
-func TestFeatureGateStatusMatchesTheServiceCALayer(t *testing.T) {
-	gateSet := func(status *unstructured.Unstructured) map[string]string {
-		entries, found, err := unstructured.NestedSlice(status.Object, "status", "featureGates")
-		if err != nil || !found || len(entries) != 1 {
-			t.Fatalf("the FeatureGate status carries %d entries, want exactly 1", len(entries))
-		}
-		entry, ok := entries[0].(map[string]any)
-		if !ok {
-			t.Fatal("the featureGates entry is not an object")
-		}
-		out := map[string]string{}
-		for _, list := range []string{"enabled", "disabled"} {
-			items, _, _ := unstructured.NestedSlice(entry, list)
-			for _, e := range items {
-				name, _, _ := unstructured.NestedString(e.(map[string]any), "name")
-				if _, dup := out[name]; dup {
-					t.Fatalf("the gate %s is registered in both lists", name)
-				}
-				out[name] = list
-			}
-		}
-		return out
-	}
-	ours := gateSet(featureGateStatus())
-	theirs := gateSet(serviceca.FeatureGateStatus())
-	for name, state := range ours {
-		if theirs[name] != state {
-			t.Errorf("the gate %s is %s in this layer's entry but %q in the service-ca layer's — the two entries are the same version-keyed union and must match", name, state, theirs[name])
-		}
-	}
-	for name := range theirs {
-		if _, ok := ours[name]; !ok {
-			t.Errorf("the gate %s is registered in the service-ca layer's entry but not this layer's — the two entries are the same version-keyed union and must match", name)
-		}
 	}
 }
 

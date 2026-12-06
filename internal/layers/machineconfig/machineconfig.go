@@ -83,6 +83,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/payload"
 	"github.com/guzalv/kind-ocp/layers"
 )
 
@@ -157,12 +158,6 @@ const (
 	kubeCAKey                     = "ca.crt"
 	initialKubeAPIServerServingCA = "initial-kube-apiserver-server-ca"
 	initialCAKey                  = "ca-bundle.crt"
-
-	// featureGateName is the config.openshift.io singleton whose
-	// status carries the layer's FeatureGate entry; the entry is
-	// keyed by PayloadVersion, so it coexists with the service-ca
-	// layer's own entry (the status list is keyed by version).
-	featureGateName = "cluster"
 
 	// serviceCASignerConfigMap is where the service-ca layer
 	// publishes its CA — the preflight the operand Services' serving
@@ -463,9 +458,10 @@ func requireServiceCAPublished(ctx context.Context, client *kube.Client) error {
 //     name);
 //   - openshift-config/pull-secret, an empty dockerconfigjson Secret,
 //     created only when absent — see ensurePullSecret;
-//   - FeatureGate/cluster with a status entry for PayloadVersion
-//     registering every gate the operator queries, at its
-//     Default-feature-set state;
+//   - FeatureGate/cluster with the payload-wide status entry for
+//     PayloadVersion — internal/payload's one builder, shared with the
+//     service-ca layer, registering every gate any 5.2.0 operator in
+//     the profile queries at its Default-feature-set state;
 //   - kube-system/root-ca and openshift-config/initial-kube-apiserver-server-ca
 //     with the cluster's real kube CA bytes — the operator reads both
 //     while no bootstrap-complete marker exists, and this substrate
@@ -492,11 +488,11 @@ func applyPreconditions(ctx context.Context, client *kube.Client, log *slog.Logg
 	if err := ensurePullSecret(ctx, client); err != nil {
 		return err
 	}
-	if err := client.Apply(ctx, manager, []*unstructured.Unstructured{featureGate()}); err != nil {
-		return fmt.Errorf("applying the FeatureGate %s: %w", featureGateName, err)
+	if err := client.Apply(ctx, manager, []*unstructured.Unstructured{payload.FeatureGate()}); err != nil {
+		return fmt.Errorf("applying the FeatureGate %s: %w", payload.FeatureGateName, err)
 	}
-	if err := client.ApplyStatus(ctx, manager, featureGateStatus()); err != nil {
-		return fmt.Errorf("writing the FeatureGate %s status entry for %s: %w", featureGateName, PayloadVersion, err)
+	if err := client.ApplyStatus(ctx, manager, payload.FeatureGateStatus()); err != nil {
+		return fmt.Errorf("writing the FeatureGate %s status entry for %s: %w", payload.FeatureGateName, PayloadVersion, err)
 	}
 	caBytes, err := readClusterCA(ctx, client)
 	if err != nil {
@@ -516,7 +512,7 @@ func applyPreconditions(ctx context.Context, client *kube.Client, log *slog.Logg
 		return fmt.Errorf("writing the Infrastructure apiServerInternalURL status: %w", err)
 	}
 	log.Info("applied the operator's CVO-less preconditions",
-		"featureGate", featureGateName, "payloadVersion", PayloadVersion,
+		"featureGate", payload.FeatureGateName, "payloadVersion", PayloadVersion,
 		"clusterCA", "kube-system/"+clusterCAConfigMap, "apiServerInternalURL", apiURL)
 	return nil
 }
@@ -696,81 +692,6 @@ func infrastructureStatus(apiURL string) *unstructured.Unstructured {
 		"kind":       "Infrastructure",
 		"metadata":   map[string]any{"name": "cluster"},
 		"status":     map[string]any{"apiServerInternalURI": apiURL},
-	}}
-}
-
-// featureGate builds the FeatureGate singleton's main-resource
-// apply: the Default feature set (""), what a real cluster carries
-// unless an admin opts into a preview set. The service-ca layer
-// applies the same object; server-side apply under two managers
-// converges the same fields.
-func featureGate() *unstructured.Unstructured {
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "config.openshift.io/v1",
-		"kind":       "FeatureGate",
-		"metadata":   map[string]any{"name": featureGateName},
-		"spec":       map[string]any{"featureSet": ""},
-	}}
-}
-
-// featureGateStatus builds the FeatureGate status-only apply: one
-// featureGates entry for PayloadVersion registering the payload-wide
-// gate set — every gate any 5.2.0 operator in the profile queries —
-// at its Default-feature-set state. The registration is
-// load-bearing, not documentation: library-go's featureGate.Enabled
-// panics on a name the entry does not carry, and an entry missing one
-// would crash the operator at its first query instead of defaulting
-// it. The entry carries the MCO's own fourteen gates PLUS the
-// service-ca operator's ShortCertRotation (ConfigurablePKI and
-// TLSGroupPreferences already overlap): both layers' operators read
-// the SAME version-keyed entry, and server-side apply of the
-// status.featureGates list is all-or-nothing — the last writer takes
-// the whole list — so the two layers must write the same union or
-// whichever applies last crashes the other's operator on its next
-// gate query (observed live: the service-ca operator exit 1,
-// "graceful termination failed, controllers terminated prematurely").
-// A hermetic test pins the two layers' entries to the same gate set.
-//
-// Two of the eleven disabled gates deviate from a real 5.2 SelfManaged
-// cluster and are recorded in docs/PLAN.md §15: OSStreams (Default-
-// enabled upstream; disabled here because the pinned openshift/api —
-// the CRD source this layer consumes — predates the osimagestreams
-// v1 promotion the gate's informer requires, and the OS-stream path
-// serves no consumer of this layer) and UnifiedClusterManagedDNSAndLB
-// (enabled upstream through the SelfManaged cluster profile; its only
-// effect gates SNO CoreDNS rendering, which platform-None and
-// HighlyAvailable never take). The entry is keyed by version, and it
-// is the only entry — the union above.
-func featureGateStatus() *unstructured.Unstructured {
-	gate := func(name string) map[string]any { return map[string]any{"name": name} }
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "config.openshift.io/v1",
-		"kind":       "FeatureGate",
-		"metadata":   map[string]any{"name": featureGateName},
-		"status": map[string]any{
-			"featureGates": []any{map[string]any{
-				"version": PayloadVersion,
-				"enabled": []any{
-					gate("AdditionalStorageConfig"),
-					gate("CRIOCredentialProviderConfig"),
-					gate("IrreconcilableMachineConfig"),
-					gate("ManagedBootImagesCPMS"),
-				},
-				"disabled": []any{
-					gate("BGPBasedVIPManagement"),
-					gate("ClusterAPIMachineManagement"),
-					gate("ConfigurablePKI"),
-					gate("GomaxprocsInjection"),
-					gate("ImageModeStatusReporting"),
-					gate("MachineAPIMigration"),
-					gate("ManagedBootImagesAWSCAPI"),
-					gate("OSStreams"),
-					gate("ShortCertRotation"),
-					gate("TLSGroupPreferences"),
-					gate("UnifiedClusterManagedDNSAndLB"),
-				},
-			}},
-		},
 	}}
 }
 

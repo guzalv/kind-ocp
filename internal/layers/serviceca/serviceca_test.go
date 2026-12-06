@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/guzalv/kind-ocp/internal/payload"
 )
 
 // The gates the pinned commit queries, each disabled — its
@@ -23,8 +25,13 @@ import (
 //	list with the 65de774e repin.
 var queriedGates = []string{"ShortCertRotation", "ConfigurablePKI", "TLSGroupPreferences"}
 
+// TestFeatureGateStatusRegistersEveryQueriedGate pins this layer's
+// half of the payload-wide contract: every gate the pinned commit
+// queries is registered in the one shared entry (internal/payload's
+// builder — the machine-config layer's test pins its own operator's
+// fourteen gates against the same entry).
 func TestFeatureGateStatusRegistersEveryQueriedGate(t *testing.T) {
-	obj := FeatureGateStatus()
+	obj := payload.FeatureGateStatus()
 	entries, found, err := unstructured.NestedSlice(obj.Object, "status", "featureGates")
 	if err != nil || !found || len(entries) != 1 {
 		t.Fatalf("the FeatureGate status carries %d featureGates entries, want exactly 1 (err %v)", len(entries), err)

@@ -2038,8 +2038,6 @@ Decisions beyond the sources:
     node-labels worker extension if increment 1 needed it (it did
     not — the worker pool is managed at zero matching nodes); and
     the fidelity limits recorded with their reasons (daemon state,
-    node annotations, rendered MachineConfig content).
-    (daemon state,
     node annotations, rendered MachineConfig content). — Landed as
     §15's increment-2 record: the thirteen CRD prerequisites in
     CRDSources (20 → 33, every entry byte-identical to the proof's
@@ -8799,15 +8797,14 @@ termination failed, controllers terminated prematurely"),
 crash-looping until the check caught the window. The increment-1
 record's "the entry is keyed by version, so it coexists" claim held
 only for different version keys — both layers pin payload version
-5.2.0, so they are the same entry. The fix is the CVO's own shape:
-both layers now write the same payload-wide union (the MCO's
-fourteen gates plus `ShortCertRotation`; `ConfigurablePKI` and
-`TLSGroupPreferences` already overlapped), each layer's comment
-names the rule, and a hermetic test in the machine-config layer
-imports the service-ca layer's status builder and pins the two
-entries to the same gate set — a bump on either side that breaks
-the union fails the build. Convergence proven live three ways on one
-cluster: after the fix, a create re-run converged both entries to
+5.2.0, so they are the same entry. The fix is the CVO's own shape: the payload-wide
+union (the MCO's fourteen gates plus `ShortCertRotation`;
+`ConfigurablePKI` and `TLSGroupPreferences` already overlapped), built
+once in `internal/payload` — one source for the version key and the
+gate table, applied by both layers under their own field managers —
+with each layer's test pinning the gates its own pinned operator
+queries against the one entry. Convergence proven live three ways on
+one cluster: after the fix, a create re-run converged both entries to
 the union, both operators recovered, an identical second re-run
 restarted nothing, and `verify` passed every check including
 service-ca and machine-config together. The union moves the pools'
@@ -8898,3 +8895,34 @@ service-ca layer's FeatureGate entry (the union fix — the one
 cross-layer edit, forced by the collision above), and this record.
 Increment 3 (the consumer contract: Sensor role discovery against
 the real pools) is untouched this pass.
+
+**The review round (increment 2's gate).** The review's two P1s,
+both fixed. (1) The pull-secret's create-only discipline covered the
+read path but not the race: `AlreadyExists` from the fixture create
+proved only that someone won the race, not what landed — the winner
+is now read back and held to the exact-fixture check (a fixture
+winner is converged on and never replaced; an incompatible winner is
+refused without quoting its data; both proven by unit regressions
+driving the race with a first-read-NotFound reactor), and the fixture
+check itself now rejects extra data keys. (2) Verify's sidecar
+provenance was template-only: the named sidecars are now compared
+against the pin on the live pods of both workloads that render them
+(the controller Deployment's and the daemon DaemonSet's, listed by
+their `k8s-app` labels), without requiring the daemon pod to become
+Ready — a pinned template with a stale live sidecar, a pod without
+the sidecar's container status, and a workload with no pods are all
+regression-tested refusals. The simplicity findings: the FeatureGate
+status entry is built once in `internal/payload` (one source for the
+version key and the gate table — the cross-layer equality test it
+replaced compared gate names only and could pass with different
+version keys), with both layers' `PayloadVersion` pins aliasing
+`payload.Version`; and the check-pins quay image-pin comparison
+(manifest-list decode plus both digest comparisons) is shared
+between the service-ca and machine-config checkers, with the
+component-specific re-pin paths kept. P3s: the landing note's
+duplicated clause removed; the layers share one entry, not two
+coexisting ones (the wrong claim in the deleted `featureGateName`
+comment). Hermetic suite green after each fix; the live proof of
+record is increment 2's, unchanged by this round (no rendered bytes
+moved: the union entry both layers write is byte-identical to the
+one the increment-2 convergence already converged the cluster to).
