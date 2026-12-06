@@ -106,6 +106,12 @@ const (
 	DaemonDaemonSet      = "machine-config-daemon"
 	ServerDaemonSet      = "machine-config-server"
 
+	// sidecarContainerName is the kube-rbac-proxy metrics sidecar's
+	// container name in every workload the operator renders it into;
+	// the template checks and the live-pod checks both address it by
+	// this name.
+	sidecarContainerName = "kube-rbac-proxy"
+
 	// ClusterOperatorName is the ClusterOperator the operator's
 	// status controller writes; the asset pre-creates it per the
 	// upstream manifest.
@@ -1070,7 +1076,7 @@ func requireDaemonSidecar(ctx context.Context, client *kube.Client) error {
 			for i := range pods.Items {
 				for j := range pods.Items[i].Status.ContainerStatuses {
 					cs := &pods.Items[i].Status.ContainerStatuses[j]
-					if cs.Name != "kube-rbac-proxy" {
+					if cs.Name != sidecarContainerName {
 						continue
 					}
 					if cs.Ready {
