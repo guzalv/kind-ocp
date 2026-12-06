@@ -201,3 +201,90 @@ func splitFloatingImage(ref string) (name, tag string, err error) {
 	}
 	return name, tag, nil
 }
+
+// quayImagePin is one digest-pinned image tag a layer check re-reads
+// on quay.io — the shape every layer checker's image half drives, the
+// service-ca and machine-config checks alike.
+type quayImagePin struct {
+	// repo is the registry repository (for example
+	// "openshift/origin-machine-config-operator").
+	repo string
+	// tag is the pinned tag the digests were read from.
+	tag string
+	// list is the tag's recorded manifest-list digest (provenance).
+	list string
+	// platform is the pinned linux/amd64 platform-manifest digest the
+	// layer deploys.
+	platform string
+	// what names the image in drift messages.
+	what string
+	// commitBound marks the pair whose tag is bound to the operator
+	// commit's release line (origin CI tags are not commit-mapped, so
+	// a re-publish means re-probe and re-pin together); an upstream
+	// release tag (the brancz sidecar) is re-pinned on its own
+	// cadence.
+	commitBound bool
+}
+
+// quayImageManifestList is the subset of a tag's manifest list the
+// image check reads: the per-platform entries.
+type quayImageManifestList struct {
+	Manifests []struct {
+		Digest   string `json:"digest"`
+		Platform struct {
+			Architecture string `json:"architecture"`
+			OS           string `json:"os"`
+		} `json:"platform"`
+	} `json:"manifests"`
+}
+
+// checkQuayImagePin re-reads one pinned image tag on quay.io and
+// compares both recorded digests: the manifest list's own digest and
+// the linux/amd64 platform manifest's digest — the one the layer
+// deploys, because the images are amd64-only and a manifest-list
+// digest whose platforms do not include the node's is refused at pull
+// time. The caller keeps the component-specific re-pin path through
+// the pin's what and commitBound fields.
+func checkQuayImagePin(ctx context.Context, c *boundedClient, pin quayImagePin) (*driftDetail, error) {
+	manifestURL := "https://quay.io/v2/" + pin.repo + "/manifests/" + pin.tag
+	body, err := fetchQuayManifest(ctx, c, manifestURL, pin.repo)
+	if err != nil {
+		return nil, fmt.Errorf("reading the pinned %s tag of the %s on the registry: %v", pin.tag, pin.what, err)
+	}
+	if err := validateRegistryManifest(body); err != nil {
+		return nil, fmt.Errorf("the pinned %s tag's registry record (%s): %v", pin.tag, pin.what, err)
+	}
+	var problems []string
+	if got := "sha256:" + sha256HexOf(body); got != pin.list {
+		problems = append(problems, fmt.Sprintf("the tag's manifest list now hashes to %s, not the pinned %s", abbrev(got), abbrev(pin.list)))
+	}
+	var list quayImageManifestList
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("the pinned %s tag's manifest list (%s) does not parse: %v", pin.tag, pin.what, err)
+	}
+	wantPlatform := strings.TrimPrefix(pin.platform, "quay.io/"+pin.repo+"@")
+	found := false
+	for _, m := range list.Manifests {
+		if m.Platform.OS != "linux" || m.Platform.Architecture != "amd64" {
+			continue
+		}
+		found = true
+		if m.Digest != wantPlatform {
+			problems = append(problems, fmt.Sprintf("the tag's linux/amd64 platform manifest is now %s, not the pinned %s the layer deploys", abbrev(m.Digest), abbrev(wantPlatform)))
+		}
+	}
+	if !found {
+		problems = append(problems, "the tag's manifest list carries no linux/amd64 platform manifest — the pinned platform digest no longer resolves inside it")
+	}
+	if len(problems) == 0 {
+		return nil, nil
+	}
+	fix := "re-pin the sidecar from the upstream release line and re-scan its executable per the §14 procedure"
+	if pin.commitBound {
+		fix = "the tag is not commit-mapped (origin CI tags), so re-probe both digests and re-pin together with the operator commit"
+	}
+	return &driftDetail{
+		kind: driftSameTagDigest,
+		text: fmt.Sprintf("the %s's pinned tag %s was re-published: %s — %s", pin.what, pin.tag, strings.Join(problems, "; "), fix),
+	}, nil
+}
