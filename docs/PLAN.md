@@ -1988,7 +1988,7 @@ Decisions beyond the sources:
   Increment checklist (one gated increment per pass; this roadmap
   item is checked off only when every increment below has landed).
 
-  - [ ] 1. **The real operator runs CVO-less.** Render the MCO's
+  - [x] 1. **The real operator runs CVO-less.** Render the MCO's
     manifests from the pinned upstream commit, deploy with the
     digest-pinned image, resolve the daemon question with live
     evidence (deploy the full operand set and record what
@@ -1999,7 +1999,15 @@ Decisions beyond the sources:
     the pool is added and removed. Record everything the operator
     required beyond its own manifests. If it cannot run without
     the CVO after genuine effort, stop and record the fallback
-    decision as a separate pass.
+    decision as a separate pass. — Landed as §15's increment-1
+    record: the probe in internal/verify/mco (rendered install/
+    manifests, thirteen openshift/api CRDs, ten beyond-manifests
+    preconditions each with live evidence), the daemon verdict
+    deploy-and-degrade (the re-exec permission failure recorded,
+    never a refusal), the ControllerConfig rendered by the operator
+    itself, and the pool contract proven live (783.6 s,
+    TestMCOCVOLessProof). The node-labels worker extension is not
+    needed — the worker pool is managed at zero matching nodes.
   - [ ] 2. **The layer.** The rendered-manifests layer wiring the
     pinned operator, behind the same probe pattern as the
     service-ca layer. Verify proves the CRDs, the managed pools,
@@ -8142,3 +8150,278 @@ cluster deleted in cleanup. Scope held: the example's two values
 writers and their tests, the two READMEs' mode sections, the two
 P3 wordings, this record, and the §7 checkboxes — no layer,
 profile, pin, or workflow changes.
+
+## 15. Machine Config Operator layer — design record
+
+The §7 roadmap item as built. The problem it solves: a consumer that
+*discovers node roles* in OpenShift mode needs the
+machineconfiguration.openshift.io/v1 API plus real MachineConfigPool
+objects — StackRox Sensor's compliance node-role discovery (ROX-34167,
+default-on) lists MachineConfigPools and maps pool-selector role keys
+to scan roles, reading only the pool objects. The stance, settled with
+the user 2026-12-06: reuse the real operator through the service-ca
+round's rendered-manifests pattern, never a reimplementation or a
+stub. This is increment 1's record — the CVO-less probe; the layer
+(increment 2) and the consumer contract (increment 3) follow the
+committed checklist.
+
+### The CVO-less probe (increment 1)
+
+The verdict the increment exists to produce: **the real
+machine-config-operator runs CVO-less and serves the pool contract.**
+The probe lives in `internal/verify/mco` — a deployment proof in the
+pre-layer service-ca probe's shape (own field manager, unreachable
+from the create path, enforced by an import-boundary test; one
+consumer, the tagged integration test `TestMCOCVOLessProof`).
+
+The pins, as landed (all re-probed 2026-12-06):
+
+- repo `github.com/openshift/machine-config-operator`, commit
+  `b995189b23e29ddfe6919c5bdd6972b01fd4f9e6` — the release-5.2 branch
+  head, and the same commit the image's vcs-ref label names: the
+  image↔manifests binding the service-ca security round established,
+  not an era convention;
+- image
+  `quay.io/openshift/origin-machine-config-operator@sha256:fb094b35ff52822c28325ed90a4be33ae4b5f5fd55a85f3c98b3d600bffee42c`
+  — the 5.2 tag's linux/amd64 platform manifest (the tag's manifest
+  list is `sha256:b2b28fa4…`, amd64-only, and both the 5.2 and 5.2.0
+  tags serve it). Every operand runs this one image — the 5.2 MCO
+  stopped shipping separate controller/daemon/server images;
+- `quay.io/openshift/origin-kube-rbac-proxy@sha256:0e5b0ab1d790d9fb51e21a327eee912f0f60e3d152d729774a9a92c0fc4a1925`
+  — the metrics sidecar the operator renders into its controller,
+  daemon, and server operand pods (list digest
+  `sha256:a3322182…` recorded beside it);
+- payload version `5.2.0` — one constant behind the Deployment's
+  `--payload-version`, the images.json and os-image ConfigMaps'
+  releaseVersion, and the FeatureGate status entry's version; the
+  operator refuses to read either ConfigMap at a version mismatch
+  with its own.
+
+The render set: eight of the pinned commit's `install/` files (the
+CVO payload manifests) verbatim in the CVO's filename order — the
+cluster-reader ClusterRole, the seven namespaces (the operator's own
+plus the six on-prem platform infra namespaces, inert on platform
+None and kept because excluding documents inside a file is a worse
+edit than keeping them), the RBAC (SA, cluster-admin binding, metrics
+and host-networking roles), the five Services (the controller and
+daemon Services carry serving-cert annotations the service-ca layer's
+signer honors — the operand pods mount the secrets those mint), the
+images.json ConfigMap, the operator Deployment, the os-image
+ConfigMap, and the ClusterOperator. The render's four rewrites, each
+anchored, counted, and refused when an anchor moves: the Deployment's
+two floating image refs → the operator pin, and its two payload
+version sites → `5.2.0`; the images.json's two running images pinned
+and its nine on-prem-only images emptied; the os-image ConfigMap's
+version matched and its OS image fields emptied; the ClusterOperator
+status stub stripped. Excluded, with reasons: the vSphere
+CredentialsRequest (the cloud-credentials machinery is absent CVO-less
+and platform None needs no cloud credentials), `image-references`
+(replaced by the digest pinning, the service-ca precedent), the four
+`0000_90_*` monitoring manifests (metrics-scraping plumbing, not the
+pool contract), and the `0000_90` deletion manifest (upgrade-migration
+deletions; a fresh install has none of the old objects).
+
+The CRD set the probe applies itself (increment 1 changes no layer;
+increment 2 moves it into the openshift-api-crds CRDSources table per
+the servicecas precedent): thirteen CRDs from the repo's pinned
+openshift/api module — machineconfigpools, machineconfigs,
+controllerconfigs, kubeletconfigs, containerruntimeconfigs,
+machineosconfigs, machineosbuilds, pinnedimagesets, machineconfignodes,
+internalreleaseimages, machineconfigurations, dnses, nodes — each
+entry demanded by a live failure or a source read: the operator's
+informer set, the controller operand's informer set (the node
+controller blocks its whole queue without machineosbuilds — the
+probe's first CRD set excluded it and every pool's machine count
+stayed zero until it was added; a dedicated controller waits on
+pinnedimagesets), and the operator's live MachineConfigNode list.
+Deliberately absent: osimagestreams — the repo's pinned openshift/api
+predates the osimagestreams v1 promotion, and every informer for it
+is gated behind the OSStreams feature.
+
+The beyond-manifests requirements, each discovered by reading the
+pinned source first and then confirmed live on a full-profile kind-ocp
+cluster (two of them as real first-run failures the operator itself
+named):
+
+1. the `openshift-machine-api` namespace — the operator's per-pool
+   userdata Secrets land there, and its first run degraded naming
+   exactly this ("namespaces \"openshift-machine-api\" not found",
+   ClusterOperator reason MachineConfigPoolsFailed);
+2. `openshift-config/pull-secret`, an empty dockerconfigjson Secret —
+   the controller operand's template controller fails its whole
+   ControllerConfig sync without it ("secrets \"pull-secret\" not
+   found"), and this substrate pulls public images with no
+   credentials, which is what an empty auths map states;
+3. the Infrastructure status's `apiServerInternalURI` (the JSON
+   spelling — the Go field is APIServerInternalURL), written live from
+   the kubernetes Service's ClusterIP — every role's base
+   MachineConfig template renders it through urlHost/urlPort, which
+   error on an empty URL; written under the proof's manager beside
+   the config-openshift layer's status, the service-ca probe's
+   ClusterVersion arrangement;
+4. Network/cluster carrying the cluster's real service CIDR
+   (10.96.0.0/12, kind's default, never overridden by this provider)
+   — the ControllerConfig assembly derives the cluster DNS IP from it
+   and refuses an empty one;
+5. DNS/cluster — the assembly embeds it and a nil object breaks it
+   (its `setGVK` errors on nil);
+6. Image/cluster — the operator reads it unconditionally for registry
+   CA bundles (the kind is `Image`, the CRD's singular name — the
+   probe's first run failed mapping "Images");
+7. Scheduler/cluster with `mastersSchedulable: true` — the node
+   controller aborts its per-node reconcile without the object
+   ("cluster scheduler couldn't be found") leaving every pool's
+   machine count at zero, and true is the single-node substrate's own
+   truth (the node schedules every workload; false would cordon it);
+8. FeatureGate/cluster with a status entry for 5.2.0 registering
+   every gate the operator, controller, and daemon query at its
+   Default-feature-set state (four enabled, ten disabled) — the entry
+   is keyed by version, so it coexists with the service-ca layer's
+   own entry for its payload version;
+9. `kube-system/root-ca` and
+   `openshift-config/initial-kube-apiserver-server-ca`, carrying the
+   cluster's real kube CA bytes (read from kube-system/kube-root-ca.crt)
+   — the operator takes exactly this path while no bootstrap-complete
+   marker exists, and this substrate has none;
+10. the `openshift-config` and `openshift-config-managed` namespaces
+    (the latter receives the merged image-registry CA bundle the
+    operator publishes; the former holds the initial serving CA).
+
+What the operator does NOT need CVO-less — simpler than service-ca in
+one respect: no ClusterVersion status write at all. The
+FeatureGateAccess derives its desired version from the operator's own
+`--payload-version` whenever that differs from the build marker
+("0.0.1-snapshot"), so the MCO never consults the ClusterVersion; the
+service-ca layer's synthetic status stands untouched. And no SCC
+admission dependency: the operator Deployment sets its own runAsUser
+(65534), and the controller, daemon, and server pods run as root by
+upstream design (the required-scc annotations are advisory), so no
+pod needs a UID injected at admission — the full profile converges
+without pointing scc-admission anywhere new.
+
+The daemon question, answered with live evidence: **deploy and
+degrade.** The operator deploys the full operand set — the
+machine-config-daemon and machine-config-server DaemonSets are its
+own applies — and the proof records what they do rather than
+excluding them. The daemon pod crash-loops at `failed to re-exec:
+permission denied`: the daemon re-execs itself chrooted into the
+node's root filesystem (it copies its binary to /run/bin inside the
+node and execs it), and the exec is refused on kind's
+Ubuntu-container nodes — the daemon never reaches the kube-apiserver
+and never writes a single node annotation. The consequence is
+upstream's own bootstrap gap, not a misconfiguration: an
+annotation-less node counts as unavailable for updates
+(`IsUnavailableForUpdate` — not Done, not failing), so the node
+controller never targets it, and the master pool stays Updating with
+machines=1, updated=0 forever. The server pod never leaves
+ContainerCreating: its `machine-config-server-tls` secret is
+install-time bootstrap content on real clusters, and the in-cluster
+rotator that would mint it runs only where the machine API exists
+("No cert rotators needed, shutting down"). Neither degradation is
+refused by the proof — the Sensor contract this layer serves reads
+only the pool objects, and both are recorded as fidelity limits
+below.
+
+The operator's own blocking, observed: its syncFuncs run in order and
+each operand apply waits for that operand's rollout when it changes
+something. The daemon rollout is a race — on a fresh cluster the
+poll passes before the kubelet marks the crash-looping pod
+unavailable, and on a later re-apply it fails after ten minutes (the
+safety valve then keeps the ControllerConfig rendered); the server
+rollout always fails (the pod never starts), degrading the sync as
+MachineConfigServerFailed until the next sync's no-wait pass clears
+it; and the RequiredPools poll blocks ten minutes per master node
+because the master pool never completes — Progressing stays True. The
+ClusterOperator was observed in both states — Available=True
+Degraded=False Progressing=True (settled between syncs) and
+Degraded=True(MachineConfigServerFailed) Available=True (mid-wait) —
+and the proof records the conditions it reads, never requiring
+health: the pool contract is the bar.
+
+What the probe observed live (Docker Desktop 28.1.1, aarch64 host,
+kind node v1.36.4 arm64, 2026-12-06, full-profile cluster, all eight
+layers): the whole run — cluster create, eight layers, thirteen CRDs,
+preconditions, the 31-object asset, operator, ControllerConfig,
+controller, both operand DaemonSets, both pools rendered, the custom
+pool's full lifecycle, and the operator recreating a deleted
+built-in pool — passed in 783.6 s (`go test -tags integration -run
+TestMCOCVOLessProof`). The managed-pool evidence: master targeting
+`rendered-master-dafedc414eb1d447c684c6ca80f1eee8` from four source
+MachineConfigs (00-master, 01-master-container-runtime,
+01-master-kubelet, 98-master-generated-kubelet — the template
+controller's own renders, every one carrying the
+generated-by-controller-version annotation
+`b995189b23e29ddfe6919c5bdd6972b01fd4f9e6`), machines=1 updating;
+worker targeting `rendered-worker-f4beecf1f4c0ab9c32cab9b4cb06d8f1`
+with zero matching nodes, reported Updated=True — the pool po's
+scope decision called for, zero nodes being a complete state for a
+single-control-plane cluster. The custom pool `mco-proof`
+(worker-inheriting, the upstream admission policy's requirement for
+custom pools, selecting the proof's own role label on the
+control-plane node) was rendered to
+`rendered-mco-proof-f4beecf1f4c0ab9c32cab9b4cb06d8f1`, stayed at
+machine count zero (the operator defers a node matching master and a
+custom pool to master — its own documented single-node behavior),
+and on deletion both the pool and its rendered MachineConfig were
+gone (the rendered object carries the pool's owner reference, so the
+apiserver removes it — the render controller's own collection policy
+is a documented no-op upstream). Deleting the worker pool was
+answered by the operator recreating it on its next sync (~10 min,
+its RequiredPools cadence) and re-rendering it to the same config —
+the strongest "managed" evidence available: the pool is owned, not
+merely rendered against. The arbiter pool never appears
+(controlPlaneTopology HighlyAvailable is not ArbiterMode), matching
+upstream's own gate.
+
+The guards, proven to bite via working-tree mutations (three, each
+restaged and the tree verified clean after): weakening the digest-ref
+pattern to accept tags fails the undigested-pin refusal and the
+tagged-asset validation tests; dropping one gate from the FeatureGate
+entry fails the gate-coverage test (library-go's accessor panics on
+an unregistered name, so the registration is load-bearing); removing
+the ClusterOperator status strip fails the render byte-identity test.
+The hermetic suite (ten tests: per-file source and CRD digests, the
+byte-identity render, the pin shapes, the undigested-pin, anchor,
+missing-and-extra-source, and tagged-ref refusals, the FeatureGate
+coverage, the precondition object shapes, and the import boundary)
+passes fresh (`-count=1`), `go vet` is clean plain and with the
+integration tag, golangci-lint reports 0 issues repo-wide, and the
+package passes under `-race`.
+
+Fidelity limits, recorded with their reasons: the machine-config
+daemon never manages a node (its re-exec into the kind node's
+Ubuntu-container root is refused; node annotations and the MCD state
+never exist, and the master pool stays Updating at updated=0); the
+machine-config-server never serves (its TLS secret is bootstrap
+content the in-cluster rotator only mints on machine-API clusters);
+the rendered MachineConfigs are real operator output but nothing
+applies them to nodes; the OS-image fields are empty (no public
+origin coreos image exists to pin, and an empty osImageURL is the
+operator's own "do not touch the OS" value — with the daemon down
+nothing reads it anyway); the images.json's nine on-prem-only images
+are empty (nothing on platform None renders or pulls them); the
+FeatureGate entry is synthetic in content and deviates from a real
+5.2 SelfManaged cluster on two of the fourteen registered gates —
+OSStreams (Default-enabled upstream; disabled here because the
+repo's pinned openshift/api, the CRD source, predates the
+osimagestreams v1 promotion the gate's informers require, and the
+OS-stream path serves no consumer of this layer) and
+UnifiedClusterManagedDNSAndLB (enabled upstream through the
+SelfManaged cluster profile; its only effect gates SNO CoreDNS
+rendering, which platform-None and HighlyAvailable never take); the
+ClusterVersion carries no history (the operator's boot-image skew
+check reads 0.0.0 and reports Upgradeable=False — recorded noise);
+and the controller operand's informers log 404 noise against the
+kinds no layer serves (imagecontentsourcepolicies, the mirror-set
+and image-policy kinds, criocredentialproviderconfigs) — noise only,
+nothing blocks on them.
+
+Scope held: the probe package, its committed sources, CRDs, and
+rendered asset, the tagged integration test, this record, and the §7
+checkbox — no layer, registry, profile, example, or tooling changes.
+The checklist's carried items land in increment 2: the CRDs into
+CRDSources (and every "20 CRDs" reference updated), the check-pins
+inventory and README/maintenance entries, and the node-labels worker
+extension — which increment 1's evidence shows is NOT needed: the
+worker pool is fully managed at zero matching nodes, so no worker
+node label is required for the pool contract.

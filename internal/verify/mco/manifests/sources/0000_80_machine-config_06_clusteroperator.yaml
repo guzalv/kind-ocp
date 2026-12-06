@@ -1,0 +1,91 @@
+apiVersion: config.openshift.io/v1
+kind: ClusterOperator
+metadata:
+  name: machine-config
+  annotations:
+    exclude.release.openshift.io/internal-openshift-hosted: "true"
+    include.release.openshift.io/self-managed-high-availability: "true"
+    include.release.openshift.io/single-node-developer: "true"
+spec: {}
+status:
+  versions:
+    - name: operator
+      version: "0.0.1-snapshot"
+    - name: operator-image
+      version: placeholder.url.oc.will.replace.this.org/placeholdernamespace:machine-config-operator
+  relatedObjects:
+    - group: ""
+      name: openshift-machine-config-operator
+      resource: namespaces
+    - group: machineconfiguration.openshift.io
+      resource: machineconfigpools
+    - group: machineconfiguration.openshift.io
+      resource: controllerconfigs
+    - group: machineconfiguration.openshift.io
+      resource: machineconfigs
+    - group: machineconfiguration.openshift.io
+      resource: kubeletconfigs
+    - group: machineconfiguration.openshift.io
+      resource: containerruntimeconfigs
+    - group: machineconfiguration.openshift.io
+      resource: machineconfignodes
+    - group: machineconfiguration.openshift.io
+      resource: pinnedimagesets
+    - group: machineconfiguration.openshift.io
+      resource: machineosconfigs
+    - group: machineconfiguration.openshift.io
+      resource: machineosbuilds
+    - group: machineconfiguration.openshift.io
+      resource: osimagestreams
+    - group: operator.openshift.io
+      resource: machineconfigurations
+    - group: ""
+      resource: nodes
+    - group: rbac.authorization.k8s.io
+      name: machine-config-controller
+      resource: clusterroles
+    - group: rbac.authorization.k8s.io
+      name: machine-config-controller-events
+      resource: clusterroles
+    - group: rbac.authorization.k8s.io
+      name: machine-config-daemon
+      resource: clusterroles
+    - group: rbac.authorization.k8s.io
+      name: machine-config-daemon-events
+      resource: clusterroles
+    - group: rbac.authorization.k8s.io
+      name: machine-config-server
+      resource: clusterroles
+    - group: rbac.authorization.k8s.io
+      name: machine-os-builder
+      resource: clusterroles
+    - group: rbac.authorization.k8s.io
+      name: machine-os-builder-events
+      resource: clusterroles
+    - group: rbac.authorization.k8s.io
+      name: "system:openshift:machine-config-operator:cluster-reader"
+      resource: clusterroles
+    - group: rbac.authorization.k8s.io
+      name: machine-config-controller
+      resource: clusterrolebindings
+    - group: rbac.authorization.k8s.io
+      name: machine-config-daemon
+      resource: clusterrolebindings
+    - group: rbac.authorization.k8s.io
+      name: machine-config-server
+      resource: clusterrolebindings
+    - group: rbac.authorization.k8s.io
+      name: machine-os-builder
+      resource: clusterrolebindings
+    - group: rbac.authorization.k8s.io
+      name: machine-os-builder-anyuid
+      resource: clusterrolebindings
+    - group: rbac.authorization.k8s.io
+      name: custom-account-openshift-machine-config-operator
+      resource: clusterrolebindings
+    - group: rbac.authorization.k8s.io
+      name: system-bootstrap-node-bootstrapper
+      resource: clusterrolebindings
+    - group: rbac.authorization.k8s.io
+      name: system-bootstrap-node-renewal
+      resource: clusterrolebindings
