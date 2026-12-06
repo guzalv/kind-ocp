@@ -1957,6 +1957,71 @@ Decisions beyond the sources:
     at selection — the operator's own skip line, not a weakened
     check).
 
+- [ ] **Machine Config Operator layer (reuse the real MCO).** What
+  the consumer needs is the machineconfiguration.openshift.io/v1
+  API plus real MachineConfigPool objects: StackRox Sensor's
+  compliance node-role discovery (ROX-34167, default-on) lists
+  MachineConfigPools and maps pool names to scan roles, and
+  custom-pool add/rename/remove drives role changes (proven on
+  real OCP 2026-10-13; Sensor consumes only the pool objects, not
+  node annotations or daemon state). The real operator image is
+  public and digest-pinnable:
+  `quay.io/openshift/origin-machine-config-operator` (5.2/5.2.0
+  tags — the same release-5.2 era as the service-ca pin). Design
+  stance, settled with the user 2026-12-06: reuse the real thing
+  through the service-ca round's platform-objects
+  rendered-manifests pattern. Hazards for scoping, none of them
+  disqualifying: (1) the machine-config-daemon manages RHCOS
+  nodes (ignition, hostPath `/boot`, systemd) and cannot apply
+  configs to kind's Ubuntu-container nodes — the round decides
+  exclude vs deploy-and-degrade, with the Sensor contract above
+  as the bar; (2) machineconfiguration.openshift.io CRDs are not
+  in the pinned openshift/api — they ship in the MCO's own
+  manifests and must render from the pinned MCO repo commit; (3)
+  machine-config-controller normally reconciles off a
+  ControllerConfig created by cluster bootstrap — what it does
+  without one must be probed live; (4) the scc-admission layer
+  must admit the MCO's privileged components; (5) the worker pool
+  selects `node-role.kubernetes.io/worker=""`, which kind workers
+  lack — the node-labels layer may need a worker extension.
+
+  Increment checklist (one gated increment per pass; this roadmap
+  item is checked off only when every increment below has landed).
+
+  - [ ] 1. **The real operator runs CVO-less.** Render the MCO's
+    manifests from the pinned upstream commit, deploy with the
+    digest-pinned image, resolve the daemon question with live
+    evidence (deploy the full operand set and record what
+    degrades, or exclude the daemon and record why), probe the
+    ControllerConfig dependency, and prove: the CRDs are served,
+    master/worker MachineConfigPools exist and are managed, and a
+    custom MCP targeting a labeled node appears and disappears as
+    the pool is added and removed. Record everything the operator
+    required beyond its own manifests. If it cannot run without
+    the CVO after genuine effort, stop and record the fallback
+    decision as a separate pass.
+  - [ ] 2. **The layer.** The rendered-manifests layer wiring the
+    pinned operator, behind the same probe pattern as the
+    service-ca layer. Verify proves the CRDs, the managed pools,
+    and the custom-pool lifecycle. Carried into this increment so
+    planning from this checklist alone cannot drop them: the
+    check-pins inventory and README/maintenance entries for the
+    new pins; every "20 CRDs" reference updated if CRD counts
+    change; the node-labels worker extension if increment 1
+    needed it; and the fidelity limits recorded with their
+    reasons (daemon state, node annotations, rendered
+    MachineConfig content).
+  - [ ] 3. **Prove the consumer contract end to end.** On a
+    kind-ocp cluster running the StackRox example in OpenShift
+    mode, Sensor discovers master/worker from the real MCPs, and
+    a custom pool add/rename/remove reflects in the discovered
+    roles (the 2026-10-13 demo method: a labeled node, a custom
+    MCP, the reconciled role set — scope with po whether the
+    compliance-operator install belongs in the example or a
+    proof script). Nothing may be weakened to force a pass; what
+    the substrate cannot support gets recorded as a fidelity
+    limit.
+
 ## 10. Strimzi operator starter — design record
 
 Grounded decisions for the increments above. Live-probe dates inline;
