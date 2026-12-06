@@ -529,31 +529,46 @@ var pullSecretFixture = []byte(`{"auths":{}}`)
 // so a forced apply here would overwrite a real credential, and
 // silently adopting a non-fixture secret would smuggle unknown bytes
 // into that ignition. An existing secret is accepted exactly when it
-// is the fixture this layer creates (a re-run's own write); anything
-// else — a populated secret, a different type, different keys — is
-// refused without printing its data.
+// is the fixture this layer creates — a re-run's own write, or the
+// winner of a create race: AlreadyExists proves only that someone
+// won the race, not what landed, so the winner is read back and held
+// to the same fixture check before bootstrap continues. Anything
+// else — a populated secret, a different type, different or extra
+// keys — is refused without printing its data.
 func ensurePullSecret(ctx context.Context, client *kube.Client) error {
 	existing, err := client.Clientset.CoreV1().Secrets(userConfigNamespace).Get(ctx, pullSecretName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err := client.Clientset.CoreV1().Secrets(userConfigNamespace).Create(ctx, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName},
-			Type:       corev1.SecretTypeDockerConfigJson,
-			Data:       map[string][]byte{corev1.DockerConfigJsonKey: pullSecretFixture},
-		}, metav1.CreateOptions{})
-		if err == nil || apierrors.IsAlreadyExists(err) {
-			// AlreadyExists is a concurrent run's create; the next
-			// run's Get path compares what landed.
-			return nil
-		}
-		return fmt.Errorf("creating the %s/%s pull-secret fixture: %w", userConfigNamespace, pullSecretName, err)
-	}
 	if err != nil {
-		return fmt.Errorf("reading the %s/%s pull-secret: %w", userConfigNamespace, pullSecretName, err)
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("reading the %s/%s pull-secret: %w", userConfigNamespace, pullSecretName, err)
+		}
+		if _, createErr := client.Clientset.CoreV1().Secrets(userConfigNamespace).Create(ctx, newPullSecretFixture(), metav1.CreateOptions{}); createErr == nil {
+			return nil
+		} else if !apierrors.IsAlreadyExists(createErr) {
+			return fmt.Errorf("creating the %s/%s pull-secret fixture: %w", userConfigNamespace, pullSecretName, createErr)
+		}
+		// A concurrent writer created the secret between the read
+		// and the create; read what landed and hold it to the same
+		// fixture check below.
+		existing, err = client.Clientset.CoreV1().Secrets(userConfigNamespace).Get(ctx, pullSecretName, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("re-reading the %s/%s pull-secret a concurrent create left behind: %w — re-run create", userConfigNamespace, pullSecretName, err)
+		}
 	}
 	if err := pullSecretIsFixture(existing); err != nil {
 		return fmt.Errorf("the %s/%s pull-secret already exists and is not the empty fixture this layer creates: %w — the layer never overwrites an existing pull-secret (upstream embeds its contents verbatim in every node's MachineConfig ignition); delete it first or pre-create exactly the empty fixture", userConfigNamespace, pullSecretName, err)
 	}
 	return nil
+}
+
+// newPullSecretFixture builds the empty pull-secret this layer
+// creates: the dockerconfigjson type, one data key, the empty auths
+// map.
+func newPullSecretFixture() *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: pullSecretFixture},
+	}
 }
 
 // pullSecretIsFixture reports whether an existing pull-secret is
@@ -562,6 +577,9 @@ func ensurePullSecret(ctx context.Context, client *kube.Client) error {
 func pullSecretIsFixture(secret *corev1.Secret) error {
 	if secret.Type != corev1.SecretTypeDockerConfigJson {
 		return fmt.Errorf("its type is %s, want %s", secret.Type, corev1.SecretTypeDockerConfigJson)
+	}
+	if len(secret.Data) != 1 {
+		return fmt.Errorf("it carries %d data keys, want exactly one (%s)", len(secret.Data), corev1.DockerConfigJsonKey)
 	}
 	data, ok := secret.Data[corev1.DockerConfigJsonKey]
 	if !ok {

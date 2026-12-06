@@ -11,9 +11,12 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
 )
@@ -130,6 +133,105 @@ func TestEnsurePullSecretRefusesAWrongShape(t *testing.T) {
 	err = ensurePullSecret(context.Background(), client)
 	if err == nil || !strings.Contains(err.Error(), corev1.DockerConfigJsonKey) {
 		t.Fatalf("ensurePullSecret on a keyless secret = %v, want a refusal naming the missing key", err)
+	}
+}
+
+// TestEnsurePullSecretRefusesExtraDataKeys: the exact-fixture
+// contract covers the key set — the fixture bytes under
+// .dockerconfigjson plus any other key is not the fixture, and the
+// refusal names the deviation without quoting any data.
+func TestEnsurePullSecretRefusesExtraDataKeys(t *testing.T) {
+	extra := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: pullSecretFixture, "another": []byte("anything")},
+	}
+	client, _ := pullSecretClient(t, extra)
+	err := ensurePullSecret(context.Background(), client)
+	if err == nil || !strings.Contains(err.Error(), "2 data keys") {
+		t.Fatalf("ensurePullSecret on a secret with an extra key = %v, want a refusal naming the key count", err)
+	}
+	if strings.Contains(err.Error(), "anything") {
+		t.Errorf("the refusal quotes the extra key's data: %s", err)
+	}
+}
+
+// hidePullSecretOnce makes the fake clientset answer NotFound for
+// the pull-secret's first read, then serve the tracker's truth: the
+// state a concurrent create races on — the secret absent at the read
+// and present at the create.
+func hidePullSecretOnce(cs *fake.Clientset) {
+	var reads int
+	cs.PrependReactor("get", "secrets", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		get := action.(clienttesting.GetAction)
+		if get.GetNamespace() != userConfigNamespace || get.GetName() != pullSecretName {
+			return false, nil, nil
+		}
+		if reads++; reads == 1 {
+			return true, nil, apierrors.NewNotFound(corev1.Resource("secrets"), pullSecretName)
+		}
+		return false, nil, nil
+	})
+}
+
+// TestEnsurePullSecretAcceptsTheFixtureWinnerOfTheCreateRace: when a
+// concurrent create lands the fixture between the read and the
+// create, the race's winner is accepted — and never replaced.
+func TestEnsurePullSecretAcceptsTheFixtureWinnerOfTheCreateRace(t *testing.T) {
+	winner := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName, UID: "race-fixture-uid"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: pullSecretFixture},
+	}
+	client, cs := pullSecretClient(t, winner)
+	hidePullSecretOnce(cs)
+	if err := ensurePullSecret(context.Background(), client); err != nil {
+		t.Fatalf("ensurePullSecret against a fixture race winner: %v", err)
+	}
+	after, err := cs.CoreV1().Secrets(userConfigNamespace).Get(context.Background(), pullSecretName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("re-reading the winner: %v", err)
+	}
+	if after.UID != "race-fixture-uid" {
+		t.Errorf("the race's winner was replaced (UID %q, want race-fixture-uid) — a concurrent fixture write must be converged on, not re-created", after.UID)
+	}
+	if string(after.Data[corev1.DockerConfigJsonKey]) != string(pullSecretFixture) {
+		t.Errorf("the race's winner did not survive unchanged")
+	}
+}
+
+// TestEnsurePullSecretRefusesAnIncompatibleWinnerOfTheCreateRace: a
+// populated secret landing between the read and the create is
+// neither adopted nor overwritten — AlreadyExists proves only that
+// someone won the race — and the refusal names the reason without
+// quoting the winner's data, which survives byte-identical.
+func TestEnsurePullSecretRefusesAnIncompatibleWinnerOfTheCreateRace(t *testing.T) {
+	credentials := `{"auths":{"quay.io":{"auth":"cmFjZS1zZWNyZXQ="}}}`
+	winner := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName, UID: "race-real-uid"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(credentials)},
+	}
+	client, cs := pullSecretClient(t, winner)
+	hidePullSecretOnce(cs)
+	err := ensurePullSecret(context.Background(), client)
+	if err == nil {
+		t.Fatal("ensurePullSecret against an incompatible race winner succeeded, want refused")
+	}
+	for _, want := range []string{"never overwrites", "pull-secret"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %s", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), credentials) || strings.Contains(err.Error(), "cmFjZS1zZWNyZXQ=") {
+		t.Errorf("the refusal quotes the winner's data: %s", err)
+	}
+	after, getErr := cs.CoreV1().Secrets(userConfigNamespace).Get(context.Background(), pullSecretName, metav1.GetOptions{})
+	if getErr != nil {
+		t.Fatalf("re-reading the winner: %v", getErr)
+	}
+	if string(after.Data[corev1.DockerConfigJsonKey]) != credentials || after.UID != "race-real-uid" {
+		t.Errorf("the incompatible race winner did not survive the refusal unchanged — the layer must leave what it refuses to adopt alone")
 	}
 }
 
