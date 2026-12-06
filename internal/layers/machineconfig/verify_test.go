@@ -372,18 +372,24 @@ func (a *fakeAPIServer) renderedMachineConfig(name string) map[string]any {
 	}
 }
 
-// operandPod builds one live operand pod the sidecar checks read:
-// the workload's k8s-app label, and the container statuses the
-// kubelet would report — the named containers' images, the daemon
-// container crash-looping beside a running sidecar (the substrate's
-// standing shape), the sidecar's image set by the caller so the
-// stale-live-pod regression can drift it off the pin.
+// operandPod builds one live operand pod the sidecar checks read: the
+// workload's k8s-app label, its own spec's containers (the immutable
+// copy of the workload template at the pod's creation — the field the
+// check compares), and the container statuses the kubelet would
+// report. The statuses' image field carries the image-ID form
+// containerd reports for resolved images (observed live: the pinned
+// sidecar's status image is its config digest, sha256:57fc683c…, not
+// the spec's reference) — the fixture pins that the check compares
+// the spec, never the status image. The sidecar's spec image is the
+// caller's, so the stale-live-pod regression can drift it off the
+// pin; the daemon container crash-loops beside a running sidecar
+// (the substrate's standing shape).
 func operandPod(name, k8sApp, mainContainer, sidecarImage string) map[string]any {
-	main := map[string]any{"name": mainContainer, "image": OperatorImage, "ready": k8sApp == ControllerDeployment}
+	mainStatus := map[string]any{"name": mainContainer, "image": "sha256:57fc683c5da025b8aaebb3e7c65aa0ca86696a7a6ccb90603b289114daa65dcf", "ready": k8sApp == ControllerDeployment}
 	if k8sApp != ControllerDeployment {
-		main["state"] = map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}}
+		mainStatus["state"] = map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}}
 	}
-	sidecar := map[string]any{"name": sidecarContainerName, "image": sidecarImage, "ready": true}
+	sidecarStatus := map[string]any{"name": sidecarContainerName, "image": "sha256:57fc683c5da025b8aaebb3e7c65aa0ca86696a7a6ccb90603b289114daa65dcf", "ready": true}
 	return map[string]any{
 		"apiVersion": "v1", "kind": "Pod",
 		"metadata": map[string]any{
@@ -391,7 +397,11 @@ func operandPod(name, k8sApp, mainContainer, sidecarImage string) map[string]any
 			"namespace": OperatorNamespace,
 			"labels":    map[string]any{"k8s-app": k8sApp},
 		},
-		"status": map[string]any{"phase": "Running", "containerStatuses": []any{main, sidecar}},
+		"spec": map[string]any{"containers": []any{
+			map[string]any{"name": mainContainer, "image": OperatorImage},
+			map[string]any{"name": sidecarContainerName, "image": sidecarImage},
+		}},
+		"status": map[string]any{"phase": "Running", "containerStatuses": []any{mainStatus, sidecarStatus}},
 	}
 }
 
@@ -654,12 +664,13 @@ func TestVerifyFailsWhenTheSidecarImageDrifted(t *testing.T) {
 }
 
 // TestVerifyFailsWhenALiveSidecarPredatesThePin: both workload
-// templates carry the pinned sidecar while one live pod still runs
-// the previous image — the repin is not converged until the running
-// pods carry it, so the check refuses and the probe does not run
-// over the unverified setup. The daemon pod's crash-looping main
-// container beside its sidecar is the substrate's standing shape:
-// the check compares the sidecar's image, never the pod's readiness.
+// templates carry the pinned sidecar while one live pod's own spec
+// still carries the previous reference — the repin is not converged
+// until the rollout replaces the old pods, so the check refuses and
+// the probe does not run over the unverified setup. The daemon pod's
+// crash-looping main container beside its sidecar is the substrate's
+// standing shape: the check compares the sidecar's image, never the
+// pod's readiness.
 func TestVerifyFailsWhenALiveSidecarPredatesThePin(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -689,10 +700,10 @@ func TestVerifyFailsWhenALiveSidecarPredatesThePin(t *testing.T) {
 	}
 }
 
-// TestVerifyFailsWhenAnOperandPodReportsNoSidecarStatus: a live pod
-// without the sidecar's container status is a named failure, not a
-// skip — an image that cannot be read is not the pin.
-func TestVerifyFailsWhenAnOperandPodReportsNoSidecarStatus(t *testing.T) {
+// TestVerifyFailsWhenALivePodDeclaresNoSidecar: a live pod whose own
+// spec declares no kube-rbac-proxy container — an older rendering's
+// pod the rollout has not replaced — is a named failure, not a skip.
+func TestVerifyFailsWhenALivePodDeclaresNoSidecar(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.managed(t)
 	api.seed("/api/v1/namespaces/"+OperatorNamespace+"/pods/"+daemonPodName, map[string]any{
@@ -701,11 +712,14 @@ func TestVerifyFailsWhenAnOperandPodReportsNoSidecarStatus(t *testing.T) {
 			"name": daemonPodName, "namespace": OperatorNamespace,
 			"labels": map[string]any{"k8s-app": DaemonDaemonSet},
 		},
-		"status": map[string]any{"phase": "Pending"},
+		"spec": map[string]any{"containers": []any{
+			map[string]any{"name": "machine-config-daemon", "image": OperatorImage},
+		}},
+		"status": map[string]any{"phase": "Running"},
 	})
 	err := (Layer{}).Verify(context.Background(), api.envFor(t))
-	if err == nil || !strings.Contains(err.Error(), "no kube-rbac-proxy container status") {
-		t.Fatalf("Verify with a sidecar-less live pod = %v, want a refusal naming the missing container status", err)
+	if err == nil || !strings.Contains(err.Error(), "declares no kube-rbac-proxy container") {
+		t.Fatalf("Verify with a sidecar-less live pod = %v, want a refusal naming the missing container", err)
 	}
 	if api.poolCreates != 0 {
 		t.Errorf("the probe ran over an unverified setup (%d pool creates, want 0)", api.poolCreates)

@@ -239,18 +239,21 @@ func checkOperandDaemonSets(ctx context.Context, client *kube.Client) string {
 	return sidecarImageProblem(ds.Spec.Template.Spec.Containers, OperatorNamespace+"/"+DaemonDaemonSet)
 }
 
-// checkLiveSidecarImages compares the kube-rbac-proxy sidecar's
-// image on the live pods of both workloads the operator renders it
-// into — the controller Deployment's and the daemon DaemonSet's,
-// listed by their k8s-app labels — against the pin. The template
-// checks above prove the rendered reference; this proves the
-// reference running: a template can carry the pin while a live pod
-// predating the repin still runs the previous image, and the daemon
-// pods never roll out, so nothing else would surface the gap. The
-// daemon pod as a whole is deliberately not required Ready — its
-// daemon container crash-loops beside the sidecar — and neither is
-// any pod's phase: only the image the kubelet reports for the sidecar
-// container is compared.
+// checkLiveSidecarImages compares the kube-rbac-proxy sidecar's image
+// in the live pods of both workloads the operator renders it into —
+// the controller Deployment's and the daemon DaemonSet's, listed by
+// their k8s-app labels — against the pin. The template checks above
+// prove the rendered reference; this proves the reference the live
+// pods carry in their own specs: a pod created before a repin keeps
+// the previous reference until its workload's rollout replaces it,
+// and the daemon pods never roll out on this substrate, so nothing
+// else would surface the gap. The pod's spec is the comparison, not
+// the container status's image field: the containerd runtime reports
+// that field as the image's ID — its config digest, a different form
+// of the same bytes (observed live: the daemon pod's sidecar reports
+// sha256:57fc683c…, the config digest of the pinned platform
+// manifest). Readiness is deliberately not required — the daemon
+// container crash-loops beside its sidecar.
 func checkLiveSidecarImages(ctx context.Context, client *kube.Client) string {
 	var problems []string
 	for _, workload := range []struct{ name, selector string }{
@@ -274,22 +277,23 @@ func checkLiveSidecarImages(ctx context.Context, client *kube.Client) string {
 	return strings.Join(problems, "; ")
 }
 
-// liveSidecarImageProblem returns "" when one live pod's
-// kube-rbac-proxy container reports exactly the pinned sidecar image,
-// or the deviation named. A pod without that container status is
-// named, not skipped: an image that cannot be read is not the pin.
+// liveSidecarImageProblem returns "" when one live pod's own spec
+// declares the kube-rbac-proxy container at exactly the pinned sidecar
+// image, or the deviation named. The pod's spec is its immutable copy
+// of the workload template at creation, so a pod that predates a repin
+// is named here until the rollout replaces it.
 func liveSidecarImageProblem(pod *corev1.Pod, workload string) string {
-	for i := range pod.Status.ContainerStatuses {
-		cs := &pod.Status.ContainerStatuses[i]
-		if cs.Name != sidecarContainerName {
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name != sidecarContainerName {
 			continue
 		}
-		if cs.Image != KubeRbacProxyImage {
-			return fmt.Sprintf("the %s pod %s runs kube-rbac-proxy %q, want exactly the pinned %q — this live pod predates the template's pin (a rollout that has not replaced it yet)", workload, pod.Name, cs.Image, KubeRbacProxyImage)
+		if c.Image != KubeRbacProxyImage {
+			return fmt.Sprintf("the %s pod %s's kube-rbac-proxy container carries %q, want exactly the pinned %q — this live pod predates the template's pin (a rollout that has not replaced it yet)", workload, pod.Name, c.Image, KubeRbacProxyImage)
 		}
 		return ""
 	}
-	return fmt.Sprintf("the %s pod %s reports no kube-rbac-proxy container status — the sidecar's image cannot be proven on it", workload, pod.Name)
+	return fmt.Sprintf("the %s pod %s declares no kube-rbac-proxy container (has the operator's rendering changed?)", workload, pod.Name)
 }
 
 // sidecarImageProblem returns "" when the kube-rbac-proxy container

@@ -8909,9 +8909,18 @@ provenance was template-only: the named sidecars are now compared
 against the pin on the live pods of both workloads that render them
 (the controller Deployment's and the daemon DaemonSet's, listed by
 their `k8s-app` labels), without requiring the daemon pod to become
-Ready — a pinned template with a stale live sidecar, a pod without
-the sidecar's container status, and a workload with no pods are all
-regression-tested refusals. The simplicity findings: the FeatureGate
+Ready. The first live run of that check refused on every pod, and the
+refusal was the check's own bug, not drift: it compared the container
+status's image field, which the containerd runtime reports as the
+image's ID — its config digest, a different form of the same bytes
+(the pods reported `sha256:57fc683c…`, verified against the registry
+to be the config digest of the pinned platform manifest). The check
+now compares each live pod's own spec — the immutable copy of the
+workload template at the pod's creation, so a pod that predates a
+repin carries the previous reference there until the rollout replaces
+it, the exact staleness the review named. A pinned template with a
+stale live pod, a live pod whose spec declares no sidecar, and a
+workload with no pods are all regression-tested refusals. The simplicity findings: the FeatureGate
 status entry is built once in `internal/payload` (one source for the
 version key and the gate table — the cross-layer equality test it
 replaced compared gate names only and could pass with different
@@ -8923,6 +8932,8 @@ component-specific re-pin paths kept. P3s: the landing note's
 duplicated clause removed; the layers share one entry, not two
 coexisting ones (the wrong claim in the deleted `featureGateName`
 comment). Hermetic suite green after each fix; the live proof of
-record is increment 2's, unchanged by this round (no rendered bytes
-moved: the union entry both layers write is byte-identical to the
+record is increment 2's, refreshed by this round's re-run: the
+integration suite passed on a fresh full-profile cluster with every
+fix in place (TestMachineConfigLayer PASS), the rendered bytes
+unchanged (the union entry both layers write is byte-identical to the
 one the increment-2 convergence already converged the cluster to).
