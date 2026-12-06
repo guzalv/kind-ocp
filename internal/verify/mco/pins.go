@@ -45,11 +45,29 @@ const (
 	OperatorImageListDigest = "sha256:b2b28fa47a8725c44e7735e1239984437d009d8a4b48600ac735351e1f6525df"
 
 	// KubeRbacProxyImage is the digest-pinned metrics sidecar the
-	// operator renders into its controller, daemon, and server
-	// operand pods: the 5.2 tag's linux/amd64 platform manifest,
-	// re-probed 2026-12-06. The list digest is recorded beside it.
-	KubeRbacProxyImage           = "quay.io/openshift/origin-kube-rbac-proxy@sha256:0e5b0ab1d790d9fb51e21a327eee912f0f60e3d152d729774a9a92c0fc4a1925"
-	KubeRbacProxyImageListDigest = "sha256:a3322182b5f2b20e005461f9631951e6d41e507d80afbe6032f5f55e24874885"
+	// operator renders into its controller and daemon operand pods
+	// (the server DaemonSet carries no sidecar at the pinned commit).
+	// The security round repinned it off the origin 5.2 image: that
+	// build (openshift/kube-rbac-proxy at 75554a03, a carry of the
+	// same project's v0.23.0) ships Go 1.26.10 and x/net v0.58.0,
+	// open to the pre-auth HTTP/2 denial-of-service findings the
+	// proxy's own shape makes reachable — it terminates HTTP/2 on the
+	// metrics port and authenticates in the handler, after protocol
+	// processing (GO-2026-6611/CVE-2026-78669, GO-2026-6617,
+	// GO-2026-6612, GO-2026-6603, all fixed in x/net v0.60.0). The
+	// pin is the same project's next patch release, upstream v0.23.1
+	// (commit 0766d1db, whose changelog names exactly those five as
+	// fixed, at Go 1.27.3 and x/net v0.61.0), re-probed 2026-12-06:
+	// the brancz registry's linux/amd64 platform manifest inside the
+	// v0.23.1 tag's manifest list, so the bytes every host pulls are
+	// the bytes the security round scanned (the list also carries
+	// other architectures — pinning the platform manifest, the
+	// OperatorImage convention, keeps the executed binary identical
+	// across hosts instead of per-host). The list digest is recorded
+	// beside it. Residual scan findings and their reachability
+	// reasoning: docs/PLAN.md §15's security round.
+	KubeRbacProxyImage           = "quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac"
+	KubeRbacProxyImageListDigest = "sha256:c280684dd23793fb2f287d1f4efc84b7800b3e01205d770b98694827bfe514cb"
 
 	// PayloadVersion is the version every version-matched surface of
 	// the run carries: the operator Deployment's --payload-version,

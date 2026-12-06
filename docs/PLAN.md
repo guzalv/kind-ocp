@@ -2018,14 +2018,27 @@ Decisions beyond the sources:
     and the custom-pool lifecycle. Carried into this increment so
     planning from this checklist alone cannot drop them: the
     check-pins inventory and README/maintenance entries for the
-    new pins; every "20 CRDs" reference updated if CRD counts
-    change; the asset validator's image coverage extended to the
-    fields it advertises (every Deployment container and the
-    os-image ConfigMap's image fields, in the decode pass the
-    layer already uses for apply); the node-labels worker
-    extension if increment 1 needed it; and the fidelity limits
-    recorded with their reasons (daemon state, node annotations,
-    rendered MachineConfig content).
+    new pins, including the security round's brancz kube-rbac-proxy
+    pin (a second registry, whose executable must be re-scanned on
+    every repin per the §14 procedure); every "20 CRDs" reference
+    updated if CRD counts change; the asset validator's image
+    coverage extended to the fields it advertises (every Deployment
+    container and init container, and the os-image ConfigMap's
+    image fields, in the decode pass the layer already uses for
+    apply); the layer's reusable Verify creates its own probe-owned
+    custom pool — a unique name with UID-preconditioned cleanup,
+    never a fixed-name pool a user may already own — and, if it
+    claims pinned-controller provenance, compares the rendered
+    configs' generated-by-controller-version annotation against
+    OperatorCommit rather than checking it is merely nonempty; the
+    cluster-admin binding and the daemon's privileged, writable
+    node-root mount documented as deliberate upstream grants, with
+    the managed namespaces held admin-only and the arm64 re-exec
+    failure recorded as a fidelity limit, not containment; the
+    node-labels worker extension if increment 1 needed it (it did
+    not — the worker pool is managed at zero matching nodes); and
+    the fidelity limits recorded with their reasons (daemon state,
+    node annotations, rendered MachineConfig content).
   - [ ] 3. **Prove the consumer contract end to end.** On a
     kind-ocp cluster running the StackRox example in OpenShift
     mode, Sensor discovers master/worker from the real MCPs, and
@@ -8196,10 +8209,15 @@ The pins, as landed (all re-probed 2026-12-06):
   list is `sha256:b2b28fa4…`, amd64-only, and both the 5.2 and 5.2.0
   tags serve it). Every operand runs this one image — the 5.2 MCO
   stopped shipping separate controller/daemon/server images;
-- `quay.io/openshift/origin-kube-rbac-proxy@sha256:0e5b0ab1d790d9fb51e21a327eee912f0f60e3d152d729774a9a92c0fc4a1925`
-  — the metrics sidecar the operator renders into its controller,
-  daemon, and server operand pods (list digest
-  `sha256:a3322182…` recorded beside it);
+- `quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac`
+  — the metrics sidecar the operator renders into its controller and
+  daemon operand pods (the server DaemonSet carries none), and into
+  every rendered node MachineConfig's on-node kube-rbac-proxy-crio
+  pod — which is why the rendered-config names below move with this
+  pin. The security round's repin off the origin 5.2 image; the
+  v0.23.1 tag's linux/amd64 platform manifest (list digest
+  `sha256:c280684d…` recorded beside it; the list also carries other
+  architectures, deliberately not what the pin selects);
 - payload version `5.2.0` — one constant behind the Deployment's
   `--payload-version`, the images.json and os-image ConfigMaps'
   releaseVersion, and the FeatureGate status entry's version; the
@@ -8343,11 +8361,13 @@ rollout always fails (the pod never starts), degrading the sync as
 MachineConfigServerFailed until the next sync's no-wait pass clears
 it; and the RequiredPools poll blocks ten minutes per master node
 because the master pool never completes — Progressing stays True. The
-ClusterOperator was observed in both states — Available=True
-Degraded=False Progressing=True (settled between syncs) and
-Degraded=True(MachineConfigServerFailed) Available=True (mid-wait) —
-and the proof records the conditions it reads, never requiring
-health: the pool contract is the bar.
+ClusterOperator was observed in three states — Available=True
+Degraded=False Progressing=True (settled between syncs),
+Degraded=True(MachineConfigServerFailed) Available=True (mid-wait),
+and an empty conditions list (read before the status controller's
+first write, observed on the fast post-review run) — and the proof
+records the conditions it reads, never requiring health: the pool
+contract is the bar.
 
 What the probe observed live (Docker Desktop 28.1.1, aarch64 host,
 kind node v1.36.4 arm64, full-profile cluster, all eight layers,
@@ -8382,8 +8402,10 @@ generated-by-controller-version annotation
 matching nodes — the pool po's scope decision called for, zero
 nodes being a complete state for a single-control-plane cluster.
 The rendered-config names, source lists, and generated-by
-annotation are deterministic across runs (byte-identical on the
-verify round's independent fresh run); the status counts and
+annotation are deterministic across runs at one pin (byte-identical
+on the verify round's independent fresh run; the security round's
+sidecar repin below moved them, because the on-node crio metrics
+proxy embeds that image); the status counts and
 conditions beside them are timing-dependent snapshots — where the
 node controller's sync sits when the proof reads them varies
 between runs (machines=1 updating, machines=0 with
@@ -8459,3 +8481,174 @@ node label is required for the pool contract — and the asset
 validator's image coverage extended to the fields it advertises:
 every Deployment container and the os-image ConfigMap's image
 fields, in the decode pass the layer already uses for apply.
+
+### The security round (increment 1, the repin onto the HTTP/2-fixed
+### sidecar)
+
+The security review blocked increment 1 on one P1: the pinned origin
+sidecar image ships Go 1.26.10 and x/net v0.58.0, affected by the
+pre-auth HTTP/2 denial-of-service set — GO-2026-6611
+(CVE-2026-78669, excessive CPU from repeated initial-window changes;
+Red Hat rates it Important, CVSS 7.5), GO-2026-6617 (HPACK encoder
+race crash), GO-2026-6612 (double flow-control refund), and
+GO-2026-6603 (Trailer-header memory exhaustion), all fixed in x/net
+v0.60.0. The proxy's own shape makes them reachable without
+credentials: it terminates HTTP/2 on its metrics port (the server
+explicitly configures x/net/http2) and authenticates in the HTTP
+handler, after protocol processing. The exposure on this substrate,
+read from the operator's own applies: the rendered controller and
+daemon Services expose TCP/9001, the operator's
+`allow-machine-config-controller` NetworkPolicy permits any-source
+ingress on that port (an ingress rule carrying only the port, no
+source restriction — read at the pinned commit's
+pkg/operator/network_policy.go), and the daemon pod is hostNetwork,
+putting its 9001 on the node's own network namespace where namespace
+policy does not reach. The finding was reproduced independently this
+round before anything changed: crane-extracted the pinned origin
+binary, read `go version -m` (go1.26.10 Red Hat, x/net v0.58.0,
+module `github.com/brancz/kube-rbac-proxy
+v0.3.2-0.20260928140003-75554a0355eb+dirty`, ldflags gitVersion
+v0.23.0 — the origin image is a downstream carry of the same
+project), and binary-mode govulncheck reports the four findings plus
+GO-2026-6610.
+
+**The remedy, per the security round's own preference order: a
+digest-pinned executable verified to contain the fix.** The origin
+5.2 line has none to pin: the 5.2 tag was rebuilt 2026-12-03 and the
+rebuild still carries the vulnerable pair (the image's own labels
+name openshift/kube-rbac-proxy master `75554a03`, a September-28
+carry of v0.23.0, on the CentOS Stream 10 base). The pin moves to the
+same project's next patch release, upstream v0.23.1:
+`quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac`
+(commit `0766d1db`, released 2026-10-23, created 2026-10-25). Its
+changelog names exactly the flagged set — "Update golang.org/x/net
+to v0.61.0 (fixes GO-2026-6603, GO-2026-6610, GO-2026-6611,
+GO-2026-6612, GO-2026-6617)" beside "Update Go to 1.27.3". The
+digest is the v0.23.1 tag's linux/amd64 platform manifest, the
+OperatorImage convention: the platform manifest, not the tag's
+multi-arch list, so every host pulls the exact bytes the scan read
+(the list `sha256:c280684d…` also carries arm, arm64, ppc64le, and
+s390x manifests; it is recorded beside the pin for provenance, and
+the arm64 native manifest is deliberately not what runs — on the
+arm64 dev host the sidecar executes under emulation like every other
+pinned image).
+
+**The scan of the actual executable** (the standing repin procedure,
+§14's shape): the binary reports module
+`github.com/brancz/kube-rbac-proxy v0.23.1`, `go1.27.3`, x/net
+`v0.61.0`, k8s.io `v0.37.1`. Binary-mode govulncheck no longer
+reports the four server findings or GO-2026-6610. Six findings
+remain, each triaged against the v0.23.1 source (27 non-test files
+outside vendor/, of which the proxy's own code is the 14 under cmd/
+and pkg/):
+
+- GO-2026-6975 (CVE-2026-128086, memory amplification in otel's W3C
+  baggage parsing): `go mod why` puts otel/baggage in the module
+  graph only through `k8s.io/apiserver/pkg/server/options`; the
+  proxy's own code references no otel, wires no baggage propagator,
+  and no Extract runs on served request headers — the path needs a
+  propagator the binary never constructs.
+- GO-2026-6974 (CVE-2026-128085, the otel trace SDK's
+  AttributeValueLengthLimit bypass): reachable only through span
+  attribute recording under a TracerProvider; none is wired — otel
+  reaches the binary only through vendored k8s.io/component-base.
+- GO-2026-6866 and GO-2026-6860 (x/net/html raw-text namespace
+  transitions; quadratic text-node coalescing): `go mod why
+  golang.org/x/net/html` answers that the main module does not need
+  the package — it is outside the import graph entirely, the proxy
+  parses no HTML, and the stripped-binary symbol match is the only
+  signal.
+- GO-2026-6859 (CVE-2026-97054, net/http MaxBytesReader header race,
+  fixed in go1.27.4): needs a handler that limits request bodies
+  with MaxBytesReader and concurrently reads the body while writing
+  the response header; the proxy's handlers reference no MaxBytes —
+  the same finding and the same triage the service-ca round
+  recorded.
+- GO-2026-5932 (x/crypto/openpgp unmaintained): `go mod why` again —
+  not in the import graph; the advisory targets a package the binary
+  does not use.
+
+The stripped-binary caveat stands beside them: a scan of a stripped
+executable cannot prove symbol-level reachability the way a source
+scan can, which is why the reasoning above is recorded with the scan
+and re-done at every repin.
+
+**Operand compatibility, established before the live run and then by
+it.** Statically: the two binaries' `--help` outputs carry identical
+flag sets (run side by side under emulation), so v0.23.1 accepts
+every flag the MCO's controller and daemon renderings pass —
+`--secure-listen-address`, `--config-file`, `--tls-cipher-suites`,
+`--tls-min-version`, `--tls-curve-preferences`, `--upstream`,
+`--tls-cert-file`, `--tls-private-key-file`, and klog's
+`--logtostderr`, which v0.23.1 registers as an accepted deprecated
+flag; the authorization config schema the operator's kube-rbac-proxy
+ConfigMaps write (`authorization.resourceAttributes`) is unchanged;
+and the v0.23.0 → v0.23.1 changelog is dependency and toolchain
+updates only. The origin carry's `--help` was taken from inside its
+own image (the Red Hat strict-FIPS build is glibc-linked; the brancz
+build is static and musl-runnable). Dynamically: the proof now
+requires the sidecar's start — `recordDaemonState` gained
+`requireDaemonSidecar`, a five-minute bounded wait for the daemon
+pod's kube-rbac-proxy container to become ready. The controller
+Deployment's own rollout gate already requires its sidecar (a
+rollout needs every container of its pods ready); no rollout gate
+can cover the daemon pod, whose daemon container crash-loops on this
+substrate, so the proof waits for the sidecar itself. The daemon's
+own degradation stays recorded, not refused — the sidecar is the one
+exception because it is the security-sensitive surface the
+images.json pin renders, it is independent of the daemon's re-exec
+failure, and one that never starts means the pinned image or the
+rendered flags are wrong. The sidecar carries no readiness probe at
+the pinned commit, so Ready means running; the wait's guard is the
+live proof, like every other live-only wait in the package.
+
+Live evidence (Docker Desktop 28.1.1, aarch64 host, kind node v1.36.4
+arm64, full-profile cluster, all eight layers, 2026-12-06, daemon
+idle — 0 containers — before and after, zero leftover containers
+after cleanup): `TestMCOCVOLessProof` PASS in 191.99 s, the proof
+body ~38 s — consistent with the two prior post-review runs (190.54 s
+and 202.25 s). The sidecar wait passed with the brancz image: the
+daemon pod's recorded state is `kube-rbac-proxy=ready` beside
+`machine-config-daemon=waiting(CrashLoopBackOff)`, the same
+lastTermination as before ("Invoking re-exec /run/bin/machine-config-daemon"
+→ "failed to re-exec: permission denied", the version string naming
+the pinned commit `b995189b…`); the controller sidecar is behind its
+rollout gate. The pool contract unchanged: 13 CRDs served, master →
+`rendered-master-8297ea4e4ee113db9848e0f1dac4a4e9`, worker →
+`rendered-worker-120365ffa83cc420557b28b444e81df9`, the custom pool
+`mco-proof` → `rendered-mco-proof-120365ff…` appeared, was managed,
+and disappeared with its rendered MachineConfig. The rendered-config
+names differ from the three prior runs (`dafedc41…`/`f4beecf1…`)
+for a recorded reason: every role's base MachineConfig embeds the
+sidecar image in its on-node kube-rbac-proxy-crio pod
+(templates/*/01-*-kubelet/_base/files/criometricsproxy.yaml), so the
+repin moves the rendered digests — deterministic per pin, the same
+mechanism a real cluster's payload bump exercises, and the reason
+the §15 pins list says the rendered names move with this pin. The
+status snapshots this run: master machines=0 conditions=[], worker
+machines=0 conditions=[RenderDegraded=False], ClusterOperator
+conditions empty (the third enumerated variant above). Hermetic
+suite green (eleven tests, `-count=1`, `-race`), `go vet` clean
+plain and with the integration tag, golangci-lint 0 issues
+repo-wide, the full unit suite 41 packages ok.
+
+Scope held: the sidecar pin with its provenance comment, the
+re-rendered asset (two lines: the header's pin and images.json's
+kubeRbacProxy), the sidecar wait and its timeout constant, the
+empty-conditions variant above, this record, and the §7 carried
+list — no layer, registry, profile, example, or tooling changes
+(the check-pins inventory and the maintenance entries stay
+increment 2's carried items). The review and security rounds' P2s
+are carried into the §7 checklist so planning from it alone cannot
+drop them: the layer's reusable Verify creates its own probe-owned
+custom pool (unique name, UID-preconditioned cleanup, never a
+fixed-name object a user may own) and compares the rendered configs'
+generated-by-controller-version annotation against OperatorCommit
+when it claims pinned-controller provenance; the cluster-admin
+binding and the daemon's privileged, writable node-root mount are
+documented as the deliberate upstream grants they are, with the
+standing instruction that the managed namespaces stay admin-only and
+that the observed arm64 re-exec failure is a fidelity limit, not
+containment; and the asset validator's single-decode extension
+covers init containers beside every Deployment container and the
+os-image ConfigMap's image fields.

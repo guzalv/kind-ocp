@@ -13,7 +13,7 @@
 # hand-edit. Source:
 # github.com/openshift/machine-config-operator@b995189b23e29ddfe6919c5bdd6972b01fd4f9e6
 # image: quay.io/openshift/origin-machine-config-operator@sha256:fb094b35ff52822c28325ed90a4be33ae4b5f5fd55a85f3c98b3d600bffee42c
-# kube-rbac-proxy: quay.io/openshift/origin-kube-rbac-proxy@sha256:0e5b0ab1d790d9fb51e21a327eee912f0f60e3d152d729774a9a92c0fc4a1925
+# kube-rbac-proxy: quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -549,7 +549,7 @@ data:
       "haproxyImage": "",
       "baremetalRuntimeCfgImage": "",
       "oauthProxy": "",
-      "kubeRbacProxy": "quay.io/openshift/origin-kube-rbac-proxy@sha256:0e5b0ab1d790d9fb51e21a327eee912f0f60e3d152d729774a9a92c0fc4a1925",
+      "kubeRbacProxy": "quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac",
       "dockerRegistryImage": "",
       "frrK8sImage": "",
       "kubeVipImage": ""

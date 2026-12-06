@@ -173,6 +173,15 @@ const (
 	// proof records their state instead of waiting for it.
 	daemonPresentTimeout = 10 * time.Minute
 
+	// sidecarReadyTimeout bounds the wait for the kube-rbac-proxy
+	// sidecar's start in the daemon pod: the security-sensitive
+	// surface the images.json pin renders there. The controller
+	// Deployment's own rollout gate requires its sidecar (a rollout
+	// needs every container ready), but no rollout gate covers the
+	// daemon pod — its daemon container crash-loops — so the proof
+	// waits for the sidecar itself.
+	sidecarReadyTimeout = 5 * time.Minute
+
 	// poolManagedTimeout bounds the pools' management evidence: the
 	// render controller setting the rendered MachineConfig onto the
 	// pool's configuration.
@@ -853,8 +862,13 @@ func poolState(ctx context.Context, client *kube.Client, pool string) string {
 // filesystem and dies at the exec — "failed to re-exec: permission
 // denied" — before it ever reaches the kube-apiserver or writes a
 // single node annotation), and the proof's bar is the pool objects,
-// not the node state. The server operand's pod is recorded beside
-// it: its TLS secret is install-time bootstrap content on real
+// not the node state. The daemon pod's sidecar is the one exception,
+// required rather than recorded: the kube-rbac-proxy container is the
+// security-sensitive surface the images.json pin renders (the security
+// round's repin), it is independent of the daemon container's crash
+// loop, and one that never starts means the pinned sidecar image or
+// the rendered flags are wrong. The server operand's pod is recorded
+// beside it: its TLS secret is install-time bootstrap content on real
 // clusters, and the in-cluster rotator that would mint it runs only
 // where the machine API exists, so the pod never leaves
 // ContainerCreating on this substrate.
@@ -872,6 +886,9 @@ func recordDaemonState(ctx context.Context, client *kube.Client, log *slog.Logge
 			}); err != nil {
 			return "", err
 		}
+	}
+	if err := requireDaemonSidecar(ctx, client); err != nil {
+		return "", err
 	}
 	observed, err := recordOperandPodState(ctx, client, DaemonDaemonSet)
 	if err != nil {
@@ -941,6 +958,52 @@ func recordOperandPodState(ctx context.Context, client *kube.Client, daemonSet s
 	}
 	return fmt.Sprintf("desired=%d ready=%d available=%d pods=[%s]",
 		ds.Status.DesiredNumberScheduled, ds.Status.NumberReady, ds.Status.NumberAvailable, strings.Join(states, "; ")), nil
+}
+
+// requireDaemonSidecar waits for the kube-rbac-proxy container in the
+// machine-config-daemon pod to become ready. The controller
+// Deployment's rollout gate already requires its sidecar — a rollout
+// needs every container of its pods ready — but no rollout gate can
+// cover the daemon pod, whose daemon container crash-loops on this
+// substrate; the sidecar itself has no reason to fail (it is
+// independent of the daemon's re-exec), so its start is the proof's
+// standing operand-compatibility check on the pinned sidecar image:
+// a version whose flags or config the operator's rendering no longer
+// matches fails here, at the pod, not silently in the metrics path.
+func requireDaemonSidecar(ctx context.Context, client *kube.Client) error {
+	return kube.WaitForCondition(ctx, sidecarReadyTimeout,
+		"the machine-config-daemon pod's kube-rbac-proxy container to become ready",
+		"the daemon pod's kube-rbac-proxy sidecar never became ready — the pinned sidecar image or the flags the operator renders for it are wrong; read the pod's container statuses and its events",
+		func(ctx context.Context) (bool, string) {
+			pods, err := client.Clientset.CoreV1().Pods(OperatorNamespace).List(ctx, metav1.ListOptions{
+				LabelSelector: "k8s-app=" + DaemonDaemonSet,
+			})
+			if err != nil {
+				return false, err.Error()
+			}
+			if len(pods.Items) == 0 {
+				return false, "no machine-config-daemon pod is scheduled yet"
+			}
+			for i := range pods.Items {
+				for j := range pods.Items[i].Status.ContainerStatuses {
+					cs := &pods.Items[i].Status.ContainerStatuses[j]
+					if cs.Name != "kube-rbac-proxy" {
+						continue
+					}
+					if cs.Ready {
+						return true, ""
+					}
+					if cs.State.Waiting != nil {
+						return false, fmt.Sprintf("kube-rbac-proxy=waiting(%s: %s)", cs.State.Waiting.Reason, cs.State.Waiting.Message)
+					}
+					if cs.State.Terminated != nil {
+						return false, fmt.Sprintf("kube-rbac-proxy=terminated(%s: %s)", cs.State.Terminated.Reason, cs.State.Terminated.Message)
+					}
+					return false, "kube-rbac-proxy is running but not ready"
+				}
+			}
+			return false, "the daemon pod carries no kube-rbac-proxy container (has the operator's rendering changed?)"
+		})
 }
 
 // proveCustomPoolLifecycle drives the custom pool through its
