@@ -6,4 +6,6 @@ dist/
 /stackrox
 # go build ./examples/strimzi writes this executable into the repo root
 /strimzi
+# go build ./tools/check-pins writes this executable into the repo root
+/check-pins
 .opencode/

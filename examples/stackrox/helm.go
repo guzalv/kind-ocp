@@ -237,21 +237,27 @@ func loadOrCreateAdminPassword(work string) (string, error) {
 }
 
 // writeCentralValues renders the Central values document: NodePort
-// exposure, no scanner, no OpenShift monitoring, no telemetry, and
+// exposure, no scanner, OpenShift monitoring, no telemetry, and
 // resource requests shrunk so Central, Central DB, and its sidecars
 // co-schedule on a single kind node.
 func writeCentralValues(work, adminPassword string) (string, error) {
 	values := map[string]any{
-		// Vanilla-Kubernetes mode on purpose: the clusters' OpenShift-ness
-		// exists for the workloads' API surface, and StackRox's own
-		// deployment plumbing would build OpenShift shapes (SCCs, Routes)
-		// these clusters do not serve.
-		"env": map[string]any{"openshift": false},
+		// OpenShift mode: the profile's layers serve the platform APIs
+		// the charts' OpenShift mode consumes (SCCs, Routes,
+		// ServiceMonitors), and the service-ca layer mints the
+		// *-ocp-tls/monitoring-tls serving-cert secrets its pods mount.
+		"env": map[string]any{"openshift": true},
 		"imagePullSecrets": map[string]any{
 			"allowNone": true,
 		},
+		// The service-ca layer proves exactly the half this gates that
+		// the pods consume (the annotated Services' minted secrets);
+		// the ServiceMonitor TLS scrape the monitors add assumes the
+		// platform's cluster-monitoring client certs, which this
+		// substrate does not mint — recorded as unsupported, not
+		// claimed (the README's OpenShift-mode section).
 		"monitoring": map[string]any{
-			"openshift": map[string]any{"enabled": false},
+			"openshift": map[string]any{"enabled": true},
 		},
 		"central": map[string]any{
 			"telemetry":     map[string]any{"enabled": false},
@@ -292,12 +298,15 @@ func writeSensorValues(work, clusterName, endpoint, crsManifest string) (string,
 	values := map[string]any{
 		"clusterName":     clusterName,
 		"centralEndpoint": endpoint,
-		"env":             map[string]any{"openshift": false},
+		// OpenShift mode, the Central values' own reasoning: the
+		// service-ca layer mints the sensor-monitoring-tls secret the
+		// sensor pod mounts.
+		"env": map[string]any{"openshift": true},
 		"imagePullSecrets": map[string]any{
 			"allowNone": true,
 		},
 		"monitoring": map[string]any{
-			"openshift": map[string]any{"enabled": false},
+			"openshift": map[string]any{"enabled": true},
 		},
 		"scannerV4": map[string]any{"disable": true},
 		"collector": map[string]any{

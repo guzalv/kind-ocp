@@ -33,8 +33,15 @@ func TestDecodeSettings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(s.WatchedNamespaces) != 1 || s.WatchedNamespaces[0] != defaultWatchedNamespace {
-			t.Errorf("watchedNamespaces = %v, want the default [%s]", s.WatchedNamespaces, defaultWatchedNamespace)
+		want := defaultWatchedNamespaces
+		if len(s.WatchedNamespaces) != len(want) {
+			t.Errorf("watchedNamespaces = %v, want the default %v", s.WatchedNamespaces, want)
+		} else {
+			for i, ns := range want {
+				if s.WatchedNamespaces[i] != ns {
+					t.Errorf("watchedNamespaces = %v, want the default %v", s.WatchedNamespaces, want)
+				}
+			}
 		}
 		if s.RunAsUser != defaultRunAsUser {
 			t.Errorf("runAsUser = %d, want the default %d", s.RunAsUser, defaultRunAsUser)

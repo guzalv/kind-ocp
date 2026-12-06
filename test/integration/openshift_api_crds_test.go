@@ -32,7 +32,7 @@ import (
 // openshift-api-crds.
 var crdProfileLayers = []string{"config-openshift", "node-labels", "olm", "openshift-api-crds"}
 
-// openshiftAPICRDNames is the 19 CRDs this test expects the layer to have
+// openshiftAPICRDNames is the 20 CRDs this test expects the layer to have
 // installed, written out independently of the layer's table so a table
 // drift fails here, not only in the layer's own checks.
 var openshiftAPICRDNames = []string{
@@ -53,6 +53,7 @@ var openshiftAPICRDNames = []string{
 	"kubeapiservers.operator.openshift.io",
 	"networks.operator.openshift.io",
 	"openshiftapiservers.operator.openshift.io",
+	"servicecas.operator.openshift.io",
 	"securitycontextconstraints.security.openshift.io",
 	"routes.route.openshift.io",
 }
@@ -66,7 +67,7 @@ var crdGVR = schema.GroupVersionResource{
 
 // TestCreateWithOpenshiftAPICRDsLayer exercises the openshift-api-crds
 // layer end to end on a real Docker daemon: create with the
-// four-layer profile, fetch-and-stage the 19 real CRDs from the
+// four-layer profile, fetch-and-stage the 20 real CRDs from the
 // pinned openshift/api commit into the state root's cache, supersede
 // the config-openshift placeholders under the same field manager,
 // verify passes every layer check, the singletons survive the
@@ -89,7 +90,7 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = client.Delete(ctx) })
 
-	// 1. First run against a cold cache: the 19 manifests are fetched
+	// 1. First run against a cold cache: the 20 manifests are fetched
 	// from the pinned commit over the network.
 	records, err := client.Create(ctx)
 	if err != nil {
@@ -190,7 +191,7 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	}
 
 	// 4. The cache holds what was fetched: the pinned commit's directory
-	// with all 19 manifests, each carrying exactly the bytes the pin
+	// with all 20 manifests, each carrying exactly the bytes the pin
 	// expects, under the prefix's state root, inside kind-ocp's
 	// verified state tree.
 	cacheDir := filepath.Join(client.StateRoot(), "cache", openshiftapicrds.Name, openshiftapicrds.ModuleCommit)

@@ -1,0 +1,81 @@
+package serviceca
+
+// The precondition objects' shapes, pinned: the FeatureGate status
+// entry the operator's startup blocks on must register exactly the
+// gates the pinned commit's code queries — library-go's
+// featureGate.Enabled panics on an unregistered name, so a gate
+// missing here crashes the operator at its first sync instead of
+// defaulting it — and the ClusterVersion status must pair the same
+// version with the pinned image.
+
+import (
+	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+// The gates the pinned commit queries, each disabled — its
+// Default-featureSet state. ShortCertRotation and ConfigurablePKI
+// are queried by the starter (pkg/operator/starter.go at the pinned
+// commit); TLSGroupPreferences by the config observer the 5.2 line
+// added (pkg/operator/configobservation), which is why it joined this
+// list with the 65de774e repin.
+var queriedGates = []string{"ShortCertRotation", "ConfigurablePKI", "TLSGroupPreferences"}
+
+func TestFeatureGateStatusRegistersEveryQueriedGate(t *testing.T) {
+	obj := featureGateStatus()
+	entries, found, err := unstructured.NestedSlice(obj.Object, "status", "featureGates")
+	if err != nil || !found || len(entries) != 1 {
+		t.Fatalf("the FeatureGate status carries %d featureGates entries, want exactly 1 (err %v)", len(entries), err)
+	}
+	entry, ok := entries[0].(map[string]any)
+	if !ok {
+		t.Fatal("the featureGates entry is not an object")
+	}
+	version, _, _ := unstructured.NestedString(entry, "version")
+	if version != PayloadVersion {
+		t.Errorf("the entry's version = %q, want the payload version %q — the accessor matches on this pair", version, PayloadVersion)
+	}
+	enabled, _, _ := unstructured.NestedSlice(entry, "enabled")
+	if len(enabled) != 0 {
+		t.Errorf("the entry enables %v, want none (the Default feature set)", enabled)
+	}
+	disabled, _, _ := unstructured.NestedSlice(entry, "disabled")
+	seen := map[string]bool{}
+	for _, e := range disabled {
+		name, _, _ := unstructured.NestedString(e.(map[string]any), "name")
+		seen[name] = true
+	}
+	for _, gate := range queriedGates {
+		if !seen[gate] {
+			t.Errorf("the entry does not register %s — the pinned commit's operator queries it, and library-go's Enabled panics on an unregistered name", gate)
+		}
+	}
+	if len(disabled) != len(queriedGates) {
+		t.Errorf("the entry registers %d disabled gates, want exactly the %d queried — a gate nothing queries is drift against the pinned commit", len(disabled), len(queriedGates))
+	}
+}
+
+func TestClusterVersionStatusPairsTheVersionWithThePinnedImage(t *testing.T) {
+	obj := clusterVersionStatus(7)
+	version, _, _ := unstructured.NestedString(obj.Object, "status", "desired", "version")
+	if version != PayloadVersion {
+		t.Errorf("the desired version = %q, want %q — the FeatureGate entry matches on it", version, PayloadVersion)
+	}
+	image, _, _ := unstructured.NestedString(obj.Object, "status", "desired", "image")
+	if image != OperatorImage {
+		t.Errorf("the desired image = %q, want the pinned %q", image, OperatorImage)
+	}
+	hash, _, _ := unstructured.NestedString(obj.Object, "status", "versionHash")
+	if hash != OperatorImage {
+		t.Errorf("the versionHash = %q, want the pinned image — the payload fingerprint this substrate can honestly state", hash)
+	}
+	updates, _, _ := unstructured.NestedSlice(obj.Object, "status", "availableUpdates")
+	if len(updates) != 0 {
+		t.Errorf("availableUpdates = %v, want the empty list the CRD requires once a status exists", updates)
+	}
+	generation, _, _ := unstructured.NestedInt64(obj.Object, "status", "observedGeneration")
+	if generation != 7 {
+		t.Errorf("observedGeneration = %d, want the passed-through 7", generation)
+	}
+}

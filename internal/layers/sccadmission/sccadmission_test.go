@@ -727,6 +727,16 @@ func convergeLayer(t *testing.T, api *fakeAPIServer, s settings) (callsBefore in
 	return callsBefore, (Layer{}).converge(context.Background(), testEnv(kubeconfig), client, s, imageRef(s), 3*time.Second)
 }
 
+// probeScopeSettings is the default scoped to the one neutral probe
+// namespace: the probe-semantics tests count attempts and wire calls
+// per probe, and the default watched list now carries the service-ca
+// layer's operand namespace too, so every verify would probe twice.
+func probeScopeSettings() settings {
+	s := defaultSettings()
+	s.WatchedNamespaces = []string{defaultWatchedNamespace}
+	return s
+}
+
 // The paths the tests read objects at.
 const (
 	secretKey  = "/api/v1/namespaces/scc-admission/secrets/scc-admission-tls"
@@ -1306,7 +1316,7 @@ func TestConvergeAdoptsAPodFromAnAmbiguousCreate(t *testing.T) {
 	api.mu.Lock()
 	api.persistThenFailCreates = 1
 	api.mu.Unlock()
-	if _, err := convergeLayer(t, api, defaultSettings()); err != nil {
+	if _, err := convergeLayer(t, api, probeScopeSettings()); err != nil {
 		t.Fatalf("converge: %v", err)
 	}
 	api.mu.Lock()
@@ -1332,7 +1342,7 @@ func TestConvergeResolvesAndRetriesAnAmbiguousCreate(t *testing.T) {
 	api.persistThenFailCreates = 1
 	api.mutateFromAttempt = 2 // the first create passes through unmutated
 	api.mu.Unlock()
-	before, err := convergeLayer(t, api, defaultSettings())
+	before, err := convergeLayer(t, api, probeScopeSettings())
 	if err != nil {
 		t.Fatalf("converge: %v", err)
 	}
@@ -1567,7 +1577,7 @@ func TestConvergeDoesNotTouchASameLabelPodUnderTheAttemptedName(t *testing.T) {
 	api.mu.Lock()
 	api.conflictCreatesWithDecoy = 1
 	api.mu.Unlock()
-	before, err := convergeLayer(t, api, defaultSettings())
+	before, err := convergeLayer(t, api, probeScopeSettings())
 	if err != nil {
 		t.Fatalf("converge: %v (a foreign pod under the attempted name is a name collision, not a probe failure)", err)
 	}
@@ -1802,11 +1812,15 @@ func TestConvergeFailsOnTheWrongInjectedUID(t *testing.T) {
 
 func TestVerify(t *testing.T) {
 	api := newFakeAPIServer(t)
-	s := defaultSettings()
+	s := probeScopeSettings()
 	if _, err := convergeLayer(t, api, s); err != nil {
 		t.Fatalf("converge: %v", err)
 	}
 	env := testEnv(writeKubeconfig(t, api.server.URL))
+	// Scope the env's settings to the same single namespace the
+	// converge above used: the probe-semantics subtests below count
+	// one probe per verify, and the default watches two.
+	env.Settings = envWithSettings(t, "scc-admission:\n  watchedNamespaces: [scc-probe]\n").Settings
 	api.mu.Lock()
 	createsBefore := api.podCreates
 	api.mu.Unlock()

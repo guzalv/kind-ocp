@@ -35,6 +35,7 @@ var ModuleDigests = map[string]string{
 	"routes.route.openshift.io":                        "d35625a8448d4cdc0768a3860dc9b92af946026a699024faf9e1d4918e42c647",
 	"schedulers.config.openshift.io":                   "3817505a908e7ba0dbdd1c9761c0cf41cfa4714b54a0c77db9070de00c4ff489",
 	"securitycontextconstraints.security.openshift.io": "4194732f477a0a113da682ee3685f9edc6fc9df506ec4802575455db51a133c2",
+	"servicecas.operator.openshift.io":                 "d5c09f53951271fa946392657a3b76055b332ff7d50c3de9c215c6afa70db96e",
 }
 
 // ModuleMaxManifestBytes is the byte size of the largest CRD manifest

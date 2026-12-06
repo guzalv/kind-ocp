@@ -631,6 +631,7 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 		queues: cincinnatiQueues(openshiftapicrds.ModuleCommit),
 		files: mergeFiles(
 			platformUpstreamFiles(t, nil),
+			serviceCACannedFiles(t, nil),
 			kindFiles(kindCurrentNotes(), realKindLibrary(t), kindCurrentListing(realKindLibrary(t))),
 			olmCurrentFiles(t, nil),
 			chartsFiles(t, chartsCurrentEntries(), nil),

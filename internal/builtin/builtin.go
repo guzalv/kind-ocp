@@ -5,8 +5,12 @@
 // config-openshift placeholders; SCCs validate only against the real
 // SCC CRD (openshift-api-crds before platform-objects); scc-admission
 // depends on nothing; route-shim needs the Route CRD
-// (openshift-api-crds before route-shim); monitoring installs through
-// OLM (olm before monitoring).
+// (openshift-api-crds before route-shim); service-ca needs the
+// servicecas and config CRDs (openshift-api-crds before service-ca)
+// and its operand's pods need the SCC UID injection at admission
+// (scc-admission before service-ca: a webhook that arrives after the
+// operand pod was created unmutated cannot help it); monitoring
+// installs through OLM (olm before monitoring).
 package builtin
 
 import (
@@ -18,6 +22,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/layers"
 )
 
@@ -31,6 +36,7 @@ func NewRegistry() *layers.Registry {
 	mustRegister(reg, openshiftapicrds.Layer{})
 	mustRegister(reg, platformobjects.Layer{})
 	mustRegister(reg, sccadmission.Layer{})
+	mustRegister(reg, serviceca.Layer{})
 	mustRegister(reg, routeshim.Layer{})
 	mustRegister(reg, monitoring.Layer{})
 	return reg
