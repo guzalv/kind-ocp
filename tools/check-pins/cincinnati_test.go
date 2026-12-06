@@ -77,7 +77,7 @@ func TestCheckOpenShiftAPICurrentWhenThePayloadShipsThePinnedCommit(t *testing.T
 }
 
 // TestCheckOpenShiftAPICurrentWhenOnlyTheCommitMoved pins the noise
-// rule: a payload commit different from the pin, whose 20 consumed
+// rule: a payload commit different from the pin, whose 33 consumed
 // manifests are byte-identical to the pinned module's, is current —
 // bare commit movement is not drift.
 func TestCheckOpenShiftAPICurrentWhenOnlyTheCommitMoved(t *testing.T) {
@@ -126,7 +126,7 @@ func TestCheckOpenShiftAPIDriftedNamesTheChangedManifests(t *testing.T) {
 		t.Fatalf("details = %+v, want one content-change detail", res.details)
 	}
 	text := res.details[0].text
-	for _, want := range []string{"4.22.22", "2 of the 20", "consoles.config.openshift.io", "images.config.openshift.io"} {
+	for _, want := range []string{"4.22.22", "2 of the 33", "consoles.config.openshift.io", "images.config.openshift.io"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the drift detail does not name %q: %s", want, text)
 		}
@@ -437,7 +437,7 @@ func TestCheckOpenShiftAPIAllAbsentIsUnknown(t *testing.T) {
 }
 
 // TestCheckOpenShiftAPIMostlyAbsentIsDrift pins the absence rule's
-// other boundary: one manifest served plus eighteen 404s is drift
+// other boundary: one manifest served plus thirty-two 404s is drift
 // naming every absence — a commit that renamed many paths is exactly
 // this shape, and it must classify, not stall.
 func TestCheckOpenShiftAPIMostlyAbsentIsDrift(t *testing.T) {
@@ -462,11 +462,11 @@ func TestCheckOpenShiftAPIMostlyAbsentIsDrift(t *testing.T) {
 		t.Fatalf("checkOpenShiftAPI: %v", err)
 	}
 	if res.state != stateDrifted {
-		t.Fatalf("state = %v, want drifted for one served manifest and nineteen absences; reason %q", res.state, res.reason)
+		t.Fatalf("state = %v, want drifted for one served manifest and thirty-two absences; reason %q", res.state, res.reason)
 	}
 	text := res.details[0].text
-	if !strings.Contains(text, "19 of the 20") {
-		t.Errorf("the drift detail does not name the nineteen changes: %s", text)
+	if !strings.Contains(text, "32 of the 33") {
+		t.Errorf("the drift detail does not name the absent manifests: %s", text)
 	}
 	if got := strings.Count(text, "(absent at the payload's commit)"); got != len(openshiftapicrds.CRDSources)-1 {
 		t.Errorf("the drift detail names %d absences, want %d: %s", got, len(openshiftapicrds.CRDSources)-1, text)

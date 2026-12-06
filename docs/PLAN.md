@@ -25,7 +25,7 @@ clusters; it deploys nothing.
 | kind provisioning | **kind as a library** (`sigs.k8s.io/kind` v0.33.0, pinned in go.mod) behind `provider.Provisioner` | no kind binary on the host; version pinned by go.mod; programmatic kubeconfig export into the state dir (no `~/.kube/config` pollution); programmatic node access for cross-cluster checks. Risk (less stable library API) is contained by the thin wrapper and the version pin. |
 | k8s access | `k8s.io/client-go` typed clientset (nodes, deployments) + dynamic client with server-side apply for arbitrary manifests | layers apply CRDs and schema-less CRs; SSA is also a ported gotcha (OLM CRDs exceed the client-side annotation limit) |
 | SCC-UID webhook | **Go implementation**; image built at `create` time via digest-pinned multi-stage `docker build` (golang builder → `FROM scratch`), loaded into each cluster the same way `kind load` does | patch logic is plain Go and unit-testable; no python runtime in the cluster; no third-party webhook image at all, which closes the PoC's floating `python:3.12-slim` gap more strongly than digest-pinning a foreign image. The builder image is the pinned external input. Trade-off recorded in the layer docs. |
-| openshift/api CRD sourcing | **Pinned runtime fetch over HTTPS**: the module's version/commit is embedded at build time from go.mod (a generated pin file — no committed CRD copies), and `create` fetches the 20 CRDs from that exact commit into a per-state-root cache with Go's net/http | The design requires only Docker at runtime (no Go toolchain, no module cache on the host), and go.mod stays the single source of truth with no committed copies. Reading the module cache at runtime would tie the binary to a Go checkout; the pinned fetch keeps `go install` usable. Cluster creation already requires network (node-image pulls), so this adds no new environmental dependency. |
+| openshift/api CRD sourcing | **Pinned runtime fetch over HTTPS**: the module's version/commit is embedded at build time from go.mod (a generated pin file — no committed CRD copies), and `create` fetches the 33 CRDs from that exact commit into a per-state-root cache with Go's net/http | The design requires only Docker at runtime (no Go toolchain, no module cache on the host), and go.mod stays the single source of truth with no committed copies. Reading the module cache at runtime would tie the binary to a Go checkout; the pinned fetch keeps `go install` usable. Cluster creation already requires network (node-image pulls), so this adds no new environmental dependency. |
 | Regeneration tool | ported to Go (`tools/regenerate`), fetches SHA-pinned upstream files over HTTPS, splices between `BEGIN/END UPSTREAM` markers | repo stays single-language; no python/PyYAML dependency |
 | Module path | `github.com/guzalv/kind-ocp` | final |
 | License | Apache-2.0 | org standard |
@@ -1069,7 +1069,7 @@ Contract decisions:
   (stable-4.X channel) for the newest stable payload, resolving the
   payload's openshift/api component commit for exact provenance —
   never `release-4.X` branch heads, which are not stable releases —
-  reporting drift in the 20 consumed CRDs, not unrelated commits;
+  reporting drift in the 33 consumed CRDs, not unrelated commits;
   kind node image from the compatible kubernetes-sigs/kind release
   notes (never Docker Hub's newest tag), tracking the kind library
   alongside; OLM releases with the configmap registry image tracked
@@ -1129,7 +1129,7 @@ Contract decisions:
     fakes. openshift/api via the Cincinnati stable-4.X graph: resolve
     the newest stable payload's openshift/api component commit (never
     `release-4.X` branch heads, never candidate/fast channels); on a
-    commit difference, compare the 20 consumed CRD manifests' content
+    commit difference, compare the 33 consumed CRD manifests' content
     and report which changed — bare commit movement is noise.
     platform-objects by managed-content comparison against both pinned
     operator commits: committed asset bytes vs the pinned commits'

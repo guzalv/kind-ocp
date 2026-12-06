@@ -19,7 +19,7 @@ import (
 	"github.com/guzalv/kind-ocp/layers"
 )
 
-// The CRD cache: the 20 manifests are fetched once per state root into
+// The CRD cache: the 33 manifests are fetched once per state root into
 // a directory the framework provides (layers.Env.CacheDir → <state
 // root>/cache/<layer>/<commit>), so the prefix's clusters share one
 // fetch and a re-create after delete reuses it. The directory name is
@@ -51,7 +51,7 @@ type crdCache struct {
 // fileName is a CRD's cache file name.
 func fileName(crdName string) string { return crdName + crdFileSuffix }
 
-// loadCRDs returns the layer's 20 CRD manifests, from the cache when
+// loadCRDs returns the layer's 33 CRD manifests, from the cache when
 // every entry verifies, and with only the missing or corrupt entries
 // fetched and replaced otherwise. cached reports whether the cache
 // served them without a fetch. The transport is a parameter so the
