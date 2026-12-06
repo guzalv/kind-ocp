@@ -9,12 +9,17 @@
 // servicecas and config CRDs (openshift-api-crds before service-ca)
 // and its operand's pods need the SCC UID injection at admission
 // (scc-admission before service-ca: a webhook that arrives after the
-// operand pod was created unmutated cannot help it); monitoring
+// operand pod was created unmutated cannot help it); machine-config
+// needs the config and machineconfiguration CRDs plus the master node
+// label (openshift-api-crds and node-labels before machine-config)
+// and its operand pods mount serving-cert secrets the service-ca
+// signer mints (service-ca before machine-config); monitoring
 // installs through OLM (olm before monitoring).
 package builtin
 
 import (
 	"github.com/guzalv/kind-ocp/internal/layers/configopenshift"
+	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring"
 	"github.com/guzalv/kind-ocp/internal/layers/nodelabels"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
@@ -37,6 +42,7 @@ func NewRegistry() *layers.Registry {
 	mustRegister(reg, platformobjects.Layer{})
 	mustRegister(reg, sccadmission.Layer{})
 	mustRegister(reg, serviceca.Layer{})
+	mustRegister(reg, machineconfig.Layer{})
 	mustRegister(reg, routeshim.Layer{})
 	mustRegister(reg, monitoring.Layer{})
 	return reg

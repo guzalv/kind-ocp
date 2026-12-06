@@ -57,6 +57,7 @@ func TestRunProducesACompleteReport(t *testing.T) {
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
+		"machine-config operator (layer)",
 		"StackRox charts (example)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof catalog server image",
@@ -80,13 +81,13 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing the entry %q", name)
 		}
 	}
-	// The fourteen landed checks ran and classified against the
+	// The fifteen landed checks ran and classified against the
 	// canned sources, the excluded entries carry their recorded
 	// exclusions, and the summary counts match: 8 current, 5 drifted,
 	// 0 unknown, 9 excluded — a complete report classifies
 	// everything.
 	for _, want := range []string{
-		"23 entries: 9 current, 5 drifted, 0 unknown, 9 excluded",
+		"24 entries: 10 current, 5 drifted, 0 unknown, 9 excluded",
 		"status:    current — the kind ",
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",

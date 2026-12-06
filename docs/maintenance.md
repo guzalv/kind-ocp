@@ -51,8 +51,14 @@ that guards them. The pin table itself lives in the root README
   render test pins it byte-for-byte, so a hand-edit fails the build),
   read the new commit's starter and config-observation code for the
   feature gates it queries and make the layer's FeatureGate status
-  entry register exactly those (library-go's Enabled panics on an
-  unregistered name), scan the new image's actual executable and
+  entry register them (library-go's Enabled panics on an unregistered
+  name) — the entry is the payload-wide union shared with the
+  machine-config layer's entry (both layers' operators read the same
+  version-keyed entry, and a server-side apply of the list is
+  all-or-nothing, so the two layers must write the same union or
+  whichever applies last crashes the other's operator; a hermetic test
+  in the machine-config layer pins the two entries equal), scan the
+  new image's actual executable and
   record the result in PLAN §14 (`crane export` the pinned digest,
   `go version` and `go version -m` on `usr/bin/service-ca-operator`
   for the toolchain and module versions, `govulncheck -mode binary`
@@ -62,6 +68,51 @@ that guards them. The pin table itself lives in the root README
   suite (the live layer proof). The weekly staleness report covers
   the pin table's honesty about its commit, the release branch's
   movement, and both quay digests under the pinned tag.
+- **machine-config operator (layer)**: the operator commit, its image
+  digests, the payload version, and the FeatureGate gate set all live
+  in `internal/layers/machineconfig/pins.go`; the kube-rbac-proxy
+  sidecar pair lives beside them and moves on its own cadence (the
+  brancz registry's upstream releases, not origin tags). The operator
+  bump: edit `OperatorCommit` and `OperatorImage` together — origin CI
+  tags are not commit-mapped (though the image's build labels name its
+  vcs-ref, which the pin records), so re-probe the new commit's era
+  tag on quay.io and record its linux/amd64 platform-manifest digest
+  (`OperatorImage`, the digest containerd will actually pull — the
+  image is amd64-only, so a manifest-list digest is refused at pull
+  time on arm64 nodes) with the tag's list digest beside it for
+  provenance, then re-fetch the rendered source manifests at the new
+  commit into
+  `internal/layers/machineconfig/manifests/sources` (the render set is
+  8 files today), rewrite `SourceDigests` from them, re-render
+  `manifests/operator.yaml` (the render test pins it byte-for-byte),
+  move `PayloadVersion` to the matching release, and re-read the new
+  commit's operator/controller/daemon source for the feature gates it
+  queries and make the layer's FeatureGate status entry register them
+  (library-go's Enabled panics on an unregistered name) — the entry
+  is the payload-wide union shared with the service-ca layer's entry
+  (both layers' operators read the same version-keyed entry, and a
+  server-side apply of the list is all-or-nothing, so the two layers
+  must write the same union or whichever applies last crashes the
+  other's operator; a hermetic test in the machine-config layer pins
+  the two entries equal). The sidecar bump: re-pin only from the same project's
+  releases, and re-scan the executable on every repin per the §14
+  procedure — `crane export` the pinned digest, `go version -m` for
+  the toolchain and module versions, `govulncheck -mode binary` for
+  the findings with their reachability reasoned against the source
+  (PLAN §15's security-round record is the shape to follow; name the
+  otel paths it triages: baggage via
+  `k8s.io/apiserver/pkg/server/options`, the trace SDK via
+  apiserver/options → `k8s.io/component-base/tracing`, the trace API
+  via `k8s.io/component-base/metrics`) — and note that the sidecar pin
+  moves every pool's rendered MachineConfig names (each role's base
+  config embeds it in its on-node crio metrics proxy). Both bumps:
+  re-record the `tools/check-pins/testdata` fixtures for any tag that
+  moved (the path derives from the repository and tag), review the
+  manifest diff like any vendored content, then `make test` and the
+  integration suite (the live layer proof). The weekly staleness
+  report covers the pin table's honesty about its commit, the release
+  branch's movement, and all four quay digests under the two pinned
+  tags across both registries.
 - **CO catalog**: `make pin-compliance-catalog` re-derives the committed
   manifests from the pinned bundle/image digests (through a pinned crane,
   digest-verifying every read); a bump is a new bundle digest plus a

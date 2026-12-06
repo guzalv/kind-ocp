@@ -2012,7 +2012,7 @@ Decisions beyond the sources:
     itself, and the pool contract proven live (783.6 s,
     TestMCOCVOLessProof). The node-labels worker extension is not
     needed — the worker pool is managed at zero matching nodes.
-  - [ ] 2. **The layer.** The rendered-manifests layer wiring the
+  - [x] 2. **The layer.** The rendered-manifests layer wiring the
     pinned operator, behind the same probe pattern as the
     service-ca layer. Verify proves the CRDs, the managed pools,
     and the custom-pool lifecycle. Carried into this increment so
@@ -2039,6 +2039,19 @@ Decisions beyond the sources:
     not — the worker pool is managed at zero matching nodes); and
     the fidelity limits recorded with their reasons (daemon state,
     node annotations, rendered MachineConfig content).
+    (daemon state,
+    node annotations, rendered MachineConfig content). — Landed as
+    §15's increment-2 record: the thirteen CRD prerequisites in
+    CRDSources (20 → 33, every entry byte-identical to the proof's
+    committed copies), the machine-config layer
+    (internal/layers/machineconfig, registered after service-ca)
+    with the proof's machinery moved into it and the proof package
+    deleted, the pull-secret create-only (the security round's P2),
+    Verify's probe-owned custom pool with UID-preconditioned
+    cleanup and both sidecar images compared against the pin, the
+    extended asset validator, the check-pins entry with both
+    registries wired, and the README/maintenance rows.
+
   - [ ] 3. **Prove the consumer contract end to end.** On a
     kind-ocp cluster running the StackRox example in OpenShift
     mode, Sensor discovers master/worker from the real MCPs, and
@@ -8183,9 +8196,9 @@ default-on) lists MachineConfigPools and maps pool-selector role keys
 to scan roles, reading only the pool objects. The stance, settled with
 the user 2026-12-06: reuse the real operator through the service-ca
 round's rendered-manifests pattern, never a reimplementation or a
-stub. This is increment 1's record — the CVO-less probe; the layer
-(increment 2) and the consumer contract (increment 3) follow the
-committed checklist.
+stub. This is increment 1's and increment 2's record — the CVO-less
+probe and the layer that absorbed it; the consumer contract
+(increment 3) follows the committed checklist.
 
 ### The CVO-less probe (increment 1)
 
@@ -8489,7 +8502,10 @@ The security review blocked increment 1 on one P1: the pinned origin
 sidecar image ships Go 1.26.10 and x/net v0.58.0, affected by the
 pre-auth HTTP/2 denial-of-service set — GO-2026-6611
 (CVE-2026-78669, excessive CPU from repeated initial-window changes;
-Red Hat rates it Important, CVSS 7.5), GO-2026-6617 (HPACK encoder
+Red Hat's public record rates it Important, CVSS 7.5 — the Jira
+severity was not verified: the security round's connector had no DNS
+and its local client no valid token, so the public record is the
+cited authority), GO-2026-6617 (HPACK encoder
 race crash), GO-2026-6612 (double flow-control refund), and
 GO-2026-6603 (Trailer-header memory exhaustion), all fixed in x/net
 v0.60.0. The proxy's own shape makes them reachable without
@@ -8551,7 +8567,11 @@ and pkg/):
 - GO-2026-6974 (CVE-2026-128085, the otel trace SDK's
   AttributeValueLengthLimit bypass): reachable only through span
   attribute recording under a TracerProvider; none is wired — otel
-  reaches the binary only through vendored k8s.io/component-base.
+  reaches the binary only through two k8s.io paths, neither of which
+  the proxy exercises: the baggage and trace SDK modules through
+  `k8s.io/apiserver/pkg/server/options` (and the SDK further through
+  `k8s.io/component-base/tracing`), and the trace API through
+  `k8s.io/component-base/metrics`.
 - GO-2026-6866 and GO-2026-6860 (x/net/html raw-text namespace
   transitions; quadratic text-node coalescing): `go mod why
   golang.org/x/net/html` answers that the main module does not need
@@ -8652,3 +8672,229 @@ that the observed arm64 re-exec failure is a fidelity limit, not
 containment; and the asset validator's single-decode extension
 covers init containers beside every Deployment container and the
 os-image ConfigMap's image fields.
+
+### The layer (increment 2)
+
+The verdict the increment exists to produce: **the machine-config
+layer is the create path's own work, and the pool contract is
+verified on every full-profile cluster.** The layer lives in
+`internal/layers/machineconfig` (name `machine-config`), registered
+after service-ca — its operand pods mount the serving-cert secrets
+the service-ca signer mints — and before route-shim. The probe's
+machinery moved into the layer rather than being forked — the eight
+committed sources, the render and its byte-identity pin, the pins,
+the CVO-less preconditions, the waits — and the proof package
+(`internal/verify/mco`) is deleted: its subject became a layer, and
+two installers of one operator is duplication nothing needed. With
+it went the import-boundary test (a layer is shipped code by design)
+and the committed CRD copies. The tagged integration test is
+rewritten as `TestMachineConfigLayer`: a default full-profile create
+— no layer settings, the consumer's exact path — with every layer
+check asserted present, the machineconfiguration API independently
+discovered served, and both pools' provenance independently read
+(rendered-config name, controller-version annotation, source count).
+
+The CRD move, landed as the round's first commit: the thirteen
+prerequisites entered the openshift-api-crds layer's `CRDSources`
+(20 → 33), every entry byte-identical to the proof's committed
+`CRDDigests` (verified before the move). The layer's preflight reads
+all thirteen Established and names the openshift-api-crds layer when
+one is missing; a hermetic test pins every name of the layer's
+`requiredCRDs` against `CRDSources` so the two tables cannot drift
+apart silently. internalreleaseimages and machineconfignodes ship no
+plain-Default variant (SelfManagedHA and SelfManagedHA-Default are
+the kind cluster's), recorded in the table's comment. The layer's
+error messages call the thirteen the operator's CRD prerequisites,
+never "the machineconfiguration CRDs" — three belong to other groups.
+
+The pull-secret, the security round's P2: the layer never reuses a
+forced server-side apply for `openshift-config/pull-secret`.
+`ensurePullSecret` is create-only — the empty `{"auths":{}}` fixture
+is created when the secret is absent; an existing secret is accepted
+exactly when it is that fixture (a re-run's own write); anything
+else — a populated secret, a wrong type, a missing key — is refused
+without quoting its data, because upstream embeds the secret's
+contents verbatim in every node's MachineConfig ignition
+(`templates/common/_base/files/pull-secret.yaml`): overwriting would
+destroy a real credential, and adopting would smuggle unknown bytes
+into that ignition. Unit-proven at all four paths, including that a
+populated secret survives the refusal byte-identical. The
+machine-config-server's TLS secret is never seeded to force its
+rollout — recorded in the package doc as a standing decision (a
+host-network bootstrap server serves ignition that can include a
+bootstrap credential; its review is a separate decision).
+
+Apply: preflight refusals (the config APIs served, the master node
+label, the service-ca CA bundle published, the thirteen CRD
+prerequisites Established), the preconditions, the validated decoded
+asset (one decode for both the validation and the apply), the
+operator and controller rollout waits, the daemon and server state
+recorded (`requireDaemonSidecar` kept as the startup check on the
+pinned sidecar image — Ready means running at the pinned commit, no
+readiness probe exists; provenance is Verify's image comparison, and
+the five-minute budget proved generous and was kept as is), and the
+two pools' managed waits — which now require the rendered
+MachineConfigs' `generated-by-controller-version` annotation to
+equal `OperatorCommit` exactly, never merely be nonempty: the layer
+claims pinned-controller provenance, so a config rendered by any
+other controller is drift. The comparison is unit-pinned and
+regression-tested at the Verify level.
+
+Verify: read-only gates — the machineconfiguration API served (the
+consumer's vantage on the CRD prerequisites, whose Established state
+and real schema remain the openshift-api-crds layer's own check);
+both Deployments Available with completed rollouts and at least one
+available replica on exactly the pinned image; both operand
+DaemonSets present, with the daemon pod template's kube-rbac-proxy
+sidecar on exactly `KubeRbacProxyImage` — the image comparison is
+the repin's provenance check, and container Ready is not — and the
+controller Deployment's sidecar likewise; both pools managed with
+pinned-commit provenance; and the ClusterOperator's conditions
+recorded, never required (Degraded is this substrate's expected
+verdict, observed in three timing-dependent shapes across runs).
+Then the cluster-instance binding, then the custom-pool lifecycle
+probe: a worker-inheriting pool under a token-derived name
+(`mco-verify-<8-hex>`) the check creates labeled for the sweep,
+drives to a rendered config, and removes with its rendered
+MachineConfig — UID-preconditioned deletes throughout, the cleanup
+detached from the caller's cancellation, and a leftover sweep gated
+on label + token-derived name + age + UID, the service-ca layer's
+namespace-sweep pattern at pool granularity. No node is labeled:
+the probe pool's nodeSelector targets a probe-owned role key no node
+carries, because a pool at zero matching nodes is rendered all the
+same — the worker pool's shape on every cluster this layer serves
+(an empty selector, by contrast, is skipped by the node controller
+with a SelectingAll event — read at the pinned commit) — so Verify
+mutates nothing but its own pool. The whole check is driven against
+a fake apiserver through the public Verify in the unit suite (the
+service-ca/monitoring pattern), with regressions for every refusal
+path: a drifted operator image, a drifted sidecar in either
+workload, an unmanaged pool, foreign controller provenance, a
+replaced cluster, a render that never manages the probe pool, a
+failing cleanup, a mid-probe cancellation, and the sweep's decision
+table.
+
+The asset validator's image coverage extended to the fields it
+advertises (the carried checklist item): every Deployment container
+and init container image, plus the os-image ConfigMap's three image
+fields (`baseOSContainerImage`, `baseOSExtensionsContainerImage`,
+`osImageURL` — each must be an exact digest ref or the honest empty
+value), in the decode pass the layer already uses for apply.
+Regression-tested by mutating the decoded asset: a tagged
+init-container image and a non-digest os-image field are refused;
+an emptied os-image field stays accepted.
+
+**The FeatureGate collision, found live and fixed before landing.**
+The first integration run failed — not on the machine-config check
+but on service-ca's: its operator Deployment reported
+MinimumReplicasUnavailable minutes after its own healthy Apply. The
+live read found the cause: both layers write a status entry for the
+version key `5.2.0` into the same FeatureGate singleton, and a
+server-side apply of the `status.featureGates` list is
+all-or-nothing — the last writer takes the whole list. The MCO's
+14-gate entry had replaced the service-ca layer's 3-gate entry, and
+the service-ca operator's feature-gate detector read it ~90 s later,
+found `ShortCertRotation` unregistered, and died (exit 1, "graceful
+termination failed, controllers terminated prematurely"),
+crash-looping until the check caught the window. The increment-1
+record's "the entry is keyed by version, so it coexists" claim held
+only for different version keys — both layers pin payload version
+5.2.0, so they are the same entry. The fix is the CVO's own shape:
+both layers now write the same payload-wide union (the MCO's
+fourteen gates plus `ShortCertRotation`; `ConfigurablePKI` and
+`TLSGroupPreferences` already overlapped), each layer's comment
+names the rule, and a hermetic test in the machine-config layer
+imports the service-ca layer's status builder and pins the two
+entries to the same gate set — a bump on either side that breaks
+the union fails the build. Convergence proven live three ways on one
+cluster: after the fix, a create re-run converged both entries to
+the union, both operators recovered, an identical second re-run
+restarted nothing, and `verify` passed every check including
+service-ca and machine-config together. The union moves the pools'
+rendered MachineConfig names (the ControllerConfig embeds the gate
+set, so every role config re-renders): master →
+`rendered-master-63e608dd…`, worker →
+`rendered-worker-ed813759…` — deterministic per gate set, the same
+mechanism a payload bump exercises, and the reason the pins list
+says the rendered names move with the FeatureGate entry too. The
+one-time transition restarted the MCO operator and controller once
+each (exit 0, recovered within a minute) — operator-internal
+behavior on a config change, not observed on the identical re-run.
+
+The check-pins inventory gained the machine-config entry with a
+wired checker: the eight committed manifests hashed against the
+pinned commit (integrity) and the release-5.2 branch (staleness),
+plus both image pairs re-read from the pinned tags — the operator
+from quay.io/openshift and the sidecar from quay.io/brancz, the
+second registry whose executable is re-scanned on every repin per
+the §14 procedure. The drift messages carry the distinct re-pin
+paths: the origin tag is not commit-mapped (re-probe and re-pin
+together with the commit); the sidecar's tag is an upstream release
+(re-pin from the release line and re-scan the executable). Both
+tags' live manifest lists are recorded as testdata fixtures (their
+bytes hash to the pinned list digests, asserted by the loader);
+every refusal path is fixture-tested. The live report classifies
+the entry current (24 entries; the one drifted entry is the CO
+proof's Quay :master development feed, a pre-existing exclusion of
+drift, not this round's). README carries the layer row (ten
+layers), the pins row, the What-is-proven and Not-proven entries,
+and the network-endpoint and emulation notes; maintenance.md
+carries the bump procedure with the §14 executable re-scan, the otel
+import paths named, and the FeatureGate union rule.
+
+The trust boundary, documented before the layer registered (the
+security round's P2): the rendered RBAC is upstream's own grant —
+the operator's ServiceAccount is bound to cluster-admin, and the
+daemon DaemonSet is privileged by design (hostPID, hostNetwork, and
+a writable hostPath mount of the node's root filesystem, running as
+root), because its job is to rewrite the node's OS. The managed
+namespaces (the operator's own, the six on-prem infra namespaces,
+openshift-config, openshift-config-managed, openshift-machine-api)
+are reserved for admins on disposable clusters; the arm64 re-exec
+failure is recorded as a fidelity limit, never containment.
+
+The node-labels worker extension is not needed (the increment-1
+evidence stands: the worker pool is fully managed at zero matching
+nodes), and the probe's zero-node custom pool reuses exactly that
+shape.
+
+Live evidence (Docker Desktop 28.1.1, aarch64 host, kind node
+v1.36.4 arm64, fresh full-profile cluster, all ten layers,
+2026-12-06): `TestMachineConfigLayer` PASS in 208.40 s — the create
+and ten layers, every layer check present and passing, the layer's
+own Apply body ~30 s (operator rollout under emulation, the
+ControllerConfig rendered, the controller rolled out, both
+DaemonSets present, the daemon sidecar ready), both pools managed
+(master → `rendered-master-63e608dda8b34db7fd1ce728cf9a9e22`,
+worker → `rendered-worker-ed8137597de5d889c77105cb2eb273a3`, both
+generated by exactly `b995189b…` from four source MachineConfigs
+each), the daemon state recorded (`kube-rbac-proxy=ready` beside
+`machine-config-daemon=waiting(CrashLoopBackOff)`, the last
+termination the recorded re-exec refusal naming the pinned commit,
+the node carrying no MCD annotations, the server pod pending in
+ContainerCreating), and the custom-pool lifecycle probe run by the
+same code the `verify` command runs. Hermetic suite green
+(`-count=1`), `go vet` clean plain and with the integration tag,
+golangci-lint 0 issues repo-wide, and the full unit suite passes.
+
+Fidelity limits carried into the layer's record with their reasons:
+the daemon never manages a node (its re-exec into the kind node's
+Ubuntu-container root is refused; node annotations and the MCD
+state never exist, and the master pool stays Updating at updated=0);
+the machine-config-server never serves (its TLS secret is bootstrap
+content the in-cluster rotator mints only where the machine API
+exists, and the layer never seeds it); the rendered MachineConfigs
+are real operator output that nothing applies to nodes; the OS-image
+fields and the images.json's on-prem-only images are empty (nothing
+on platform None renders or pulls them); the FeatureGate entry is
+synthetic in content (the OSStreams and
+UnifiedClusterManagedDNSAndLB deviations stand, recorded above);
+and the rendered-config names move with the FeatureGate union and
+the sidecar pin, deterministically.
+
+Scope held: the CRD-table commit and the layer commit, the
+check-pins entry and fixtures, the README/maintenance rows, the
+service-ca layer's FeatureGate entry (the union fix — the one
+cross-layer edit, forced by the collision above), and this record.
+Increment 3 (the consumer contract: Sensor role discovery against
+the real pools) is untouched this pass.

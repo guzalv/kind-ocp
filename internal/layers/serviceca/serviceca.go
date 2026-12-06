@@ -282,7 +282,7 @@ func applyPreconditions(ctx context.Context, client *kube.Client, log *slog.Logg
 	if err := client.Apply(ctx, manager, []*unstructured.Unstructured{featureGate()}); err != nil {
 		return fmt.Errorf("applying the FeatureGate %s: %w", featureGateName, err)
 	}
-	if err := client.ApplyStatus(ctx, manager, featureGateStatus()); err != nil {
+	if err := client.ApplyStatus(ctx, manager, FeatureGateStatus()); err != nil {
 		return fmt.Errorf("writing the FeatureGate %s status: %w", featureGateName, err)
 	}
 	log.Info("applied the operator's CVO-less preconditions",
@@ -354,16 +354,24 @@ func featureGate() *unstructured.Unstructured {
 	}}
 }
 
-// featureGateStatus builds the FeatureGate status-only apply: one
-// featureGates entry for PayloadVersion with the three gates the
-// pinned commit's operator queries registered disabled — their state
-// under the Default feature set. The registration is load-bearing,
-// not documentation: library-go's featureGate.Enabled panics on a
-// name the entry does not carry, and the pinned commit's starter
-// queries ShortCertRotation and ConfigurablePKI while its config
-// observer queries TLSGroupPreferences — a gate dropped here crashes
-// the operator at its first sync instead of defaulting it.
-func featureGateStatus() *unstructured.Unstructured {
+// FeatureGateStatus builds the FeatureGate status-only apply: one
+// featureGates entry for PayloadVersion with the payload-wide gate
+// set — every gate any 5.2.0 operator in the profile queries —
+// registered at its Default-feature-set state. The registration is
+// load-bearing, not documentation: library-go's featureGate.Enabled
+// panics on a name the entry does not carry, and the pinned commit's
+// starter queries ShortCertRotation and ConfigurablePKI while its
+// config observer queries TLSGroupPreferences — a gate dropped here
+// crashes the operator at its first sync instead of defaulting it.
+// Beside the three this operator queries, the entry carries the
+// machine-config layer's operator's fourteen gates: both layers'
+// operators read the SAME version-keyed entry, and server-side apply
+// of the status.featureGates list is all-or-nothing — the last
+// writer takes the whole list — so the two layers must write the
+// same union or whichever applies last crashes the other's operator
+// on its next gate query. A hermetic test in the machine-config
+// layer pins the two entries to the same gate set.
+func FeatureGateStatus() *unstructured.Unstructured {
 	gate := func(name string) map[string]any { return map[string]any{"name": name} }
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "config.openshift.io/v1",
@@ -371,9 +379,26 @@ func featureGateStatus() *unstructured.Unstructured {
 		"metadata":   map[string]any{"name": featureGateName},
 		"status": map[string]any{
 			"featureGates": []any{map[string]any{
-				"version":  PayloadVersion,
-				"enabled":  []any{},
-				"disabled": []any{gate("ShortCertRotation"), gate("ConfigurablePKI"), gate("TLSGroupPreferences")},
+				"version": PayloadVersion,
+				"enabled": []any{
+					gate("AdditionalStorageConfig"),
+					gate("CRIOCredentialProviderConfig"),
+					gate("IrreconcilableMachineConfig"),
+					gate("ManagedBootImagesCPMS"),
+				},
+				"disabled": []any{
+					gate("BGPBasedVIPManagement"),
+					gate("ClusterAPIMachineManagement"),
+					gate("ConfigurablePKI"),
+					gate("GomaxprocsInjection"),
+					gate("ImageModeStatusReporting"),
+					gate("MachineAPIMigration"),
+					gate("ManagedBootImagesAWSCAPI"),
+					gate("OSStreams"),
+					gate("ShortCertRotation"),
+					gate("TLSGroupPreferences"),
+					gate("UnifiedClusterManagedDNSAndLB"),
+				},
 			}},
 		},
 	}}

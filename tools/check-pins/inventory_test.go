@@ -10,6 +10,7 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
@@ -38,6 +39,7 @@ func TestInventoryEntrySet(t *testing.T) {
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
+		"machine-config operator (layer)",
 		"StackRox charts (example)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof catalog server image",
@@ -240,6 +242,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"OLM release and its configmap registry image":     stateDrifted,
 		"platform-objects managed content":                 stateCurrent,
 		"service-ca operator (layer)":                      stateCurrent,
+		"machine-config operator (layer)":                  stateCurrent,
 		"StackRox charts (example)":                        stateCurrent,
 		"CO proof workload image pins (Quay :master feed)": stateDrifted,
 		"CO proof crane (registry reader)":                 stateCurrent,
@@ -274,6 +277,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
+		"machine-config operator (layer)",
 		"StackRox charts (example)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof crane (registry reader)",
@@ -298,6 +302,8 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 		{"openshift/api CRDs (33 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
 		{"OLM release and its configmap registry image", "internal/layers/olm/olm.go"},
 		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
+		{"service-ca operator (layer)", "internal/layers/serviceca/pins.go"},
+		{"machine-config operator (layer)", "internal/layers/machineconfig/pins.go"},
 		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
 		{"CO proof workload image pins (Quay :master feed)", "internal/verify/compliance/pins.go"},
 		{"CO proof catalog server image", "internal/verify/compliance/compliance.go"},
@@ -437,6 +443,9 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 		assertContains("OLM release and its configmap registry image", file+" "+digest[:8]+"…")
 	}
 	assertContains("platform-objects managed content", platformobjects.KubeAPIServerOperatorCommit)
+	assertContains("machine-config operator (layer)", machineconfig.OperatorCommit)
+	assertContains("machine-config operator (layer)", machineconfig.OperatorImage)
+	assertContains("machine-config operator (layer)", machineconfig.KubeRbacProxyImage)
 	assertContains("platform-objects managed content", platformobjects.KubeControllerManagerOperatorCommit)
 	assertContains("StackRox charts (example)",
 		chartpins.CentralChartVersion+" (sha256 "+chartpins.CentralChartSHA256+")")

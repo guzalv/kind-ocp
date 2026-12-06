@@ -19,11 +19,12 @@ import (
 // are queried by the starter (pkg/operator/starter.go at the pinned
 // commit); TLSGroupPreferences by the config observer the 5.2 line
 // added (pkg/operator/configobservation), which is why it joined this
-// list with the 65de774e repin.
+//
+//	list with the 65de774e repin.
 var queriedGates = []string{"ShortCertRotation", "ConfigurablePKI", "TLSGroupPreferences"}
 
 func TestFeatureGateStatusRegistersEveryQueriedGate(t *testing.T) {
-	obj := featureGateStatus()
+	obj := FeatureGateStatus()
 	entries, found, err := unstructured.NestedSlice(obj.Object, "status", "featureGates")
 	if err != nil || !found || len(entries) != 1 {
 		t.Fatalf("the FeatureGate status carries %d featureGates entries, want exactly 1 (err %v)", len(entries), err)
@@ -36,23 +37,26 @@ func TestFeatureGateStatusRegistersEveryQueriedGate(t *testing.T) {
 	if version != PayloadVersion {
 		t.Errorf("the entry's version = %q, want the payload version %q — the accessor matches on this pair", version, PayloadVersion)
 	}
-	enabled, _, _ := unstructured.NestedSlice(entry, "enabled")
-	if len(enabled) != 0 {
-		t.Errorf("the entry enables %v, want none (the Default feature set)", enabled)
-	}
-	disabled, _, _ := unstructured.NestedSlice(entry, "disabled")
-	seen := map[string]bool{}
-	for _, e := range disabled {
-		name, _, _ := unstructured.NestedString(e.(map[string]any), "name")
-		seen[name] = true
-	}
-	for _, gate := range queriedGates {
-		if !seen[gate] {
-			t.Errorf("the entry does not register %s — the pinned commit's operator queries it, and library-go's Enabled panics on an unregistered name", gate)
+	seen := map[string]int{}
+	for _, list := range []string{"enabled", "disabled"} {
+		items, _, _ := unstructured.NestedSlice(entry, list)
+		for _, e := range items {
+			name, _, _ := unstructured.NestedString(e.(map[string]any), "name")
+			seen[name]++
 		}
 	}
-	if len(disabled) != len(queriedGates) {
-		t.Errorf("the entry registers %d disabled gates, want exactly the %d queried — a gate nothing queries is drift against the pinned commit", len(disabled), len(queriedGates))
+	for _, gate := range queriedGates {
+		if seen[gate] != 1 {
+			t.Errorf("the entry registers %s %d times, want exactly once — the pinned commit's operator queries it, and library-go's Enabled panics on an unregistered name", gate, seen[gate])
+		}
+	}
+	// The entry is the payload-wide union, not this operator's three
+	// gates alone: the machine-config layer's operator queries
+	// fourteen more (two of them overlapping this operator's three),
+	// both layers write the same union, and the machine-config
+	// layer's test pins the two entries equal.
+	if total := len(seen); total != 15 {
+		t.Errorf("the entry registers %d gates, want the payload-wide 15 (this operator's three, two overlapping, plus the machine-config layer's fourteen)", total)
 	}
 }
 

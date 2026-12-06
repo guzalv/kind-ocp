@@ -1,7 +1,7 @@
-package mco
+package machineconfig
 
 // The render: the committed upstream sources assembled into the one
-// asset the proof applies — the service-ca probe's pattern. The
+// asset the layer applies — the service-ca layer's pattern. The
 // sources are the pinned commit's install/ manifests (the CVO payload
 // files); the render is a deterministic transformation of them (fixed
 // order, every floating reference replaced by a pin or by an honest
@@ -153,7 +153,7 @@ func assetHeader() string {
 	return b.String()
 }
 
-// RenderOperatorAsset assembles the sources into the asset the proof
+// RenderOperatorAsset assembles the sources into the asset the layer
 // applies: the header, then every source in renderOrder verbatim
 // except the rewrites — separated by one document separator. The
 // output is a pure function of the inputs, so the committed asset is
@@ -233,19 +233,18 @@ func extraSourceNames(sources map[string][]byte) []string {
 	return extra
 }
 
-// ValidateOperatorAsset checks the assembled asset the way the writer
-// means it: it decodes, the decoded objects are exactly the expected
-// sequence in order, no placeholder survives, and every image
-// reference that runs is an exact digest ref. This is the
-// belt-and-braces read of the rendered bytes: the render already
-// refuses to produce a bad output, and this check refuses one
-// regardless of how the bytes came to be, so a hand-edit or a tooling
-// regression fails here instead of at a pod image pull.
-func ValidateOperatorAsset(asset []byte) error {
-	objs, err := kube.DecodeManifests(strings.NewReader(string(asset)))
-	if err != nil {
-		return fmt.Errorf("the operator asset does not decode: %w", err)
-	}
+// ValidateOperatorAsset checks the decoded asset the way the writer
+// means it: the decoded objects are exactly the expected sequence in
+// order, and every image reference the asset advertises is an exact
+// digest ref or an honest empty value — every Deployment container
+// and init container, the images.json's pinned pair (with the
+// on-prem-only entries refused when non-empty and undigested), and
+// the os-image ConfigMap's image fields. This is the belt-and-braces
+// read of the rendered bytes: the render already refuses to produce a
+// bad output, and this check refuses one regardless of how the bytes
+// came to be, so a hand-edit or a tooling regression fails here
+// instead of at a pod image pull.
+func ValidateOperatorAsset(objs []*unstructured.Unstructured) error {
 	want := expectedObjects()
 	if len(objs) != len(want) {
 		return fmt.Errorf("the operator asset carries %d objects, want %d", len(objs), len(want))
@@ -272,8 +271,8 @@ type objectRefLike struct {
 
 // expectedObjects is the object sequence the assembled asset must
 // decode to, in render order — the render's structural contract, so
-// an upstream reordering or a dropped manifest fails the build, not a
-// proof run.
+// an upstream reordering or a dropped manifest fails the build, not
+// a create run.
 func expectedObjects() []objectRefLike {
 	mcoNS := "openshift-machine-config-operator"
 	return []objectRefLike{
@@ -311,43 +310,65 @@ func expectedObjects() []objectRefLike {
 	}
 }
 
-// validateObjectImages reads one decoded object and refuses the
-// image references it inspects when they are not exact digest refs:
-// the operator Deployment's container image and --operator-image arg
-// (the Deployment carries one container at the pinned commit; the
-// check reads container 0), and the images.json's
-// machineConfigOperator and kubeRbacProxy entries — the two images
-// the operator renders into its operand pods. The os-image
-// ConfigMap's image fields are not inspected; extending the check to
-// every container and to those fields is increment 2's carried item.
-// The other images.json entries are data, and the render empties
-// them; a non-empty value there is refused too, so a future upstream
+// onPremImagesJSONKeys are the images.json entries the render empties
+// because no platform-None cluster renders or pulls them; a non-empty
+// value must still be an exact digest ref, so a future upstream
 // rewrite cannot smuggle a floating ref back through a field nothing
 // pulls on this substrate.
+var onPremImagesJSONKeys = []string{"infraImage", "keepalivedImage", "corednsImage", "haproxyImage", "baremetalRuntimeCfgImage", "oauthProxy", "dockerRegistryImage", "frrK8sImage", "kubeVipImage"}
+
+// osImageConfigMapKeys are the os-image ConfigMap's data keys that
+// carry image references: the two layered-OS payload images the
+// render empties (no public origin coreos image exists to pin), and
+// the legacy osImageURL (empty upstream already — the operator's own
+// "do not touch the OS" value).
+var osImageConfigMapKeys = []string{"baseOSContainerImage", "baseOSExtensionsContainerImage", "osImageURL"}
+
+// validateObjectImages reads one decoded object and refuses every
+// image reference it advertises when the value is neither an exact
+// digest ref nor an honest empty one:
+//
+//   - every Deployment container and init container image, plus the
+//     operator Deployment's --operator-image arg (the second site the
+//     operator's own image rides);
+//   - the images.json's machineConfigOperator and kubeRbacProxy —
+//     the two images the operator renders into its operand pods —
+//     with the nine on-prem-only entries refused when non-empty and
+//     undigested;
+//   - the os-image ConfigMap's image fields, emptied by the render
+//     because nothing on this substrate pulls an OS payload.
 func validateObjectImages(obj *unstructured.Unstructured) error {
 	switch {
 	case obj.GetKind() == "Deployment":
-		containers, found, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
-		if err != nil || !found || len(containers) == 0 {
-			return fmt.Errorf("the operator Deployment %s carries no containers", objectRef(obj))
+		podSpec, found, err := unstructured.NestedMap(obj.Object, "spec", "template", "spec")
+		if err != nil || !found {
+			return fmt.Errorf("the operator Deployment %s carries no pod spec", objectRef(obj))
 		}
-		container, ok := containers[0].(map[string]any)
-		if !ok {
-			return fmt.Errorf("the operator Deployment %s's container 0 is not an object", objectRef(obj))
-		}
-		image, _, _ := unstructured.NestedString(container, "image")
-		if !digestRefPattern.MatchString(image) {
-			return fmt.Errorf("the operator Deployment %s's container image %q is not an exact digest reference", objectRef(obj), image)
-		}
-		args, _, _ := unstructured.NestedSlice(container, "args")
-		for _, a := range args {
-			arg, _ := a.(string)
-			if !strings.HasPrefix(arg, "--operator-image=") {
-				continue
-			}
-			value := strings.TrimPrefix(arg, "--operator-image=")
-			if !digestRefPattern.MatchString(value) {
-				return fmt.Errorf("the operator Deployment %s's --operator-image arg %q is not an exact digest reference", objectRef(obj), value)
+		for _, list := range []string{"containers", "initContainers"} {
+			entries, _ := podSpec[list].([]any)
+			for i, entry := range entries {
+				container, ok := entry.(map[string]any)
+				if !ok {
+					return fmt.Errorf("the operator Deployment %s's %s[%d] is not an object", objectRef(obj), list, i)
+				}
+				image, _, _ := unstructured.NestedString(container, "image")
+				if !digestRefPattern.MatchString(image) {
+					return fmt.Errorf("the operator Deployment %s's %s[%d] (%s) image %q is not an exact digest reference", objectRef(obj), list, i, container["name"], image)
+				}
+				if list != "containers" {
+					continue
+				}
+				args, _ := container["args"].([]any)
+				for _, a := range args {
+					arg, _ := a.(string)
+					if !strings.HasPrefix(arg, "--operator-image=") {
+						continue
+					}
+					value := strings.TrimPrefix(arg, "--operator-image=")
+					if !digestRefPattern.MatchString(value) {
+						return fmt.Errorf("the operator Deployment %s's --operator-image arg %q is not an exact digest reference", objectRef(obj), value)
+					}
+				}
 			}
 		}
 		return nil
@@ -372,13 +393,24 @@ func validateObjectImages(obj *unstructured.Unstructured) error {
 				return fmt.Errorf("the images.json %s entry %q is not an exact digest reference", key, value)
 			}
 		}
-		for _, key := range []string{"infraImage", "keepalivedImage", "corednsImage", "haproxyImage", "baremetalRuntimeCfgImage", "oauthProxy", "dockerRegistryImage", "frrK8sImage", "kubeVipImage"} {
+		for _, key := range onPremImagesJSONKeys {
 			value, ok := images[key]
 			if !ok {
 				return fmt.Errorf("the images.json carries no %s entry (has upstream changed its image wiring?)", key)
 			}
 			if value != "" && !digestRefPattern.MatchString(value) {
 				return fmt.Errorf("the images.json %s entry %q is neither empty nor an exact digest reference — on this substrate the render empties the images no platform-None cluster runs", key, value)
+			}
+		}
+		return nil
+	case obj.GetKind() == "ConfigMap" && obj.GetName() == "machine-config-osimageurl":
+		for _, key := range osImageConfigMapKeys {
+			value, found, err := unstructured.NestedString(obj.Object, "data", key)
+			if err != nil || !found {
+				return fmt.Errorf("the os-image ConfigMap %s carries no %s key (has upstream changed its shape?)", objectRef(obj), key)
+			}
+			if value != "" && !digestRefPattern.MatchString(value) {
+				return fmt.Errorf("the os-image ConfigMap %s's %s %q is neither empty nor an exact digest reference — no public origin coreos image exists to pin, and the render empties the field rather than faking one", objectRef(obj), key, value)
 			}
 		}
 		return nil
@@ -408,4 +440,11 @@ func wantRef(w objectRefLike) string {
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// decodeOperatorAsset decodes the committed asset for the apply and
+// the validation — one decode, both consumers, so the validated bytes
+// are the applied bytes.
+func decodeOperatorAsset() ([]*unstructured.Unstructured, error) {
+	return kube.DecodeManifests(strings.NewReader(operatorAsset))
 }

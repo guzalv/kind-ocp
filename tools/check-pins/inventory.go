@@ -9,6 +9,7 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
@@ -197,6 +198,24 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			enforcing: "internal/layers/serviceca/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, PayloadVersion, SourceDigests), internal/layers/serviceca/manifests/sources/*",
 			bump:      "edit OperatorCommit and OperatorImage together in internal/layers/serviceca/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move PayloadVersion to the matching release, and review the manifest diff like vendored content; make test and the integration suite (the live layer proof)",
 			check:     &sourceCheck{check: checkServiceCA, hosts: serviceCAHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "machine-config operator (layer)",
+			pins: []string{
+				fmt.Sprintf("%s@%s (the %s branch)", machineconfig.OperatorRepo, machineconfig.OperatorCommit, machineconfig.OperatorBranch),
+				"operator image " + machineconfig.OperatorImage,
+				fmt.Sprintf("tag %s manifest list %s (provenance)", machineconfig.OperatorImageTag, machineconfig.OperatorImageListDigest),
+				"kube-rbac-proxy sidecar " + machineconfig.KubeRbacProxyImage,
+				fmt.Sprintf("sidecar tag %s manifest list %s (provenance; the brancz registry, a second quay repository)", machineconfig.KubeRbacProxyImageTag, machineconfig.KubeRbacProxyImageListDigest),
+				fmt.Sprintf("payload version %s", machineconfig.PayloadVersion),
+			},
+			enforcing: "internal/layers/machineconfig/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, KubeRbacProxyImage, KubeRbacProxyImageListDigest, PayloadVersion, SourceDigests), internal/layers/machineconfig/manifests/sources/*",
+			bump:      "the operator pair and the sidecar pair move on separate cadences. The operator: edit OperatorCommit and OperatorImage together in internal/layers/machineconfig/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move PayloadVersion to the matching release, and re-read the new commit's operator/controller/daemon source for the FeatureGate gates it queries (library-go's Enabled panics on an unregistered name). The sidecar (quay.io/brancz/kube-rbac-proxy): re-pin only from the same project's releases, and re-scan the executable on every repin per the §14 procedure — crane export the pinned digest, go version -m for the toolchain and module versions, govulncheck -mode binary for the findings with their reachability reasoned against the source (PLAN §15's security round is the shape to follow; the otel paths to name: baggage via k8s.io/apiserver/pkg/server/options, the trace SDK via apiserver/options → component-base/tracing, the trace API via component-base/metrics), and note that the sidecar pin moves every pool's rendered MachineConfig names (each role's base config embeds it in its on-node crio metrics proxy). Both: re-record the tools/check-pins/testdata fixtures for any tag that moved (the path derives from the tag), review the manifest diff like vendored content, then make test and the integration suite (the live layer proof)",
+			check:     &sourceCheck{check: checkMachineConfig, hosts: machineConfigHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",

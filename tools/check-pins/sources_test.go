@@ -632,6 +632,7 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 		files: mergeFiles(
 			platformUpstreamFiles(t, nil),
 			serviceCACannedFiles(t, nil),
+			machineConfigCannedFiles(t, nil),
 			kindFiles(kindCurrentNotes(), realKindLibrary(t), kindCurrentListing(realKindLibrary(t))),
 			olmCurrentFiles(t, nil),
 			chartsFiles(t, chartsCurrentEntries(), nil),
