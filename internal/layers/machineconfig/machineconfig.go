@@ -237,8 +237,10 @@ const (
 	controllerConfigTimeout = 20 * time.Minute
 
 	// daemonPresentTimeout bounds only the two operand DaemonSets'
-	// existence — their pods never roll out on this substrate, and
-	// the layer records their state instead of waiting for it.
+	// existence — their pods never become Ready on this substrate
+	// (the DaemonSet controller still replaces them on template
+	// drift), and the layer records their state instead of waiting
+	// for it.
 	daemonPresentTimeout = 10 * time.Minute
 
 	// sidecarReadyTimeout bounds the wait for the kube-rbac-proxy

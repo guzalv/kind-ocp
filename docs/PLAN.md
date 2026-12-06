@@ -8915,10 +8915,13 @@ status's image field, which the containerd runtime reports as the
 image's ID — its config digest, a different form of the same bytes
 (the pods reported `sha256:57fc683c…`, verified against the registry
 to be the config digest of the pinned platform manifest). The check
-now compares each live pod's own spec — the immutable copy of the
-workload template at the pod's creation, so a pod that predates a
-repin carries the previous reference there until the rollout replaces
-it, the exact staleness the review named. A pinned template with a
+then compared each live pod's own spec — the per-pod copy of the
+workload template, where a pod that predates a repin carries the
+previous reference until the rollout replaces it, the exact staleness
+the review named. (The premise that this copy is immutable was wrong
+— Kubernetes allows in-place updates of `spec.containers[*].image` —
+and the next review round replaced the spec-only proof with the
+running-state proof; see the second review round below.) A pinned template with a
 stale live pod, a live pod whose spec declares no sidecar, and a
 workload with no pods are all regression-tested refusals. The simplicity findings: the FeatureGate
 status entry is built once in `internal/payload` (one source for the
@@ -8937,3 +8940,69 @@ integration suite passed on a fresh full-profile cluster with every
 fix in place (TestMachineConfigLayer PASS), the rendered bytes
 unchanged (the union entry both layers write is byte-identical to the
 one the increment-2 convergence already converged the cluster to).
+
+**The second review round (increment 2's gate).** One P1: the live-pod proof accepted a matching pod spec without
+proving the named sidecar running on a pod the workload owns — a
+pinned spec is desired state, not running bytes (Kubernetes allows
+in-place updates of `spec.containers[*].image`), and the `k8s-app`
+label the check listed pods by is a list filter, not ownership, so an
+unrelated pod carrying it could satisfy the daemon half while no
+DaemonSet-owned pod existed. Fixed on both axes. (1) Ownership: the
+check now lists the namespace's pods unfiltered and keeps only the
+workloads' own, by controlling owner reference — Pod → DaemonSet for
+the daemon, Pod → ReplicaSet → Deployment for the controller (the
+ReplicaSet hop resolves the chain the Deployment's pods actually
+hang from; a ReplicaSet that is gone means the pod is not the
+Deployment's, and a ReplicaSet controlled by another Deployment
+fails the UID comparison). A workload that owns no pods is a named
+refusal. (2) Running state: each owned pod's sidecar must report a
+container status that is Running — the sidecar's own state, never the
+pod's readiness (the daemon container crash-loops beside a running
+sidecar) — and whose `imageID` is exactly the pinned reference. The
+`imageID` field is the one the substrate's containerd reports the
+resolved `quay.io/…@sha256:…` reference in, confirmed live on both
+operand pods before the check was written against it; the status's
+`image` field beside it carries the config digest
+(`sha256:57fc683c…` for the sidecar, `sha256:218f7e76…` for the
+operator image), the form the first round's bug came from — the two
+fields are inverted against the usual CRI shape on this runtime, and
+the check's doc records the observation. A pod that reports no
+container status for the sidecar — mid-creation, mid-replacement, or
+an image the kubelet has not applied — is a named refusal, so the
+spec-pinned-but-unstarted and spec-pinned-but-foreign-bytes states
+both fail; the custom-pool probe stays withheld behind every one of
+them, regression-tested per direction (missing status, not running,
+foreign image ID, foreign label-matching pods on both ownership
+chains, beside the kept stale-spec regression).
+
+Live proof, both directions, on a full-profile cluster: with the
+node's kubelet SIGSTOPped and the daemon pod force-deleted, the
+DaemonSet controller's replacement pod (pinned spec, no container
+status, `phase=Pending`) was refused by name with the probe withheld;
+with the sidecar's image patched in place to the pre-repin v0.23.0
+tag and the kubelet resumed to apply it (the container running
+`…@sha256:a6075902…`), then the spec restored to the pin under a
+frozen kubelet, the check refused on the image ID alone, naming both
+references — the exact spec-pinned, foreign-bytes state the review
+named. Both wedges self-healed once the kubelet resumed (the DS
+controller replaces daemon pods within seconds, and the kubelet
+restarts a container whose image drifted from the pod spec), and the
+full CLI verify passed after each cycle. Two fidelity notes from
+those probes, recorded per the verification round's observations:
+daemon pods never become Ready on this substrate but the DaemonSet
+controller still replaces them on template drift, so the
+pinned-template-with-stale-live-pod state self-heals fast on a
+healthy cluster — the check guards the wedge (a frozen controller or
+kubelet) and the verification-during-rollout window, which is when
+nothing else surfaces it; and the DaemonSet controller reaps
+foreign selector-matching pods sub-second, so a planted foreign pod
+cannot exercise the ownership filter live — the unit regressions
+carry that direction, and the frozen-rollout probes are the only
+faithful live reproductions. (The probes' one piece of collateral is
+recorded for the substrate's file: a pod admitted while the
+scc-admission webhook was unreachable — the node tainted NotReady by
+the frozen kubelet, the webhook's own pod evicted with it — kept
+`runAsNonRoot` without the webhook's injected `runAsUser` and wedged
+in `CreateContainerConfigError` on an image that declares no user;
+recreating the pod once the webhook was back healed it. Admission is
+create-time only; the layer's own checks were never involved.)
