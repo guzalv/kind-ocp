@@ -60,8 +60,7 @@ func TestFeatureGateStatusRegistersEveryQueriedGate(t *testing.T) {
 	// The entry is the payload-wide union, not this operator's three
 	// gates alone: the machine-config layer's operator queries
 	// fourteen more (two of them overlapping this operator's three),
-	// both layers write the same union, and the machine-config
-	// layer's test pins the two entries equal.
+	// and both layers write the one shared entry (internal/payload).
 	if total := len(seen); total != 15 {
 		t.Errorf("the entry registers %d gates, want the payload-wide 15 (this operator's three, two overlapping, plus the machine-config layer's fourteen)", total)
 	}
