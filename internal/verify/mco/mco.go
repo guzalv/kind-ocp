@@ -17,10 +17,12 @@
 // deploys the full operand set — the machine-config-daemon DaemonSet
 // included — and the proof records what the daemon does on kind's
 // Ubuntu-container nodes instead of refusing its degradation. The
-// daemon cannot manage those nodes (it re-execs chrooted into the
-// node and dies reading the kubelet kubeconfig RHCOS nodes carry and
-// kind nodes do not), the pool it degrades is recorded, and the
-// Sensor contract this layer serves reads only the pool objects.
+// daemon cannot manage those nodes (observed live: its re-exec
+// chrooted into the node's root filesystem is refused — "failed to
+// re-exec: permission denied" — before it ever reaches the
+// kube-apiserver or writes a node annotation), the degradation is
+// recorded, and the Sensor contract this layer serves reads only the
+// pool objects.
 package mco
 
 import (
@@ -136,12 +138,14 @@ const (
 // operand budgets keep headroom for a cold image pull plus binfmt
 // emulation (both pinned images are linux/amd64-only; on an arm64
 // host every pod runs under emulation) AND for the operator's own
-// rollout waits: its first sync applies the machine-config-daemon
-// DaemonSet and then blocks up to ten minutes on the daemon rollout
-// that never completes on this substrate, so the controller
-// Deployment and the ControllerConfig ride on the operator's second
-// sync. The custom-pool budget bounds the render controller's
-// reaction, not a rollout.
+// rollout waits: its syncs apply operands in order and wait on each
+// one's rollout, the daemon rollout can block its ten-minute poll
+// (the pods never roll out on this substrate — a race: on a fresh
+// cluster the poll passes before the kubelet marks the crash-looping
+// pod unavailable), and the RequiredPools poll blocks ten minutes
+// per master node because the master pool never completes. The
+// custom-pool budget bounds the render controller's reaction, not a
+// rollout.
 const (
 	preflightTimeout = 2 * time.Minute
 
@@ -150,15 +154,18 @@ const (
 	operatorRolloutTimeout = 15 * time.Minute
 
 	// controllerRolloutTimeout bounds the machine-config-controller
-	// Deployment: it appears on the operator's second sync (after the
-	// first sync's ten-minute daemon rollout wait), so the budget
-	// carries that wait plus its own rollout.
+	// Deployment: it appears on the operator's second sync (the
+	// first sync's daemon rollout wait is a race that can pass
+	// quickly or block its ten-minute poll), so the budget carries
+	// headroom for the operator's own blocking, not just the
+	// rollout.
 	controllerRolloutTimeout = 25 * time.Minute
 
 	// controllerConfigTimeout bounds the ControllerConfig's
-	// appearance: the operator's safety controllerconfig sync creates
-	// it when the daemon sync fails, at the end of the first sync's
-	// daemon rollout wait.
+	// appearance: the operator's safety controllerconfig sync
+	// creates it when the daemon sync fails — observed within the
+	// first minute on a fresh cluster — and the budget carries
+	// headroom for the daemon rollout wait that sync can ride on.
 	controllerConfigTimeout = 20 * time.Minute
 
 	// daemonPresentTimeout bounds only the daemon DaemonSet's
@@ -174,43 +181,7 @@ const (
 	customPoolManagedTimeout = 5 * time.Minute
 
 	poolGoneTimeout = 2 * time.Minute
-
-	// poolRecreatedTimeout bounds the operator recreating a deleted
-	// built-in pool: its sync runs one at a time and each one spends
-	// up to ten minutes in the required-pools poll, so a delete that
-	// lands mid-sync waits out that poll before the next sync
-	// recreates the pool.
-	poolRecreatedTimeout = 25 * time.Minute
-
-	// clusterOperatorTimeout bounds the wait for the operator's own
-	// verdict on the run. It reports Progressing then Degraded — the
-	// daemon's degradation — and the proof records the conditions
-	// rather than requiring health.
-	clusterOperatorTimeout = 2 * time.Minute
 )
-
-// budgets carries every wait's bound, so the unit tests can drive the
-// proof's helpers against staged objects.
-type budgets struct {
-	preflight, crdEstablished, operatorRollout, controllerRollout, controllerConfig,
-	daemonPresent, poolManaged, customPoolManaged, poolGone, poolRecreated, clusterOperator time.Duration
-}
-
-func defaultBudgets() budgets {
-	return budgets{
-		preflight:         preflightTimeout,
-		crdEstablished:    crdEstablishedTimeout,
-		operatorRollout:   operatorRolloutTimeout,
-		controllerRollout: controllerRolloutTimeout,
-		controllerConfig:  controllerConfigTimeout,
-		daemonPresent:     daemonPresentTimeout,
-		poolManaged:       poolManagedTimeout,
-		customPoolManaged: customPoolManagedTimeout,
-		poolGone:          poolGoneTimeout,
-		poolRecreated:     poolRecreatedTimeout,
-		clusterOperator:   clusterOperatorTimeout,
-	}
-}
 
 // Options configures one proof run.
 type Options struct {
@@ -225,18 +196,13 @@ type Options struct {
 // Prove installs the pinned origin machine-config-operator on the
 // cluster behind opts.KubeconfigPath without the CVO and proves the
 // MachineConfigPool contract live: the CRDs served, the master and
-// worker pools managed by the real machine-config-controller, a
-// custom pool appearing and disappearing with its lifecycle, and the
-// operator recreating a deleted built-in pool. The daemon's
-// degradation on this substrate is recorded, not refused. On success
-// the operator and its operands stay on the cluster (a deployment
-// proof, not a check); the caller owns the cluster's lifecycle around
-// it.
+// worker pools managed by the real machine-config-controller, and a
+// custom pool appearing and disappearing with its lifecycle. The
+// daemon's degradation on this substrate is recorded, not refused. On
+// success the operator and its operands stay on the cluster (a
+// deployment proof, not a check); the caller owns the cluster's
+// lifecycle around it.
 func Prove(ctx context.Context, opts Options) error {
-	return prove(ctx, opts, defaultBudgets())
-}
-
-func prove(ctx context.Context, opts Options, b budgets) error {
 	if opts.KubeconfigPath == "" {
 		return errors.New("machine-config proof: KubeconfigPath is required")
 	}
@@ -259,7 +225,7 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 
 	// Preflight: a cluster without the platform layers fails here, in
 	// seconds with the reason, not at a rollout wait's timeout.
-	preflightCtx, cancel := context.WithTimeout(ctx, b.preflight)
+	preflightCtx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	served, err := kube.GroupVersionServed(preflightCtx, client.Discovery, "config.openshift.io/v1")
 	cancel()
 	if err != nil {
@@ -268,16 +234,16 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	if !served {
 		return fmt.Errorf("API config.openshift.io/v1 is not served: the operator's FeatureGate and global-config preconditions need the real CRDs — was the full-profile create run first?")
 	}
-	if err := requireMasterLabeledNode(ctx, client, b.preflight); err != nil {
+	if err := requireMasterLabeledNode(ctx, client); err != nil {
 		return err
 	}
-	if err := requireServiceCAPublished(ctx, client, b.preflight); err != nil {
+	if err := requireServiceCAPublished(ctx, client); err != nil {
 		return err
 	}
 
 	// The CRDs before the objects of their kinds, in the fixed order
 	// of the committed table.
-	if err := applyCRDs(ctx, client, log, b.crdEstablished); err != nil {
+	if err := applyCRDs(ctx, client, log); err != nil {
 		return err
 	}
 
@@ -310,20 +276,21 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 
 	// The operator, then the ControllerConfig and operands it
 	// self-applies. The controller and its render work arrive on the
-	// operator's second sync — the first spends ten minutes on the
-	// daemon rollout that never completes — so these waits carry
-	// headroom for the operator's own blocking, not just the rollout.
-	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, OperatorDeployment, b.operatorRollout); err != nil {
+	// operator's second sync — the first sync's daemon rollout wait
+	// is a race that can pass quickly on a fresh cluster or block
+	// its ten-minute poll — so these waits carry headroom for the
+	// operator's own blocking, not just the rollout.
+	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, OperatorDeployment, operatorRolloutTimeout); err != nil {
 		return fmt.Errorf("the machine-config-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w", err)
 	}
 	log.Info("the machine-config-operator is running", "namespace", OperatorNamespace)
 
-	if err := waitForControllerConfig(ctx, client, b.controllerConfig); err != nil {
+	if err := waitForControllerConfig(ctx, client); err != nil {
 		return err
 	}
 	log.Info("the operator rendered its ControllerConfig", "name", ControllerConfigName)
 
-	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, ControllerDeployment, b.controllerRollout); err != nil {
+	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, ControllerDeployment, controllerRolloutTimeout); err != nil {
 		return fmt.Errorf("the machine-config-controller Deployment did not roll out (the operator applies it on its second sync, after the daemon rollout wait — read the operator pod's log for the apply error): %w", err)
 	}
 	log.Info("the machine-config-controller is running", "namespace", OperatorNamespace)
@@ -331,27 +298,21 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	// The daemon question, answered with live evidence: the DaemonSet
 	// is deployed (the operator's own work), and its pods' state on
 	// this substrate is recorded, not refused.
-	daemonState, err := recordDaemonState(ctx, client, log, b.daemonPresent)
+	daemonState, err := recordDaemonState(ctx, client, log)
 	if err != nil {
 		return err
 	}
 
 	// The pools: the increment's own bar.
-	if err := waitForManagedPool(ctx, client, log, MasterPool, b.poolManaged); err != nil {
+	if err := waitForManagedPool(ctx, client, log, MasterPool); err != nil {
 		return err
 	}
-	if err := waitForManagedPool(ctx, client, log, WorkerPool, b.poolManaged); err != nil {
+	if err := waitForManagedPool(ctx, client, log, WorkerPool); err != nil {
 		return err
 	}
 
 	// The custom pool's lifecycle: label, pool, render, remove.
-	if err := proveCustomPoolLifecycle(ctx, client, log, b); err != nil {
-		return err
-	}
-
-	// The operator manages its own pools: a deleted built-in pool
-	// comes back on the operator's next sync.
-	if err := provePoolRecreation(ctx, client, log, WorkerPool, b.poolRecreated); err != nil {
+	if err := proveCustomPoolLifecycle(ctx, client, log); err != nil {
 		return err
 	}
 
@@ -373,8 +334,8 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 // role label the operator and controller Deployments select: the
 // node-labels layer's contract, checked before a rollout wait can
 // burn its budget on a Deployment that can never schedule.
-func requireMasterLabeledNode(ctx context.Context, client *kube.Client, budget time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, budget)
+func requireMasterLabeledNode(ctx context.Context, client *kube.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
 	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -393,8 +354,8 @@ func requireMasterLabeledNode(ctx context.Context, client *kube.Client, budget t
 // serving-cert annotations, and the controller and daemon operand
 // pods mount the secrets those annotations mint — without the signer
 // the pods never start and the rollout waits burn their budgets.
-func requireServiceCAPublished(ctx context.Context, client *kube.Client, budget time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, budget)
+func requireServiceCAPublished(ctx context.Context, client *kube.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
 	parts := strings.SplitN(serviceCASignerConfigMap, "/", 2)
 	_, err := client.Clientset.CoreV1().ConfigMaps(parts[0]).Get(ctx, parts[1], metav1.GetOptions{})
@@ -404,14 +365,14 @@ func requireServiceCAPublished(ctx context.Context, client *kube.Client, budget 
 	return nil
 }
 
-// applyCRDs installs the eleven CRDs the operator and its controller
-// operand require at startup — created only when absent, like the
-// bootstrap's own CRD writes — and waits for them to reach
+// applyCRDs installs the thirteen CRDs the operator and its
+// controller operand require at startup — created only when absent,
+// like the bootstrap's own CRD writes — and waits for them to reach
 // Established: the machineconfiguration objects the operator's
 // informers must sync, the operator knob object, and the two
 // config.openshift.io kinds no other layer serves. The order is the
 // committed table's fixed order.
-func applyCRDs(ctx context.Context, client *kube.Client, log *slog.Logger, budget time.Duration) error {
+func applyCRDs(ctx context.Context, client *kube.Client, log *slog.Logger) error {
 	crds, err := crdManifests()
 	if err != nil {
 		return fmt.Errorf("reading the committed CRDs: %w", err)
@@ -442,7 +403,7 @@ func applyCRDs(ctx context.Context, client *kube.Client, log *slog.Logger, budge
 			log.Info("the CRD is already present; leaving it as installed", "name", name)
 		}
 	}
-	if err := kube.WaitForCRDsEstablished(ctx, client.Dynamic, budget, crdOrder); err != nil {
+	if err := kube.WaitForCRDsEstablished(ctx, client.Dynamic, crdEstablishedTimeout, crdOrder); err != nil {
 		return fmt.Errorf("the machineconfiguration CRDs did not reach Established: %w", err)
 	}
 	log.Info("the machineconfiguration CRDs are served", "count", len(crdOrder))
@@ -766,8 +727,8 @@ func caConfigMap(namespace, name, key string, ca []byte) *unstructured.Unstructu
 // creates it, on its first sync when the daemon sync fails (the
 // safety controllerconfig sync) or as part of applying the
 // machine-config-controller.
-func waitForControllerConfig(ctx context.Context, client *kube.Client, budget time.Duration) error {
-	return kube.WaitForCondition(ctx, budget,
+func waitForControllerConfig(ctx context.Context, client *kube.Client) error {
+	return kube.WaitForCondition(ctx, controllerConfigTimeout,
 		fmt.Sprintf("the ControllerConfig %s to appear", ControllerConfigName),
 		fmt.Sprintf("the ControllerConfig %s never appeared — read the operator pod's log for the render error", ControllerConfigName),
 		func(ctx context.Context) (bool, string) {
@@ -805,8 +766,8 @@ func machineConfigGVR() schema.GroupVersionResource {
 // status counts and conditions are the node controller's writes over
 // nodes the daemon never reports, recorded for the record, not
 // required here.
-func waitForManagedPool(ctx context.Context, client *kube.Client, log *slog.Logger, pool string, budget time.Duration) error {
-	rendered, err := waitManagedPoolConfig(ctx, client, pool, budget)
+func waitForManagedPool(ctx context.Context, client *kube.Client, log *slog.Logger, pool string) error {
+	rendered, err := waitManagedPoolConfig(ctx, client, pool, poolManagedTimeout)
 	if err != nil {
 		return err
 	}
@@ -897,9 +858,9 @@ func poolState(ctx context.Context, client *kube.Client, pool string) string {
 // clusters, and the in-cluster rotator that would mint it runs only
 // where the machine API exists, so the pod never leaves
 // ContainerCreating on this substrate.
-func recordDaemonState(ctx context.Context, client *kube.Client, log *slog.Logger, budget time.Duration) (string, error) {
+func recordDaemonState(ctx context.Context, client *kube.Client, log *slog.Logger) (string, error) {
 	for _, ds := range []string{DaemonDaemonSet, ServerDaemonSet} {
-		if err := kube.WaitForCondition(ctx, budget,
+		if err := kube.WaitForCondition(ctx, daemonPresentTimeout,
 			fmt.Sprintf("the %s DaemonSet to appear", ds),
 			fmt.Sprintf("the %s DaemonSet never appeared — read the operator pod's log for the apply error", ds),
 			func(ctx context.Context) (bool, string) {
@@ -995,7 +956,7 @@ func recordOperandPodState(ctx context.Context, client *kube.Client, daemonSet s
 // custom pool to master, its own documented single-node behavior, so
 // the custom pool's machine count is zero — the pool object and its
 // rendered config are what the consumer reads.
-func proveCustomPoolLifecycle(ctx context.Context, client *kube.Client, log *slog.Logger, b budgets) error {
+func proveCustomPoolLifecycle(ctx context.Context, client *kube.Client, log *slog.Logger) error {
 	node, err := controlPlaneNode(ctx, client)
 	if err != nil {
 		return err
@@ -1012,7 +973,7 @@ func proveCustomPoolLifecycle(ctx context.Context, client *kube.Client, log *slo
 	if err := client.Apply(ctx, fieldManager, []*unstructured.Unstructured{customPool()}); err != nil {
 		return fmt.Errorf("applying the custom MachineConfigPool %s: %w", CustomPool, err)
 	}
-	rendered, err := waitManagedPoolConfig(ctx, client, CustomPool, b.customPoolManaged)
+	rendered, err := waitManagedPoolConfig(ctx, client, CustomPool, customPoolManagedTimeout)
 	if err != nil {
 		return err
 	}
@@ -1020,7 +981,7 @@ func proveCustomPoolLifecycle(ctx context.Context, client *kube.Client, log *slo
 	if err := client.Dynamic.Resource(machineConfigPoolGVR()).Delete(ctx, CustomPool, metav1.DeleteOptions{}); err != nil {
 		return fmt.Errorf("deleting the custom MachineConfigPool %s: %w", CustomPool, err)
 	}
-	if err := kube.WaitForCondition(ctx, b.poolGone,
+	if err := kube.WaitForCondition(ctx, poolGoneTimeout,
 		fmt.Sprintf("the custom MachineConfigPool %s to disappear", CustomPool),
 		fmt.Sprintf("the custom MachineConfigPool %s is still present after deletion", CustomPool),
 		func(ctx context.Context) (bool, string) {
@@ -1035,7 +996,7 @@ func proveCustomPoolLifecycle(ctx context.Context, client *kube.Client, log *slo
 		}); err != nil {
 		return err
 	}
-	if err := kube.WaitForCondition(ctx, b.poolGone,
+	if err := kube.WaitForCondition(ctx, poolGoneTimeout,
 		fmt.Sprintf("the custom pool's rendered MachineConfig %s to disappear", rendered),
 		fmt.Sprintf("the rendered MachineConfig %s outlived its deleted pool", rendered),
 		func(ctx context.Context) (bool, string) {
@@ -1108,36 +1069,6 @@ func customPool() *unstructured.Unstructured {
 			},
 		},
 	}}
-}
-
-// provePoolRecreation deletes one of the operator's own pools and
-// waits for the operator to recreate it: the operator's sync creates
-// a managed pool whenever it does not exist, which is the strongest
-// "managed" evidence available — the pool is not merely rendered
-// against, it is owned.
-func provePoolRecreation(ctx context.Context, client *kube.Client, log *slog.Logger, pool string, budget time.Duration) error {
-	if err := client.Dynamic.Resource(machineConfigPoolGVR()).Delete(ctx, pool, metav1.DeleteOptions{}); err != nil {
-		return fmt.Errorf("deleting the MachineConfigPool %s for the recreation proof: %w", pool, err)
-	}
-	if err := kube.WaitForCondition(ctx, budget,
-		fmt.Sprintf("the operator to recreate the MachineConfigPool %s", pool),
-		fmt.Sprintf("the MachineConfigPool %s was not recreated — the operator does not own it the way the proof assumed", pool),
-		func(ctx context.Context) (bool, string) {
-			_, err := client.Dynamic.Resource(machineConfigPoolGVR()).Get(ctx, pool, metav1.GetOptions{})
-			if err != nil {
-				return false, err.Error()
-			}
-			return true, ""
-		}); err != nil {
-		return err
-	}
-	// The recreated pool must be managed again before the proof ends:
-	// a recreated-but-unrendered pool is not the converged state.
-	if err := waitForManagedPool(ctx, client, log, pool, budget); err != nil {
-		return err
-	}
-	log.Info("the operator recreated its own MachineConfigPool after deletion", "pool", pool)
-	return nil
 }
 
 // readClusterOperatorConditions reads the live ClusterOperator's

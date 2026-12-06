@@ -1961,11 +1961,11 @@ Decisions beyond the sources:
   the consumer needs is the machineconfiguration.openshift.io/v1
   API plus real MachineConfigPool objects: StackRox Sensor's
   compliance node-role discovery (ROX-34167, default-on) lists
-  MachineConfigPools and maps pool names to scan roles, and
-  custom-pool add/rename/remove drives role changes (proven on
-  real OCP 2026-10-13; Sensor consumes only the pool objects, not
-  node annotations or daemon state). The real operator image is
-  public and digest-pinnable:
+  MachineConfigPools and maps pool-selector role keys to scan
+  roles, and custom-pool add/role-key-change/remove drives role
+  changes (proven on real OCP 2026-10-13; Sensor consumes only the
+  pool objects, not node annotations or daemon state). The real
+  operator image is public and digest-pinnable:
   `quay.io/openshift/origin-machine-config-operator` (5.2/5.2.0
   tags — the same release-5.2 era as the service-ca pin). Design
   stance, settled with the user 2026-12-06: reuse the real thing
@@ -1975,9 +1975,13 @@ Decisions beyond the sources:
   nodes (ignition, hostPath `/boot`, systemd) and cannot apply
   configs to kind's Ubuntu-container nodes — the round decides
   exclude vs deploy-and-degrade, with the Sensor contract above
-  as the bar; (2) machineconfiguration.openshift.io CRDs are not
-  in the pinned openshift/api — they ship in the MCO's own
-  manifests and must render from the pinned MCO repo commit; (3)
+  as the bar; (2) machineconfiguration.openshift.io CRD sourcing —
+  increment 1 corrected the scoping assumption (that they ship in
+  the MCO's own manifests and must render from the MCO repo
+  commit): all thirteen live in the repo's pinned openshift/api
+  module, the MCO's own install/ manifests ship none, and the
+  probe applies them itself until increment 2 moves them into the
+  openshift-api-crds CRDSources table; (3)
   machine-config-controller normally reconciles off a
   ControllerConfig created by cluster bootstrap — what it does
   without one must be probed live; (4) the scc-admission layer
@@ -2015,17 +2019,22 @@ Decisions beyond the sources:
     planning from this checklist alone cannot drop them: the
     check-pins inventory and README/maintenance entries for the
     new pins; every "20 CRDs" reference updated if CRD counts
-    change; the node-labels worker extension if increment 1
-    needed it; and the fidelity limits recorded with their
-    reasons (daemon state, node annotations, rendered
-    MachineConfig content).
+    change; the asset validator's image coverage extended to the
+    fields it advertises (every Deployment container and the
+    os-image ConfigMap's image fields, in the decode pass the
+    layer already uses for apply); the node-labels worker
+    extension if increment 1 needed it; and the fidelity limits
+    recorded with their reasons (daemon state, node annotations,
+    rendered MachineConfig content).
   - [ ] 3. **Prove the consumer contract end to end.** On a
     kind-ocp cluster running the StackRox example in OpenShift
     mode, Sensor discovers master/worker from the real MCPs, and
-    a custom pool add/rename/remove reflects in the discovered
-    roles (the 2026-10-13 demo method: a labeled node, a custom
-    MCP, the reconciled role set — scope with po whether the
-    compliance-operator install belongs in the example or a
+    a custom pool add/role-key-change/remove reflects in the
+    discovered roles (Sensor maps pool-selector role keys, not
+    pool names, to scan roles — a pool-name-only rename changes
+    nothing it reads; the 2026-10-13 demo method: a labeled node,
+    a custom MCP, the reconciled role set — scope with po whether
+    the compliance-operator install belongs in the example or a
     proof script). Nothing may be weakened to force a pass; what
     the substrate cannot support gets recorded as a fidelity
     limit.
@@ -8308,7 +8317,9 @@ permission denied`: the daemon re-execs itself chrooted into the
 node's root filesystem (it copies its binary to /run/bin inside the
 node and execs it), and the exec is refused on kind's
 Ubuntu-container nodes — the daemon never reaches the kube-apiserver
-and never writes a single node annotation. The consequence is
+and never writes a single node annotation. (The refusal was observed
+under qemu emulation on an arm64 host; the exact failure mode on
+native amd64 is unrecorded.) The consequence is
 upstream's own bootstrap gap, not a misconfiguration: an
 annotation-less node counts as unavailable for updates
 (`IsUnavailableForUpdate` — not Done, not failing), so the node
@@ -8339,37 +8350,57 @@ and the proof records the conditions it reads, never requiring
 health: the pool contract is the bar.
 
 What the probe observed live (Docker Desktop 28.1.1, aarch64 host,
-kind node v1.36.4 arm64, 2026-12-06, full-profile cluster, all eight
-layers): the whole run — cluster create, eight layers, thirteen CRDs,
-preconditions, the 31-object asset, operator, ControllerConfig,
-controller, both operand DaemonSets, both pools rendered, the custom
-pool's full lifecycle, and the operator recreating a deleted
-built-in pool — passed in 783.6 s (`go test -tags integration -run
-TestMCOCVOLessProof`). The managed-pool evidence: master targeting
-`rendered-master-dafedc414eb1d447c684c6ca80f1eee8` from four source
-MachineConfigs (00-master, 01-master-container-runtime,
+kind node v1.36.4 arm64, full-profile cluster, all eight layers,
+2026-12-06): the development run — cluster create, eight layers,
+thirteen CRDs, preconditions, the 31-object asset, operator,
+ControllerConfig, controller, both operand DaemonSets, both pools
+rendered, the custom pool's full lifecycle, and the operator
+recreating a deleted built-in pool — passed in 783.6 s (`go test
+-tags integration -run TestMCOCVOLessProof`). Deleting the worker
+pool was answered by the operator recreating it on its next sync
+(~10 min, its RequiredPools cadence) and re-rendering it to the
+same config — the strongest "managed" evidence available: the pool
+is owned, not merely rendered against. A review round kept that
+observation here as one-off evidence and removed the delete/recreate
+step from the repeatable proof: on a fresh cluster the proof never
+authors master or worker, so both pools referencing
+controller-generated MachineConfigs with their source lists already
+proves creation and management, the custom pool independently
+exercises reconciliation, and the step cost roughly ten minutes of
+operator cadence per run. The proof as it stands (recreation step
+removed, fixed timeout constants) passed fresh on the same substrate
+(2026-12-06): the whole test in 202.25 s with warm Docker image
+caches — cluster create and the eight layers about 2 min 45 s, the
+proof itself about 35 s. The managed-pool evidence: master
+targeting `rendered-master-dafedc414eb1d447c684c6ca80f1eee8` from
+four source MachineConfigs (00-master, 01-master-container-runtime,
 01-master-kubelet, 98-master-generated-kubelet — the template
 controller's own renders, every one carrying the
 generated-by-controller-version annotation
-`b995189b23e29ddfe6919c5bdd6972b01fd4f9e6`), machines=1 updating;
-worker targeting `rendered-worker-f4beecf1f4c0ab9c32cab9b4cb06d8f1`
-with zero matching nodes, reported Updated=True — the pool po's
-scope decision called for, zero nodes being a complete state for a
-single-control-plane cluster. The custom pool `mco-proof`
-(worker-inheriting, the upstream admission policy's requirement for
-custom pools, selecting the proof's own role label on the
-control-plane node) was rendered to
+`b995189b23e29ddfe6919c5bdd6972b01fd4f9e6`); worker targeting
+`rendered-worker-f4beecf1f4c0ab9c32cab9b4cb06d8f1` with zero
+matching nodes — the pool po's scope decision called for, zero
+nodes being a complete state for a single-control-plane cluster.
+The rendered-config names, source lists, and generated-by
+annotation are deterministic across runs (byte-identical on the
+verify round's independent fresh run); the status counts and
+conditions beside them are timing-dependent snapshots — where the
+node controller's sync sits when the proof reads them varies
+between runs (machines=1 updating, machines=0 with
+RenderDegraded=False, and machines=0 with no conditions were all
+observed on master; Updated=True, RenderDegraded=False, and no
+conditions on worker), which is why the proof requires the rendered
+config and records the status. The custom
+pool `mco-proof` (worker-inheriting, the upstream admission
+policy's requirement for custom pools, selecting the proof's own
+role label on the control-plane node) was rendered to
 `rendered-mco-proof-f4beecf1f4c0ab9c32cab9b4cb06d8f1`, stayed at
-machine count zero (the operator defers a node matching master and a
-custom pool to master — its own documented single-node behavior),
+machine count zero (the operator defers a node matching master and
+a custom pool to master — its own documented single-node behavior),
 and on deletion both the pool and its rendered MachineConfig were
 gone (the rendered object carries the pool's owner reference, so the
 apiserver removes it — the render controller's own collection policy
-is a documented no-op upstream). Deleting the worker pool was
-answered by the operator recreating it on its next sync (~10 min,
-its RequiredPools cadence) and re-rendering it to the same config —
-the strongest "managed" evidence available: the pool is owned, not
-merely rendered against. The arbiter pool never appears
+is a documented no-op upstream). The arbiter pool never appears
 (controlPlaneTopology HighlyAvailable is not ArbiterMode), matching
 upstream's own gate.
 
@@ -8380,7 +8411,7 @@ tagged-asset validation tests; dropping one gate from the FeatureGate
 entry fails the gate-coverage test (library-go's accessor panics on
 an unregistered name, so the registration is load-bearing); removing
 the ClusterOperator status strip fails the render byte-identity test.
-The hermetic suite (ten tests: per-file source and CRD digests, the
+The hermetic suite (eleven tests: per-file source and CRD digests, the
 byte-identity render, the pin shapes, the undigested-pin, anchor,
 missing-and-extra-source, and tagged-ref refusals, the FeatureGate
 coverage, the precondition object shapes, and the import boundary)
@@ -8421,7 +8452,10 @@ rendered asset, the tagged integration test, this record, and the §7
 checkbox — no layer, registry, profile, example, or tooling changes.
 The checklist's carried items land in increment 2: the CRDs into
 CRDSources (and every "20 CRDs" reference updated), the check-pins
-inventory and README/maintenance entries, and the node-labels worker
+inventory and README/maintenance entries, the node-labels worker
 extension — which increment 1's evidence shows is NOT needed: the
 worker pool is fully managed at zero matching nodes, so no worker
-node label is required for the pool contract.
+node label is required for the pool contract — and the asset
+validator's image coverage extended to the fields it advertises:
+every Deployment container and the os-image ConfigMap's image
+fields, in the decode pass the layer already uses for apply.

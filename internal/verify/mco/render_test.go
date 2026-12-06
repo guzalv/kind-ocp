@@ -3,6 +3,8 @@ package mco
 import (
 	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 // The render's contract, pinned hermetically: the committed sources
@@ -291,8 +293,8 @@ func TestFeatureGateStatusRegistersQueriedGates(t *testing.T) {
 		"UnifiedClusterManagedDNSAndLB",
 	}
 	status := featureGateStatus()
-	entries, found := nestedSlice(status.Object, "status", "featureGates")
-	if !found || len(entries) != 1 {
+	entries, found, err := unstructured.NestedSlice(status.Object, "status", "featureGates")
+	if err != nil || !found || len(entries) != 1 {
 		t.Fatalf("the FeatureGate status does not carry exactly one entry")
 	}
 	entry, ok := entries[0].(map[string]any)
@@ -304,7 +306,7 @@ func TestFeatureGateStatusRegistersQueriedGates(t *testing.T) {
 	}
 	count := func(list string) map[string]int {
 		out := map[string]int{}
-		items, _ := nestedSlice(entry, list)
+		items, _, _ := unstructured.NestedSlice(entry, list)
 		for _, i := range items {
 			gate, ok := i.(map[string]any)
 			if !ok {
@@ -326,23 +328,6 @@ func TestFeatureGateStatusRegistersQueriedGates(t *testing.T) {
 	}
 }
 
-// nestedSlice reads one nested []any from a map[string]any in tests.
-func nestedSlice(obj map[string]any, fields ...string) ([]any, bool) {
-	var cur any = obj
-	for _, f := range fields {
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		cur, ok = m[f]
-		if !ok {
-			return nil, false
-		}
-	}
-	s, ok := cur.([]any)
-	return s, ok
-}
-
 // TestPreconditionObjectsAreWellFormed decodes the proof's authored
 // precondition objects and pins their shapes: the Network carries the
 // service CIDR, the DNS its base domain, the custom pool both its
@@ -353,9 +338,9 @@ func TestPreconditionObjectsAreWellFormed(t *testing.T) {
 	if network.GetName() != "cluster" || network.GetKind() != "Network" {
 		t.Errorf("the Network precondition is %s %s", network.GetKind(), network.GetName())
 	}
-	cidr, found := unstructuredNestedString(network.Object, "spec", "serviceNetwork", "0")
-	if !found || cidr != "10.96.0.0/12" {
-		t.Errorf("the Network precondition's serviceNetwork is %q, want 10.96.0.0/12", cidr)
+	serviceNetwork, found, err := unstructured.NestedSlice(network.Object, "spec", "serviceNetwork")
+	if err != nil || !found || len(serviceNetwork) != 1 || serviceNetwork[0] != "10.96.0.0/12" {
+		t.Errorf("the Network precondition's serviceNetwork is %v, want [10.96.0.0/12]", serviceNetwork)
 	}
 	dns := dnsObject()
 	if dns.GetName() != "cluster" || dns.GetKind() != "DNS" {
@@ -365,49 +350,12 @@ func TestPreconditionObjectsAreWellFormed(t *testing.T) {
 	if custom.GetName() != CustomPool || custom.GetKind() != "MachineConfigPool" {
 		t.Errorf("the custom pool is %s %s", custom.GetKind(), custom.GetName())
 	}
-	role, found := unstructuredNestedString(custom.Object, "spec", "machineConfigSelector", "matchLabels", "machineconfiguration.openshift.io/role")
-	if !found || role != "worker" {
+	role, found, err := unstructured.NestedString(custom.Object, "spec", "machineConfigSelector", "matchLabels", "machineconfiguration.openshift.io/role")
+	if err != nil || !found || role != "worker" {
 		t.Errorf("the custom pool's machineConfigSelector role is %q, want worker (the upstream admission policy requires worker inheritance)", role)
 	}
-	label, found := unstructuredNestedString(custom.Object, "spec", "nodeSelector", "matchLabels", CustomPoolNodeLabel)
-	if !found || label != "" {
+	label, found, err := unstructured.NestedString(custom.Object, "spec", "nodeSelector", "matchLabels", CustomPoolNodeLabel)
+	if err != nil || !found || label != "" {
 		t.Errorf("the custom pool's nodeSelector does not select the proof's role label at the empty value")
 	}
-}
-
-// unstructuredNestedString reads one nested string from a
-// map[string]any in tests, indexing slices by their numeric field
-// names.
-func unstructuredNestedString(obj map[string]any, fields ...string) (string, bool) {
-	var cur any = obj
-	for _, f := range fields {
-		switch node := cur.(type) {
-		case map[string]any:
-			v, ok := node[f]
-			if !ok {
-				return "", false
-			}
-			cur = v
-		case []any:
-			idx, ok := 0, false
-			for _, c := range f {
-				if c < '0' || c > '9' {
-					ok = false
-					break
-				}
-				ok = true
-			}
-			if !ok {
-				return "", false
-			}
-			if idx >= len(node) {
-				return "", false
-			}
-			cur = node[idx]
-		default:
-			return "", false
-		}
-	}
-	s, ok := cur.(string)
-	return s, ok
 }

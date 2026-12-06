@@ -311,13 +311,17 @@ func expectedObjects() []objectRefLike {
 	}
 }
 
-// validateObjectImages reads one decoded object and refuses every
-// image reference that runs and is not an exact digest ref: the
-// operator Deployment's container image and --operator-image arg, and
-// the images.json's machineConfigOperator and kubeRbacProxy entries —
-// the two images the operator renders into its operand pods. The
-// other images.json entries are data, and the render empties them;
-// a non-empty value there is refused too, so a future upstream
+// validateObjectImages reads one decoded object and refuses the
+// image references it inspects when they are not exact digest refs:
+// the operator Deployment's container image and --operator-image arg
+// (the Deployment carries one container at the pinned commit; the
+// check reads container 0), and the images.json's
+// machineConfigOperator and kubeRbacProxy entries — the two images
+// the operator renders into its operand pods. The os-image
+// ConfigMap's image fields are not inspected; extending the check to
+// every container and to those fields is increment 2's carried item.
+// The other images.json entries are data, and the render empties
+// them; a non-empty value there is refused too, so a future upstream
 // rewrite cannot smuggle a floating ref back through a field nothing
 // pulls on this substrate.
 func validateObjectImages(obj *unstructured.Unstructured) error {

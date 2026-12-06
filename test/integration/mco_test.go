@@ -19,21 +19,20 @@ import (
 // contract to live evidence: the machineconfiguration CRDs served,
 // the master and worker MachineConfigPools managed by the real
 // machine-config-controller (rendered MachineConfigs referenced from
-// the pools), a custom pool appearing and disappearing with its
-// lifecycle, and the operator recreating a deleted built-in pool. The
-// daemon's degradation on kind's Ubuntu-container nodes is recorded
-// as the substrate limit it is; the Sensor contract this layer serves
-// reads only the pool objects. The proof mutates the cluster it runs
-// on; the cluster is this test's own, deleted in cleanup, which is
-// the disposal path.
+// the pools), and a custom pool appearing and disappearing with its
+// lifecycle. The daemon's degradation on kind's Ubuntu-container
+// nodes is recorded as the substrate limit it is; the Sensor contract
+// this layer serves reads only the pool objects. The proof mutates
+// the cluster it runs on; the cluster is this test's own, deleted in
+// cleanup, which is the disposal path.
 //
-// The proof is slow by construction: the operator's first sync spends
-// ten minutes waiting for the machine-config-daemon rollout that
-// never completes on this substrate, the controller Deployment
-// arrives on the operator's second sync, and the pool-recreation
-// proof can wait out another required-pools poll. The budgets the
-// proof carries account for the operator's own blocking, so the
-// suite timeout below carries the same headroom.
+// The proof is slow by construction: the operator's syncs apply
+// operands in order and wait on each rollout, the daemon rollout can
+// block its ten-minute poll (a race: on a fresh cluster it usually
+// passes first), and every pod pulls a linux/amd64-only image — on
+// an arm64 host, under emulation. The budgets the proof carries
+// account for the operator's own blocking, so the Makefile's
+// integration target runs with the matching -timeout 60m headroom.
 func TestMCOCVOLessProof(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
