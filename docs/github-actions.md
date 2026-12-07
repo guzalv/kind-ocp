@@ -29,14 +29,20 @@ jobs:
           count: '2'
           profile: full
           prefix: rox-e2e
+          kind_ocp_version: v0.3.0
       - name: Consume the clusters
         env:
           CLUSTERS: ${{ steps.kindocp.outputs.clusters }}
         run: |
           set -euo pipefail
-          # a malformed or empty clusters output must fail the step, not skip the loop
-          jq -e 'length > 0' <<<"$CLUSTERS" > /dev/null
-          for name in $(jq -r 'keys[]' <<<"$CLUSTERS"); do
+          # a malformed, empty, or wrong-shaped clusters output must fail the step, not skip the loop
+          names="$(jq -er '
+            if type == "object" and length > 0
+               and all(.[]; (.kubeconfig | type == "string" and length > 0)
+                           and (.context | type == "string" and length > 0))
+            then keys[] else error("clusters output is not a non-empty object of {kubeconfig, context}") end
+          ' <<<"$CLUSTERS")" || exit $?
+          for name in $names; do
             kubeconfig="$(jq -r --arg n "$name" '.[$n].kubeconfig' <<<"$CLUSTERS")"
             context="$(jq -r --arg n "$name" '.[$n].context' <<<"$CLUSTERS")"
             kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes
@@ -47,25 +53,24 @@ jobs:
         with:
           prefix: ${{ steps.kindocp.outputs.prefix }}
           state_root: ${{ steps.kindocp.outputs.state_root }}
+          kind_ocp_version: v0.3.0
 ```
 
 Behavior the metadata does not spell out:
 
 - The actions do not install a release asset: they build the
-  `kind_ocp_version` tag from source with `go install`. The input pin,
-  not the action ref's tag, decides which kind-ocp runs — and the
-  binary built from the pinned tag carries that tag's defaults, which
-  can lag a newer action ref's.
+  `kind_ocp_version` tag from source with `go install`, so the input
+  pin, not the action ref's tag, decides which kind-ocp runs. The
+  v0.3.0 actions default to `v0.2.1`, which predates the service-ca
+  layer — the example pins `v0.3.0` so `profile: full` includes it.
 - `count` defaults to `'2'` in the action, deliberately independent of
-  the release's built-in default (1 since v0.2.1). It is passed as
-  `--count` only when non-empty, so a config file governs the count
-  only when the caller sets `count: ''` (`profile` behaves the same
-  way).
+  the release's built-in default. It is passed as `--count` only when
+  non-empty, so a config file governs the count only when the caller
+  sets `count: ''` (`profile` behaves the same way).
 - Create and delete must run in the same job: the state-root default
-  derives from `RUNNER_TEMP`, which differs across jobs. The pattern
-  above feeds create's outputs to delete and needs nothing else.
+  derives from `RUNNER_TEMP`, which differs across jobs.
 - Keep `kind_ocp_version` and `go_version` aligned between create and
-  delete (the defaults are).
+  delete.
 - Ephemeral GitHub-hosted runners only. A name prefix is not
   isolation on a shared Docker daemon; two jobs on one self-hosted
   runner can collide.
@@ -76,5 +81,3 @@ Behavior the metadata does not spell out:
   CLI plugin the full profile's image builds need.
 - Do not cache the state root: it holds cluster-admin kubeconfigs,
   which a cache step would persist beyond the job.
-- Nothing beyond the job's default runtime token is used; a
-  `contents: read` job works.

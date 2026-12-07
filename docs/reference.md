@@ -18,11 +18,15 @@ also needs `config-openshift` (its preconditions read the
 ClusterVersion singleton that layer applies), `node-labels` (both of
 its Deployments select the master node label, checked at preflight),
 and `scc-admission` (its operand pods rely on the UID injection);
-`monitoring` installs through `olm`.
+`monitoring` installs through `olm`. A hostless Route is admitted
+only with the IngressController domain `platform-objects` applies —
+without that layer it gets a defined refusal (`Admitted=False`
+naming the missing source). route-shim's own verify probe sets an
+explicit host, so a subset without `platform-objects` still verifies.
 
 | # | Layer | What it applies | What verify checks |
 |---|---|---|---|
-| 1 | `config-openshift` | 13 `config.openshift.io` CRDs and the APIServer, Infrastructure, and ClusterVersion singletons | `Infrastructure/cluster` readable with `status.platformStatus` |
+| 1 | `config-openshift` | the 13 `config.openshift.io` CRDs as placeholders (superseded by the real schemas in `openshift-api-crds`) and the APIServer, Infrastructure, and ClusterVersion singletons | `Infrastructure/cluster` readable with `status.platformStatus` |
 | 2 | `node-labels` | `node-role.kubernetes.io/master=""` on control-plane nodes (the value OLM's CSV nodeSelectors match) | every control-plane node carries the label |
 | 3 | `olm` | upstream OLM, digest-verified release manifests, pinned catalog | both deployments Available; `operators.coreos.com/v1alpha1` served |
 | 4 | `openshift-api-crds` | the real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached per state root | every CRD Established with the real schema |
@@ -124,11 +128,10 @@ or bump each, are in
 
 ## Create, state, and verify
 
-- `create` validates the configuration up front (see above), then
-  runs cluster 1 alone (it establishes the shared kind network and
-  pulls the node image) and clusters 2..N concurrently. Failures name
-  the cluster and layer, keep the clusters in place for a retry, and
-  print the cleanup command.
+- `create` runs cluster 1 alone (it establishes the shared kind
+  network and pulls the node image) and clusters 2..N concurrently.
+  Failures name the cluster and layer, keep the clusters in place
+  for a retry, and print the cleanup command.
 - State lives under
   `${XDG_STATE_HOME:-~/.local/state}/kind-ocp/<prefix>/` — kubeconfigs
   (cluster-admin credentials) at 0600, the tree 0700, verified on
@@ -137,32 +140,27 @@ or bump each, are in
 - Each record binds to the cluster's instance ID (the kube-system
   namespace UID) once the nodes are Ready and before any layer
   applies, so a same-named replacement cluster is never trusted.
-- `verify` runs global checks (nodes Ready, cross-cluster NodePort
-  reachability through the shared network) plus every recorded
-  layer's check.
 
 ## What is proven
 
-- The **Compliance Operator proof** — the tagged integration suite,
-  never reachable from `create` — installs a real Compliance Operator
-  through OLM from a catalog committed in this repo (every image
-  digest-pinned) and waits for real scan results: ProfileBundles
-  `VALID`, one `ocp4-cis` scan with PASS and FAIL
-  ComplianceCheckResults.
-- The **service-ca check** proves the serving-cert annotation contract
-  live on every full-profile cluster: an annotated Service's minted
-  secret chains cryptographically to the published CA, and an
-  annotated ConfigMap's injected bundle anchors it — from a fixture
-  namespace the check removes before returning.
-- The **[Strimzi example](../examples/strimzi)** deploys the Strimzi
-  Kafka operator through OLM from its own pinned community catalog on
-  every cluster and proves cross-cluster MirrorMaker 2 replication end
-  to end: a topic produced on cluster 1's source Kafka is readable
-  from every target cluster's own Kafka.
+- The **Compliance Operator proof** — the tagged
+  [integration suite](../test/integration), never reachable from
+  `create` — installs a real Compliance Operator through OLM from the
+  catalog committed in this repo and waits for real `ocp4-cis` scan
+  results.
+- The **service-ca check** — part of `verify` on every full-profile
+  cluster — proves the serving-cert annotation contract live: an
+  annotated Service's minted secret chains cryptographically to the
+  published CA, and an annotated ConfigMap's injected bundle anchors
+  it.
+- The **[Strimzi example](../examples/strimzi)** proves cross-cluster
+  MirrorMaker 2 replication end to end: a topic produced on cluster
+  1's source Kafka is readable from every target cluster's own
+  Kafka.
 - The **[StackRox example](../examples/stackrox)** deploys Central on
-  one cluster and Sensor on the others and proves deployment,
-  cross-cluster NodePort reachability, and Sensors registered and
-  reporting HEALTHY in Central.
+  one cluster and Sensors on the others, and proves cross-cluster
+  NodePort reachability and the Sensors registered and reporting
+  HEALTHY in Central.
 
 Not proven: CA rotation on the service-ca layer (the automated
 13-month rotation and intermediate-CA bridge are untested; the initial

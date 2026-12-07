@@ -8,30 +8,28 @@ each. It is not OpenShift — see
 ## Prerequisites
 
 - **Docker**: a running daemon and the `docker` CLI on PATH —
-  kind-ocp drives Docker through the CLI. Beyond that it needs no
-  runtime tool (no kind CLI, no kubectl, no jq).
+  kind-ocp drives Docker through the CLI.
 - **The buildx CLI plugin** for layers that build images
   (scc-admission, route-shim, monitoring). Profile `minimal` builds
   nothing and needs no buildx.
-- **kubectl** for the quickstart's inspection commands (kind-ocp
-  itself does not use it).
-- **The install line** needs `curl` and a SHA-256 tool (`sha256sum`
-  or `shasum`).
+- **kubectl** for the quickstart's inspection commands.
+- **The install line** needs `curl`, `bash`, and a SHA-256 tool
+  (`sha256sum` or `shasum`).
 - **Network access**: the layers pull images from Docker Hub and
   quay.io and fetch upstream manifests from GitHub.
 - **Platforms**: linux/amd64 and macOS with Docker Desktop. The
   linux/arm64 binary is published and smoke-tested, but the full
   profile's service-ca image is amd64-only and runs on arm64 hosts
-  only where the daemon emulates amd64 (built into Docker Desktop on
-  Apple Silicon).
+  only where the daemon emulates amd64 — on macOS, see
+  [pitfalls](docs/troubleshooting.md#macos-pitfalls).
 
 ## Quick start
 
-The install line pipes `install.sh` from this repository's `main`
-branch into `bash`. Piping it executes repository-controlled code; the
-checksum it verifies is transport integrity, not a bound on the
-repository. The script resolves the newest published release and
-installs the checksum-verified binary to `~/.local/bin`. Each tag's
+The install line pipes [install.sh](install.sh) from this
+repository's `main` branch into `bash`; the pipe executes whatever
+`main` serves, so read the script before running it. The script
+resolves the newest published release and installs the
+checksum-verified binary to `~/.local/bin`. Each tag's
 [GitHub release](https://github.com/guzalv/kind-ocp/releases) carries
 the four platform binaries
 (`kind-ocp-{linux,darwin}-{amd64,arm64}`) and `SHA256SUMS` for manual
@@ -45,13 +43,15 @@ kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get nodes
 kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get clusterversion   # the config.openshift.io API is served
 ```
 
+`delete` removes every cluster named `<prefix>-<i>` — including
+clusters kind-ocp did not create — and the prefix's state directory.
+On a daemon shared with other kind users, run `create` and `delete`
+with an unused `--prefix`.
+
 ```sh
 kind-ocp verify
 kind-ocp delete
 ```
-
-`delete` removes every cluster named `<prefix>-<i>` — including
-clusters kind-ocp did not create — and the prefix's state directory.
 
 ## Install
 
@@ -75,11 +75,9 @@ sh "$tmp" --version v0.2.0 || exit $?
 export PATH="$HOME/.local/bin:$PATH"   # the pin: a kind-ocp already on PATH would shadow it
 ```
 
-The `export PATH` line makes the step's later `kind-ocp` commands run
-the fresh install instead of a `kind-ocp` already on the runner; it
-does not outlive the step, so a later step must export again or call
-`$HOME/.local/bin/kind-ocp` by full path. With `--bin-dir <dir>`,
-prepend that directory instead.
+The `export PATH` line does not outlive the step: a later step must
+export again or call `$HOME/.local/bin/kind-ocp` by full path. With
+`--bin-dir <dir>`, prepend that directory instead.
 
 ## Documentation
 

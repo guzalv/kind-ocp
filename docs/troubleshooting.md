@@ -20,8 +20,11 @@
    record", "different instance", or an
    image/profile mismatch) — kind-ocp never removes or upgrades
    applied layers, so it refuses to adopt a cluster it cannot prove
-   is the one it recorded. Run `kind-ocp delete`, then `create`
-   again.
+   is the one it recorded. If the cluster is this prefix's own
+   leftover, run `kind-ocp delete`, then `create` again. If it is
+   unrelated — a same-named cluster someone else created — leave it
+   in place (`delete` removes every `<prefix>-<i>` cluster, whoever
+   created it) and create under a different `--prefix`.
 3. **`delete` stopped on the first error** — re-run `kind-ocp delete`.
    It is idempotent: already-deleted clusters and absent state are not
    errors, so a re-run continues where the stopped one left off.
@@ -34,8 +37,10 @@
    `delete`. Nothing is removed until the tree verifies.
 
 A cluster that vanished *entirely* — no container, no state record —
-is caught by `verify`'s cluster-count assertion (it FAILs naming the
-cluster). Re-run the **original** `create` command — same prefix,
+is caught by whole-prefix `verify` (run with no cluster names): its
+count assertion compares the inventory against the expected count
+create persisted, and FAILs naming the missing cluster. Re-run the
+**original** `create` command — same prefix,
 configuration, and `--count`: clusters still present are reused when
 they match and the missing one is built fresh. A create with a
 *smaller* `--count` is a supported downscope, but it clears the
