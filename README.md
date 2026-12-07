@@ -1,58 +1,52 @@
 # kind-ocp
 
-kind-ocp is a Go CLI and importable library that creates kind clusters
-on one Docker daemon and applies a configurable set of OpenShift
-layers to each: the real `openshift/api` CRDs, OLM, the platform
-singletons and SCCs, and a mutating webhook that emulates SCC-style
-UID admission. Work that targets OpenShift — operators, charts and
-manifests, admission behavior, CI jobs — runs against that API surface
-without an OpenShift cluster. It is not OpenShift; see
+kind-ocp is a CLI that creates N kind clusters (default 1) on one
+Docker daemon and applies a configurable set of OpenShift layers to
+each. It is not OpenShift — see
 [Scope and limitations](docs/reference.md#scope-and-limitations).
 
 ## Prerequisites
 
 - **Docker**: a running daemon. `create` needs no other runtime tool —
   no kind CLI, no kubectl, no jq, no openssl, no python.
-- **The buildx CLI plugin** for the full profile: the scc-admission
-  layer builds its webhook image with `docker build`. Profile
-  `minimal` builds nothing and needs no buildx.
+- **The buildx CLI plugin** for layers that build images
+  (scc-admission, route-shim, monitoring). Profile `minimal` builds
+  nothing and needs no buildx.
 - **kubectl** for the quickstart's inspection commands (kind-ocp
   itself does not use it).
-- **Network access** to `docker.io`, `quay.io`, `github.com`, and
-  `raw.githubusercontent.com` — the node and builder images, the OLM
-  operator image and release manifests, and the OpenShift CRDs.
+- **Network access**: the layers pull images from Docker Hub and
+  quay.io and fetch upstream manifests from GitHub.
 - **Platforms**: linux/amd64 and macOS with Docker Desktop.
 
 ## Quick start
 
+The install line pipes `install.sh` from this repository's `main`
+branch into `bash`. Piping it executes repository-controlled code, and
+that code chooses both what to download and which manifest to verify
+against; the checksum is transport integrity, not a bound on the
+repository. The script resolves the newest published release and
+installs the checksum-verified binary to `~/.local/bin`.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
-export PATH="$HOME/.local/bin:$PATH"   # default install dir; the installer prints this hint when it is off PATH
+export PATH="$HOME/.local/bin:$PATH"
 kind-ocp create                    # 1 cluster: kind-ocp-1, profile full
 kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get nodes
 kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get clusterversion   # the config.openshift.io API is served
 ```
 
 ```sh
-kind-ocp verify                    # one PASS/FAIL/SKIP line per check
-kind-ocp list                      # name, context, state, layers per cluster
-kind-ocp delete                    # deletes all clusters with the prefix and clears all state
+kind-ocp verify
+kind-ocp list
+kind-ocp delete                    # deletes every <prefix>-<i> cluster and the prefix's state directory
 ```
 
 ## Install
 
-The quickstart's line pipes `install.sh` from this repository's `main`
-branch into `bash` (it is plain POSIX sh, so `sh` works too). The
-script detects the platform, resolves the newest published release
-through GitHub's `releases/latest` redirect, and installs the
-checksum-verified binary to `~/.local/bin` — never with sudo; unknown
-platforms are refused. `--version <tag>` pins the release the script
-installs — the binary and its `SHA256SUMS` — not the script itself:
-that is always whatever `main` serves at the moment. `--bin-dir <dir>`
-overrides the destination. Piping the script executes
-repository-controlled code, and that code chooses both what to
-download and which manifest to verify against; the checksum is
-transport integrity, not a bound on the repository.
+`--version <tag>` pins the release the script installs — the binary
+and its `SHA256SUMS` — not the script itself: that is always whatever
+`main` serves at the moment. `--bin-dir <dir>` overrides the
+destination.
 
 In CI, do not pipe the fetch. A pipeline reports only the last
 process's status, so a failed download can exit 0 with nothing
@@ -79,16 +73,13 @@ With `--bin-dir <dir>`, prepend that directory instead.
 Each tag's [GitHub release](https://github.com/guzalv/kind-ocp/releases)
 carries the four platform binaries
 (`kind-ocp-{linux,darwin}-{amd64,arm64}`) and `SHA256SUMS` for manual
-download and verification: `sha256sum -c --ignore-missing SHA256SUMS`
-(macOS: `shasum -a 256 -c --ignore-missing SHA256SUMS`), then
-`chmod +x` the binary. `--ignore-missing` skips the artifacts you did
-not download.
+download.
 
 ## Documentation
 
 - [Reference](docs/reference.md) — the layers, configuration, state
-  and verify, what is proven, scope and limitations, resource budget,
-  building from source.
+  and verify, what is proven, scope and limitations, building from
+  source.
 - [Troubleshooting](docs/troubleshooting.md) — recovery paths, the
   group-writable state root, macOS pitfalls.
 - [GitHub Actions](docs/github-actions.md) — kind-ocp clusters in

@@ -2,19 +2,24 @@
 
 ## Recovery paths
 
-1. **`create` failed mid-run** — a cluster's layers were partially
-   applied and its record is `pending` but *bound* to the live cluster
-   instance. Re-run the same `create` command: a matching bound record
-   is reused, every layer re-applies under the same field manager
-   (server-side apply converges), and the record completes. Failed
-   clusters are never deleted by kind-ocp — they stay in place for
-   exactly this retry. To start over instead, run the `kind-ocp
-   delete` command the failed run printed.
-2. **A cluster is unbound or was replaced** — create refuses to reuse
-   it ("not bound to a cluster instance", "different instance", or an
-   image/profile mismatch). kind-ocp never removes or upgrades applied
-   layers, so it refuses to adopt a cluster it cannot prove is the one
-   it recorded. Run `kind-ocp delete`, then `create` again.
+1. **`create` failed during layer apply** — the cluster's layers were
+   partially applied and its record is `pending` but *bound* to the
+   live cluster instance. Re-run the same `create` command: a matching
+   bound record is reused, every layer re-applies under the same field
+   manager (server-side apply converges), and the record completes.
+   Failed clusters are never deleted by kind-ocp — they stay in place
+   for the retry. To start over instead, run the `kind-ocp delete`
+   command the failed run printed.
+2. **`create` failed before the record was bound, or the cluster is
+   unbound or was replaced** — a failure in the node-ready wait leaves
+   a pending record with no instance binding; a failed provisioning
+   can leave a cluster with no record at all; and a cluster re-created
+   under the same name is a different instance. create refuses to
+   reuse any of these ("not bound to a cluster instance", "no state
+   record", "different instance", or an image/profile mismatch) —
+   kind-ocp never removes or upgrades applied layers, so it refuses to
+   adopt a cluster it cannot prove is the one it recorded. Run
+   `kind-ocp delete`, then `create` again.
 3. **`delete` stopped on the first error** — re-run `kind-ocp delete`.
    It is idempotent: already-deleted clusters and absent state are not
    errors, so a re-run continues where the stopped one left off.
@@ -50,15 +55,19 @@ creates it 0755; neither leaves it group-writable.
 
 ## macOS pitfalls
 
-- `/var/run/docker.sock` is a symlink to the Docker Desktop daemon's
-  socket, and that symlink's target has been observed to change. If
-  the default endpoint misbehaves, pin it explicitly:
+- `/var/run/docker.sock`, when present on macOS, is usually a symlink
+  to the Docker Desktop daemon's socket, and that symlink's target has
+  been observed to change. If the default endpoint misbehaves, pin it
+  explicitly:
   `export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock`.
 - buildx must be discoverable in the same shell `create` runs from:
   `docker buildx version` must succeed there. When `DOCKER_CONFIG` is
-  set, Docker resolves CLI plugins from that directory instead of
-  `~/.docker` — a config pointing at a tree without the buildx plugin
-  fails the full profile's webhook image build.
+  set, Docker looks for CLI plugins under `${DOCKER_CONFIG}/cli-plugins`
+  instead of `~/.docker/cli-plugins`; the system plugin directories
+  and any `cliPluginsExtraDirs` are still searched, so a
+  `DOCKER_CONFIG` tree without buildx only breaks the lookup when no
+  other searched directory carries the plugin. If the command fails,
+  check which directory actually holds it.
 - Source builds on macOS must keep cgo enabled (the default): a
   `CGO_ENABLED=0` darwin build fails closed on the state tree's
   extended-ACL checks.

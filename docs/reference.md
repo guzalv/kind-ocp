@@ -1,18 +1,21 @@
 # kind-ocp reference
 
-What kind-ocp applies, how it is configured, and what it does and
-does not prove. For recovery paths see
-[troubleshooting](troubleshooting.md); for CI usage see
-[github-actions.md](github-actions.md).
+For recovery paths see [troubleshooting](troubleshooting.md); for CI
+usage see [github-actions.md](github-actions.md).
 
 ## The layers
 
 `create` builds each cluster as a plain kind cluster, then applies the
 configured layers in order. Profile `full` (the default) applies all
 nine. Profile `minimal` applies none — a plain kind cluster. A custom
-profile selects any subset — applied in registry order, the
-dependency-safe order of the table above, not the listed order — and
-per-cluster overrides can run one cluster differently.
+profile selects any subset, applied in registry order — the
+dependency-safe order of the table below, not the listed order — and
+per-cluster overrides can run one cluster differently. The subset
+contains exactly the layers it names: prerequisites are not added
+automatically. `olm` needs `node-labels`; `platform-objects`,
+`route-shim`, and `service-ca` need `openshift-api-crds`; `service-ca`
+also needs `scc-admission` (its operand pods rely on the UID
+injection); `monitoring` installs through `olm`.
 
 | # | Layer | What it applies | What verify checks |
 |---|---|---|---|
@@ -64,9 +67,13 @@ order: flag over env over file over default. The whole file is decoded
 before any value is overlaid, so a file that fails to decode — a YAML
 syntax error, an unknown key, a value of the wrong type such as
 `count: not-a-number` — fails every command, `list` and `delete`
-included. Among env values and flags only the winner is parsed: a
-malformed `KIND_OCP_COUNT` does not fail a run that passes a valid
-`--count`. `--config ''` disables file lookup entirely — it is what
+included. `--count` and `--profile` are read by `create` alone: the
+other commands never read their flag values or their env variables, so
+a malformed `KIND_OCP_COUNT` is ignored by them. Flag syntax is still
+parsed on every command — `--count=abc` fails `list` too. For
+`create`, only the winning value of a key is parsed: a malformed
+`KIND_OCP_COUNT` does not fail a run that passes a valid `--count`.
+`--config ''` disables file lookup entirely — it is what
 makes the commands kind-ocp prints paste-safe.
 
 ```yaml
@@ -101,9 +108,9 @@ that shadow neither `full` nor `minimal`, layer lists that name only
 registered layers (in every defined profile, selected or not), and
 cluster overrides that reference generated names only. Per-layer
 settings are decoded when the layer applies, so a bad layer setting
-can fail after the cluster is provisioned. `delete`, `list`,
-`verify`, and `kubeconfig` skip this validation, so a create-only
-mistake never blocks cleanup.
+can fail after the cluster is provisioned. `delete`, `list`, `verify`,
+and `kubeconfig` skip this semantic validation, but still decode the
+config file and parse flag syntax.
 
 The pinned external inputs behind these defaults, and how to override
 or bump each, are in
@@ -121,8 +128,9 @@ or bump each, are in
   (cluster-admin credentials) at 0600, the tree 0700, verified on
   every access: ownership, privacy, and no symlinks, with macOS
   extended ACLs checked too.
-- Every record carries the cluster's instance ID (the kube-system
-  namespace UID); a same-named replacement cluster is never trusted.
+- Each record binds to the cluster's instance ID (the kube-system
+  namespace UID) once the nodes are Ready and before any layer
+  applies, so a same-named replacement cluster is never trusted.
 - `verify` runs global checks (nodes Ready, cross-cluster NodePort
   reachability through the shared network) plus every enabled layer's
   check, one PASS/FAIL/SKIP line per check, and exits non-zero when
@@ -188,13 +196,6 @@ Central — the scans in the proofs are operator-driven).
   warning; on macOS they are notes.
 - `kubectl get scc` does not work — see
   [troubleshooting](troubleshooting.md#kubectl-get-scc-does-not-work).
-
-## Resource budget
-
-`--count` is hard-capped at 64; create refuses a larger count up
-front. The daemon's CPU, RAM, and disk — not the cap — are the
-practical limit. `docker stats` and `docker system df` show the
-actual cost before raising the count.
 
 ## Building from source
 

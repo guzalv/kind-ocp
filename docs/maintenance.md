@@ -7,15 +7,21 @@ that guards them. The pin inventory itself is the
 ## Defaults and pins
 
 Every external input is pinned; every pin is overridable through
-config (except the ones noted). Defaults live in exactly two kinds of
-places — `config/defaults.go` for the globals below, and each layer's
-settings struct for its own. A released binary carries its tag's
+config (except the ones noted). Where each default lives is named by
+its row: [config/defaults.go](../config/defaults.go) holds the
+globals, the layers' constants hold their own pins, and the
+[create](../.github/actions/create/action.yml) and
+[delete](../.github/actions/delete/action.yml) action metadata holds
+the consumer actions'. A released binary carries its tag's
 defaults, which can lag this checkout's. The example recipes and the
 CO proof carry their own pinned inputs, documented where they live:
 [Strimzi](../examples/strimzi#pins-and-determinism),
 [StackRox](../examples/stackrox#pins-and-determinism), and the CO
 catalog's bump procedure below. All of them are covered by the same
 weekly [staleness report](#pins-staleness-job-weekly).
+
+Digests shown abbreviated (`…`) are identifiers for cross-reference;
+the full digests live in the source each row names.
 
 | Input | Default (pin) | Override |
 |---|---|---|
@@ -86,9 +92,9 @@ weekly [staleness report](#pins-staleness-job-weekly).
   record the result in PLAN §14 (`crane export` the pinned digest,
   `go version` and `go version -m` on `usr/bin/service-ca-operator`
   for the toolchain and module versions, `govulncheck -mode binary`
-  for the findings with their reachability reasoned — the 2026-12-04
-  round's record is the shape to follow), review the manifest diff
-  like any vendored content, then `make test` and the integration
+  for the findings with their reachability reasoned), review the
+  manifest diff like any vendored content, then `make test` and the
+  integration
   suite (the live layer proof). The weekly staleness report covers
   the pin table's honesty about its commit, the release branch's
   movement, and both quay digests under the pinned tag.
@@ -149,9 +155,10 @@ weekly [staleness report](#pins-staleness-job-weekly).
   running create again — the layer's binding gate refuses a delivery
   staged from different bytes. The invariants behind the rewrite are
   enforced by `ValidateManifests` in
-  `internal/layers/monitoring/catalog` — the operator Deployment's
-  exact process shape, the watch scope, and the per-slot image pins —
-  and both the regeneration and the layer's assembly call the same
+  [internal/layers/monitoring/catalog/catalog.go](../internal/layers/monitoring/catalog/catalog.go)
+  — the operator Deployment's exact process shape, the watch scope,
+  and the per-slot image pins — and both the regeneration and the
+  layer's assembly call the same
   function, so the committed catalog, the tool's output, and the pin
   table cannot drift apart. A bundle whose operator Deployment
   changes shape (arguments beyond the pinned three, for example)
@@ -168,8 +175,8 @@ weekly [staleness report](#pins-staleness-job-weekly).
   time in both directions).
 - **Layer builder images (scc-admission, route-shim, monitoring)**:
   the three Docker Hub golang builder pins are each layer's own
-  constant, deliberately independent (same digest today, bumpable
-  alone), and move with go.mod's Go version — the built controllers
+  constant, deliberately independent and bumpable alone, and move
+  with go.mod's Go version — the built controllers
   and the proof exporter compile with the toolchain that tests them.
   A bump is: edit the layer's constant, run `make test` and the
   integration suite. The route-shim and monitoring image tags derive
@@ -182,22 +189,21 @@ weekly [staleness report](#pins-staleness-job-weekly).
   the pinned release's go.mod minimum), and the SHA-pinned
   `actions/setup-go` / `actions/checkout` commits there — the same pin
   discipline as ci.yaml (commit SHA plus version comment). Inputs,
-  defaults, and the validation contract are documented in the action
-  metadata (`action.yml` in each directory); the validation itself and
-  the tool log wrappers live in the shared `.github/actions/lib.sh`.
-  A bump is: edit the files, run
-  `tools/local-gate.sh all` (needs Docker, and network: its `yaml`
-  scenario resolves every `uses:` pin against api.github.com; its
-  `smoke` scenario fails if any step's env wiring drifts from the
-  gate's recorded expectation — a removed mapping or a changed
-  scope reference fails with empty defaults), and dispatch the
-  self-test workflow remotely and require green.
+  defaults, and the validation contract are documented in the
+  [create](../.github/actions/create/action.yml) and
+  [delete](../.github/actions/delete/action.yml) action metadata; the
+  validation itself and the tool log wrappers live in the shared
+  `.github/actions/lib.sh`. A bump is: edit the files, run
+  [tools/local-gate.sh](../tools/local-gate.sh) `all` (needs Docker
+  and network), and dispatch the
+  [self-test workflow](../.github/workflows/action-self-test.yaml)
+  remotely and require green.
 
 ## Release binaries
 
-Every `v*` tag push runs the release-binaries workflow
-(`.github/workflows/release-binaries.yaml`). It
-builds the four cross-platform artifacts
+Every `v*` tag push runs the
+[release-binaries workflow](../.github/workflows/release-binaries.yaml).
+It builds the four cross-platform artifacts
 (`kind-ocp-{linux,darwin}-{amd64,arm64}` — linux static with
 `CGO_ENABLED=0`, darwin with cgo: the state tree's extended-ACL
 checks fail closed without it), smokes each on its platform, assembles
@@ -225,11 +231,12 @@ Cutting a release:
    failure there leaves no release behind unless it happened after
    the create (see below).
 4. Validate the draft before publishing: download the five assets;
-   `chmod +x` the four binaries (browser downloads land without the
-   execute bit); verify the manifest (`sha256sum -c SHA256SUMS` on
-   linux, `shasum -a 256 -c SHA256SUMS` on macOS); and smoke each
-   artifact on its platform — the smokes `tools/release/local-gate.sh`
-   runs are the reference; on a macOS machine with a Docker daemon,
+   verify the manifest (`sha256sum -c SHA256SUMS` on linux, `shasum
+   -a 256 -c SHA256SUMS` on macOS); only then `chmod +x` the four
+   binaries (browser downloads land without the execute bit); and
+   smoke each artifact on its platform — the smokes
+   `tools/release/local-gate.sh` runs are the reference; on a macOS
+   machine with a Docker daemon,
    the darwin state-walk smoke is the cgo proof (hosted macOS runners
    ship no daemon, which is why the workflow's own darwin smoke is
    `--help` only). Confirm the tag still names the build commit: the
@@ -260,14 +267,10 @@ was validated by a human; fix forward with a new tag.
 
 `make lint` needs a golangci-lint binary built with a Go at least as
 new as the module's language version — the minor version of the `go`
-directive, currently 1.27. The patch release is not the boundary: a
-binary built with go1.27.2 lints this go1.27.4 module fine (the
-language is the same, and the go command switches to the module's
-toolchain via GOTOOLCHAIN). A binary built with an older minor refuses
+directive in go.mod. A binary built with an older minor refuses
 to load the module. Check yours with `golangci-lint --version`, which
-prints the Go it was built with; when
-it is too old, build the pinned version from source with a current
-local toolchain
+prints the Go it was built with; when it is too old, build the pinned
+version from source with a current local toolchain
 (`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`)
 — the reliable way to control the build Go, since a prebuilt release
 carries whatever Go its maintainers built it with. CI installs the
@@ -280,16 +283,17 @@ create/verify plus the Compliance Operator proof) on PRs carrying the
 `integration` label, on manual dispatch, and nightly. Nightly CI is the
 determinism signal for all pins: it re-creates clusters from the pins on
 a cold runner. Actions are SHA-pinned, permissions are `contents: read`,
-no secrets. The workflow lives at `.github/workflows/ci.yaml`.
+no secrets. The workflow is [ci.yaml](../.github/workflows/ci.yaml).
 
 ## Pins-staleness job (weekly)
 
-`make check-pins` (tools/check-pins) compares every pinned external
-input against its upstream source and prints one report: every entry
+`make check-pins` ([tools/check-pins](../tools/check-pins)) compares
+every pinned external input against its upstream source and prints
+one report: every entry
 current, drifted, or excluded with its recorded reason — unknown only
-on upstream trouble, never on drift. The pins-stale workflow runs it
-weekly, Wednesdays 04:23 UTC (`23 4 * * 3`), plus manual dispatch. The
-workflow lives at `.github/workflows/pins-stale.yaml`.
+on upstream trouble, never on drift. The
+[pins-stale workflow](../.github/workflows/pins-stale.yaml) runs it
+weekly plus manual dispatch.
 
 The report lives in the job's run log — the stdout of
 `make check-pins`. Nothing else is written: no issue, no pull
