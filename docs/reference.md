@@ -6,8 +6,8 @@ usage see [github-actions.md](github-actions.md).
 ## The layers
 
 `create` builds each cluster as a plain kind cluster, then applies the
-configured layers in order. Profile `full` (the default) applies all
-nine. Profile `minimal` applies none — a plain kind cluster. A custom
+configured layers in order. Profile `full` (the default) applies
+every layer. Profile `minimal` applies none — a plain kind cluster. A custom
 profile selects any subset, applied in registry order — the
 dependency-safe order of the table below, not the listed order — and
 per-cluster overrides can run one cluster differently. The subset
@@ -70,11 +70,12 @@ explicit host, so it does not test hostless admission.
 
 The whole config file is decoded before any value is overlaid, so a
 file that fails to decode — a YAML syntax error, an unknown field
-outside the per-layer settings (those are decoded when the layer
-applies), a value of the wrong type such as `count: not-a-number` —
-fails every command, `list` and `delete` included. `--config ''`
-disables file lookup entirely — it is what makes the commands
-kind-ocp prints paste-safe.
+outside the per-layer settings, a value of the wrong type such as
+`count: not-a-number` — is rejected by any operation that loads the
+file, even one that ignores or overrides the field: `delete` does
+not read `count`, and `create --count 3` cannot override it.
+`--config ''` disables file lookup entirely — it is what makes the
+commands kind-ocp prints paste-safe.
 
 ```yaml
 prefix: kind-ocp            # clusters are <prefix>-<i>; contexts kind-<name>
@@ -90,7 +91,7 @@ clusters:                   # per-cluster overrides, keyed by full cluster name
 profiles:                   # custom profiles
   olm-only:
     layers: [olm, node-labels]
-layers:                     # per-layer settings; each layer documents its own
+layers:                     # per-layer settings
   scc-admission:
     watchedNamespaces: [scc-probe, openshift-service-ca]
     runAsUser: 1001
@@ -156,10 +157,10 @@ bump procedure, are inventoried by `make check-pins` — see
   functionality (examples and verification only).
 - verify proves the service-ca layer's initial signing path, not CA
   rotation.
-- The substrate mints no cluster-monitoring client certificates; the
-  StackRox example's [own
+- The substrate mints no cluster-monitoring client certificates. The
+  [StackRox example's proof
   scope](../examples/stackrox#what-this-run-proves--and-what-it-does-not)
-  covers what that rules out of its scrape and scan proofs.
+  lists what that run proves and does not.
 - No cluster upgrades or Kubernetes version management beyond what
   kind provides.
 - kind is consumed as a pinned Go library (`sigs.k8s.io/kind`, see

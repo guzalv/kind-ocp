@@ -85,8 +85,7 @@ Not proven: the ServiceMonitors' authenticated TLS scrape — the
 platform's cluster-monitoring client certificates, which this substrate
 does not mint (see
 [OpenShift mode and what it does not prove](#openshift-mode-and-what-it-does-not-prove))
-— or a Central-driven scan-to-results round trip — see
-[scope and limitations](../../docs/reference.md#scope-and-limitations).
+— or a Central-driven scan-to-results round trip.
 
 ## Pointing the example at your own images
 

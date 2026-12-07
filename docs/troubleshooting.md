@@ -4,17 +4,18 @@
 
 `delete` removes every cluster named `<prefix>-<i>` — including
 clusters kind-ocp did not create — and the prefix's state directory,
-even when no matching container remains. It resolves its own prefix
-and state root, so a cleanup must carry the failed run's scope —
-after a create under `--prefix team --state-root /path`, a bare
-`kind-ocp delete` would target `kind-ocp` and the default state root.
-Run the `kind-ocp delete` command the failed create printed, or pass
-that run's effective `--prefix` and `--state-root` with
+even when no matching container remains. Where a path below says to
+run it, first confirm every matching cluster on the daemon and the
+prefix's state directory are yours to remove; if one is not, leave it
+in place and create under a different `--prefix`.
+
+`delete` resolves its own prefix and state root, so a cleanup must
+carry the failed run's scope. Run the `kind-ocp delete` command the
+failed create printed, if it printed one — a create that fails
+before its configuration loads prints no cleanup command — otherwise
+pass that run's effective `--prefix` and `--state-root` with
 `--config ''`, against the same Docker daemon. Retry a failed delete
-with the same scoped command. Where a path below says to run it,
-first confirm every matching cluster on the daemon and the prefix's
-state directory are yours to remove; if one is not, leave it in
-place and create under a different `--prefix`.
+with the same scoped command.
 
 1. **`create` failed during layer apply** — the cluster's layers were
    partially applied and its record is `pending` but *bound* to the
@@ -37,9 +38,9 @@ place and create under a different `--prefix`.
    own leftover, run the scoped delete, then `create` again. If it is
    someone else's same-named cluster, leave it and create under a
    different `--prefix`.
-3. **`delete` stopped on the first error** — re-run it. It is
-   idempotent: already-deleted clusters and absent state are not
-   errors, so a re-run continues where the stopped one left off.
+3. **`delete` stopped on the first error** — it is idempotent:
+   already-deleted clusters and absent state are not errors, so a
+   re-run continues where the stopped one left off.
 4. **An unsafe state root blocks cleanup** — delete refuses to run at
    all when the per-prefix state directory exists but does not verify
    as kind-ocp's (wrong owner or permissions, symlinks, no state
