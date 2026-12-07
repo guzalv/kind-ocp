@@ -2022,6 +2022,32 @@ Decisions beyond the sources:
     the substrate cannot support gets recorded as a fidelity
     limit.
 
+- [ ] **`list` JSON output.** The `list` command renders a table
+  only, so consumers that need the cluster inventory as data
+  assemble it themselves. The first real consumer did exactly
+  that (stackrox/stackrox#23841, `.github/actions/
+  create-kind-ocp-clusters`): it loops the deterministic
+  `<prefix>-<i>` names with one `kubeconfig` invocation per
+  cluster and derives each context as `kind-<name>` — a guess at
+  kind's context-naming convention that kind-ocp itself knows
+  authoritatively (`list` already prints the real context). Add
+  an `-o json` flag to `list` that emits the same records the
+  table renders — name, context, state, record status
+  (managed/unmanaged), profile, layers — plus each cluster's
+  kubeconfig path. The default output stays the table. The field
+  set is a consumer contract from the first release that carries
+  it: pin it with tests, both the marshal (unit) and an
+  integration assertion that the JSON parses and agrees with the
+  table's cluster set. One semantics decision for po to settle
+  against the consumer's actual use: the kubeconfig field carries
+  the state copy's path, which can be absent (the `kubeconfig`
+  command re-exports from the live cluster in that case) — the
+  field must not promise an existing file, and the settled
+  behavior gets documented on the flag's help text. Non-goals:
+  no `verify` output flag (no consumer has asked), no changes
+  under `.github/` (the actions' own JSON assembly simplifies in
+  an authorized session once the flag ships — separate change).
+
 ## 10. Strimzi operator starter — design record
 
 Grounded decisions for the increments above. Live-probe dates inline;
