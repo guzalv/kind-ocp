@@ -68,16 +68,13 @@ explicit host, so it does not test hostless admission.
 
 ## Configuration
 
-Config file (YAML, passed with `--config` or `KIND_OCP_CONFIG`), env
-(`KIND_OCP_PREFIX`, `KIND_OCP_COUNT`, `KIND_OCP_PROFILE`), and flags
-(`--prefix`, `--count`, `--profile`, `--state-root`) resolve in that
-order: flag over env over file over default. The whole file is decoded
-before any value is overlaid, so a file that fails to decode — a YAML
-syntax error, an unknown field outside the per-layer settings (those
-are decoded when the layer applies), a value of the wrong type such
-as `count: not-a-number` — fails every command, `list` and `delete`
-included. `--config ''` disables file lookup entirely — it is what
-makes the commands kind-ocp prints paste-safe.
+The whole config file is decoded before any value is overlaid, so a
+file that fails to decode — a YAML syntax error, an unknown field
+outside the per-layer settings (those are decoded when the layer
+applies), a value of the wrong type such as `count: not-a-number` —
+fails every command, `list` and `delete` included. `--config ''`
+disables file lookup entirely — it is what makes the commands
+kind-ocp prints paste-safe.
 
 ```yaml
 prefix: kind-ocp            # clusters are <prefix>-<i>; contexts kind-<name>
@@ -111,10 +108,9 @@ registered layers (in every defined profile, selected or not), and
 cluster overrides that reference generated names only. Per-layer
 settings are decoded when the layer applies, so a bad layer setting
 can fail after the cluster is provisioned. `delete`, `list`, `verify`,
-and `kubeconfig` skip create's up-front validation, but still decode
-the config file and parse flag syntax; `verify` also decodes the
-settings of the layers it checks, so a bad layer setting can fail
-verify too.
+and `kubeconfig` skip create's up-front validation; `verify` also
+decodes the settings of the layers it checks, so a bad layer setting
+can fail verify too.
 
 The pinned external inputs behind these defaults, and each one's
 bump procedure, are inventoried by `make check-pins` — see
@@ -160,19 +156,14 @@ bump procedure, are inventoried by `make check-pins` — see
   functionality (examples and verification only).
 - verify proves the service-ca layer's initial signing path, not CA
   rotation.
-- The substrate mints no cluster-monitoring client certificates, so
-  the StackRox charts' authenticated ServiceMonitor TLS scrape never
-  runs (the monitors are created but never scraped), and no test
-  drives a scan from Central — the scans that run are
-  operator-driven ([the example's own
-  scope](../examples/stackrox#what-this-run-proves--and-what-it-does-not)).
+- The substrate mints no cluster-monitoring client certificates; the
+  StackRox example's [own
+  scope](../examples/stackrox#what-this-run-proves--and-what-it-does-not)
+  covers what that rules out of its scrape and scan proofs.
 - No cluster upgrades or Kubernetes version management beyond what
   kind provides.
-- Docker is the only supported runtime.
 - kind is consumed as a pinned Go library (`sigs.k8s.io/kind`, see
   go.mod), not through the kind CLI.
-- Linux host tunings (inotify instance limits) are best-effort with a
-  warning; on macOS they are notes.
 - `kubectl get scc` does not work — see
   [troubleshooting](troubleshooting.md#kubectl-get-scc-does-not-work).
 

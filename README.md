@@ -61,13 +61,15 @@ Platforms: linux/amd64 and macOS with Docker Desktop. On arm64 hosts
 the full profile's service-ca image is amd64-only and runs only
 where the daemon emulates amd64.
 
-The commands below assume a shell with no `KIND_OCP_*` variables set
-and the default `kind-ocp` prefix unused in Docker and in the state
-root. With no arguments, `create` builds one cluster — `kind-ocp-1` —
-with the full profile. `delete` removes every cluster named
-`<prefix>-<i>` — including clusters kind-ocp did not create — and the
-prefix's state directory even when no matching container remains.
-Where the daemon or the state root is shared with other kind users,
+The commands below assume the latest release, as the first block
+installs — the CI block above pins an older release whose defaults
+can differ. They also assume a shell with no `KIND_OCP_*` variables
+set and the default `kind-ocp` prefix unused in Docker and in the
+state root. With no arguments, `create` builds one cluster —
+`kind-ocp-1` — with the full profile. `delete` removes every cluster
+named `<prefix>-<i>` — including clusters kind-ocp did not create —
+and the prefix's state directory even when no matching container
+remains. Where the daemon or the state root is shared with other kind users,
 pass an unused `--prefix` to every kind-ocp command below and use
 the cluster name it prints (`<prefix>-1`) in the `kind-ocp
 kubeconfig` line.

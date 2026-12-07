@@ -4,10 +4,17 @@
 
 `delete` removes every cluster named `<prefix>-<i>` — including
 clusters kind-ocp did not create — and the prefix's state directory,
-even when no matching container remains. Where a path below says to
-run it, first confirm every matching cluster on the daemon and the
-prefix's state directory are yours to remove; if one is not, leave
-it in place and create under a different `--prefix`.
+even when no matching container remains. It resolves its own prefix
+and state root, so a cleanup must carry the failed run's scope —
+after a create under `--prefix team --state-root /path`, a bare
+`kind-ocp delete` would target `kind-ocp` and the default state root.
+Run the `kind-ocp delete` command the failed create printed, or pass
+that run's effective `--prefix` and `--state-root` with
+`--config ''`, against the same Docker daemon. Retry a failed delete
+with the same scoped command. Where a path below says to run it,
+first confirm every matching cluster on the daemon and the prefix's
+state directory are yours to remove; if one is not, leave it in
+place and create under a different `--prefix`.
 
 1. **`create` failed during layer apply** — the cluster's layers were
    partially applied and its record is `pending` but *bound* to the
@@ -15,8 +22,7 @@ it in place and create under a different `--prefix`.
    the same `create` command: a matching bound record is reused, the
    layers apply again in order, and the record completes. `create`
    never deletes a failed cluster — it stays in place for the retry.
-   To start over instead, run the `kind-ocp delete` command the
-   failed run printed.
+   To start over instead, run the printed delete command.
 2. **`create` failed before the record was bound, or the record is
    unbound or was replaced** — a failed provisioning can leave a
    cluster with no record at all; a node-ready failure on a fresh
@@ -28,11 +34,11 @@ it in place and create under a different `--prefix`.
    image/profile mismatch) — kind-ocp never removes or upgrades
    applied layers, so it refuses to adopt a cluster it cannot prove
    is the one it recorded. If the blocking cluster is this prefix's
-   own leftover, run `kind-ocp delete`, then `create` again. If it is
+   own leftover, run the scoped delete, then `create` again. If it is
    someone else's same-named cluster, leave it and create under a
    different `--prefix`.
-3. **`delete` stopped on the first error** — re-run `kind-ocp delete`.
-   It is idempotent: already-deleted clusters and absent state are not
+3. **`delete` stopped on the first error** — re-run it. It is
+   idempotent: already-deleted clusters and absent state are not
    errors, so a re-run continues where the stopped one left off.
 4. **An unsafe state root blocks cleanup** — delete refuses to run at
    all when the per-prefix state directory exists but does not verify
@@ -40,8 +46,7 @@ it in place and create under a different `--prefix`.
    marker). The refusal names the exact problem and path; resolve what
    it names (fix ownership or modes, move an unrelated directory
    aside, point `--state-root` at the intended root), then re-run
-   `delete`. Nothing is removed until the directory and its marker
-   verify.
+   the scoped delete.
 
 ## A group-writable state root blocks create
 
