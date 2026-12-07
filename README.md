@@ -100,4 +100,4 @@ Examples: [Strimzi](examples/strimzi) (Kafka operators with
 cross-cluster replication) and [StackRox](examples/stackrox) (Central
 on one cluster, Sensors on the others).
 
-License: Apache-2.0.
+License: [Apache-2.0](LICENSE).

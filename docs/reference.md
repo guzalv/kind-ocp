@@ -36,7 +36,7 @@ explicit host, so it does not test hostless admission.
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
 | 7 | `service-ca` | upstream service-ca-operator, installed without the CVO | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
 | 8 | `route-shim` | a Go controller giving Routes in its watched namespaces a NodePort exposure path (one NodePort Service per Route, owned by the Route) | a throwaway Route is fetched back through its NodePort, then cleaned up |
-| 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener closed to workloads |
+| 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener refused from one probe pod in an unrelated namespace |
 
 - **scc-admission** is an *emulation*, not an implementation, of
   OpenShift SCC admission. It reads only pod-level
@@ -58,9 +58,11 @@ explicit host, so it does not test hostless admission.
   components: the upstream manifests grant the operator cluster-admin
   and enforce no admin-only namespace boundary, and the operand
   mounts the cluster's signing key.
-- **monitoring** closes the Prometheus instance's web listener to
-  workloads with a default-deny NetworkPolicy on the governing
-  Service's pod set.
+- **monitoring**'s NetworkPolicy provides default-deny ingress for
+  the governing Service's pod set. Verify checks that policy and
+  probes from one unrelated workload; another policy can allow
+  ingress for other sources without changing either result, so
+  restrict who can write NetworkPolicies in `openshift-monitoring`.
 - **route-shim** boundaries are under
   [Scope and limitations](#scope-and-limitations).
 
@@ -163,9 +165,8 @@ bump procedure, are inventoried by `make check-pins` — see
   path reachable from outside the cluster.
 - No StackRox or Compliance Operator deployment as product
   functionality (examples and verification only).
-- The service-ca layer's CA rotation is untested — the automated
-  13-month rotation and the intermediate-CA bridge; verify proves
-  the initial signing path only.
+- verify proves the service-ca layer's initial signing path, not CA
+  rotation.
 - The substrate mints no cluster-monitoring client certificates, so
   the StackRox charts' authenticated ServiceMonitor TLS scrape never
   runs (the monitors are created but never scraped), and no test

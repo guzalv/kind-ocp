@@ -19,8 +19,6 @@ the actions' metadata:
 asset in your own step instead of using the actions, see
 [Install](../README.md#install) in the README.
 
-One job's steps (a `jobs:` excerpt):
-
 ```yaml
 jobs:
   e2e:
@@ -35,7 +33,6 @@ jobs:
         with:
           count: '2'
           profile: full
-          prefix: rox-e2e
           kind_ocp_version: v0.3.0
       - name: Consume the clusters
         env:
@@ -78,6 +75,11 @@ jobs:
   only when the caller sets the input empty. `profile` defaults
   empty, so a config file governs it unless the caller supplies a
   non-empty profile.
+- An explicit `prefix` overrides the action's per-invocation
+  reservation. The default prefix is drawn and reserved uniquely per
+  create, so two copies of this create/delete pair in one job stay
+  separate; two copies sharing an explicit prefix do not — one
+  copy's delete removes the other's clusters.
 - Create, the consumers, and delete must run in one job: hosted
   jobs do not share the runner's Docker daemon or local kubeconfig
   files.

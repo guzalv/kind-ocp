@@ -3,10 +3,11 @@
 ## Recovery paths
 
 `delete` removes every cluster named `<prefix>-<i>` — including
-clusters kind-ocp did not create — and the prefix's state directory.
-Where a path below says to run it, first confirm every matching
-cluster on the daemon is yours to remove; if one is not, leave it in
-place and create under a different `--prefix`.
+clusters kind-ocp did not create — and the prefix's state directory,
+even when no matching container remains. Where a path below says to
+run it, first confirm every matching cluster on the daemon and the
+prefix's state directory are yours to remove; if one is not, leave
+it in place and create under a different `--prefix`.
 
 1. **`create` failed during layer apply** — the cluster's layers were
    partially applied and its record is `pending` but *bound* to the
@@ -58,8 +59,7 @@ failure only when the smaller count excludes every missing cluster
 The state tree holds cluster-admin kubeconfigs, so kind-ocp refuses a
 group- or world-writable ancestor of its state root unless it carries
 the sticky bit (which is what makes `/tmp` acceptable in the chain).
-Systems with umask 002 (the Debian `usergroups` default) leave
-`~/.local` 0775, and other tooling can do the same. When create fails
+Other tools can leave `~/.local` group-writable. When create fails
 with "is group-writable", either tighten the directory the error names
 (`chmod g-w ~/.local`) or point the state root at a private location
 (`--state-root`, or `XDG_STATE_HOME`).
