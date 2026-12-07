@@ -2,12 +2,11 @@
 
 ## Defaults and pins
 
-`make check-pins` ([tools/check-pins](../tools/check-pins)) is the
-inventory of every pinned external input — the product's, the
-examples', and the CO proof's. It compares each pin against its
-upstream source and prints one report: every entry current, drifted,
-unknown, or excluded with its recorded reason, with the bump
-instructions for each entry. The [pins-stale
+`make check-pins` ([tools/check-pins](../tools/check-pins)) reports
+the tracked product, example, proof, and consumer-action pins. It
+compares each pin against its upstream source and prints one report:
+every entry current, drifted, unknown, or excluded with its recorded
+reason, with the bump instructions for each entry. The [pins-stale
 workflow](../.github/workflows/pins-stale.yaml) runs it weekly; the
 report lives in the job's run log.
 
@@ -21,8 +20,7 @@ The defaults live in [config/defaults.go](../config/defaults.go)
 [create](../.github/actions/create/action.yml) and
 [delete](../.github/actions/delete/action.yml) metadata. A released
 binary carries its tag's defaults, which can lag this checkout's.
-The example recipes and the CO proof carry their own pinned inputs,
-documented where they live:
+The example recipes' pins are documented where they live:
 [Strimzi](../examples/strimzi#pins-and-determinism) and
 [StackRox](../examples/stackrox#pins-and-determinism).
 
@@ -83,9 +81,7 @@ Cutting a release:
 1. Land everything the release carries; the default branch's CI is
    green.
 2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. Watch the `release-binaries` run for the tag (Actions tab). A
-   failure there leaves no release behind unless it happened after
-   the create (see below).
+3. Watch the `release-binaries` run for the tag (Actions tab).
 4. Validate the draft before publishing: download the five assets;
    verify the manifest (`sha256sum -c SHA256SUMS` on linux, `shasum
    -a 256 -c SHA256SUMS` on macOS); only then `chmod +x` the four

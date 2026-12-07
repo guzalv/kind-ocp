@@ -50,8 +50,7 @@ export again or call `$HOME/.local/bin/kind-ocp` by full path. With
 
 `create` needs:
 
-- a running Docker daemon and the `docker` CLI on PATH — kind-ocp
-  drives Docker through the CLI;
+- a running Docker daemon and the `docker` CLI on PATH;
 - the buildx CLI plugin, for the layers that build images
   (scc-admission, route-shim, monitoring);
 - `kubectl`, for the inspection commands below;
@@ -72,15 +71,16 @@ every kind-ocp command below and use the cluster name it prints
 (`<prefix>-1`) in the `kind-ocp kubeconfig` line.
 
 ```sh
-kind-ocp create                    # 1 cluster: kind-ocp-1, profile full
+kind-ocp create && # 1 cluster: kind-ocp-1, profile full
 kubeconfig="$(kind-ocp kubeconfig kind-ocp-1)" &&
 kubectl --kubeconfig "$kubeconfig" get nodes &&
 kubectl --kubeconfig "$kubeconfig" get clusterversion   # the config.openshift.io API is served
 ```
 
-The `&&` chain gates the inspection commands: an empty
-`--kubeconfig` value would make kubectl fall back to the ambient
-kubeconfig.
+The `&&` chain gates every step. A failed `create` can leave a live
+cluster with a working kubeconfig, so a successful inspection would
+not mean a working cluster. An empty `--kubeconfig` value would make
+kubectl fall back to the ambient kubeconfig.
 
 ```sh
 kind-ocp verify

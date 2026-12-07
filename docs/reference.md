@@ -21,32 +21,34 @@ and `scc-admission` (its operand pods rely on the UID injection);
 `monitoring` installs through `olm`. route-shim reconciles Routes
 only in the namespaces `layers.route-shim.watchedNamespaces` lists —
 `default` alone unless overridden. A hostless Route there is admitted
-only with the IngressController domain `platform-objects` applies —
-without that layer it gets a defined refusal (`Admitted=False`
-naming the missing source). route-shim's own verify probe sets an
-explicit host, so it does not test hostless admission.
+only when `IngressController/default` in `openshift-ingress-operator`
+carries a `spec.domain`. `platform-objects` supplies that object, but
+the shim reads the object, not the profile. Without the domain it
+refuses the Route (`Admitted=False` naming the missing source).
+route-shim's own verify probe sets an explicit host, so it does not
+test hostless admission.
 
 | # | Layer | What it applies | What verify checks |
 |---|---|---|---|
 | 1 | `config-openshift` | the 13 `config.openshift.io` CRDs as placeholders (superseded by the real schemas in `openshift-api-crds`) and the APIServer, Infrastructure, and ClusterVersion singletons | `Infrastructure/cluster` readable with `status.platformStatus` |
 | 2 | `node-labels` | `node-role.kubernetes.io/master=""` on control-plane nodes (the value OLM's CSV nodeSelectors match) | every control-plane node carries the label |
 | 3 | `olm` | upstream OLM: the default release's manifests, verified against reviewed SHA-256 digests (a version override has no reviewed digest); the catalog-operator's registry image pinned, the release's community CatalogSource dropped | both deployments Available; `operators.coreos.com/v1alpha1` served |
-| 4 | `openshift-api-crds` | the real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached per state root | every CRD Established and carrying the real schema's shape — properties defined, no unknown fields preserved — not the placeholder's; the served schema is the check, not the pinned bytes |
+| 4 | `openshift-api-crds` | the real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached under the prefix's state directory | every CRD Established and carrying the real schema's shape — properties defined, no unknown fields preserved — not the placeholder's; the served schema is the check, not the pinned bytes |
 | 5 | `platform-objects` | platform singletons and the standard SCC set, regenerated from pinned upstream commits | the SCC set, the control-plane ConfigMaps, populated singleton status |
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
 | 7 | `service-ca` | upstream service-ca-operator, installed without the CVO | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
 | 8 | `route-shim` | a Go controller giving Routes in its watched namespaces a NodePort exposure path (one NodePort Service per Route, owned by the Route) | a throwaway Route is fetched back through its NodePort, then cleaned up |
 | 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one kind-scale Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener closed to workloads |
 
-Notes on individual layers:
-
 - **scc-admission** is an *emulation*, not an implementation, of
   OpenShift SCC admission. It defaults `runAsUser`, `runAsGroup`, and
-  `fsGroup` on pod creates in its watched namespaces, each only where
-  the pod left it unset; an explicit `runAsUser` always wins. It never
-  denies a pod, and it does not evaluate `runAsNonRoot` (the pod-side
-  gate that pairs with it in real OpenShift). Its default watched
-  namespaces are `scc-probe` and `openshift-service-ca` (the
+  `fsGroup` on pod creates in its watched namespaces. A pod that
+  already sets `runAsUser` is left untouched — `runAsGroup` and
+  `fsGroup` are not filled in either. Otherwise it sets `runAsUser`
+  and fills `runAsGroup` and `fsGroup` where the pod left them unset.
+  It never denies a pod, and it does not evaluate `runAsNonRoot` (the
+  pod-side gate that pairs with it in real OpenShift). Its default
+  watched namespaces are `scc-probe` and `openshift-service-ca` (the
   service-ca layer's operand, whose pods need a UID injected to run);
   an override replaces the whole list. The webhook's `failurePolicy`
   is `Ignore`: a failed webhook call does not block pod creation —
@@ -56,14 +58,11 @@ Notes on individual layers:
   contract). Reserve both of its namespaces — `openshift-service-ca`
   and `openshift-service-ca-operator` — for admins and managed
   components: the upstream manifests grant the operator cluster-admin
-  and enforce no admin-only namespace boundary (the deliberate
-  upstream grant is what CVE-2026-92828 tracks), and the operand
+  and enforce no admin-only namespace boundary, and the operand
   mounts the cluster's signing key.
 - **monitoring** closes the Prometheus instance's web listener to
   workloads with a default-deny NetworkPolicy on the governing
-  Service's pod set. The pinned operand's CVE-2026-42154 has no fixed
-  release inside the pinned operator's matrix; the boundary is the
-  compensating control, and verify proves it live.
+  Service's pod set.
 - **route-shim** boundaries are under
   [Scope and limitations](#scope-and-limitations).
 
@@ -154,17 +153,17 @@ bump procedure, are inventoried by `make check-pins` — see
   `rhcos4-*` node scans cannot work on kind nodes.
 - **Route exposure runs through route-shim, not a router.** The
   `Route` CRD is the real one, digest-verified. The shim reconciles
-  only the namespaces `layers.route-shim.watchedNamespaces` lists —
-  `default` alone unless overridden; a Route anywhere else gets no
-  exposure and no status. Within the scope a Route carries real
-  reachability,
-  with limits: no router-side TLS termination (`edge` Routes are
-  refused; a `reencrypt` Route is admitted with passthrough
-  semantics, so the client sees the backend's own certificate); the
-  shim does not configure DNS, so the published host is a name only
-  and the reachable address is the NodePort; and nothing stands
-  between Route creation and exposure the way the router's admission
-  and cluster network policy do on a real cluster.
+  Routes only in the namespaces `layers.route-shim.watchedNamespaces`
+  lists — `default` alone unless overridden. It does not reconcile
+  Routes outside that list. A Route admitted in scope gets a NodePort
+  Service, and that Service is its whole exposure path. There is no
+  router-side TLS termination: `edge` Routes are refused, and a
+  `reencrypt` Route is admitted with passthrough semantics, so the
+  client sees the backend's own certificate. The shim does not
+  configure DNS, so the published host is a name only and the
+  reachable address is the NodePort. Nothing stands between Route
+  creation and exposure the way the router's admission and cluster
+  network policy do on a real cluster.
 - No StackRox or Compliance Operator deployment as product
   functionality (examples and verification only).
 - The service-ca layer's CA rotation is untested — the automated
@@ -175,7 +174,7 @@ bump procedure, are inventoried by `make check-pins` — see
   runs (the monitors are created but never scraped), and no test
   drives a scan from Central — the scans that run are
   operator-driven ([the example's own
-  scope](../examples/stackrox#what-this-run-proves-and-what-it-does-not)).
+  scope](../examples/stackrox#what-this-run-proves--and-what-it-does-not)).
 - No cluster upgrades or Kubernetes version management beyond what
   kind provides.
 - Docker is the only supported runtime.

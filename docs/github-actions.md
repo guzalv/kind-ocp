@@ -80,7 +80,5 @@ jobs:
 - The runner's CPU, RAM, and disk bound the cluster count; `docker
   stats` and `docker system df` show the actual cost before raising
   it.
-- No buildx setup step: GitHub-hosted ubuntu runners ship the buildx
-  CLI plugin the full profile's image builds need.
 - Do not cache the state root: it holds cluster-admin kubeconfigs,
   which a cache step would persist beyond the job.
