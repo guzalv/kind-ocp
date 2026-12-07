@@ -3,10 +3,19 @@
 ## Recovery paths
 
 `delete` removes every cluster named `<prefix>-<i>` — including
-clusters kind-ocp did not create — and the prefix's state directory.
-Where a path below says to run it, first confirm every matching
-cluster on the daemon is yours to remove; if one is not, leave it in
-place and create under a different `--prefix`.
+clusters kind-ocp did not create — and the prefix's state directory,
+even when no matching container remains. Where a path below says to
+run it, first confirm every matching cluster on the daemon and the
+prefix's state directory are yours to remove; if one is not, leave it
+in place and create under a different `--prefix`.
+
+`delete` resolves its own prefix and state root, so a cleanup must
+carry the failed run's scope. Run the `kind-ocp delete` command the
+failed create printed, if it printed one — a create that fails
+before its configuration loads prints no cleanup command — otherwise
+pass that run's effective `--prefix` and `--state-root` with
+`--config ''`, against the same Docker daemon. Retry a failed delete
+with the same scoped command.
 
 1. **`create` failed during layer apply** — the cluster's layers were
    partially applied and its record is `pending` but *bound* to the
@@ -14,8 +23,7 @@ place and create under a different `--prefix`.
    the same `create` command: a matching bound record is reused, the
    layers apply again in order, and the record completes. `create`
    never deletes a failed cluster — it stays in place for the retry.
-   To start over instead, run the `kind-ocp delete` command the
-   failed run printed.
+   To start over instead, run the printed delete command.
 2. **`create` failed before the record was bound, or the record is
    unbound or was replaced** — a failed provisioning can leave a
    cluster with no record at all; a node-ready failure on a fresh
@@ -27,43 +35,29 @@ place and create under a different `--prefix`.
    image/profile mismatch) — kind-ocp never removes or upgrades
    applied layers, so it refuses to adopt a cluster it cannot prove
    is the one it recorded. If the blocking cluster is this prefix's
-   own leftover, run `kind-ocp delete`, then `create` again. If it is
+   own leftover, run the scoped delete, then `create` again. If it is
    someone else's same-named cluster, leave it and create under a
    different `--prefix`.
-3. **`delete` stopped on the first error** — re-run `kind-ocp delete`.
-   It is idempotent: already-deleted clusters and absent state are not
-   errors, so a re-run continues where the stopped one left off.
+3. **`delete` stopped on the first error** — it is idempotent:
+   already-deleted clusters and absent state are not errors, so a
+   re-run continues where the stopped one left off.
 4. **An unsafe state root blocks cleanup** — delete refuses to run at
    all when the per-prefix state directory exists but does not verify
    as kind-ocp's (wrong owner or permissions, symlinks, no state
    marker). The refusal names the exact problem and path; resolve what
    it names (fix ownership or modes, move an unrelated directory
    aside, point `--state-root` at the intended root), then re-run
-   `delete`. Nothing is removed until the directory and its marker
-   verify.
-
-A cluster that vanished *entirely* — no container, no state record —
-is caught by whole-prefix `verify` (run with no cluster names): its
-count assertion compares the inventory against the expected count
-create persisted, and FAILs naming the missing cluster. Re-run the
-**original** `create` command — same prefix,
-configuration, and `--count`: clusters still present are reused when
-they match and the missing one is built fresh. A create with a
-*smaller* `--count` is a supported downscope, but it clears the
-failure only when the smaller count excludes every missing cluster
-(`<prefix>-1` is excluded by none).
+   the scoped delete.
 
 ## A group-writable state root blocks create
 
 The state tree holds cluster-admin kubeconfigs, so kind-ocp refuses a
 group- or world-writable ancestor of its state root unless it carries
 the sticky bit (which is what makes `/tmp` acceptable in the chain).
-Systems with umask 002 (the Debian `usergroups` default) leave
-`~/.local` 0775, and other tooling can do the same. When create fails
+Other tools can leave `~/.local` group-writable. When create fails
 with "is group-writable", either tighten the directory the error names
 (`chmod g-w ~/.local`) or point the state root at a private location
-(`--state-root`, or `XDG_STATE_HOME`) — the error carries both
-remedies.
+(`--state-root`, or `XDG_STATE_HOME`).
 
 ## macOS pitfalls
 
@@ -80,13 +74,6 @@ remedies.
   `DOCKER_CONFIG` tree without buildx only breaks the lookup when no
   other searched directory carries the plugin. If the command fails,
   check which directory actually holds it.
-- Source builds on macOS must keep cgo enabled (the default): a
-  `CGO_ENABLED=0` darwin build fails closed on the state tree's
-  extended-ACL checks.
-- The service-ca layer's operator image is linux/amd64-only: on
-  Apple-Silicon hosts its pods run under Docker Desktop's built-in
-  qemu emulation — nothing to install, but the rollout waits cover the
-  slower emulation path.
 
 ## `kubectl get scc` does not work
 
