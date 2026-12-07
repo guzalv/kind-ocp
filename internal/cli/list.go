@@ -16,11 +16,13 @@ const listOutputFlagUsage = "output `format`: \"table\" or \"json\"\n\n" +
 	`JSON emits one object per cluster — the table's fields plus "kubeconfig",
 which is the path of the kubeconfig copy in kind-ocp's state directory,
 the same path "kind-ocp kubeconfig NAME" prints when that copy exists.
-It is null when no copy exists (an unmanaged cluster has a copy only
-after the kubeconfig command exported one; that command re-exports from
-the live cluster when the copy is missing). The value does not promise
-an existing file, and list never re-exports it. A copy that exists but
-does not verify as private and caller-owned fails the whole command.`
+It is null when no copy exists. An unmanaged cluster can hold a copy.
+For example: one the kubeconfig command exported (that export creates
+no record), or one left behind when a managed cluster's record was
+lost. That command re-exports from the live cluster when the copy is
+missing. The value does not promise an existing file, and list never
+re-exports it. A copy that exists but does not verify as private and
+caller-owned fails the whole command.`
 
 func newListCmd(vals *flagValues, build clientBuilder) *cobra.Command {
 	jsonOut := false

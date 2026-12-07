@@ -89,6 +89,15 @@ func TestListJSONGolden(t *testing.T) {
 	kubeconfig := func(name string) string {
 		return filepath.Join(resolved, "t", "clusters", name, "kubeconfig")
 	}
+	// jsonStr marshals the way the output encoder does (HTML escaping
+	// included), so a TMPDIR carrying & or < cannot break the golden.
+	jsonStr := func(s string) string {
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
 	want := fmt.Sprintf(`[
   {
     "name": "t-1",
@@ -97,7 +106,7 @@ func TestListJSONGolden(t *testing.T) {
     "record": "complete",
     "profile": "minimal",
     "layers": [],
-    "kubeconfig": %q
+    "kubeconfig": %s
   },
   {
     "name": "t-2",
@@ -109,7 +118,7 @@ func TestListJSONGolden(t *testing.T) {
       "scc-admission",
       "olm"
     ],
-    "kubeconfig": %q
+    "kubeconfig": %s
   },
   {
     "name": "t-3",
@@ -147,10 +156,10 @@ func TestListJSONGolden(t *testing.T) {
     "record": "unmanaged",
     "profile": "",
     "layers": [],
-    "kubeconfig": %q
+    "kubeconfig": %s
   }
 ]
-`, kubeconfig("t-1"), kubeconfig("t-2"), kubeconfig("t-6"))
+`, jsonStr(kubeconfig("t-1")), jsonStr(kubeconfig("t-2")), jsonStr(kubeconfig("t-6")))
 	if out != want {
 		t.Errorf("list -o json output =\n%s\nwant\n%s", out, want)
 	}
@@ -278,8 +287,10 @@ func TestListOutputFlagHelpDocumentsKubeconfigSemantics(t *testing.T) {
 		`which is the path of the kubeconfig copy in kind-ocp's state directory`,
 		`the same path "kind-ocp kubeconfig NAME" prints when that copy exists`,
 		"It is null when no copy exists",
-		"an unmanaged cluster has a copy only after the kubeconfig command exported one",
-		"that command re-exports from the live cluster when the copy is missing",
+		"An unmanaged cluster can hold a copy",
+		"For example: one the kubeconfig command exported (that export creates no record)",
+		"one left behind when a managed cluster's record was lost",
+		"That command re-exports from the live cluster when the copy is missing",
 		"The value does not promise an existing file, and list never re-exports it",
 		"A copy that exists but does not verify as private and caller-owned fails the whole command",
 	} {

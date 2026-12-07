@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -73,14 +72,9 @@ func randomPrefix(t *testing.T) string {
 // command-line surface (list's consumer contract, end to end).
 func cliBinary(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
-	}
-	root := filepath.Join(filepath.Dir(file), "..", "..")
 	bin := filepath.Join(t.TempDir(), "kind-ocp")
-	build := exec.Command("go", "build", "-o", bin, "./cmd/kind-ocp")
-	build.Dir = root
+	// go test runs the test binary from this package's directory.
+	build := exec.Command("go", "build", "-o", bin, "../../cmd/kind-ocp")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("building the CLI: %v (%s)", err, out)
 	}
@@ -251,6 +245,10 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Fatalf("list -o json = %v, want exactly %s", jsonClusters, cluster)
 	}
 	got := jsonClusters[0]
+	// This plus the per-field checks below pins the exact field set.
+	if len(got) != 7 {
+		t.Errorf("list -o json fields = %v, want exactly seven", got)
+	}
 	if got["context"] != "kind-"+cluster || got["state"] != "running" ||
 		got["record"] != "complete" || got["profile"] != "minimal" {
 		t.Errorf("list -o json record = %v, want the running complete minimal %s", got, cluster)

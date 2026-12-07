@@ -2057,8 +2057,9 @@ Decisions beyond the sources:
   across the cluster classes (complete, pending, unmanaged, missing,
   absent kubeconfig, unmanaged-with-exported-kubeconfig) and by
   integration assertions that the JSON parses,
-  agrees with the table's cluster set, and carries the `kubeconfig`
-  command's path; the default table is byte-identical (the action's
+  agrees with the table's cluster set, emits exactly the seven
+  fields, and carries the `kubeconfig` command's path; the default
+  table is byte-identical (the action's
   first-column parse is the consumer it must not disturb). The settled
   kubeconfig semantics are documented on the flag's help text, pinned by
   test.
