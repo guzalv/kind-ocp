@@ -9006,3 +9006,40 @@ the frozen kubelet, the webhook's own pod evicted with it — kept
 in `CreateContainerConfigError` on an image that declares no user;
 recreating the pod once the webhook was back healed it. Admission is
 create-time only; the layer's own checks were never involved.)
+
+**The third review round (increment 2's gate).** One P1: the
+ReplicaSet hop resolved the pod's owner reference by name only —
+after a same-name recreation of the ReplicaSet, a leftover pod
+referencing the deleted original satisfied the controller half's
+runtime gate even though the current Deployment owned no pods (the
+reviewer's reproduction: Verify returned nil and created a probe
+pool). The hop now treats a UID mismatch like NotFound, the same
+identity discipline the DaemonSet and Deployment hops already held:
+the owner reference's UID, never its name, is the identity at every
+hop. Regression-extended per the review's spec: a pinned, running pod
+referencing the current ReplicaSet's name under an old UID is refused
+by name with the probe withheld and zero pool creations — red on the
+parent commit (`Verify = <nil>`), green on the fix — beside the kept
+foreign-pod, missing-status, not-running, foreign-image-ID, and
+stale-spec directions; the ownership assertion now names the workload
+each case refuses. The P2 landed with it: the closure table over the
+two workloads is one pass over the namespace's pods now, dispatched
+by the controlling owner kind (DaemonSet-owned pods checked directly,
+ReplicaSet-owned pods through the chain to the Deployment, anything
+else skipped without a read) — the same pods take the same reads as
+the closure form, with the missing-pod refusals and both runtime
+checks unchanged. Hermetic suite green (`-count=1`, 41 packages), vet
+clean plain and integration-tagged, golangci-lint 0 issues, gofmt
+clean. Canonical live proof re-run with the fix: `TestMachineConfigLayer`
+PASS in 226.26 s on a fresh full-profile cluster — the layer's whole
+Verify, the restructured live-pod check included, ran live over the
+operator namespace's real pod set (the operator's ReplicaSet-owned
+pod and the server DaemonSet's pods excluded by ownership), both
+pools managed at the unchanged rendered names
+(`rendered-master-63e608dd…`, `rendered-worker-ed813759…`) by the
+pinned commit `b995189b…`. The replaced-ReplicaSet direction is
+unit-proven only, like the foreign-pod direction before it: on a live
+cluster the apiserver's garbage collector collects a pod whose
+controlling ReplicaSet is gone, so the stale-reference state the fix
+refuses exists only in the GC's collection window. Increment 3
+(Sensor role discovery) remains the open checklist item.

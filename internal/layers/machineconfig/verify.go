@@ -247,10 +247,11 @@ func checkOperandDaemonSets(ctx context.Context, client *kube.Client) string {
 // running on the live pods of both workloads the operator renders it
 // into — the controller Deployment's and the daemon DaemonSet's. The
 // pods are the workloads' own, selected by controlling owner
-// reference (Pod → DaemonSet, and Pod → ReplicaSet → Deployment),
-// never by the k8s-app label: a label is a list filter, and a pod
-// merely carrying it must not satisfy this check. Each owned pod must
-// prove three things about the named sidecar:
+// reference (Pod → DaemonSet, and Pod → ReplicaSet → Deployment, each
+// hop compared by UID so an object recreated under the same name is a
+// different owner), never by the k8s-app label: a label is a list
+// filter, and a pod merely carrying it must not satisfy this check.
+// Each owned pod must prove three things about the named sidecar:
 //
 //   - its spec declares the container at exactly the pinned reference
 //     — a pod created before a repin keeps the previous reference
@@ -288,65 +289,79 @@ func checkLiveSidecarImages(ctx context.Context, client *kube.Client) string {
 	if err != nil {
 		return fmt.Sprintf("reading the %s Deployment: %v", ControllerDeployment, err)
 	}
-	controllerUID, daemonSetUID := deployment.UID, daemonSet.UID
 
+	// One pass over the namespace's pods, dispatched by the pod's
+	// controlling owner kind: the DaemonSet's own pods directly, every
+	// ReplicaSet-owned pod through the chain to the Deployment. Pods
+	// owned by anything else — the server DaemonSet's, an orphan's —
+	// are skipped without a read.
+	controllerOwned, daemonOwned := 0, 0
 	var problems []string
-	for _, workload := range []struct {
-		name  string
-		owned func(pod *corev1.Pod) (bool, error)
-	}{
-		{ControllerDeployment, func(pod *corev1.Pod) (bool, error) {
-			return ownedByControllerDeployment(ctx, client, pod, controllerUID)
-		}},
-		{DaemonDaemonSet, func(pod *corev1.Pod) (bool, error) {
-			return ownedByDaemonSet(pod, daemonSetUID), nil
-		}},
-	} {
-		owned := 0
-		for i := range pods.Items {
-			pod := &pods.Items[i]
-			isOwned, err := workload.owned(pod)
-			if err != nil {
-				return fmt.Sprintf("resolving the %s pod %s's ownership: %v", workload.name, pod.Name, err)
-			}
-			if !isOwned {
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil {
+			continue
+		}
+		switch owner.Kind {
+		case "DaemonSet":
+			if owner.UID != daemonSet.UID {
 				continue
 			}
-			owned++
-			if problem := liveSidecarProblem(pod, workload.name); problem != "" {
+			daemonOwned++
+			if problem := liveSidecarProblem(pod, DaemonDaemonSet); problem != "" {
+				problems = append(problems, problem)
+			}
+		case "ReplicaSet":
+			owned, err := ownedByControllerDeployment(ctx, client, pod, owner, deployment.UID)
+			if err != nil {
+				return fmt.Sprintf("resolving the pod %s's ownership: %v", pod.Name, err)
+			}
+			if !owned {
+				continue
+			}
+			controllerOwned++
+			if problem := liveSidecarProblem(pod, ControllerDeployment); problem != "" {
 				problems = append(problems, problem)
 			}
 		}
-		if owned == 0 {
-			problems = append(problems, fmt.Sprintf("no pods owned by the %s exist in %s — the pinned sidecar cannot be proven running (a pod carrying the workload's labels is not the workload's; ownership is the controlling owner reference)", workload.name, OperatorNamespace))
-		}
+	}
+	if controllerOwned == 0 {
+		problems = append(problems, noOwnedPodsProblem(ControllerDeployment))
+	}
+	if daemonOwned == 0 {
+		problems = append(problems, noOwnedPodsProblem(DaemonDaemonSet))
 	}
 	return strings.Join(problems, "; ")
 }
 
-// ownedByDaemonSet reports whether the pod is the DaemonSet's own:
-// its controlling owner reference names the DaemonSet's UID.
-func ownedByDaemonSet(pod *corev1.Pod, uid types.UID) bool {
-	owner := metav1.GetControllerOf(pod)
-	return owner != nil && owner.Kind == "DaemonSet" && owner.UID == uid
+// noOwnedPodsProblem is the refusal for a workload that owns no pods
+// in the namespace: the pinned sidecar cannot be proven running on
+// pods that do not exist.
+func noOwnedPodsProblem(workload string) string {
+	return fmt.Sprintf("no pods owned by the %s exist in %s — the pinned sidecar cannot be proven running (a pod carrying the workload's labels is not the workload's; ownership is the controlling owner reference)", workload, OperatorNamespace)
 }
 
 // ownedByControllerDeployment resolves the Deployment's ownership
-// chain: the pod's controlling ReplicaSet, then that ReplicaSet's
-// controlling Deployment. A pod whose ReplicaSet is gone — a rollout
-// deleting it, the apiserver about to collect the pod — is not the
-// Deployment's; any other read failure is the caller's to report.
-func ownedByControllerDeployment(ctx context.Context, client *kube.Client, pod *corev1.Pod, uid types.UID) (bool, error) {
-	owner := metav1.GetControllerOf(pod)
-	if owner == nil || owner.Kind != "ReplicaSet" {
-		return false, nil
-	}
+// chain from the pod's controlling ReplicaSet (owner, already known to
+// be one) to the Deployment: the ReplicaSet named by the reference,
+// then that ReplicaSet's controlling Deployment. The UID comparison at
+// each hop is the identity check — a ReplicaSet recreated under the
+// same name is a different object, and a pod referencing the deleted
+// original must not count as owned by the replacement. A pod whose
+// ReplicaSet is gone — a rollout deleting it, the apiserver about to
+// collect the pod — is not the Deployment's; any other read failure is
+// the caller's to report.
+func ownedByControllerDeployment(ctx context.Context, client *kube.Client, pod *corev1.Pod, owner *metav1.OwnerReference, uid types.UID) (bool, error) {
 	rs, err := client.Clientset.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, owner.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if rs.UID != owner.UID {
+		return false, nil
 	}
 	rsOwner := metav1.GetControllerOf(rs)
 	return rsOwner != nil && rsOwner.Kind == "Deployment" && rsOwner.UID == uid, nil

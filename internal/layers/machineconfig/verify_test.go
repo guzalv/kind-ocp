@@ -875,22 +875,29 @@ func TestVerifyFailsWhenALiveSidecarRunsAnotherImage(t *testing.T) {
 // check, and with no owned pod the sidecar cannot be proven running.
 // The controller half drives the chain one link deeper: a pod owned
 // by a ReplicaSet that is not the Deployment's own is equally
-// foreign.
+// foreign, and so is a pod referencing a ReplicaSet a same-name
+// replacement replaced — the owner reference's UID, never its name,
+// is the identity at every hop.
 func TestVerifyFailsWhenPodsMatchingTheLabelsAreNotTheWorkloadsOwn(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		podName string
-		k8sApp  string
-		main    string
-		foreign func(pod map[string]any)
+		name     string
+		podName  string
+		k8sApp   string
+		main     string
+		workload string
+		foreign  func(pod map[string]any)
 	}{
-		{"daemon pod without an owner", daemonPodName, DaemonDaemonSet, "machine-config-daemon", func(pod map[string]any) {
+		{"daemon pod without an owner", daemonPodName, DaemonDaemonSet, "machine-config-daemon", DaemonDaemonSet, func(pod map[string]any) {
 			delete(pod["metadata"].(map[string]any), "ownerReferences")
 		}},
-		{"controller pod under a foreign ReplicaSet", controllerPodName, ControllerDeployment, "machine-config-controller", func(pod map[string]any) {
+		{"controller pod under a foreign ReplicaSet", controllerPodName, ControllerDeployment, "machine-config-controller", ControllerDeployment, func(pod map[string]any) {
 			meta := pod["metadata"].(map[string]any)
 			meta["ownerReferences"] = []any{map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet",
 				"name": "someone-elses-replicaset", "uid": "foreign-replicaset-uid", "controller": true}}
+		}},
+		{"controller pod under a replaced ReplicaSet", controllerPodName, ControllerDeployment, "machine-config-controller", ControllerDeployment, func(pod map[string]any) {
+			refs := pod["metadata"].(map[string]any)["ownerReferences"].([]any)
+			refs[0].(map[string]any)["uid"] = "the-previous-replicaset-uid"
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -913,8 +920,8 @@ func TestVerifyFailsWhenPodsMatchingTheLabelsAreNotTheWorkloadsOwn(t *testing.T)
 			tc.foreign(pod)
 			api.seed("/api/v1/namespaces/"+OperatorNamespace+"/pods/"+tc.podName, pod)
 			err := (Layer{}).Verify(context.Background(), api.envFor(t))
-			if err == nil || !strings.Contains(err.Error(), "no pods owned by the") {
-				t.Fatalf("Verify with only foreign label-matching pods = %v, want a refusal naming the unowned workload", err)
+			if err == nil || !strings.Contains(err.Error(), "no pods owned by the "+tc.workload) {
+				t.Fatalf("Verify with only foreign label-matching pods = %v, want a refusal naming the unowned workload %s", err, tc.workload)
 			}
 			if api.poolCreates != 0 {
 				t.Errorf("the probe ran over an unverified setup (%d pool creates, want 0)", api.poolCreates)
