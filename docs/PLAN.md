@@ -2053,7 +2053,14 @@ Decisions beyond the sources:
   what the `kubeconfig` command prints when the copy exists and null
   when it does not; `list` never re-exports and never contacts the
   provisioner for it, and a copy that exists but does not verify fails
-  the whole command closed. The field set is pinned by a unit golden
+  the whole command closed, and so does a copy whose verified path is
+  not valid UTF-8: the JSON encoder would replace such bytes and name
+  a path the state checks never verified, so the refusal keeps every
+  emitted path a verified one (the table and the `kubeconfig`
+  command are unaffected; such a path arises when a trusted alias
+  resolves into a name that is not valid UTF-8 — legal in Linux
+  paths, pinned by a regression that skips on filesystems that
+  refuse such names). The field set is pinned by a unit golden
   across the cluster classes (complete, pending, unmanaged, missing,
   absent kubeconfig, unmanaged-with-exported-kubeconfig) and by
   integration assertions that the JSON parses,

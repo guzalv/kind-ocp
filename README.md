@@ -51,7 +51,9 @@ export creates no record), or one left behind when a managed cluster's
 record was lost. That command re-exports from the live cluster when
 the copy is missing. The value does not promise an existing file, and
 `list` never re-exports it. A copy that exists but does not verify as
-private and caller-owned fails the whole command.
+private and caller-owned fails the whole command, and so does a copy
+whose verified path is not valid UTF-8: JSON cannot carry such a path
+without changing it.
 
 The repo creates clusters; it deploys nothing. What deploys on them is
 the consumer's business. The repo's own recipes prove the substrate on

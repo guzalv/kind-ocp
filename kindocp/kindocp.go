@@ -993,7 +993,12 @@ func (c *Client) Kubeconfig(ctx context.Context, name string) (string, error) {
 // that needs the file re-exported must use Kubeconfig. name must be a
 // generated cluster name for this prefix; anything else is rejected
 // before it can reach a state path. A copy that exists but fails the
-// state boundary's verification is an error, never a path.
+// state boundary's verification is an error, never a path. The path is
+// the on-disk bytes as the walk resolved them: it can carry bytes that
+// are not valid UTF-8 (legal in paths — a trusted alias can resolve
+// into such a name), which JSON cannot carry without replacing them,
+// so a caller that renders the path in JSON refuses such a path
+// instead of emitting one that was never verified (list does).
 func (c *Client) CachedKubeconfig(name string) (path string, found bool, err error) {
 	if !config.IsGeneratedClusterName(c.cfg.Prefix, name) {
 		return "", false, fmt.Errorf("unknown cluster %q (clusters for prefix %q are named %s-<i>)", name, c.cfg.Prefix, c.cfg.Prefix)

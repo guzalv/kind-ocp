@@ -240,14 +240,17 @@ func TestListRejectsInvalidOutputFormat(t *testing.T) {
 
 // A kubeconfig that exists but does not verify as private must fail the
 // JSON output closed — nothing on stdout — while the table, which never
-// reads the kubeconfig, still renders.
+// reads the kubeconfig, still renders. The broken copy is the last
+// sorted row's: every record before it validates first, so the empty
+// stdout proves the command wrote nothing even after records passed,
+// not that it failed before building any.
 func TestListJSONFailsClosedOnUnverifiedKubeconfig(t *testing.T) {
 	prov, stateRoot := newListFixture(t)
 	resolved, err := filepath.EvalSymlinks(stateRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kc := filepath.Join(resolved, "t", "clusters", "t-1", "kubeconfig")
+	kc := filepath.Join(resolved, "t", "clusters", "t-6", "kubeconfig")
 	if err := os.Chmod(kc, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -256,8 +259,10 @@ func TestListJSONFailsClosedOnUnverifiedKubeconfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the table must not read the kubeconfig: %v", err)
 	}
-	if !strings.Contains(out, "t-1") {
-		t.Errorf("table = %q, want the t-1 row", out)
+	for _, row := range []string{"t-1", "t-6"} {
+		if !strings.Contains(out, row) {
+			t.Errorf("table = %q, want the %s row", out, row)
+		}
 	}
 
 	out, errOut, err := runCommand(t, prov, "list", "--prefix", "t",
@@ -270,6 +275,69 @@ func TestListJSONFailsClosedOnUnverifiedKubeconfig(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "group and other access must be off") {
 		t.Errorf("stderr = %q, want the state boundary's remedy", errOut)
+	}
+}
+
+// A valid private cache can sit at a path whose bytes JSON cannot carry
+// unchanged: the configured state root is valid UTF-8 end to end, but a
+// trusted alias resolves it into a directory whose name is not valid
+// UTF-8 — legal in Linux paths. The JSON output must refuse rather
+// than let the encoder replace the bytes and name a path kind-ocp
+// never verified, while the table and the kubeconfig command, which
+// print or read the raw path, are unchanged.
+func TestListJSONRefusesKubeconfigPathJSONCannotCarry(t *testing.T) {
+	base := t.TempDir()
+	// 0xff is not valid UTF-8. Filesystems that refuse such names
+	// (macOS's does, with EILSEQ) cannot host this fixture, and no
+	// walk-verified path can carry the bytes there; the refusal runs
+	// where such names are legal.
+	bad := filepath.Join(base, "d\xff")
+	if err := os.Mkdir(bad, 0o700); err != nil {
+		t.Skipf("this filesystem refuses names that are not valid UTF-8 (%v), so no verified path can carry them here", err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(bad, alias); err != nil {
+		t.Fatal(err)
+	}
+	stateRoot := filepath.Join(alias, "state")
+
+	prov := &cliFakeProvisioner{clusters: map[string]bool{}, api: newFakeAPIServer(t, true)}
+	if _, _, err := runCommand(t, prov, "create", "--prefix", "t", "--count", "1",
+		"--profile", "minimal", "--state-root", stateRoot); err != nil {
+		t.Fatalf("fixture create failed: %v", err)
+	}
+
+	// The kubeconfig command still hands out the copy, bytes and all:
+	// its stdout is not JSON, so the raw path needs no encoding.
+	kcOut, _, err := runCommand(t, prov, "kubeconfig", "t-1",
+		"--prefix", "t", "--state-root", stateRoot)
+	if err != nil {
+		t.Fatalf("kubeconfig t-1 failed: %v", err)
+	}
+	want := filepath.Join(bad, "state", "t", "clusters", "t-1", "kubeconfig")
+	if got := strings.TrimSuffix(kcOut, "\n"); got != want {
+		t.Errorf("kubeconfig t-1 = %q, want the resolved path %q", got, want)
+	}
+
+	// The table never reads the kubeconfig.
+	out, _, err := runCommand(t, prov, "list", "--prefix", "t", "--state-root", stateRoot)
+	if err != nil {
+		t.Fatalf("the table must not read the kubeconfig: %v", err)
+	}
+	if !strings.Contains(out, "t-1") {
+		t.Errorf("table = %q, want the t-1 row", out)
+	}
+
+	out, errOut, err := runCommand(t, prov, "list", "--prefix", "t",
+		"--state-root", stateRoot, "-o", "json")
+	if err == nil {
+		t.Fatalf("list -o json must fail on a kubeconfig path JSON cannot carry unchanged; it succeeded and printed %q", out)
+	}
+	if out != "" {
+		t.Errorf("stdout = %q, want no partial output", out)
+	}
+	if !strings.Contains(errOut, "not valid UTF-8") {
+		t.Errorf("stderr = %q, want the refusal to name the problem", errOut)
 	}
 }
 
@@ -293,6 +361,7 @@ func TestListOutputFlagHelpDocumentsKubeconfigSemantics(t *testing.T) {
 		"That command re-exports from the live cluster when the copy is missing",
 		"The value does not promise an existing file, and list never re-exports it",
 		"A copy that exists but does not verify as private and caller-owned fails the whole command",
+		"a copy whose verified path is not valid UTF-8: JSON cannot carry such a path without changing it",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("list --help output lacks %q:\n%s", want, out)
