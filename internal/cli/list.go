@@ -12,35 +12,18 @@ import (
 
 // listOutputFlagUsage documents the output flag's consumer contract; the
 // kubeconfig sentences are the settled semantics (pinned by test).
-const listOutputFlagUsage = `output format: "table" or "json"
-
-JSON emits one object per cluster — the table's fields plus "kubeconfig",
+const listOutputFlagUsage = "output `format`: \"table\" or \"json\"\n\n" +
+	`JSON emits one object per cluster — the table's fields plus "kubeconfig",
 which is the path of the kubeconfig copy in kind-ocp's state directory,
 the same path "kind-ocp kubeconfig NAME" prints when that copy exists.
-It is null when no copy exists (an unmanaged cluster has none; the
-kubeconfig command re-exports from the live cluster in that case). The
-value does not promise an existing file, and list never re-exports it.`
-
-// outputFormat is the list command's -o flag value. Set rejects anything
-// but the two formats at flag-parse time, so an invalid value fails the
-// command before any work runs.
-type outputFormat string
-
-func (f *outputFormat) String() string { return string(*f) }
-
-func (f *outputFormat) Set(v string) error {
-	switch v {
-	case "table", "json":
-		*f = outputFormat(v)
-		return nil
-	}
-	return fmt.Errorf("must be %q or %q", "table", "json")
-}
-
-func (f *outputFormat) Type() string { return "string" }
+It is null when no copy exists (an unmanaged cluster has a copy only
+after the kubeconfig command exported one; that command re-exports from
+the live cluster when the copy is missing). The value does not promise
+an existing file, and list never re-exports it. A copy that exists but
+does not verify as private and caller-owned fails the whole command.`
 
 func newListCmd(vals *flagValues, build clientBuilder) *cobra.Command {
-	format := outputFormat("table")
+	jsonOut := false
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List prefix-scoped clusters with state and applied layers.",
@@ -59,13 +42,25 @@ func newListCmd(vals *flagValues, build clientBuilder) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if format == "json" {
+			if jsonOut {
 				return renderListJSON(cmd, client, infos)
 			}
 			return renderListTable(cmd, infos)
 		},
 	}
-	cmd.Flags().VarP(&format, "output", "o", listOutputFlagUsage)
+	// FuncP rejects anything but the two formats at flag-parse time, so
+	// an invalid value fails the command before any work runs.
+	cmd.Flags().FuncP("output", "o", listOutputFlagUsage, func(v string) error {
+		switch v {
+		case "table":
+			jsonOut = false
+		case "json":
+			jsonOut = true
+		default:
+			return fmt.Errorf("must be %q or %q", "table", "json")
+		}
+		return nil
+	})
 	return cmd
 }
 
@@ -102,7 +97,8 @@ type listRecord struct {
 // renderListJSON emits the table's records as a JSON array in table row
 // order, with each cluster's cached kubeconfig path or null. The
 // kubeconfig lookup fails closed: a copy that exists but does not verify
-// fails the whole command before anything reaches stdout.
+// fails the whole command before anything reaches stdout, and so does a
+// stdout that cannot be written.
 func renderListJSON(cmd *cobra.Command, client *kindocp.Client, infos []kindocp.ClusterInfo) error {
 	records := make([]listRecord, 0, len(infos))
 	for _, i := range infos {
@@ -128,12 +124,9 @@ func renderListJSON(cmd *cobra.Command, client *kindocp.Client, infos []kindocp.
 			Kubeconfig: kubeconfig,
 		})
 	}
-	b, err := json.MarshalIndent(records, "", "  ")
-	if err != nil {
-		return err
-	}
-	printfOut(cmd, "%s", b)
-	return nil
+	enc := json.NewEncoder(cmd.OutOrStdout())
+	enc.SetIndent("", "  ")
+	return enc.Encode(records)
 }
 
 // recordColumn is the table's RECORD column: the record status for a

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -20,6 +21,8 @@ import (
 //   - t-3: unmanaged live cluster (no record, no state)
 //   - t-4: missing cluster (record without a container, no kubeconfig)
 //   - t-5: running and complete, but the kubeconfig copy is absent
+//   - t-6: unmanaged live cluster whose kubeconfig the kubeconfig
+//     command exported — that export creates no record
 func newListFixture(t *testing.T) (*cliFakeProvisioner, string) {
 	t.Helper()
 	stateRoot := filepath.Join(t.TempDir(), "state")
@@ -31,6 +34,7 @@ func newListFixture(t *testing.T) (*cliFakeProvisioner, string) {
 	// Live clusters kind-ocp holds no record for.
 	prov.clusters["t-3"] = true
 	prov.clusters["t-5"] = true
+	prov.clusters["t-6"] = true
 
 	store := state.Open(filepath.Join(stateRoot, "t"))
 	for _, rec := range []state.Record{
@@ -47,13 +51,21 @@ func newListFixture(t *testing.T) (*cliFakeProvisioner, string) {
 			t.Fatalf("writing record %s: %v", rec.Name, err)
 		}
 	}
-	// t-2's create got far enough to cache its kubeconfig; t-4's and
-	// t-5's copies stay absent.
+	// t-2's create got far enough to cache its kubeconfig, and t-6's was
+	// left by the kubeconfig command's export; t-4's and t-5's copies
+	// stay absent.
 	kc, err := store.KubeconfigPath("t-2")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(kc, []byte("kubeconfig"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kc6, err := store.KubeconfigPath("t-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kc6, []byte("kubeconfig"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return prov, stateRoot
@@ -127,9 +139,18 @@ func TestListJSONGolden(t *testing.T) {
     "profile": "minimal",
     "layers": [],
     "kubeconfig": null
+  },
+  {
+    "name": "t-6",
+    "context": "kind-t-6",
+    "state": "running",
+    "record": "unmanaged",
+    "profile": "",
+    "layers": [],
+    "kubeconfig": %q
   }
 ]
-`, kubeconfig("t-1"), kubeconfig("t-2"))
+`, kubeconfig("t-1"), kubeconfig("t-2"), kubeconfig("t-6"))
 	if out != want {
 		t.Errorf("list -o json output =\n%s\nwant\n%s", out, want)
 	}
@@ -148,6 +169,7 @@ func TestListTableIsTheDefaultOutput(t *testing.T) {
 		"t-3    kind-t-3   running   unmanaged             ",
 		"t-4    kind-t-4   missing   complete    full      olm",
 		"t-5    kind-t-5   running   complete    minimal   ",
+		"t-6    kind-t-6   running   unmanaged             ",
 	}, "\n") + "\n"
 
 	for _, args := range [][]string{
@@ -256,12 +278,19 @@ func TestListOutputFlagHelpDocumentsKubeconfigSemantics(t *testing.T) {
 		`which is the path of the kubeconfig copy in kind-ocp's state directory`,
 		`the same path "kind-ocp kubeconfig NAME" prints when that copy exists`,
 		"It is null when no copy exists",
-		"the kubeconfig command re-exports from the live cluster in that case",
+		"an unmanaged cluster has a copy only after the kubeconfig command exported one",
+		"that command re-exports from the live cluster when the copy is missing",
 		"The value does not promise an existing file, and list never re-exports it",
+		"A copy that exists but does not verify as private and caller-owned fails the whole command",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("list --help output lacks %q:\n%s", want, out)
 		}
+	}
+	// The flag renders with a format metavariable, not pflag's raw
+	// "func" type name.
+	if !strings.Contains(out, "--output format") {
+		t.Errorf("list --help must render the flag as \"--output format\":\n%s", out)
 	}
 }
 
@@ -307,5 +336,26 @@ func TestListNeverExportsKubeconfig(t *testing.T) {
 	}
 	if prov.exports != 0 {
 		t.Errorf("list invoked ExportKubeconfig %d times; the kubeconfig field is read from state only", prov.exports)
+	}
+}
+
+// failWriter is a stdout that cannot be written.
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errString("stdout cannot be written") }
+
+// An output that cannot be written is a failed command, not a silent
+// success: the JSON encoder's write error must fail the run the way the
+// table's flush already does.
+func TestListOutputFailsWhenStdoutCannotBeWritten(t *testing.T) {
+	prov, stateRoot := newListFixture(t)
+	for _, format := range []string{"json", "table"} {
+		root := newRootCmd(fakeClientBuilder(prov))
+		root.SetOut(failWriter{})
+		root.SetErr(&bytes.Buffer{})
+		root.SetArgs([]string{"list", "--prefix", "t", "--state-root", stateRoot, "-o", format})
+		if err := root.Execute(); err == nil {
+			t.Errorf("list -o %s must fail when stdout cannot be written", format)
+		}
 	}
 }

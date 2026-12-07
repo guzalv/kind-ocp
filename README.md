@@ -45,10 +45,12 @@ kind-ocp delete                    # removes the clusters and all state
 
 `list -o json` emits one object per cluster — the table's fields plus
 `kubeconfig`, the path of the kubeconfig copy in kind-ocp's state
-directory, or null when no copy exists (an unmanaged cluster has none;
-`kind-ocp kubeconfig NAME` re-exports from the live cluster in that
-case). The value does not promise an existing file, and `list` never
-re-exports it.
+directory, or null when no copy exists (an unmanaged cluster has a copy
+only after `kind-ocp kubeconfig NAME` exported one; that command
+re-exports from the live cluster when the copy is missing). The value
+does not promise an existing file, and `list` never re-exports it. A
+copy that exists but does not verify as private and caller-owned fails
+the whole command.
 
 The repo creates clusters; it deploys nothing. What deploys on them is
 the consumer's business. The repo's own recipes prove the substrate on

@@ -125,6 +125,19 @@ users:
 `, a.server.URL)
 }
 
+// fakeClientBuilder builds clients on the in-memory provisioner, for
+// tests that drive the real command tree themselves.
+func fakeClientBuilder(prov *cliFakeProvisioner) clientBuilder {
+	return func(cfg *config.Config, log *slog.Logger) (*kindocp.Client, error) {
+		return kindocp.New(kindocp.Options{
+			Config:      cfg,
+			Registry:    layers.NewRegistry(),
+			Provisioner: prov,
+			Log:         log,
+		})
+	}
+}
+
 // runCommand executes the root command against a fake provisioner and
 // returns the captured stdout, stderr, and execution error.
 func runCommand(t *testing.T, prov *cliFakeProvisioner, args ...string) (string, string, error) {
@@ -142,15 +155,7 @@ func runCommandEnv(t *testing.T, prov *cliFakeProvisioner, env map[string]string
 	}
 
 	var out, errOut bytes.Buffer
-	build := func(cfg *config.Config, log *slog.Logger) (*kindocp.Client, error) {
-		return kindocp.New(kindocp.Options{
-			Config:      cfg,
-			Registry:    layers.NewRegistry(),
-			Provisioner: prov,
-			Log:         log,
-		})
-	}
-	root := newRootCmd(build)
+	root := newRootCmd(fakeClientBuilder(prov))
 	root.SetOut(&out)
 	root.SetErr(&errOut)
 	root.SetArgs(args)

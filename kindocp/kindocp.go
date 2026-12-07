@@ -987,7 +987,8 @@ func (c *Client) Kubeconfig(ctx context.Context, name string) (string, error) {
 // CachedKubeconfig returns the walk-verified path of the cluster's cached
 // kubeconfig in state — the same path Kubeconfig returns when the copy
 // exists — without re-exporting it from the live cluster. found is false
-// when no state copy exists (an unmanaged cluster has none); the caller
+// when no state copy exists: an unmanaged cluster has one only after
+// Kubeconfig exported it (that export creates no record). The caller
 // that needs the file re-exported must use Kubeconfig. name must be a
 // generated cluster name for this prefix; anything else is rejected
 // before it can reach a state path. A copy that exists but fails the
