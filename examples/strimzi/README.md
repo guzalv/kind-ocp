@@ -21,7 +21,8 @@ increment checklist are §7.
 ## Prerequisites
 
 - Docker (a running daemon; on macOS with Docker Desktop see the
-  root README's `DOCKER_HOST` note).
+  [macOS pitfalls](../../docs/troubleshooting.md#macos-pitfalls) for
+  the `DOCKER_HOST` and buildx notes).
 - Network access to the image registries the pins name (quay.io).
 - A Go toolchain, to run the example from a checkout:
 
