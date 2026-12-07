@@ -2022,7 +2022,7 @@ Decisions beyond the sources:
     the substrate cannot support gets recorded as a fidelity
     limit.
 
-- [ ] **`list` JSON output.** The `list` command renders a table
+- [x] **`list` JSON output.** The `list` command renders a table
   only, so consumers that need the cluster inventory as data
   assemble it themselves. The first real consumer did exactly
   that (stackrox/stackrox#23841, `.github/actions/
@@ -2047,6 +2047,20 @@ Decisions beyond the sources:
   no `verify` output flag (no consumer has asked), no changes
   under `.github/` (the actions' own JSON assembly simplifies in
   an authorized session once the flag ships — separate change).
+
+  Delivered. `-o json` emits one object per cluster — the table's fields
+  plus `kubeconfig`, the state copy's walk-verified path, identical to
+  what the `kubeconfig` command prints when the copy exists and null
+  when it does not; `list` never re-exports and never contacts the
+  provisioner for it, and a copy that exists but does not verify fails
+  the whole command closed. The field set is pinned by a unit golden
+  across the cluster classes (complete, pending, unmanaged, missing,
+  absent kubeconfig) and by integration assertions that the JSON parses,
+  agrees with the table's cluster set, and carries the `kubeconfig`
+  command's path; the default table is byte-identical (the action's
+  first-column parse is the consumer it must not disturb). The settled
+  kubeconfig semantics are documented on the flag's help text, pinned by
+  test.
 
 ## 10. Strimzi operator starter — design record
 

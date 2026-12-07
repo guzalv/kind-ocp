@@ -27,6 +27,8 @@ type cliFakeProvisioner struct {
 	clusters  map[string]bool
 	createErr string // non-empty: every Create fails with this message
 	api       *fakeAPIServer
+	lists     int // List calls, to pin what a command run touched
+	exports   int // ExportKubeconfig calls
 }
 
 func (f *cliFakeProvisioner) Create(_ context.Context, opts provider.CreateOptions) (bool, error) {
@@ -54,6 +56,7 @@ func (f *cliFakeProvisioner) Delete(_ context.Context, name string, _ string) er
 }
 
 func (f *cliFakeProvisioner) List(_ context.Context) ([]string, error) {
+	f.lists++
 	var out []string
 	for n := range f.clusters {
 		out = append(out, n)
@@ -62,6 +65,7 @@ func (f *cliFakeProvisioner) List(_ context.Context) ([]string, error) {
 }
 
 func (f *cliFakeProvisioner) ExportKubeconfig(_ context.Context, _ string, _ string) error {
+	f.exports++
 	return nil
 }
 

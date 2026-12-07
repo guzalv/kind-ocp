@@ -984,6 +984,29 @@ func (c *Client) Kubeconfig(ctx context.Context, name string) (string, error) {
 	return verified, nil
 }
 
+// CachedKubeconfig returns the walk-verified path of the cluster's cached
+// kubeconfig in state — the same path Kubeconfig returns when the copy
+// exists — without re-exporting it from the live cluster. found is false
+// when no state copy exists (an unmanaged cluster has none); the caller
+// that needs the file re-exported must use Kubeconfig. name must be a
+// generated cluster name for this prefix; anything else is rejected
+// before it can reach a state path. A copy that exists but fails the
+// state boundary's verification is an error, never a path.
+func (c *Client) CachedKubeconfig(name string) (path string, found bool, err error) {
+	if !config.IsGeneratedClusterName(c.cfg.Prefix, name) {
+		return "", false, fmt.Errorf("unknown cluster %q (clusters for prefix %q are named %s-<i>)", name, c.cfg.Prefix, c.cfg.Prefix)
+	}
+	path, err = c.store.CheckKubeconfig(name)
+	switch {
+	case err == nil:
+		return path, true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return "", false, nil
+	default:
+		return "", false, err
+	}
+}
+
 func joinNames(infos []ClusterInfo) string {
 	names := make([]string, 0, len(infos))
 	for _, i := range infos {

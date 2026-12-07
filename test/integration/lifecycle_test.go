@@ -9,12 +9,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -65,6 +67,37 @@ func randomPrefix(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return fmt.Sprintf("kindocp-it-%s", hex.EncodeToString(b[:]))
+}
+
+// cliBinary builds the kind-ocp CLI for tests that exercise the real
+// command-line surface (list's consumer contract, end to end).
+func cliBinary(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	root := filepath.Join(filepath.Dir(file), "..", "..")
+	bin := filepath.Join(t.TempDir(), "kind-ocp")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/kind-ocp")
+	build.Dir = root
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("building the CLI: %v (%s)", err, out)
+	}
+	return bin
+}
+
+// kindOcpEnv is the test process environment without KIND_OCP_*
+// variables, so the CLI binary reads only its explicit flags.
+func kindOcpEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "KIND_OCP_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return env
 }
 
 // testClient builds a kindocp.Client against a real kind provisioner with an
@@ -124,7 +157,7 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 	requireDocker(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
-	client, _ := testClient(t, prefix)
+	client, cfg := testClient(t, prefix)
 	cluster := prefix + "-1"
 
 	if _, err := client.Delete(ctx); err != nil {
@@ -167,6 +200,74 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 	if len(infos) != 1 || infos[0].Name != cluster ||
 		infos[0].State != "running" || !infos[0].Managed || infos[0].Profile != "minimal" {
 		t.Fatalf("list = %+v, want one running managed %s", infos, cluster)
+	}
+
+	// The real CLI over the same state: list renders the table by
+	// default and the same inventory as JSON, and the JSON's kubeconfig
+	// is the path the kubeconfig command prints.
+	bin := cliBinary(t)
+	cliBase := []string{"--config", "", "--prefix", prefix, "--state-root", cfg.StateRoot}
+	runCLI := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = kindOcpEnv()
+		out, err := cmd.Output()
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				t.Fatalf("kind-ocp %s: %v (%s)", args, err, ee.Stderr)
+			}
+			t.Fatalf("kind-ocp %s: %v", args, err)
+		}
+		return string(out)
+	}
+
+	table := runCLI(append([]string{"list"}, cliBase...)...)
+	var tableNames []string
+	for _, line := range strings.Split(strings.TrimSuffix(table, "\n"), "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 {
+			tableNames = append(tableNames, fields[0])
+		}
+	}
+	if len(tableNames) < 1 || tableNames[0] != "NAME" {
+		t.Fatalf("list table = %q, want the header first", table)
+	}
+	tableNames = tableNames[1:]
+	slices.Sort(tableNames)
+
+	jsonOut := runCLI(append([]string{"list", "-o", "json"}, cliBase...)...)
+	var jsonClusters []map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &jsonClusters); err != nil {
+		t.Fatalf("parsing list -o json output %q: %v", jsonOut, err)
+	}
+	var jsonNames []string
+	for _, c := range jsonClusters {
+		jsonNames = append(jsonNames, fmt.Sprint(c["name"]))
+	}
+	slices.Sort(jsonNames)
+	if !slices.Equal(tableNames, jsonNames) {
+		t.Errorf("list -o json cluster set = %v, want the table's %v", jsonNames, tableNames)
+	}
+	if len(jsonClusters) != 1 || jsonClusters[0]["name"] != cluster {
+		t.Fatalf("list -o json = %v, want exactly %s", jsonClusters, cluster)
+	}
+	got := jsonClusters[0]
+	if got["context"] != "kind-"+cluster || got["state"] != "running" ||
+		got["record"] != "complete" || got["profile"] != "minimal" {
+		t.Errorf("list -o json record = %v, want the running complete minimal %s", got, cluster)
+	}
+	if layers, ok := got["layers"].([]any); !ok || len(layers) != 0 {
+		t.Errorf("list -o json layers = %v, want an empty array", got["layers"])
+	}
+	jsonKubeconfig, ok := got["kubeconfig"].(string)
+	if !ok {
+		t.Fatalf("list -o json kubeconfig = %v, want the state copy's path", got["kubeconfig"])
+	}
+	printed := strings.TrimSuffix(runCLI(append([]string{"kubeconfig", cluster}, cliBase...)...), "\n")
+	if jsonKubeconfig != printed {
+		t.Errorf("list -o json kubeconfig = %q, want the kubeconfig command's %q", jsonKubeconfig, printed)
+	}
+	if jsonKubeconfig != kcPath {
+		t.Errorf("list -o json kubeconfig = %q, want the client's %q", jsonKubeconfig, kcPath)
 	}
 
 	results, err := client.Verify(ctx, nil)

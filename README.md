@@ -39,8 +39,16 @@ at all is the point: the config.openshift.io API surface is served.
 ```sh
 kind-ocp verify                    # per-check PASS/FAIL/SKIP across all clusters
 kind-ocp list                      # name, context, state, layers per cluster
+kind-ocp list -o json              # the same inventory as JSON, with kubeconfig paths
 kind-ocp delete                    # removes the clusters and all state
 ```
+
+`list -o json` emits one object per cluster — the table's fields plus
+`kubeconfig`, the path of the kubeconfig copy in kind-ocp's state
+directory, or null when no copy exists (an unmanaged cluster has none;
+`kind-ocp kubeconfig NAME` re-exports from the live cluster in that
+case). The value does not promise an existing file, and `list` never
+re-exports it.
 
 The repo creates clusters; it deploys nothing. What deploys on them is
 the consumer's business. The repo's own recipes prove the substrate on
