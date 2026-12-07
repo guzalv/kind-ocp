@@ -35,8 +35,8 @@ explicit host, so it does not test hostless admission.
 | 5 | `platform-objects` | platform singletons and the standard SCC set, regenerated from pinned upstream commits | the SCC set, the control-plane ConfigMaps, populated singleton status |
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
 | 7 | `service-ca` | upstream service-ca-operator, installed without the CVO | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
-| 8 | `route-shim` | a Go controller giving Routes in its watched namespaces a NodePort exposure path (one NodePort Service per Route, owned by the Route) | a throwaway Route is fetched back through its NodePort, then cleaned up |
-| 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener refused from one probe pod in an unrelated namespace |
+| 8 | `route-shim` | a Go controller giving Routes in its watched namespaces a NodePort exposure path (one NodePort Service per Route, owned by the Route) | in each watched namespace, a temporary Route is fetched back through its NodePort, then cleaned up |
+| 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; a probe pod in another namespace cannot connect to the web listener |
 
 - **scc-admission** is an *emulation*, not an implementation, of
   OpenShift SCC admission. It reads only pod-level
@@ -188,3 +188,9 @@ bump procedure, are inventoried by `make check-pins` — see
 Build the CLI from a checkout with a Go toolchain at least as new as
 the `go` directive in [go.mod](../go.mod): `go build ./cmd/kind-ocp`.
 The install line and the release binaries need no Go toolchain.
+
+On macOS, cgo must be enabled in the build: a darwin build without
+cgo cannot check the state tree's extended ACLs and refuses state
+access. Go defaults cgo off when no C compiler is on PATH, so on a
+checkout without the macOS SDK and C toolchain (Xcode Command Line
+Tools) build explicitly: `CGO_ENABLED=1 go build ./cmd/kind-ocp`.

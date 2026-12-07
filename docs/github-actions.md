@@ -1,17 +1,16 @@
 # kind-ocp in GitHub Actions
 
-The actions live in this repository under
-`.github/actions/{create,delete}`; reference them at a release tag.
-`create` creates the clusters, emits per-cluster kubeconfig paths
-and contexts (never credential content), and then verifies the
-clusters. The clusters output is written before verify runs, so a
-failed verify still leaves it populated for debugging steps under
-`if: always()`. `delete` is self-sufficient (it installs kind-ocp
-itself) and idempotent, so it works under `if: always()` even when
-create failed during its own setup — once create has emitted the
-`prefix` output. `create`'s input validation can fail before that
-output exists, hence the `prefix != ''` guard on the example's
-delete step.
+Reference the actions at a release tag. `create` creates the
+clusters, writes the clusters output — per-cluster kubeconfig paths
+and contexts, never credential content — then verifies them, so a
+failed verify still leaves the output populated for debugging steps
+under `if: always()`. `delete` is self-sufficient (it installs
+kind-ocp itself) and idempotent, so it works under `if: always()`
+even when create failed during its own setup — once create has
+emitted the `prefix` output. `create`'s input validation can fail
+before that output exists, hence the `prefix != ''` guard on the
+example's delete step.
+
 Inputs, defaults, outputs, and input validation are documented in
 the actions' metadata:
 [create](../.github/actions/create/action.yml) and
@@ -76,10 +75,11 @@ jobs:
   empty, so a config file governs it unless the caller supplies a
   non-empty profile.
 - An explicit `prefix` overrides the action's per-invocation
-  reservation. The default prefix is drawn and reserved uniquely per
-  create, so two copies of this create/delete pair in one job stay
-  separate; two copies sharing an explicit prefix do not — one
-  copy's delete removes the other's clusters.
+  reservation. To run this pair more than once in one job, omit
+  `prefix`, give each create a distinct step `id`, and feed its
+  outputs to its own delete: the default prefix is drawn and
+  reserved uniquely per create. Two creates sharing an explicit
+  prefix collide — one copy's delete removes the other's clusters.
 - Create, the consumers, and delete must run in one job: hosted
   jobs do not share the runner's Docker daemon or local kubeconfig
   files.

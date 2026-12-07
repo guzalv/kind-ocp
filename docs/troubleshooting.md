@@ -43,17 +43,6 @@ it in place and create under a different `--prefix`.
    `delete`. Nothing is removed until the directory and its marker
    verify.
 
-A cluster that vanished *entirely* — no container, no state record —
-is caught by whole-prefix `verify` (run with no cluster names): its
-count assertion compares the inventory against the expected count
-create persisted, and FAILs naming the missing cluster. Re-run the
-**original** `create` command — same prefix,
-configuration, and `--count`: clusters still present are reused when
-they match and the missing one is built fresh. A create with a
-*smaller* `--count` is a supported downscope, but it clears the
-failure only when the smaller count excludes every missing cluster
-(`<prefix>-1` is excluded by none).
-
 ## A group-writable state root blocks create
 
 The state tree holds cluster-admin kubeconfigs, so kind-ocp refuses a
@@ -79,9 +68,6 @@ with "is group-writable", either tighten the directory the error names
   `DOCKER_CONFIG` tree without buildx only breaks the lookup when no
   other searched directory carries the plugin. If the command fails,
   check which directory actually holds it.
-- Source builds on macOS must keep cgo enabled (the default): a
-  `CGO_ENABLED=0` darwin build fails closed on the state tree's
-  extended-ACL checks.
 - The service-ca layer's operator image is linux/amd64-only: on
   Apple-Silicon hosts its pods run only where the daemon supports
   amd64 emulation. Docker Desktop ships the qemu interpreters (the
