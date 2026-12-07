@@ -8,4 +8,6 @@ dist/
 /strimzi
 # go build ./tools/check-pins writes this executable into the repo root
 /check-pins
+# go build ./cmd/kind-ocp writes this executable into the repo root
+/kind-ocp
 .opencode/
