@@ -1,8 +1,39 @@
 # kind-ocp — maintenance and CI
 
 How to bump the pinned external inputs, cut a release, and the CI
-that guards them. The pin table itself lives in the root README
-("Defaults and pins").
+that guards them. The pin inventory itself is the
+[Defaults and pins](#defaults-and-pins) table below.
+
+## Defaults and pins
+
+Every external input is pinned; every pin is overridable through
+config (except the ones noted). Defaults live in exactly two kinds of
+places — `config/defaults.go` for the globals below, and each layer's
+settings struct for its own. A released binary carries its tag's
+defaults, which can lag this checkout's. The example recipes and the
+CO proof carry their own pinned inputs, documented where they live:
+[Strimzi](../examples/strimzi#pins-and-determinism),
+[StackRox](../examples/stackrox#pins-and-determinism), and the CO
+catalog's bump procedure below. All of them are covered by the same
+weekly [staleness report](#pins-staleness-job-weekly).
+
+| Input | Default (pin) | Override |
+|---|---|---|
+| kind node image | `kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed` | `kindNodeImage` |
+| OLM release | `v0.46.0` (release manifests verified against reviewed SHA-256 digests `2ecd51a3…`, `3a6cd5ca…`) | `layers.olm.version` (an override has no reviewed digest) |
+| OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` |
+| openshift/api CRDs | the exact commit go.mod pins (`v0.0.0-20261017154047-f94a02c852f1`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
+| platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
+| service-ca operator (layer) | `github.com/openshift/service-ca-operator@65de774e…` (release-5.2 — the pinned image's own build labels name the same commit), image `origin-service-ca-operator@sha256:9606cda7…` (the 5.2 tag's linux/amd64 platform manifest, containing the GO-2026-6090 TLS fix; the tag's manifest list `sha256:1bcd58b3…` recorded for provenance), payload version `5.2.0`; the 13 source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests`, the rendered asset pinned byte-for-byte by its test | constants in `internal/layers/serviceca/pins.go` — see the service-ca bullet below |
+| scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
+| scc-admission scope | watched namespaces `scc-probe` and `openshift-service-ca` (an override replaces the whole list), injected UID `1001` | `layers.scc-admission.*` |
+| route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
+| route-shim scope | watched namespace `default` (consumer-neutral; the StackRox example overrides it to `stackrox`, where its charts release) | `layers.route-shim.*` |
+| monitoring catalog (layer) | the operatorhub.io bundle `prometheus@sha256:edcb67e4…` (CSV `0.70.0`; the operator and config-reloader images digest-pinned through its rewrite table, the Prometheus operand `v2.48.0` pinned beside them), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `internal/layers/monitoring/catalog` | constants in `internal/layers/monitoring/monitoringpins` — `make pin-monitoring-catalog` |
+| monitoring proof exporter builder | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of the other builders', bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
+| kind-ocp release (consumer actions) | `v0.2.1` via `go install` | `kind_ocp_version` action input |
+| Go toolchain (consumer actions) | `1.27.4` (the pinned release's go.mod minimum) | `go_version` action input |
+| actions used by the consumer actions | `actions/setup-go v7.1.0` (create + delete), `actions/checkout v7.0.1` (self-test), SHA-pinned | edit `.github/actions/{create,delete}/action.yml` and `.github/workflows/action-self-test.yaml` (see the consumer-actions bullet below) |
 
 ## Bump and maintenance policy
 
