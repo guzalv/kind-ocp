@@ -18,15 +18,13 @@ also needs `config-openshift` (its preconditions read the
 ClusterVersion singleton that layer applies), `node-labels` (both of
 its Deployments select the master node label, checked at preflight),
 and `scc-admission` (its operand pods rely on the UID injection);
-`monitoring` installs through `olm`. route-shim reconciles Routes
-only in the namespaces `layers.route-shim.watchedNamespaces` lists —
-`default` alone unless overridden. A hostless Route there is admitted
-only when `IngressController/default` in `openshift-ingress-operator`
-carries a `spec.domain`. `platform-objects` supplies that object, but
-the shim reads the object, not the profile. Without the domain it
-refuses the Route (`Admitted=False` naming the missing source).
-route-shim's own verify probe sets an explicit host, so it does not
-test hostless admission.
+`monitoring` installs through `olm`. route-shim admits a hostless
+Route only when `IngressController/default` in
+`openshift-ingress-operator` carries a `spec.domain` — the object
+`platform-objects` applies. The shim reads the object, not the
+profile: without the domain it refuses the Route (`Admitted=False`,
+reason `NoDomainSource`). route-shim's own verify probe sets an
+explicit host, so it does not test hostless admission.
 
 | # | Layer | What it applies | What verify checks |
 |---|---|---|---|
@@ -41,13 +39,13 @@ test hostless admission.
 | 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one kind-scale Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener closed to workloads |
 
 - **scc-admission** is an *emulation*, not an implementation, of
-  OpenShift SCC admission. It defaults `runAsUser`, `runAsGroup`, and
-  `fsGroup` on pod creates in its watched namespaces. A pod that
-  already sets `runAsUser` is left untouched — `runAsGroup` and
-  `fsGroup` are not filled in either. Otherwise it sets `runAsUser`
-  and fills `runAsGroup` and `fsGroup` where the pod left them unset.
-  It never denies a pod, and it does not evaluate `runAsNonRoot` (the
-  pod-side gate that pairs with it in real OpenShift). Its default
+  OpenShift SCC admission. It reads only pod-level
+  `spec.securityContext` on pod creates in its watched namespaces.
+  When that field sets `runAsUser`, the pod is left untouched.
+  Otherwise the webhook sets `runAsUser` and fills `runAsGroup` and
+  `fsGroup` where the pod left them unset. It never denies a pod,
+  and it does not evaluate `runAsNonRoot` (the pod-side gate that
+  pairs with it in real OpenShift). Its default
   watched namespaces are `scc-probe` and `openshift-service-ca` (the
   service-ca layer's operand, whose pods need a UID injected to run);
   an override replaces the whole list. The webhook's `failurePolicy`
@@ -136,14 +134,17 @@ bump procedure, are inventoried by `make check-pins` — see
 - State lives under
   `${XDG_STATE_HOME:-~/.local/state}/kind-ocp/<prefix>/` — kubeconfigs
   (cluster-admin credentials) at 0600, directories 0700. Every access
-  verifies the path it uses, from the filesystem root down: ancestor
-  directories may be shared and may be symlinks, each checked and
-  resolved hop by hop, while the state root and everything below it
-  must be caller-owned, private, and symlink-free, with macOS
-  extended ACLs checked too.
+  verifies the path it uses, from the filesystem root down. The
+  per-prefix directory and everything below it must be caller-owned,
+  private, and symlink-free, with macOS extended ACLs checked too.
+  Its ancestors — the state root included — may be shared and may be
+  symlinks, each checked and resolved hop by hop.
 - Each record binds to the cluster's instance ID (the kube-system
   namespace UID) once the nodes are Ready and before any layer
-  applies, so a same-named replacement cluster is never trusted.
+  applies. `create` refuses to reuse a same-named cluster that is a
+  different instance, and `verify` fails its `instance-id` check on
+  the same mismatch. The `kubeconfig` command does not check
+  instance identity.
 
 ## Scope and limitations
 
@@ -154,16 +155,16 @@ bump procedure, are inventoried by `make check-pins` — see
 - **Route exposure runs through route-shim, not a router.** The
   `Route` CRD is the real one, digest-verified. The shim reconciles
   Routes only in the namespaces `layers.route-shim.watchedNamespaces`
-  lists — `default` alone unless overridden. It does not reconcile
-  Routes outside that list. A Route admitted in scope gets a NodePort
-  Service, and that Service is its whole exposure path. There is no
-  router-side TLS termination: `edge` Routes are refused, and a
-  `reencrypt` Route is admitted with passthrough semantics, so the
-  client sees the backend's own certificate. The shim does not
-  configure DNS, so the published host is a name only and the
-  reachable address is the NodePort. Nothing stands between Route
-  creation and exposure the way the router's admission and cluster
-  network policy do on a real cluster.
+  lists — `default` alone unless overridden. A Route admitted in
+  scope gets a NodePort Service, and that Service is its whole
+  exposure path. There is no router-side TLS termination: `edge`
+  Routes are refused, and a `reencrypt` Route is admitted with
+  passthrough semantics, so the client sees the backend's own
+  certificate. The shim does not configure DNS — a client reaches
+  the Route through a node IP and the NodePort of the Service it
+  owns. The verify probe fetches from a pod inside the cluster, so
+  a passing verify does not prove that path reachable from outside
+  the cluster.
 - No StackRox or Compliance Operator deployment as product
   functionality (examples and verification only).
 - The service-ca layer's CA rotation is untested — the automated

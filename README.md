@@ -48,7 +48,7 @@ export again or call `$HOME/.local/bin/kind-ocp` by full path. With
 
 ## Quick start
 
-`create` needs:
+The quick start needs:
 
 - a running Docker daemon and the `docker` CLI on PATH;
 - the buildx CLI plugin, for the layers that build images

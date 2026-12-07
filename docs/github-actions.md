@@ -2,12 +2,17 @@
 
 The actions live in this repository under
 `.github/actions/{create,delete}`; reference them at a release tag.
-`create` creates the clusters, verifies them, and emits per-cluster
-kubeconfig paths and contexts — never credential content. `delete`
-is self-sufficient (it installs kind-ocp itself, so it works under
-`if: always()` even when create failed during its own setup) and
-idempotent. Inputs, defaults, outputs, and input validation are
-documented in the actions' metadata:
+`create` creates the clusters, emits per-cluster kubeconfig paths
+and contexts (never credential content), and then verifies the
+clusters. The clusters output is written before verify runs, so a
+failed verify still leaves it populated for debugging steps under
+`if: always()`. `delete` is self-sufficient (it installs kind-ocp
+itself, so it works under `if: always()` even when create failed
+during its own setup) and idempotent. It needs the `prefix` output,
+and `create`'s input validation can fail before that output exists —
+hence the `prefix != ''` guard on the example's delete step.
+Inputs, defaults, outputs, and input validation are documented in
+the actions' metadata:
 [create](../.github/actions/create/action.yml) and
 [delete](../.github/actions/delete/action.yml). To install a release
 asset in your own step instead of using the actions, see
@@ -67,9 +72,11 @@ jobs:
 - The actions do not install a release asset: they build the
   `kind_ocp_version` tag from source with `go install`, so the input
   pin, not the action ref's tag, decides which kind-ocp runs.
-- `count` and `profile` are passed as flags only when non-empty, so
-  a config file governs either setting only when the caller sets
-  that input empty.
+- `count` and `profile` are passed as flags only when non-empty.
+  `count` defaults to `2` in the action, so a config file governs it
+  only when the caller sets the input empty. `profile` defaults
+  empty, so a config file governs it unless the caller sets the
+  input.
 - Create and delete must run in the same job: the state-root default
   derives from `RUNNER_TEMP`, which differs across jobs.
 - Keep `kind_ocp_version` and `go_version` aligned between create
@@ -77,8 +84,5 @@ jobs:
 - Ephemeral GitHub-hosted runners only. A name prefix is not
   isolation on a shared Docker daemon; two jobs on one self-hosted
   runner can collide.
-- The runner's CPU, RAM, and disk bound the cluster count; `docker
-  stats` and `docker system df` show the actual cost before raising
-  it.
 - Do not cache the state root: it holds cluster-admin kubeconfigs,
   which a cache step would persist beyond the job.
