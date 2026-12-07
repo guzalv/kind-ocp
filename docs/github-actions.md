@@ -8,9 +8,9 @@ kind-ocp itself, so it works under `if: always()` even when create
 failed during its own setup) and idempotent.
 
 The pair lives in this repository under
-`.github/actions/{create,delete}`; reference it at a release tag
-(every release since v0.2.0 carries it). Inputs, defaults, outputs,
-and input validation are documented in the actions' metadata:
+`.github/actions/{create,delete}`; reference it at a release tag.
+Inputs, defaults, outputs, and input validation are documented in the
+actions' metadata:
 [create](../.github/actions/create/action.yml) and
 [delete](../.github/actions/delete/action.yml).
 
@@ -28,15 +28,18 @@ jobs:
         with:
           count: '2'
           profile: full
-          prefix: rox-e2e # optional; default ko-<run id>-<16 hex>
+          prefix: rox-e2e
       - name: Consume the clusters
         env:
           CLUSTERS: ${{ steps.kindocp.outputs.clusters }}
         run: |
           set -euo pipefail
+          # a malformed or empty clusters output must fail the step, not skip the loop
+          jq -e 'length > 0' <<<"$CLUSTERS" > /dev/null
           for name in $(jq -r 'keys[]' <<<"$CLUSTERS"); do
             kubeconfig="$(jq -r --arg n "$name" '.[$n].kubeconfig' <<<"$CLUSTERS")"
-            kubectl --kubeconfig "$kubeconfig" --context "kind-$name" get nodes
+            context="$(jq -r --arg n "$name" '.[$n].context' <<<"$CLUSTERS")"
+            kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes
           done
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
@@ -56,13 +59,8 @@ Behavior the metadata does not spell out:
 - `count` defaults to `'2'` in the action, deliberately independent of
   the release's built-in default (1 since v0.2.1). It is passed as
   `--count` only when non-empty, so a config file governs the count
-  only when the caller sets `count: ''`. `prefix` and `state_root`
-  inputs always win over any config-file values; `profile` passes
-  through only when non-empty, so its default `''` lets a config file
-  govern it.
-- `clusters` is emitted once create succeeds, before verify: a failed
-  verify still leaves it populated for debugging steps under
-  `if: always()`; the step fails either way.
+  only when the caller sets `count: ''` (`profile` behaves the same
+  way).
 - Create and delete must run in the same job: the state-root default
   derives from `RUNNER_TEMP`, which differs across jobs. The pattern
   above feeds create's outputs to delete and needs nothing else.

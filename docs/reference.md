@@ -14,8 +14,11 @@ per-cluster overrides can run one cluster differently. The subset
 contains exactly the layers it names: prerequisites are not added
 automatically. `olm` needs `node-labels`; `platform-objects`,
 `route-shim`, and `service-ca` need `openshift-api-crds`; `service-ca`
-also needs `scc-admission` (its operand pods rely on the UID
-injection); `monitoring` installs through `olm`.
+also needs `config-openshift` (its preconditions read the
+ClusterVersion singleton that layer applies), `node-labels` (both of
+its Deployments select the master node label, checked at preflight),
+and `scc-admission` (its operand pods rely on the UID injection);
+`monitoring` installs through `olm`.
 
 | # | Layer | What it applies | What verify checks |
 |---|---|---|---|
@@ -40,8 +43,8 @@ Notes on individual layers:
   namespaces are `scc-probe` and `openshift-service-ca` (the
   service-ca layer's operand, whose pods need a UID injected to run);
   an override replaces the whole list. The webhook's `failurePolicy`
-  is `Ignore` — a wedged webhook degrades to OpenShift-absent behavior
-  rather than blocking pod creation.
+  is `Ignore`: a failed webhook call does not block pod creation —
+  the pod is admitted unmutated.
 - **service-ca** mints service-serving-cert secrets (the
   `service.beta.openshift.io/serving-cert-secret-name` annotation
   contract). Reserve both of its namespaces — `openshift-service-ca`
@@ -71,8 +74,9 @@ included. `--count` and `--profile` are read by `create` alone: the
 other commands never read their flag values or their env variables, so
 a malformed `KIND_OCP_COUNT` is ignored by them. Flag syntax is still
 parsed on every command — `--count=abc` fails `list` too. For
-`create`, only the winning value of a key is parsed: a malformed
-`KIND_OCP_COUNT` does not fail a run that passes a valid `--count`.
+`create`, an env value is skipped only when its flag was passed: a
+malformed `KIND_OCP_COUNT` does not fail a run that passes a valid
+`--count`. A file value is always decoded, overridden or not.
 `--config ''` disables file lookup entirely — it is what
 makes the commands kind-ocp prints paste-safe.
 
@@ -109,8 +113,10 @@ registered layers (in every defined profile, selected or not), and
 cluster overrides that reference generated names only. Per-layer
 settings are decoded when the layer applies, so a bad layer setting
 can fail after the cluster is provisioned. `delete`, `list`, `verify`,
-and `kubeconfig` skip this semantic validation, but still decode the
-config file and parse flag syntax.
+and `kubeconfig` skip create's up-front validation, but still decode
+the config file and parse flag syntax; `verify` also decodes the
+settings of the layers it checks, so a bad layer setting can fail
+verify too.
 
 The pinned external inputs behind these defaults, and how to override
 or bump each, are in
@@ -132,11 +138,8 @@ or bump each, are in
   namespace UID) once the nodes are Ready and before any layer
   applies, so a same-named replacement cluster is never trusted.
 - `verify` runs global checks (nodes Ready, cross-cluster NodePort
-  reachability through the shared network) plus every enabled layer's
-  check, one PASS/FAIL/SKIP line per check, and exits non-zero when
-  any check fails. With no cluster names it also asserts the persisted
-  cluster count: a cluster whose container and record both vanished
-  FAILs by name.
+  reachability through the shared network) plus every recorded
+  layer's check.
 
 ## What is proven
 

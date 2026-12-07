@@ -4,22 +4,24 @@
 
 1. **`create` failed during layer apply** — the cluster's layers were
    partially applied and its record is `pending` but *bound* to the
-   live cluster instance. Re-run the same `create` command: a matching
-   bound record is reused, every layer re-applies under the same field
-   manager (server-side apply converges), and the record completes.
-   Failed clusters are never deleted by kind-ocp — they stay in place
-   for the retry. To start over instead, run the `kind-ocp delete`
+   live cluster instance. Correct the failure's cause, then re-run
+   the same `create` command: a matching bound record is reused, the
+   layers apply again in order, and the record completes. Failed
+   clusters are never deleted by kind-ocp — they stay in place for
+   the retry. To start over instead, run the `kind-ocp delete`
    command the failed run printed.
-2. **`create` failed before the record was bound, or the cluster is
-   unbound or was replaced** — a failure in the node-ready wait leaves
-   a pending record with no instance binding; a failed provisioning
-   can leave a cluster with no record at all; and a cluster re-created
+2. **`create` failed before the record was bound, or the record is
+   unbound or was replaced** — a failed provisioning can leave a
+   cluster with no record at all; a node-ready failure on a fresh
+   cluster leaves a pending record with no instance binding (a retry
+   of a bound record keeps its binding); and a cluster re-created
    under the same name is a different instance. create refuses to
    reuse any of these ("not bound to a cluster instance", "no state
-   record", "different instance", or an image/profile mismatch) —
-   kind-ocp never removes or upgrades applied layers, so it refuses to
-   adopt a cluster it cannot prove is the one it recorded. Run
-   `kind-ocp delete`, then `create` again.
+   record", "different instance", or an
+   image/profile mismatch) — kind-ocp never removes or upgrades
+   applied layers, so it refuses to adopt a cluster it cannot prove
+   is the one it recorded. Run `kind-ocp delete`, then `create`
+   again.
 3. **`delete` stopped on the first error** — re-run `kind-ocp delete`.
    It is idempotent: already-deleted clusters and absent state are not
    errors, so a re-run continues where the stopped one left off.
@@ -27,9 +29,9 @@
    all when the per-prefix state directory exists but does not verify
    as kind-ocp's (wrong owner or permissions, symlinks, no state
    marker). The refusal names the exact problem and path; resolve what
-   it names (fix ownership or modes, remove the unrelated directory,
-   point `--state-root` at the right place), then re-run `delete`.
-   Nothing is removed until the tree verifies.
+   it names (fix ownership or modes, move an unrelated directory
+   aside, point `--state-root` at the intended root), then re-run
+   `delete`. Nothing is removed until the tree verifies.
 
 A cluster that vanished *entirely* — no container, no state record —
 is caught by `verify`'s cluster-count assertion (it FAILs naming the
@@ -44,14 +46,14 @@ reports.
 ## A group-writable state root blocks create
 
 The state tree holds cluster-admin kubeconfigs, so kind-ocp refuses a
-group-writable ancestor of its state root. Systems with umask 002 (the
-Debian `usergroups` default) leave `~/.local` 0775, and other tooling
-can do the same. When create fails with "is group-writable", either
-tighten the directory the error names (`chmod g-w ~/.local`) or point
-the state root at a private location (`--state-root`, or
-`XDG_STATE_HOME`) — the error carries both remedies. A fresh machine
-is fine: kind-ocp creates a missing `~/.local` 0700 and `install.sh`
-creates it 0755; neither leaves it group-writable.
+group- or world-writable ancestor of its state root unless it carries
+the sticky bit (which is what makes `/tmp` acceptable in the chain).
+Systems with umask 002 (the Debian `usergroups` default) leave
+`~/.local` 0775, and other tooling can do the same. When create fails
+with "is group-writable", either tighten the directory the error names
+(`chmod g-w ~/.local`) or point the state root at a private location
+(`--state-root`, or `XDG_STATE_HOME`) — the error carries both
+remedies.
 
 ## macOS pitfalls
 

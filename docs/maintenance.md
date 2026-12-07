@@ -1,9 +1,5 @@
 # kind-ocp — maintenance and CI
 
-How to bump the pinned external inputs, cut a release, and the CI
-that guards them. The pin inventory itself is the
-[Defaults and pins](#defaults-and-pins) table below.
-
 ## Defaults and pins
 
 Every external input is pinned; every pin is overridable through
@@ -30,7 +26,7 @@ the full digests live in the source each row names.
 | OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` |
 | openshift/api CRDs | the exact commit go.mod pins (`v0.0.0-20261017154047-f94a02c852f1`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
 | platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
-| service-ca operator (layer) | `github.com/openshift/service-ca-operator@65de774e…` (release-5.2 — the pinned image's own build labels name the same commit), image `origin-service-ca-operator@sha256:9606cda7…` (the 5.2 tag's linux/amd64 platform manifest, containing the GO-2026-6090 TLS fix; the tag's manifest list `sha256:1bcd58b3…` recorded for provenance), payload version `5.2.0`; the 13 source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests`, the rendered asset pinned byte-for-byte by its test | constants in `internal/layers/serviceca/pins.go` — see the service-ca bullet below |
+| service-ca operator (layer) | `github.com/openshift/service-ca-operator@65de774e…` (release-5.2 — the pinned image's own build labels name the same commit), image `origin-service-ca-operator@sha256:9606cda7…` (the 5.2 tag's linux/amd64 platform manifest, containing the GO-2026-6090 TLS fix; the tag's manifest list `sha256:1bcd58b3…` recorded for provenance), payload version `5.2.0`; the source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests`, the rendered asset pinned byte-for-byte by its test | constants in `internal/layers/serviceca/pins.go` — see the service-ca bullet below |
 | scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`) | `layers.scc-admission.builderImage` (must be digest-pinned) |
 | scc-admission scope | watched namespaces `scc-probe` and `openshift-service-ca` (an override replaces the whole list), injected UID `1001` | `layers.scc-admission.*` |
 | route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` (final stage: `FROM scratch`; the layer's own pin, bumpable independently of scc-admission's, bump it with go.mod's Go version) | deliberately not a config knob — the pin is the layer's constant |
@@ -61,43 +57,35 @@ the full digests live in the source each row names.
 - **platform-objects**: `make regenerate` refetches the pinned upstream
   commits, splices between the managed markers, and records fixtures;
   review the diff like any vendored content.
-- **service-ca operator (layer)**: the operator commit, the image
-  digests, and the payload version all live in
-  `internal/layers/serviceca/pins.go` and move together — origin CI
-  tags are not commit-mapped (though the image's build labels name
-  its vcs-ref, which the pin records), so a bump re-probes the new
-  commit's era tag on quay.io and records its linux/amd64
-  platform-manifest digest (`OperatorImage`, the digest containerd
-  will actually pull — the image is amd64-only, so a manifest-list
-  digest is refused at pull time on arm64 nodes) with the tag's list
-  digest beside it for provenance, and re-records
-  `tools/check-pins/testdata/service-ca-<tag>-manifest-list.json`
-  from the registry (the path derives from `OperatorImageTag`, so a
-  tag bump reads the new tag's fixture name; the fixture test asserts
-  it hashes to the pinned list digest). A bump is: edit `OperatorCommit`, `OperatorImage`,
+- **service-ca operator (layer)**: every pin lives in
+  [internal/layers/serviceca/pins.go](../internal/layers/serviceca/pins.go),
+  and the constants' comments carry the probing and provenance rules.
+  A bump is: edit `OperatorCommit`, `OperatorImage`,
   `OperatorImageListDigest`, `OperatorImageTag`, and `PayloadVersion`
   together — and `OperatorBranch` when the bump crosses release lines
   (a same-cycle bump keeps it; the staleness check compares the pinned
-  commit against that branch), re-fetch the rendered source manifests at the new commit
-  into `internal/layers/serviceca/manifests/sources` (the render set
-  is 13 files today — upstream's `manifests/` may carry more, like
-  the 5.2 line's `02_crd.yaml`; the servicecas CRD stays excluded
-  because the openshift-api-crds layer owns it), rewrite
-  `SourceDigests` from them, re-render `manifests/operator.yaml` (the
-  render test pins it byte-for-byte, so a hand-edit fails the build),
-  read the new commit's starter and config-observation code for the
-  feature gates it queries and make the layer's FeatureGate status
-  entry register exactly those (library-go's Enabled panics on an
-  unregistered name), scan the new image's actual executable and
-  record the result in PLAN §14 (`crane export` the pinned digest,
-  `go version` and `go version -m` on `usr/bin/service-ca-operator`
-  for the toolchain and module versions, `govulncheck -mode binary`
-  for the findings with their reachability reasoned), review the
-  manifest diff like any vendored content, then `make test` and the
-  integration
-  suite (the live layer proof). The weekly staleness report covers
-  the pin table's honesty about its commit, the release branch's
-  movement, and both quay digests under the pinned tag.
+  commit against that branch); re-probe the new commit's release tag
+  on quay.io and record its linux/amd64 platform-manifest digest with
+  the
+  tag's list digest beside it; re-record
+  `tools/check-pins/testdata/service-ca-<tag>-manifest-list.json`
+  from the registry; re-fetch the rendered source manifests at the new
+  commit into `internal/layers/serviceca/manifests/sources` (the
+  servicecas CRD stays excluded — the openshift-api-crds layer owns
+  it), rewrite `SourceDigests` from them, and re-render
+  `manifests/operator.yaml`; read the new commit's starter and
+  config-observation code for the feature gates it queries and make
+  the layer's FeatureGate status entry register exactly those
+  (library-go's Enabled panics on an unregistered name); scan the new
+  image's executable (`crane export` the pinned digest, `go version`
+  and `go version -m` on `usr/bin/service-ca-operator` for the
+  toolchain and module versions, `govulncheck -mode binary` for the
+  findings with their reachability reasoned) and record the result in
+  PLAN §14; review the manifest diff like any vendored content; then
+  `make test` and the integration suite (the live layer proof). The
+  weekly staleness report covers the pin table's honesty about its
+  commit, the release branch's movement, and both quay digests under
+  the pinned tag.
 - **CO catalog**: `make pin-compliance-catalog` re-derives the committed
   manifests from the pinned bundle/image digests (through a pinned crane,
   digest-verifying every read); a bump is a new bundle digest plus a
@@ -130,49 +118,34 @@ the full digests live in the source each row names.
   catalog server image (quay same-tag), and the crane pin; the
   bundle/Kafka digests are recorded exclusions there (digest-only,
   re-derived by the regeneration).
-- **Monitoring catalog (layer)**: the bundle, CSV version, the CSV
-  image digests, the Prometheus operand, the catalog server image,
-  the crane pin, and the proof exporter's builder all live in
-  `internal/layers/monitoring/monitoringpins` and move with the
-  bundle. A bundle bump is: resolve the new operatorhub.io bundle
-  digest (the prometheus package's beta channel head), edit
-  `BundleImage` and `OperatorVersion` together with the CSV image
-  digests in `OperatorImagePin` and `ReloaderImagePin` (`ImagePins`
-  is built from the two, and the validator binds each slot to its
-  own pin, so editing only the table would not update the check),
-  read the new bundle's operator
-  compatibility-matrix default for the operand (`PrometheusImage`
-  and `PrometheusImageTag` move together), run
-  `make pin-monitoring-catalog` (it hash-verifies the bundle against
-  its pin, rewrites through the table, scopes the operator
-  Deployment's watch to `catalog.WatchNamespace`, binds each of the
-  two image slots to its own named pin, re-resolves every floating
-  tag and refuses one that moved under its pin, and verifies
-  linux/amd64 and linux/arm64 for every image that runs on a cluster
-  plus the exporter's builder before writing), commit the
-  regenerated `internal/layers/monitoring/catalog` manifests, run
-  `make test`, then delete and re-create the clusters before
-  running create again — the layer's binding gate refuses a delivery
-  staged from different bytes. The invariants behind the rewrite are
-  enforced by `ValidateManifests` in
-  [internal/layers/monitoring/catalog/catalog.go](../internal/layers/monitoring/catalog/catalog.go)
-  — the operator Deployment's exact process shape, the watch scope,
-  and the per-slot image pins — and both the regeneration and the
-  layer's assembly call the same
-  function, so the committed catalog, the tool's output, and the pin
-  table cannot drift apart. A bundle whose operator Deployment
-  changes shape (arguments beyond the pinned three, for example)
-  needs the splice and the validator revisited together.
-  `CatalogServerImage` is retied only
-  when the OLM release moves (the operator-registry release that
-  release's go.mod names); `CraneVersion` bumps alone, re-running
-  `make pin-monitoring-catalog` expecting byte-identical output.
-  The weekly staleness report covers the crane pin (GitHub listing),
-  the catalog server image and the Prometheus operand (quay
-  same-tag, the operand against the tag the pin records); the
-  bundle/CSV digests are a recorded exclusion there (re-derived by
-  the regeneration, bound to the committed manifests at assembly
-  time in both directions).
+- **Monitoring catalog (layer)**: every pin lives in
+  [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins)
+  and moves with the bundle. A bundle bump is: resolve the new
+  operatorhub.io bundle digest (the prometheus package's beta channel
+  head), edit `BundleImage` and `OperatorVersion` together with the
+  CSV image digests in `OperatorImagePin` and `ReloaderImagePin`,
+  read the new bundle's operator compatibility-matrix default for the
+  operand (`PrometheusImage` and `PrometheusImageTag` move together),
+  run `make pin-monitoring-catalog`, commit the regenerated
+  `internal/layers/monitoring/catalog` manifests, run `make test`,
+  then delete and re-create the clusters before running create again
+  — the layer's binding gate refuses a delivery staged from different
+  bytes. The regeneration tool and the layer's assembly both validate
+  through `ValidateManifests` in
+  [catalog.go](../internal/layers/monitoring/catalog/catalog.go), so
+  the committed catalog, the tool's output, and the pin table cannot
+  drift apart; a bundle whose operator Deployment changes shape needs
+  the splice and the validator revisited together.
+  `CatalogServerImage` is retied only when the OLM release moves (the
+  operator-registry release that release's go.mod names);
+  `CraneVersion` bumps alone, re-running
+  `make pin-monitoring-catalog` expecting byte-identical output. The
+  weekly staleness report covers the crane pin (GitHub listing), the
+  catalog server image and the Prometheus operand (quay same-tag, the
+  operand against the tag the pin records); the bundle/CSV digests
+  are a recorded exclusion there (re-derived by the regeneration,
+  bound to the committed manifests at assembly time in both
+  directions).
 - **Layer builder images (scc-admission, route-shim, monitoring)**:
   the three Docker Hub golang builder pins are each layer's own
   constant, deliberately independent and bumpable alone, and move
@@ -208,17 +181,10 @@ It builds the four cross-platform artifacts
 `CGO_ENABLED=0`, darwin with cgo: the state tree's extended-ACL
 checks fail closed without it), smokes each on its platform, assembles
 `SHA256SUMS`, and creates a DRAFT release of the tag carrying the
-five files in one `gh release create --draft --verify-tag` call. It
-never publishes and never updates: before creating, the release job
-lists every release of the repository — drafts included, which its
-write-scoped token sees — and refuses an exact tag match or a failed
-listing, and it is serialized per tag so a re-run cannot race its
-listing past the first run's create. The tag must also still name the
-commit the run built when the draft is created: the job resolves the
-tag on the remote — peeling an annotated tag to the commit it marks
-— and refuses unless it is the event commit the checkouts verified
-and built. Release tags must never be moved; fix forward with a new
-tag.
+five files. It never publishes and never updates: it refuses a tag
+that already has a release and a tag that no longer names the commit
+the run built. Release tags must never be moved; fix forward with a
+new tag.
 
 Cutting a release:
 
@@ -269,41 +235,35 @@ was validated by a human; fix forward with a new tag.
 new as the module's language version — the minor version of the `go`
 directive in go.mod. A binary built with an older minor refuses
 to load the module. Check yours with `golangci-lint --version`, which
-prints the Go it was built with; when it is too old, build the pinned
-version from source with a current local toolchain
-(`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`)
+prints the Go it was built with; when it is too old, build the version
+CI pins (the golangci-lint-action input in
+[ci.yaml](../.github/workflows/ci.yaml)) from source with a current
+local toolchain
+(`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version>`)
 — the reliable way to control the build Go, since a prebuilt release
-carries whatever Go its maintainers built it with. CI installs the
-pinned version through the golangci-lint action (see the workflow).
+carries whatever Go its maintainers built it with.
 
 ## CI
 
 Lint + unit on every PR; the Docker-gated integration suite (multi-cluster
 create/verify plus the Compliance Operator proof) on PRs carrying the
-`integration` label, on manual dispatch, and nightly. Nightly CI is the
-determinism signal for all pins: it re-creates clusters from the pins on
-a cold runner. Actions are SHA-pinned, permissions are `contents: read`,
-no secrets. The workflow is [ci.yaml](../.github/workflows/ci.yaml).
+`integration` label, on manual dispatch, and nightly. Actions are
+SHA-pinned, permissions are `contents: read`, no secrets. The workflow
+is [ci.yaml](../.github/workflows/ci.yaml).
 
 ## Pins-staleness job (weekly)
 
 `make check-pins` ([tools/check-pins](../tools/check-pins)) compares
 every pinned external input against its upstream source and prints
-one report: every entry
-current, drifted, or excluded with its recorded reason — unknown only
-on upstream trouble, never on drift. The
+one report: every entry current, drifted, or excluded with its
+recorded reason. The
 [pins-stale workflow](../.github/workflows/pins-stale.yaml) runs it
-weekly plus manual dispatch.
-
-The report lives in the job's run log — the stdout of
-`make check-pins`. Nothing else is written: no issue, no pull
-request, no edit (the recorded future policy for issue writes is in
-PLAN.md §9). Excluded entries carry their reasons in the same
-output, so the exclusion count is read there, not hard-coded here.
+weekly plus manual dispatch; the report lives in the job's run log,
+and nothing else is written (no issue, no pull request, no edit).
 
 Exit semantics: the job is advisory. `make check-pins` exits 0 on
 any complete report — drift never fails the job. A non-zero exit
 means structural failure: refused arguments or an unreadable pin
-inventory. An upstream outage reports unknown entries, never drift.
-Bump instructions for every drifted pin are in the report itself,
-one per entry.
+inventory. An upstream outage reports the entry as unknown, never as
+drift. Bump instructions for every drifted pin are in the report
+itself, one per entry.
