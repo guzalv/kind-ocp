@@ -135,6 +135,17 @@ bump procedure, are inventoried by `make check-pins` — see
   different instance, and `verify` fails its `instance-id` check on
   the same mismatch. The `kubeconfig` command does not check
   instance identity.
+- `list -o json` emits one object per cluster — the table's fields
+  plus `kubeconfig`, the path of the kubeconfig copy in kind-ocp's
+  state directory, or null when no copy exists. An unmanaged cluster
+  can hold a copy: one `kind-ocp kubeconfig NAME` exported (that
+  export creates no record), or one left behind when a managed
+  cluster's record was lost. The `kubeconfig` command re-exports from
+  the live cluster when the copy is missing; the JSON value does not
+  promise an existing file, and `list` never re-exports it. A copy
+  that exists but does not verify as private and caller-owned fails
+  the whole command, and so does a copy whose verified path is not
+  valid UTF-8: JSON cannot carry such a path without changing it.
 
 ## Scope and limitations
 

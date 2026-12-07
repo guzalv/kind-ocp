@@ -2022,7 +2022,7 @@ Decisions beyond the sources:
     the substrate cannot support gets recorded as a fidelity
     limit.
 
-- [ ] **`list` JSON output.** The `list` command renders a table
+- [x] **`list` JSON output.** The `list` command renders a table
   only, so consumers that need the cluster inventory as data
   assemble it themselves. The first real consumer did exactly
   that (stackrox/stackrox#23841, `.github/actions/
@@ -2047,6 +2047,29 @@ Decisions beyond the sources:
   no `verify` output flag (no consumer has asked), no changes
   under `.github/` (the actions' own JSON assembly simplifies in
   an authorized session once the flag ships — separate change).
+
+  Delivered. `-o json` emits one object per cluster — the table's fields
+  plus `kubeconfig`, the state copy's walk-verified path, identical to
+  what the `kubeconfig` command prints when the copy exists and null
+  when it does not; `list` never re-exports and never contacts the
+  provisioner for it, and a copy that exists but does not verify fails
+  the whole command closed, and so does a copy whose verified path is
+  not valid UTF-8: the JSON encoder would replace such bytes and name
+  a path the state checks never verified, so the refusal keeps every
+  emitted path a verified one (the table and the `kubeconfig`
+  command are unaffected; such a path arises when a trusted alias
+  resolves into a name that is not valid UTF-8 — legal in Linux
+  paths, pinned by a regression that skips on filesystems that
+  refuse such names). The field set is pinned by a unit golden
+  across the cluster classes (complete, pending, unmanaged, missing,
+  absent kubeconfig, unmanaged-with-exported-kubeconfig) and by
+  integration assertions that the JSON parses,
+  agrees with the table's cluster set, emits exactly the seven
+  fields, and carries the `kubeconfig` command's path; the default
+  table is byte-identical (the action's
+  first-column parse is the consumer it must not disturb). The settled
+  kubeconfig semantics are documented on the flag's help text, pinned by
+  test.
 
 ## 10. Strimzi operator starter — design record
 
