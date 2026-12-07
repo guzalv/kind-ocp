@@ -95,7 +95,7 @@ kind-ocp delete
 - [Troubleshooting](docs/troubleshooting.md)
 - [GitHub Actions](docs/github-actions.md)
 - [Maintenance](docs/maintenance.md)
-- [docs/PLAN.md](docs/PLAN.md)
+- [Roadmap and design records — maintainers](docs/PLAN.md)
 
 Examples: [Strimzi](examples/strimzi) (Kafka operators with
 cross-cluster replication) and [StackRox](examples/stackrox) (Central
