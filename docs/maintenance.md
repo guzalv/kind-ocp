@@ -2,165 +2,66 @@
 
 ## Defaults and pins
 
+`make check-pins` ([tools/check-pins](../tools/check-pins)) is the
+inventory of every pinned external input — the product's, the
+examples', and the CO proof's. It compares each pin against its
+upstream source and prints one report: every entry current, drifted,
+unknown, or excluded with its recorded reason, with the bump
+instructions for each entry. The [pins-stale
+workflow](../.github/workflows/pins-stale.yaml) runs it weekly; the
+report lives in the job's run log.
+
+The job is advisory: `make check-pins` exits 0 whenever it produced
+a complete report — drift never fails the job. A non-zero exit means
+a structural failure: the report could not be produced at all. An
+upstream outage reports the entry as unknown, never as drift.
+
 The defaults live in [config/defaults.go](../config/defaults.go)
 (the globals), the layers' own constants, and the consumer actions'
 [create](../.github/actions/create/action.yml) and
 [delete](../.github/actions/delete/action.yml) metadata. A released
-binary carries its tag's defaults, which can lag this checkout's. The
-example recipes and the
-CO proof carry their own pinned inputs, documented where they live:
-[Strimzi](../examples/strimzi#pins-and-determinism),
-[StackRox](../examples/stackrox#pins-and-determinism), and the CO
-catalog's bump procedure below. All of them are covered by the same
-weekly [staleness report](#pins-staleness-job-weekly).
+binary carries its tag's defaults, which can lag this checkout's.
+The example recipes and the CO proof carry their own pinned inputs,
+documented where they live:
+[Strimzi](../examples/strimzi#pins-and-determinism) and
+[StackRox](../examples/stackrox#pins-and-determinism).
 
-| Input | Pin | Override |
-|---|---|---|
-| kind node image | `DefaultKindNodeImage` — [config/defaults.go](../config/defaults.go) | the `kindNodeImage` config key |
-| OLM release | `DefaultVersion` with `reviewedReleaseDigests` — [internal/layers/olm/olm.go](../internal/layers/olm/olm.go) | `layers.olm.version` (no reviewed digest) |
-| OLM configmap registry image | `DefaultConfigmapRegistryImage` — [internal/layers/olm/olm.go](../internal/layers/olm/olm.go) | `layers.olm.configmapRegistryImage` |
-| openshift/api CRDs | the go.mod requirement, plus the generated pin file [pin_gen.go](../internal/layers/openshiftapicrds/pin_gen.go) — [go.mod](../go.mod) | none — `go get` and `make generate`, deliberately not a config knob |
-| platform-objects content | `KubeAPIServerOperatorCommit` and `KubeControllerManagerOperatorCommit` — [internal/layers/platformobjects/pins.go](../internal/layers/platformobjects/pins.go) | none — `make regenerate` |
-| service-ca operator | the constants (`OperatorCommit`, `OperatorImage`, …) — [internal/layers/serviceca/pins.go](../internal/layers/serviceca/pins.go) | none — see the bump bullet below |
-| scc-admission builder image | `DefaultBuilderImage` — [internal/layers/sccadmission/render.go](../internal/layers/sccadmission/render.go) | `layers.scc-admission.builderImage` (must be digest-pinned) |
-| scc-admission scope | `defaultWatchedNamespaces` and `defaultRunAsUser` — [internal/layers/sccadmission/render.go](../internal/layers/sccadmission/render.go) | `layers.scc-admission.watchedNamespaces`, `.runAsUser` |
-| route-shim builder image | `DefaultBuilderImage` — [internal/layers/routeshim/render.go](../internal/layers/routeshim/render.go) | none — deliberately not a config knob |
-| route-shim scope | `defaultWatchedNamespace` — [internal/layers/routeshim/render.go](../internal/layers/routeshim/render.go) | `layers.route-shim.watchedNamespaces` |
-| monitoring catalog | the constants (`BundleImage`, `CatalogServerImage`, `CraneVersion`) — [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins) | none — `make pin-monitoring-catalog` |
-| monitoring proof exporter builder | `BuilderImage` — [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins) | none — deliberately not a config knob |
-| kind-ocp release (consumer actions) | the `kind_ocp_version` default — [create](../.github/actions/create/action.yml) and [delete](../.github/actions/delete/action.yml) action.yml | the `kind_ocp_version` action input |
-| Go toolchain (consumer actions) | the `go_version` default — the same two action.yml | the `go_version` action input |
-| actions used by the consumer actions | the SHA-pinned steps in the two action.yml and [action-self-test.yaml](../.github/workflows/action-self-test.yaml) | none — see the consumer-actions bullet below |
+## Bump steps the report does not cover
 
-## Bump and maintenance policy
-
-- **Node image**: edit the pin (config or default) and the matching
-  `sigs.k8s.io/kind` requirement in [go.mod](../go.mod) together —
-  the node image is the kind release's, and the library kind-ocp
-  embeds must be that release — then `make test` and `make
-  integration`. A node-image bump means new clusters — kind-ocp
-  does not upgrade nodes in place; `delete` and re-create.
-- **OLM release**: bump `DefaultVersion` in
-  [internal/layers/olm/olm.go](../internal/layers/olm/olm.go), review
-  the new release's
-  `crds.yaml` and `olm.yaml` assets and record their digests in the
-  `reviewedReleaseDigests` table (the old digests fail the bump),
-  retie `DefaultConfigmapRegistryImage` to that release, then
-  `make test` and `make integration`. An overridden version has no
-  reviewed digest.
-- **openshift/api**: bump the go.mod requirement, then `make generate`
-  (regenerates the build-time pin file: commit digests and the expected
-  manifest digests). The pin file and go.mod are kept in sync by test.
-  A bump to a commit that renamed manifest paths (the weekly check
-  reports manifests absent at the payload's commit) needs
-  `CRDSources` in `internal/layers/openshiftapicrds` updated to the
-  new paths in the same edit, or `make generate` cannot derive the
-  pin file. When a bump moves the module to a newer release cycle,
-  also move `trackedStableChannel` in `tools/check-pins/cincinnati.go`
-  to that cycle's stable minor — the weekly staleness check compares
-  the pin against that channel's newest payload.
-- **platform-objects**: edit the two commit pins in
-  [internal/layers/platformobjects/pins.go](../internal/layers/platformobjects/pins.go),
-  then `make regenerate` — it refetches the pinned upstream commits,
-  splices between the managed markers, and records fixtures. Review
-  the diff like any vendored content.
-- **service-ca operator (layer)**: every pin lives in
-  [internal/layers/serviceca/pins.go](../internal/layers/serviceca/pins.go),
-  and the constants' comments carry the probing and provenance rules.
-  A bump is: edit `OperatorCommit`, `OperatorImage`,
-  `OperatorImageListDigest`, `OperatorImageTag`, and `PayloadVersion`
-  together — and `OperatorBranch` when the bump crosses release lines
-  (a same-cycle bump keeps it; the staleness check compares the pinned
-  commit against that branch); re-probe the new commit's release tag
-  on quay.io and record its linux/amd64 platform-manifest digest with
-  the
-  tag's list digest beside it; re-record
+- **service-ca operator (layer)**: the report names `OperatorCommit`
+  and `OperatorImage`; the bump also moves `OperatorImageTag` in the
+  same edit, and `OperatorBranch` when it crosses release lines (a
+  same-cycle bump keeps it — the staleness check compares the pinned
+  commit against that branch). Re-fetching `manifests/sources` keeps
+  the servicecas CRD excluded (the openshift-api-crds layer owns
+  it). Re-record
   `tools/check-pins/testdata/service-ca-<tag>-manifest-list.json`
-  from the registry; re-fetch the rendered source manifests at the new
-  commit into `internal/layers/serviceca/manifests/sources` (the
-  servicecas CRD stays excluded — the openshift-api-crds layer owns
-  it), rewrite `SourceDigests` from them, and re-render
-  `manifests/operator.yaml`; read the new commit's starter and
+  from the registry. Read the new commit's starter and
   config-observation code for the feature gates it queries and make
   the layer's FeatureGate status entry register exactly those
-  (library-go's Enabled panics on an unregistered name); scan the new
-  image's executable (`crane export` the pinned digest, `go version`
-  and `go version -m` on `usr/bin/service-ca-operator` for the
-  toolchain and module versions, `govulncheck -mode binary` for the
-  findings with their reachability reasoned) and record the result in
-  PLAN §14; review the manifest diff like any vendored content; then
-  `make test` and `make integration` (the live layer proof).
-- **CO catalog**: `make pin-compliance-catalog` re-derives the committed
-  manifests from the pinned bundle/image digests (through a pinned crane,
-  digest-verifying every read); a bump is a new bundle digest plus a
-  regenerated catalog, run through `make integration`. Reassess the
-  recorded GO-2026-6865 advisory at the crane pin on every crane or bundle
-  bump.
-- **StackRox charts (example)**: record the new version and digest from
-  `https://charts.stackrox.io/index.yaml` in `examples/stackrox/chartpins`
-  and run the example once.
-- **Strimzi catalog (example)**: the bundle, CSV version, Kafka
-  version/image, and catalog server image all live in
-  `examples/strimzi/strimizipins` and move together. A bump is: resolve
-  the new OperatorHub community-operators bundle digest for the
-  strimzi-1.x channel head, edit `BundleImage` (and with it
-  `OperatorVersion`, `KafkaVersion`, `KafkaImage` — the values the
-  pinned CSV's image map carries), run `make pin-strimzi-catalog` (it
-  hash-verifies the bundle against its pin, refuses non-digest image
-  references, and verifies linux/amd64 and linux/arm64 before writing),
-  commit the regenerated `examples/strimzi/catalog/manifests`, run
-  `make test` (the generator validates the CSV's images before
-  writing, but only the catalog assembly test proves the regenerated
-  stream fits its ConfigMap's 1MiB bound with headroom), then
-  delete and re-create the clusters before running the example — the
-  install's binding gate refuses a cluster whose catalog server was
-  staged from different bytes. `CatalogServerImage` is retied only when
-  the OLM release moves (the operator-registry release that release's
-  go.mod names); `CraneVersion` bumps alone, re-running
-  `make pin-strimzi-catalog` expecting byte-identical output.
-- **Monitoring catalog (layer)**: every pin lives in
-  [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins)
-  and moves with the bundle. A bundle bump is: resolve the new
-  operatorhub.io bundle digest (the prometheus package's beta channel
-  head), edit `BundleImage` and `OperatorVersion` together with the
-  CSV image digests in `OperatorImagePin` and `ReloaderImagePin`,
-  read the new bundle's operator compatibility-matrix default for the
-  operand (`PrometheusImage` and `PrometheusImageTag` move together),
-  run `make pin-monitoring-catalog`, commit the regenerated
-  `internal/layers/monitoring/catalog` manifests, run `make test`,
-  then delete and re-create the clusters before running create again
-  — the layer's binding gate refuses a delivery staged from different
-  bytes. The regeneration tool and the layer's assembly both validate
-  through `ValidateManifests` in
-  [catalog.go](../internal/layers/monitoring/catalog/catalog.go); a
-  bundle whose operator Deployment changes shape needs the splice and
-  the validator revisited together.
-  `CatalogServerImage` is retied only when the OLM release moves (the
-  operator-registry release that release's go.mod names);
-  `CraneVersion` bumps alone, re-running
-  `make pin-monitoring-catalog` expecting byte-identical output.
-- **Layer builder images (scc-admission, route-shim, monitoring)**:
-  the three Docker Hub golang builder pins are each layer's own
-  constant (see the table rows), deliberately independent and
-  bumpable alone, and move with go.mod's Go version — the built
-  controllers and the proof exporter compile with the toolchain that
-  tests them. A bump is: edit the layer's constant, run `make test`
-  and `make integration`. The route-shim and monitoring image tags
-  derive from the rendered build context, so a bump rolls the built
-  image.
-- **Consumer actions**: the `kind_ocp_version` input default
-  (kept identical in `.github/actions/create/action.yml` and
-  `.github/actions/delete/action.yml`), the `go_version` default (must satisfy
-  the pinned release's go.mod minimum), and the SHA-pinned
-  `actions/setup-go` / `actions/checkout` commits there — the same pin
-  discipline as ci.yaml (commit SHA plus version comment). Inputs,
-  defaults, and the validation contract are documented in the
+  (library-go's `Enabled` panics on an unregistered name). Scan the
+  new image's executable — `crane export` the pinned digest, `go
+  version` and `go version -m` on `usr/bin/service-ca-operator` for
+  the toolchain and module versions, `govulncheck -mode binary` for
+  the findings with their reachability reasoned — and record the
+  result in PLAN §14.
+- **monitoring catalog (layer)**: a bundle whose operator Deployment
+  changes shape needs the splice and the validator revisited
+  together — the regeneration tool and the layer's assembly both
+  validate through `ValidateManifests` in
+  [catalog.go](../internal/layers/monitoring/catalog/catalog.go).
+- **Strimzi catalog (example)**: run `make test` after
+  `make pin-strimzi-catalog` — only the catalog assembly test proves
+  the regenerated stream fits its ConfigMap's 1MiB bound.
+- **consumer actions**: the `kind_ocp_version` input default is kept
+  identical in
   [create](../.github/actions/create/action.yml) and
-  [delete](../.github/actions/delete/action.yml) action metadata; the
-  validation itself and the tool log wrappers live in the shared
-  `.github/actions/lib.sh`. A bump is: edit the files, run
-  [tools/local-gate.sh](../tools/local-gate.sh) `all` (needs Docker
-  and network), and dispatch the
+  [delete](../.github/actions/delete/action.yml); `go_version` must
+  satisfy the pinned release's go.mod minimum; the referenced
+  actions are SHA-pinned with a version comment, the same discipline
+  as [ci.yaml](../.github/workflows/ci.yaml). A bump is: edit the
+  files, run [tools/local-gate.sh](../tools/local-gate.sh) `all`
+  (needs Docker and network), and dispatch the
   [self-test workflow](../.github/workflows/action-self-test.yaml)
   remotely and require green.
 
@@ -225,19 +126,3 @@ CI pins (the golangci-lint-action input in
 [ci.yaml](../.github/workflows/ci.yaml)) from source with a current
 local toolchain
 (`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version>`).
-
-## Pins-staleness job (weekly)
-
-`make check-pins` ([tools/check-pins](../tools/check-pins)) compares
-every pinned external input against its upstream source and prints
-one report: every entry current, drifted, unknown, or excluded with
-its recorded reason. The
-[pins-stale workflow](../.github/workflows/pins-stale.yaml) runs it;
-the report lives in the job's run log. Bump instructions for every
-drifted pin are in the report itself, one per entry.
-
-Exit semantics: the job is advisory. `make check-pins` exits 0
-whenever it produced a complete report — drift never fails the job.
-A non-zero exit means a structural failure: the report could not be
-produced at all. An upstream outage reports the entry as unknown,
-never as drift.

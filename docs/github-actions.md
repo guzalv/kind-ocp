@@ -66,9 +66,7 @@ jobs:
 
 - The actions do not install a release asset: they build the
   `kind_ocp_version` tag from source with `go install`, so the input
-  pin, not the action ref's tag, decides which kind-ocp runs. The
-  v0.3.0 actions default to `v0.2.1`, which predates the service-ca
-  layer — the example pins `v0.3.0` so `profile: full` includes it.
+  pin, not the action ref's tag, decides which kind-ocp runs.
 - `count` and `profile` are passed as flags only when non-empty, so
   a config file governs either setting only when the caller sets
   that input empty.

@@ -18,7 +18,9 @@ also needs `config-openshift` (its preconditions read the
 ClusterVersion singleton that layer applies), `node-labels` (both of
 its Deployments select the master node label, checked at preflight),
 and `scc-admission` (its operand pods rely on the UID injection);
-`monitoring` installs through `olm`. A hostless Route is admitted
+`monitoring` installs through `olm`. route-shim reconciles Routes
+only in the namespaces `layers.route-shim.watchedNamespaces` lists —
+`default` alone unless overridden. A hostless Route there is admitted
 only with the IngressController domain `platform-objects` applies —
 without that layer it gets a defined refusal (`Admitted=False`
 naming the missing source). route-shim's own verify probe sets an
@@ -32,8 +34,8 @@ explicit host, so it does not test hostless admission.
 | 4 | `openshift-api-crds` | the real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached per state root | every CRD Established and carrying the real schema's shape — properties defined, no unknown fields preserved — not the placeholder's; the served schema is the check, not the pinned bytes |
 | 5 | `platform-objects` | platform singletons and the standard SCC set, regenerated from pinned upstream commits | the SCC set, the control-plane ConfigMaps, populated singleton status |
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
-| 7 | `service-ca` | the origin service-ca-operator rendered verbatim from its pinned upstream manifests, installed CVO-less | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
-| 8 | `route-shim` | a Go controller giving Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route) | a throwaway Route is fetched back through its NodePort, then cleaned up |
+| 7 | `service-ca` | upstream service-ca-operator, installed without the CVO | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
+| 8 | `route-shim` | a Go controller giving Routes in its watched namespaces a NodePort exposure path (one NodePort Service per Route, owned by the Route) | a throwaway Route is fetched back through its NodePort, then cleaned up |
 | 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one kind-scale Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener closed to workloads |
 
 Notes on individual layers:
@@ -89,6 +91,7 @@ makes the commands kind-ocp prints paste-safe.
 prefix: kind-ocp            # clusters are <prefix>-<i>; contexts kind-<name>
 count: 2
 profile: full               # full | minimal | a custom profile below
+kindNodeImage: ""           # default: the pinned node image in config/defaults.go
 stateRoot: ""               # default: ${XDG_STATE_HOME:-~/.local/state}/kind-ocp
 timeouts:
   nodeReady: 5m
@@ -99,8 +102,6 @@ profiles:                   # custom profiles
   olm-only:
     layers: [olm, node-labels]
 layers:                     # per-layer settings; each layer documents its own
-  olm:
-    version: v0.46.0
   scc-admission:
     watchedNamespaces: [scc-probe, openshift-service-ca]
     runAsUser: 1001
@@ -123,8 +124,8 @@ the config file and parse flag syntax; `verify` also decodes the
 settings of the layers it checks, so a bad layer setting can fail
 verify too.
 
-The pinned external inputs behind these defaults, and how to override
-or bump each, are in
+The pinned external inputs behind these defaults, and each one's
+bump procedure, are inventoried by `make check-pins` — see
 [maintenance.md](maintenance.md#defaults-and-pins).
 
 ## Create, state, and verify
@@ -145,44 +146,36 @@ or bump each, are in
   namespace UID) once the nodes are Ready and before any layer
   applies, so a same-named replacement cluster is never trusted.
 
-## What is proven
-
-- The **Compliance Operator proof** — the tagged
-  [integration suite](../test/integration), never reachable from
-  `create` — installs a real Compliance Operator through OLM from the
-  catalog committed in this repo and waits for real `ocp4-cis` scan
-  results.
-- The **[Strimzi example](../examples/strimzi)** proves cross-cluster
-  MirrorMaker 2 replication end to end.
-- The **[StackRox example](../examples/stackrox)** proves cross-cluster
-  NodePort reachability and Sensors reporting HEALTHY in Central.
-
-Not proven: CA rotation on the service-ca layer (the automated
-13-month rotation and intermediate-CA bridge are untested; the initial
-signing path is what the check proves); the StackRox charts'
-authenticated ServiceMonitor TLS scrape against the platform's
-cluster-monitoring client certs (the substrate mints no such client
-certs, so the monitors are created but never scraped); and a
-Central-driven scan-to-results round trip (no test drives a scan from
-Central — the scans in the proofs are operator-driven).
-
 ## Scope and limitations
 
 - **Not OpenShift.** No OAuth, console, marketplace, image builds,
   MachineConfig remediation, OpenShift routing, or integrated image
-  registry. The `Route` API is served (the real CRD, digest-verified)
-  and a Route carries real reachability — but through the route-shim:
-  no router-side TLS termination (`edge` Routes are refused; a
-  `reencrypt` Route is admitted with passthrough semantics, so the
-  client sees the backend's own certificate), the published host is a
-  name only (no DNS resolves it; the reachable address is the
-  NodePort), and nothing stands between Route creation and exposure
-  the way the router's admission and cluster network policy do on a
-  real cluster. The registry's operator and API are not applied at
-  all. `rhcos4-*` node scans cannot work on kind nodes.
+  registry. The registry's operator and API are not applied at all.
+  `rhcos4-*` node scans cannot work on kind nodes.
+- **Route exposure runs through route-shim, not a router.** The
+  `Route` CRD is the real one, digest-verified. The shim reconciles
+  only the namespaces `layers.route-shim.watchedNamespaces` lists —
+  `default` alone unless overridden; a Route anywhere else gets no
+  exposure and no status. Within the scope a Route carries real
+  reachability,
+  with limits: no router-side TLS termination (`edge` Routes are
+  refused; a `reencrypt` Route is admitted with passthrough
+  semantics, so the client sees the backend's own certificate); the
+  shim does not configure DNS, so the published host is a name only
+  and the reachable address is the NodePort; and nothing stands
+  between Route creation and exposure the way the router's admission
+  and cluster network policy do on a real cluster.
 - No StackRox or Compliance Operator deployment as product
-  functionality (examples and verification only). Consumers own their
-  e2e test suites.
+  functionality (examples and verification only).
+- The service-ca layer's CA rotation is untested — the automated
+  13-month rotation and the intermediate-CA bridge; verify proves
+  the initial signing path only.
+- The substrate mints no cluster-monitoring client certificates, so
+  the StackRox charts' authenticated ServiceMonitor TLS scrape never
+  runs (the monitors are created but never scraped), and no test
+  drives a scan from Central — the scans that run are
+  operator-driven ([the example's own
+  scope](../examples/stackrox#what-this-run-proves-and-what-it-does-not)).
 - No cluster upgrades or Kubernetes version management beyond what
   kind provides.
 - Docker is the only supported runtime.
@@ -195,6 +188,6 @@ Central — the scans in the proofs are operator-driven).
 
 ## Building from source
 
-Go 1.27.4 or newer (go.mod's minimum) builds the CLI from a checkout:
-`go build ./cmd/kind-ocp`. The install line and the release binaries
-need no Go toolchain.
+Build the CLI from a checkout with a Go toolchain at least as new as
+the `go` directive in [go.mod](../go.mod): `go build ./cmd/kind-ocp`.
+The install line and the release binaries need no Go toolchain.
