@@ -68,11 +68,6 @@ with "is group-writable", either tighten the directory the error names
   `DOCKER_CONFIG` tree without buildx only breaks the lookup when no
   other searched directory carries the plugin. If the command fails,
   check which directory actually holds it.
-- The service-ca layer's operator image is linux/amd64-only: on
-  Apple-Silicon hosts its pods run only where the daemon supports
-  amd64 emulation. Docker Desktop ships the qemu interpreters (the
-  configuration the layer is tested on); the rollout waits cover the
-  slower emulation path.
 
 ## `kubectl get scc` does not work
 
