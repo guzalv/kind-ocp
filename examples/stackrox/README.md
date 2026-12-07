@@ -44,9 +44,10 @@ registration secret (revoked and regenerated under the recipe's name).
 
 ## Prerequisites
 
-- Everything kind-ocp needs (see the root README): Docker (client and
-  daemon, plus the buildx CLI plugin for the full profile), Go 1.27.4 or
-  newer.
+- Everything kind-ocp needs (see the
+  [root README's prerequisites](../../README.md#prerequisites)): Docker
+  (client and daemon, plus the buildx CLI plugin for the full profile),
+  Go 1.27.4 or newer.
 - The `helm` CLI, v3 or newer.
 - Network access to `charts.stackrox.io` (charts, verified against recorded
   SHA-256 digests) and `quay.io/stackrox-io` (the released public images the
@@ -84,8 +85,8 @@ Not proven: the ServiceMonitors' authenticated TLS scrape — the
 platform's cluster-monitoring client certificates, which this substrate
 does not mint (see
 [OpenShift mode and what it does not prove](#openshift-mode-and-what-it-does-not-prove))
-— or a Central-driven scan-to-results round trip — see the root README's
-[what is proven](../../README.md#what-is-proven).
+— or a Central-driven scan-to-results round trip — see
+[what is proven](../../docs/reference.md#what-is-proven).
 
 ## Pointing the example at your own images
 

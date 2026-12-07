@@ -45,14 +45,13 @@ weekly [staleness report](#pins-staleness-job-weekly).
   (regenerates the build-time pin file: commit digests and the expected
   manifest digests). The pin file and go.mod are kept in sync by test.
   A bump to a commit that renamed manifest paths (the weekly check
-  reports manifests absent at the payload's commit — two paths moved
-  for 4.22.22) needs `CRDSources` in `internal/layers/openshiftapicrds`
-  updated to the new paths in the same edit, or `make generate` cannot
-  derive the pin file. When a bump moves the module to a newer release
-  cycle, also move `trackedStableChannel` in
-  `tools/check-pins/cincinnati.go` to that cycle's stable minor — the
-  weekly staleness check compares the pin against that channel's
-  newest payload.
+  reports manifests absent at the payload's commit) needs
+  `CRDSources` in `internal/layers/openshiftapicrds` updated to the
+  new paths in the same edit, or `make generate` cannot derive the
+  pin file. When a bump moves the module to a newer release cycle,
+  also move `trackedStableChannel` in `tools/check-pins/cincinnati.go`
+  to that cycle's stable minor — the weekly staleness check compares
+  the pin against that channel's newest payload.
 - **platform-objects**: `make regenerate` refetches the pinned upstream
   commits, splices between the managed markers, and records fixtures;
   review the diff like any vendored content.
@@ -140,28 +139,24 @@ weekly [staleness report](#pins-staleness-job-weekly).
   and `PrometheusImageTag` move together), run
   `make pin-monitoring-catalog` (it hash-verifies the bundle against
   its pin, rewrites through the table, scopes the operator
-  Deployment's watch to `catalog.WatchNamespace` — the watch-scope
-  splice, one argument line inserted beside the reloader argument
-  line, checked by the shared CSV validator, which requires the
-  operator Deployment's exact process shape — no init containers (a
-  restartable one runs beside the operator as a native sidecar,
-  unseen by the argument checks), the one operator container, the
-  image's own entrypoint, and the three pinned arguments — and binds
-  each of the two image slots to its own named pin
-  (`OperatorImagePin` in the container, `ReloaderImagePin` behind
-  the reloader argument), so a floating reference, a foreign digest,
-  or a role swap between the pins is a refusal, and refuses
-  everything beyond the process shape (an operand-specific namespace
-  override, which at the pin takes precedence over the allow list
-  for its operand's custom resources, among the arguments: revisit
-  the splice and the check then), re-resolves every floating
+  Deployment's watch to `catalog.WatchNamespace`, binds each of the
+  two image slots to its own named pin, re-resolves every floating
   tag and refuses one that moved under its pin, and verifies
   linux/amd64 and linux/arm64 for every image that runs on a cluster
   plus the exporter's builder before writing), commit the
   regenerated `internal/layers/monitoring/catalog` manifests, run
   `make test`, then delete and re-create the clusters before
   running create again — the layer's binding gate refuses a delivery
-  staged from different bytes. `CatalogServerImage` is retied only
+  staged from different bytes. The invariants behind the rewrite are
+  enforced by `ValidateManifests` in
+  `internal/layers/monitoring/catalog` — the operator Deployment's
+  exact process shape, the watch scope, and the per-slot image pins —
+  and both the regeneration and the layer's assembly call the same
+  function, so the committed catalog, the tool's output, and the pin
+  table cannot drift apart. A bundle whose operator Deployment
+  changes shape (arguments beyond the pinned three, for example)
+  needs the splice and the validator revisited together.
+  `CatalogServerImage` is retied only
   when the OLM release moves (the operator-registry release that
   release's go.mod names); `CraneVersion` bumps alone, re-running
   `make pin-monitoring-catalog` expecting byte-identical output.
@@ -186,16 +181,11 @@ weekly [staleness report](#pins-staleness-job-weekly).
   `.github/actions/delete/action.yml`), the `go_version` default (must satisfy
   the pinned release's go.mod minimum), and the SHA-pinned
   `actions/setup-go` / `actions/checkout` commits there — the same pin
-  discipline as ci.yaml (commit SHA plus version comment). Both
-  actions source their shared helpers from `.github/actions/lib.sh` (each
-  step's ACTION_LIB env mapping), so input validation and the tool
-  log wrappers live there, not per step. Inputs
-  reach the `run:` scripts only through step `env:` mappings
-  (`INPUT_<NAME>: ${{ inputs.<name> }}`) — composite run steps get no
-  automatic INPUT_* variables — and outputs are single-line
-  `key=value` directives with CR/LF inputs refused and the version
-  inputs held to the single-token charset; keep those invariants
-  when editing. A bump is: edit the files, run
+  discipline as ci.yaml (commit SHA plus version comment). Inputs,
+  defaults, and the validation contract are documented in the action
+  metadata (`action.yml` in each directory); the validation itself and
+  the tool log wrappers live in the shared `.github/actions/lib.sh`.
+  A bump is: edit the files, run
   `tools/local-gate.sh all` (needs Docker, and network: its `yaml`
   scenario resolves every `uses:` pin against api.github.com; its
   `smoke` scenario fails if any step's env wiring drifts from the
@@ -274,9 +264,8 @@ directive, currently 1.27. The patch release is not the boundary: a
 binary built with go1.27.2 lints this go1.27.4 module fine (the
 language is the same, and the go command switches to the module's
 toolchain via GOTOOLCHAIN). A binary built with an older minor refuses
-to load the module — the v0.1.0 clean-machine install test hit exactly
-that with a golangci-lint built with go1.25. Check yours with
-`golangci-lint --version`, which prints the Go it was built with; when
+to load the module. Check yours with `golangci-lint --version`, which
+prints the Go it was built with; when
 it is too old, build the pinned version from source with a current
 local toolchain
 (`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`)
@@ -299,8 +288,7 @@ no secrets. The workflow lives at `.github/workflows/ci.yaml`.
 input against its upstream source and prints one report: every entry
 current, drifted, or excluded with its recorded reason — unknown only
 on upstream trouble, never on drift. The pins-stale workflow runs it
-weekly, Wednesdays 04:23 UTC (`23 4 * * 3`, a minute that never
-shares ci.yaml's nightly 04:17 slot), plus manual dispatch. The
+weekly, Wednesdays 04:23 UTC (`23 4 * * 3`), plus manual dispatch. The
 workflow lives at `.github/workflows/pins-stale.yaml`.
 
 The report lives in the job's run log — the stdout of

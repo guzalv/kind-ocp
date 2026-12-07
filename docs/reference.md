@@ -10,8 +10,9 @@ does not prove. For recovery paths see
 `create` builds each cluster as a plain kind cluster, then applies the
 configured layers in order. Profile `full` (the default) applies all
 nine. Profile `minimal` applies none — a plain kind cluster. A custom
-profile selects any subset, and per-cluster overrides can run one
-cluster differently.
+profile selects any subset — applied in registry order, the
+dependency-safe order of the table above, not the listed order — and
+per-cluster overrides can run one cluster differently.
 
 | # | Layer | What it applies | What verify checks |
 |---|---|---|---|
@@ -40,11 +41,12 @@ Notes on individual layers:
   rather than blocking pod creation.
 - **service-ca** mints service-serving-cert secrets (the
   `service.beta.openshift.io/serving-cert-secret-name` annotation
-  contract). Operators must reserve both service-ca namespaces for
-  admins and managed components: the upstream manifests grant the
-  operator cluster-admin and enforce no admin-only namespace boundary
-  (the deliberate upstream grant is what CVE-2026-92828 tracks), and
-  the operand mounts the cluster's signing key.
+  contract). Reserve both of its namespaces — `openshift-service-ca`
+  and `openshift-service-ca-operator` — for admins and managed
+  components: the upstream manifests grant the operator cluster-admin
+  and enforce no admin-only namespace boundary (the deliberate
+  upstream grant is what CVE-2026-92828 tracks), and the operand
+  mounts the cluster's signing key.
 - **monitoring** closes the Prometheus instance's web listener to
   workloads with a default-deny NetworkPolicy on the governing
   Service's pod set. The pinned operand's CVE-2026-42154 has no fixed
@@ -53,23 +55,24 @@ Notes on individual layers:
 - **route-shim** boundaries are under
   [Scope and limitations](#scope-and-limitations).
 
-Adding a layer is one package under `internal/layers/` plus one
-registration line; the provisioning loop never changes.
-
 ## Configuration
 
 Config file (YAML, passed with `--config` or `KIND_OCP_CONFIG`), env
 (`KIND_OCP_PREFIX`, `KIND_OCP_COUNT`, `KIND_OCP_PROFILE`), and flags
 (`--prefix`, `--count`, `--profile`, `--state-root`) resolve in that
-order: flag over env over file over default. Only the winning value of
-each key is parsed. `--config ''` disables file lookup entirely — it
-is what makes the commands kind-ocp prints paste-safe.
+order: flag over env over file over default. The whole file is decoded
+before any value is overlaid, so a file that fails to decode — a YAML
+syntax error, an unknown key, a value of the wrong type such as
+`count: not-a-number` — fails every command, `list` and `delete`
+included. Among env values and flags only the winner is parsed: a
+malformed `KIND_OCP_COUNT` does not fail a run that passes a valid
+`--count`. `--config ''` disables file lookup entirely — it is what
+makes the commands kind-ocp prints paste-safe.
 
 ```yaml
 prefix: kind-ocp            # clusters are <prefix>-<i>; contexts kind-<name>
 count: 2
 profile: full               # full | minimal | a custom profile below
-kindNodeImage: kindest/node:v1.36.4@sha256:099e…   # digest-pinned default
 stateRoot: ""               # default: ${XDG_STATE_HOME:-~/.local/state}/kind-ocp
 timeouts:
   nodeReady: 5m
@@ -87,10 +90,20 @@ layers:                     # per-layer settings; each layer documents its own
     runAsUser: 1001
 ```
 
-Unknown keys, unknown layers in profiles, `count: 0`, and overrides
-for ungenerated cluster names are validation errors. `delete`,
-`list`, `verify`, and `kubeconfig` never read create-only values, so a
-create-only mistake never blocks cleanup.
+`watchedNamespaces` replaces the whole list. Wherever the service-ca
+layer also applies, keep `openshift-service-ca` in it: that layer's
+operand pods need a UID injected at admission, and a rollout without
+it fails naming this cause.
+
+`create` validates up front: `count` between 1 and 64, a positive
+`timeouts.nodeReady`, custom profiles
+that shadow neither `full` nor `minimal`, layer lists that name only
+registered layers (in every defined profile, selected or not), and
+cluster overrides that reference generated names only. Per-layer
+settings are decoded when the layer applies, so a bad layer setting
+can fail after the cluster is provisioned. `delete`, `list`,
+`verify`, and `kubeconfig` skip this validation, so a create-only
+mistake never blocks cleanup.
 
 The pinned external inputs behind these defaults, and how to override
 or bump each, are in
@@ -98,11 +111,11 @@ or bump each, are in
 
 ## Create, state, and verify
 
-- `create` validates everything up front, then runs cluster 1 alone
-  (it establishes the shared kind network and pulls the node image)
-  and clusters 2..N concurrently. Failures name the cluster and step
-  and keep the clusters in place, with the exact cleanup command
-  printed.
+- `create` validates the configuration up front (see above), then
+  runs cluster 1 alone (it establishes the shared kind network and
+  pulls the node image) and clusters 2..N concurrently. Failures name
+  the cluster and layer, keep the clusters in place for a retry, and
+  print the cleanup command.
 - State lives under
   `${XDG_STATE_HOME:-~/.local/state}/kind-ocp/<prefix>/` — kubeconfigs
   (cluster-admin credentials) at 0600, the tree 0700, verified on
@@ -168,30 +181,23 @@ Central — the scans in the proofs are operator-driven).
   e2e test suites.
 - No cluster upgrades or Kubernetes version management beyond what
   kind provides.
-- Docker only today. The runtime boundary (`provider.ImageBuilder` and
-  friends) does not assume Docker; a podman implementation is a
-  follow-up.
-- kind-as-library is pinned (`sigs.k8s.io/kind v0.33.0`); its API is
-  less stable than a CLI's, contained by the thin provider wrapper.
+- Docker is the only supported runtime.
+- kind is consumed as a pinned Go library (`sigs.k8s.io/kind`, see
+  go.mod), not through the kind CLI.
 - Linux host tunings (inotify instance limits) are best-effort with a
   warning; on macOS they are notes.
-- `kubectl get scc` does not work: the pinned upstream SCC CRD
-  declares no `shortNames`, and adding one would diverge from the
-  digest-verified bytes kind-ocp applies. Use the full resource name:
-  `kubectl get securitycontextconstraints`.
+- `kubectl get scc` does not work — see
+  [troubleshooting](troubleshooting.md#kubectl-get-scc-does-not-work).
 
 ## Resource budget
 
-Measured on the development machine (Apple M4 Pro, Docker Desktop
-with 14 CPUs and 7.65 GiB RAM): `create --count 1` with profile
-`full` and images cached takes about 2 minutes (2026-12-07); `delete`
-under 1 second. Idle, each cluster costs about **1.8–2.0 GiB RAM**,
-8–20 % of one CPU, and **~1.8 GB** of in-node containerd storage
-(etcd, logs, and the images every fresh node pulls). The pinned node
-image (~1.3 GB) and the three locally built layer images
-(scc-admission, route-shim, monitoring exporter, ~43 MB together) are
-shared once per daemon.
-
 `--count` is hard-capped at 64; create refuses a larger count up
 front. The daemon's CPU, RAM, and disk — not the cap — are the
-practical limit. Check `docker system df` before raising the count.
+practical limit. `docker stats` and `docker system df` show the
+actual cost before raising the count.
+
+## Building from source
+
+Go 1.27.4 or newer (go.mod's minimum) builds the CLI from a checkout:
+`go build ./cmd/kind-ocp`. The install line and the release binaries
+need no Go toolchain.

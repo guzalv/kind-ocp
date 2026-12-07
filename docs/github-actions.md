@@ -59,7 +59,7 @@ jobs:
 
 | Input | Default | Notes |
 |---|---|---|
-| `count` | `'2'` | Pinned in the action, so its behavior does not follow the release's built-in default (1 since v0.2.1). |
+| `count` | `'2'` | Pinned in the action, so its behavior does not follow the release's built-in default (1 since v0.2.1). Passed as `--count` only when non-empty: a config file governs the count only when the caller sets `count: ''`. |
 | `profile` | `''` | Empty passes no `--profile` (default `full`). |
 | `prefix` | `''` | Empty derives `ko-<run id>-<16 hex>`, atomically reserved per invocation (two default creates in one job never share a scope). Lowercase alphanumeric and `-`, 1-40 chars. |
 | `state_root` | `''` | Empty derives `<RUNNER_TEMP>/kind-ocp`. Always wins over the config file. Must be a single line (CR/LF refused). |
@@ -94,18 +94,18 @@ counterparts.
   not the action ref's tag, decides which kind-ocp runs — and a
   released binary carries its tag's defaults, which can lag a newer
   action ref's.
-- N > 2 clusters needs larger runners; the standard runner's CPU and
-  RAM must absorb the per-cluster cost (see the
-  [resource budget](reference.md#resource-budget)).
-- No caching, deliberately: a restored state directory lacks kind-ocp's
-  ownership marker, and the state store refuses an unmarked tree — the
-  marker is what proves the tree is kind-ocp's to delete.
+- The runner's CPU, RAM, and disk bound the cluster count; see the
+  [resource budget](reference.md#resource-budget).
+- Do not cache the state root: it holds cluster-admin kubeconfigs,
+  which a cache step would persist beyond the job.
 - `clusters` is emitted once create succeeds, before verify: a failed
   verify still leaves it populated for debugging steps under
   `if: always()`; the step fails either way.
 - `prefix` and `state_root` inputs always win over any config-file
-  values; `count` and `profile` pass through only when non-empty, so
-  a config file can govern them.
+  values. `profile` passes through only when non-empty, so its
+  default `''` lets a config file govern it; `count` passes through
+  at its default `'2'`, so a config file governs the count only when
+  the caller sets `count: ''`.
 - No buildx setup step: GitHub-hosted ubuntu runners ship the buildx
   CLI plugin the full profile's webhook build needs.
 - Nothing beyond the job's default runtime token is used; a

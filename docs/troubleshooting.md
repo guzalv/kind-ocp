@@ -2,8 +2,6 @@
 
 ## Recovery paths
 
-Four failure shapes, each resting on a documented behavior:
-
 1. **`create` failed mid-run** — a cluster's layers were partially
    applied and its record is `pending` but *bound* to the live cluster
    instance. Re-run the same `create` command: a matching bound record
@@ -52,19 +50,15 @@ creates it 0755; neither leaves it group-writable.
 
 ## macOS pitfalls
 
-Environment constraints, not kind-ocp defects:
-
 - `/var/run/docker.sock` is a symlink to the Docker Desktop daemon's
-  socket, and that symlink's target has been observed to change (it
-  once pointed at a rootless podman machine, which kind refuses). If
+  socket, and that symlink's target has been observed to change. If
   the default endpoint misbehaves, pin it explicitly:
   `export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock`.
-- buildx must be discoverable *together with* `DOCKER_HOST`:
-  `~/.docker/cli-plugins/docker-buildx` must exist, and when
-  `DOCKER_CONFIG` is set it must point at a directory carrying that
-  same `cli-plugins/docker-buildx` entry — one without the other fails
-  the webhook image build with either "docker buildx not found" or a
-  daemon-mismatch error.
+- buildx must be discoverable in the same shell `create` runs from:
+  `docker buildx version` must succeed there. When `DOCKER_CONFIG` is
+  set, Docker resolves CLI plugins from that directory instead of
+  `~/.docker` — a config pointing at a tree without the buildx plugin
+  fails the full profile's webhook image build.
 - Source builds on macOS must keep cgo enabled (the default): a
   `CGO_ENABLED=0` darwin build fails closed on the state tree's
   extended-ACL checks.
