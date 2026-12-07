@@ -9,7 +9,9 @@ is self-sufficient (it installs kind-ocp itself, so it works under
 idempotent. Inputs, defaults, outputs, and input validation are
 documented in the actions' metadata:
 [create](../.github/actions/create/action.yml) and
-[delete](../.github/actions/delete/action.yml).
+[delete](../.github/actions/delete/action.yml). To install a release
+asset in your own step instead of using the actions, see
+[Install](../README.md#install) in the README.
 
 One job's steps (a `jobs:` excerpt):
 
@@ -35,13 +37,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # a malformed, empty, or wrong-shaped clusters output must fail the step, not skip the loop
-          entries="$(jq -er '
-            if type == "object" and length > 0
-               and all(.[]; (.kubeconfig | type == "string" and length > 0)
-                           and (.context | type == "string" and length > 0))
-            then to_entries[] | {kubeconfig: .value.kubeconfig, context: .value.context} | tojson
-            else error("clusters output is not a non-empty object of {kubeconfig, context}") end
+          # the clusters output must be exactly one JSON document of
+          # non-empty {kubeconfig, context} strings, or the step fails
+          # before the loop runs
+          entries="$(jq -sce '
+            if length != 1 then error("clusters output is not exactly one JSON document") else .[0] end
+            | if type == "object" and length > 0
+                 and all(.[]; (.kubeconfig | type == "string" and length > 0)
+                             and (.context | type == "string" and length > 0))
+              then to_entries[] | {kubeconfig: .value.kubeconfig, context: .value.context}
+              else error("clusters output is not a non-empty object of {kubeconfig, context}") end
           ' <<<"$CLUSTERS")" || exit $?
           while IFS= read -r entry; do
             kubeconfig="$(jq -r '.kubeconfig' <<<"$entry")"

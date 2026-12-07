@@ -14,26 +14,23 @@ CO proof carry their own pinned inputs, documented where they live:
 catalog's bump procedure below. All of them are covered by the same
 weekly [staleness report](#pins-staleness-job-weekly).
 
-Digests shown abbreviated (`…`) are identifiers for cross-reference;
-the full digests live in the source constants.
-
-| Input | Default (pin) | Override |
+| Input | Pin | Override |
 |---|---|---|
-| kind node image | `kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed` | `kindNodeImage` — [config/defaults.go](../config/defaults.go) |
-| OLM release | `v0.46.0` (release manifests verified against reviewed SHA-256 digests `2ecd51a3…`, `3a6cd5ca…`) | `layers.olm.version` (an override has no reviewed digest) — [internal/layers/olm/olm.go](../internal/layers/olm/olm.go) |
-| OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` — [internal/layers/olm/olm.go](../internal/layers/olm/olm.go) |
-| openshift/api CRDs | the exact commit go.mod pins (`v0.0.0-20261017154047-f94a02c852f1`), manifests digest-verified at fetch | [go.mod](../go.mod) + `make generate` — deliberately not a config knob |
-| platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | [internal/layers/platformobjects/pins.go](../internal/layers/platformobjects/pins.go) + `make regenerate` |
-| service-ca operator (layer) | `github.com/openshift/service-ca-operator@65de774e…` (release-5.2), image `origin-service-ca-operator@sha256:9606cda7…`, payload version `5.2.0`; source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests` | constants in [internal/layers/serviceca/pins.go](../internal/layers/serviceca/pins.go) — see the service-ca bullet below |
-| scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | `layers.scc-admission.builderImage` (must be digest-pinned) — [internal/layers/sccadmission/render.go](../internal/layers/sccadmission/render.go) |
-| scc-admission scope | watched namespaces `scc-probe` and `openshift-service-ca`, injected UID `1001` | `layers.scc-admission.*` — [internal/layers/sccadmission/render.go](../internal/layers/sccadmission/render.go) |
-| route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | [internal/layers/routeshim/render.go](../internal/layers/routeshim/render.go) — deliberately not a config knob |
-| route-shim scope | watched namespace `default` | `layers.route-shim.*` — [internal/layers/routeshim/render.go](../internal/layers/routeshim/render.go) |
-| monitoring catalog (layer) | the operatorhub.io bundle `prometheus@sha256:edcb67e4…` (CSV `0.70.0`), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `internal/layers/monitoring/catalog` | constants in [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins) — `make pin-monitoring-catalog` |
-| monitoring proof exporter builder | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins) — deliberately not a config knob |
-| kind-ocp release (consumer actions) | `v0.2.1` via `go install` | `kind_ocp_version` action input — [create](../.github/actions/create/action.yml) and [delete](../.github/actions/delete/action.yml) action.yml |
-| Go toolchain (consumer actions) | `1.27.4` (the pinned release's go.mod minimum) | `go_version` action input — [create](../.github/actions/create/action.yml) and [delete](../.github/actions/delete/action.yml) action.yml |
-| actions used by the consumer actions | `actions/setup-go v7.1.0` (create + delete), `actions/checkout v7.0.1` (self-test), SHA-pinned | edit [create](../.github/actions/create/action.yml) and [delete](../.github/actions/delete/action.yml) action.yml and [action-self-test.yaml](../.github/workflows/action-self-test.yaml) (see the consumer-actions bullet below) |
+| kind node image | `DefaultKindNodeImage` — [config/defaults.go](../config/defaults.go) | the `kindNodeImage` config key |
+| OLM release | `DefaultVersion` with `reviewedReleaseDigests` — [internal/layers/olm/olm.go](../internal/layers/olm/olm.go) | `layers.olm.version` (no reviewed digest) |
+| OLM configmap registry image | `DefaultConfigmapRegistryImage` — [internal/layers/olm/olm.go](../internal/layers/olm/olm.go) | `layers.olm.configmapRegistryImage` |
+| openshift/api CRDs | the go.mod requirement, plus the generated pin file [pin_gen.go](../internal/layers/openshiftapicrds/pin_gen.go) — [go.mod](../go.mod) | none — `go get` and `make generate`, deliberately not a config knob |
+| platform-objects content | `KubeAPIServerOperatorCommit` and `KubeControllerManagerOperatorCommit` — [internal/layers/platformobjects/pins.go](../internal/layers/platformobjects/pins.go) | none — `make regenerate` |
+| service-ca operator | the constants (`OperatorCommit`, `OperatorImage`, …) — [internal/layers/serviceca/pins.go](../internal/layers/serviceca/pins.go) | none — see the bump bullet below |
+| scc-admission builder image | `DefaultBuilderImage` — [internal/layers/sccadmission/render.go](../internal/layers/sccadmission/render.go) | `layers.scc-admission.builderImage` (must be digest-pinned) |
+| scc-admission scope | `defaultWatchedNamespaces` and `defaultRunAsUser` — [internal/layers/sccadmission/render.go](../internal/layers/sccadmission/render.go) | `layers.scc-admission.watchedNamespaces`, `.runAsUser` |
+| route-shim builder image | `DefaultBuilderImage` — [internal/layers/routeshim/render.go](../internal/layers/routeshim/render.go) | none — deliberately not a config knob |
+| route-shim scope | `defaultWatchedNamespace` — [internal/layers/routeshim/render.go](../internal/layers/routeshim/render.go) | `layers.route-shim.watchedNamespaces` |
+| monitoring catalog | the constants (`BundleImage`, `CatalogServerImage`, `CraneVersion`) — [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins) | none — `make pin-monitoring-catalog` |
+| monitoring proof exporter builder | `BuilderImage` — [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins) | none — deliberately not a config knob |
+| kind-ocp release (consumer actions) | the `kind_ocp_version` default — [create](../.github/actions/create/action.yml) and [delete](../.github/actions/delete/action.yml) action.yml | the `kind_ocp_version` action input |
+| Go toolchain (consumer actions) | the `go_version` default — the same two action.yml | the `go_version` action input |
+| actions used by the consumer actions | the SHA-pinned steps in the two action.yml and [action-self-test.yaml](../.github/workflows/action-self-test.yaml) | none — see the consumer-actions bullet below |
 
 ## Bump and maintenance policy
 
@@ -228,10 +225,6 @@ CI pins (the golangci-lint-action input in
 [ci.yaml](../.github/workflows/ci.yaml)) from source with a current
 local toolchain
 (`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version>`).
-
-## CI
-
-CI is [ci.yaml](../.github/workflows/ci.yaml).
 
 ## Pins-staleness job (weekly)
 
