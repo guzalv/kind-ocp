@@ -27,11 +27,11 @@ the binary and its `SHA256SUMS` — not the script itself: that is
 always whatever `main` serves at the moment. `--bin-dir <dir>`
 overrides the destination.
 
-In CI, do not pipe the fetch. A pipeline reports only the last
-process's status, so a failed download can exit 0 with nothing
-installed — and a binary already on the runner then runs instead of
-the pin. Fetch the script to a private file and stop the step on
-every failure:
+In CI, do not pipe the fetch. A pipeline without `pipefail`
+reports only the last process's status, so a failed download can
+exit 0 with nothing installed — and a binary already on the runner
+then runs instead of the pin. Fetch the script to a private file
+and stop the step on every failure:
 
 ```sh
 tmp="$(mktemp)" || exit $?
@@ -63,12 +63,13 @@ where the daemon emulates amd64 — on macOS, see
 [pitfalls](docs/troubleshooting.md#macos-pitfalls).
 
 The commands below assume a shell with no `KIND_OCP_*` variables set
-and a daemon where the default `kind-ocp` prefix is unused. `delete`
-removes every cluster named `<prefix>-<i>` — including clusters
-kind-ocp did not create — and the prefix's state directory, so on a
-daemon shared with other kind users pass an unused `--prefix` to
-every kind-ocp command below and use the cluster name it prints
-(`<prefix>-1`) in the `kind-ocp kubeconfig` line.
+and the default `kind-ocp` prefix unused in Docker and in the state
+root. `delete` removes every cluster named `<prefix>-<i>` —
+including clusters kind-ocp did not create — and the prefix's state
+directory even when no matching container remains. Where the daemon
+or the state root is shared with other kind users, pass an unused
+`--prefix` to every kind-ocp command below and use the cluster name
+it prints (`<prefix>-1`) in the `kind-ocp kubeconfig` line.
 
 ```sh
 kind-ocp create && # 1 cluster: kind-ocp-1, profile full
@@ -77,10 +78,10 @@ kubectl --kubeconfig "$kubeconfig" get nodes &&
 kubectl --kubeconfig "$kubeconfig" get clusterversion   # the config.openshift.io API is served
 ```
 
-The `&&` chain gates every step. A failed `create` can leave a live
-cluster with a working kubeconfig, so a successful inspection would
-not mean a working cluster. An empty `--kubeconfig` value would make
-kubectl fall back to the ambient kubeconfig.
+A failed `create` can leave a live cluster with a working
+kubeconfig, so a successful inspection would not mean a working
+cluster. An empty `--kubeconfig` value would make kubectl fall back
+to the ambient kubeconfig.
 
 ```sh
 kind-ocp verify

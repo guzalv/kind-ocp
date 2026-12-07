@@ -36,7 +36,7 @@ explicit host, so it does not test hostless admission.
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
 | 7 | `service-ca` | upstream service-ca-operator, installed without the CVO | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
 | 8 | `route-shim` | a Go controller giving Routes in its watched namespaces a NodePort exposure path (one NodePort Service per Route, owned by the Route) | a throwaway Route is fetched back through its NodePort, then cleaned up |
-| 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one kind-scale Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener closed to workloads |
+| 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener closed to workloads |
 
 - **scc-admission** is an *emulation*, not an implementation, of
   OpenShift SCC admission. It reads only pod-level
@@ -104,10 +104,10 @@ layers:                     # per-layer settings; each layer documents its own
     runAsUser: 1001
 ```
 
-`watchedNamespaces` replaces the whole list. Wherever the service-ca
-layer also applies, keep `openshift-service-ca` in it: that layer's
-operand pods need a UID injected at admission, and a rollout without
-it fails naming this cause.
+Wherever the service-ca layer also applies, keep
+`openshift-service-ca` in `watchedNamespaces`: that layer's operand
+pods need a UID injected at admission, and a rollout without it
+fails naming this cause.
 
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles
@@ -129,8 +129,6 @@ bump procedure, are inventoried by `make check-pins` — see
 
 - `create` runs cluster 1 alone (it establishes the shared kind
   network and pulls the node image) and clusters 2..N concurrently.
-  Failures name the cluster and layer, keep the clusters in place
-  for a retry, and print the cleanup command.
 - State lives under
   `${XDG_STATE_HOME:-~/.local/state}/kind-ocp/<prefix>/` — kubeconfigs
   (cluster-admin credentials) at 0600, directories 0700. Every access
@@ -155,16 +153,14 @@ bump procedure, are inventoried by `make check-pins` — see
 - **Route exposure runs through route-shim, not a router.** The
   `Route` CRD is the real one, digest-verified. The shim reconciles
   Routes only in the namespaces `layers.route-shim.watchedNamespaces`
-  lists — `default` alone unless overridden. A Route admitted in
-  scope gets a NodePort Service, and that Service is its whole
-  exposure path. There is no router-side TLS termination: `edge`
-  Routes are refused, and a `reencrypt` Route is admitted with
-  passthrough semantics, so the client sees the backend's own
-  certificate. The shim does not configure DNS — a client reaches
-  the Route through a node IP and the NodePort of the Service it
-  owns. The verify probe fetches from a pod inside the cluster, so
-  a passing verify does not prove that path reachable from outside
-  the cluster.
+  lists — `default` alone unless overridden. There is no
+  router-side TLS termination: `edge` Routes are refused, and a
+  `reencrypt` Route is admitted with passthrough semantics, so the
+  client sees the backend's own certificate. The shim does not
+  configure DNS — a client reaches the Route through a node IP and
+  the NodePort of the Service it owns. The verify probe fetches from
+  a pod inside the cluster, so a passing verify does not prove that
+  path reachable from outside the cluster.
 - No StackRox or Compliance Operator deployment as product
   functionality (examples and verification only).
 - The service-ca layer's CA rotation is untested — the automated

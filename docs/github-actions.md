@@ -7,10 +7,11 @@ and contexts (never credential content), and then verifies the
 clusters. The clusters output is written before verify runs, so a
 failed verify still leaves it populated for debugging steps under
 `if: always()`. `delete` is self-sufficient (it installs kind-ocp
-itself, so it works under `if: always()` even when create failed
-during its own setup) and idempotent. It needs the `prefix` output,
-and `create`'s input validation can fail before that output exists —
-hence the `prefix != ''` guard on the example's delete step.
+itself) and idempotent, so it works under `if: always()` even when
+create failed during its own setup — once create has emitted the
+`prefix` output. `create`'s input validation can fail before that
+output exists, hence the `prefix != ''` guard on the example's
+delete step.
 Inputs, defaults, outputs, and input validation are documented in
 the actions' metadata:
 [create](../.github/actions/create/action.yml) and
@@ -75,10 +76,11 @@ jobs:
 - `count` and `profile` are passed as flags only when non-empty.
   `count` defaults to `2` in the action, so a config file governs it
   only when the caller sets the input empty. `profile` defaults
-  empty, so a config file governs it unless the caller sets the
-  input.
-- Create and delete must run in the same job: the state-root default
-  derives from `RUNNER_TEMP`, which differs across jobs.
+  empty, so a config file governs it unless the caller supplies a
+  non-empty profile.
+- Create, the consumers, and delete must run in one job: hosted
+  jobs do not share the runner's Docker daemon or local kubeconfig
+  files.
 - Keep `kind_ocp_version` and `go_version` aligned between create
   and delete.
 - Ephemeral GitHub-hosted runners only. A name prefix is not

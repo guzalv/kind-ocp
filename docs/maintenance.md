@@ -49,8 +49,9 @@ The example recipes' pins are documented where they live:
   validate through `ValidateManifests` in
   [catalog.go](../internal/layers/monitoring/catalog/catalog.go).
 - **Strimzi catalog (example)**: run `make test` after
-  `make pin-strimzi-catalog` — only the catalog assembly test proves
-  the regenerated stream fits its ConfigMap's 1MiB bound.
+  `make pin-strimzi-catalog` — the regeneration command does not
+  check the assembled size, and the catalog's assembly fails a
+  stream that does not fit its ConfigMap's 1MiB bound.
 - **consumer actions**: the `kind_ocp_version` input default is kept
   identical in
   [create](../.github/actions/create/action.yml) and
@@ -59,7 +60,7 @@ The example recipes' pins are documented where they live:
   actions are SHA-pinned with a version comment, the same discipline
   as [ci.yaml](../.github/workflows/ci.yaml). A bump is: edit the
   files, run [tools/local-gate.sh](../tools/local-gate.sh) `all`
-  (needs Docker and network), and dispatch the
+  (the script's header lists its prerequisites), and dispatch the
   [self-test workflow](../.github/workflows/action-self-test.yaml)
   remotely and require green.
 
@@ -101,15 +102,14 @@ Cutting a release:
 5. Publish: `gh release edit vX.Y.Z --draft=false`, or the release
    page's publish button.
 
-A failed run: fix the cause and re-run the failed jobs. A run that
-failed after the create leaves a draft behind, and the next run
-refuses it — delete that draft before re-running: open the
+A run that failed after the create leaves a draft behind, and the
+next run refuses it — delete that draft before re-running: open the
 repository's Releases page, find the draft for the tag, open it,
 confirm it is the one marked Draft, and delete it there. Do not
 delete by tag name from the CLI: a tag can carry both a draft and a
 published release, and a tag-scoped delete can hit either. Never
-delete a published release to re-run a build: a published release
-was validated by a human; fix forward with a new tag.
+delete a published release to re-run a build — fix forward with a
+new tag.
 
 ## Lint toolchain
 
