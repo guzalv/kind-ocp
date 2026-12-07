@@ -22,7 +22,7 @@ and `scc-admission` (its operand pods rely on the UID injection);
 only with the IngressController domain `platform-objects` applies —
 without that layer it gets a defined refusal (`Admitted=False`
 naming the missing source). route-shim's own verify probe sets an
-explicit host, so a subset without `platform-objects` still verifies.
+explicit host, so it does not test hostless admission.
 
 | # | Layer | What it applies | What verify checks |
 |---|---|---|---|
@@ -32,7 +32,7 @@ explicit host, so a subset without `platform-objects` still verifies.
 | 4 | `openshift-api-crds` | the real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached per state root | every CRD Established with the real schema |
 | 5 | `platform-objects` | platform singletons and the standard SCC set, regenerated from pinned upstream commits | the SCC set, the control-plane ConfigMaps, populated singleton status |
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
-| 7 | `service-ca` | the origin service-ca-operator rendered verbatim from its pinned upstream manifests, installed CVO-less | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live |
+| 7 | `service-ca` | the origin service-ca-operator rendered verbatim from its pinned upstream manifests, installed CVO-less | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
 | 8 | `route-shim` | a Go controller giving Routes a NodePort exposure path (one NodePort Service per Route, owned by the Route) | a throwaway Route is fetched back through its NodePort, then cleaned up |
 | 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one kind-scale Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; the web listener closed to workloads |
 
@@ -72,8 +72,9 @@ Config file (YAML, passed with `--config` or `KIND_OCP_CONFIG`), env
 (`--prefix`, `--count`, `--profile`, `--state-root`) resolve in that
 order: flag over env over file over default. The whole file is decoded
 before any value is overlaid, so a file that fails to decode — a YAML
-syntax error, an unknown key, a value of the wrong type such as
-`count: not-a-number` — fails every command, `list` and `delete`
+syntax error, an unknown field outside the per-layer settings (those
+are decoded when the layer applies), a value of the wrong type such
+as `count: not-a-number` — fails every command, `list` and `delete`
 included. `--count` and `--profile` are read by `create` alone: the
 other commands never read their flag values or their env variables, so
 a malformed `KIND_OCP_COUNT` is ignored by them. Flag syntax is still
@@ -134,8 +135,11 @@ or bump each, are in
   for a retry, and print the cleanup command.
 - State lives under
   `${XDG_STATE_HOME:-~/.local/state}/kind-ocp/<prefix>/` — kubeconfigs
-  (cluster-admin credentials) at 0600, the tree 0700, verified on
-  every access: ownership, privacy, and no symlinks, with macOS
+  (cluster-admin credentials) at 0600, directories 0700. Every access
+  verifies the path it uses, from the filesystem root down: ancestor
+  directories may be shared and may be symlinks, each checked and
+  resolved hop by hop, while the state root and everything below it
+  must be caller-owned, private, and symlink-free, with macOS
   extended ACLs checked too.
 - Each record binds to the cluster's instance ID (the kube-system
   namespace UID) once the nodes are Ready and before any layer
@@ -148,19 +152,10 @@ or bump each, are in
   `create` — installs a real Compliance Operator through OLM from the
   catalog committed in this repo and waits for real `ocp4-cis` scan
   results.
-- The **service-ca check** — part of `verify` on every full-profile
-  cluster — proves the serving-cert annotation contract live: an
-  annotated Service's minted secret chains cryptographically to the
-  published CA, and an annotated ConfigMap's injected bundle anchors
-  it.
 - The **[Strimzi example](../examples/strimzi)** proves cross-cluster
-  MirrorMaker 2 replication end to end: a topic produced on cluster
-  1's source Kafka is readable from every target cluster's own
-  Kafka.
-- The **[StackRox example](../examples/stackrox)** deploys Central on
-  one cluster and Sensors on the others, and proves cross-cluster
-  NodePort reachability and the Sensors registered and reporting
-  HEALTHY in Central.
+  MirrorMaker 2 replication end to end.
+- The **[StackRox example](../examples/stackrox)** proves cross-cluster
+  NodePort reachability and Sensors reporting HEALTHY in Central.
 
 Not proven: CA rotation on the service-ca layer (the automated
 13-month rotation and intermediate-CA bridge are untested; the initial

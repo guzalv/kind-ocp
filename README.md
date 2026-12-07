@@ -1,6 +1,6 @@
 # kind-ocp
 
-kind-ocp is a CLI that creates N kind clusters (default 1) on one
+kind-ocp is a CLI that creates one or more kind clusters on one
 Docker daemon and applies a configurable set of OpenShift layers to
 each. It is not OpenShift — see
 [Scope and limitations](docs/reference.md#scope-and-limitations).
@@ -25,13 +25,21 @@ each. It is not OpenShift — see
 
 ## Quick start
 
+The commands below assume a shell with no `KIND_OCP_*` variables set
+and a daemon where the default `kind-ocp` prefix is unused. `delete`
+removes every cluster named `<prefix>-<i>` — including clusters
+kind-ocp did not create — and the prefix's state directory, so on a
+daemon shared with other kind users pass an unused `--prefix` to
+every kind-ocp command below and use the cluster name it prints
+(`<prefix>-1`) in the kubeconfig lines.
+
 The install line pipes [install.sh](install.sh) from this
 repository's `main` branch into `bash`; the pipe executes whatever
 `main` serves, so read the script before running it. The script
 resolves the newest published release and installs the
-checksum-verified binary to `~/.local/bin`. Each tag's
-[GitHub release](https://github.com/guzalv/kind-ocp/releases) carries
-the four platform binaries
+checksum-verified binary to `~/.local/bin`. Published
+[releases](https://github.com/guzalv/kind-ocp/releases) carry the
+four platform binaries
 (`kind-ocp-{linux,darwin}-{amd64,arm64}`) and `SHA256SUMS` for manual
 download.
 
@@ -42,11 +50,6 @@ kind-ocp create                    # 1 cluster: kind-ocp-1, profile full
 kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get nodes
 kubectl --kubeconfig "$(kind-ocp kubeconfig kind-ocp-1)" get clusterversion   # the config.openshift.io API is served
 ```
-
-`delete` removes every cluster named `<prefix>-<i>` — including
-clusters kind-ocp did not create — and the prefix's state directory.
-On a daemon shared with other kind users, run `create` and `delete`
-with an unused `--prefix`.
 
 ```sh
 kind-ocp verify

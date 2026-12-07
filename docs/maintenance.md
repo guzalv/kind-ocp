@@ -19,27 +19,30 @@ the full digests live in the source constants.
 
 | Input | Default (pin) | Override |
 |---|---|---|
-| kind node image | `kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed` | `kindNodeImage` |
-| OLM release | `v0.46.0` (release manifests verified against reviewed SHA-256 digests `2ecd51a3…`, `3a6cd5ca…`) | `layers.olm.version` (an override has no reviewed digest) |
-| OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` |
-| openshift/api CRDs | the exact commit go.mod pins (`v0.0.0-20261017154047-f94a02c852f1`), manifests digest-verified at fetch | bump go.mod + `make generate` — deliberately not a config knob |
-| platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | `make regenerate` |
-| service-ca operator (layer) | `github.com/openshift/service-ca-operator@65de774e…` (release-5.2), image `origin-service-ca-operator@sha256:9606cda7…`, payload version `5.2.0`; source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests` | constants in `internal/layers/serviceca/pins.go` — see the service-ca bullet below |
-| scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | `layers.scc-admission.builderImage` (must be digest-pinned) |
-| scc-admission scope | watched namespaces `scc-probe` and `openshift-service-ca` (an override replaces the whole list), injected UID `1001` | `layers.scc-admission.*` |
-| route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | deliberately not a config knob — the pin is the layer's constant |
-| route-shim scope | watched namespace `default` (consumer-neutral) | `layers.route-shim.*` |
-| monitoring catalog (layer) | the operatorhub.io bundle `prometheus@sha256:edcb67e4…` (CSV `0.70.0`), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `internal/layers/monitoring/catalog` | constants in `internal/layers/monitoring/monitoringpins` — `make pin-monitoring-catalog` |
-| monitoring proof exporter builder | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | deliberately not a config knob — the pin is the layer's constant |
-| kind-ocp release (consumer actions) | `v0.2.1` via `go install` | `kind_ocp_version` action input |
-| Go toolchain (consumer actions) | `1.27.4` (the pinned release's go.mod minimum) | `go_version` action input |
-| actions used by the consumer actions | `actions/setup-go v7.1.0` (create + delete), `actions/checkout v7.0.1` (self-test), SHA-pinned | edit `.github/actions/{create,delete}/action.yml` and `.github/workflows/action-self-test.yaml` (see the consumer-actions bullet below) |
+| kind node image | `kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed` | `kindNodeImage` — [config/defaults.go](../config/defaults.go) |
+| OLM release | `v0.46.0` (release manifests verified against reviewed SHA-256 digests `2ecd51a3…`, `3a6cd5ca…`) | `layers.olm.version` (an override has no reviewed digest) — [internal/layers/olm/olm.go](../internal/layers/olm/olm.go) |
+| OLM configmap registry image | `quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709ea…` | `layers.olm.configmapRegistryImage` — [internal/layers/olm/olm.go](../internal/layers/olm/olm.go) |
+| openshift/api CRDs | the exact commit go.mod pins (`v0.0.0-20261017154047-f94a02c852f1`), manifests digest-verified at fetch | [go.mod](../go.mod) + `make generate` — deliberately not a config knob |
+| platform-objects content | regenerated from upstream commits `51052506…` (kube-apiserver-operator) and `cd45079d…` (kube-controller-manager-operator) | [internal/layers/platformobjects/pins.go](../internal/layers/platformobjects/pins.go) + `make regenerate` |
+| service-ca operator (layer) | `github.com/openshift/service-ca-operator@65de774e…` (release-5.2), image `origin-service-ca-operator@sha256:9606cda7…`, payload version `5.2.0`; source manifests committed under `internal/layers/serviceca/manifests/sources`, SHA-pinned in `SourceDigests` | constants in [internal/layers/serviceca/pins.go](../internal/layers/serviceca/pins.go) — see the service-ca bullet below |
+| scc-admission builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | `layers.scc-admission.builderImage` (must be digest-pinned) — [internal/layers/sccadmission/render.go](../internal/layers/sccadmission/render.go) |
+| scc-admission scope | watched namespaces `scc-probe` and `openshift-service-ca`, injected UID `1001` | `layers.scc-admission.*` — [internal/layers/sccadmission/render.go](../internal/layers/sccadmission/render.go) |
+| route-shim builder image | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | [internal/layers/routeshim/render.go](../internal/layers/routeshim/render.go) — deliberately not a config knob |
+| route-shim scope | watched namespace `default` | `layers.route-shim.*` — [internal/layers/routeshim/render.go](../internal/layers/routeshim/render.go) |
+| monitoring catalog (layer) | the operatorhub.io bundle `prometheus@sha256:edcb67e4…` (CSV `0.70.0`), served by `opm:v1.73.0@sha256:e5a62206…`; manifests committed under `internal/layers/monitoring/catalog` | constants in [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins) — `make pin-monitoring-catalog` |
+| monitoring proof exporter builder | `docker.io/library/golang:1.27.4-alpine@sha256:70bd7dde…` | [internal/layers/monitoring/monitoringpins](../internal/layers/monitoring/monitoringpins) — deliberately not a config knob |
+| kind-ocp release (consumer actions) | `v0.2.1` via `go install` | `kind_ocp_version` action input — [create](../.github/actions/create/action.yml) and [delete](../.github/actions/delete/action.yml) action.yml |
+| Go toolchain (consumer actions) | `1.27.4` (the pinned release's go.mod minimum) | `go_version` action input — [create](../.github/actions/create/action.yml) and [delete](../.github/actions/delete/action.yml) action.yml |
+| actions used by the consumer actions | `actions/setup-go v7.1.0` (create + delete), `actions/checkout v7.0.1` (self-test), SHA-pinned | edit [create](../.github/actions/create/action.yml) and [delete](../.github/actions/delete/action.yml) action.yml and [action-self-test.yaml](../.github/workflows/action-self-test.yaml) (see the consumer-actions bullet below) |
 
 ## Bump and maintenance policy
 
-- **Node image**: change the pin (config or default), run `make test`
-  and `make integration`. A node-image bump means new clusters —
-  kind-ocp does not upgrade nodes in place; `delete` and re-create.
+- **Node image**: edit the pin (config or default) and the matching
+  `sigs.k8s.io/kind` requirement in [go.mod](../go.mod) together —
+  the node image is the kind release's, and the library kind-ocp
+  embeds must be that release — then `make test` and `make
+  integration`. A node-image bump means new clusters — kind-ocp
+  does not upgrade nodes in place; `delete` and re-create.
 - **OLM release**: bump `DefaultVersion` in
   [internal/layers/olm/olm.go](../internal/layers/olm/olm.go), review
   the new release's
@@ -59,9 +62,11 @@ the full digests live in the source constants.
   also move `trackedStableChannel` in `tools/check-pins/cincinnati.go`
   to that cycle's stable minor — the weekly staleness check compares
   the pin against that channel's newest payload.
-- **platform-objects**: `make regenerate` refetches the pinned upstream
-  commits, splices between the managed markers, and records fixtures;
-  review the diff like any vendored content.
+- **platform-objects**: edit the two commit pins in
+  [internal/layers/platformobjects/pins.go](../internal/layers/platformobjects/pins.go),
+  then `make regenerate` — it refetches the pinned upstream commits,
+  splices between the managed markers, and records fixtures. Review
+  the diff like any vendored content.
 - **service-ca operator (layer)**: every pin lives in
   [internal/layers/serviceca/pins.go](../internal/layers/serviceca/pins.go),
   and the constants' comments carry the probing and provenance rules.
@@ -139,12 +144,13 @@ the full digests live in the source constants.
   `make pin-monitoring-catalog` expecting byte-identical output.
 - **Layer builder images (scc-admission, route-shim, monitoring)**:
   the three Docker Hub golang builder pins are each layer's own
-  constant, deliberately independent and bumpable alone, and move
-  with go.mod's Go version — the built controllers
-  and the proof exporter compile with the toolchain that tests them.
-  A bump is: edit the layer's constant, run `make test` and
-  `make integration`. The route-shim and monitoring image tags derive
-  from the rendered build context, so a bump rolls the built image.
+  constant (see the table rows), deliberately independent and
+  bumpable alone, and move with go.mod's Go version — the built
+  controllers and the proof exporter compile with the toolchain that
+  tests them. A bump is: edit the layer's constant, run `make test`
+  and `make integration`. The route-shim and monitoring image tags
+  derive from the rendered build context, so a bump rolls the built
+  image.
 - **Consumer actions**: the `kind_ocp_version` input default
   (kept identical in `.github/actions/create/action.yml` and
   `.github/actions/delete/action.yml`), the `go_version` default (must satisfy
@@ -191,12 +197,13 @@ Cutting a release:
    runs are the reference; on a macOS machine with a Docker daemon,
    run the darwin state-walk smoke (the workflow's own darwin smoke
    is `--help` only: hosted macOS runners ship no daemon). Confirm
-   the tag still names the commit the draft's notes record
-   (`git ls-remote origin refs/tags/vX.Y.Z` — this repository's
-   lightweight tags name the commit directly). If the tag names
-   another commit, delete the draft and fix forward with a new tag —
-   never move a release
-   tag. The draft must carry exactly the five files.
+   the tag still names the commit the draft's notes record:
+   `git ls-remote origin "refs/tags/vX.Y.Z" "refs/tags/vX.Y.Z^{}"`
+   — the peeled `^{}` line is the commit an annotated tag marks, and
+   a lightweight tag has no `^{}` line (its own ref names the
+   commit). If the tag names another commit, delete the draft and
+   fix forward with a new tag — never move a release tag. The draft
+   must carry exactly the five files.
 5. Publish: `gh release edit vX.Y.Z --draft=false`, or the release
    page's publish button.
 
@@ -224,11 +231,7 @@ local toolchain
 
 ## CI
 
-Lint + unit on every PR; the Docker-gated integration suite (multi-cluster
-create/verify plus the Compliance Operator proof) on PRs carrying the
-`integration` label, on manual dispatch, and nightly. Actions are
-SHA-pinned, permissions are `contents: read`, no secrets. The workflow
-is [ci.yaml](../.github/workflows/ci.yaml).
+CI is [ci.yaml](../.github/workflows/ci.yaml).
 
 ## Pins-staleness job (weekly)
 
@@ -240,8 +243,8 @@ its recorded reason. The
 the report lives in the job's run log. Bump instructions for every
 drifted pin are in the report itself, one per entry.
 
-Exit semantics: the job is advisory. `make check-pins` exits 0 on
-any complete report — drift never fails the job. A non-zero exit
-means structural failure: refused arguments or an unreadable pin
-inventory. An upstream outage reports the entry as unknown, never as
-drift.
+Exit semantics: the job is advisory. `make check-pins` exits 0
+whenever it produced a complete report — drift never fails the job.
+A non-zero exit means a structural failure: the report could not be
+produced at all. An upstream outage reports the entry as unknown,
+never as drift.
