@@ -2050,7 +2050,7 @@ Decisions beyond the sources:
     extended asset validator, the check-pins entry with both
     registries wired, and the README/maintenance rows.
 
-  - [ ] 3a. **Opt-in worker nodes.** The re-scoped round
+  - [x] 3a. **Opt-in worker nodes.** The re-scoped round
     (2026-12-07) corrected three stale assumptions against the
     shipped Sensor code: the node-role discovery feature ships on
     stackrox master only (PR #24020, merged 2026-11-25 — no GA
@@ -2080,7 +2080,15 @@ Decisions beyond the sources:
     counts it: STOP and record — never force it. Hermetic tests for
     the new refusal paths; the existing layer Verify still passes
     on a worker-bearing cluster (the extra daemon pod in the
-    ownership proof).
+    ownership proof). — Landed as §15's increment-3a record: the
+    `workers` knob (default 0, the default shape byte-identical,
+    reuse refusal on a mismatch), kind worker nodes on the pinned
+    image with the control-plane-taint patch, the node-labels
+    worker extension, the ImagePuller pre-pull, the daemon-pod
+    re-synchronization, the monitoring control-plane pin, and the
+    readiness node-count gate — five review rounds, the live gates
+    re-proven on the merged tree, and the security round clean
+    (2026-12-08).
   - [ ] 3b. **The consumer proof.** Two clusters through the
     example: Central on 1 (default shape), Sensor on 2 with
     workers=1; the Sensor cluster's scc-admission watches
@@ -9669,3 +9677,82 @@ green (`-count=1`), `go vet` clean plain and integration-tagged,
 golangci-lint 0 issues, gofmt clean, `git diff --check` clean. The
 commit and the roadmap tick remain gated on review and security, per
 the PO's ordering.
+
+The interlude between the fifth round and the landing: the
+service-ca layer's pinned operator digest was garbage-collected
+upstream (the pin death recorded in §14's emergency repin,
+`84ce706` on main), and with it every fresh full-profile create —
+including this increment's gates — failed before the layers ran.
+The 3a tree was preserved whole as one WIP commit (`fcecf81`) and
+main merged in (`5c9b40a`: the repin, a docs round, and the
+`list -o json` feature; the merge's own record documents its
+conflict resolutions). The PO ordered the live gates re-run on
+the merged tree rather than citing the fifth round's timings,
+because that evidence ran against the dead pin's substrate.
+
+The merged-tree gates (2026-12-08, `5c9b40a`): static gates
+green — build, the full hermetic suite fresh (`-count=1`, 41
+packages), `go vet` clean plain and integration-tagged,
+golangci-lint 0 issues, gofmt clean, `git diff --check` clean.
+The three live gates, each on a fresh cluster:
+`TestMachineConfigLayerWithWorkerNode` PASS in 271.82 s (the
+pre-pull at workerNodes=1, the recovery armed and unfired with
+zero re-synchronized lines, the operator rendering its
+ControllerConfig, the machine-config-controller running, both
+pools at `status.machineCount=1` through the STOP gate with the
+unchanged rendered names
+`rendered-master-63e608dd…`/`rendered-worker-ed813759…` and the
+pinned `b995189b…` provenance, the daemon desired=2 with the
+recorded re-exec crash on both nodes, the cleanup deleting both
+nodes), `TestMachineConfigLayer` PASS in 238.04 s (single-node,
+no pre-pull, zero re-synchronization, rendered names
+byte-identical, the cleanup deleting the cluster), and
+`TestCreateWithMonitoringLayer` PASS in 320.61 s (the
+node-labels-less OLM+monitoring profile, the control-plane pin's
+own test, the cleanup deleting the cluster). No clusters left
+behind: each run's cleanup deleted its own, and the only other
+clusters on the daemon during the runs belonged to an unrelated
+in-flight integration run from another session (which cleaned up
+after itself) — a concurrency note, recorded because two of the
+three gates shared the Docker daemon with it and passed anyway.
+
+The security round — the first over the 3a diff, run after the
+live gates per the PO's ordering — found nothing to fix. Verified
+by reading the `8d3ac34..fcecf81` diff against the live tree and
+by first-hand checks: the re-synchronization's deletes are
+deadline-bounded on all three checkpoints (tick entry, recovery
+entry, immediately before every delete — `kube.PastDeadline`, the
+same predicate the shared poll consults), scoped twice to the
+DaemonSet's own pods (controlling-owner UID in the candidate
+filter, per-pod UID delete preconditions), stage-gated on the
+controller Deployment's absence, unreachable on the single-node
+shape, and hermetically proven in every refusal direction the
+record claims; the ImagePuller surface is one `docker exec …
+crictl pull <ref>` argv array per node container (no shell, no
+user-controllable string — the refs are the two pinned digest
+constants), refused loudly when the runtime lacks the capability
+and never wired in Verify; the control-plane-taint patch is a
+constant kubeadm patch applied only at workers > 0, the default
+shape byte-identical; the node-labels worker extension is an
+add-only server-side apply claiming exactly one label key, never
+touching a node that carries the master role without the
+control-plane one; the monitoring control-plane pin is placement
+only (the ingress boundary unchanged) with Verify requiring the
+exact single-key selector; the readiness check runs its LIST
+before the record read and applies the `Workers`+1 minimum only
+to a passing result. Supply chain: the 3a diff adds no image
+reference, registry, or digest — the two pre-pulled refs are the
+operator and sidecar pins that predate it, whose executable scans
+are already recorded — and `make check-pins` on the merged tree
+reports every 3a-relevant entry current (the three drifted
+entries are the known informational ones: the openshift/api
+module, the StackRox chart 500.0.1 release, the CO `:master`
+feed). The merge interaction is disjoint: `list -o json` emits
+its own pinned field set (the `workers` record field does not
+leak into it), `CachedKubeconfig` is additive, and the create
+JSON carries `workers` with `omitempty`, so the default shape's
+output is unchanged. The integration tests removed no assertions;
+the monitoring test strengthened (it now proves the pin on a
+profile without node-labels). With that, §7's 3a is ticked and
+the increment is committed; 3b (the consumer proof) remains the
+open checklist item.
