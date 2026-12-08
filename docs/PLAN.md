@@ -2086,7 +2086,10 @@ Decisions beyond the sources:
     image with the control-plane-taint patch, the node-labels
     worker extension, the ImagePuller pre-pull, the daemon-pod
     re-synchronization, the monitoring control-plane pin, and the
-    readiness node-count gate — five review rounds, the live gates
+    readiness node-count gate — six review rounds (the sixth moved
+    the re-synchronization's controller-Deployment stage gate to
+    immediately before its deletes, closing a reproduced
+    mid-observation stage-transition gap), the live gates
     re-proven on the merged tree, and the security round clean
     (2026-12-08).
   - [ ] 3b. **The consumer proof.** Two clusters through the
@@ -9756,3 +9759,57 @@ the monitoring test strengthened (it now proves the pin on a
 profile without node-labels). With that, §7's 3a is ticked and
 the increment is committed; 3b (the consumer proof) remains the
 open checklist item.
+
+The review round over the landed 3a (2026-12-09, on `816b548`)
+found one P1 and reproduced it before reporting: the
+re-synchronization read the controller Deployment stage gate
+before it read the DaemonSet and listed the pods, so a Deployment
+the operator applied during those reads — the daemon stage
+clearing under the recovery's own observation — was missed, and
+the recovery deleted both daemon pods after the chain had already
+passed the stage the gate exists to protect. The fix moves the
+existing GET after the cohort validation, immediately before the
+first delete: no new API call, the same fail-closed read handling
+(an unreadable Deployment is carried as the attempt's problem,
+never guessed past), the same UID-preconditioned deletes, the same
+deadline check before every delete. The doc comment states what
+the move does and does not buy: it orders the check against the
+mutation — the narrowest window the API offers — and is not an
+atomic guard across the two resources. The regression is its own
+direction in TestResyncStuckDaemonPods (a pod-LIST reactor that
+stages the controller Deployment mid-LIST; the expectation is zero
+deletes and both pods surviving), and it was proven against the
+pre-fix tree before landing: on the stashed pre-fix source it
+fails with exactly the reviewer's shape — two UID-preconditioned
+deletes (`pod-a-uid`, `pod-b-uid`) issued after the Deployment had
+landed. The absent-Deployment positive control (the stuck rollout
+deleting exactly the DaemonSet's own two pods) is unchanged and
+passing. The review's P2 — yaml.v3 silently truncating fractional
+floats in int config fields (`workers: 1.5` resolves to 1, a
+behavior `count` already had; wrong types are refused loudly and
+the 0..16 bound holds) — is deferred to a separate follow-up by
+the review's own instruction, recorded in future-work as
+`kind-ocp-strict-int-yaml`.
+
+The gates on the fixed tree (2026-12-09): build exit 0; the full
+hermetic suite fresh (`-count=1`, 41 packages, zero failures);
+`go vet` clean plain and integration-tagged; golangci-lint 0
+issues; gofmt clean; `git diff --check` clean. The worker live
+gate on a fresh cluster, the Docker daemon otherwise idle before
+and after: `TestMachineConfigLayerWithWorkerNode` PASS in 239.63 s
+— the pre-pull at workerNodes=1 (both pinned digests), the
+recovery armed and unfired with zero re-synchronized lines, the
+operator rendering its ControllerConfig, the machine-config-
+controller running, the daemon desired=2 with the recorded re-exec
+crash on both nodes and the sidecar ready on both, no MCD
+annotations on either node, both pools managed with the
+byte-identical rendered names
+(`rendered-master-63e608dd…`/`rendered-worker-ed813759…`,
+controller `b995189b…`, 4 sources each), both pools through the
+five-minute STOP gate at `status.machineCount=1`, the per-node
+daemon tally at one owned pod per node, every registered layer's
+Verify passing on the worker-bearing cluster, and the cleanup
+deleting the cluster. The single-node gate was not re-run: the
+recovery is unreachable on that shape (`workerBearing=false`), and
+the reorder touches only the recovery's own body — the hermetic
+suite covers the single-node directions unchanged.

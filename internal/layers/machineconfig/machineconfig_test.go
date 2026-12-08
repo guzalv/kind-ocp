@@ -544,8 +544,10 @@ func refusePodDeletes(t *testing.T, cs *fake.Clientset) {
 // duplicated on, or a container has not reached CrashLoopBackOff on,
 // never once the operator has applied the controller Deployment (the
 // daemon stage has passed; the Deployment's rollout is the wait's to
-// wait out), and an unreadable Deployment is reported rather than
-// guessed past — and touches nothing when it is not.
+// wait out) — including a Deployment applied while the recovery's
+// own cohort reads are in flight — and an unreadable Deployment is
+// reported rather than guessed past — and touches nothing when it is
+// not.
 func TestResyncStuckDaemonPods(t *testing.T) {
 	ctx := context.Background()
 
@@ -626,6 +628,30 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 		problem := resyncStuckDaemonPods(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes)
 		if problem == "" || !strings.Contains(problem, ControllerDeployment) || !strings.Contains(problem, "apiserver down") {
 			t.Fatalf("resyncStuckDaemonPods(unreadable controller Deployment) = %q, want the read error named", problem)
+		}
+	})
+
+	t.Run("a controller Deployment applied during the cohort reads deletes nothing", func(t *testing.T) {
+		// The review round's reproduced gap: the stage gate used to
+		// be read before the DaemonSet and pod reads, so a Deployment
+		// the operator applied during those reads — here landing
+		// inside the pod LIST — was missed, and the cohort was
+		// restarted after the daemon stage had already passed. The
+		// gate is the last read before the first delete, so the
+		// landed Deployment ends the attempt with zero deletes.
+		client, cs := daemonResyncWorld(t, 2)
+		cs.PrependReactor("list", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			stageControllerDeployment(t, cs)
+			return false, nil, nil
+		})
+		refusePodDeletes(t, cs)
+		if problem := resyncStuckDaemonPods(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes); problem != "" {
+			t.Fatalf("resyncStuckDaemonPods(stage cleared mid-read) = %q, want the inert no-op", problem)
+		}
+		for _, name := range []string{"daemon-a", "daemon-b"} {
+			if _, err := cs.Tracker().Get(podsGVR, OperatorNamespace, name); err != nil {
+				t.Errorf("the %s was restarted after the daemon stage had passed under the recovery's own reads: %v", name, err)
+			}
 		}
 	})
 

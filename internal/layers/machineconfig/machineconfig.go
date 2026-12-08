@@ -912,23 +912,24 @@ func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log
 
 // resyncStuckDaemonPods re-synchronizes the daemon pods when — and
 // only when — the operator's daemon rollout wait is demonstrably
-// stuck: the operator has not passed the daemon stage (the
-// controller Deployment is absent), the DaemonSet exists, reports
-// unavailable pods, and its pod cohort is complete and settled — one
-// active, bound pod it controls by UID on each node the layer's own
-// pre-bootstrap node list recorded (expectedNodes; the create's
-// readiness gate made that list the final node set, and the
-// DaemonSet's separately reconciled status is not proof the pods
-// cover those nodes), each showing the recorded daemon crash loop
-// (see daemonCrashLoopEvidence). A rollout that is merely slow or
-// pending — a recorded node without its pod yet, a pod still
-// scheduling, terminating, in a terminal phase, or duplicated on one
-// node, images still pulling — is left alone: restarting an
-// incomplete cohort is a partial restart, not a re-synchronization,
-// and it would stagger the pods further. The grace re-arms for the
-// next attempt. It returns a problem string for a failed attempt (a
-// read or delete the wait should carry as its observation) and ""
-// when the attempt succeeded or was correctly inert.
+// stuck: the DaemonSet exists, reports unavailable pods, and its pod
+// cohort is complete and settled — one active, bound pod it controls
+// by UID on each node the layer's own pre-bootstrap node list
+// recorded (expectedNodes; the create's readiness gate made that
+// list the final node set, and the DaemonSet's separately reconciled
+// status is not proof the pods cover those nodes), each showing the
+// recorded daemon crash loop (see daemonCrashLoopEvidence) — and the
+// operator has not passed the daemon stage, read as the controller
+// Deployment's absence immediately before the first delete. A rollout
+// that is merely slow or pending — a recorded node without its pod
+// yet, a pod still scheduling, terminating, in a terminal phase, or
+// duplicated on one node, images still pulling — is left alone:
+// restarting an incomplete cohort is a partial restart, not a
+// re-synchronization, and it would stagger the pods further. The
+// grace re-arms for the next attempt. It returns a problem string
+// for a failed attempt (a read or delete the wait should carry as its
+// observation) and "" when the attempt succeeded or was correctly
+// inert.
 //
 // The daemon stage is proven not passed by the controller
 // Deployment's absence, because the operator applies that Deployment
@@ -938,9 +939,15 @@ func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log
 // CrashLoopBackOff exactly as a stuck rollout's do. A present
 // Deployment means the wait's missing ControllerConfig is that later
 // rollout, not a stuck daemon rollout: the pods are left alone and
-// the ControllerConfig wait keeps waiting. A Deployment read that
-// fails outright is carried as the attempt's problem rather than
-// guessed past — an unreadable stage must not authorize deletes.
+// the ControllerConfig wait keeps waiting. The gate is read after
+// the cohort validation, immediately before the first delete, so a
+// Deployment the operator applied while the cohort was being read is
+// caught before anything is deleted; the gate read and the deletes
+// are separate API calls, so this is the narrowest window the API
+// offers, not an atomic guard across the two resources. A Deployment
+// read that fails outright is carried as the attempt's problem
+// rather than guessed past — an unreadable stage must not authorize
+// deletes.
 //
 // The deletion is bounded to the DaemonSet's own pods twice over:
 // the candidate list keeps only pods whose controlling owner
@@ -956,18 +963,6 @@ func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log
 // the deadline is re-checked immediately before each delete; an
 // attempt the deadline interrupts stops where it is.
 func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.Logger, expectedNodes []string) string {
-	// The stage gate: the operator applies this Deployment only after
-	// its daemon rollout wait passes, so its presence ends the
-	// stuck-rollout verdict — the missing ControllerConfig is this
-	// Deployment's rollout still in flight, and the daemon pods sit
-	// in CrashLoopBackOff through it exactly as a stuck rollout's do.
-	_, err := client.Clientset.AppsV1().Deployments(OperatorNamespace).Get(ctx, ControllerDeployment, metav1.GetOptions{})
-	switch {
-	case err == nil:
-		return ""
-	case !apierrors.IsNotFound(err):
-		return fmt.Sprintf("reading the %s Deployment: %v", ControllerDeployment, err)
-	}
 	ds, err := client.Clientset.AppsV1().DaemonSets(OperatorNamespace).Get(ctx, DaemonDaemonSet, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -1033,6 +1028,26 @@ func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.L
 			// rollout is not complete yet.
 			return ""
 		}
+	}
+	// The stage gate, read as the last call before the first delete:
+	// the operator applies this Deployment only after its daemon
+	// rollout wait passes, so its presence ends the stuck-rollout
+	// verdict — the missing ControllerConfig is this Deployment's
+	// rollout still in flight, and the daemon pods sit in
+	// CrashLoopBackOff through it exactly as a stuck rollout's do.
+	// Reading it after the cohort reads catches a stage the operator
+	// cleared while they were in flight — a Deployment landing between
+	// an earlier gate read and the deletes would restart pods whose
+	// rollout the chain had already cleared. The gate read and the
+	// deletes remain separate API calls: this orders the check against
+	// the mutation, it is not an atomic guard across the two
+	// resources.
+	_, err = client.Clientset.AppsV1().Deployments(OperatorNamespace).Get(ctx, ControllerDeployment, metav1.GetOptions{})
+	switch {
+	case err == nil:
+		return ""
+	case !apierrors.IsNotFound(err):
+		return fmt.Sprintf("reading the %s Deployment: %v", ControllerDeployment, err)
 	}
 	var deleted []string
 	for _, pod := range owned {
