@@ -8,7 +8,7 @@ package serviceca
 // manifest-list digest recorded beside it for provenance, re-probed
 // the day the pin was taken. The two pins are not cryptographically
 // bound, but the image's own build labels name the commit the
-// manifests are pinned at (vcs-ref 65de774e…, the same OperatorCommit
+// manifests are pinned at (vcs-ref 2d72dc1b…, the same OperatorCommit
 // below) — a pairing the pre-5.2 "same-era tag" convention could not
 // make. To bump either, edit it here, re-fetch the sources at the new
 // commit, re-render the operator asset, scan the new image's
@@ -26,16 +26,20 @@ const (
 	OperatorBranch = "release-5.2"
 
 	// OperatorCommit pins OperatorRepo: release-5.2, probed
-	// 2026-12-04. Every source under manifests/sources is this
+	// 2026-12-08. Every source under manifests/sources is this
 	// commit's bytes, and every digest in SourceDigests was computed
 	// from them. The pinned image's build labels carry the same
 	// commit as their vcs-ref.
-	OperatorCommit = "65de774e51f5a8e470b5392f1b9b4b17d9e2dd22"
+	OperatorCommit = "2d72dc1b20a9fc49edbac2b35be985cf09ecadaf"
 
 	// OperatorImage is the digest-pinned image both the operator and
 	// its operand run: the operand is the same image's `controller`
 	// subcommand (the CONTROLLER_IMAGE env the operator's render
-	// substitutes), so one digest pins both. Re-probed 2026-12-04.
+	// substitutes), so one digest pins both. Re-probed 2026-12-08
+	// (the 2026-12-04 pin was re-published under the same tag and
+	// garbage-collected, breaking every cold-daemon pull; the 5.2
+	// tag is an origin CI tag, not commit-mapped, so re-publishes
+	// are a standing hazard the weekly same-tag check watches for).
 	//
 	// The digest is the linux/amd64 PLATFORM MANIFEST digest inside
 	// the 5.2 tag's manifest list — not the list digest recorded in
@@ -53,7 +57,7 @@ const (
 	// and x/net v0.63.0 (CVE-2026-33814 fixed in v0.53.0). The full
 	// scan of the executable is recorded in PLAN §14's security-round
 	// record; every repin re-scans it (docs/maintenance.md).
-	OperatorImage = "quay.io/openshift/origin-service-ca-operator@sha256:9606cda7369488ccf9508de002ce90534546102b064e1cd6ad4e066d611dbf03"
+	OperatorImage = "quay.io/openshift/origin-service-ca-operator@sha256:75533f05330969a75508d6017b33220aef2020993ef660aba4e2a3216b51986f"
 
 	// OperatorImageTag is the quay.io tag the pinned digests were read
 	// from — the tag the weekly same-tag digest check re-reads.
@@ -63,7 +67,7 @@ const (
 	// recorded for provenance: the list whose only platform manifest
 	// is the one OperatorImage pins. Not the digest to deploy — see
 	// OperatorImage.
-	OperatorImageListDigest = "sha256:1bcd58b3fcb5fe4e509817b9a49b83c7bbf06299bfc4f6d3b97ccd8472180523"
+	OperatorImageListDigest = "sha256:ba91886260003a98fdbf1640f3f8d8731d46e9d4f44dcb8a30a6fd2ac49c3288"
 
 	// UpstreamFloatingImage is the image reference the pinned
 	// commit's Deployment carries in both places it appears — the

@@ -8191,3 +8191,45 @@ cluster deleted in cleanup. Scope held: the example's two values
 writers and their tests, the two READMEs' mode sections, the two
 P3 wordings, this record, and the §7 checkboxes — no layer,
 profile, pin, or workflow changes.
+
+**The 2026-12-08 emergency repin.** Upstream re-published the 5.2
+tag and garbage-collected the 2026-12-04 digest: every cold-daemon
+pull of `9606cda…` failed "no such manifest" — v0.3.0's full
+profile was broken for any daemon without the pinned bytes (every
+CI runner), first observed live by the machine-config round's
+verify node, whose integration gates failed bounded at the
+service-ca rollout before that round's own layer applied. The repin
+followed docs/maintenance.md's procedure exactly. New pins, probed
+2026-12-08: OperatorCommit `2d72dc1b…` (release-5.2 head; the new
+image's vcs-ref labels it the same commit, build date 20261130),
+OperatorImage the 5.2 tag's linux/amd64 platform manifest
+`75533f05…`, OperatorImageListDigest the tag's list
+`ba918862…` — noting for the record that the tag moved twice in
+two days (yesterday's probe saw list `5…`/platform `f…`, today's
+`ba9188…`/`75533f…`): the 5.2 tag is a floating origin CI
+artifact, and a same-tag re-publish remains a standing hazard the
+weekly check watches. The three commits between the old and new
+pins (OCPBUGS-153180, OCPBUGS-61981, both serving-cert operand
+bugfixes — failure-counter reset on secret-name change, stale
+error-annotation clearing) touch only controller Go code, tests,
+and ARCHITECTURE.md: all 13 committed source manifests are
+byte-identical at the new commit (SourceDigests unchanged, no
+manifest diff to review), the FeatureGate set the code queries is
+unchanged (ShortCertRotation, ConfigurablePKI, TLSGroupPreferences
+— the registered three), and PayloadVersion stays 5.2.0 (no
+version file moved; origin CI tags carry no git-side version).
+The executable re-scan, recorded per the standing supply-chain
+procedure: the binary reports `mod
+github.com/openshift/service-ca-operator
+v0.0.0-20261207200636-2d72dc1b20a9+dirty`, go1.26.10 (Red Hat
+1.26.10-1.el9_8, GO-2026-6090 still fixed), x/net v0.63.0
+(CVE-2026-33814 still fixed), k8s.io/apiserver v0.37.2. Binary-mode
+govulncheck: the same four findings as the recorded scan —
+GO-2026-6859, GO-2026-6975, GO-2026-6974, GO-2026-6505 — with the
+same reachability reasoning carried over, re-checked against this
+diff: the operand changes add no otel wiring, no TracerProvider,
+no MaxBytesReader handler, and no otlp exporter, so none of the
+four gains a path. The rendered asset regenerated (the header and
+both image refs), the render test's byte-identity holds, and the
+check-pins testdata re-recorded from the registry (the platform
+manifest's size is unchanged at 921 — only the digest moved).

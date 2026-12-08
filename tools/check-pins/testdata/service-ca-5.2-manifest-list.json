@@ -5,7 +5,7 @@
     {
       "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
       "size": 921,
-      "digest": "sha256:9606cda7369488ccf9508de002ce90534546102b064e1cd6ad4e066d611dbf03",
+      "digest": "sha256:75533f05330969a75508d6017b33220aef2020993ef660aba4e2a3216b51986f",
       "platform": {
         "architecture": "amd64",
         "os": "linux"
