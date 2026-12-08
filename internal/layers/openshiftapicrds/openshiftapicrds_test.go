@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -104,14 +105,19 @@ func TestDecodeCRD(t *testing.T) {
 
 // urlTransport serves canned bodies by full URL and records every
 // request, so the cache tests replay fetches network-free and can
-// assert exactly which URLs were fetched.
+// assert exactly which URLs were fetched. Its request log is
+// mutex-guarded: the single-flight test drives it from several
+// goroutines at once.
 type urlTransport struct {
+	mu       sync.Mutex
 	bodies   map[string][]byte
 	requests []string
 }
 
 func (t *urlTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.mu.Lock()
 	t.requests = append(t.requests, req.URL.String())
+	t.mu.Unlock()
 	body, ok := t.bodies[req.URL.String()]
 	if !ok {
 		return &http.Response{
@@ -459,6 +465,57 @@ func TestLoadCRDs(t *testing.T) {
 		if cached || len(objs) != len(CRDSources) || len(tr.requests) != len(CRDSources) {
 			t.Fatalf("loadCRDs(empty dir) = (%d objs, cached %v, %d fetches), want a full cold fetch",
 				len(objs), cached, len(tr.requests))
+		}
+	})
+
+	t.Run("a cold concurrent wave fetches each source once, not once per cluster", func(t *testing.T) {
+		env := cacheEnv(t)
+		tr := moduleTransport(t)
+		const callers = 3
+
+		var wg sync.WaitGroup
+		cached := make([]bool, callers)
+		errs := make([]error, callers)
+		for i := range callers {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_, cached[i], errs[i] = loadCRDs(ctx, env, tr)
+			}(i)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent cold loadCRDs %d: %v", i, err)
+			}
+		}
+		// Exactly one fetch per source: the wave must not download the
+		// pin's manifests once per cluster.
+		want := make([]string, 0, len(CRDSources))
+		for _, src := range CRDSources {
+			url, err := ManifestURL(ModuleCommit, src.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, url)
+		}
+		got := slices.Clone(tr.requests)
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("fetched %d URLs for %d concurrent cold loads, want one per source (%d):\ngot  %v\nwant %v",
+				len(got), callers, len(want), got, want)
+		}
+		// Exactly one caller performed the fetch; the rest waited and
+		// served from the cache it populated.
+		fetchers := 0
+		for _, c := range cached {
+			if !c {
+				fetchers++
+			}
+		}
+		if fetchers != 1 {
+			t.Errorf("%d callers fetched, want exactly one (the rest serve from the populated cache)", fetchers)
 		}
 	})
 }

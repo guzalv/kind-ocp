@@ -973,6 +973,7 @@ func TestVerifyCrossClusterNodePortRefusesSwappedKubeconfig(t *testing.T) {
 	prov.apiEndpoints["p-2"] = []netip.AddrPort{netip.MustParseAddrPort("10.42.0.2:6443")}
 	prov.mu.Unlock()
 	replacement := clientsetFor("uid-replacement-instance", corev1.ConditionTrue)
+	var callsMu sync.Mutex
 	calls := map[string]int{}
 	client.clientset = func(path string) (kubernetes.Interface, error) {
 		name := ""
@@ -984,11 +985,16 @@ func TestVerifyCrossClusterNodePortRefusesSwappedKubeconfig(t *testing.T) {
 		if name == "" {
 			return nil, fmt.Errorf("no fake apiserver for kubeconfig %s", path)
 		}
+		// Guarded: create's wave constructs both clusters' clientsets
+		// at the same time.
+		callsMu.Lock()
 		calls[name]++
+		swapped := name == "p-2" && calls["p-2"] >= 3
+		callsMu.Unlock()
 		// p-2's clientset constructions after the identity check (its
 		// second) hand back the replacement: the kubeconfig file was
 		// swapped to a same-name cluster in between.
-		if name == "p-2" && calls["p-2"] >= 3 {
+		if swapped {
 			return replacement, nil
 		}
 		return byCluster[name], nil
@@ -998,7 +1004,9 @@ func TestVerifyCrossClusterNodePortRefusesSwappedKubeconfig(t *testing.T) {
 	if _, err := client.Create(ctx); err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	callsMu.Lock()
 	calls = map[string]int{} // count verify's constructions only
+	callsMu.Unlock()
 
 	results, err := client.Verify(ctx, nil)
 	if err != nil {

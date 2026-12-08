@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -37,7 +38,10 @@ import (
 // A file that is a symlink, or not a private caller-owned regular
 // file, is refused: the state boundary's rule, never self-healed into
 // a replacement. Two concurrent Applies of the same pin write
-// identical bytes and are safe without locks.
+// identical bytes and are safe without locks; a single flight per
+// cache directory keeps a cold concurrent wave from also downloading
+// each source once per cluster — the first caller fetches, the rest
+// wait and serve from the cache it populated.
 
 // crdFileSuffix extends a CRD's name into its cache file name, the
 // PoC's staging convention.
@@ -50,6 +54,31 @@ type crdCache struct {
 
 // fileName is a CRD's cache file name.
 func fileName(crdName string) string { return crdName + crdFileSuffix }
+
+// flightMu and flights serialize the load-classify-fetch path per
+// cache directory, process-wide: the directory name embeds the pin, so
+// one flight covers exactly one pin's cache. Create applies every
+// cluster's layers concurrently, and without the flight a cold wave
+// would download each pinned source once per cluster; concurrent
+// identical writes were already safe, so only the redundant downloads
+// go. Each caller still loads and verifies the bytes itself.
+var (
+	flightMu sync.Mutex
+	flights  = map[string]*sync.Mutex{}
+)
+
+// flightFor acquires the single flight for dir and returns its unlock.
+func flightFor(dir string) (unlock func()) {
+	flightMu.Lock()
+	mu, ok := flights[dir]
+	if !ok {
+		mu = &sync.Mutex{}
+		flights[dir] = mu
+	}
+	flightMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
 
 // loadCRDs returns the layer's 20 CRD manifests, from the cache when
 // every entry verifies, and with only the missing or corrupt entries
@@ -67,6 +96,8 @@ func loadCRDs(ctx context.Context, env layers.Env, transport http.RoundTripper) 
 	if err != nil {
 		return nil, false, fmt.Errorf("preparing the CRD cache directory: %w", err)
 	}
+	unlock := flightFor(dir)
+	defer unlock()
 	cache := crdCache{dir: dir}
 
 	objs, missing, err := cache.load()

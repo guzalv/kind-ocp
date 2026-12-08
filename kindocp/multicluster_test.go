@@ -19,7 +19,7 @@ import (
 )
 
 // concurrentLayer is a recording layer safe for the concurrent wave:
-// clusters 2..N apply their layers at the same time, so everything it
+// every cluster applies its layers at the same time, so everything it
 // touches is mutex-guarded.
 type concurrentLayer struct {
 	name string
@@ -50,24 +50,29 @@ func (l *concurrentLayer) appliedClusters() []string {
 	return slices.Clone(l.applied)
 }
 
-// rendezvousLayer proves the wave concurrent: the first Apply passes
-// straight through (cluster 1 runs alone), and every later Apply blocks
-// until two are inside Apply at once. A sequential wave deadlocks the
-// second Apply against its timeout and fails the create.
+// rendezvousLayer proves the wave concurrent: every Apply blocks until
+// count Applies are inside Apply at once. A sequential (or partially
+// concurrent) wave deadlocks each Apply against its timeout and fails
+// the create.
 type rendezvousLayer struct {
-	name string
+	name  string
+	count int
+	// timeout bounds the wait for the last cluster to arrive; the
+	// default is generous for CI, and the sequential-wave test shortens
+	// it.
+	timeout time.Duration
 
-	mu       sync.Mutex
-	passed   int // applies that already ran to completion
-	inflight map[string]bool
-	release  chan struct{}
-	once     sync.Once
+	mu      sync.Mutex
+	inside  int // Applies currently between entry and exit
+	release chan struct{}
+	once    sync.Once
 }
 
-func newRendezvousLayer() *rendezvousLayer {
+func newRendezvousLayer(count int) *rendezvousLayer {
 	return &rendezvousLayer{
 		name:     "rendezvous",
-		inflight: map[string]bool{},
+		count:    count,
+		timeout:  10 * time.Second,
 		release:  make(chan struct{}),
 	}
 }
@@ -76,26 +81,22 @@ func (l *rendezvousLayer) Name() string { return l.name }
 
 func (l *rendezvousLayer) Apply(_ context.Context, env layers.Env) error {
 	l.mu.Lock()
-	first := l.passed == 0
-	if !first {
-		l.inflight[env.ClusterName] = true
-	}
-	two := len(l.inflight) >= 2
+	l.inside++
+	all := l.inside >= l.count
 	l.mu.Unlock()
-	if two {
-		l.once.Do(func() { close(l.release) })
-	}
-	if first {
+	defer func() {
 		l.mu.Lock()
-		l.passed++
+		l.inside--
 		l.mu.Unlock()
-		return nil
+	}()
+	if all {
+		l.once.Do(func() { close(l.release) })
 	}
 	select {
 	case <-l.release:
 		return nil
-	case <-time.After(10 * time.Second):
-		return fmt.Errorf("cluster %s: no second concurrent apply within 10s — the wave ran sequentially", env.ClusterName)
+	case <-time.After(l.timeout):
+		return fmt.Errorf("cluster %s: not all %d applies in flight within %s — the wave did not run fully concurrently", env.ClusterName, l.count, l.timeout)
 	}
 }
 
@@ -116,8 +117,8 @@ func newConcurrentClient(t *testing.T, count int, layer layers.Layer) *Client {
 }
 
 // TestCreateConcurrentClustersCompleteStateIsolated is the N=3
-// acceptance: cluster 1 runs alone, clusters 2 and 3 run concurrently,
-// and no per-cluster state corrupts — every record completes and the
+// acceptance: all three clusters run in one concurrent wave, and no
+// per-cluster state corrupts — every record completes and the
 // kubeconfigs land under their own cluster directories.
 func TestCreateConcurrentClustersCompleteStateIsolated(t *testing.T) {
 	layer := &concurrentLayer{name: "one"}
@@ -164,14 +165,28 @@ func TestCreateConcurrentClustersCompleteStateIsolated(t *testing.T) {
 	}
 }
 
-// TestCreateClustersTwoThroughNRunConcurrently pins the concurrency
-// itself: the Applies for clusters 2 and 3 must overlap in time — the
+// TestCreateRunsAllClustersConcurrently pins the concurrency itself:
+// the Applies for all three clusters must overlap in time — the
 // rendezvous layer fails the create when they do not.
-func TestCreateClustersTwoThroughNRunConcurrently(t *testing.T) {
-	client := newConcurrentClient(t, 3, newRendezvousLayer())
+func TestCreateRunsAllClustersConcurrently(t *testing.T) {
+	client := newConcurrentClient(t, 3, newRendezvousLayer(3))
 
 	if _, err := client.Create(context.Background()); err != nil {
-		t.Fatalf("create: %v (the wave clusters never applied concurrently)", err)
+		t.Fatalf("create: %v (the clusters never applied concurrently)", err)
+	}
+}
+
+// TestRendezvousLayerFailsASequentialWave pins the instrument's
+// negative property: driven one Apply at a time, the layer times out
+// instead of letting a not-fully-concurrent wave pass.
+func TestRendezvousLayerFailsASequentialWave(t *testing.T) {
+	layer := newRendezvousLayer(3)
+	layer.timeout = 250 * time.Millisecond
+	for _, cluster := range []string{"p-1", "p-2", "p-3"} {
+		err := layer.Apply(context.Background(), layers.Env{ClusterName: cluster})
+		if err == nil || !strings.Contains(err.Error(), "did not run fully concurrently") {
+			t.Errorf("sequential apply for %s = %v, want the not-fully-concurrent timeout", cluster, err)
+		}
 	}
 }
 
@@ -212,29 +227,69 @@ func TestCreateConcurrentFailuresAreAggregated(t *testing.T) {
 	}
 }
 
-// TestCreateClusterOneFailureStopsTheWave: cluster 1's create is the
-// gate — when it fails, clusters 2..N are never started.
-func TestCreateClusterOneFailureStopsTheWave(t *testing.T) {
+// TestCreateClusterOneFailureAggregatesWithTheWave: a failure in any
+// cluster — cluster 1 included — stops nothing. The wave runs to
+// completion, the error names every failing cluster in plan order, and
+// the successful sibling's record completes and is reported.
+func TestCreateClusterOneFailureAggregatesWithTheWave(t *testing.T) {
 	cfg := testConfig(t, 3, "full")
 	prov := newFakeProvisioner()
 	prov.mu.Lock()
 	prov.createErr["p-1"] = errors.New("docker exploded")
 	prov.mu.Unlock()
+	layer := &concurrentLayer{
+		name: "one",
+		failAt: map[string]error{
+			"p-3": errors.New("second failure"),
+		},
+	}
 	reg := layers.NewRegistry()
-	if err := reg.Register(&concurrentLayer{name: "one"}); err != nil {
+	if err := reg.Register(layer); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 
-	_, err := client.Create(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "cluster p-1") || !strings.Contains(err.Error(), "docker exploded") {
-		t.Fatalf("create = %v, want the cluster-1 failure naming the cluster", err)
+	records, err := client.Create(context.Background())
+	if err == nil {
+		t.Fatal("create succeeded over two failing clusters, want an aggregate error")
 	}
+	// Plan order: cluster p-1's failure is named before cluster p-3's.
+	msg := err.Error()
+	i1 := strings.Index(msg, "cluster p-1")
+	i3 := strings.Index(msg, "cluster p-3")
+	if i1 < 0 || i3 < 0 || i1 > i3 {
+		t.Errorf("error %q does not name both failures in plan order (p-1 at %d, p-3 at %d)", msg, i1, i3)
+	}
+	for _, substr := range []string{"docker exploded", "second failure"} {
+		if !strings.Contains(msg, substr) {
+			t.Errorf("error %q does not mention %q", msg, substr)
+		}
+	}
+	// The wave ran to completion: the cluster-1 failure stopped nothing,
+	// and the sibling clusters were provisioned and reached the layer.
 	prov.mu.Lock()
 	created := slices.Clone(prov.created)
 	prov.mu.Unlock()
-	if len(created) != 0 {
-		t.Errorf("provisioned = %v, want nothing after the cluster-1 failure", created)
+	slices.Sort(created)
+	if !slices.Equal(created, []string{"p-2", "p-3"}) {
+		t.Errorf("provisioned = %v, want p-2 and p-3 despite the cluster-1 failure", created)
+	}
+	if applied := layer.appliedClusters(); !slices.Contains(applied, "p-2") || !slices.Contains(applied, "p-3") {
+		t.Errorf("layer applied to %v, want both p-2 and p-3 (the wave completes)", applied)
+	}
+	// The successful sibling is still reported alongside the error.
+	if len(records) != 1 || records[0].Name != "p-2" || records[0].Status != state.StatusComplete {
+		t.Errorf("records = %+v, want only the successful, complete p-2", records)
+	}
+	if rec, found, _ := client.store.Record("p-2"); !found || rec.Status != state.StatusComplete {
+		t.Errorf("p-2 record = (%v, %v), want complete", rec, found)
+	}
+	if rec, found, _ := client.store.Record("p-3"); !found || rec.Status != state.StatusPending {
+		t.Errorf("p-3 record = (%v, %v), want pending (kept for debugging, retry converges)", rec, found)
+	}
+	if _, found, _ := client.store.Record("p-1"); found {
+		t.Error("p-1 record exists, want none (it failed at provisioning, before any record was written)")
 	}
 }
 

@@ -134,16 +134,18 @@ func fromStateRecord(r state.Record) Record {
 	}
 }
 
-// Create creates every configured cluster and applies its layers: cluster 1
-// alone first, then clusters 2..N concurrently. On failure the error names
-// each failing cluster and step; clusters are left in place for debugging
-// (AC-1.7). The concurrent wave runs to completion and aggregates: an error
-// in one cluster neither cancels the others mid-layer nor hides their
-// outcomes behind the first failure.
+// Create creates every configured cluster and applies its layers: all N
+// clusters in one concurrent wave. On failure the error names each failing
+// cluster and step in plan order; clusters are left in place for debugging
+// (AC-1.7). The wave runs to completion and aggregates: an error in one
+// cluster — cluster 1 included — neither cancels the others mid-layer nor
+// hides their outcomes behind the first failure.
 //
-// Cluster 1 runs first by itself because its create establishes the shared
-// kind network and pulls the pinned node image that every later cluster
-// depends on. A failure there stops the run before any other cluster starts.
+// Every cluster starts in the same wave because nothing cluster-scoped is
+// shared ahead of it: kind's network-ensure is concurrency-safe by design
+// (an already-exists creation error is tolerated), and the Docker daemon
+// deduplicates concurrent pulls of the same digest, so a sequential first
+// cluster would shield nothing at roughly twice the run's wall time.
 //
 // Every profile is resolved — and every defined profile validated against
 // the registry, selected or not — before the first cluster is provisioned,
@@ -192,14 +194,8 @@ func (c *Client) Create(ctx context.Context) ([]Record, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rec, err := c.createCluster(ctx, plans[0])
-	if err != nil {
-		return nil, fmt.Errorf("cluster %s: %w", plans[0].name, err)
-	}
-	records[0] = fromStateRecord(rec)
-
 	var wg sync.WaitGroup
-	for i := 1; i < len(plans); i++ {
+	for i, plan := range plans {
 		wg.Add(1)
 		go func(i int, plan clusterPlan) {
 			defer wg.Done()
@@ -212,7 +208,7 @@ func (c *Client) Create(ctx context.Context) ([]Record, error) {
 				return
 			}
 			records[i] = fromStateRecord(rec)
-		}(i, plans[i])
+		}(i, plan)
 	}
 	wg.Wait()
 
