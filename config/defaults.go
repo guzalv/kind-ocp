@@ -32,6 +32,12 @@ const (
 	// maxCount is a safety cap: a typo like --count 100 would otherwise
 	// attempt to boot 100 kind clusters on one Docker daemon.
 	maxCount = 64
+
+	// maxWorkersPerCluster caps a per-cluster worker count, the same
+	// typo guard maxCount gives the cluster count: every worker is a
+	// full kind node container on the same Docker daemon. Sixteen is
+	// far above any multi-node need this substrate serves.
+	maxWorkersPerCluster = 16
 )
 
 // DefaultStateRoot returns the default state root:

@@ -4,8 +4,15 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/builtin"
@@ -61,7 +68,11 @@ func TestMachineConfigLayer(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("records = %d, want 1", len(records))
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() {
+		if _, err := client.Delete(ctx); err != nil {
+			t.Logf("cleanup delete: %v", err)
+		}
+	})
 
 	// Every check passes and every registered layer's check ran —
 	// presence, not just the absence of failures, so a verify that
@@ -112,4 +123,237 @@ func TestMachineConfigLayer(t *testing.T) {
 		t.Logf("cluster %s: the %s pool is managed: %s (controller %s, %d sources)",
 			records[0].Name, pool, provenance.RenderedConfig, provenance.ControllerVersion, provenance.Sources)
 	}
+}
+
+// TestMachineConfigLayerWithWorkerNode is the MCO roadmap item's
+// increment 3a: the opt-in per-cluster worker node (config
+// clusters.<name>.workers: 1, default 0) on a full-profile cluster.
+// The increment's probe-first gate is the worker pool contract: the
+// real MCO counts a node only toward its primary pool (master defers
+// over worker and custom), so the worker MachineConfigPool can report
+// status.machineCount=1 only if a real non-master node exists and the
+// node-labels layer's worker extension labeled it. The test fails
+// loudly when the MCO never counts the worker — never skips, never
+// forces, never writes pool status itself: a failure here is a STOP
+// and record, per the checklist.
+//
+// The node shape is also asserted directly: exactly one control-plane
+// node (master-labeled) and one worker node carrying
+// node-role.kubernetes.io/worker with neither control-plane nor
+// master role. Every registered layer's Verify then runs on the
+// worker-bearing cluster — for the machine-config layer that includes
+// the live sidecar proof over the daemon DaemonSet's pods, which now
+// includes the worker node's daemon pod — and the daemon Deployment's
+// per-node coverage is read independently: one daemon pod per node.
+//
+// The prefix is random per run; the worker rides the same pinned node
+// image as the control-plane node (the provider's shape, regression-
+// tested hermetically), so the create cost is one extra kind node
+// join beside the increment-2 cluster's.
+func TestMachineConfigLayerWithWorkerNode(t *testing.T) {
+	requireDocker(t)
+	ctx := context.Background()
+	prefix := randomPrefix(t)
+	cluster := prefix + "-1"
+
+	reg := builtin.NewRegistry()
+	client, cfg := testClientAt(t, prefix, filepath.Join(t.TempDir(), "state"), func(cfg *config.Config) {
+		cfg.Count = 1
+		cfg.Profile = config.DefaultProfile
+		cfg.Clusters[cluster] = config.ClusterOverride{Workers: 1}
+	}, reg)
+
+	records, err := client.Create(ctx)
+	if err != nil {
+		t.Fatalf("create (profile %s, workers 1): %v", cfg.Profile, err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1", len(records))
+	}
+	if records[0].Workers != 1 {
+		t.Errorf("record workers = %d, want 1 (the shape the create was asked for)", records[0].Workers)
+	}
+	t.Cleanup(func() {
+		if _, err := client.Delete(ctx); err != nil {
+			t.Logf("cleanup delete: %v", err)
+		}
+	})
+
+	// The node shape, read directly: one control-plane node and one
+	// worker node, each carrying exactly the role labels its side of
+	// the node-labels contract converges.
+	kubeconfig, err := client.Kubeconfig(ctx, cluster)
+	if err != nil {
+		t.Fatalf("kubeconfig for %s: %v", cluster, err)
+	}
+	apiClient, err := kube.NewClient(kubeconfig)
+	if err != nil {
+		t.Fatalf("building Kubernetes clients: %v", err)
+	}
+	nodes, err := apiClient.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("listing the nodes: %v", err)
+	}
+	if len(nodes.Items) != 2 {
+		t.Fatalf("nodes = %d, want 2 (one control-plane, one worker): %v", len(nodes.Items), nodeNames(nodes.Items))
+	}
+	var controlPlane, worker []string
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		_, cp := node.Labels["node-role.kubernetes.io/control-plane"]
+		// The control-plane taint suppression, read live: the
+		// provider's kubeadm patch exists so OpenShift's operators —
+		// which tolerate the master-keyed taint, not kind's
+		// control-plane-keyed one — can schedule on the master node
+		// the way they do on every single-node kind-ocp cluster.
+		for _, taint := range node.Spec.Taints {
+			if taint.Key == "node-role.kubernetes.io/control-plane" && taint.Effect == corev1.TaintEffectNoSchedule {
+				t.Errorf("%s node %s carries %s:%s — the kubeadm patch that suppresses it on worker-bearing clusters did not take effect",
+					roleOf(cp), node.Name, taint.Key, taint.Effect)
+			}
+		}
+		// A missing label and a non-empty value are both deviations;
+		// the map read collapses them into one comparison, so each
+		// assertion checks the key's presence too.
+		masterValue, masterPresent := node.Labels["node-role.kubernetes.io/master"]
+		workerValue, workerPresent := node.Labels["node-role.kubernetes.io/worker"]
+		switch {
+		case cp:
+			controlPlane = append(controlPlane, node.Name)
+			if !masterPresent || masterValue != "" {
+				t.Errorf("control-plane node %s does not carry the empty-string master label: %v", node.Name, node.Labels)
+			}
+			// Whether the control-plane node also carries the worker
+			// label is the real MCO's own call, not the layer's: with
+			// mastersSchedulable=true the MCO's node controller adds
+			// it (upstream makeMasterNodeSchedulable). Recorded, never
+			// asserted — the pool counting below is unaffected either
+			// way, because the MCO counts a node only toward its
+			// primary pool and master defers over worker.
+			t.Logf("control-plane node %s labels: %v", node.Name, node.Labels)
+		default:
+			worker = append(worker, node.Name)
+			if !workerPresent || workerValue != "" {
+				t.Errorf("worker node %s does not carry the empty-string worker label: %v", node.Name, node.Labels)
+			}
+			if _, ok := node.Labels["node-role.kubernetes.io/master"]; ok {
+				t.Errorf("worker node %s carries the master label: it would be counted toward the master pool, never the worker pool", node.Name)
+			}
+		}
+	}
+	if len(controlPlane) != 1 || len(worker) != 1 {
+		t.Fatalf("node roles: control-plane %v, worker %v, want exactly one each", controlPlane, worker)
+	}
+
+	// Every registered layer's check passes on the worker-bearing
+	// cluster — the increment-2 Verify unchanged, now covering the
+	// worker node's daemon pod in its live sidecar proof.
+	results, err := client.Verify(ctx, []string{cluster})
+	if err != nil {
+		t.Fatalf("verify (profile %s, workers 1): %v", cfg.Profile, err)
+	}
+	requireAllPassAndLayerChecks(t, results, reg.Names(), "on a worker-bearing cluster")
+
+	// The daemon DaemonSet's coverage, read independently: one daemon
+	// pod per node (the DaemonSet selects every linux node), so the
+	// ownership proof above really did cover the worker's pod. Only
+	// pods the DaemonSet controls by UID are tallied — a same-label
+	// foreign pod must not pass as coverage.
+	daemonSet, err := apiClient.Clientset.AppsV1().DaemonSets(machineconfig.OperatorNamespace).Get(ctx,
+		machineconfig.DaemonDaemonSet, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the %s DaemonSet: %v", machineconfig.DaemonDaemonSet, err)
+	}
+	daemonPods, err := apiClient.Clientset.CoreV1().Pods(machineconfig.OperatorNamespace).List(ctx,
+		metav1.ListOptions{LabelSelector: "k8s-app=" + machineconfig.DaemonDaemonSet})
+	if err != nil {
+		t.Fatalf("listing the %s pods: %v", machineconfig.DaemonDaemonSet, err)
+	}
+	daemonNodes := map[string]int{}
+	for i := range daemonPods.Items {
+		pod := &daemonPods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.UID != daemonSet.UID {
+			continue
+		}
+		daemonNodes[pod.Spec.NodeName]++
+	}
+	for _, node := range append(controlPlane, worker...) {
+		if daemonNodes[node] != 1 {
+			t.Errorf("daemon pods on %s = %d, want exactly one (the DaemonSet selects every linux node)", node, daemonNodes[node])
+		}
+	}
+
+	// The probe-first gate: the worker pool counts the worker node —
+	// bounded, because the MCO's node controller reconciles pools on
+	// its own informer cadence — and its rendered config is the
+	// pinned controller's.
+	poolGVR := schema.GroupVersionResource{Group: "machineconfiguration.openshift.io", Version: "v1", Resource: "machineconfigpools"}
+	// The read takes the poll's context, so the five-minute STOP gate
+	// below is a true bound on it — a stalled GET is abandoned at the
+	// deadline, not after it.
+	poolMachineCount := func(ctx context.Context, pool string) (int64, error) {
+		live, err := apiClient.Dynamic.Resource(poolGVR).Get(ctx, pool, metav1.GetOptions{})
+		if err != nil {
+			return 0, err
+		}
+		count, found, err := unstructured.NestedInt64(live.Object, "status", "machineCount")
+		if err != nil {
+			return 0, err
+		}
+		if !found {
+			return 0, fmt.Errorf("the %s pool reports no status.machineCount", pool)
+		}
+		return count, nil
+	}
+	for _, pool := range []string{machineconfig.MasterPool, machineconfig.WorkerPool} {
+		want := int64(1)
+		if err := kube.WaitForCondition(ctx, 5*time.Minute,
+			fmt.Sprintf("the %s pool to count its machine", pool),
+			fmt.Sprintf("the %s pool's status.machineCount never reached %d — the MCO did not count the node; this is the increment's STOP gate, never something to force", pool, want),
+			func(ctx context.Context) (bool, string) {
+				count, err := poolMachineCount(ctx, pool)
+				if err != nil {
+					return false, err.Error()
+				}
+				if count == want {
+					return true, ""
+				}
+				return false, fmt.Sprintf("status.machineCount = %d, want %d", count, want)
+			}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, pool := range []string{machineconfig.MasterPool, machineconfig.WorkerPool} {
+		provenance, err := machineconfig.ReadPoolProvenance(ctx, kubeconfig, pool)
+		if err != nil {
+			t.Errorf("cluster %s: reading the %s pool's provenance: %v", cluster, pool, err)
+			continue
+		}
+		if provenance.RenderedConfig == "" || provenance.Sources == 0 {
+			t.Errorf("cluster %s: the %s pool's provenance is thin: %+v", cluster, pool, provenance)
+		}
+		if provenance.ControllerVersion != machineconfig.OperatorCommit {
+			t.Errorf("cluster %s: the %s pool's rendered config was generated by controller version %q, want exactly the pinned %q",
+				cluster, pool, provenance.ControllerVersion, machineconfig.OperatorCommit)
+		}
+		t.Logf("cluster %s: the %s pool is managed: %s (controller %s, %d sources)",
+			cluster, pool, provenance.RenderedConfig, provenance.ControllerVersion, provenance.Sources)
+	}
+}
+
+func nodeNames(nodes []corev1.Node) []string {
+	names := make([]string, 0, len(nodes))
+	for i := range nodes {
+		names = append(names, nodes[i].Name)
+	}
+	return names
+}
+
+func roleOf(controlPlane bool) string {
+	if controlPlane {
+		return "control-plane"
+	}
+	return "worker"
 }

@@ -178,7 +178,7 @@ func TestClusterInstanceID(t *testing.T) {
 func TestWaitForNodesReady(t *testing.T) {
 	t.Run("ready immediately", func(t *testing.T) {
 		cs := fake.NewSimpleClientset(node("a", corev1.ConditionTrue))
-		if err := WaitForNodesReady(context.Background(), cs, time.Minute); err != nil {
+		if err := WaitForNodesReady(context.Background(), cs, 1, time.Minute); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -192,15 +192,48 @@ func TestWaitForNodesReady(t *testing.T) {
 				t.Error(err)
 			}
 		}()
-		if err := WaitForNodesReady(context.Background(), cs, 30*time.Second); err != nil {
+		if err := WaitForNodesReady(context.Background(), cs, 1, 30*time.Second); err != nil {
 			t.Fatalf("expected readiness after polling: %v", err)
+		}
+	})
+
+	t.Run("a Ready control plane does not satisfy a worker-bearing create", func(t *testing.T) {
+		// The worker registers late: the control-plane node is Ready
+		// from the first tick, and the wait must stay open until the
+		// requested second node appears and is Ready — kind joins
+		// worker nodes after the control plane answers.
+		cs := fake.NewSimpleClientset(node("control-plane", corev1.ConditionTrue))
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			if err := cs.Tracker().Add(node("worker", corev1.ConditionFalse)); err != nil {
+				t.Error(err)
+			}
+			if _, err := cs.CoreV1().Nodes().UpdateStatus(context.Background(), node("worker", corev1.ConditionTrue), metav1.UpdateOptions{}); err != nil {
+				t.Error(err)
+			}
+		}()
+		if err := WaitForNodesReady(context.Background(), cs, 2, 30*time.Second); err != nil {
+			t.Fatalf("expected readiness once the late worker registered: %v", err)
+		}
+	})
+
+	t.Run("a worker that never appears fails naming the shortfall", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(node("control-plane", corev1.ConditionTrue))
+		err := WaitForNodesReady(context.Background(), cs, 2, 50*time.Millisecond)
+		if err == nil {
+			t.Fatal("expected a timeout error while the worker was missing")
+		}
+		for _, substr := range []string{"nodes not Ready", "1 node(s) Ready, want at least 2"} {
+			if !strings.Contains(err.Error(), substr) {
+				t.Errorf("error %q does not mention %q", err, substr)
+			}
 		}
 	})
 
 	t.Run("timeout names the not-ready node", func(t *testing.T) {
 		cs := fake.NewSimpleClientset(node("a", corev1.ConditionFalse))
 		start := time.Now()
-		err := WaitForNodesReady(context.Background(), cs, 50*time.Millisecond)
+		err := WaitForNodesReady(context.Background(), cs, 1, 50*time.Millisecond)
 		if err == nil {
 			t.Fatal("expected a timeout error")
 		}
@@ -218,7 +251,7 @@ func TestWaitForNodesReady(t *testing.T) {
 
 	t.Run("timeout with zero nodes", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
-		err := WaitForNodesReady(context.Background(), cs, 50*time.Millisecond)
+		err := WaitForNodesReady(context.Background(), cs, 1, 50*time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "no nodes found") {
 			t.Fatalf("error = %v, want a zero-nodes timeout error", err)
 		}
@@ -228,7 +261,7 @@ func TestWaitForNodesReady(t *testing.T) {
 		cs := fake.NewSimpleClientset(node("a", corev1.ConditionFalse))
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		err := WaitForNodesReady(ctx, cs, time.Minute)
+		err := WaitForNodesReady(ctx, cs, 1, time.Minute)
 		if err == nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("error = %v, want context.Canceled", err)
 		}
@@ -254,7 +287,7 @@ func TestWaitForNodesReadyStalledResponseIsBounded(t *testing.T) {
 	}
 
 	start := time.Now()
-	err = WaitForNodesReady(context.Background(), cs, 250*time.Millisecond)
+	err = WaitForNodesReady(context.Background(), cs, 1, 250*time.Millisecond)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("a stalled response must not produce success, even when the late answer says every node is Ready")
@@ -732,7 +765,7 @@ func TestWaitForNodesReadyLateReadyAnswerAfterDeadlineRejected(t *testing.T) {
 	}
 
 	start := time.Now()
-	err = WaitForNodesReady(context.Background(), cs, 100*time.Millisecond)
+	err = WaitForNodesReady(context.Background(), cs, 1, 100*time.Millisecond)
 	if err == nil {
 		t.Fatal("an all-Ready answer that arrives after the deadline must not produce success")
 	}

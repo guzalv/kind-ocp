@@ -81,6 +81,13 @@ type Env struct {
 	// always nil in Verify: building is create-path work.
 	BuildImage func(ctx context.Context, ref, contextDir string) error
 
+	// PullImage pulls one image onto every node of the target cluster
+	// through the node runtime the kubelet uses. Nil when the
+	// provisioner lacks the capability (a layer needing it refuses to
+	// run rather than invoke a container-runtime CLI) and always nil in
+	// Verify: pulling mutates the cluster's nodes.
+	PullImage func(ctx context.Context, imageRef string) error
+
 	// Settings holds the raw per-layer configuration from the config
 	// file, keyed by layer name; layers consume their section via
 	// DecodeSettings.

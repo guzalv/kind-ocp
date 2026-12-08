@@ -2050,18 +2050,80 @@ Decisions beyond the sources:
     extended asset validator, the check-pins entry with both
     registries wired, and the README/maintenance rows.
 
-  - [ ] 3. **Prove the consumer contract end to end.** On a
-    kind-ocp cluster running the StackRox example in OpenShift
-    mode, Sensor discovers master/worker from the real MCPs, and
-    a custom pool add/role-key-change/remove reflects in the
-    discovered roles (Sensor maps pool-selector role keys, not
-    pool names, to scan roles — a pool-name-only rename changes
-    nothing it reads; the 2026-10-13 demo method: a labeled node,
-    a custom MCP, the reconciled role set — scope with po whether
-    the compliance-operator install belongs in the example or a
-    proof script). Nothing may be weakened to force a pass; what
-    the substrate cannot support gets recorded as a fidelity
-    limit.
+  - [ ] 3a. **Opt-in worker nodes.** The re-scoped round
+    (2026-12-07) corrected three stale assumptions against the
+    shipped Sensor code: the node-role discovery feature ships on
+    stackrox master only (PR #24020, merged 2026-11-25 — no GA
+    chart carries it); its gate is ROX_COMPLIANCE_CUSTOM_NODE_ROLES,
+    DEFAULT OFF (the roadmap's "default-on" came from a draft flag
+    that did not ship); and the merged discovery SKIPS pools with
+    status.machineCount==0, so "Sensor includes empty pools" is
+    dead. On this substrate the MCO counts a node only toward its
+    primary pool (master defers over worker and custom), so a
+    single-control-plane-node cluster yields {master} only — the
+    worker and custom roles need a real non-master node. User
+    decisions: (a) an opt-in worker node, per-cluster, default 0;
+    (b) the increment-3 proof runs a digest-pinned 5.1 master-build
+    Sensor plus the flag via a proof-owned --sensor-values
+    override; (c) a note to remove the custom pin once a released
+    chart carries the feature. The increment: a per-cluster worker
+    count (default 0) on kindocp's public config surface, where
+    the default creates a cluster byte-identical to today's shape
+    (regression-tested); the provider creates real kind
+    worker-role nodes on the same pinned node image; nodes without
+    a control-plane/master role get node-role.kubernetes.io/worker
+    (a node-labels layer extension, conditional on worker nodes
+    existing — hazard 5; kind gives worker nodes no role label);
+    and a probe-first gate: on a fresh full-profile cluster with
+    workers=1 the worker MCP reports status.machineCount=1
+    (managed, rendered config, pinned provenance). If the MCO never
+    counts it: STOP and record — never force it. Hermetic tests for
+    the new refusal paths; the existing layer Verify still passes
+    on a worker-bearing cluster (the extra daemon pod in the
+    ownership proof).
+  - [ ] 3b. **The consumer proof.** Two clusters through the
+    example: Central on 1 (default shape), Sensor on 2 with
+    workers=1; the Sensor cluster's scc-admission watches
+    openshift-compliance. The example runs in OpenShift mode with a
+    proof-owned values override covering BOTH charts' images pinned
+    to one public master-build family (a 5.1 sensor on the 5.0.0
+    Central is unsupported; the chart's own compatibility template
+    checks it) AND ROX_COMPLIANCE_CUSTOM_NODE_ROLES=true via
+    customize.sensor.envVars. Central rollout complete; the Sensor
+    cluster HEALTHY; the sensor pod runs the pinned digest with the
+    flag in its env. The Compliance Operator is installed via
+    internal/verify/compliance (never the example): operator
+    Running, ProfileBundles valid, compliance integration active. A
+    scan config is created via Central's live API (no explicit
+    roles, unique profile, valid scanSchedule — a config without a
+    valid schedule silently crash-loops the sensor's Central
+    connection): the sensor-written stackrox-labeled ScanSetting
+    (openshift-compliance, Sensor cluster) reports exactly
+    {master, worker} within a bounded wait. Then the custom-pool
+    lifecycle on the dual-labeled worker node, in a probe-owned
+    pool (unique name, worker-inheriting MC selector per the MCO
+    admission policy, UID-preconditioned cleanup): add → the roles
+    gain the custom role; role-key change (+ node relabel) → the
+    old role gone, the new one present; remove → reverted. The
+    expected role set is the union over pools with machineCount ≥ 1
+    of nodeSelector role keys ∪ MC-selector role values (a
+    worker-inheriting custom pool re-contributes "worker" while
+    the worker pool is empty). Nothing may be weakened to force a
+    pass: no synthetic Node objects, no hand-written pool status,
+    no personal-branch builds, no disabled checks. Fidelity limits
+    recorded in §15: the daemon crash-loop keeps pools
+    Updating/updated=0 (machineCount unaffected); the pin's nature,
+    expiry, and the removal note (c); the feature absent from the
+    pinned chart. Records: the §7 item-3 text corrected on landing
+    (default-off flag, empty pools skipped, primary-pool counting);
+    the §15 increment-3 record with live evidence; check-pins and
+    README/maintenance rows; the tagged checkpoint. Non-goals: no
+    example default changes (chart pin 500.0.0, compliance-off, no
+    CO in the example); no chart bump to unreleased versions; no
+    StackRox code changes (consume master as-is); no worker nodes
+    by default for other consumers; no scan-results assertions
+    (role discovery is the bar); no name-only-rename assertion
+    (roles derive from selector keys, not pool names).
 
 ## 10. Strimzi operator starter — design record
 
@@ -9043,3 +9105,429 @@ cluster the apiserver's garbage collector collects a pod whose
 controlling ReplicaSet is gone, so the stale-reference state the fix
 refuses exists only in the GC's collection window. Increment 3
 (Sensor role discovery) remains the open checklist item.
+
+**Increment 3a: the opt-in worker node.** The per-cluster knob, the
+provider's node shape, and the two substrate mechanisms the canonical
+gate needed — all landed together, gated by the canonical run below.
+The public surface: `clusters.<name>.workers`, default 0 (an omitted
+entry and an explicit 0 are the same shape), capped at 16 by the
+same typo guard `count` has, and a create reusing an existing cluster
+refuses on a Workers mismatch (`kind-ocp does not add or remove nodes
+on reuse — delete and re-create`) exactly as it refuses a node-image
+mismatch. The default-0 shape is byte-identical to the cluster
+kind-ocp has always created: the kind config carries worker nodes
+only when the count is positive, so nothing else in the cluster
+config changes (regression-held by the provider's shape test). The
+provider creates real kind worker-role nodes on the same pinned node
+image, and worker-bearing clusters carry one kubeadm patch that the
+default shape must not: `InitConfiguration.nodeRegistration.taints:
+[]`. kind removes kubeadm's `node-role.kubernetes.io/control-plane`
+taint itself, but only after create and only on single-node clusters
+— and its removal step fails when the taint is already absent, which
+is why the patch never applies at workers 0. With worker nodes the
+taint would stay on the control-plane node, and OpenShift's operators
+tolerate the master-keyed taint, not kind's control-plane-keyed one
+(the service-ca operator among them): the substrate's control-plane
+node is the schedulable master the profile schedules against — the
+same truth the machine-config layer's `mastersSchedulable=true`
+Scheduler object records. The node-labels layer gained its worker
+half (hazard 5): every node carrying neither the control-plane nor
+the master role gets `node-role.kubernetes.io/worker=""` — kind's
+worker nodes join with no role label at all, and the worker
+MachineConfigPool selects that label. The extension is inert on the
+default shape (every node carries the control-plane role), and a
+node carrying the master role without the control-plane one is
+someone's deliberate configuration, never relabeled by the layer.
+
+Three mechanisms beyond the checklist, recorded with their live
+evidence:
+
+- **The worker-node readiness gate** (create holds open until the
+  requested nodes exist). kind joins worker nodes after the control
+  plane answers, and the old readiness gate — every present node
+  Ready — was satisfied by the control plane alone, so a
+  worker-bearing create could run its layers before the worker
+  registered; the one-pass node-labels layer would then miss it and
+  the worker pool would never count it. The gate now requires the
+  node count the create asked for (control plane plus workers), so
+  the worker's registration and readiness are part of the create,
+  bounded by the same `nodeReady` timeout; the single-node shape is
+  unchanged (one node asked, one node required).
+- **The operand-image pre-pull** (`provider.ImagePuller`, one crictl
+  pull per node through the node's own containerd, implemented by the
+  kind provisioner and refused when a runtime lacks it). The
+  operator's daemon rollout wait passes only while every daemon pod
+  is simultaneously available, and on this substrate each daemon pod
+  is available only for the window between its container start and
+  its re-exec crash; a node whose image pull starts its pod seconds
+  after its peers' never coincides with them. The pre-pull removes
+  the stagger — observed live, both pods of a two-node cluster
+  started within the same second with both images already present.
+- **The daemon-pod re-synchronization** (the ControllerConfig wait's
+  recovery). The pre-pull aligns the pods' first start, but the
+  first window is itself a race the chain can lose: the canonical
+  run of 2026-12-07 lost it — both pods' containers started within
+  the same second (events: Scheduled, Pulled already-present,
+  Created, Started, all at :47), the operator's ten-minute
+  `waitForDaemonsetRollout` still never saw
+  `status.numberUnavailable` at zero, and the operands past the
+  daemon sync were never applied. The operator's wait (read from the
+  pinned commit) polls the DaemonSet every second and passes only at
+  `numberUnavailable == 0`; the daemon pods carry no readiness probe
+  (the pinned manifest has none), so a pod is Ready exactly while
+  its containers run, and once CrashLoopBackOff staggers the two
+  nodes' windows they never coincide again. The recovery: on a
+  worker-bearing bootstrap (the single-node shape cannot fire it —
+  the layer counts the create's worker nodes once and passes the flag
+  down), when the ControllerConfig is still absent
+  `daemonResyncGrace` (two minutes — far past a healthy chain's
+  half-minute, so it never fires on one) and the daemon DaemonSet
+  reports unavailable pods and its pod cohort is complete and
+  settled — one active, bound pod it controls by UID on each node the
+  layer's pre-bootstrap node list recorded (the list is read once at
+  the layer's start, after the create's readiness gate made the node
+  set final; the DaemonSet's separately reconciled
+  `status.desiredNumberScheduled` is not proof of coverage), each
+  showing the kubelet's own crash-loop verdict (the daemon container
+  waiting in CrashLoopBackOff; a first non-zero exit is the pod's
+  window ending, which the operator's own wait may still catch, so it
+  is never evidence) — the wait deletes every pod the DaemonSet owns,
+  each delete UID-preconditioned on the listed pod (a pod replaced
+  under the same name between the list and the delete is the
+  DaemonSet's own replacement, not removed), which restarts them
+  together — pre-pulled, so no pull stagger — and recreates the
+  coinciding window. A rollout still placing pods — a desired node
+  without its pod, a pod terminating, unbound, or duplicated on one
+  node — is left alone: restarting an incomplete cohort is a partial
+  restart, not a re-synchronization. Measured live on
+  the stuck cluster: a synchronized restart held `numberReady=2`
+  with `numberUnavailable=0` for about a second and a half, the
+  operator's running poll caught it, and the chain completed —
+  ControllerConfig created, controller rolled out, server DaemonSet
+  applied. The deletion changes no operator object: the DaemonSet
+  recreates the pods, the kubelet genuinely starts them, and the
+  daemon genuinely crashes again; nothing about the pools or the
+  rendered configs is authored by anything but the operator. The
+  wait itself is one poll through the kube package's shared bounded
+  wait, so its deadline is real: every API call runs under the
+  poll's deadline context, a condition reported met after the
+  deadline is rejected, and the re-synchronization — a mutation
+  inside the observation — cannot start once the deadline has
+  passed. The wait is hermetically tested end to end (the stuck
+  worker-bearing chain recovering through the deletion, the healthy
+  chain never deleting, the single-node chain never re-synchronizing,
+  the never-converging chain failing with the recorded refusal, a
+  stalled read abandoned at the deadline with its late answer
+  refused, and no delete starting past the deadline) beside the
+  re-synchronization's own refusals (exactly the DaemonSet's own
+  pods deleted, each with the listed pod's UID as the delete
+  precondition — a same-label foreign pod, an orphan, and a
+  stale-owner pod referencing a replaced DaemonSet all survive; a
+  rollout still in progress untouched; a healthy rollout untouched;
+  an absent DaemonSet not an error; a pod vanishing before its
+  delete and a pod replaced under its name both tolerated).
+
+One live-found bug in the monitoring layer, fixed on the way to the
+canonical gate: on a worker-bearing cluster the scheduler put
+Prometheus on the worker node, and the layer's proof — the query read
+through the apiserver's service proxy — timed out forever
+(`dial tcp 10.244.1.13:9090: i/o timeout`) while every other worker
+pod answered cross-node from the control-plane node (measured live,
+pod by pod) and node-local reads answered 200. The cause is the
+ingress boundary's own design: the default-deny's only survivors are
+the node's own root processes, and kindnet's exemption is per node —
+the apiserver's proxied connection arrives at the worker as a remote
+node IP, which the boundary drops. The fix pins the proof Prometheus
+instance to the control-plane node (`nodeSelector
+node-role.kubernetes.io/control-plane=""` — kind's own bootstrap
+label, present on every kind cluster whatever layers the profile
+carries, so an OLM+monitoring profile without the node-labels layer
+stays valid; the master label that layer converges remains what the
+substrate's own operator Deployments select), so the read path
+shares the apiserver's node on every node count; the boundary is
+unchanged — a workload's connection is refused from any node, local
+or remote, because its source is a pod, not the node's root. Verify
+now holds the pin as drift (a missing, emptied or wrong-key selector
+is a named refusal — the check requires the exact key and value,
+because a map read collapses a missing key into the empty value —
+regression-tested beside the existing scope refusals), and the
+rendered shape test asserts it independently. On the single-node
+shape the pin changes nothing — Prometheus was already on the
+control-plane node.
+
+The canonical gate (fresh full-profile cluster, `workers: 1`,
+2026-12-07): `TestMachineConfigLayerWithWorkerNode` PASS in 267.20 s,
+re-run PASS in 248.31 s — the node shape read directly (exactly one
+control-plane node carrying the master label and one worker node
+carrying the worker label with neither control-plane nor master; no
+control-plane NoSchedule taint on either node, the patch's effect
+read live), every registered layer's check present and passing
+(machine-config's Verify including the worker node's daemon pod in
+the live sidecar proof), one daemon pod per node, both pools at
+`status.machineCount=1` within the bounded wait (master and worker —
+the MCO counts a node only toward its primary pool, so the worker
+pool counting its machine is the increment's own gate), and both
+pools' provenance exact: `rendered-master-63e608dd…` and
+`rendered-worker-ed813759…`, each generated by exactly
+`b995189b23e29ddfe6919c5bdd6972b01fd4f9e6` from four source
+MachineConfigs, read from `spec.configuration` (the authoritative
+link; `status.configuration` stays an empty object on this substrate
+— the render controller's first pool write raced the node controller
+and recovered on spec, so assertions read spec, never status). Two
+readings recorded, never asserted: the MCO's own node controller
+adds the worker label to the control-plane node
+(`makeMasterNodeSchedulable`, the `mastersSchedulable=true` object's
+effect — the pool counting is unaffected either way, master defers
+over worker), and the daemon pods crash-loop exactly as on the
+single-node shape (the re-exec refusal, the recorded fidelity limit).
+The regression beside it: `TestMachineConfigLayer` (single-node,
+default shape) PASS in 236.09 s with the unchanged rendered names —
+the monitoring pin a no-op there. Hermetic suite green (`-count=1`),
+`go vet` clean plain and integration-tagged, golangci-lint 0 issues,
+gofmt clean. The worker-bearing cluster's create cost: one extra
+kind node join (~6 s) plus the pre-pull (~30 s) inside the layer's
+existing budgets. The cleanup-delete failures observed on two failed
+runs (a failed create's cluster surviving the test's discarded
+`Delete` error) are hygiene notes, not gates — the passing runs'
+cleanups deleted their clusters, and the failing runs' leftovers
+were deleted by hand; the test cleanups now log the delete error
+instead of discarding it.
+
+The review round that gated the increment hardened all of the above,
+and the canonical gates were re-run on the corrected tree: the
+re-synchronization now deletes only pods the daemon DaemonSet
+controls by UID (each delete UID-preconditioned on the listed pod, so
+a same-name replacement survives it) and only when every owned pod
+shows the recorded crash loop (a slow or pending rollout is left
+alone), it activates only on a worker-bearing bootstrap, and the
+ControllerConfig wait it rides on is one poll through the kube
+package's shared bounded wait (a stalled read abandoned at the
+deadline, a late success refused, no delete past the deadline — all
+hermetically tested); the create's readiness gate requires the
+requested node count (a Ready control plane alone no longer opens a
+worker-bearing cluster's layers); the monitoring pin keys on kind's
+own `node-role.kubernetes.io/control-plane` label instead of the
+node-labels layer's master label, so an OLM+monitoring profile
+without node-labels is valid — the monitoring slice's integration
+test now runs exactly that profile and passed — and Verify requires
+the exact key and value (a wrong-key singleton selector is a named
+refusal, because a map read collapses a missing key into the empty
+value); the integration test's direct role assertions check label
+presence rather than collapsing absent into empty, its daemon
+per-node tally counts only the DaemonSet's own pods by controlling
+UID, and the pool-count STOP gate's read runs under the poll's
+context so its five-minute bound is real. On the corrected tree:
+`TestMachineConfigLayerWithWorkerNode` PASS in 260.96 s (natural
+window won again — the recovery armed and unfired, the monitoring
+proof passing on the control-plane pin), `TestMachineConfigLayer`
+(single-node regression) PASS in 223.53 s with the unchanged rendered
+names and both worker mechanisms inert, and
+`TestCreateWithMonitoringLayer` PASS in 291.75 s on the
+node-labels-less profile. Hermetic suite green (`-count=1`), `go
+vet` clean plain and integration-tagged, golangci-lint 0 issues,
+gofmt clean.
+
+The second review round re-hardened the recovery itself, on two
+findings reproduced with scratch overlays against the passing
+canonical runs (its P1s), and the canonical gates were re-run on the
+corrected tree. First, the recovery could restart an incomplete
+rollout: it checked every owned pod the list returned but never
+required a pod on every expected node, so a staged desired=2 with
+one placed crash-looping pod drew a single-pod delete — a partial
+restart, not a re-synchronization. The gate now requires a complete
+and settled cohort before the first delete: one active (not
+terminating), bound (node-assigned), UID-owned pod per node, alone on
+it, covering exactly the DaemonSet's desired count
+(`status.desiredNumberScheduled`, the DaemonSet controller's own
+count of the nodes a daemon pod belongs on). And a single non-zero
+exit is no longer crash-loop evidence: only the kubelet's
+CrashLoopBackOff mark is, because a first failure is the pod's
+available window ending, which the operator's own wait may still
+catch. Second, the shared poll checked the deadline only on entry to
+the callback, so a pod LIST that started in budget could return a
+decoded result after cancellation and the deletes followed it past
+the deadline; the deadline is now re-checked before entering recovery
+(an observation decoded late never authorizes it — proven by the
+recovery's own reads never happening) and immediately before every
+delete (an expiry between deletes stops the attempt where it is).
+The deadline predicate is one exported helper beside the shared poll
+(`kube.PastDeadline`, timestamp beside ctx.Err), so the mutation
+gates cannot drift from the wait that bounds them. Hermetic proof:
+each new refusal direction was verified red against its pre-fix code
+before landing — the four incomplete-cohort shapes (a desired node
+without its pod, a terminating pod, duplicate pods on one node, an
+unbound pod), the first-failure-before-CrashLoopBackOff shape, and
+the three deadline shapes (a ControllerConfig read decoding after
+the deadline, a late pod LIST, expiry between deletes). The P2s
+landed with them: the recovery and pre-pull comments now carry the
+standing invariants with the measured trial history kept here, and
+the ControllerConfig comments state what the pinned commit actually
+does — read at b995189b: the operator's safety controllerconfig sync
+re-renders an existing ControllerConfig and errors when none exists
+(it cannot bootstrap one), so on this substrate the ControllerConfig
+appears only through the controller sync that runs after the daemon
+rollout wait passes — exactly the race the pre-pull and the
+re-synchronization exist to win. On the corrected tree:
+`TestMachineConfigLayerWithWorkerNode` PASS in 239.22 s (natural
+window won again — the recovery armed and unfired, the pre-pull fired
+at workerNodes=1, both pools at machineCount=1 through the STOP-gate
+wait) and `TestMachineConfigLayer` (single-node regression) PASS in
+221.11 s, both with the unchanged rendered names
+(`rendered-master-63e608dd…`, `rendered-worker-ed813759…`) and the
+pinned controller provenance. Hermetic suite green (`-count=1`), `go
+vet` clean plain and integration-tagged, golangci-lint 0 issues,
+gofmt clean. Increment 3b (the consumer proof) remains the open
+checklist item.
+
+The third review round found two correctness failures — both
+reproduced with scratch overlays against the passing canonical runs —
+and re-hardened the two mechanisms above on the corrected tree. First,
+the recovery's "expected nodes" truth was still the DaemonSet's own
+status: `status.desiredNumberScheduled` is reconciled separately from
+the node set the create built, so a staged desired=1 with one
+crash-looping pod and a missing worker pod drew a single-pod delete —
+a partial restart the count called complete. The cohort coverage now
+holds to the layer's own pre-bootstrap node LIST: the one list that
+already counted the workers (renamed `listBootstrapNodes`) also keeps
+every node's name, and the recovery requires one active, bound,
+UID-owned crash-looping pod on each recorded node before deleting
+anything — no second node LIST, and the DaemonSet status is consulted
+only for existence, unavailable pods, and the ownership UID. Three
+new refusal directions, each verified red against the pre-fix gate
+before the fix landed: the status undercount (desired=1, one placed
+pod, two recorded nodes) is inert; an equal-count cohort on the wrong
+nodes (two crash-looping pods, one on a node the list never recorded)
+is inert — equal count is not coverage; and a pod the DaemonSet owns
+on a node outside the recorded set restarts with the cohort when
+every recorded node is covered, because skipping it would stagger the
+very restart the recovery exists to synchronize (this direction is
+red pre-fix too: the old count comparison held it inert). Second,
+verify reported `nodes-ready PASS` after a recorded worker
+disappeared, because the check asked only the nodes that answered the
+LIST. The readiness check now requires at least the state record's
+`Workers` plus one — the record snapshot read after selection drives
+it (the same one read that drives every record-derived check; an
+unreadable or missing record degrades to the one-node minimum and
+fails `managed-state`, and a legacy record without the field degrades
+the same way, never a false FAIL) — and the missing-worker shape
+(`Workers=1`, only the Ready control plane) was verified red against
+the pre-fix check before the fix landed, with both-nodes-Ready as the
+positive control. The P2 landed with them: the shared poll now uses
+the `kube.PastDeadline` predicate literally — on entry to every tick
+and after every observation, where it previously checked the
+timestamp only at entry and only `ctx.Err` after — so the poll and
+the mutation gates share one definition with no drift, and the
+predicate's own unit test pins its truth table including the
+deadline-past-timer-not-fired state (a hand-rolled context, because
+the stdlib fires the timer at once). On the corrected tree:
+`TestMachineConfigLayerWithWorkerNode` PASS in 267.75 s (natural
+window won again — the recovery armed and unfired, zero
+re-synchronized lines, the pre-pull at workerNodes=1, both pools
+managed with the unchanged rendered names and the pinned controller
+provenance, the cleanup deleting both nodes) and
+`TestMachineConfigLayer` (single-node regression) PASS in 215.68 s
+(no pre-pull, no re-synchronization, rendered names byte-identical).
+Hermetic suite green (`-count=1`), `go vet` clean plain and
+integration-tagged, golangci-lint 0 issues, gofmt clean.
+
+The fourth review round found two more correctness failures in the
+same two mechanisms and confirmed the coverage-only rule for pods on
+nodes outside the recorded set. First, the cohort gate checked
+`deletionTimestamp` but not phase: a terminal pod — the exact shape
+the pod garbage collector produces by patching the phase to Failed
+while preserving the rest of the status before its own deletion —
+still carried its CrashLoopBackOff verdict, passed every gate check,
+and authorized deleting the live pod beside it. The gate now treats
+Failed and Succeeded as inactive: a terminal pod's kubelet no longer
+restarts its containers, so the crash-loop verdict its status retains
+is stale evidence and the cohort is mid-transition, not settled. The
+refusal direction was verified red against the pre-fix gate before
+the fix landed (one Running crash-looping pod plus one bound UID-owned
+Failed pod retaining CrashLoopBackOff with no deletion timestamp drew
+both deletes); the refusal holds for extra owned pods on unrecorded
+nodes too, since every owned pod meets the same active, bound,
+unique, crash-looping checks, and the active-cohort positive control
+now stages Running pods (the test helper's phase). Second, the third
+round's fix had moved the record snapshot ahead of the readiness
+LIST, opening a staleness window the review reproduced through public
+Verify: a record removed during the LIST let the stale snapshot drive
+everything — the readiness check ran with the vanished record's
+worker expectation, the identity check ran, and the layer checks
+passed, with no `managed-state` FAIL. The ordering is restored: the
+readiness LIST runs first and returns its result and its Ready count,
+the record is read once after it, and the record's `Workers`+1
+minimum is applied to the collected result — only to a passing
+result, so the read-error, not-Ready, and zero-nodes details keep
+their precedence — with one LIST and one record read throughout. The
+removal-during-the-LIST shape was verified red against the pre-fix
+ordering (nodes-ready FAILed on the vanished record's `Workers=1`,
+`layer:one` PASSed, no managed-state FAIL, the kube-system identity
+query ran); after the fix the readiness result comes from the
+one-node floor, managed-state FAILs, and verify stops there. The
+simplicity finding landed with them: the single-use
+`controllerConfigExists` adapter is inlined into the ControllerConfig
+wait's poll closure — one GET and a switch on success, NotFound, and
+other errors, preserving all three outcomes — and the pre-pull and
+wait comments now carry the standing invariants only, with the
+measured-trial history kept here. On the corrected tree:
+`TestMachineConfigLayerWithWorkerNode` PASS in 260.86 s (pre-pull at
+workerNodes=1, the recovery armed and unfired with zero
+re-synchronized lines, both pools managed with the unchanged rendered
+names and the pinned controller provenance, the cleanup deleting both
+nodes) and `TestMachineConfigLayer` (single-node regression) PASS in
+223.98 s (no pre-pull, no re-synchronization, rendered names
+byte-identical, the cleanup deleting the cluster). The first
+worker-gate attempt this round failed on an environmental blip —
+Docker Desktop's embedded DNS returned NXDOMAIN for quay's CDN host
+while the host resolver and public resolvers answered — and the
+unchanged tree passed on retry once the embedded DNS recovered.
+Hermetic suite green (`-count=1`), `go vet` clean plain and
+integration-tagged, golangci-lint 0 issues, gofmt clean,
+`git diff --check` clean. The commit and the roadmap tick remain
+gated on review and security, per the PO's ordering.
+
+The fifth review round found one more correctness failure in the same
+mechanism: the re-synchronization treated an absent ControllerConfig
+plus a settled crash-looping cohort as proof the daemon rollout was
+stuck, but the operator's syncs apply the operands in order — the
+controller Deployment appears only after the daemon rollout wait
+passes, and the ControllerConfig only after that Deployment's own
+rollout wait (up to ten minutes) — and the daemon pods sit in
+CrashLoopBackOff through that later wait exactly as a stuck rollout's
+do. The recovery could therefore restart every daemon pod on a chain
+that had already cleared the daemon stage; the review reproduced it
+with a full-wait overlay staging an existing, not-yet-rolled-out
+Deployment beside the crash-looping cohort. The fix is a stage gate
+at the top of `resyncStuckDaemonPods`: GET the machine-config-
+controller Deployment under the wait's own poll deadline — present,
+the pods are left alone and the wait keeps waiting for the
+ControllerConfig; a read failure other than NotFound is carried as
+the attempt's problem, so an unreadable stage cannot authorize
+deletes; only NotFound lets the stuck-rollout checks proceed. All
+three refusal directions were verified red against the pre-fix tree
+before the fix landed: the Deployment-present shape drew both
+UID-preconditioned deletes, the unreadable-Deployment shape drew
+them and returned no problem (no Deployment read existed to fail),
+and the full-wait regression — the Deployment present and not ready,
+the ControllerConfig absent past the grace, one grace-armed attempt
+at the poll's 1 s tick under a 1500 ms budget — drew both deletes
+with the stage gate never consulted; after the fix all three hold
+with zero deletes, the gate provably consulted, and the
+absent-Deployment positive control still firing. The non-blocking
+comment fix landed with it: the kind provider's negative-worker-count
+note claimed make and range-over-int panic on a negative count — the
+loop yields zero iterations and the `max` keeps make's capacity
+non-negative — and the comment now records that. On the fixed tree:
+`TestMachineConfigLayerWithWorkerNode` PASS in 259.94 s (pre-pull at
+workerNodes=1, zero re-synchronized lines, the operator rendered its
+ControllerConfig, the machine-config-controller running, daemon
+desired=2 with the recorded re-exec crash on both nodes, both pools
+managed — `rendered-master-63e608dd…`/`rendered-worker-ed813759…`,
+byte-identical to every prior round — the cleanup deleting both
+nodes) and `TestMachineConfigLayer` (single-node regression) PASS in
+311.50 s (no pre-pull, zero re-synchronization, rendered names
+byte-identical, the cleanup deleting the cluster). Hermetic suite
+green (`-count=1`), `go vet` clean plain and integration-tagged,
+golangci-lint 0 issues, gofmt clean, `git diff --check` clean. The
+commit and the roadmap tick remain gated on review and security, per
+the PO's ordering.

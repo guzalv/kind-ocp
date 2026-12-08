@@ -31,11 +31,13 @@ import (
 )
 
 // monitoringProfileLayers is everything the monitoring layer builds
-// on, in registration order: the master label OLM's CSVs schedule
-// against (node-labels) and OLM itself (the layer installs through
-// it). The profile is not "full" — this test is only about the
-// monitoring slice.
-var monitoringProfileLayers = []string{"node-labels", "olm", monitoring.Name}
+// on, in registration order: OLM itself (the layer installs through
+// it). The proof instance's control-plane pin keys on kind's own
+// bootstrap label, so the slice deliberately carries no node-labels —
+// an OLM+monitoring profile is valid without it, which this test
+// proves live. The profile is not "full" — this test is only about
+// the monitoring slice.
+var monitoringProfileLayers = []string{"olm", monitoring.Name}
 
 // The GVRs this test reads directly, independently of the layer's own
 // table.

@@ -113,6 +113,12 @@ const (
 	// this name.
 	sidecarContainerName = "kube-rbac-proxy"
 
+	// daemonContainerName is the daemon container's name in the daemon
+	// DaemonSet's pods — the container whose re-exec crash loop on this
+	// substrate is the evidence the ControllerConfig wait's
+	// re-synchronization requires before it restarts anything.
+	daemonContainerName = "machine-config-daemon"
+
 	// ClusterOperatorName is the ClusterOperator the operator's
 	// status controller writes; the asset pre-creates it per the
 	// upstream manifest.
@@ -230,11 +236,33 @@ const (
 	controllerRolloutTimeout = 25 * time.Minute
 
 	// controllerConfigTimeout bounds the ControllerConfig's
-	// appearance: the operator's safety controllerconfig sync creates
-	// it when the daemon sync fails — observed within the first
-	// minute on a fresh cluster — and the budget carries headroom
-	// for the daemon rollout wait that sync can ride on.
+	// appearance. On this substrate it is created only by the
+	// controller sync that runs after the operator's daemon rollout
+	// wait passes — the pinned operator's safety controllerconfig sync
+	// re-renders an existing ControllerConfig and refuses when none
+	// exists — so the budget carries headroom for the daemon rollout
+	// wait the chain can block on, not just the render.
 	controllerConfigTimeout = 20 * time.Minute
+
+	// daemonResyncGrace is how long the ControllerConfig wait
+	// tolerates a missing ControllerConfig before re-synchronizing
+	// the daemon pods, and it re-arms after every attempt. A healthy
+	// chain renders the ControllerConfig within the first half
+	// minute of the operator running, so the grace never elapses
+	// there. It exists for the chain that is stuck in the operator's
+	// daemon rollout wait (see waitForControllerConfig): the grace
+	// must expire inside that wait's ten-minute poll, and two
+	// minutes leaves several re-synchronization attempts inside one
+	// ControllerConfig budget.
+	daemonResyncGrace = 2 * time.Minute
+
+	// daemonPodSelectorLabel is the machine-config-daemon DaemonSet's
+	// own pod selector (k8s-app=machine-config-daemon), read from the
+	// pinned commit's daemonset manifest. The re-synchronization
+	// lists by it and then keeps only the pods the DaemonSet controls
+	// by UID, so a same-label pod the DaemonSet does not own is never
+	// deleted.
+	daemonPodSelectorLabel = "k8s-app"
 
 	// daemonPresentTimeout bounds only the two operand DaemonSets'
 	// existence — their pods never become Ready on this substrate
@@ -259,6 +287,12 @@ const (
 	// render controller setting the rendered MachineConfig onto the
 	// pool's configuration.
 	poolManagedTimeout = 15 * time.Minute
+
+	// imagePullTimeout bounds the pre-pull of the layer's pinned
+	// images onto worker-bearing clusters' nodes: one registry fetch
+	// per node for each of the two images, with the same headroom the
+	// kubelet's own pulls would consume inside the rollout budgets.
+	imagePullTimeout = 10 * time.Minute
 )
 
 // Layer installs the machine-config machinery. It is stateless;
@@ -289,6 +323,22 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 		return err
 	}
 	if err := applyPreconditions(ctx, client, env.Log); err != nil {
+		return err
+	}
+	// The node set read once at the layer's start is the create's own
+	// node shape, held for the whole apply: the worker count keys the
+	// pre-pull and the worker-bearing flag, and the node names are the
+	// expected daemon cohort the ControllerConfig wait's
+	// re-synchronization requires its pod coverage of (the recovery
+	// runs only on a worker-bearing bootstrap, never on the
+	// single-node shape whose behavior stays as recorded). The
+	// create's readiness gate has already held the cluster open for
+	// the requested node count, so the list is the final node set.
+	workers, nodeNames, err := listBootstrapNodes(ctx, client)
+	if err != nil {
+		return err
+	}
+	if err := prePullOperandImages(ctx, env, workers); err != nil {
 		return err
 	}
 
@@ -324,7 +374,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	}
 	env.Log.Info("the machine-config-operator is running", "namespace", OperatorNamespace)
 
-	if err := waitForControllerConfig(ctx, client); err != nil {
+	if err := waitForControllerConfig(ctx, client, env.Log, workers > 0, nodeNames); err != nil {
 		return err
 	}
 	env.Log.Info("the operator rendered its ControllerConfig", "name", ControllerConfigName)
@@ -435,6 +485,62 @@ func requireServiceCAPublished(ctx context.Context, client *kube.Client) error {
 	if err != nil {
 		return fmt.Errorf("the service-ca CA bundle %s is not published: the operand pods mount serving-cert secrets the annotations on the operator's own Services mint — was the service-ca layer applied? (%w)", serviceCASignerConfigMap, err)
 	}
+	return nil
+}
+
+// listBootstrapNodes reads the cluster's node set once at the layer's
+// start: the worker count (every node without kind's control-plane
+// role — kind's worker nodes carry no role label of their own, so the
+// role split keys on the control-plane label kind's own bootstrap
+// sets) and every node's name. The names are the expected daemon
+// cohort: the ControllerConfig wait's re-synchronization holds its
+// pod-coverage requirement to them, because the daemon DaemonSet's
+// status is reconciled separately from the node set the create built
+// and is not proof the pods cover those nodes.
+func listBootstrapNodes(ctx context.Context, client *kube.Client) (workers int, names []string, err error) {
+	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return 0, nil, fmt.Errorf("listing the cluster's nodes at the layer's start: %w", err)
+	}
+	for i := range nodes.Items {
+		if _, cp := nodes.Items[i].Labels["node-role.kubernetes.io/control-plane"]; !cp {
+			workers++
+		}
+		names = append(names, nodes.Items[i].Name)
+	}
+	return workers, names, nil
+}
+
+// prePullOperandImages pulls the layer's two pinned images onto every
+// node of a worker-bearing cluster, before the operator's first sync
+// can create the daemon DaemonSet. The operator's own rollout wait
+// passes only while every daemon pod is simultaneously available, and
+// each daemon pod on this substrate is available only for the window
+// between its container start and its re-exec crash (the recorded
+// fidelity limit) — so every node must start its pod within the same
+// instant or the wait never passes and the chain past the daemon sync
+// is never applied. A pull on one node is exactly the stagger that
+// breaks this, so the images are pulled onto every node first; the
+// first coincidence is still a race, recovered by the
+// ControllerConfig wait's re-synchronization (see
+// waitForControllerConfig). On single-node clusters the pre-pull is a
+// no-op.
+func prePullOperandImages(ctx context.Context, env layers.Env, workers int) error {
+	if workers == 0 {
+		return nil
+	}
+	if env.PullImage == nil {
+		return fmt.Errorf("this cluster carries %d worker node(s), and the machine-config layer must pre-pull its pinned images onto every node so the operator's daemon rollout can pass (the daemon pods' availability windows must coincide); this runtime provides no node image pull capability — the kind provisioner implements it", workers)
+	}
+	pullCtx, cancel := context.WithTimeout(ctx, imagePullTimeout)
+	defer cancel()
+	for _, ref := range []string{OperatorImage, KubeRbacProxyImage} {
+		if err := env.PullImage(pullCtx, ref); err != nil {
+			return fmt.Errorf("pre-pulling %s onto the cluster's nodes: %w", ref, err)
+		}
+	}
+	env.Log.Info("pre-pulled the operator and sidecar images onto every node",
+		"operator", OperatorImage, "sidecar", KubeRbacProxyImage, "workerNodes", workers)
 	return nil
 }
 
@@ -726,20 +832,254 @@ func caConfigMap(namespace, name, key string, ca []byte) *unstructured.Unstructu
 // waitForControllerConfig waits for the ControllerConfig the operator
 // renders from the cluster's global configuration — the dependency
 // the pre-layer probe established live: without a CVO the operator
-// itself creates it, on its first sync when the daemon sync fails
-// (the safety controllerconfig sync) or as part of applying the
-// machine-config-controller.
-func waitForControllerConfig(ctx context.Context, client *kube.Client) error {
-	return kube.WaitForCondition(ctx, controllerConfigTimeout,
-		fmt.Sprintf("the ControllerConfig %s to appear", ControllerConfigName),
+// itself creates it, as part of the machine-config-controller sync
+// that runs only after its daemon rollout wait passes (the pinned
+// operator's safety controllerconfig sync re-renders an existing
+// ControllerConfig and refuses when none exists, so it cannot
+// bootstrap one — read at the pinned commit).
+//
+// On a worker-bearing bootstrap the wait carries the daemon-pod
+// re-synchronization, because the operator's daemon rollout wait is a
+// race the chain can lose: the wait polls the daemon DaemonSet every
+// second for up to ten minutes and passes only while
+// status.numberUnavailable is zero — every daemon pod simultaneously
+// Ready — and the daemon pods carry no readiness probe (the pinned
+// manifest has none), so a pod is Ready exactly while its containers
+// run: from the kubelet starting them to the kubelet observing the
+// daemon container's re-exec crash. Once CrashLoopBackOff staggers the
+// nodes' windows apart they never coincide again, so the wait cannot
+// pass and the operands past the daemon sync are never applied. The
+// re-synchronization deletes the daemon pods when — and only when —
+// the rollout is demonstrably stuck (see resyncStuckDaemonPods),
+// which restarts them together — pre-pulled images, so no pull
+// stagger — and recreates the coinciding window. The deletion changes
+// no operator object: the DaemonSet — the operator's own — recreates
+// the pods, the kubelet genuinely starts them, and the daemon
+// genuinely crashes again; nothing about the pools or the rendered
+// configs is authored by anything but the operator.
+//
+// The stuck verdict is staged, not merely settled: the operator's
+// syncs apply the operands in order, so the controller Deployment
+// appears only after the daemon rollout wait passes, and the
+// ControllerConfig only after that Deployment's own rollout — an
+// interval in which the daemon pods sit in CrashLoopBackOff exactly
+// as a stuck rollout's do. The re-synchronization therefore also
+// requires the controller Deployment's absence; present, it proves
+// the daemon stage has passed, and the wait keeps waiting for the
+// ControllerConfig instead of restarting pods whose rollout the
+// chain has already cleared.
+func waitForControllerConfig(ctx context.Context, client *kube.Client, log *slog.Logger, workerBearing bool, expectedNodes []string) error {
+	return waitForControllerConfigResync(ctx, client, log, workerBearing, expectedNodes, daemonResyncGrace, controllerConfigTimeout)
+}
+
+// waitForControllerConfigResync is waitForControllerConfig with the
+// worker-bearing flag, the expected daemon cohort (the pre-bootstrap
+// node list's names), the re-synchronization grace, and the deadline
+// injectable for hermetic tests. It is one poll through the kube
+// package's shared bounded wait, so the deadline is real: every API
+// call runs under the poll's deadline context (a stalled call is
+// abandoned at the deadline, never past it), a condition reported met
+// after the deadline is rejected, and the re-synchronization — a
+// mutation inside the observation — cannot start once the deadline
+// has passed: the deadline is re-checked before entering recovery
+// (an observation decoded after cancellation must not authorize it)
+// and immediately before every delete (see resyncStuckDaemonPods).
+func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log *slog.Logger, workerBearing bool, expectedNodes []string, grace, timeout time.Duration) error {
+	lastResync := time.Now()
+	return kube.WaitForCondition(ctx, timeout,
+		"the ControllerConfig "+ControllerConfigName,
 		fmt.Sprintf("the ControllerConfig %s never appeared — read the operator pod's log for the render error", ControllerConfigName),
 		func(ctx context.Context) (bool, string) {
 			_, err := client.Dynamic.Resource(controllerConfigGVR()).Get(ctx, ControllerConfigName, metav1.GetOptions{})
-			if err != nil {
-				return false, err.Error()
+			switch {
+			case err == nil:
+				return true, ""
+			case !apierrors.IsNotFound(err):
+				return false, fmt.Sprintf("reading the ControllerConfig %s: %v", ControllerConfigName, err)
 			}
-			return true, ""
+			// NotFound: the ControllerConfig has not appeared yet.
+			if workerBearing && time.Since(lastResync) >= grace && !kube.PastDeadline(ctx) {
+				// Re-arm before the attempt so a failing one retries at
+				// grace cadence, not every poll tick.
+				lastResync = time.Now()
+				if problem := resyncStuckDaemonPods(ctx, client, log, expectedNodes); problem != "" {
+					return false, problem
+				}
+			}
+			return false, err.Error()
 		})
+}
+
+// resyncStuckDaemonPods re-synchronizes the daemon pods when — and
+// only when — the operator's daemon rollout wait is demonstrably
+// stuck: the operator has not passed the daemon stage (the
+// controller Deployment is absent), the DaemonSet exists, reports
+// unavailable pods, and its pod cohort is complete and settled — one
+// active, bound pod it controls by UID on each node the layer's own
+// pre-bootstrap node list recorded (expectedNodes; the create's
+// readiness gate made that list the final node set, and the
+// DaemonSet's separately reconciled status is not proof the pods
+// cover those nodes), each showing the recorded daemon crash loop
+// (see daemonCrashLoopEvidence). A rollout that is merely slow or
+// pending — a recorded node without its pod yet, a pod still
+// scheduling, terminating, in a terminal phase, or duplicated on one
+// node, images still pulling — is left alone: restarting an
+// incomplete cohort is a partial restart, not a re-synchronization,
+// and it would stagger the pods further. The grace re-arms for the
+// next attempt. It returns a problem string for a failed attempt (a
+// read or delete the wait should carry as its observation) and ""
+// when the attempt succeeded or was correctly inert.
+//
+// The daemon stage is proven not passed by the controller
+// Deployment's absence, because the operator applies that Deployment
+// only after the daemon rollout wait passes and creates the
+// ControllerConfig only after the Deployment's own rollout wait —
+// up to ten minutes — during which the daemon pods sit in
+// CrashLoopBackOff exactly as a stuck rollout's do. A present
+// Deployment means the wait's missing ControllerConfig is that later
+// rollout, not a stuck daemon rollout: the pods are left alone and
+// the ControllerConfig wait keeps waiting. A Deployment read that
+// fails outright is carried as the attempt's problem rather than
+// guessed past — an unreadable stage must not authorize deletes.
+//
+// The deletion is bounded to the DaemonSet's own pods twice over:
+// the candidate list keeps only pods whose controlling owner
+// reference is this DaemonSet by UID (a same-label foreign pod, an
+// orphan, and a pod referencing a replaced DaemonSet are all
+// skipped), and each delete carries the listed pod's UID as a
+// precondition, so a pod replaced under the same name between the
+// list and the delete — the DaemonSet's own replacement, mid-creation
+// — is not removed.
+//
+// No delete is issued past the wait's deadline: the cohort may have
+// been read inside the budget and decoded only after cancellation, so
+// the deadline is re-checked immediately before each delete; an
+// attempt the deadline interrupts stops where it is.
+func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.Logger, expectedNodes []string) string {
+	// The stage gate: the operator applies this Deployment only after
+	// its daemon rollout wait passes, so its presence ends the
+	// stuck-rollout verdict — the missing ControllerConfig is this
+	// Deployment's rollout still in flight, and the daemon pods sit
+	// in CrashLoopBackOff through it exactly as a stuck rollout's do.
+	_, err := client.Clientset.AppsV1().Deployments(OperatorNamespace).Get(ctx, ControllerDeployment, metav1.GetOptions{})
+	switch {
+	case err == nil:
+		return ""
+	case !apierrors.IsNotFound(err):
+		return fmt.Sprintf("reading the %s Deployment: %v", ControllerDeployment, err)
+	}
+	ds, err := client.Clientset.AppsV1().DaemonSets(OperatorNamespace).Get(ctx, DaemonDaemonSet, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return ""
+		}
+		return fmt.Sprintf("reading the %s DaemonSet: %v", DaemonDaemonSet, err)
+	}
+	if ds.Status.NumberUnavailable == 0 {
+		return ""
+	}
+	pods, err := client.Clientset.CoreV1().Pods(OperatorNamespace).List(ctx,
+		metav1.ListOptions{LabelSelector: daemonPodSelectorLabel + "=" + DaemonDaemonSet})
+	if err != nil {
+		return fmt.Sprintf("listing the %s DaemonSet's pods: %v", DaemonDaemonSet, err)
+	}
+	var owned []*corev1.Pod
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.Kind != "DaemonSet" || owner.Name != DaemonDaemonSet || owner.UID != ds.UID {
+			continue
+		}
+		owned = append(owned, pod)
+	}
+	if len(owned) == 0 {
+		return ""
+	}
+	// The complete cohort: every owned pod active (not terminating,
+	// not in a terminal phase), bound to a node, and alone on it, and
+	// every node the layer's pre-bootstrap list recorded covered by
+	// exactly one of them. The DaemonSet's own status is not consulted
+	// for coverage: an undercount there must not authorize a partial
+	// restart, and an equal count on the wrong nodes is still an
+	// incomplete cohort. A pod the DaemonSet owns on a node outside
+	// the recorded set is still the DaemonSet's own pod and restarts
+	// with the cohort — skipping it would stagger the very restart
+	// this exists to synchronize.
+	nodes := map[string]bool{}
+	for _, pod := range owned {
+		if !daemonCrashLoopEvidence(pod) {
+			// The rollout is still progressing on at least one node;
+			// a synchronized restart now would stagger the pods.
+			return ""
+		}
+		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+			// A terminal pod is inactive: the kubelet no longer
+			// restarts its containers, so the crash-loop verdict its
+			// status still carries is stale — the pod garbage
+			// collector patches the phase to Failed while leaving the
+			// rest of the status in place before its own deletion,
+			// and the DaemonSet has not replaced the pod yet. The
+			// cohort is mid-transition, not settled.
+			return ""
+		}
+		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" || nodes[pod.Spec.NodeName] {
+			return ""
+		}
+		nodes[pod.Spec.NodeName] = true
+	}
+	for _, expected := range expectedNodes {
+		if !nodes[expected] {
+			// A node the create built has no settled pod on it; the
+			// rollout is not complete yet.
+			return ""
+		}
+	}
+	var deleted []string
+	for _, pod := range owned {
+		if kube.PastDeadline(ctx) {
+			// The wait's budget ended mid-attempt; stop mutating.
+			break
+		}
+		uid := pod.UID
+		err := client.Clientset.CoreV1().Pods(OperatorNamespace).Delete(ctx, pod.Name,
+			metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+		switch {
+		case err == nil:
+			deleted = append(deleted, pod.Name)
+		case apierrors.IsNotFound(err):
+			// The pod vanished between the list and the delete.
+		case apierrors.IsConflict(err):
+			// The listed pod is gone and a replacement holds the name:
+			// the precondition refused to remove the replacement.
+		default:
+			return fmt.Sprintf("deleting the daemon pod %s for re-synchronization: %v", pod.Name, err)
+		}
+	}
+	if len(deleted) == 0 {
+		return ""
+	}
+	log.Info("re-synchronized the machine-config-daemon pods (the operator's daemon rollout wait needs their availability windows to coincide; crash-loop backoff staggers them)",
+		"deleted", strings.Join(deleted, ", "), "unavailable", ds.Status.NumberUnavailable)
+	return ""
+}
+
+// daemonCrashLoopEvidence reports whether the pod's daemon container
+// carries the kubelet's own crash-loop verdict: waiting in
+// CrashLoopBackOff between crashes. A container still being created
+// or pulling its image, running inside its brief available window, or
+// terminated — even with a non-zero exit — is not evidence: a first
+// failure is the pod's window ending, which the operator's own wait
+// may still catch, so restarting on it is not the recovery this wait
+// exists to perform.
+func daemonCrashLoopEvidence(pod *corev1.Pod) bool {
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name != daemonContainerName {
+			continue
+		}
+		return cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff"
+	}
+	return false
 }
 
 // controllerConfigGVR is the ControllerConfig resource path, fixed by

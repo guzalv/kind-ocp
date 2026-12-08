@@ -26,6 +26,41 @@ func newFakeDiscovery(resources []*metav1.APIResourceList) *fakediscovery.FakeDi
 	return &fakediscovery.FakeDiscovery{Fake: &k8stesting.Fake{Resources: resources}}
 }
 
+// frozenDeadlineCtx carries a deadline that already passed while Done
+// never fires and Err stays nil: the state a deadline context is in
+// between its timestamp passing and the runtime's timer firing, which
+// the stdlib cannot be asked to hold for a test.
+type frozenDeadlineCtx struct{ deadline time.Time }
+
+func (c frozenDeadlineCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c frozenDeadlineCtx) Done() <-chan struct{}       { return nil }
+func (c frozenDeadlineCtx) Err() error                  { return nil }
+func (c frozenDeadlineCtx) Value(any) any               { return nil }
+
+// PastDeadline is the one deadline predicate the shared poll and the
+// mutations gated on a wait's budget share: true for a context done
+// by cancellation and for one whose deadline passed by timestamp
+// while the timer has not fired, false for a live context with no
+// deadline or a future one.
+func TestPastDeadline(t *testing.T) {
+	if PastDeadline(context.Background()) {
+		t.Error("PastDeadline(no deadline) = true, want false")
+	}
+	live, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if PastDeadline(live) {
+		t.Error("PastDeadline(future deadline) = true, want false")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !PastDeadline(cancelled) {
+		t.Error("PastDeadline(cancelled) = false, want true")
+	}
+	if !PastDeadline(frozenDeadlineCtx{deadline: time.Now().Add(-time.Second)}) {
+		t.Error("PastDeadline(past deadline, timer not fired) = false, want true")
+	}
+}
+
 // crdObject builds a CRD carrying an Established condition of the given
 // status (none when empty).
 func crdObject(name, established string) *unstructured.Unstructured {

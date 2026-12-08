@@ -361,6 +361,7 @@ timeouts:
 clusters:                   # per-cluster overrides, keyed by full cluster name
   kind-ocp-1:
     profile: minimal        # e.g. the co-located Central pattern
+    workers: 1              # opt-in worker nodes (default 0: the single-node shape)
 profiles:                   # custom profiles
   olm-only:
     layers: [olm, node-labels]
@@ -602,7 +603,10 @@ Steady-state cost per cluster, measured with `docker stats` on idle
 clusters: about **1.8–2.0 GiB RAM** and **8–20 % of one CPU** per node
 container (of the 14 the daemon sees) — the monitoring stack (one
 Prometheus, the operator, the catalog server, per cluster) roughly
-doubled the six-layer-era ~1 GiB. Disk per cluster: **~1.8 GB** in-node
+doubled the six-layer-era ~1 GiB. A cluster with opt-in worker nodes
+costs one more node container per worker at that same per-node budget
+(worker-role nodes run the same pinned node image and the same
+per-node operands, the machine-config daemon among them). Disk per cluster: **~1.8 GB** in-node
 containerd storage (etcd, logs, and the images every fresh node pulls
 — it grows with images loaded into the cluster) plus a **~4 MB**
 container layer; the pinned node image (~1.3 GB) is pulled once and

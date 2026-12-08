@@ -152,24 +152,32 @@ func ClusterInstanceID(ctx context.Context, cs kubernetes.Interface) (string, er
 	return string(ns.UID), nil
 }
 
-// WaitForNodesReady polls NodesReady until every node is Ready or the
-// timeout elapses. It replaces kind's own wait on both the create and
-// the reuse path: kind's logs a timeout and returns success, while
-// this fails loudly. The timeout bounds the whole wait (the poll runs
-// under a deadline context), and an all-Ready answer that arrives
-// after the deadline is rejected, never accepted as success. See
-// pollCondition.
-func WaitForNodesReady(ctx context.Context, cs kubernetes.Interface, timeout time.Duration) error {
+// WaitForNodesReady polls NodesReady until every present node is Ready
+// and at least expected nodes are. expected is the node count the
+// caller asked the provisioner to create (control plane plus workers),
+// so a worker that has not registered yet keeps the wait open instead
+// of letting a one-node answer pass a workers-bearing create. It
+// replaces kind's own wait on both the create and the reuse path:
+// kind's logs a timeout and returns success, while this fails loudly.
+// The timeout bounds the whole wait (the poll runs under a deadline
+// context), and an all-Ready answer that arrives after the deadline is
+// rejected, never accepted as success. See pollCondition.
+func WaitForNodesReady(ctx context.Context, cs kubernetes.Interface, expected int, timeout time.Duration) error {
+	if expected < 1 {
+		expected = 1
+	}
 	return pollCondition(ctx, timeout, "node readiness", "nodes not Ready",
 		func(ctx context.Context) (bool, string) {
 			ready, notReady, err := NodesReady(ctx, cs)
 			switch {
-			case err == nil && len(notReady) == 0 && ready > 0:
-				return true, "all nodes Ready"
+			case err == nil && len(notReady) == 0 && ready >= expected:
+				return true, fmt.Sprintf("all %d nodes Ready", ready)
 			case err == nil && len(notReady) > 0:
 				return false, fmt.Sprintf("nodes not Ready: %s", strings.Join(notReady, ", "))
-			case err == nil:
+			case err == nil && ready == 0:
 				return false, "no nodes found"
+			case err == nil:
+				return false, fmt.Sprintf("%d node(s) Ready, want at least %d", ready, expected)
 			case ctx.Err() != nil:
 				// The previous observation is more useful than the
 				// cancellation text.

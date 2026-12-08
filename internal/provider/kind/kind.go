@@ -217,6 +217,55 @@ func (p *Provisioner) BuildImage(ctx context.Context, ref, contextDir string) er
 	return nil
 }
 
+// PullImage implements provider.ImagePuller: one crictl pull per node
+// container, through the node's own containerd — the runtime the
+// kubelet pulls from — so a pod referencing the image starts without a
+// pull delay no matter which node it lands on. The node containers are
+// resolved through kind's labels exactly like the control-plane lookup,
+// and the typed reference arrives as crictl's own argv element, never
+// through a shell. Idempotent: crictl reports an up-to-date image as
+// success.
+func (p *Provisioner) PullImage(ctx context.Context, cluster string, imageRef string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if imageRef == "" {
+		return fmt.Errorf("pulling an image onto the nodes of %s: no reference", cluster)
+	}
+	run := p.dockerRun()
+	ids, err := clusterNodeContainerIDs(ctx, run, cluster)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := run(ctx, "exec", id, "crictl", "pull", imageRef); err != nil {
+			return fmt.Errorf("pulling %s onto a node of cluster %s: %w", imageRef, cluster, err)
+		}
+	}
+	return nil
+}
+
+// clusterNodeContainerIDs resolves every node container of a cluster
+// through kind's labels, in one context-aware docker ps.
+func clusterNodeContainerIDs(ctx context.Context, run dockerRunner, cluster string) ([]string, error) {
+	out, err := run(ctx, "ps",
+		"--filter", "label="+kindClusterLabel+"="+cluster,
+		"--format", "{{.ID}}")
+	if err != nil {
+		return nil, fmt.Errorf("looking up the node containers of cluster %s: %w", cluster, err)
+	}
+	var ids []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if id := strings.TrimSpace(line); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("no running node containers found for kind cluster %q", cluster)
+	}
+	return ids, nil
+}
+
 // ProbeTCPFromNode implements provider.TCPProber: it connects from the
 // cluster's control-plane node container, via one non-privileged
 // docker exec (a TCP connect needs no privileges; kind's own node exec
@@ -517,15 +566,53 @@ func verifyKubeconfig(path string) error {
 	return nil
 }
 
+// controlPlaneTaintPatch suppresses kubeadm's control-plane taint on
+// worker-bearing clusters. kind removes node-role.kubernetes.io/
+// control-plane:NoSchedule itself, but only after create and only on
+// single-node clusters — and its removal step fails when the taint is
+// already absent, so the patch must never apply to the default shape.
+// With worker nodes the taint would stay, and OpenShift's operators
+// (the service-ca operator among them) tolerate the master-keyed
+// taint, not kind's control-plane-keyed one: the substrate's
+// control-plane node is the schedulable master the profile schedules
+// against — the same truth the machine-config layer's
+// mastersSchedulable=true Scheduler object records.
+const controlPlaneTaintPatch = `apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+nodeRegistration:
+  taints: []
+`
+
 func clusterConfig(opts provider.CreateOptions) *v1alpha4.Cluster {
-	return &v1alpha4.Cluster{
+	// One control-plane node always first, then the requested worker
+	// nodes — all on the same pinned image, so an opt-in worker is
+	// byte-identical to the control-plane node except for its role.
+	// A negative count is tolerated as zero workers (the loop runs
+	// zero iterations, and the max keeps make's capacity
+	// non-negative); config.ValidateCreate is what refuses negatives.
+	nodes := make([]v1alpha4.Node, 0, max(1, opts.Workers+1))
+	nodes = append(nodes, v1alpha4.Node{
+		Role:  v1alpha4.ControlPlaneRole,
+		Image: opts.NodeImage,
+	})
+	for i := 0; i < opts.Workers; i++ {
+		nodes = append(nodes, v1alpha4.Node{
+			Role:  v1alpha4.WorkerRole,
+			Image: opts.NodeImage,
+		})
+	}
+	cfg := &v1alpha4.Cluster{
 		TypeMeta: v1alpha4.TypeMeta{Kind: "Cluster", APIVersion: "kind.x-k8s.io/v1alpha4"},
 		Name:     opts.Name,
-		Nodes: []v1alpha4.Node{{
-			Role:  v1alpha4.ControlPlaneRole,
-			Image: opts.NodeImage,
-		}},
+		Nodes:    nodes,
 	}
+	// Only worker-bearing clusters carry the patch: the default shape
+	// stays byte-identical to the cluster kind-ocp has always created
+	// (where kind itself removes the taint after create).
+	if opts.Workers > 0 {
+		cfg.KubeadmConfigPatches = []string{controlPlaneTaintPatch}
+	}
+	return cfg
 }
 
 func dockerAvailable() error {

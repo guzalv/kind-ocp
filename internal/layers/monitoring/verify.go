@@ -91,7 +91,10 @@ func exporterContainerImage(deployment *appsv1.Deployment) string {
 // arbitraryFSAccessThroughSMs.deny reopens the file-backed scrape
 // credentials the denial makes the operator refuse (a bearerTokenFile,
 // a TLS config naming files — the channel to the files the Prometheus
-// pod can read, its mounted ServiceAccount token among them).
+// pod can read, its mounted ServiceAccount token among them). The
+// node-role pin is checked beside them: it is the read path, not a
+// placement preference, so a drifted pin is drift even while the
+// instance still answers.
 func prometheusScopeProblems(prom *unstructured.Unstructured) []string {
 	var problems []string
 	deny, found, err := unstructured.NestedBool(prom.Object, "spec", "arbitraryFSAccessThroughSMs", "deny")
@@ -100,6 +103,21 @@ func prometheusScopeProblems(prom *unstructured.Unstructured) []string {
 		problems = append(problems, fmt.Sprintf("reading the %s Prometheus's spec.arbitraryFSAccessThroughSMs.deny: %v", prometheusName, err))
 	case !found || !deny:
 		problems = append(problems, fmt.Sprintf("the %s Prometheus's arbitraryFSAccessThroughSMs.deny is %s, want true — the protection that makes the operator refuse a selected ServiceMonitor carrying file-backed scrape credentials (a bearerTokenFile, a TLS config naming files); without it, whoever can write a ServiceMonitor inside the instance's scope can point the instance's scrapes at files the Prometheus pod can read, its mounted ServiceAccount token among them", prometheusName, boolWord(found, deny)))
+	}
+	// The control-plane pin: not a placement preference but the read
+	// path. The ingress boundary survives only the node's own root
+	// processes (per node), and the apiserver's service proxy — the
+	// verifier's read path — connects as the control-plane node's
+	// root, so an instance the scheduler moves to a worker node
+	// keeps its listener closed to exactly the reads the proof makes.
+	// The key's presence is checked explicitly: a map read collapses
+	// a missing key into the empty value, so a singleton selector
+	// with the wrong key and an empty value would otherwise pass.
+	nodeSelector, found, err := unstructured.NestedStringMap(prom.Object, "spec", "nodeSelector")
+	if err != nil {
+		problems = append(problems, fmt.Sprintf("reading the %s Prometheus's spec.nodeSelector: %v", prometheusName, err))
+	} else if value, ok := nodeSelector[controlPlaneNodeRoleLabel]; !found || !ok || value != "" || len(nodeSelector) != 1 {
+		problems = append(problems, fmt.Sprintf("the %s Prometheus's nodeSelector is %+v, want exactly the control-plane pin {%s: \"\"} — the ingress boundary admits only the node's own root processes, so the instance must share the apiserver's node for the verifier's proxied reads to reach it; off that node the boundary drops them", prometheusName, nodeSelector, controlPlaneNodeRoleLabel))
 	}
 	for _, field := range []string{"serviceMonitorNamespaceSelector", "ruleNamespaceSelector"} {
 		want := namespaceNameSelector(proofNamespace)

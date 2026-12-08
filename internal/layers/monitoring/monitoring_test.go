@@ -667,6 +667,7 @@ func fakePrometheus(available bool) map[string]any {
 		"metadata":   map[string]any{"name": prometheusName, "namespace": proofNamespace},
 		"spec": map[string]any{
 			"image":                           monitoringpins.PrometheusImage,
+			"nodeSelector":                    map[string]any{controlPlaneNodeRoleLabel: ""},
 			"serviceMonitorNamespaceSelector": namespaceNameSelector(proofNamespace),
 			"ruleNamespaceSelector":           namespaceNameSelector(proofNamespace),
 			"arbitraryFSAccessThroughSMs":     map[string]any{"deny": true},
