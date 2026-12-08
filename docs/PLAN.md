@@ -2048,6 +2048,53 @@ Decisions beyond the sources:
   under `.github/` (the actions' own JSON assembly simplifies in
   an authorized session once the flag ships — separate change).
 
+- [ ] **Fully parallel create.** `create --count N` provisions
+  cluster 1 alone first, then clusters 2..N concurrently, so every
+  run costs about twice one cluster's time regardless of N — a
+  serial price paid on the normal path to protect against an
+  uncommon failure path. The two reasons the sequencing existed
+  are both refuted by measurement: kind's `ensureNetwork` is
+  concurrency-safe by design (an already-exists creation error is
+  tolerated; upstream kind's own integration test runs ten
+  concurrent `ensureNetwork` calls), and the Docker daemon
+  deduplicates concurrent pulls of the same digest (measured
+  2026-12-07: three concurrent pulls of the pinned node image all
+  succeeded in 16 s wall against 11.4 s for one, one image in the
+  store afterward, digest intact). Change: all N clusters run in
+  one concurrent wave; the once-per-run prelude stays where it is
+  (profile validation, state-root ensure, expected-count persist,
+  host-limit raise — all before the fan-out). This deliberately
+  retires the early-stop-on-cluster-1-failure contract recorded in
+  the create design: every cluster starts, failures aggregate in
+  plan order at the end, global preflight failures still stop the
+  run before any cluster exists, and the keep-for-debugging
+  contract and the CLI cleanup hint are unchanged. Tests: the
+  early-stop test is replaced by a cluster-1 failure plus a
+  second-cluster failure plus a successful sibling (the wave runs
+  to completion and aggregates); `recordingLayer`'s unsynchronized
+  append — a real race the wider wave would expose — is fixed, and
+  layer order is asserted within each cluster only (cross-cluster
+  order is now unordered); the rendezvous test requires all three
+  clusters concurrently; `go test -race`; the integration gate
+  runs on a cold daemon (no kind network, no node image) so the
+  network-creation and pull-dedup paths the sequencing used to
+  shield are exercised; cold and warm three-cluster timings are
+  measured before and after, and the recorded §5 timings stay
+  labeled historical until remeasured. One accepted pre-existing
+  race, not fixed here: kind releases its chosen API port before
+  `docker run` binds it, which already affects clusters 2..N today
+  and slightly raises collision odds in a wider wave — do not
+  switch to daemon-assigned ports (kind documents those can change
+  on container restart). Small companion: the openshift-api-crds
+  cold fetch gains a single-flight so a cold full-profile wave
+  fetches each pinned source once (concurrent identical writes are
+  already safe; only the redundant downloads go). Docs in the same
+  change: the Create doc comment, the Provisioner interface
+  comment, and reference.md's create semantics. Non-goals: no
+  concurrency limiter (steady-state demand is unchanged — the wave
+  already runs N−1), no pre-pull or network pre-creation steps
+  (kind's own provisioning path handles both).
+
   Delivered. `-o json` emits one object per cluster — the table's fields
   plus `kubeconfig`, the state copy's walk-verified path, identical to
   what the `kubeconfig` command prints when the copy exists and null
