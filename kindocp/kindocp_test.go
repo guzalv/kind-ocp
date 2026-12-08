@@ -1248,6 +1248,87 @@ func TestKubeconfigRejectsNonGeneratedNames(t *testing.T) {
 	}
 }
 
+// TestCachedKubeconfig pins the JSON output's kubeconfig lookup: the
+// state copy's walk-verified path — the identical string Kubeconfig
+// prints — with no re-export, no error when no copy exists, and a
+// fail-closed error when the copy does not verify.
+func TestCachedKubeconfig(t *testing.T) {
+	t.Run("rejects names that are not generated for the prefix", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		client := newTestClient(t, cfg, layers.NewRegistry(), newFakeProvisioner("p-1"))
+		for _, bad := range []string{"../../etc/passwd", "p", "p-0", "p-1a", "other-1"} {
+			if _, _, err := client.CachedKubeconfig(bad); err == nil {
+				t.Errorf("CachedKubeconfig(%q) = nil error, want rejection before any state path is built", bad)
+			}
+		}
+	})
+
+	t.Run("no state at all is absent, not an error, and never exports", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		path, found, err := client.CachedKubeconfig("p-1")
+		if err != nil {
+			t.Fatalf("CachedKubeconfig(p-1) = %v, want no error when nothing exists", err)
+		}
+		if found || path != "" {
+			t.Errorf("CachedKubeconfig(p-1) = (%q, %v), want (\"\", false)", path, found)
+		}
+		if len(prov.exported) != 0 {
+			t.Errorf("the lookup exported %v; it must never re-export", prov.exported)
+		}
+	})
+
+	t.Run("a present copy returns the path Kubeconfig prints", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		path, err := client.store.KubeconfigPath("p-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("kubeconfig"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cached, found, err := client.CachedKubeconfig("p-1")
+		if err != nil || !found {
+			t.Fatalf("CachedKubeconfig(p-1) = (%q, %v, %v), want the cached path", cached, found, err)
+		}
+		printed, err := client.Kubeconfig(context.Background(), "p-1")
+		if err != nil {
+			t.Fatalf("Kubeconfig(p-1): %v", err)
+		}
+		if cached != printed {
+			t.Errorf("cached path %q != the kubeconfig command's path %q", cached, printed)
+		}
+		if len(prov.exported) != 0 {
+			t.Errorf("the lookup exported %v; it must never re-export", prov.exported)
+		}
+	})
+
+	t.Run("a copy that does not verify fails closed", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		client := newTestClient(t, cfg, layers.NewRegistry(), newFakeProvisioner("p-1"))
+		path, err := client.store.KubeconfigPath("p-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("kubeconfig"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, found, err := client.CachedKubeconfig("p-1")
+		if err == nil {
+			t.Fatal("CachedKubeconfig must fail on a kubeconfig that does not verify")
+		}
+		if found {
+			t.Error("found must be false on failure")
+		}
+		if !strings.Contains(err.Error(), "group and other access must be off") {
+			t.Errorf("error %q must carry the state boundary's remedy", err)
+		}
+	})
+}
+
 func TestVerifyUnknownClusterName(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner("p-1")

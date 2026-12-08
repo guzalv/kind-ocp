@@ -8,8 +8,8 @@
 #
 # Rendered from the committed sources by the package's render — do not
 # hand-edit. Source:
-# github.com/openshift/service-ca-operator@65de774e51f5a8e470b5392f1b9b4b17d9e2dd22
-# image: quay.io/openshift/origin-service-ca-operator@sha256:9606cda7369488ccf9508de002ce90534546102b064e1cd6ad4e066d611dbf03
+# github.com/openshift/service-ca-operator@2d72dc1b20a9fc49edbac2b35be985cf09ecadaf
+# image: quay.io/openshift/origin-service-ca-operator@sha256:75533f05330969a75508d6017b33220aef2020993ef660aba4e2a3216b51986f
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -260,7 +260,7 @@ spec:
           capabilities:
             drop:
             - ALL
-        image: quay.io/openshift/origin-service-ca-operator@sha256:9606cda7369488ccf9508de002ce90534546102b064e1cd6ad4e066d611dbf03
+        image: quay.io/openshift/origin-service-ca-operator@sha256:75533f05330969a75508d6017b33220aef2020993ef660aba4e2a3216b51986f
         imagePullPolicy: IfNotPresent
         command: ["service-ca-operator", "operator"]
         args:
@@ -273,7 +273,7 @@ spec:
             cpu: 10m
         env:
         - name: CONTROLLER_IMAGE
-          value: quay.io/openshift/origin-service-ca-operator@sha256:9606cda7369488ccf9508de002ce90534546102b064e1cd6ad4e066d611dbf03
+          value: quay.io/openshift/origin-service-ca-operator@sha256:75533f05330969a75508d6017b33220aef2020993ef660aba4e2a3216b51986f
         - name: OPERATOR_IMAGE_VERSION
           value: "0.0.1-snapshot"
         terminationMessagePolicy: FallbackToLogsOnError

@@ -2125,6 +2125,102 @@ Decisions beyond the sources:
     (role discovery is the bar); no name-only-rename assertion
     (roles derive from selector keys, not pool names).
 
+- [x] **`list` JSON output.** The `list` command renders a table
+  only, so consumers that need the cluster inventory as data
+  assemble it themselves. The first real consumer did exactly
+  that (stackrox/stackrox#23841, `.github/actions/
+  create-kind-ocp-clusters`): it loops the deterministic
+  `<prefix>-<i>` names with one `kubeconfig` invocation per
+  cluster and derives each context as `kind-<name>` — a guess at
+  kind's context-naming convention that kind-ocp itself knows
+  authoritatively (`list` already prints the real context). Add
+  an `-o json` flag to `list` that emits the same records the
+  table renders — name, context, state, record status
+  (managed/unmanaged), profile, layers — plus each cluster's
+  kubeconfig path. The default output stays the table. The field
+  set is a consumer contract from the first release that carries
+  it: pin it with tests, both the marshal (unit) and an
+  integration assertion that the JSON parses and agrees with the
+  table's cluster set. One semantics decision for po to settle
+  against the consumer's actual use: the kubeconfig field carries
+  the state copy's path, which can be absent (the `kubeconfig`
+  command re-exports from the live cluster in that case) — the
+  field must not promise an existing file, and the settled
+  behavior gets documented on the flag's help text. Non-goals:
+  no `verify` output flag (no consumer has asked), no changes
+  under `.github/` (the actions' own JSON assembly simplifies in
+  an authorized session once the flag ships — separate change).
+
+- [ ] **Fully parallel create.** `create --count N` provisions
+  cluster 1 alone first, then clusters 2..N concurrently, so every
+  run costs about twice one cluster's time regardless of N — a
+  serial price paid on the normal path to protect against an
+  uncommon failure path. The two reasons the sequencing existed
+  are both refuted by measurement: kind's `ensureNetwork` is
+  concurrency-safe by design (an already-exists creation error is
+  tolerated; upstream kind's own integration test runs ten
+  concurrent `ensureNetwork` calls), and the Docker daemon
+  deduplicates concurrent pulls of the same digest (measured
+  2026-12-07: three concurrent pulls of the pinned node image all
+  succeeded in 16 s wall against 11.4 s for one, one image in the
+  store afterward, digest intact). Change: all N clusters run in
+  one concurrent wave; the once-per-run prelude stays where it is
+  (profile validation, state-root ensure, expected-count persist,
+  host-limit raise — all before the fan-out). This deliberately
+  retires the early-stop-on-cluster-1-failure contract recorded in
+  the create design: every cluster starts, failures aggregate in
+  plan order at the end, global preflight failures still stop the
+  run before any cluster exists, and the keep-for-debugging
+  contract and the CLI cleanup hint are unchanged. Tests: the
+  early-stop test is replaced by a cluster-1 failure plus a
+  second-cluster failure plus a successful sibling (the wave runs
+  to completion and aggregates); `recordingLayer`'s unsynchronized
+  append — a real race the wider wave would expose — is fixed, and
+  layer order is asserted within each cluster only (cross-cluster
+  order is now unordered); the rendezvous test requires all three
+  clusters concurrently; `go test -race`; the integration gate
+  runs on a cold daemon (no kind network, no node image) so the
+  network-creation and pull-dedup paths the sequencing used to
+  shield are exercised; cold and warm three-cluster timings are
+  measured before and after, and the recorded §5 timings stay
+  labeled historical until remeasured. One accepted pre-existing
+  race, not fixed here: kind releases its chosen API port before
+  `docker run` binds it, which already affects clusters 2..N today
+  and slightly raises collision odds in a wider wave — do not
+  switch to daemon-assigned ports (kind documents those can change
+  on container restart). Small companion: the openshift-api-crds
+  cold fetch gains a single-flight so a cold full-profile wave
+  fetches each pinned source once (concurrent identical writes are
+  already safe; only the redundant downloads go). Docs in the same
+  change: the Create doc comment, the Provisioner interface
+  comment, and reference.md's create semantics. Non-goals: no
+  concurrency limiter (steady-state demand is unchanged — the wave
+  already runs N−1), no pre-pull or network pre-creation steps
+  (kind's own provisioning path handles both).
+
+  Delivered. `-o json` emits one object per cluster — the table's fields
+  plus `kubeconfig`, the state copy's walk-verified path, identical to
+  what the `kubeconfig` command prints when the copy exists and null
+  when it does not; `list` never re-exports and never contacts the
+  provisioner for it, and a copy that exists but does not verify fails
+  the whole command closed, and so does a copy whose verified path is
+  not valid UTF-8: the JSON encoder would replace such bytes and name
+  a path the state checks never verified, so the refusal keeps every
+  emitted path a verified one (the table and the `kubeconfig`
+  command are unaffected; such a path arises when a trusted alias
+  resolves into a name that is not valid UTF-8 — legal in Linux
+  paths, pinned by a regression that skips on filesystems that
+  refuse such names). The field set is pinned by a unit golden
+  across the cluster classes (complete, pending, unmanaged, missing,
+  absent kubeconfig, unmanaged-with-exported-kubeconfig) and by
+  integration assertions that the JSON parses,
+  agrees with the table's cluster set, emits exactly the seven
+  fields, and carries the `kubeconfig` command's path; the default
+  table is byte-identical (the action's
+  first-column parse is the consumer it must not disturb). The settled
+  kubeconfig semantics are documented on the flag's help text, pinned by
+  test.
+
 ## 10. Strimzi operator starter — design record
 
 Grounded decisions for the increments above. Live-probe dates inline;
@@ -8245,6 +8341,48 @@ cluster deleted in cleanup. Scope held: the example's two values
 writers and their tests, the two READMEs' mode sections, the two
 P3 wordings, this record, and the §7 checkboxes — no layer,
 profile, pin, or workflow changes.
+
+**The 2026-12-08 emergency repin.** Upstream re-published the 5.2
+tag and garbage-collected the 2026-12-04 digest: every cold-daemon
+pull of `9606cda…` failed "no such manifest" — v0.3.0's full
+profile was broken for any daemon without the pinned bytes (every
+CI runner), first observed live by the machine-config round's
+verify node, whose integration gates failed bounded at the
+service-ca rollout before that round's own layer applied. The repin
+followed docs/maintenance.md's procedure exactly. New pins, probed
+2026-12-08: OperatorCommit `2d72dc1b…` (release-5.2 head; the new
+image's vcs-ref labels it the same commit, build date 20261130),
+OperatorImage the 5.2 tag's linux/amd64 platform manifest
+`75533f05…`, OperatorImageListDigest the tag's list
+`ba918862…` — noting for the record that the tag moved twice in
+two days (yesterday's probe saw list `5…`/platform `f…`, today's
+`ba9188…`/`75533f…`): the 5.2 tag is a floating origin CI
+artifact, and a same-tag re-publish remains a standing hazard the
+weekly check watches. The three commits between the old and new
+pins (OCPBUGS-153180, OCPBUGS-61981, both serving-cert operand
+bugfixes — failure-counter reset on secret-name change, stale
+error-annotation clearing) touch only controller Go code, tests,
+and ARCHITECTURE.md: all 13 committed source manifests are
+byte-identical at the new commit (SourceDigests unchanged, no
+manifest diff to review), the FeatureGate set the code queries is
+unchanged (ShortCertRotation, ConfigurablePKI, TLSGroupPreferences
+— the registered three), and PayloadVersion stays 5.2.0 (no
+version file moved; origin CI tags carry no git-side version).
+The executable re-scan, recorded per the standing supply-chain
+procedure: the binary reports `mod
+github.com/openshift/service-ca-operator
+v0.0.0-20261207200636-2d72dc1b20a9+dirty`, go1.26.10 (Red Hat
+1.26.10-1.el9_8, GO-2026-6090 still fixed), x/net v0.63.0
+(CVE-2026-33814 still fixed), k8s.io/apiserver v0.37.2. Binary-mode
+govulncheck: the same four findings as the recorded scan —
+GO-2026-6859, GO-2026-6975, GO-2026-6974, GO-2026-6505 — with the
+same reachability reasoning carried over, re-checked against this
+diff: the operand changes add no otel wiring, no TracerProvider,
+no MaxBytesReader handler, and no otlp exporter, so none of the
+four gains a path. The rendered asset regenerated (the header and
+both image refs), the render test's byte-identity holds, and the
+check-pins testdata re-recorded from the registry (the platform
+manifest's size is unchanged at 921 — only the digest moved).
 
 ## 15. Machine Config Operator layer — design record
 
