@@ -9914,7 +9914,9 @@ The proof itself, on the substrate the example built:
    fitness proof whole: CSV `compliance-operator.v1.11.0-dev`
    Succeeded, the operator Deployment rolled out, the default
    ProfileBundles VALID, and one ocp4-cis scan to real results
-   (54 PASS, 13 FAIL) — the compliance increment's own contract
+   (54 PASS, 13 FAIL — a first-both-present snapshot of the
+   in-flight aggregation, not a terminal tally; the counts vary run
+   to run) — the compliance increment's own contract
    riding along, not an assertion of this one. The scan is also the
    live proof the scc-admission watching works: the scanner pods
    run non-root without a UID and only the layer's injection makes
@@ -10051,7 +10053,12 @@ node controller's `updateStatus`
 (`pkg/controller/node/status.go` at `b995189b`) writes
 `ObservedGeneration: pool.Generation` and `MachineCount` in the same
 status update, and its pool watch enqueues every pool spec update, so
-the gate converges on this substrate. The check stays out of the role
+the gate converges on this substrate. (Superseded by the next round,
+the same day: the fresh-pool read that stamps the generation happens
+after the node selection, so a count and a generation on one object
+can come from different selector generations — the second review
+round's record below replaces this gate with an observed count
+transition.) The check stays out of the role
 oracle (the oracle remains the discovery's own rule, unchanged) and
 the worker pool's count stays deliberately ungated. Hermetically
 pinned: `TestPoolCountStateRequiresTheCountedGeneration` stages the
@@ -10167,3 +10174,113 @@ maintenance action for the CO increment's procedure
 (`make pin-compliance-catalog`) with review, not a 3b change — the
 proof still deploys and verifies the pinned digest bytes, which this
 run demonstrated live.
+
+**The second review round over the 3b fix** (2026-12-09, on `4480bc0`)
+returned one P1: the rename gate still admitted an old-selector
+count. The reviewer reproduced it with a temporary test overlay —
+"accepted old-selector machineCount=1 with the new generation
+stamped on it" — and the mechanism checks out against the pinned
+source itself (verified again this round against `b995189b`; the
+local reference checkout's `pkg/controller/node` is byte-identical
+there): `syncStatusOnly` selects the nodes it counts from the pool
+object its sync read at its start (`status.go:27`), then reads a
+fresh pool for the status write (`status.go:44`), and
+`calculateStatus` stamps that fresh pool's generation over a count
+computed from the first read (`status.go:95`, `:175-177`). A sync
+that selected the node under the old role key — before the relabel —
+and reaches its fresh read after the selector update publishes
+exactly the pairing the generation gate accepted: the old selector's
+count of one, `observedGeneration` covering the spec. No field
+pairing on the pool object can prove which selector produced its
+count.
+
+The fix is the observable count transition the review prescribed,
+not another generation check. The role-key change is now two phases
+(`renamePhases`): the first relabels the node and bumps a probe-owned
+recount annotation on the pool — a metadata-only update, so the pool
+keeps its old selector and its generation — and its gate waits for
+that old selector's `machineCount` to reach zero; the second moves
+the selector and its gate waits for the count to come back to one.
+Three pinned-controller facts make the sequence sound, each verified
+in the pinned source this round: the pool watch enqueues every pool
+update unconditionally (`node_controller.go:712-718`), so the
+annotation is a deliberate enqueue that forces a recount under the
+unchanged selector (annotation-only updates leave `metadata.generation`
+alone); the node controller serializes syncs per pool key
+(`worker`/`processNextWorkItem`, the code's own comment: "It
+enforces that the syncHandler is never invoked concurrently with the
+same key"), so once the old selector's zero commits, every sync that
+selected nodes under the old role key has finished — none is still in
+flight to publish its count after the zero; and node relabels do not
+enqueue anything on this substrate (`updateNode`'s `isNodeManaged`
+gate, the standing fidelity note), so the annotation is the only
+recount trigger between the relabel and the selector move. Any count
+of one published after an observed zero was therefore selected under
+the selector the pool carried when its sync read it: the new one. The
+Sensor is judged only after that real zero-to-one recount and is
+never required to observe the intermediate zero; the worker pool's
+count stays ungated; the proof writes no status. The generation
+machinery is gone from `poolCountState` — the count is the whole
+gate, the ordering is the proof — and the add step keeps the same
+counting gate (its pool never carried another selector, so its first
+count of one is that selector's own).
+
+Hermetically pinned both ways. `TestPoolCountStateGatesOnTheCountAlone`
+stages the reviewer's exact pairing and asserts the premise plainly:
+the counting gate takes it in isolation — the observed zero in front
+of it is the gate, never the object's fields. The regression,
+`TestRoleKeyChangePinsOnTheOldSelectorsZero`, drives the real phase
+sequence against a racy controller that never recounts to zero (its
+status writes keep the old selector's count, and stamp the new
+generation over it once the selector has moved) with the ScanSetting
+staged to agree with the racy object, so a flow that judged the
+Sensor on the stale count would converge and pass: the fixed flow
+fails at the zero gate and the selector never moves. The test was
+bite-proven against the pre-fix shape before landing — with the
+zero gate replaced by the one-phase rename, it fails with exactly
+"the role-key change passed on the old selector's count — the zero
+gate did not hold". `TestRoleKeyChangeRecountsThroughZeroToTheNewSelector`
+drives the positive path through the real phases against a controller
+that recounts honestly (annotation update → zero, selector move →
+one at the new generation) to the step's convergence.
+`TestRelabelAndRecountLeavesTheSelectorAlone` and
+`TestRelabelPrecedesTheRecountEnqueue` pin the first phase's shape
+and its label-before-annotation order (the annotation is what
+enqueues the count, so the node must already carry the new key when
+that count runs). The generation-gate test
+(`TestPoolCountStateRequiresTheCountedGeneration`) is gone with the
+gate it pinned. The record corrections rode along: the previous
+round's mechanism claim now carries the supersession note (above),
+and the ocp4-cis PASS/FAIL figures are annotated as a
+first-both-present snapshot of the in-flight aggregation, not a
+terminal tally — the counts vary run to run (this round's live gate
+observed 44 PASS/13 FAIL).
+
+The gates on the fixed tree (2026-12-09): build exit 0; the full
+hermetic suite fresh (`-count=1`, 43 packages, zero failures); `go
+vet` clean plain and integration-tagged; golangci-lint 0 issues;
+gofmt clean; `git diff --check` clean; `make check-pins` exit 0 —
+the family entry current against the live registry, the charts entry
+carrying only the known 500.0.1 advisory. The live gate on fresh
+clusters, Docker idle before and after:
+`TestStackRoxSensorRoleDiscovery` PASS in 646.42 s — both
+full-profile clusters created (Sensor with workers=1), the MCO at
+the pinned digest `fb094b35…`/`b995189b` on both, charts fetched and
+verified at 500.0.0, the Sensor cluster HEALTHY in Central, the
+sensor pod at the pinned image with the discovery gate on, the
+Compliance Operator proven fit (v1.11.0-dev, ProfileBundles VALID,
+one ocp4-cis scan to real results), the scan configuration created
+through Central's live API, the ScanSetting reporting the standing
+roles `{master, worker}`, and the lifecycle — add converging to
+`{master, stackrox-3b-f3ca4471, worker}` in 5 s, the role-key change
+to `{master, stackrox-3b-f3ca4471r, worker}` through the two gated
+phases (the log timings show the substrate work the fix added: the
+annotation recount held the zero gate the ~5 s of the MCO's own
+update delay, the selector move's recount held the one gate another
+~5 s, then the Sensor converged in its usual 5 s), the remove back
+to `{master, worker}` in 5 s. The cleanup deleted both clusters.
+The round's non-blocking notes stand as recorded: the CI
+reconciliation (the `.github` protected-path edit), the CO feed-image
+repin (the CO increment's maintenance procedure), and the
+`mco-3b-consumer-proof` tag pointing at the increment commit rather
+than a review fix (the 3a precedent, a PO decision).

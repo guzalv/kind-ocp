@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -268,7 +271,7 @@ func TestPoolCountStateNamesMismatches(t *testing.T) {
 	ctx := context.Background()
 	// Without the probe pool, what the gate must name is its absence,
 	// with the worker pool's count carried for the record.
-	if ok, why := l.poolCountState(ctx); ok {
+	if ok, why := l.poolCountState(ctx, 1); ok {
 		t.Errorf("poolCountState without the probe pool = ok, want its absence named: %s", why)
 	} else if !strings.Contains(why, l.pool) {
 		t.Errorf("poolCountState's reason = %q, want the missing probe pool named", why)
@@ -276,7 +279,7 @@ func TestPoolCountStateNamesMismatches(t *testing.T) {
 	if err := stagePool(ctx, l, l.roleKeyA); err != nil {
 		t.Fatal(err)
 	}
-	if ok, why := l.poolCountState(ctx); ok {
+	if ok, why := l.poolCountState(ctx, 1); ok {
 		t.Errorf("poolCountState with the uncounted probe pool = ok, want its count named: %s", why)
 	} else if !strings.Contains(why, "no status.machineCount") {
 		t.Errorf("poolCountState's reason = %q, want the probe pool's missing count named", why)
@@ -287,6 +290,29 @@ func TestPoolCountStateNamesMismatches(t *testing.T) {
 // fake applies no MCO status).
 func stagePool(ctx context.Context, l *poolLifecycle, roleKey string) error {
 	_, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Create(ctx, l.probePool(roleKey), metav1.CreateOptions{})
+	return err
+}
+
+// stagePoolState rewrites the probe pool the way the apiserver and the
+// MCO would after a change the caller names: the spec's selector at
+// the given role key, the generation the apiserver assigns, and the
+// status the MCO wrote — the fake applies none of these, so the test
+// stages the pairing the gate must judge.
+func stagePoolState(ctx context.Context, l *poolLifecycle, roleKey string, status map[string]any, generation int64) error {
+	pool, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, l.pool, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if err := unstructured.SetNestedMap(pool.Object, map[string]any{
+		"matchLabels": map[string]any{roleKey: ""},
+	}, "spec", "nodeSelector"); err != nil {
+		return err
+	}
+	if err := unstructured.SetNestedField(pool.Object, generation, "metadata", "generation"); err != nil {
+		return err
+	}
+	pool.Object["status"] = status
+	_, err = l.client.Dynamic.Resource(machineConfigPoolGVR).Update(ctx, pool, metav1.UpdateOptions{})
 	return err
 }
 
@@ -371,11 +397,10 @@ func TestDeletePoolCarriesTheCreatedUID(t *testing.T) {
 	}
 }
 
-// The role-key change relabels the node and then moves the pool's
-// node selector: the old key nulled and the new key set in one patch
-// (before any selector reads it), the selector moved to the new key
-// after.
-func TestChangeRoleKeyMovesTheSelectorAndTheLabels(t *testing.T) {
+// The role-key change's first phase relabels the node and enqueues the
+// pool's recount without touching its selector: one node patch (the
+// old key nulled, the new key set), then a metadata-only pool update.
+func TestRelabelAndRecountLeavesTheSelectorAlone(t *testing.T) {
 	l, _, cs := fakeLifecycleWorld(t)
 	ctx := context.Background()
 	var patched []map[string]any
@@ -384,23 +409,62 @@ func TestChangeRoleKeyMovesTheSelectorAndTheLabels(t *testing.T) {
 		t.Fatalf("add: %v", err)
 	}
 	patched = nil
-	if err := l.changeRoleKey(ctx); err != nil {
-		t.Fatalf("changeRoleKey: %v", err)
+	if err := l.relabelAndRecount(ctx); err != nil {
+		t.Fatalf("relabelAndRecount: %v", err)
+	}
+	if len(patched) != 1 {
+		t.Fatalf("relabelAndRecount issued %d node patches, want 1", len(patched))
+	}
+	labels := patched[0]["metadata"].(map[string]any)["labels"].(map[string]any)
+	if len(labels) != 2 || labels[l.roleKeyA] != nil || labels[l.roleKeyB] != "" {
+		t.Errorf("the relabel patch = %v, want the old key nulled and the new key set", labels)
 	}
 	pool, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, l.pool, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	selector, _, _ := unstructured.NestedStringMap(pool.Object, "spec", "nodeSelector", "matchLabels")
-	if len(selector) != 1 || selector[l.roleKeyB] != "" {
-		t.Errorf("the changed pool's node selector = %v, want only the second role key", selector)
+	if len(selector) != 1 || selector[l.roleKeyA] != "" {
+		t.Errorf("the pool's node selector = %v, want the first role key untouched by the recount", selector)
 	}
-	if len(patched) != 1 {
-		t.Fatalf("changeRoleKey issued %d node patches, want 1", len(patched))
+	if got := pool.GetAnnotations()[recountAnnotationKey]; got != l.roleKeyB {
+		t.Errorf("the recount annotation = %q, want the second role key %q", got, l.roleKeyB)
 	}
-	labels := patched[0]["metadata"].(map[string]any)["labels"].(map[string]any)
-	if len(labels) != 2 || labels[l.roleKeyA] != nil || labels[l.roleKeyB] != "" {
-		t.Errorf("the relabel patch = %v, want the old key nulled and the new key set", labels)
+}
+
+// The relabel comes before the recount annotation: the annotation is
+// what enqueues the count (the pool watch enqueues every pool update
+// unconditionally), so the node must already carry the new key and
+// lack the old one when that count runs — the same discipline the add
+// step's create reactor pins, asserted here at the annotation update.
+func TestRelabelPrecedesTheRecountEnqueue(t *testing.T) {
+	l, fake, cs := fakeLifecycleWorld(t)
+	ctx := context.Background()
+	if err := l.add(ctx); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	fake.PrependReactor("update", "machineconfigpools", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pool := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
+		if pool.GetName() != l.pool {
+			return false, nil, nil
+		}
+		if _, recounted := pool.GetAnnotations()[recountAnnotationKey]; !recounted {
+			return false, nil, nil
+		}
+		node, err := cs.CoreV1().Nodes().Get(ctx, l.workerNode, metav1.GetOptions{})
+		if err != nil {
+			return true, nil, err
+		}
+		if _, old := node.Labels[l.roleKeyA]; old {
+			return true, nil, fmt.Errorf("the recount was enqueued while the node still carried the old role key %q", l.roleKeyA)
+		}
+		if _, fresh := node.Labels[l.roleKeyB]; !fresh {
+			return true, nil, fmt.Errorf("the recount was enqueued before the node carried the new role key %q", l.roleKeyB)
+		}
+		return false, nil, nil
+	})
+	if err := l.relabelAndRecount(ctx); err != nil {
+		t.Fatalf("relabelAndRecount: %v", err)
 	}
 }
 
@@ -428,95 +492,199 @@ func TestUpdatePoolSelectorRetriesOnConflict(t *testing.T) {
 	}
 }
 
-// stageRenamedPool rewrites the probe pool the way the apiserver and
-// the MCO would after the role-key change: the spec's selector moved
-// to the second key, the apiserver bumped metadata.generation, and
-// the status carries exactly what the caller names — the fake applies
-// neither, so the test stages the pairing the gate must judge.
-func stageRenamedPool(ctx context.Context, l *poolLifecycle, status map[string]any, generation int64) error {
-	pool, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, l.pool, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if err := unstructured.SetNestedMap(pool.Object, map[string]any{
-		"matchLabels": map[string]any{l.roleKeyB: ""},
-	}, "spec", "nodeSelector"); err != nil {
-		return err
-	}
-	if err := unstructured.SetNestedField(pool.Object, generation, "metadata", "generation"); err != nil {
-		return err
-	}
-	pool.Object["status"] = status
-	_, err = l.client.Dynamic.Resource(machineConfigPoolGVR).Update(ctx, pool, metav1.UpdateOptions{})
-	return err
-}
-
-// The custom pool's count is accepted only with the generation it was
-// computed for. After the selector moves, the pool can expose the new
-// spec with the previous generation's count — the apiserver bumps the
-// generation at the update, the MCO writes observedGeneration and the
-// count together, later — and that pairing would let the role-key
-// change pass on the add step's count. The gate must reject the
-// stale pairing and accept the refreshed one.
-func TestPoolCountStateRequiresTheCountedGeneration(t *testing.T) {
+// The counting gates consult the count alone: no generation pairing
+// can prove which selector produced a machineCount — the pinned
+// controller selects the nodes from the pool its sync read at its
+// start but stamps the generation from a fresh read at write time —
+// so the reviewer's dangerous pairing (the old selector's count of
+// one, the new generation stamped over it) passes the counting gate
+// in isolation, exactly as the refreshed pairing the previous round's
+// generation gate demanded would. The role-key change's soundness is
+// the observed zero in front of that gate
+// (TestRoleKeyChangePinsOnTheOldSelectorsZero), never a field check
+// on the object.
+func TestPoolCountStateGatesOnTheCountAlone(t *testing.T) {
 	l, _, _ := fakeLifecycleWorld(t)
 	ctx := context.Background()
 	if err := l.add(ctx); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	// The stale pairing: the new selector at generation 2, the count
-	// the MCO computed for generation 1.
-	if err := stageRenamedPool(ctx, l, map[string]any{
-		"machineCount":       int64(1),
-		"observedGeneration": int64(1),
-	}, 2); err != nil {
-		t.Fatal(err)
-	}
-	if ok, why := l.poolCountState(ctx); ok {
-		t.Fatal("poolCountState accepted a count computed for the previous generation")
-	} else if !strings.Contains(why, "generation") {
-		t.Errorf("poolCountState's reason = %q, want the stale generation named", why)
-	}
-	// The refreshed pairing: the MCO recomputed the status for
-	// generation 2 — the count is now the new selector's own.
-	if err := stageRenamedPool(ctx, l, map[string]any{
+	// The reviewer's pairing: the new selector at generation 2, the
+	// count the old selector produced, the observed generation
+	// covering the spec.
+	if err := stagePoolState(ctx, l, l.roleKeyB, map[string]any{
 		"machineCount":       int64(1),
 		"observedGeneration": int64(2),
 	}, 2); err != nil {
 		t.Fatal(err)
 	}
-	if ok, why := l.poolCountState(ctx); !ok {
-		t.Errorf("poolCountState rejected the refreshed count: %s", why)
+	if ok, why := l.poolCountState(ctx, 1); !ok {
+		t.Errorf("the counting gate refused the pairing: %s — the premise of the sequencing regression is that it takes it", why)
+	}
+	if ok, why := l.poolCountState(ctx, 0); ok {
+		t.Errorf("the zero gate accepted a count of one: %s", why)
+	}
+	// The old selector's real zero — whatever generation carries it —
+	// is what the first phase waits for.
+	if err := stagePoolState(ctx, l, l.roleKeyA, map[string]any{
+		"machineCount":       int64(0),
+		"observedGeneration": int64(1),
+	}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := l.poolCountState(ctx, 0); !ok {
+		t.Errorf("the zero gate refused the old selector's zero: %s", why)
 	}
 }
 
-// The role-key change's pool update is issued only when the node
-// carries the new role key and not the old one: the update event is
-// what re-counts the pool on this substrate, so the node must already
-// carry the new key when that count runs — the same discipline the
-// add step's create reactor pins, asserted here at the update.
-func TestChangeRoleKeyLabelsTheNodeBeforeTheSelectorUpdate(t *testing.T) {
-	l, fake, cs := fakeLifecycleWorld(t)
+// The regression for the second review round's false acceptance: a
+// controller that never recounts to zero — whose status writes keep
+// the count the old selector produced, and stamp that count with the
+// new generation once the selector has moved (the read-order race the
+// reviewer demonstrated on the pinned source) — must not carry the
+// role-key change to the Sensor's judgment. The ScanSetting is staged
+// to agree with the racy object, so a flow that judged the Sensor on
+// the stale count would converge and pass; the fixed flow stops at
+// the old selector's zero, which no sync that selected the node under
+// the old key can produce, and never moves the selector.
+func TestRoleKeyChangePinsOnTheOldSelectorsZero(t *testing.T) {
+	l, fake, _ := fakeLifecycleWorld(t)
 	ctx := context.Background()
 	if err := l.add(ctx); err != nil {
 		t.Fatalf("add: %v", err)
 	}
+	// The racy controller: every pool update keeps the count of one,
+	// and once the selector has moved, the new generation is stamped
+	// over it.
 	fake.PrependReactor("update", "machineconfigpools", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		node, err := cs.CoreV1().Nodes().Get(ctx, l.workerNode, metav1.GetOptions{})
-		if err != nil {
-			return true, nil, err
+		pool := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
+		if pool.GetName() != l.pool {
+			return false, nil, nil
 		}
-		if _, old := node.Labels[l.roleKeyA]; old {
-			return true, nil, fmt.Errorf("the pool's selector was updated while the node still carried the old role key %q", l.roleKeyA)
+		status := map[string]any{"machineCount": int64(1), "observedGeneration": int64(1)}
+		selector, _, _ := unstructured.NestedStringMap(pool.Object, "spec", "nodeSelector", "matchLabels")
+		if _, moved := selector[l.roleKeyB]; moved {
+			if err := unstructured.SetNestedField(pool.Object, int64(2), "metadata", "generation"); err != nil {
+				return true, nil, err
+			}
+			status["observedGeneration"] = int64(2)
 		}
-		if _, fresh := node.Labels[l.roleKeyB]; !fresh {
-			return true, nil, fmt.Errorf("the pool's selector was updated before the node carried the new role key %q", l.roleKeyB)
+		pool.Object["status"] = status
+		return false, nil, nil
+	})
+	// The Sensor's own view of the racy object: the roles it would
+	// report if it read the pool the race produced.
+	scanSetting := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": scanSettingGVR.GroupVersion().String(),
+		"kind":       "ScanSetting",
+		"metadata": map[string]any{
+			"name":      l.scanSetting,
+			"namespace": complianceNamespace,
+			"labels": map[string]any{
+				sensorLabelName:      stackroxLabelValue,
+				sensorLabelManagedBy: sensorLabelValue,
+				sensorLabelCreatedBy: sensorLabelValue,
+			},
+		},
+		"roles": toAny([]string{l.roleB, "master", "worker"}),
+	}}
+	if _, err := l.client.Dynamic.Resource(scanSettingGVR).Namespace(complianceNamespace).Create(ctx, scanSetting, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// A budget far short of the gate's own: the zero never arrives in
+	// this world, so the wait must fail on the context, not the
+	// minutes-long settle budget.
+	shortCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	err := l.step(shortCtx, discardLogger(), "role-key change", l.renamePhases(), []string{"master", l.roleB, "worker"})
+	if err == nil {
+		t.Fatal("the role-key change passed on the old selector's count — the zero gate did not hold")
+	}
+	if !strings.Contains(err.Error(), "recount to zero") {
+		t.Errorf("the step failed elsewhere than the zero gate: %v", err)
+	}
+	pool, getErr := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, l.pool, metav1.GetOptions{})
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	selector, _, _ := unstructured.NestedStringMap(pool.Object, "spec", "nodeSelector", "matchLabels")
+	if _, still := selector[l.roleKeyA]; !still {
+		t.Errorf("the selector moved to %v before the old selector's zero was observed", selector)
+	}
+}
+
+// The role-key change on a controller that recounts honestly: the
+// annotation bump the first phase writes publishes the old selector's
+// zero (the node was relabeled first), the selector move the second
+// phase writes publishes the new selector's one at the generation the
+// move assigned, and the step then judges the Sensor on the live
+// pools and converges.
+func TestRoleKeyChangeRecountsThroughZeroToTheNewSelector(t *testing.T) {
+	l, fake, _ := fakeLifecycleWorld(t)
+	ctx := context.Background()
+	if err := l.add(ctx); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	// The add step's settled state: the first selector counts one.
+	if err := stagePoolState(ctx, l, l.roleKeyA, map[string]any{
+		"machineCount":       int64(1),
+		"observedGeneration": int64(1),
+	}, 1); err != nil {
+		t.Fatal(err)
+	}
+	// The honest controller, staged as the status writes the phases'
+	// own updates trigger: an update still carrying the first
+	// selector recounts under it (the relabeled node no longer
+	// matches: zero), one carrying the second selector recounts under
+	// that (the node matches: one, at the generation the selector
+	// move bumped the pool to).
+	fake.PrependReactor("update", "machineconfigpools", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pool := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
+		if pool.GetName() != l.pool {
+			return false, nil, nil
+		}
+		selector, _, _ := unstructured.NestedStringMap(pool.Object, "spec", "nodeSelector", "matchLabels")
+		_, first := selector[l.roleKeyA]
+		_, second := selector[l.roleKeyB]
+		switch {
+		case first:
+			pool.Object["status"] = map[string]any{"machineCount": int64(0), "observedGeneration": int64(1)}
+		case second:
+			if err := unstructured.SetNestedField(pool.Object, int64(2), "metadata", "generation"); err != nil {
+				return true, nil, err
+			}
+			pool.Object["status"] = map[string]any{"machineCount": int64(1), "observedGeneration": int64(2)}
+		default:
+			return true, nil, fmt.Errorf("unexpected node selector %v", selector)
 		}
 		return false, nil, nil
 	})
-	if err := l.changeRoleKey(ctx); err != nil {
-		t.Fatalf("changeRoleKey: %v", err)
+	scanSetting := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": scanSettingGVR.GroupVersion().String(),
+		"kind":       "ScanSetting",
+		"metadata": map[string]any{
+			"name":      l.scanSetting,
+			"namespace": complianceNamespace,
+			"labels": map[string]any{
+				sensorLabelName:      stackroxLabelValue,
+				sensorLabelManagedBy: sensorLabelValue,
+				sensorLabelCreatedBy: sensorLabelValue,
+			},
+		},
+		"roles": toAny([]string{"master", l.roleB, "worker"}),
+	}}
+	if _, err := l.client.Dynamic.Resource(scanSettingGVR).Namespace(complianceNamespace).Create(ctx, scanSetting, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
 	}
+	if err := l.step(ctx, discardLogger(), "role-key change", l.renamePhases(), []string{"master", l.roleB, "worker"}); err != nil {
+		t.Fatalf("the role-key change through the observed zero: %v", err)
+	}
+}
+
+// discardLogger keeps the step's progress logs out of the test's
+// output.
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
 // A ScanSetting that exists but is not sensor-written is a named
