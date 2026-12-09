@@ -5,27 +5,73 @@ Docker daemon and applies a configurable set of OpenShift layers to
 each. It is not OpenShift — see
 [Scope and limitations](docs/reference.md#scope-and-limitations).
 
-## Install
+## Quick start
 
-The install line needs `curl`, `bash`, and a SHA-256 tool
-(`sha256sum` or `shasum`). It pipes [install.sh](install.sh) from
-this repository's `main` branch into `bash`; the pipe executes
-whatever `main` serves, so read the script before running it. The
-script resolves the newest published release and installs the
-checksum-verified binary to `~/.local/bin`:
+The quick start needs:
+
+- a running Docker daemon and the `docker` CLI on PATH;
+- the buildx CLI plugin, for the layers that build images
+  (scc-admission, route-shim, monitoring) — nothing, under profile
+  `minimal`;
+- `kubectl`, for the inspection commands below.
+
+A command that needs a missing prerequisite aborts with what to
+fix: every command checks the Docker CLI and daemon, and `create`
+requires the buildx plugin only when a selected layer builds
+images.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
-export PATH="$HOME/.local/bin:$PATH"
-```
+$ curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
+kind-ocp installed to /Users/myuser/.local/bin/kind-ocp
 
-Published [releases](https://github.com/guzalv/kind-ocp/releases)
-carry the four platform binaries
-(`kind-ocp-{linux,darwin}-{amd64,arm64}`) and `SHA256SUMS` for manual
-download. `--version <tag>` pins the release the script installs —
-the binary and its `SHA256SUMS` — not the script itself: that is
-always whatever `main` serves at the moment. `--bin-dir <dir>`
-overrides the destination.
+$ ko="$HOME/.local/bin/kind-ocp"
+$ ${ko} create
+... # Some logs removed for clarity
+time=2026-12-09T11:43:21.239+01:00 level=INFO msg="created kind cluster" cluster=kind-ocp-1
+time=2026-12-09T11:43:37.408+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=config-openshift
+time=2026-12-09T11:43:37.417+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=node-labels
+time=2026-12-09T11:43:46.779+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=olm
+time=2026-12-09T11:43:55.833+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=openshift-api-crds
+time=2026-12-09T11:43:57.989+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=platform-objects
+time=2026-12-09T11:44:04.332+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=scc-admission
+time=2026-12-09T11:44:14.590+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=service-ca
+time=2026-12-09T11:44:57.375+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=machine-config
+time=2026-12-09T11:46:56.665+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=monitoring
+created kind-ocp-1 (context kind-kind-ocp-1, profile full, 10 layer(s))
+kubeconfig: kind-ocp kubeconfig <name> --config '' --prefix kind-ocp --state-root /Users/myuser/.local/state/kind-ocp
+
+# Cluster is ready. Example commands
+$ export KUBECONFIG="$("${ko}" kubeconfig kind-ocp-1)"
+$ kubectl get nodes
+NAME                       STATUS   ROLES                         AGE   VERSION
+kind-ocp-1-control-plane   Ready    control-plane,master,worker   10m   v1.36.4
+
+$ kubectl -n openshift-marketplace get packagemanifests
+NAME         CATALOG                                           AGE
+prometheus   Prometheus Operator (kind-ocp monitoring layer)   13m
+
+$ "${ko}" verify
+CLUSTER      CHECK                      STATUS   DETAIL
+kind-ocp     cluster-count              PASS     all 1 cluster(s) the last create expected are in the inventory
+kind-ocp-1   nodes-ready                PASS     1 node(s) Ready
+kind-ocp-1   layer:config-openshift     PASS
+kind-ocp-1   layer:node-labels          PASS
+kind-ocp-1   layer:olm                  PASS
+kind-ocp-1   layer:openshift-api-crds   PASS
+kind-ocp-1   layer:platform-objects     PASS
+kind-ocp-1   layer:scc-admission        PASS
+kind-ocp-1   layer:service-ca           PASS
+kind-ocp-1   layer:machine-config       PASS
+kind-ocp-1   layer:route-shim           PASS
+kind-ocp-1   layer:monitoring           PASS
+kind-ocp-1   cross-cluster-nodeport     SKIP     no other verified cluster in this prefix; the check needs at least two clusters
+all checks passed
+
+$ "${ko}" delete
+time=2026-12-09T12:01:22.843+01:00 level=INFO msg="Deleted nodes: [\"kind-ocp-1-control-plane\"]"
+time=2026-12-09T12:01:22.843+01:00 level=INFO msg="deleted kind cluster" cluster=kind-ocp-1
+deleted kind-ocp-1
+```
 
 In CI, do not pipe the fetch. A pipeline without `pipefail`
 reports only the last process's status, so a failed download can
@@ -38,61 +84,8 @@ tmp="$(mktemp)" || exit $?
 trap 'rm -f "$tmp"' EXIT
 curl -fsSL -o "$tmp" \
   https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh || exit $?
-sh "$tmp" --version v0.2.0 || exit $?
+sh "$tmp" --version v0.4.0 || exit $?
 export PATH="$HOME/.local/bin:$PATH"   # the pin: a kind-ocp already on PATH would shadow it
-```
-
-The `export PATH` line does not outlive the step: a later step must
-export again or call `$HOME/.local/bin/kind-ocp` by full path. With
-`--bin-dir <dir>`, prepend that directory instead.
-
-## Quick start
-
-The quick start needs:
-
-- a running Docker daemon and the `docker` CLI on PATH;
-- the buildx CLI plugin, for the layers that build images
-  (scc-admission, route-shim, monitoring);
-- `kubectl`, for the inspection commands below;
-- network access: the layers pull images from Docker Hub and
-  quay.io and fetch upstream manifests from GitHub.
-
-A command that needs a missing prerequisite aborts with what to
-fix: every command checks the Docker CLI and daemon, and `create`
-requires the buildx plugin only when a selected layer builds
-images (profile `minimal` builds nothing). The remaining items —
-kubectl, network access — are on you.
-
-Platforms: linux/amd64 and macOS with Docker Desktop. On arm64 hosts
-the full profile's service-ca image is amd64-only and runs only
-where the daemon emulates amd64.
-
-Use the latest release for this quick start. The commands also
-assume a shell with no `KIND_OCP_*` variables set and the default
-`kind-ocp` prefix unused in Docker and in the state root. With no
-arguments, `create` builds one cluster — `kind-ocp-1` — with the
-full profile. `delete` removes every cluster named `<prefix>-<i>` —
-including clusters kind-ocp did not create — and the prefix's state
-directory even when no matching container remains. Where the daemon
-or the state root is shared with other kind users, pass an unused
-`--prefix` to every kind-ocp command below and use the cluster name
-it prints (`<prefix>-1`) in the `kind-ocp kubeconfig` line.
-
-```sh
-kind-ocp create &&
-kubeconfig="$(kind-ocp kubeconfig kind-ocp-1)" &&
-kubectl --kubeconfig "$kubeconfig" get nodes &&
-kubectl --kubeconfig "$kubeconfig" get clusterversion
-```
-
-A failed `create` can leave a live cluster with a working
-kubeconfig, so a successful inspection would not mean a working
-cluster. An empty `--kubeconfig` value would make kubectl fall back
-to the ambient kubeconfig.
-
-```sh
-kind-ocp verify
-kind-ocp delete
 ```
 
 ## Documentation

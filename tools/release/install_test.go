@@ -41,7 +41,7 @@ const installScript = "../../install.sh"
 const (
 	readmeFile          = "../../README.md"
 	readmeScriptURL     = "https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh"
-	readmePinnedVersion = "v0.2.0"
+	readmePinnedVersion = "v0.4.0"
 )
 
 // fixtureAssets are the four published artifact names, in the
@@ -74,9 +74,9 @@ func newFixtureRelease() *fixtureRelease {
 	f := &fixtureRelease{
 		trees:  map[string]map[string][]byte{},
 		sums:   map[string]string{},
-		latest: "v0.2.0",
+		latest: "v0.4.0",
 	}
-	for _, tag := range []string{"v0.1.0", "v0.2.0"} {
+	for _, tag := range []string{"v0.1.0", "v0.2.0", "v0.4.0"} {
 		tree := map[string][]byte{}
 		var sums strings.Builder
 		for _, name := range fixtureAssets {
@@ -914,7 +914,7 @@ func TestInstallScriptResolvesLatestOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading the installed binary: %v", err)
 	}
-	if want := f.trees["v0.2.0"]["kind-ocp-linux-amd64"]; !bytes.Equal(b, want) {
+	if want := f.trees["v0.4.0"]["kind-ocp-linux-amd64"]; !bytes.Equal(b, want) {
 		t.Fatal("the install did not serve the release the resolution saw")
 	}
 	if n := countRequests(f, "/releases/latest/"); n != 1 {
