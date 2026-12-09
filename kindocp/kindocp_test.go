@@ -36,7 +36,7 @@ type fakeProvisioner struct {
 	mu         sync.Mutex
 	clusters   map[string]bool // existing clusters
 	created    []string
-	createOpts []provider.CreateOptions // one per created cluster, in order
+	createOpts []provider.CreateOptions // one per created cluster, arrival order (the wave's is unordered)
 	deleted    []string
 	exported   []string
 	createErr  map[string]error
@@ -535,11 +535,17 @@ func TestCreatePassesWorkersToProvisionerAndRecord(t *testing.T) {
 	if len(prov.createOpts) != 2 {
 		t.Fatalf("created %d clusters, want 2", len(prov.createOpts))
 	}
-	if prov.createOpts[0].Workers != 0 {
-		t.Errorf("cluster 1 CreateOptions.Workers = %d, want 0 (no override)", prov.createOpts[0].Workers)
+	// The wave's Create calls arrive in arbitrary order; the fake
+	// records them by arrival, so look each cluster up by name.
+	optsByName := make(map[string]provider.CreateOptions, len(prov.createOpts))
+	for _, o := range prov.createOpts {
+		optsByName[o.Name] = o
 	}
-	if prov.createOpts[1].Workers != 1 {
-		t.Errorf("cluster 2 CreateOptions.Workers = %d, want 1 (the override)", prov.createOpts[1].Workers)
+	if optsByName["p-1"].Workers != 0 {
+		t.Errorf("cluster 1 CreateOptions.Workers = %d, want 0 (no override)", optsByName["p-1"].Workers)
+	}
+	if optsByName["p-2"].Workers != 1 {
+		t.Errorf("cluster 2 CreateOptions.Workers = %d, want 1 (the override)", optsByName["p-2"].Workers)
 	}
 	if records[0].Workers != 0 {
 		t.Errorf("cluster 1 record Workers = %d, want 0", records[0].Workers)
@@ -2969,9 +2975,11 @@ const pullNeedingRef = "quay.example/pinned@sha256:pull-test"
 
 // pullNeedingLayer refuses to run without the node image pull service
 // and records the pulls it made, so the binding tests can assert both
-// halves.
+// halves. The pulled flag is mutex-guarded: Apply runs concurrently on
+// one layer instance under the create wave.
 type pullNeedingLayer struct {
 	name   string
+	mu     sync.Mutex
 	pulled bool
 }
 
@@ -2984,8 +2992,16 @@ func (l *pullNeedingLayer) Apply(ctx context.Context, env layers.Env) error {
 	if err := env.PullImage(ctx, pullNeedingRef); err != nil {
 		return err
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.pulled = true
 	return nil
+}
+
+func (l *pullNeedingLayer) WasPulled() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pulled
 }
 
 func (l *pullNeedingLayer) Verify(_ context.Context, env layers.Env) error {
@@ -3028,15 +3044,22 @@ func TestCreateBindsNodeImagePullByCapability(t *testing.T) {
 		if _, err := client.Create(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if !l.pulled {
+		if !l.WasPulled() {
 			t.Error("the layer saw no pull service; Apply gets one when the provisioner implements the capability")
 		}
 		wantPulls := []pulledImage{
 			{cluster: "p-1", ref: pullNeedingRef},
 			{cluster: "p-2", ref: pullNeedingRef},
 		}
-		if !reflect.DeepEqual(prov.pulls, wantPulls) {
-			t.Errorf("provisioner pulls = %v, want the layer's image pulled onto each cluster's nodes %v", prov.pulls, wantPulls)
+		// The pulls record arrival order, which the concurrent wave
+		// does not define; the contract is per-cluster, so compare
+		// cluster-sorted.
+		gotPulls := append([]pulledImage(nil), prov.pulls...)
+		slices.SortFunc(gotPulls, func(a, b pulledImage) int {
+			return strings.Compare(a.cluster, b.cluster)
+		})
+		if !reflect.DeepEqual(gotPulls, wantPulls) {
+			t.Errorf("provisioner pulls = %v, want the layer's image pulled onto each cluster's nodes %v", gotPulls, wantPulls)
 		}
 		results, err := client.Verify(ctx, nil)
 		if err != nil {
