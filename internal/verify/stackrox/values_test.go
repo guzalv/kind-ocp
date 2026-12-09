@@ -121,7 +121,7 @@ func TestLoadAdminPasswordRefusesASharedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := LoadAdminPassword(stateRoot, "p")
-	if err == nil || !strings.Contains(err.Error(), "private") {
+	if err == nil || !strings.Contains(err.Error(), "group and other access must be off") {
 		t.Errorf("LoadAdminPassword on a 0644 file = %v, want the private-file refusal", err)
 	}
 }
