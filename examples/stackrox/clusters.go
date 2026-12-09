@@ -30,7 +30,14 @@ import (
 // carries the recipe's own default (2, the topology's floor), not
 // kind-ocp's, so it always overlays: an explicit zero stays a zero
 // the ≥2 guard refuses — never a default in disguise.
-func resolveConfig(prefix, stateRoot *string, count *int) (*config.Config, error) {
+//
+// sensorWorkers and compliance are the recipe's opt-ins beyond that
+// shape, both off at zero: the worker nodes every Sensor cluster is
+// created with (Central stays single-node, and kind-ocp refuses a
+// reuse whose shape differs, so the flag is part of the cluster
+// identity), and the Compliance Operator integration's admission
+// scope. Neither changes the default shape.
+func resolveConfig(prefix, stateRoot *string, count *int, sensorWorkers int, compliance bool) (*config.Config, error) {
 	flags := config.Flags{Count: count}
 	if *prefix != "" {
 		flags.Prefix = prefix
@@ -42,6 +49,17 @@ func resolveConfig(prefix, stateRoot *string, count *int) (*config.Config, error
 	if err != nil {
 		return nil, err
 	}
+	if sensorWorkers != 0 {
+		if sensorWorkers < 0 {
+			return nil, fmt.Errorf("--sensor-workers must be 0 or positive, got %d", sensorWorkers)
+		}
+		if cfg.Clusters == nil {
+			cfg.Clusters = map[string]config.ClusterOverride{}
+		}
+		for i := 2; i <= cfg.Count; i++ {
+			cfg.Clusters[fmt.Sprintf("%s-%d", cfg.Prefix, i)] = config.ClusterOverride{Workers: sensorWorkers}
+		}
+	}
 	// The route-shim layer's default watched namespace is
 	// consumer-neutral; this recipe's charts release into stackrox,
 	// so the scope follows them explicitly.
@@ -52,8 +70,37 @@ func resolveConfig(prefix, stateRoot *string, count *int) (*config.Config, error
 		return nil, err
 	}
 	cfg.Layers["route-shim"] = routeShim.RouteShim
+	if compliance {
+		// The scc-admission layer's watched namespaces, scoped for the
+		// Compliance Operator integration: the layer's documented
+		// default list (the neutral probe namespace and the service-ca
+		// operand's, whose pods need a UID injected to run) plus the
+		// operator's own namespace, where the scanner pods need the
+		// same injection. An override replaces the whole list, so the
+		// defaults are spelled out here, not extended. The setting is
+		// prefix-wide: kind-ocp applies one layer configuration to
+		// every cluster, and the extra namespace is inert on the
+		// Central cluster, where nothing creates it.
+		var scc struct {
+			SCC yaml.Node `yaml:"scc-admission"`
+		}
+		if err := yaml.Unmarshal([]byte(fmt.Sprintf("scc-admission:\n  watchedNamespaces: [scc-probe, %s, %s]\n", serviceCAOperandNamespace, complianceOperatorNamespace)), &scc); err != nil {
+			return nil, err
+		}
+		cfg.Layers["scc-admission"] = scc.SCC
+	}
 	return cfg, nil
 }
+
+// serviceCAOperandNamespace and complianceOperatorNamespace are the
+// namespaces the scc-admission layer's documented default and the
+// Compliance Operator's install convention name. The example reaches
+// no layer code (package main by design), so the names are spelled
+// here like the stackrox names are.
+const (
+	serviceCAOperandNamespace   = "openshift-service-ca"
+	complianceOperatorNamespace = "openshift-compliance"
+)
 
 // ensureClusters creates or reuses the prefix's clusters through the
 // kind-ocp façade and returns the records plus each cluster's

@@ -1957,14 +1957,18 @@ Decisions beyond the sources:
     at selection — the operator's own skip line, not a weakened
     check).
 
-- [ ] **Machine Config Operator layer (reuse the real MCO).** What
+- [x] **Machine Config Operator layer (reuse the real MCO).** What
   the consumer needs is the machineconfiguration.openshift.io/v1
   API plus real MachineConfigPool objects: StackRox Sensor's
-  compliance node-role discovery (ROX-34167, default-on) lists
+  compliance node-role discovery (ROX-34167 — gated on the Sensor
+  by `ROX_COMPLIANCE_CUSTOM_NODE_ROLES`, default off; the merged
+  discovery skips pools with status.machineCount==0, and the MCO
+  counts a node only toward its primary pool) lists
   MachineConfigPools and maps pool-selector role keys to scan
   roles, and custom-pool add/role-key-change/remove drives role
-  changes (proven on real OCP 2026-10-13; Sensor consumes only the
-  pool objects, not node annotations or daemon state). The real
+  changes (proven on real OCP 2026-10-13 and on this substrate
+  2026-12-09; Sensor consumes only the pool objects, not node
+  annotations or daemon state). The real
   operator image is public and digest-pinnable:
   `quay.io/openshift/origin-machine-config-operator` (5.2/5.2.0
   tags — the same release-5.2 era as the service-ca pin). Design
@@ -2092,7 +2096,7 @@ Decisions beyond the sources:
     mid-observation stage-transition gap), the live gates
     re-proven on the merged tree, and the security round clean
     (2026-12-08).
-  - [ ] 3b. **The consumer proof.** Two clusters through the
+  - [x] 3b. **The consumer proof.** Two clusters through the
     example: Central on 1 (default shape), Sensor on 2 with
     workers=1; the Sensor cluster's scc-admission watches
     openshift-compliance. The example runs in OpenShift mode with a
@@ -2134,7 +2138,19 @@ Decisions beyond the sources:
     StackRox code changes (consume master as-is); no worker nodes
     by default for other consumers; no scan-results assertions
     (role discovery is the bar); no name-only-rename assertion
-    (roles derive from selector keys, not pool names).
+    (roles derive from selector keys, not pool names). — Landed as
+    §15's increment-3 record: the example's two opt-in flags
+    (--sensor-workers, --compliance; defaults unchanged, the default
+    run's clusters byte-identical), the proof package
+    internal/verify/stackrox (the pinned master-build family, the
+    values overrides, the Central API client, the custom-pool
+    lifecycle with the live-pool oracle), the 500.0.0 chart repin
+    (the upstream same-tag re-publish of 2026-12-08, recorded from
+    the index per the documented procedure), the check-pins and
+    README/maintenance rows, and the live gate
+    TestStackRoxSensorRoleDiscovery PASS in 753.52 s (2026-12-09,
+    Docker idle before and after, the cleanup deleting both
+    clusters).
 
 - [x] **`list` JSON output.** The `list` command renders a table
   only, so consumers that need the cluster inventory as data
@@ -8401,13 +8417,14 @@ The §7 roadmap item as built. The problem it solves: a consumer that
 *discovers node roles* in OpenShift mode needs the
 machineconfiguration.openshift.io/v1 API plus real MachineConfigPool
 objects — StackRox Sensor's compliance node-role discovery (ROX-34167,
-default-on) lists MachineConfigPools and maps pool-selector role keys
+gated on the Sensor by ROX_COMPLIANCE_CUSTOM_NODE_ROLES, default off)
+lists MachineConfigPools and maps pool-selector role keys
 to scan roles, reading only the pool objects. The stance, settled with
 the user 2026-12-06: reuse the real operator through the service-ca
 round's rendered-manifests pattern, never a reimplementation or a
-stub. This is increment 1's and increment 2's record — the CVO-less
-probe and the layer that absorbed it; the consumer contract
-(increment 3) follows the committed checklist.
+stub. This is the record of every increment of the item — the
+CVO-less probe (1), the layer that absorbed it (2), the opt-in
+worker node (3a), and the consumer proof (3b) — landed and gated.
 
 ### The CVO-less probe (increment 1)
 
@@ -9813,3 +9830,204 @@ deleting the cluster. The single-node gate was not re-run: the
 recovery is unreachable on that shape (`workerBearing=false`), and
 the reorder touches only the recovery's own body — the hermetic
 suite covers the single-node directions unchanged.
+
+**Increment 3b: the consumer proof.** The last open increment,
+landed as the proof package `internal/verify/stackrox` and the
+tagged integration test `TestStackRoxSensorRoleDiscovery`, plus the
+smallest example surface the proof needs. The consumer bar —
+StackRox Sensor's compliance node-role discovery (ROX-34167) seeing
+the real pools, including custom-pool add/role-key-change/remove —
+is proven live end to end: the test drives the example with
+`--count 2 --sensor-workers 1 --compliance` and the proof's two
+values overrides, then proves the contract on what the example
+built.
+
+The example's two opt-in flags, both off by default (the non-goals
+held: the chart pin stays 500.0.0, the example stays compliance-off
+and installs no operator, no worker nodes for anyone else):
+
+- `--sensor-workers N` sets the worker count on every Sensor
+  cluster through kind-ocp's own per-cluster `workers` knob — the
+  one increment 3a landed — scoped to the recipe's topology split
+  (Central stays single-node). Reuse refuses a shape mismatch, so
+  the flag is part of the cluster identity, exactly as 3a recorded.
+- `--compliance` scopes the scc-admission layer's watched namespaces
+  to the union its consumers need: the layer's documented default
+  list plus `openshift-compliance`, the Compliance Operator's
+  namespace, whose scanner pods need the same UID injection the
+  layer performs. The whole-list-replaces-the-default rule is why
+  the defaults are spelled out at the flag, and the setting is
+  prefix-wide (one layer configuration per prefix; the extra
+  namespace is inert on the Central cluster, where nothing creates
+  it).
+
+The chart repin: both 500.0.0 tarballs were re-published upstream
+on 2026-12-08 (the day 500.0.1 shipped), moving the same-tag bytes
+under the committed pins — the security round's 3b prerequisite,
+resolved as the documented procedure directs: the digests
+re-recorded from the repository's `index.yaml`
+(`c5b54741…`/`549496a0…`, 2026-12-09), the version kept at 500.0.0,
+the same-tag re-publish noted beside the pins and in the README's
+table. The live gate verified the repinned archives end to end
+(the example's fetch verifies before extraction, and it fetched and
+verified both).
+
+The proof's image pins: one public master-build family,
+digest-pinned in `internal/verify/stackrox/pins.go` — the discovery
+feature ships on stackrox master only (merged as #24020, with the
+empty-pool skip in #24396), so the proof points both charts at the
+CI build of a master commit descending from both: tag
+`5.1.x-834-g15d36bd596` (commit `15d36bd596…`, the origin/master
+head at probe time, 2026-12-08) on both `quay.io/stackrox-io/main`
+(manifest list `sha256:899a9327…`) and
+`quay.io/stackrox-io/central-db` (`sha256:f732627c…`), each list
+verified at pin time to carry linux/amd64 and linux/arm64 children
+(recorded in the pin comments) so every host pulls its own platform
+natively — the CO proof's pin discipline, not the MCO layer's
+single-platform one, because this family is multi-arch by design.
+The values overrides are rendered from the pins at run time (the
+Central override pinning `central.image` and `central.db.image`,
+the Sensor override pinning `image.main` and setting
+`ROX_COMPLIANCE_CUSTOM_NODE_ROLES=true` through
+`customize.sensor.envVars` — the merged feature's Sensor-side gate,
+default off), written 0600 outside the trees the example rewrites.
+The pins' nature (a development feed, one commit's bytes
+deliberately), expiry (re-probe when the live gate next runs), and
+removal note (retire the whole override once a released chart's
+appVersion carries the feature) live in the pin file; check-pins
+carries the family as its own entry (a same-tag digest check
+against the registry, exactly what the 500.0.0 re-publish makes
+worth checking) with the maintenance row beside it.
+
+The proof itself, on the substrate the example built:
+
+1. **The Sensor pod** — the chart's sensor Deployment's own pod (the
+   owner chain resolved: Pod → ReplicaSet → Deployment), its spec
+   carrying exactly the pinned reference, its container status
+   Running with `imageID` exactly the pinned manifest-list
+   reference (the form this substrate's containerd reports the
+   resolved reference in, the MCO round's observation holding for a
+   list digest too), and the discovery gate `true` in its
+   environment.
+2. **The Compliance Operator** — installed through
+   `internal/verify/compliance` (never the example), the existing
+   fitness proof whole: CSV `compliance-operator.v1.11.0-dev`
+   Succeeded, the operator Deployment rolled out, the default
+   ProfileBundles VALID, and one ocp4-cis scan to real results
+   (54 PASS, 13 FAIL) — the compliance increment's own contract
+   riding along, not an assertion of this one. The scan is also the
+   live proof the scc-admission watching works: the scanner pods
+   run non-root without a UID and only the layer's injection makes
+   them run.
+3. **Central's live API** — over a localhost port-forward to the
+   Central pod, TLS verified against the CA the chart's install
+   hook wrote (read through the authenticated Kubernetes API),
+   basic auth as the admin the example provisioned (read from the
+   example's documented work directory, verified private first).
+   The Sensor cluster's registration read by name; the compliance
+   integration waited active (Central knowing the `ocp4-cis-node`
+   profile for the cluster — the scan config's creation validates
+   it); the scan configuration created through the v2 API with no
+   explicit roles, the unique node profile `ocp4-cis-node` (unique
+   against the compliance proof's own ocp4-cis scan-setting
+   binding, which Central's external-binding conflict check would
+   refuse), and a valid daily schedule — a configuration without
+   one wedges the Sensor's connection instead of failing loudly.
+4. **The ScanSetting** — the sensor-written, stackrox-labeled
+   object in `openshift-compliance` (the three
+   `app.kubernetes.io/*` sensor labels checked, so only an object
+   the Sensor wrote can satisfy the proof), its top-level `roles`
+   (the CRD inlines its settings) compared as a set — the Sensor
+   writes them in its own order, observed live as `[worker
+   master]` against the proof's sorted expectation in the first
+   gate attempt. The expected set is always computed from the live
+   pools — the union over pools with `machineCount ≥ 1` of
+   nodeSelector role keys ∪ MC-selector role values, the merged
+   discovery's own rule — so the assertion binds the third-party
+   consumer to the real operator's real state, never to a
+   hand-written expectation.
+5. **The custom-pool lifecycle** — a probe-owned pool (token-named,
+   worker-inheriting MC selector, UID-preconditioned delete,
+   cleanup on every path restoring the node's probe labels), driven
+   through add, role-key change, and remove on the dual-labeled
+   worker node. Each step first gates on the substrate (the MCO's
+   own machineCounts, read live: the custom pool counting exactly
+   the one worker node as its primary, the master pool unchanged),
+   then requires the live-computed expected set to be the step's
+   named set, then waits for the ScanSetting to converge to exactly
+   it.
+
+Two substrate truths the lifecycle's design had to respect, both
+read from the pinned MCO commit's source and confirmed live:
+
+- The MCO's node controller ignores node-label updates on this
+  substrate: `updateNode` gates on `isNodeManaged`, which requires
+  the daemon's `currentConfig` annotation — the annotation the
+  crash-looping daemon never writes (3a's "no MCD annotations on
+  either node"). Pool counts therefore move only through
+  node-registration and pool-object events: the probe labels the
+  worker node BEFORE creating the pool and BEFORE moving the pool's
+  selector, so the pool's own creation/render/spec-update events
+  are what count it. The order is pinned by a hermetic test (the
+  create reactor refuses a pool whose node does not yet carry the
+  role key).
+- The worker pool's machineCount is therefore stale (it keeps its
+  last count while the custom pool holds the node) — the direct
+  consequence of the recorded daemon fidelity limit, and the reason
+  the step gates require the custom and master counts but never the
+  worker pool's. The oracle handles both worlds: the union is
+  `{master, worker, custom}` whether "worker" comes from the stale
+  worker pool or — as on real OCP, the checklist's own parenthetical
+  — from the custom pool's worker-inheriting MC selector while the
+  worker pool is empty.
+
+The canonical gate (fresh clusters, Docker idle before and after,
+2026-12-09): `TestStackRoxSensorRoleDiscovery` PASS in 753.52 s.
+The example's phases: both full-profile clusters created (the
+worker-bearing Sensor cluster with the pre-pull at workerNodes=1,
+the 3a machinery unchanged), both repinned charts fetched and
+verified, Central deployed from the master-build family (~2 min),
+the Sensor deployed and HEALTHY. The proof's phases: the Sensor pod
+pinned with the gate on; the Compliance Operator proven fit
+(~92 s); the integration active and the scan configuration created
+the moment after; the ScanSetting reporting the standing roles
+`{master, worker}` one second after the create; and the lifecycle —
+add converging to `{master, stackrox-3b-…, worker}` in 5 s, the
+role-key change to `{master, stackrox-3b-…r, worker}` in 6 s, the
+remove back to `{master, worker}` in 5 s — the Sensor's five-second
+reconcile debounce visible in every step. The cleanup deleted both
+clusters. Two earlier gate attempts failed on the proof's own
+assertions, not the substrate: the first compared the roles as a
+sorted string (the Sensor's map-iteration order), the second gated
+on the worker pool re-counting to zero — real-OCP behavior the
+substrate's daemon fidelity limit cannot produce; both fixes are
+hermetically pinned, and the substrate truths they encode are
+recorded above.
+
+Fidelity limits recorded: the daemon crash-loop keeps pools
+Updating/updated=0 (machineCount unaffected — the standing shape
+this proof reads); the MCO ignores node-label updates (the
+`isNodeManaged` annotation gate), so pool counts move only through
+pool-object events and the worker pool's count is stale while a
+custom pool holds the node; the discovery feature is absent from
+the pinned chart (master-build images only, the pin's removal note
+in the pin file); the master-build family is a development feed
+whose bytes are one commit's, deliberately — upstream movement
+mints a new tag, and the check-pins entry compares the pinned tag's
+digest, not the family's head.
+
+Static gates on the landed tree: build exit 0; the full hermetic
+suite fresh (`-count=1`, zero failures); `go vet` clean plain and
+integration-tagged; golangci-lint 0 issues; gofmt clean;
+`git diff --check` clean; `make check-pins` complete — the family
+entry current against the live registry, the charts entry carrying
+only the known informational newer-release note (500.0.1 published
+above the pinned 500.0.0). The integration target's timeout moved
+60 m → 180 m for the suite that now includes this proof (two
+full-profile clusters, the CO proof, and the lifecycle on top of
+everything the suite already ran). The review round's non-blocking
+comment fix rode along: the re-synchronization's doc comments now
+keep one stage-gate explanation at the GET, saying the Deployment's
+absence permits the recovery when the other checks pass — never
+that it proves the operator is still inside its daemon wait (it can
+clear that wait before creating the Deployment).

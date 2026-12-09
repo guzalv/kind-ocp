@@ -27,13 +27,17 @@ lint:
 ## -count=1 keeps the run real: the suite's outcome depends on Docker and
 ## cluster state outside the go test cache's key, so a cached "ok" is not
 ## evidence of a passing environment. -v keeps per-test progress visible:
-## the suite runs tens of minutes and includes the Compliance Operator
-## fitness proof, whose value is in what it printed along the way. The
-## timeout covers the CO proof's image pulls (the CO catalog, operator,
-## scanner, and content images, per cluster) on top of the cluster
-## lifecycle the rest of the suite pays for.
+## the suite runs for hours and includes the Compliance Operator fitness
+## proof and the StackRox consumer proof, whose value is in what they
+## printed along the way. The timeout covers both proofs' image pulls on
+## top of the cluster lifecycle the rest of the suite pays for: the
+## consumer proof alone runs two full-profile clusters through the
+## stackrox example (Central, Sensor, the master-build image family),
+## installs the Compliance Operator with its catalog, operator, scanner,
+## and content images, and drives one ocp4-cis scan to results before
+## the custom-pool lifecycle's bounded waits.
 integration:
-	$(GO) test -tags integration -count=1 -v -timeout 60m ./test/integration/...
+	$(GO) test -tags integration -count=1 -v -timeout 180m ./test/integration/...
 
 ## generate: regenerate build-time generated files (the openshift/api pin
 ## the openshift-api-crds layer fetches; needs network for the commit lookup)

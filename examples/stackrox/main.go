@@ -55,12 +55,14 @@ func main() {
 	stateRoot := flag.String("state-root", "", "kind-ocp state root (default $XDG_STATE_HOME/kind-ocp)")
 	centralValues := flag.String("central-values", "", "optional helm values file overlaid on the generated Central values (helm merges later files over earlier ones)")
 	sensorValues := flag.String("sensor-values", "", "optional helm values file overlaid on every cluster's generated Sensor values (later files win)")
+	sensorWorkers := flag.Int("sensor-workers", 0, "worker nodes on every Sensor cluster (cluster 2..N); Central stays single-node, and 0 keeps every cluster single-node (the default shape)")
+	compliance := flag.Bool("compliance", false, "prepare the clusters for the Compliance Operator integration: the scc-admission layer's watched namespaces gain openshift-compliance (the operator's scanner pods need a UID injected to run). The example itself never installs the operator.")
 	flag.Parse()
 
 	// The recipe always uses the full profile (the OpenShift layers are
 	// the point); only prefix, count, and state root are exposed, through
 	// kind-ocp's own precedence chain.
-	cfg, err := resolveConfig(prefix, stateRoot, count)
+	cfg, err := resolveConfig(prefix, stateRoot, count, *sensorWorkers, *compliance)
 	if err != nil {
 		fail(err)
 	}

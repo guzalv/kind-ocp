@@ -70,6 +70,23 @@ uses profile `full` and never reads a kind-ocp config file: it is a
 recipe, and an ambient config changing what it deploys would be a
 surprise, not a feature.
 
+Two opt-in flags change the clusters' shape, both off by default (the
+default run creates exactly the clusters it always has):
+
+- `--sensor-workers <N>` gives every Sensor cluster (cluster 2..N) N
+  kind worker nodes on the same pinned node image; Central stays
+  single-node. This is kind-ocp's per-cluster `workers` knob surfaced
+  through the recipe — and kind-ocp refuses a reuse whose shape
+  differs, so the flag is part of the cluster identity: change it and
+  you delete and re-create.
+- `--compliance` prepares the clusters for the Compliance Operator
+  integration the Sensor's compliance container serves: the
+  scc-admission layer's watched namespaces gain
+  `openshift-compliance` (the operator's scanner pods need a UID
+  injected to run). The example itself never installs the operator,
+  and the setting is prefix-wide — kind-ocp applies one layer
+  configuration to every cluster.
+
 On success the run prints the Central endpoint, the admin password's
 location, a port-forward command for the Central UI, and the exact cleanup
 command (`kind-ocp delete`).
@@ -129,8 +146,8 @@ digests recorded in `charts.go`:
 
 | Chart | Version | SHA-256 (prefix) |
 |---|---|---|
-| `stackrox-central-services` | 500.0.0 | `4a391463…2484c2` |
-| `stackrox-secured-cluster-services` | 500.0.0 | `db9a1f31…254e788` |
+| `stackrox-central-services` | 500.0.0 | `c5b54741…d84bbd` |
+| `stackrox-secured-cluster-services` | 500.0.0 | `549496a0…a8c9d` |
 
 The images the charts reference are the released public tags of the
 appVersion (`quay.io/stackrox-io/main:5.0.0`, `central-db:5.0.0`, …). They
@@ -140,7 +157,10 @@ tarball is byte-verified, the images it names are the vendor's released
 tags. Bumping the example to a new StackRox release means picking the new
 version in the repository's `index.yaml`, recording its digest beside it in
 `charts.go`, and running once; the two charts are released together per
-StackRox version and should stay on the same appVersion.
+StackRox version and should stay on the same appVersion. The 500.0.0
+tarballs were re-published upstream on 2026-12-08 (the day 500.0.1
+shipped), moving the same-tag bytes under the pin; the digests above are
+the re-recorded current index entries, not the original 500.0.0 ones.
 
 ## Secrets handling
 
@@ -206,3 +226,22 @@ check proves live on every full-profile cluster.
   supported deployment shape.
 - Deleting the clusters (`kind-ocp delete`) removes Central's database with
   them; the example is a recipe, not a durable StackRox installation.
+
+## The consumer proof
+
+The Machine Config Operator layer this substrate serves exists for a
+consumer: StackRox Sensor's compliance node-role discovery
+(ROX-34167), which lists MachineConfigPools and maps pool selectors to
+scan roles. That feature ships on stackrox `master` only — no released
+chart carries it — so the repo's consumer proof
+(`internal/verify/stackrox`, run by the tagged integration test
+`TestStackRoxSensorRoleDiscovery`) drives this example with
+`--sensor-workers 1 --compliance` and a proof-owned values override
+pinning both charts' images to one public master-build family plus the
+discovery gate (`ROX_COMPLIANCE_CUSTOM_NODE_ROLES=true` via
+`customize.sensor.envVars`), then proves the contract live: the
+sensor-written ScanSetting reports exactly the roles the cluster's
+real pools select, and a probe-owned custom pool driven through add,
+role-key change, and remove moves those roles with it. The proof's
+image pins and their removal condition (a released chart carrying the
+feature) live in `internal/verify/stackrox/pins.go`.

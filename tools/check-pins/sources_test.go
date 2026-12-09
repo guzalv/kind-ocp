@@ -26,6 +26,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	stackroxFamily "github.com/guzalv/kind-ocp/internal/verify/stackrox"
 )
 
 // Shared fixtures for the source-checker tests: canned upstream
@@ -637,6 +638,7 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 			olmCurrentFiles(t, nil),
 			chartsFiles(t, chartsCurrentEntries(), nil),
 			quayPinsCannedFiles(t),
+			stackroxFamilyCannedFiles(t),
 			craneCannedFiles(),
 			strimziReleaseFiles(strimziCurrentListing()),
 			strimziOPMCannedFiles(t),
@@ -862,6 +864,24 @@ func quayPinsCannedFiles(t *testing.T) map[string]fakeResponse {
 	files := map[string]fakeResponse{}
 	for i, pin := range compliance.ImagePins {
 		files[quayManifestURLFor(t, pin.Floating)] = fakeResponse{status: 200, body: manifestWithLayers(fmt.Sprintf("canned fixture body %d", i))}
+	}
+	return files
+}
+
+// stackroxFamilyCannedFiles serves one synthetic manifest at each
+// family tag's manifest URL — a valid registry manifest whose bytes
+// cannot hash to the production digest, so the canned source
+// classifies the entry drifted (the same contract the Quay :master
+// fixtures pin).
+func stackroxFamilyCannedFiles(t *testing.T) map[string]fakeResponse {
+	t.Helper()
+	files := map[string]fakeResponse{}
+	for i, name := range []string{"quay.io/stackrox-io/main", "quay.io/stackrox-io/central-db"} {
+		url, err := registryManifestURL(name, stackroxFamily.FamilyTag)
+		if err != nil {
+			t.Fatalf("building the %s family manifest URL: %v", name, err)
+		}
+		files[url] = fakeResponse{status: 200, body: manifestWithLayers(fmt.Sprintf("canned stackrox family fixture body %d", i))}
 	}
 	return files
 }

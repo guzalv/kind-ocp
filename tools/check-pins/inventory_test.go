@@ -41,6 +41,7 @@ func TestInventoryEntrySet(t *testing.T) {
 		"service-ca operator (layer)",
 		"machine-config operator (layer)",
 		"StackRox charts (example)",
+		"StackRox master-build family (consumer proof)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof catalog server image",
 		"CO proof crane (registry reader)",
@@ -225,14 +226,14 @@ func TestInventoryRecordsTheBuilderExclusions(t *testing.T) {
 }
 
 // TestInventoryWiresTheLandedCheckers pins the checker wiring: the
-// thirteen landed source checks are attached to their entries with
-// their own host allowlists, and only those. Each wired checker runs
-// through the driver's own construction against the canned sources,
-// and classifies: eight current against the real pinned bytes, and
-// OLM, the Quay :master pins, the Strimzi catalog server image, and
-// the monitoring catalog server and Prometheus operand images
-// drifted — their synthetic canned bodies cannot hash to the
-// production reviewed digests.
+// landed source checks are attached to their entries with their own
+// host allowlists, and only those. Each wired checker runs through
+// the driver's own construction against the canned sources, and
+// classifies: ten current against the real pinned bytes, and OLM,
+// the Quay :master pins, the stackrox master-build family, the
+// Strimzi catalog server image, and the monitoring catalog server
+// and Prometheus operand images drifted — their synthetic canned
+// bodies cannot hash to the production reviewed digests.
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
@@ -244,6 +245,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"service-ca operator (layer)":                      stateCurrent,
 		"machine-config operator (layer)":                  stateCurrent,
 		"StackRox charts (example)":                        stateCurrent,
+		"StackRox master-build family (consumer proof)":    stateDrifted,
 		"CO proof workload image pins (Quay :master feed)": stateDrifted,
 		"CO proof crane (registry reader)":                 stateCurrent,
 		"Strimzi operator release (example)":               stateCurrent,
@@ -279,6 +281,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		"service-ca operator (layer)",
 		"machine-config operator (layer)",
 		"StackRox charts (example)",
+		"StackRox master-build family (consumer proof)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof crane (registry reader)",
 		"Strimzi operator release (example)",
@@ -305,6 +308,7 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 		{"service-ca operator (layer)", "internal/layers/serviceca/pins.go"},
 		{"machine-config operator (layer)", "internal/layers/machineconfig/pins.go"},
 		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
+		{"StackRox master-build family (consumer proof)", "internal/verify/stackrox/pins.go"},
 		{"CO proof workload image pins (Quay :master feed)", "internal/verify/compliance/pins.go"},
 		{"CO proof catalog server image", "internal/verify/compliance/compliance.go"},
 		{"CO proof crane (registry reader)", "internal/verify/compliance/pins.go"},

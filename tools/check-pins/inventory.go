@@ -18,6 +18,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
 	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/guzalv/kind-ocp/internal/verify/stackrox"
 )
 
 // state is one inventory entry's outcome against its upstream.
@@ -230,6 +231,21 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			enforcing: "examples/stackrox/chartpins/pins.go (CentralChartVersion, CentralChartSHA256, SecuredChartVersion, SecuredChartSHA256)",
 			bump:      "record the new versions and digests from https://charts.stackrox.io/index.yaml in examples/stackrox/chartpins/pins.go, then run the example once",
 			check:     &sourceCheck{check: checkCharts, hosts: chartsHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "StackRox master-build family (consumer proof)",
+			pins: []string{
+				"main " + stackrox.MainImage,
+				"central-db " + stackrox.CentralDBImage,
+				fmt.Sprintf("family tag %s (the master build of %s)", stackrox.FamilyTag, abbrev(stackrox.FamilyCommit)),
+			},
+			enforcing: "internal/verify/stackrox/pins.go (MainImage, CentralDBImage, FamilyTag, FamilyCommit) — the values overrides the proof renders and its sensor-pod check both read them",
+			bump:      "re-probe a current master-build family (both repositories carry the same tag): read the stackrox master head, pick its 5.1.x-N-g<commit> tag on quay.io/stackrox-io/main and quay.io/stackrox-io/central-db, verify the commit descends from the discovery merge, record both manifest-list digests and the tag/commit in internal/verify/stackrox/pins.go (the per-platform children are recorded in the pin comments), then run the integration suite (the live consumer proof). Remove the override entirely once a released chart's appVersion carries the discovery feature: the example then runs released images and this entry retires with the override",
+			check:     &sourceCheck{check: checkStackroxFamily, hosts: quayPinsHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",

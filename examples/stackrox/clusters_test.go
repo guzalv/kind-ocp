@@ -39,7 +39,7 @@ func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {
 	// The count is the flag's own default (2), as main hands it over:
 	// the recipe's Central-plus-Sensor floor, independent of
 	// kind-ocp's default.
-	cfg, err := resolveConfig(new(string), new(string), intPtr(2))
+	cfg, err := resolveConfig(new(string), new(string), intPtr(2), 0, false)
 	if err != nil {
 		t.Fatalf("resolveConfig with no flags = %v", err)
 	}
@@ -52,12 +52,20 @@ func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {
 	if cfg.StateRoot == "" {
 		t.Error("the state root did not resolve")
 	}
+	// The opt-ins are off: no per-cluster worker shape, no scc-admission
+	// override — the default recipe's clusters are exactly kind-ocp's.
+	if len(cfg.Clusters) != 0 {
+		t.Errorf("clusters = %v, want none without --sensor-workers", cfg.Clusters)
+	}
+	if _, ok := cfg.Layers["scc-admission"]; ok {
+		t.Error("scc-admission settings set without --compliance")
+	}
 }
 
 // The count always overlays: an explicit --count 0 is a real zero the
 // ≥2 guard refuses — never kind-ocp's default in disguise.
 func TestResolveConfigKeepsAnExplicitZeroCount(t *testing.T) {
-	cfg, err := resolveConfig(new(string), new(string), intPtr(0))
+	cfg, err := resolveConfig(new(string), new(string), intPtr(0), 0, false)
 	if err != nil {
 		t.Fatalf("resolveConfig with an explicit zero count = %v", err)
 	}
@@ -68,7 +76,7 @@ func TestResolveConfigKeepsAnExplicitZeroCount(t *testing.T) {
 
 func TestResolveConfigAppliesOverrides(t *testing.T) {
 	prefix, stateRoot, count := "stackrox-demo", "/tmp/example-state", intPtr(3)
-	cfg, err := resolveConfig(&prefix, &stateRoot, count)
+	cfg, err := resolveConfig(&prefix, &stateRoot, count, 0, false)
 	if err != nil {
 		t.Fatalf("resolveConfig = %v", err)
 	}
@@ -77,11 +85,61 @@ func TestResolveConfigAppliesOverrides(t *testing.T) {
 	}
 }
 
+// --sensor-workers shapes every Sensor cluster and never the Central
+// cluster: the knob kind-ocp's config surface exposes, scoped to the
+// recipe's own topology split.
+func TestResolveConfigSetsSensorWorkersOnSensorClustersOnly(t *testing.T) {
+	prefix := "workers-demo"
+	cfg, err := resolveConfig(&prefix, new(string), intPtr(3), 1, false)
+	if err != nil {
+		t.Fatalf("resolveConfig = %v", err)
+	}
+	if got := cfg.Clusters["workers-demo-1"]; got.Workers != 0 {
+		t.Errorf("central cluster workers = %d, want the default 0", got.Workers)
+	}
+	for _, name := range []string{"workers-demo-2", "workers-demo-3"} {
+		if got := cfg.Clusters[name]; got.Workers != 1 {
+			t.Errorf("%s workers = %d, want 1", name, got.Workers)
+		}
+	}
+}
+
+func TestResolveConfigRefusesNegativeSensorWorkers(t *testing.T) {
+	if _, err := resolveConfig(new(string), new(string), intPtr(2), -1, false); err == nil {
+		t.Fatal("resolveConfig accepted a negative --sensor-workers")
+	}
+}
+
+// --compliance scopes the scc-admission layer to the union its
+// consumers need: the layer's documented defaults plus the Compliance
+// Operator's namespace. The whole list is replaced, so the defaults
+// are named here — dropping one would break the layer that needs it.
+func TestResolveConfigComplianceWatchesTheOperatorNamespace(t *testing.T) {
+	cfg, err := resolveConfig(new(string), new(string), intPtr(2), 0, true)
+	if err != nil {
+		t.Fatalf("resolveConfig = %v", err)
+	}
+	b, err := yaml.Marshal(cfg.Layers["scc-admission"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s struct {
+		WatchedNamespaces []string `yaml:"watchedNamespaces"`
+	}
+	if err := yaml.Unmarshal(b, &s); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"scc-probe", serviceCAOperandNamespace, complianceOperatorNamespace}
+	if !slices.Equal(s.WatchedNamespaces, want) {
+		t.Errorf("scc-admission watchedNamespaces = %v, want %v", s.WatchedNamespaces, want)
+	}
+}
+
 // The route-shim layer's default watched namespace is consumer-neutral,
 // so the recipe must scope the layer to the namespace its charts
 // release into instead of relying on the default.
 func TestResolveConfigScopesRouteShimToTheChartsNamespace(t *testing.T) {
-	cfg, err := resolveConfig(new(string), new(string), new(int))
+	cfg, err := resolveConfig(new(string), new(string), new(int), 0, false)
 	if err != nil {
 		t.Fatalf("resolveConfig = %v", err)
 	}

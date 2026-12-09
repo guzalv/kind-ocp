@@ -919,35 +919,16 @@ func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log
 // list the final node set, and the DaemonSet's separately reconciled
 // status is not proof the pods cover those nodes), each showing the
 // recorded daemon crash loop (see daemonCrashLoopEvidence) — and the
-// operator has not passed the daemon stage, read as the controller
-// Deployment's absence immediately before the first delete. A rollout
-// that is merely slow or pending — a recorded node without its pod
-// yet, a pod still scheduling, terminating, in a terminal phase, or
-// duplicated on one node, images still pulling — is left alone:
-// restarting an incomplete cohort is a partial restart, not a
-// re-synchronization, and it would stagger the pods further. The
-// grace re-arms for the next attempt. It returns a problem string
-// for a failed attempt (a read or delete the wait should carry as its
-// observation) and "" when the attempt succeeded or was correctly
-// inert.
-//
-// The daemon stage is proven not passed by the controller
-// Deployment's absence, because the operator applies that Deployment
-// only after the daemon rollout wait passes and creates the
-// ControllerConfig only after the Deployment's own rollout wait —
-// up to ten minutes — during which the daemon pods sit in
-// CrashLoopBackOff exactly as a stuck rollout's do. A present
-// Deployment means the wait's missing ControllerConfig is that later
-// rollout, not a stuck daemon rollout: the pods are left alone and
-// the ControllerConfig wait keeps waiting. The gate is read after
-// the cohort validation, immediately before the first delete, so a
-// Deployment the operator applied while the cohort was being read is
-// caught before anything is deleted; the gate read and the deletes
-// are separate API calls, so this is the narrowest window the API
-// offers, not an atomic guard across the two resources. A Deployment
-// read that fails outright is carried as the attempt's problem
-// rather than guessed past — an unreadable stage must not authorize
-// deletes.
+// controller Deployment is absent immediately before the first
+// delete. A rollout that is merely slow or pending — a recorded node
+// without its pod yet, a pod still scheduling, terminating, in a
+// terminal phase, or duplicated on one node, images still pulling —
+// is left alone: restarting an incomplete cohort is a partial
+// restart, not a re-synchronization, and it would stagger the pods
+// further. The grace re-arms for the next attempt. It returns a
+// problem string for a failed attempt (a read or delete the wait
+// should carry as its observation) and "" when the attempt succeeded
+// or was correctly inert.
 //
 // The deletion is bounded to the DaemonSet's own pods twice over:
 // the candidate list keeps only pods whose controlling owner
@@ -1035,13 +1016,13 @@ func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.L
 	// verdict — the missing ControllerConfig is this Deployment's
 	// rollout still in flight, and the daemon pods sit in
 	// CrashLoopBackOff through it exactly as a stuck rollout's do.
-	// Reading it after the cohort reads catches a stage the operator
-	// cleared while they were in flight — a Deployment landing between
-	// an earlier gate read and the deletes would restart pods whose
-	// rollout the chain had already cleared. The gate read and the
-	// deletes remain separate API calls: this orders the check against
-	// the mutation, it is not an atomic guard across the two
-	// resources.
+	// Its absence permits the recovery when the cohort checks above
+	// passed; it does not prove the operator is still inside its
+	// daemon wait, because the operator can clear that wait before it
+	// creates the Deployment — reading it after the cohort reads and
+	// immediately before the first delete is the narrowest window the
+	// API offers for exactly that gap, not an atomic guard across the
+	// two resources.
 	_, err = client.Clientset.AppsV1().Deployments(OperatorNamespace).Get(ctx, ControllerDeployment, metav1.GetOptions{})
 	switch {
 	case err == nil:
