@@ -899,3 +899,47 @@ func TestPullImageNamesTheFailure(t *testing.T) {
 		}
 	})
 }
+
+// TestDockerAvailableNamesTheMissingPiece: the abort says WHICH
+// Docker prerequisite is missing and what to do — the CLI (install
+// Docker) or the daemon (start it, DOCKER_HOST named) — instead of
+// one conflated "CLI or daemon" message, because the fix differs.
+func TestDockerAvailableNamesTheMissingPiece(t *testing.T) {
+	t.Run("CLI not on PATH", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		err := dockerAvailable()
+		if err == nil || !strings.Contains(err.Error(), "docker CLI not on PATH") {
+			t.Fatalf("dockerAvailable(no CLI) = %v, want the CLI message", err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "https://docs.docker.com/get-docker/") {
+			t.Errorf("the CLI message must carry the install URL: %v", err)
+		}
+	})
+	t.Run("daemon not reachable, DOCKER_HOST named", func(t *testing.T) {
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "docker")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		t.Setenv("DOCKER_HOST", "unix:///no/such.sock")
+		err := dockerAvailable()
+		if err == nil || !strings.Contains(err.Error(), "the Docker daemon is not reachable") {
+			t.Fatalf("dockerAvailable(dead daemon) = %v, want the daemon message", err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "DOCKER_HOST=unix:///no/such.sock") {
+			t.Errorf("the daemon message must name DOCKER_HOST: %v", err)
+		}
+	})
+	t.Run("CLI and daemon present", func(t *testing.T) {
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "docker")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		if err := dockerAvailable(); err != nil {
+			t.Fatalf("dockerAvailable(healthy) = %v, want nil", err)
+		}
+	})
+}

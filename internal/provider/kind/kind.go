@@ -615,10 +615,22 @@ func clusterConfig(opts provider.CreateOptions) *v1alpha4.Cluster {
 	return cfg
 }
 
+// dockerAvailable names which Docker prerequisite is missing and
+// what to do about it: the CLI on PATH (install Docker) or the
+// daemon (start it; DOCKER_HOST names where the CLI looked). New
+// calls it before anything else, so every command's first failure
+// is this message rather than a mid-run docker error.
 func dockerAvailable() error {
-	cmd := exec.Command("docker", "info")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("docker CLI or daemon not available: %v (%s)", err, string(out))
+	if _, err := exec.LookPath("docker"); err != nil {
+		return fmt.Errorf("docker CLI not on PATH — install Docker: https://docs.docker.com/get-docker/")
+	}
+	if out, err := exec.Command("docker", "info").CombinedOutput(); err != nil {
+		host := os.Getenv("DOCKER_HOST")
+		if host == "" {
+			host = "unset"
+		}
+		return fmt.Errorf("the Docker daemon is not reachable (docker info failed; DOCKER_HOST=%s) — start the daemon: %v: %s",
+			host, err, commandTail(out))
 	}
 	return nil
 }
