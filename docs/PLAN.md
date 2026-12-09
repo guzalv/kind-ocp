@@ -2394,30 +2394,40 @@ Decisions beyond the sources:
   docs reworked for supported-groups lists and Mozilla guidelines
   5.7 → 5.8), scc (two typo fixes), and the same TLS-docs rework
   inside kubeletconfigs and ingresscontrollers. Additive schema no
-  repo-written object touches: authentications (CEL
-  claim/expression mappings, validationRules type CEL,
-  userValidationRules, and discoveryURL, all under spec.oidcConfig
-  — the OAuth singleton uses HTPasswd identityProviders, nothing
-  writes oidcConfig), kubeapiservers (a status nodeUID per
+  repo-written object touches: kubeapiservers (a status nodeUID per
   deployment entry), machineconfignodes (status
   irreconcilableChanges diff entries), machineconfigpools (spec
-  and status osImageStream references — pools are operator-created),
-  machineconfigurations (spec irreconcilableValidationOverrides —
-  the knob object is the operator's), containerruntimeconfigs
+  and status osImageStream references — the operator renders the
+  real pools, and the repo's two probe pools (the machine-config
+  layer's lifecycle probe, the StackRox verify probe) set selectors
+  only, leaving osImageStream unset), machineconfigurations (spec
+  irreconcilableValidationOverrides — the knob object is the
+  operator's), containerruntimeconfigs
   (three additional*Stores spec fields with CEL path rules — no
   layer writes the kind), ingresses (maxItems 250 on
   componentRoutes — no layer writes the kind), and
   ingresscontrollers' status effectiveHAProxyVersion. Constraint
-  changes that bind nothing this repo applies: images gains CEL
-  format and length validation on registrySources' allowed,
-  blocked, and insecure registry entries (the Image singleton
-  writes all three lists empty); infrastructures and
-  controllerconfigs (the same platform schema inlined in both)
-  replace the vsphere "vcenters at most 1 post-install" rule with
-  add/remove-exclusivity and required-once-set CEL rules and gain
-  additive status.aws cloudLoadBalancerConfig and ipFamily — the
-  Infrastructure singleton's platformSpec.type,
-  platformStatus.type, and cpuPartitioning "None" values verified
+  changes that bind nothing this repo applies: authentications —
+  everything under spec.oidcProviders (the kind carries no
+  oidcConfig): the claim-mapping entries gain optional expression
+  fields and their claim-required CEL rules become
+  claim/expression exclusivity (with a prefixPolicy rule and
+  minLength 1 on the username claim), claimValidationRules gains
+  a CEL type with its own exclusivity rule, and userValidationRules,
+  discoveryURL, and a discoveryURL-differs-from-issuerURL rule are
+  added — no layer writes an Authentication object, and the OAuth
+  singleton is a different kind, so it establishes nothing here;
+  images gains CEL format and length validation on registrySources'
+  allowed, blocked, and insecure registry entries (the Image singleton
+  writes blockedRegistries and insecureRegistries as empty lists
+  and leaves allowedRegistries unset — objects.yaml);
+  infrastructures and controllerconfigs (the same platform schema
+  inlined in both) replace the vsphere "vcenters at most 1
+  post-install" rule with add/remove-exclusivity and
+  required-once-set CEL rules, add a rule that every failureDomain
+  has a matching vcenters entry, and gain additive status.aws
+  cloudLoadBalancerConfig and ipFamily — the Infrastructure
+  singleton's platformSpec.type, platformStatus.type, and cpuPartitioning "None" values verified
   still legal in the new schema, and the ControllerConfig is
   rendered by the operator, never the layer; ingresscontrollers
   re-expresses tuningOptions.maxConnections bounds as one CEL rule
@@ -2446,20 +2456,22 @@ Decisions beyond the sources:
   current, naming stable-5.0 (the checker re-resolved the live
   chain: the channel's newest 5.0.4 ships commit 7a9ff1eb, the
   pin); `make integration` on a real daemon (Docker Desktop
-  28.1.1, aarch64, kind node v1.36.4): 19 of 20 tests PASS — the
-  CO proof (TestComplianceOperatorFitness), both machine-config
-  tests, service-ca, platform-objects, the openshift-api-crds
-  tests, the full-profile count tests — and
-  TestStackRoxSensorRoleDiscovery failed once with its helm wait
+  28.1.1, aarch64, kind node v1.36.4) — the acceptance verifier's
+  independent re-run is the gate's proof: 20 of 20 tests PASS,
+  exit 0, 2937 s, the daemon idle before and after — the CO proof
+  (TestComplianceOperatorFitness), both machine-config tests,
+  service-ca, platform-objects, the openshift-api-crds tests, the
+  full-profile count tests, and TestStackRoxSensorRoleDiscovery:
+  both full-profile clusters built on the 5.0-era CRDs, the
+  release-5.2 service-ca and machine-config operators reconciled
+  against them, Central deployed, the Sensor HEALTHY, and the
+  compliance node-role discovery lifecycle converged. Dev's own
+  earlier run had 19 of 20 with the same StackRox test's helm wait
   for Central expired at the 15 m budget while the machine
   concurrently ran another checkout's identical test (a parallel
   round's verification; two Central deployments on one daemon),
-  then PASSED in 473 s re-run alone, the daemon idle before and
-  after: both full-profile clusters built on the 5.0-era CRDs,
-  the release-5.2 service-ca and machine-config operators
-  reconciled against them, Central deployed, the Sensor HEALTHY,
-  and the compliance node-role discovery lifecycle converged —
-  the StackRox consumer proof the round wanted.
+  then PASSED in 473 s re-run alone — contention, superseded by
+  the verifier's clean full run.
 
   Residual gap, narrower but present: the CRDs are 5.0-era while
   both real-operator layers pin release-5.2 — the bump moves the
