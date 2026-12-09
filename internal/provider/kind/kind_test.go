@@ -899,3 +899,100 @@ func TestPullImageNamesTheFailure(t *testing.T) {
 		}
 	})
 }
+
+// TestDockerAvailableNamesTheMissingPiece: the abort says WHICH
+// Docker prerequisite is missing and what to do — the CLI (install
+// Docker) or the daemon (start it, DOCKER_HOST named) — instead of
+// one conflated "CLI or daemon" message, because the fix differs.
+func TestDockerAvailableNamesTheMissingPiece(t *testing.T) {
+	t.Run("CLI not on PATH", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		err := dockerAvailable()
+		if err == nil || !strings.Contains(err.Error(), "docker CLI not on PATH") {
+			t.Fatalf("dockerAvailable(no CLI) = %v, want the CLI message", err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "https://docs.docker.com/get-docker/") {
+			t.Errorf("the CLI message must carry the install URL: %v", err)
+		}
+	})
+	t.Run("daemon not reachable, DOCKER_HOST named", func(t *testing.T) {
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "docker")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		t.Setenv("DOCKER_HOST", "unix:///no/such.sock")
+		err := dockerAvailable()
+		if err == nil || !strings.Contains(err.Error(), "the Docker daemon is not reachable") {
+			t.Fatalf("dockerAvailable(dead daemon) = %v, want the daemon message", err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "DOCKER_HOST override unix:///no/such.sock") {
+			t.Errorf("the daemon message must name the DOCKER_HOST override: %v", err)
+		}
+	})
+	t.Run("a found-but-unusable CLI surfaces the lookup error", func(t *testing.T) {
+		// A relative PATH entry: LookPath finds the binary but
+		// refuses a relative result, and the fix is the PATH entry,
+		// not installing Docker.
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "docker")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		t.Setenv("PATH", ".")
+		err := dockerAvailable()
+		if err == nil || !strings.Contains(err.Error(), "locating the docker CLI") {
+			t.Fatalf("dockerAvailable(relative PATH) = %v, want the lookup error", err)
+		}
+		if strings.Contains(err.Error(), "install Docker") {
+			t.Errorf("a relative PATH entry must not advise installing Docker: %v", err)
+		}
+	})
+	t.Run("CLI and daemon present", func(t *testing.T) {
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "docker")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		if err := dockerAvailable(); err != nil {
+			t.Fatalf("dockerAvailable(healthy) = %v, want nil", err)
+		}
+	})
+}
+
+// TestCheckBuildPrereqRunsOneProbe: the gate's probe is exactly
+// `docker buildx version` — the plugin resolution `docker build`
+// itself uses, DOCKER_CONFIG included, no daemon — run once, with a
+// failure carrying the cause.
+func TestCheckBuildPrereqRunsOneProbe(t *testing.T) {
+	t.Run("one probe with the buildx argv", func(t *testing.T) {
+		rec := &dockerRecorder{}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		if err := p.CheckBuildPrereq(context.Background()); err != nil {
+			t.Fatalf("CheckBuildPrereq = %v, want success", err)
+		}
+		calls := rec.recorded()
+		if len(calls) != 1 {
+			t.Fatalf("docker calls = %v, want exactly one probe", calls)
+		}
+		want := []string{"buildx", "version"}
+		if !reflect.DeepEqual(calls[0], want) {
+			t.Errorf("probe argv = %v, want %v", calls[0], want)
+		}
+	})
+
+	t.Run("a failing probe carries the cause", func(t *testing.T) {
+		rec := &dockerRecorder{respond: func(context.Context, []string) ([]byte, error) {
+			return nil, fmt.Errorf("exit status 1")
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.CheckBuildPrereq(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "docker buildx version") ||
+			!strings.Contains(err.Error(), "exit status 1") {
+			t.Fatalf("CheckBuildPrereq(failing) = %v, want the probe name and the cause", err)
+		}
+	})
+}

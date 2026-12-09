@@ -27,3 +27,24 @@ func TestRegistrationOrder(t *testing.T) {
 		t.Errorf("resolving profile full: %v", err)
 	}
 }
+
+// The layers carrying the ImageBuildingLayer marker are exactly the
+// three that build images: create's buildx gate fires on the marker,
+// so this pins the set against drift. It cannot catch a new layer
+// that calls Env.BuildImage without marking itself — that contract
+// is the marker's doc in layers/layer.go, enforced at review time.
+func TestImageBuildingLayers(t *testing.T) {
+	reg := NewRegistry()
+	want := []string{"monitoring", "route-shim", "scc-admission"}
+	var got []string
+	for _, name := range reg.Names() {
+		l, _ := reg.Get(name)
+		if _, ok := l.(layers.ImageBuildingLayer); ok {
+			got = append(got, name)
+		}
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("image-building layers = %v, want %v", got, want)
+	}
+}

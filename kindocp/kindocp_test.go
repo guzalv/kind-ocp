@@ -220,6 +220,25 @@ func (l *lifecycleOnlyProvisioner) ExportKubeconfig(ctx context.Context, name st
 	return l.inner.ExportKubeconfig(ctx, name, path)
 }
 
+// buildxProbeProvisioner adds the BuildPrereqChecker capability to the
+// fake provisioner, with a controllable probe result and counts of the
+// probes create ran and the host-limit tunes it reached.
+type buildxProbeProvisioner struct {
+	*fakeProvisioner
+	probed   int
+	raised   int
+	probeErr error
+}
+
+func (b *buildxProbeProvisioner) CheckBuildPrereq(ctx context.Context) error {
+	b.probed++
+	return b.probeErr
+}
+
+func (b *buildxProbeProvisioner) RaiseHostLimits(ctx context.Context) {
+	b.raised++
+}
+
 // imageNeedingRef is the reference the image-needing test layer loads.
 const imageNeedingRef = "localhost/kind-ocp/needs-image:test"
 
@@ -231,6 +250,10 @@ type imageNeedingLayer struct {
 }
 
 func (l *imageNeedingLayer) Name() string { return l.name }
+
+// BuildsImages marks the layer as image-building, like scc-admission:
+// create's build-prerequisite gate must fire for it.
+func (l *imageNeedingLayer) BuildsImages() {}
 
 func (l *imageNeedingLayer) Apply(ctx context.Context, env layers.Env) error {
 	if env.BuildImage == nil {
@@ -3070,6 +3093,117 @@ func TestCreateBindsNodeImagePullByCapability(t *testing.T) {
 			if r == nil || r.Status != StatusPass {
 				t.Errorf("%s layer:%s = %+v, want PASS: Verify's environment must not carry a pull service", cluster, l.Name(), r)
 			}
+		}
+	})
+}
+
+// The build-prerequisite gate fires on the effective layer set: an
+// image-building layer is refused before any cluster exists when the
+// runtime's probe fails, a passing probe lets the create proceed, and
+// a layer set that builds nothing never probes at all. Across a
+// multi-cluster config the sets are unioned: one building cluster
+// gates the whole run, like every other plan-validated mistake.
+func TestCreateGatesOnTheBuildPrerequisite(t *testing.T) {
+	ctx := context.Background()
+
+	newClient := func(t *testing.T, cfg *config.Config, l layers.Layer) (*Client, *buildxProbeProvisioner) {
+		t.Helper()
+		reg := layers.NewRegistry()
+		if err := reg.Register(l); err != nil {
+			t.Fatal(err)
+		}
+		prov := &buildxProbeProvisioner{fakeProvisioner: newFakeProvisioner()}
+		client := newTestClient(t, cfg, reg, prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		return client, prov
+	}
+
+	t.Run("an image-building layer is refused before any side effect", func(t *testing.T) {
+		cfg := testConfig(t, 2, "full")
+		client, prov := newClient(t, cfg, &imageNeedingLayer{name: "needs-image"})
+		// The runtime's refusal carries its own remedy, the shape the
+		// kind provisioner's probe error has; the client must pass it
+		// through while naming the layers that pulled it in.
+		prov.probeErr = errors.New("the buildx CLI plugin is not discoverable: exit status 1 — install it (https://github.com/docker/buildx#installing)")
+		_, err := client.Create(ctx)
+		if err == nil || !strings.Contains(err.Error(), "needs-image") ||
+			!strings.Contains(err.Error(), "buildx") ||
+			!strings.Contains(err.Error(), "https://github.com/docker/buildx#installing") {
+			t.Fatalf("create = %v, want the refusal naming the layer, the plugin, and the install hint", err)
+		}
+		if prov.probed != 1 {
+			t.Errorf("probes = %d, want exactly one", prov.probed)
+		}
+		if len(prov.created) != 0 {
+			t.Errorf("clusters created (%v) before the prerequisite probe; want none", prov.created)
+		}
+		// The gate precedes the state store and the host tune: a
+		// refusal leaves no state root behind and never touches host
+		// limits.
+		if _, statErr := os.Stat(cfg.StateRoot); !os.IsNotExist(statErr) {
+			t.Errorf("state root %s exists after the refusal (stat err %v); want nothing created", cfg.StateRoot, statErr)
+		}
+		if prov.raised != 0 {
+			t.Errorf("host-limit tunes = %d after the refusal; want none", prov.raised)
+		}
+	})
+
+	t.Run("a passing probe lets the create proceed, one probe per run", func(t *testing.T) {
+		client, prov := newClient(t, testConfig(t, 2, "full"), &imageNeedingLayer{name: "needs-image"})
+		if _, err := client.Create(ctx); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if prov.probed != 1 {
+			t.Errorf("probes = %d, want one probe for the whole run, not one per cluster", prov.probed)
+		}
+	})
+
+	t.Run("a layer set that builds nothing never probes", func(t *testing.T) {
+		client, prov := newClient(t, testConfig(t, 1, "full"), &recordingLayer{name: "plain"})
+		prov.probeErr = errors.New("plugin not discoverable")
+		if _, err := client.Create(ctx); err != nil {
+			t.Fatalf("create = %v, want success: nothing builds, so the probe must not gate", err)
+		}
+		if prov.probed != 0 {
+			t.Errorf("probes = %d, want none for a non-building layer set", prov.probed)
+		}
+	})
+
+	t.Run("a custom profile that selects no building layer never probes", func(t *testing.T) {
+		// The registry holds a building layer too: selecting only the
+		// plain one must not fire the probe — the gate reads the
+		// selected set, not the whole registry.
+		cfg := testConfig(t, 1, "plain-only")
+		cfg.Profiles["plain-only"] = config.Profile{Layers: []string{"plain"}}
+		reg := layers.NewRegistry()
+		if err := reg.Register(&recordingLayer{name: "plain"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Register(&imageNeedingLayer{name: "zz-builds"}); err != nil {
+			t.Fatal(err)
+		}
+		prov := &buildxProbeProvisioner{fakeProvisioner: newFakeProvisioner(), probeErr: errors.New("plugin not discoverable")}
+		client := newTestClient(t, cfg, reg, prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		if _, err := client.Create(ctx); err != nil {
+			t.Fatalf("create = %v, want success: the selected profile builds nothing", err)
+		}
+		if prov.probed != 0 {
+			t.Errorf("probes = %d, want none — the building layer is registered but not selected", prov.probed)
+		}
+	})
+
+	t.Run("one building cluster gates a mixed-profile run", func(t *testing.T) {
+		cfg := testConfig(t, 2, "full")
+		cfg.Clusters["p-1"] = config.ClusterOverride{Profile: "minimal"}
+		client, prov := newClient(t, cfg, &imageNeedingLayer{name: "needs-image"})
+		prov.probeErr = errors.New("plugin not discoverable")
+		_, err := client.Create(ctx)
+		if err == nil || !strings.Contains(err.Error(), "needs-image") {
+			t.Fatalf("create = %v, want p-2's building profile to gate the whole run", err)
+		}
+		if len(prov.created) != 0 {
+			t.Errorf("clusters created (%v); want none — the gate precedes the wave", prov.created)
 		}
 	})
 }

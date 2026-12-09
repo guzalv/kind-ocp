@@ -51,6 +51,21 @@ type ImageBuilder interface {
 	BuildImage(ctx context.Context, ref, contextDir string) error
 }
 
+// BuildPrereqChecker is an optional capability for runtimes whose
+// image builds need a prerequisite beyond the daemon itself (the
+// docker runtime's buildx CLI plugin): create probes it once, before
+// the first cluster, and only when a selected layer builds images.
+// The probe verifies that the prerequisite responds — not that every
+// flag the runtime's own BuildImage passes is supported; a runtime
+// whose build command differs must verify what that command needs.
+type BuildPrereqChecker interface {
+	// CheckBuildPrereq verifies everything BuildImage will need that
+	// BuildImage itself would report only mid-build, carrying its own
+	// remedy in the error. Bounded by ctx; a canceled context is
+	// returned as-is, never labeled a missing prerequisite.
+	CheckBuildPrereq(ctx context.Context) error
+}
+
 // ImagePuller is an optional capability: pulling an image onto every
 // node of a named cluster through the node runtime the kubelet itself
 // uses, ahead of the kubelet's own pulls. A pod referencing the image

@@ -104,6 +104,10 @@ type Layer struct{}
 // Name returns "route-shim".
 func (Layer) Name() string { return Name }
 
+// BuildsImages marks the layer as image-building: create probes the
+// buildx plugin only for layers that build.
+func (Layer) BuildsImages() {}
+
 // Apply builds the controller image from the embedded source
 // (digest-pinned builder), loads it into the cluster, then converges
 // the cluster side: namespaces, the ServiceAccount, the scoped RBAC,

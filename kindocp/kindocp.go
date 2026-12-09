@@ -164,6 +164,14 @@ func (c *Client) Create(ctx context.Context) ([]Record, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// The image-building prerequisite (the docker runtime's buildx
+	// plugin) is probed once, here, and only when a selected layer
+	// builds images: a profile that builds nothing never depends on
+	// it. Pure-reuse runs are probed too — layers rebuild their
+	// images on every apply, reused cluster included.
+	if err := c.checkBuildPrereq(ctx, plans); err != nil {
+		return nil, err
+	}
 	// The store root is ensured — and the state boundary verified — once,
 	// before the fan-out: concurrent per-cluster walks then only find an
 	// already-marked root, and a refused state root never reaches the host
@@ -234,6 +242,51 @@ type clusterPlan struct {
 	name       string
 	profile    string
 	layerNames []string
+}
+
+// checkBuildPrereq probes the image-building prerequisite the runtime
+// carries (provider.BuildPrereqChecker) when — and only when — the
+// resolved layer set includes a layer that builds images, so profile
+// minimal never depends on the docker runtime's buildx plugin. The
+// plans are unioned across clusters: one building cluster in a
+// multi-cluster config aborts the whole run, like every other
+// planClusters-validated mistake, rather than failing mid-wave with
+// the other clusters half-created.
+func (c *Client) checkBuildPrereq(ctx context.Context, plans []clusterPlan) error {
+	checker, ok := c.prov.(provider.BuildPrereqChecker)
+	if !ok {
+		// A runtime without the capability owns its own
+		// prerequisites.
+		return nil
+	}
+	var building []string
+	for _, plan := range plans {
+		for _, name := range plan.layerNames {
+			if slices.Contains(building, name) {
+				continue
+			}
+			l, ok := c.reg.Get(name)
+			if !ok {
+				// planClusters already validated this; guard anyway.
+				return fmt.Errorf("layer %s is not registered", name)
+			}
+			if _, ok := l.(layers.ImageBuildingLayer); ok {
+				building = append(building, name)
+			}
+		}
+	}
+	if len(building) == 0 {
+		return nil
+	}
+	if err := checker.CheckBuildPrereq(ctx); err != nil {
+		// The runtime's error carries its own remedy (the kind
+		// provisioner names the buildx plugin and its install URL);
+		// this side names the layers that pulled the requirement in
+		// and the profile escape.
+		return fmt.Errorf("the selected layer(s) %s build images: %w — otherwise use a profile that builds nothing (for example minimal)",
+			strings.Join(building, ", "), err)
+	}
+	return nil
 }
 
 // planClusters validates the create-only configuration and resolves every
