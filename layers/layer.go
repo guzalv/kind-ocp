@@ -36,6 +36,16 @@ type Layer interface {
 	Verify(ctx context.Context, env Env) error
 }
 
+// ImageBuildingLayer is an optional capability of Layer: the layer's
+// Apply builds images through Env.BuildImage. Create probes the
+// image-building prerequisite once, before the first cluster, only
+// when the resolved layer set includes such a layer — a profile that
+// builds nothing (minimal) never depends on it.
+type ImageBuildingLayer interface {
+	// BuildsImages marks the layer as image-building.
+	BuildsImages()
+}
+
 // CacheDirFunc returns the walk-verified directory the layer may cache
 // fetched content in, creating it when absent. The pin ("" when the
 // layer pins otherwise) must be a safe state-tree name

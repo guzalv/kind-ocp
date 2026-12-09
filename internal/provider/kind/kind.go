@@ -217,6 +217,19 @@ func (p *Provisioner) BuildImage(ctx context.Context, ref, contextDir string) er
 	return nil
 }
 
+// CheckBuildPrereq implements provider.BuildPrereqChecker: `docker
+// build` resolves the buildx CLI plugin at invocation, so `docker
+// buildx version` — the same resolution, DOCKER_CONFIG included, and
+// needing no daemon — names a missing plugin before any cluster
+// exists instead of failing every BuildImage mid-run.
+func (p *Provisioner) CheckBuildPrereq(ctx context.Context) error {
+	run := p.dockerRun()
+	if _, err := run(ctx, "buildx", "version"); err != nil {
+		return fmt.Errorf("docker buildx version: %w", err)
+	}
+	return nil
+}
+
 // PullImage implements provider.ImagePuller: one crictl pull per node
 // container, through the node's own containerd — the runtime the
 // kubelet pulls from — so a pod referencing the image starts without a

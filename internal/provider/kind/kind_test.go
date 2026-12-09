@@ -943,3 +943,37 @@ func TestDockerAvailableNamesTheMissingPiece(t *testing.T) {
 		}
 	})
 }
+
+// TestCheckBuildPrereqRunsOneProbe: the gate's probe is exactly
+// `docker buildx version` — the plugin resolution `docker build`
+// itself uses, DOCKER_CONFIG included, no daemon — run once, with a
+// failure carrying the cause.
+func TestCheckBuildPrereqRunsOneProbe(t *testing.T) {
+	t.Run("one probe with the buildx argv", func(t *testing.T) {
+		rec := &dockerRecorder{}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		if err := p.CheckBuildPrereq(context.Background()); err != nil {
+			t.Fatalf("CheckBuildPrereq = %v, want success", err)
+		}
+		calls := rec.recorded()
+		if len(calls) != 1 {
+			t.Fatalf("docker calls = %v, want exactly one probe", calls)
+		}
+		want := []string{"buildx", "version"}
+		if !reflect.DeepEqual(calls[0], want) {
+			t.Errorf("probe argv = %v, want %v", calls[0], want)
+		}
+	})
+
+	t.Run("a failing probe carries the cause", func(t *testing.T) {
+		rec := &dockerRecorder{respond: func(context.Context, []string) ([]byte, error) {
+			return nil, fmt.Errorf("exit status 1")
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.CheckBuildPrereq(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "docker buildx version") ||
+			!strings.Contains(err.Error(), "exit status 1") {
+			t.Fatalf("CheckBuildPrereq(failing) = %v, want the probe name and the cause", err)
+		}
+	})
+}

@@ -135,6 +135,10 @@ type Layer struct{}
 // Name returns "monitoring".
 func (Layer) Name() string { return Name }
 
+// BuildsImages marks the layer as image-building: create probes the
+// buildx plugin only for layers that build.
+func (Layer) BuildsImages() {}
+
 // Apply assembles the committed catalog, builds and loads the proof
 // exporter image (digest-pinned builder, content-hashed tag), then
 // converges the cluster: the pre-apply gates on a reused cluster, the

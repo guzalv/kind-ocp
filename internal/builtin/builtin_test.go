@@ -27,3 +27,23 @@ func TestRegistrationOrder(t *testing.T) {
 		t.Errorf("resolving profile full: %v", err)
 	}
 }
+
+// Exactly the three layers that build images carry the
+// ImageBuildingLayer marker: create's buildx gate fires on the
+// marker, so a new image-building layer without it would silently
+// skip the check.
+func TestImageBuildingLayers(t *testing.T) {
+	reg := NewRegistry()
+	want := []string{"monitoring", "route-shim", "scc-admission"}
+	var got []string
+	for _, name := range reg.Names() {
+		l, _ := reg.Get(name)
+		if _, ok := l.(layers.ImageBuildingLayer); ok {
+			got = append(got, name)
+		}
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("image-building layers = %v, want %v", got, want)
+	}
+}
