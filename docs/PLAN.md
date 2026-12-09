@@ -2073,7 +2073,7 @@ Decisions beyond the sources:
   kubeconfig semantics are documented on the flag's help text, pinned by
   test.
 
-- [ ] **Fully parallel create.** `create --count N` provisions
+- [x] **Fully parallel create.** `create --count N` provisions
   cluster 1 alone first, then clusters 2..N concurrently, so every
   run costs about twice one cluster's time regardless of N — a
   serial price paid on the normal path to protect against an
@@ -2119,6 +2119,23 @@ Decisions beyond the sources:
   concurrency limiter (steady-state demand is unchanged — the wave
   already runs N−1), no pre-pull or network pre-creation steps
   (kind's own provisioning path handles both).
+
+  Delivered. All N clusters start in one wave (three `Creating
+  cluster` lines within 116 ms on the cold gate), failures
+  aggregate in plan order, and the early-stop contract is retired
+  as specified. The CRD cold fetch shares one flight — failures
+  included, with waiters context-aware and a later call retrying
+  fresh — pinned by a mutation-checked regression (three
+  overlapping cold loads draw exactly one request). Measurements,
+  three full-profile clusters: the recorded before is 239 s
+  (eight-layer era, sequential-first); the wave's after is 3m22s
+  cold and 3m9s warm (nine-layer era, daemon idle before each
+  run, `docker network rm kind` + node-image removal for the cold
+  one) — the warm gain is ~50 s against a heavier profile, and
+  the §5 table's create rows stay labeled historical for their
+  era. Gates: `go test -race` 40/40 packages, vet plain and
+  integration-tagged, the cold-daemon and warm integration runs
+  above, review and security approved.
 
   Delivered. All N clusters join one concurrent wave; the once-per-run
   prelude (cancellation check, profile resolution and validation,
