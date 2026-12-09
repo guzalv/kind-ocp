@@ -10214,7 +10214,13 @@ selected nodes under the old role key has finished — none is still in
 flight to publish its count after the zero; and node relabels do not
 enqueue anything on this substrate (`updateNode`'s `isNodeManaged`
 gate, the standing fidelity note), so the annotation is the only
-recount trigger between the relabel and the selector move. Any count
+recount trigger between the relabel and the selector move. (The
+"only" is over-strong — corrected by the third round's record: the
+same unconditional watch also enqueues the MCO's own status writes,
+so the annotation is the deliberate trigger, not necessarily the
+only one; the invariant the gate rests on is that any later sync
+still using the old selector reads the relabeled node and cannot
+restore the count of one.) Any count
 of one published after an observed zero was therefore selected under
 the selector the pool carried when its sync read it: the new one. The
 Sensor is judged only after that real zero-to-one recount and is
@@ -10284,3 +10290,66 @@ reconciliation (the `.github` protected-path edit), the CO feed-image
 repin (the CO increment's maintenance procedure), and the
 `mco-3b-consumer-proof` tag pointing at the increment commit rather
 than a review fix (the 3a precedent, a PO decision).
+
+**The third review round over the 3b fix** (2026-12-09, on `64748d1`)
+returned the simplicity gate and no correctness finding — the
+reviewer's own summary: "The observed zero-to-one recount closes the
+stale-generation acceptance path on the pinned MCO. I found no new P1
+correctness issue." The finding: the phase runner (`lifecyclePhase`
+and `renamePhases`) replaced the mutation-plus-gate contract for all
+three steps, though only the rename needs an intermediate gate. The
+fix restores the original `step(mutate, poolState)` contract verbatim
+(the `4480bc0` shape): the rename is now one mutation —
+`relabelAndRecount`, the wait for the old selector's zero, then the
+selector move — with `waitForPoolCountingTheNode` as the step's
+single gate. Every requirement survives unchanged: the bounded waits,
+the zero-before-selector invariant, the cleanup-on-error path, the
+Sensor judged only after the new count, and the shared pool-update
+retry (`updatePool`, serving the annotation bump and the selector
+move with the same conflict behavior). `changeRoleKey` — a wrapper
+that existed only to feed the phase list — is gone with the runner.
+Both rename tests now drive the production path (`l.step(…,
+l.rename, l.waitForPoolCountingTheNode, …)`), and the stale-count
+regression was bite-proven again after the re-pointing: with the zero
+wait removed from the rename, it fails with exactly "the role-key
+change passed on the old selector's count — the zero gate did not
+hold". The round's non-blocking record correction rode along in the
+paragraph above, and the code's soundness comment now states the
+invariant directly instead of the only-trigger claim: any later sync
+still using the old selector reads the relabeled node and cannot
+restore the count of one.
+
+The gates on the fixed tree (2026-12-09): build exit 0; the full
+hermetic suite fresh (`-count=1`, 43 packages, zero failures); `go
+vet` clean plain and integration-tagged; golangci-lint 0 issues;
+gofmt clean; `git diff --check` clean; `make check-pins` exit 0 —
+three advisory drifts, all outside this increment's pins: the
+openshift/api payload content (stable-4.22's newest is 4.22.25, two
+consumed manifests moved), the stackrox charts (500.0.1 newer
+releases), and the CO proof's two re-published `:master` digests. The
+live gate on fresh clusters, Docker idle before and after:
+`TestStackRoxSensorRoleDiscovery` PASS in 668.66 s — both
+full-profile clusters created (Sensor with workers=1), the MCO at
+the pinned digest `fb094b35…`/`b995189b` on both (the daemon's own
+version string confirms the bytes), charts fetched and verified at
+500.0.0, the Sensor cluster HEALTHY in Central, the sensor pod at the
+pinned image with the discovery gate on, the Compliance Operator
+proven fit (v1.11.0-dev, ProfileBundles VALID, one ocp4-cis scan to
+real results — 28 PASS/6 FAIL, another run-varying snapshot), the
+scan configuration created through Central's live API, the ScanSetting
+reporting the standing roles `{master, worker}`, and the lifecycle —
+add converging to `{master, stackrox-3b-0b4ca641, worker}` in 5 s,
+the role-key change to `{master, stackrox-3b-0b4ca641r, worker}`
+through the rename's own two gated recounts (the log timings carry
+the same signature the two-phase shape produced: ~10 s between the
+add step's convergence and the rename's convergence wait — the
+annotation recount holding the zero gate and the selector move's
+recount holding the one gate, each the ~5 s of the MCO's own update
+delay — before the Sensor's usual 5 s convergence; the waits simply
+live inside the mutation now), the remove back to `{master, worker}`
+in 5 s. The cleanup deleted both clusters. The round's carried
+non-blocking notes stand unchanged: the CI reconciliation (the
+protected `.github` edit), the CO feed-image repin (the CO
+increment's maintenance procedure), and the `mco-3b-consumer-proof`
+tag pointing at the increment commit rather than the review fixes
+(the 3a precedent, a PO decision).

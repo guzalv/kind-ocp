@@ -397,7 +397,7 @@ func TestDeletePoolCarriesTheCreatedUID(t *testing.T) {
 	}
 }
 
-// The role-key change's first phase relabels the node and enqueues the
+// The role-key change's first move relabels the node and enqueues the
 // pool's recount without touching its selector: one node patch (the
 // old key nulled, the new key set), then a metadata-only pool update.
 func TestRelabelAndRecountLeavesTheSelectorAlone(t *testing.T) {
@@ -596,7 +596,7 @@ func TestRoleKeyChangePinsOnTheOldSelectorsZero(t *testing.T) {
 	// minutes-long settle budget.
 	shortCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	err := l.step(shortCtx, discardLogger(), "role-key change", l.renamePhases(), []string{"master", l.roleB, "worker"})
+	err := l.step(shortCtx, discardLogger(), "role-key change", l.rename, l.waitForPoolCountingTheNode, []string{"master", l.roleB, "worker"})
 	if err == nil {
 		t.Fatal("the role-key change passed on the old selector's count — the zero gate did not hold")
 	}
@@ -614,11 +614,11 @@ func TestRoleKeyChangePinsOnTheOldSelectorsZero(t *testing.T) {
 }
 
 // The role-key change on a controller that recounts honestly: the
-// annotation bump the first phase writes publishes the old selector's
-// zero (the node was relabeled first), the selector move the second
-// phase writes publishes the new selector's one at the generation the
-// move assigned, and the step then judges the Sensor on the live
-// pools and converges.
+// annotation bump the rename's first move writes publishes the old
+// selector's zero (the node was relabeled first), the selector move
+// the rename ends with publishes the new selector's one at the
+// generation the move assigned, and the step then judges the Sensor
+// on the live pools and converges.
 func TestRoleKeyChangeRecountsThroughZeroToTheNewSelector(t *testing.T) {
 	l, fake, _ := fakeLifecycleWorld(t)
 	ctx := context.Background()
@@ -676,7 +676,7 @@ func TestRoleKeyChangeRecountsThroughZeroToTheNewSelector(t *testing.T) {
 	if _, err := l.client.Dynamic.Resource(scanSettingGVR).Namespace(complianceNamespace).Create(ctx, scanSetting, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.step(ctx, discardLogger(), "role-key change", l.renamePhases(), []string{"master", l.roleB, "worker"}); err != nil {
+	if err := l.step(ctx, discardLogger(), "role-key change", l.rename, l.waitForPoolCountingTheNode, []string{"master", l.roleB, "worker"}); err != nil {
 		t.Fatalf("the role-key change through the observed zero: %v", err)
 	}
 }
