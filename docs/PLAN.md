@@ -2308,6 +2308,55 @@ Decisions beyond the sources:
   reference.md's create semantics, §3.5's wave description, §5.2's
   limiter sentence, and the CLI create help.
 
+- [ ] **scc-admission watched-namespaces and CO-proof serving-cert
+  fixes.** Two queued corrections, one round because both touch the
+  compliance stack's service-ca interplay. (1) scc-admission's
+  `watchedNamespaces` override replaces the whole list, so a
+  consumer adding its own namespace drops `openshift-service-ca`
+  and the service-ca operand — which relies on the UID injection —
+  never rolls out (observed on the StackRox-side consumer). Fix by
+  resolving ONE effective list: the user's `watchedNamespaces`
+  (default `[scc-probe]`, still fully replaceable) plus
+  `openshift-service-ca` if and only if the applied composition
+  includes the service-ca layer, the fact carried from
+  profile/composition resolution through `layers.Env` — not a new
+  user setting. Dedup, order-preserving; the one effective list
+  feeds the namespace objects, the selector render, the
+  registration drift check, and both probe loops. The SCC-only
+  namespace-switch regression (test/integration/
+  scc_admission_test.go, the exact-selector assertion) must keep
+  passing: a profile without service-ca must not gain the extra
+  namespace. Existing configs already carrying both names behave
+  identically. (2) The compliance proof's `createServingCert`
+  (internal/verify/compliance/objects.go) mints its own serving
+  cert under the full profile, where the platform service-ca layer
+  would mint the real one — the workaround masks the annotation
+  path the proof exists to exercise. Make it conditional: skip the
+  local mint when the composition includes service-ca, wait for
+  the platform-minted secret, and validate that it chains to the
+  cluster's service CA. Also fix the stale comment at
+  internal/verify/compliance/compliance.go:56 that describes the
+  pre-service-ca arrangement. Non-goals: no new user settings, no
+  changes to the scc-admission default list.
+
+- [ ] **openshift/api pin bump to the 5.x-era stable payload.** The
+  CRD pin tracks the stable-4.22 era while both real-operator
+  layers (service-ca, machine-config) pin release-5.2 — a fidelity
+  gap, fidelity-only in effect (no consumer is blocked). Bump the
+  go.mod `github.com/openshift/api` requirement to the payload the
+  current stable 5.x channel serves and follow the recorded
+  procedure exactly: `make generate` re-derives the pin file; when
+  the bump moves to a commit that renamed manifest paths, update
+  `CRDSources` in internal/layers/openshiftapicrds in the same
+  edit; move `trackedStableChannel` in tools/check-pins/cincinnati.go
+  to the 5.x stable minor; review the CRD manifest diffs like
+  vendored content (the 20 consumed manifests, one —
+  infrastructures.config.openshift.io — already differs from the
+  4.22.24 payload); then `make test` and the integration suite.
+  Non-goals: no layer or profile changes ride along; any schema
+  change that alters a layer's behavior gets its own analysis in
+  the record, not a silent acceptance.
+
 ## 10. Strimzi operator starter — design record
 
 Grounded decisions for the increments above. Live-probe dates inline;
