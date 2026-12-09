@@ -14,8 +14,9 @@ image and profile — and that are the instance the record is bound to — are
 reused (reconcile semantics); anything else is rejected with instructions
 to delete and re-create.
 
-On failure the run stops, the failing cluster and step are named, and the
-clusters are kept for debugging. The printed delete command — which pins
+On failure every failing cluster and step is named in one aggregate
+error, in cluster order, and the clusters are kept for debugging. The
+printed delete command — which pins
 the effective prefix, state root, and an empty --config so it runs verbatim
 in any environment — cleans everything up.`,
 		Args: cobra.NoArgs,

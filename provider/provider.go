@@ -9,7 +9,7 @@ import (
 )
 
 // Provisioner creates and manages the clusters layers are applied to.
-// One instance serves a whole create run, whose clusters 2..N are
+// One instance serves a whole create run, whose clusters are all
 // provisioned concurrently: methods must be safe for concurrent calls
 // on different clusters.
 type Provisioner interface {

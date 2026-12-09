@@ -295,8 +295,8 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	assertNoLeftoverContainers(t, prefix)
 }
 
-// TestCreateCountThreeConcurrent is the N=3 acceptance:
-// clusters 2 and 3 are created concurrently with the full profile —
+// TestCreateCountThreeConcurrent is the N=3 acceptance: all three
+// clusters are created in one concurrent wave with the full profile —
 // concurrent layer application included (the PoC's parallel-deploy
 // lesson) — and no per-cluster state corrupts: three complete records,
 // three distinct live instances, all checks green, the pod-level
@@ -337,7 +337,7 @@ func TestCreateCountThreeConcurrent(t *testing.T) {
 		}
 		seen[rec.InstanceID] = true
 	}
-	t.Logf("three full-profile clusters in %s (cluster 1 sequential-first, 2 and 3 concurrent)", time.Since(started).Round(time.Second))
+	t.Logf("three full-profile clusters in %s (all three concurrent)", time.Since(started).Round(time.Second))
 
 	// Each record's kubeconfig still fronts exactly its own live
 	// instance: the concurrent wave must leave every cluster's state

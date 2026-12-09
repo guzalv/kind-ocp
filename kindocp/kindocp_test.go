@@ -209,8 +209,7 @@ const imageNeedingRef = "localhost/kind-ocp/needs-image:test"
 // local image: it refuses to run without the image-building and
 // image-loading services and exercises both when it has them.
 type imageNeedingLayer struct {
-	name   string
-	loaded bool
+	name string
 }
 
 func (l *imageNeedingLayer) Name() string { return l.name }
@@ -228,7 +227,6 @@ func (l *imageNeedingLayer) Apply(ctx context.Context, env layers.Env) error {
 	if err := env.LoadImage(ctx, imageNeedingRef); err != nil {
 		return err
 	}
-	l.loaded = true
 	return nil
 }
 
@@ -243,27 +241,56 @@ func (l *imageNeedingLayer) Verify(_ context.Context, env layers.Env) error {
 }
 
 // recordingLayer records apply/verify calls and can fail on demand.
+// Its slices are mutex-guarded: create's concurrent wave calls into
+// one instance from several goroutines.
 type recordingLayer struct {
-	name       string
+	name string
+
+	mu         sync.Mutex
 	applied    []string
 	verified   []layers.Env
 	verifyErr  error
-	applyErrAt string // cluster name that fails on Apply
+	applyErrAt string                      // cluster name that fails on Apply
+	onApply    func(cluster, layer string) // optional, called on every Apply
 }
 
 func (l *recordingLayer) Name() string { return l.name }
 
 func (l *recordingLayer) Apply(_ context.Context, env layers.Env) error {
+	l.mu.Lock()
 	l.applied = append(l.applied, env.ClusterName)
-	if l.applyErrAt == env.ClusterName {
+	fail := l.applyErrAt == env.ClusterName
+	onApply := l.onApply
+	l.mu.Unlock()
+	if onApply != nil {
+		onApply(env.ClusterName, l.name)
+	}
+	if fail {
 		return errors.New("apply exploded")
 	}
 	return nil
 }
 
 func (l *recordingLayer) Verify(_ context.Context, env layers.Env) error {
+	l.mu.Lock()
 	l.verified = append(l.verified, env)
-	return l.verifyErr
+	err := l.verifyErr
+	l.mu.Unlock()
+	return err
+}
+
+// appliedNames returns the recorded Apply callers, in call order.
+func (l *recordingLayer) appliedNames() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.applied)
+}
+
+// verifiedEnvs returns the recorded Verify environments, in call order.
+func (l *recordingLayer) verifiedEnvs() []layers.Env {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.verified)
 }
 
 // exportHookProvisioner wraps a provisioner and runs hook during
@@ -387,8 +414,18 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	cfg := testConfig(t, 2, "full")
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
-	l1 := &recordingLayer{name: "one"}
-	l2 := &recordingLayer{name: "two"}
+	// The wave's goroutines append under one mutex, so the order
+	// across clusters is whatever the wave did; only the order within
+	// one cluster is meaningful.
+	var orderMu sync.Mutex
+	order := map[string][]string{} // cluster → applied layer names, in order
+	note := func(cluster, layer string) {
+		orderMu.Lock()
+		defer orderMu.Unlock()
+		order[cluster] = append(order[cluster], layer)
+	}
+	l1 := &recordingLayer{name: "one", onApply: note}
+	l2 := &recordingLayer{name: "two", onApply: note}
 	for _, l := range []layers.Layer{l1, l2} {
 		if err := reg.Register(l); err != nil {
 			t.Fatal(err)
@@ -404,9 +441,13 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	if len(records) != 2 {
 		t.Fatalf("got %d records, want 2", len(records))
 	}
-	// Layer apply order: cluster 1 fully, then cluster 2.
-	if !slices.Equal(l1.applied, []string{"p-1", "p-2"}) || !slices.Equal(l2.applied, []string{"p-1", "p-2"}) {
-		t.Errorf("apply order: l1=%v l2=%v, want p-1,p-2 each", l1.applied, l2.applied)
+	// Layer apply order within each cluster: one before two. Across
+	// clusters the order is unordered — both clusters run in one
+	// concurrent wave.
+	for _, cluster := range []string{"p-1", "p-2"} {
+		if got := order[cluster]; !slices.Equal(got, []string{"one", "two"}) {
+			t.Errorf("%s applied %v, want [one two] in order", cluster, got)
+		}
 	}
 	if records[0].Name != "p-1" || records[0].Context != "kind-p-1" {
 		t.Errorf("record[0] = %+v", records[0])
@@ -484,15 +525,15 @@ func TestCreateBindsImageServicesByProvisionerCapability(t *testing.T) {
 		if _, err := client.Create(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if !needsImage.loaded {
-			t.Error("the layer saw no image services; Apply gets both when the provisioner implements the capabilities")
-		}
 		wantLoads := []loadedImage{
 			{cluster: "p-1", ref: imageNeedingRef},
 			{cluster: "p-2", ref: imageNeedingRef},
 		}
-		if !reflect.DeepEqual(prov.loaded, wantLoads) {
-			t.Errorf("provisioner loads = %v, want the layer's image loaded into each cluster %v", prov.loaded, wantLoads)
+		// Both clusters load concurrently; compare as a set.
+		loads := slices.Clone(prov.loaded)
+		slices.SortFunc(loads, func(a, b loadedImage) int { return strings.Compare(a.cluster, b.cluster) })
+		if !reflect.DeepEqual(loads, wantLoads) {
+			t.Errorf("provisioner loads = %v, want the layer's image loaded into each cluster %v", loads, wantLoads)
 		}
 		wantBuilds := []builtImage{
 			{ref: imageNeedingRef, dir: "/fake/context"},
@@ -536,8 +577,8 @@ func TestCreatePerClusterProfileOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	// minimal = no layers: p-1 untouched, p-2 applied.
-	if !slices.Equal(l1.applied, []string{"p-2"}) {
-		t.Errorf("applied = %v, want [p-2] only (p-1 is minimal)", l1.applied)
+	if !slices.Equal(l1.appliedNames(), []string{"p-2"}) {
+		t.Errorf("applied = %v, want [p-2] only (p-1 is minimal)", l1.appliedNames())
 	}
 	rec, _, _ := client.store.Record("p-1")
 	if rec.Profile != "minimal" || len(rec.Layers) != 0 {
@@ -955,8 +996,8 @@ func TestCreateRejectsReplacementAfterInterruptedCreate(t *testing.T) {
 		if !strings.Contains(err.Error(), "delete and re-create") {
 			t.Errorf("error %q must point at the recovery path", err)
 		}
-		if len(flaky.applied) != 1 {
-			t.Errorf("applied = %v, want only the first run's apply (no apply against the replacement)", flaky.applied)
+		if len(flaky.appliedNames()) != 1 {
+			t.Errorf("applied = %v, want only the first run's apply (no apply against the replacement)", flaky.appliedNames())
 		}
 		if rec, found, _ := client.store.Record("p-1"); !found || rec.InstanceID != testInstanceID || rec.Status != state.StatusPending {
 			t.Errorf("record = (%v, %v); the rejection must not rewrite it", rec, found)
@@ -1807,8 +1848,8 @@ func TestVerifyRecordReplacedAfterSelectionUsesCurrentRecord(t *testing.T) {
 	if instanceFail != 0 {
 		t.Errorf("the replacement is bound to the live instance; instance-id FAIL count = %d (results: %v)", instanceFail, results)
 	}
-	if len(l2.verified) != 1 || l2.verified[0].ContextName != "kind-p-1-replacement" {
-		t.Errorf("layer two saw %d verify env(s); the current record's context must reach the layers", len(l2.verified))
+	if verified := l2.verifiedEnvs(); len(verified) != 1 || verified[0].ContextName != "kind-p-1-replacement" {
+		t.Errorf("layer two saw %d verify env(s); the current record's context must reach the layers", len(verified))
 	}
 }
 
@@ -1962,8 +2003,8 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		// The layer checks are bound to the instance the identity check
 		// just confirmed: a kubeconfig replaced between the two cannot
 		// turn its mutation onto an unverified replacement.
-		if len(layer.verified) != 1 || layer.verified[0].ClusterInstanceID != testInstanceID {
-			t.Errorf("layer verify environments = %+v, want one carrying the validated instance %s", layer.verified, testInstanceID)
+		if verified := layer.verifiedEnvs(); len(verified) != 1 || verified[0].ClusterInstanceID != testInstanceID {
+			t.Errorf("layer verify environments = %+v, want one carrying the validated instance %s", verified, testInstanceID)
 		}
 	})
 }

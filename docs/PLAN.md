@@ -360,13 +360,13 @@ carries the same pin). Explicit `delete` is the cleanup path; there is no
 `--teardown-on-failure` flag (it deleted pre-existing clusters too, and an
 always-printed exact command is simpler and safer).
 
-Clusters 2..N are provisioned concurrently (per-cluster state isolation,
-the PoC's parallel-deploy lesson); cluster 1 is sequential-first: its
-create establishes the shared `kind` network and pulls the pinned node
-image — the two cluster-scoped resources every later cluster depends
-on — so the concurrent wave never races on either, and a cluster-1
-failure stops the run before any other cluster starts. Before the
-fan-out, create checks cancellation, then ensures the state root once
+All clusters are provisioned in one concurrent wave (per-cluster state
+isolation, the PoC's parallel-deploy lesson): kind's `ensureNetwork` is
+concurrency-safe by design (an already-exists creation error is
+tolerated), and the Docker daemon deduplicates concurrent pulls of the
+same digest, so a sequential first cluster would shield nothing — and
+a failure in any cluster, cluster 1 included, stops nothing. Before
+the fan-out, create checks cancellation, then ensures the state root once
 (the discipline `state.walk` prescribes for concurrent creation — and
 the boundary check the host tune runs behind, so a run whose state
 root is refused never changed host settings on its way to failing),
@@ -699,7 +699,10 @@ wrapping.
 ### 5.2 Measured performance and resource budget
 
 On the development machine (Docker Desktop 28.1.1), re-measured
-2026-12-02 with all eight layers: create 279 s cold and 273 s warm
+2026-12-02 with all eight layers (the create numbers are historical —
+measured on the sequential-first wave; the fully parallel wave's
+before/after measurements are recorded with the §7 "Fully parallel
+create" roadmap item): create 279 s cold and 273 s warm
 for a `--count 2` full-profile run — 2 was the count default until
 2026-12-04, when it became 1, and the re-run, verify, and delete
 numbers in this list are from the same 2-cluster runs — cold and warm
@@ -719,8 +722,7 @@ image is shared once per daemon and the three locally built layer
 images (scc-admission, route-shim, monitoring exporter) total
 ~43 MB. A small disk caps the practical cluster count well below the
 64 limit. The hard count cap is 64 (enforced by create); there is no
-concurrency limiter after the first cluster (a deliberate scope
-cut). The six-layer-era numbers this replaces: create 105 s cold /
+concurrency limiter (a deliberate scope cut). The six-layer-era numbers this replaces: create 105 s cold /
 85 s warm, reconcile 8 s, verify 17 s, minimal pair 58 s, three full
 clusters 89 s, suite ~17 min.
 
@@ -2048,7 +2050,30 @@ Decisions beyond the sources:
   under `.github/` (the actions' own JSON assembly simplifies in
   an authorized session once the flag ships — separate change).
 
-- [ ] **Fully parallel create.** `create --count N` provisions
+  Delivered. `-o json` emits one object per cluster — the table's fields
+  plus `kubeconfig`, the state copy's walk-verified path, identical to
+  what the `kubeconfig` command prints when the copy exists and null
+  when it does not; `list` never re-exports and never contacts the
+  provisioner for it, and a copy that exists but does not verify fails
+  the whole command closed, and so does a copy whose verified path is
+  not valid UTF-8: the JSON encoder would replace such bytes and name
+  a path the state checks never verified, so the refusal keeps every
+  emitted path a verified one (the table and the `kubeconfig`
+  command are unaffected; such a path arises when a trusted alias
+  resolves into a name that is not valid UTF-8 — legal in Linux
+  paths, pinned by a regression that skips on filesystems that
+  refuse such names). The field set is pinned by a unit golden
+  across the cluster classes (complete, pending, unmanaged, missing,
+  absent kubeconfig, unmanaged-with-exported-kubeconfig) and by
+  integration assertions that the JSON parses,
+  agrees with the table's cluster set, emits exactly the seven
+  fields, and carries the `kubeconfig` command's path; the default
+  table is byte-identical (the action's
+  first-column parse is the consumer it must not disturb). The settled
+  kubeconfig semantics are documented on the flag's help text, pinned by
+  test.
+
+- [x] **Fully parallel create.** `create --count N` provisions
   cluster 1 alone first, then clusters 2..N concurrently, so every
   run costs about twice one cluster's time regardless of N — a
   serial price paid on the normal path to protect against an
@@ -2095,28 +2120,63 @@ Decisions beyond the sources:
   already runs N−1), no pre-pull or network pre-creation steps
   (kind's own provisioning path handles both).
 
-  Delivered. `-o json` emits one object per cluster — the table's fields
-  plus `kubeconfig`, the state copy's walk-verified path, identical to
-  what the `kubeconfig` command prints when the copy exists and null
-  when it does not; `list` never re-exports and never contacts the
-  provisioner for it, and a copy that exists but does not verify fails
-  the whole command closed, and so does a copy whose verified path is
-  not valid UTF-8: the JSON encoder would replace such bytes and name
-  a path the state checks never verified, so the refusal keeps every
-  emitted path a verified one (the table and the `kubeconfig`
-  command are unaffected; such a path arises when a trusted alias
-  resolves into a name that is not valid UTF-8 — legal in Linux
-  paths, pinned by a regression that skips on filesystems that
-  refuse such names). The field set is pinned by a unit golden
-  across the cluster classes (complete, pending, unmanaged, missing,
-  absent kubeconfig, unmanaged-with-exported-kubeconfig) and by
-  integration assertions that the JSON parses,
-  agrees with the table's cluster set, emits exactly the seven
-  fields, and carries the `kubeconfig` command's path; the default
-  table is byte-identical (the action's
-  first-column parse is the consumer it must not disturb). The settled
-  kubeconfig semantics are documented on the flag's help text, pinned by
-  test.
+  Delivered. All N clusters start in one wave (three `Creating
+  cluster` lines within 116 ms on the cold gate), failures
+  aggregate in plan order, and the early-stop contract is retired
+  as specified. The CRD cold fetch shares one flight — failures
+  included, with waiters context-aware and a later call retrying
+  fresh — pinned by a mutation-checked regression (three
+  overlapping cold loads draw exactly one request). Measurements,
+  three full-profile clusters: the recorded before is 239 s
+  (eight-layer era, sequential-first); the wave's after is 3m22s
+  cold and 3m9s warm (nine-layer era, daemon idle before each
+  run, `docker network rm kind` + node-image removal for the cold
+  one) — the warm gain is ~50 s against a heavier profile, and
+  the §5 table's create rows stay labeled historical for their
+  era. Gates: `go test -race` 40/40 packages, vet plain and
+  integration-tagged, the cold-daemon and warm integration runs
+  above, review and security approved.
+
+  Delivered. All N clusters join one concurrent wave; the once-per-run
+  prelude (cancellation check, profile resolution and validation,
+  state-root ensure, expected-count persist, host-limit raise) still
+  runs before the fan-out, and global preflight failures still stop
+  the run before any cluster exists. The early-stop contract is
+  retired exactly as specified: a failure in any cluster — cluster 1
+  included — stops nothing, the wave runs to completion, and one
+  aggregate error names every failing cluster in plan order with the
+  successful clusters still reported (keep-for-debugging and the CLI
+  cleanup hint unchanged). The early-stop test is replaced by a
+  two-failures-plus-sibling test (cluster 1 fails at provisioning, a
+  second cluster at its layer); the rendezvous now counts Applies
+  inside Apply at once, requires all three, is pinned to fail a
+  sequential wave, and the create test was renamed to match;
+  recordingLayer's unsynchronized appends are mutex-guarded, as is
+  the swapped-kubeconfig closure's call counts (its optional Apply
+  hook carries the per-cluster order assertions over a test-local
+  log); layer order is asserted within each cluster only;
+  `go test -race ./...` is green across all 40 packages. The
+  openshift-api-crds cold fetch runs under a single flight per cache
+  directory (process-wide; the directory name embeds the pin) that
+  shares the one attempt — a failed one included — with the
+  overlapping callers, pinned by counting-transport tests: three
+  concurrent cold loads issue exactly one request per source with
+  exactly one caller fetching, and a cold wave whose fetch fails
+  shares that one failed request while a later call retries it. Integration gate run cold —
+  reset recorded: `docker network rm kind`; `docker image rm
+  kindest/node@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed`,
+  both verified absent before the run — and TestCreateCountThreeConcurrent
+  passes (concurrent network-ensure, pull dedup, three concurrent
+  webhook image builds); the count-1 acceptance passes unchanged.
+  Timings, the create phase that test times, full profile, count 3,
+  Docker Desktop 28.1.1 on darwin/arm64, 2026-12-08, before measured
+  on pre-change code at this commit's parent: cold 6m15s → 3m9s, warm
+  5m56s → 3m15s (a first warm run measured 3m33s) — the serial price
+  this item existed to remove is gone; §5.2's recorded create timings
+  are labeled historical until that block is re-measured as a set.
+  Docs: the Create doc comment, the Provisioner interface comment,
+  reference.md's create semantics, §3.5's wave description, §5.2's
+  limiter sentence, and the CLI create help.
 
 ## 10. Strimzi operator starter — design record
 

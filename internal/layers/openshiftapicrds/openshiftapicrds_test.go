@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -104,14 +105,19 @@ func TestDecodeCRD(t *testing.T) {
 
 // urlTransport serves canned bodies by full URL and records every
 // request, so the cache tests replay fetches network-free and can
-// assert exactly which URLs were fetched.
+// assert exactly which URLs were fetched. Its request log is
+// mutex-guarded: the single-flight test drives it from several
+// goroutines at once.
 type urlTransport struct {
+	mu       sync.Mutex
 	bodies   map[string][]byte
 	requests []string
 }
 
 func (t *urlTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.mu.Lock()
 	t.requests = append(t.requests, req.URL.String())
+	t.mu.Unlock()
 	body, ok := t.bodies[req.URL.String()]
 	if !ok {
 		return &http.Response{
@@ -130,6 +136,11 @@ func (t *urlTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		Request:    req,
 	}, nil
 }
+
+// roundTripFunc adapts a function to http.RoundTripper.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 // moduleManifest returns the pinned module's bytes for one source,
 // read from the local module cache — the exact bytes ModuleDigests were
@@ -459,6 +470,122 @@ func TestLoadCRDs(t *testing.T) {
 		if cached || len(objs) != len(CRDSources) || len(tr.requests) != len(CRDSources) {
 			t.Fatalf("loadCRDs(empty dir) = (%d objs, cached %v, %d fetches), want a full cold fetch",
 				len(objs), cached, len(tr.requests))
+		}
+	})
+
+	t.Run("a cold concurrent wave fetches each source once, not once per cluster", func(t *testing.T) {
+		env := cacheEnv(t)
+		tr := moduleTransport(t)
+		const callers = 3
+
+		var wg sync.WaitGroup
+		cached := make([]bool, callers)
+		errs := make([]error, callers)
+		for i := range callers {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_, cached[i], errs[i] = loadCRDs(ctx, env, tr)
+			}(i)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent cold loadCRDs %d: %v", i, err)
+			}
+		}
+		// Exactly one fetch per source: the wave must not download the
+		// pin's manifests once per cluster.
+		want := make([]string, 0, len(CRDSources))
+		for _, src := range CRDSources {
+			url, err := ManifestURL(ModuleCommit, src.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, url)
+		}
+		got := slices.Clone(tr.requests)
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("fetched %d URLs for %d concurrent cold loads, want one per source (%d):\ngot  %v\nwant %v",
+				len(got), callers, len(want), got, want)
+		}
+		// Exactly one caller performed the fetch; the rest waited and
+		// served from the cache it populated.
+		fetchers := 0
+		for _, c := range cached {
+			if !c {
+				fetchers++
+			}
+		}
+		if fetchers != 1 {
+			t.Errorf("%d callers fetched, want exactly one (the rest serve from the populated cache)", fetchers)
+		}
+	})
+
+	t.Run("a failed cold fetch is one shared request for the overlapping wave, and a later call retries", func(t *testing.T) {
+		const callers = 3
+		// entered fires once per caller past its CacheDir call — the
+		// last point the test can observe before each caller reaches
+		// the flight.
+		entered := make(chan struct{}, callers)
+		release := make(chan struct{})
+		root := t.TempDir()
+		env := layers.Env{
+			Log: slog.New(slog.DiscardHandler),
+			CacheDir: func(pin string) (string, error) {
+				dir := filepath.Join(root, pin)
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					return "", err
+				}
+				entered <- struct{}{}
+				return dir, nil
+			},
+		}
+		// The wave leader's one request is held open until every
+		// caller is inside loadCRDs, then fails like an unreachable
+		// upstream: 404 for every URL.
+		failing := &urlTransport{bodies: map[string][]byte{}}
+		tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			<-release
+			return failing.RoundTrip(req)
+		})
+
+		errs := make([]error, callers)
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_, _, errs[i] = loadCRDs(context.Background(), env, tr)
+			}(i)
+		}
+		for range callers {
+			<-entered
+		}
+		// Past CacheDir a caller is a few instructions from the
+		// flight's wait, and the leader's request is still held, so
+		// the wave is overlapping by construction; let the scheduler
+		// settle before failing the request.
+		time.Sleep(200 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err == nil || !strings.Contains(err.Error(), "fetching manifest") {
+				t.Fatalf("overlapping cold loadCRDs %d = %v, want the wave's shared fetch error", i, err)
+			}
+		}
+		if len(failing.requests) != 1 {
+			t.Errorf("%d requests for %d overlapping cold loads, want exactly one failed request shared by the wave",
+				len(failing.requests), callers)
+		}
+		// The failure is kept nowhere a later call can see: the
+		// flight ended with it, so an independent call downloads
+		// again and succeeds.
+		if _, cached, err := loadCRDs(context.Background(), env, moduleTransport(t)); err != nil || cached {
+			t.Fatalf("loadCRDs after the shared failure = (cached %v, %v), want a fresh successful fetch", cached, err)
 		}
 	})
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -37,7 +38,12 @@ import (
 // A file that is a symlink, or not a private caller-owned regular
 // file, is refused: the state boundary's rule, never self-healed into
 // a replacement. Two concurrent Applies of the same pin write
-// identical bytes and are safe without locks.
+// identical bytes and are safe without locks; a single flight per
+// cache directory keeps a cold concurrent wave from also downloading
+// each source once per cluster — the first caller fetches,
+// overlapping callers wait and share that one attempt (a failed one
+// included), and each still serves itself from the cache it
+// populated.
 
 // crdFileSuffix extends a CRD's name into its cache file name, the
 // PoC's staging convention.
@@ -50,6 +56,56 @@ type crdCache struct {
 
 // fileName is a CRD's cache file name.
 func fileName(crdName string) string { return crdName + crdFileSuffix }
+
+// flightMu and flights hold one in-flight load per cache directory,
+// process-wide: the directory name embeds the pin, so one flight
+// covers exactly one pin's cache. Create applies every cluster's
+// layers concurrently, and without the flight a cold wave would
+// download each pinned source once per cluster. The flight shares
+// the attempt itself, never a result entry: it exists only while the
+// attempt runs, so overlapping callers see one download — one failed
+// download included, they all report it — while a later,
+// non-overlapping call downloads again. Every caller still loads and
+// verifies the bytes itself.
+var (
+	flightMu sync.Mutex
+	flights  = map[string]*flight{}
+)
+
+// flight is one cache directory's in-flight load. The caller that
+// created it runs the load-classify-fetch path and publishes the
+// outcome; callers that arrive meanwhile wait for that one attempt.
+type flight struct {
+	done chan struct{}
+	err  error // written once, before done closes
+}
+
+// takeFlight returns the cache directory's flight and whether this
+// caller leads it: the leader creates the entry, everyone later
+// joins it as a waiter.
+func takeFlight(dir string) (f *flight, lead bool) {
+	flightMu.Lock()
+	defer flightMu.Unlock()
+	if f, ok := flights[dir]; ok {
+		return f, false
+	}
+	f = &flight{done: make(chan struct{})}
+	flights[dir] = f
+	return f, true
+}
+
+// end publishes the leader's outcome and retires the flight. The
+// map entry leaves only when the attempt does, so a caller that
+// grabs the flight in between still observes the outcome instead of
+// downloading behind it. Only the leader calls end, and only on the
+// flight it created.
+func (f *flight) end(dir string, err error) {
+	f.err = err
+	close(f.done)
+	flightMu.Lock()
+	delete(flights, dir)
+	flightMu.Unlock()
+}
 
 // loadCRDs returns the layer's 20 CRD manifests, from the cache when
 // every entry verifies, and with only the missing or corrupt entries
@@ -69,7 +125,40 @@ func loadCRDs(ctx context.Context, env layers.Env, transport http.RoundTripper) 
 	}
 	cache := crdCache{dir: dir}
 
-	objs, missing, err := cache.load()
+	for {
+		f, lead := takeFlight(dir)
+		if !lead {
+			// One attempt per overlapping wave: wait for the
+			// flight's outcome instead of downloading behind it.
+			// A cancelled context abandons the wait; the flight
+			// still completes for whoever keeps waiting.
+			select {
+			case <-f.done:
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+			if f.err != nil {
+				return nil, false, f.err
+			}
+			// The flight populated the cache. Serve from it the
+			// way any other load does — this caller's own
+			// verified read — by looping into a fresh flight over
+			// the cache the last one warmed, which loads without
+			// fetching.
+			continue
+		}
+		// The leader ends its flight whatever happens below, so no
+		// waiter outlives it.
+		defer func() { f.end(dir, err) }()
+		objs, cached, err = cache.loadOrFetch(ctx, env, transport)
+		return objs, cached, err
+	}
+}
+
+// loadOrFetch is the flight leader's path: serve every entry the
+// cache verifies, fetch and replace only the missing or corrupt ones.
+func (c crdCache) loadOrFetch(ctx context.Context, env layers.Env, transport http.RoundTripper) ([]*unstructured.Unstructured, bool, error) {
+	objs, missing, err := c.load()
 	if err != nil {
 		return nil, false, err
 	}
@@ -77,13 +166,13 @@ func loadCRDs(ctx context.Context, env layers.Env, transport http.RoundTripper) 
 		return objs, true, nil
 	}
 	env.Log.Warn("refetching openshift/api CRD cache entries that are missing or do not verify",
-		"dir", dir, "entries", len(missing))
+		"dir", c.dir, "entries", len(missing))
 	// fetch validates every download against the pin and returns the
 	// decoded objects for exactly the missing entries, in order —
 	// cached and fetched bytes carry the same pinned digest, so
 	// re-reading the files the fetch just wrote would decode the same
 	// bytes again for nothing.
-	fetched, err := cache.fetch(ctx, transport, missing)
+	fetched, err := c.fetch(ctx, transport, missing)
 	if err != nil {
 		return nil, false, err
 	}

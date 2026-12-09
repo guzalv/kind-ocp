@@ -119,8 +119,12 @@ bump procedure, are inventoried by `make check-pins` — see
 
 ## Create, state, and verify
 
-- `create` runs cluster 1 alone (it establishes the shared kind
-  network and pulls the node image) and clusters 2..N concurrently.
+- `create` provisions all clusters in one concurrent wave. A failure
+  in any cluster stops nothing: the wave runs to completion and one
+  aggregate error names every failing cluster and step, in cluster
+  order. The Go API returns the successful clusters' records
+  alongside that error; the CLI prints the error and its cleanup
+  hint only.
 - State lives under
   `${XDG_STATE_HOME:-~/.local/state}/kind-ocp/<prefix>/` — kubeconfigs
   (cluster-admin credentials) at 0600, directories 0700. Every access
