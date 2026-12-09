@@ -1,18 +1,13 @@
 package stackrox
 
 import (
-	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"testing"
-
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"testing"
 )
 
 // The proof's import boundary: like the compliance proof it composes,
@@ -81,8 +76,11 @@ func TestNothingImportsTheProofOutsideItsConsumers(t *testing.T) {
 	}
 }
 
-// The scan configuration request is Central's public API shape, pinned
-// here so a field rename fails the hermetic suite, not a live run.
+// The Central client's request shape is pinned in internal/centralapi's
+// own tests (the non-200 surfacing, the TLS peer verification, the
+// refused redirect); the proof's composition of it — the scan
+// configuration request — is Central's public API shape, pinned here
+// so a field rename fails the hermetic suite, not a live run.
 func TestScanConfigRequestShape(t *testing.T) {
 	req := scanConfigRequest{
 		ScanName: "kind-ocp-3b-abcdef01",
@@ -102,25 +100,5 @@ func TestScanConfigRequestShape(t *testing.T) {
 		`"description":"proof"},"clusters":["cluster-id"]}`
 	if string(b) != want {
 		t.Errorf("the scan configuration request =\n%s\nwant\n%s", b, want)
-	}
-}
-
-// The Central client sends the admin credentials only to the verified
-// peer and reports non-200 answers with their bodies: the calls the
-// proof composes branch on those errors.
-func TestCentralAPISurfacesNonOKAnswers(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusConflict)
-		_, _ = io.WriteString(w, `{"message":"profiles conflict with external ScanSettingBinding"}`)
-	}))
-	defer server.Close()
-	api := &centralAPI{base: server.URL, password: "pw", client: server.Client()}
-	var out map[string]any
-	err := api.do(context.Background(), http.MethodPost, "/v2/compliance/scan/configurations", scanConfigRequest{}, &out)
-	if err == nil {
-		t.Fatal("the non-200 answer was not an error")
-	}
-	if !strings.Contains(err.Error(), "external ScanSettingBinding") || !strings.Contains(err.Error(), "409") {
-		t.Errorf("the error = %v, want the status and the body excerpt", err)
 	}
 }

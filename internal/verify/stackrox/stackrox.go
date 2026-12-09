@@ -34,10 +34,29 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
+	"github.com/guzalv/kind-ocp/internal/centralapi"
 	"github.com/guzalv/kind-ocp/internal/kube"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
+
+// clientsetFor loads the Central cluster's kubeconfig once and builds
+// the clientset and REST config the proof's Central-side reads share,
+// so every request resolves exactly the cluster that load resolved —
+// through kind-ocp's own loader, with its privacy check.
+func clientsetFor(kubeconfigPath string) (kubernetes.Interface, *rest.Config, error) {
+	cfg, err := kube.RESTConfig(kubeconfigPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	cs, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cs, cfg, nil
+}
 
 // Wait budgets for the proof's own gates, beyond the budgets the
 // pieces it composes carry their own.
@@ -140,26 +159,32 @@ func Prove(ctx context.Context, opts Options) error {
 	}
 
 	// Central's live API, over the port-forward, verified against the
-	// CA the chart's install hook wrote.
-	caPEM, err := centralCAPEM(ctx, opts.CentralKubeconfig)
+	// CA the chart's install hook wrote — the connection the example
+	// itself uses (internal/centralapi), one credential-bearing
+	// implementation shared by both consumers.
+	centralCS, centralRestConfig, err := clientsetFor(opts.CentralKubeconfig)
 	if err != nil {
 		return err
 	}
-	pf, err := startCentralPortForward(ctx, opts.CentralKubeconfig)
+	caPEM, err := centralapi.CAPEM(ctx, centralCS)
 	if err != nil {
 		return err
 	}
-	defer pf.close()
-	apiBase, apiCtx, err := pf.awaitReady()
+	pf, err := centralapi.StartPortForward(ctx, centralCS, centralRestConfig)
 	if err != nil {
 		return err
 	}
-	api, err := newCentralAPI(apiBase, password, caPEM)
+	defer pf.Close()
+	apiBase, apiCtx, err := pf.AwaitReady()
+	if err != nil {
+		return err
+	}
+	api, err := centralapi.New(apiBase, password, caPEM)
 	if err != nil {
 		return err
 	}
 
-	clusterID, err := api.clusterID(apiCtx, opts.SensorClusterName)
+	clusterID, err := clusterID(apiCtx, api, opts.SensorClusterName)
 	if err != nil {
 		return fmt.Errorf("reading the Sensor cluster's registration from Central: %w", err)
 	}
@@ -171,7 +196,7 @@ func Prove(ctx context.Context, opts Options) error {
 		fmt.Sprintf("central to know the %s profile for cluster %s", scanProfile, opts.SensorClusterName),
 		fmt.Sprintf("the compliance integration never reported the %s profile to Central — the scan configuration cannot be created against it", scanProfile),
 		func(ctx context.Context) (bool, string) {
-			profiles, err := api.clusterProfiles(ctx, clusterID)
+			profiles, err := clusterProfiles(ctx, api, clusterID)
 			if err != nil {
 				return false, err.Error()
 			}
@@ -192,7 +217,7 @@ func Prove(ctx context.Context, opts Options) error {
 	// without a valid schedule wedges the Sensor's connection instead
 	// of failing loudly.
 	scanName := probePoolPrefix + probeToken()
-	scanID, err := api.createScanConfig(apiCtx, scanConfigRequest{
+	scanID, err := createScanConfig(apiCtx, api, scanConfigRequest{
 		ScanName: scanName,
 		ScanConfig: scanConfigBody{
 			Profiles:     []string{scanProfile},
@@ -254,11 +279,11 @@ func Prove(ctx context.Context, opts Options) error {
 // master-build reference, and its environment carries the discovery
 // gate turned on.
 func checkSensorPod(ctx context.Context, client *kube.Client) error {
-	deployment, err := client.Clientset.AppsV1().Deployments(centralNamespace).Get(ctx, sensorDeployment, metav1.GetOptions{})
+	deployment, err := client.Clientset.AppsV1().Deployments(centralapi.Namespace).Get(ctx, sensorDeployment, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("reading the sensor Deployment: %w", err)
 	}
-	pods, err := client.Clientset.CoreV1().Pods(centralNamespace).List(ctx, metav1.ListOptions{LabelSelector: centralPodSensorLabel})
+	pods, err := client.Clientset.CoreV1().Pods(centralapi.Namespace).List(ctx, metav1.ListOptions{LabelSelector: centralPodSensorLabel})
 	if err != nil {
 		return fmt.Errorf("listing the sensor pods: %w", err)
 	}
@@ -269,7 +294,7 @@ func checkSensorPod(ctx context.Context, client *kube.Client) error {
 		if owner == nil || owner.Kind != "ReplicaSet" {
 			continue
 		}
-		rs, err := client.Clientset.AppsV1().ReplicaSets(centralNamespace).Get(ctx, owner.Name, metav1.GetOptions{})
+		rs, err := client.Clientset.AppsV1().ReplicaSets(centralapi.Namespace).Get(ctx, owner.Name, metav1.GetOptions{})
 		if err != nil {
 			return fmt.Errorf("resolving the sensor pod's owner %s: %w", owner.Name, err)
 		}

@@ -5,8 +5,8 @@
 // functionality (BRIEF §6): kind-ocp creates clusters, this deploys
 // third-party software on top, driving kind-ocp through its public
 // surface exactly as an outside consumer would (a package main, so
-// nothing can import it; only internal/fscheck comes from inside the
-// module, for the credential workspace).
+// nothing can import it; only internal/fscheck and the shared Central
+// connection in internal/centralapi come from inside the module).
 //
 // Beyond Docker it needs the helm CLI (v3+) and network access to the
 // StackRox chart repository and registry. Charts are verified against
@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/centralapi"
 )
 
 // Phase timeouts: fixed budgets, so a stalled phase fails with a clear
@@ -143,7 +144,7 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides
 
 	// Phase 2: the Sensors' endpoint — the central cluster's node address
 	// on the shared kind network plus Central's NodePort.
-	centralCS, _, err := clientsetFor(centralKubeconfig)
+	centralCS, centralRestConfig, err := clientsetFor(centralKubeconfig)
 	if err != nil {
 		return err
 	}
@@ -156,19 +157,19 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides
 	// Phase 3: a cluster registration secret from Central's own API,
 	// via a localhost port-forward (the Docker network's node addresses
 	// are not host-reachable on every platform). The calls run under
-	// the forward's context and verify Central's TLS (see central.go),
-	// so the admin password only reaches the peer the chart's CA
-	// issued.
-	caPEM, err := centralCAPEM(ctx, centralCS)
+	// the forward's context and verify Central's TLS (see
+	// internal/centralapi), so the admin password only reaches the
+	// peer the chart's CA issued.
+	caPEM, err := centralapi.CAPEM(ctx, centralCS)
 	if err != nil {
 		return fmt.Errorf("reading Central's serving CA on %s: %w", centralCluster, err)
 	}
-	pf, err := startCentralPortForward(ctx, centralKubeconfig)
+	pf, err := centralapi.StartPortForward(ctx, centralCS, centralRestConfig)
 	if err != nil {
 		return fmt.Errorf("port-forwarding to Central on %s: %w", centralCluster, err)
 	}
-	defer pf.close()
-	apiBase, apiCtx, err := pf.awaitReady()
+	defer pf.Close()
+	apiBase, apiCtx, err := pf.AwaitReady()
 	if err != nil {
 		return fmt.Errorf("port-forwarding to Central on %s: %w", centralCluster, err)
 	}
@@ -217,6 +218,6 @@ func printSummary(cfg *config.Config, work, centralCluster, endpoint, centralKub
 		centralCluster, endpoint, joinQuoted(sensorClusters))
 	fmt.Fprintf(os.Stderr, "Admin password (not printed): %s\n", filepath.Join(work, adminPasswordFile))
 	fmt.Fprintf(os.Stderr, "Central UI: kubectl --kubeconfig %s -n %s port-forward svc/%s 8443:443, then https://localhost:8443\n",
-		shellQuote(centralKubeconfig), stackroxNamespace, centralServiceName)
+		shellQuote(centralKubeconfig), centralapi.Namespace, centralServiceName)
 	fmt.Fprintf(os.Stderr, "Cleanup: %s\n", deleteCommand(cfg))
 }

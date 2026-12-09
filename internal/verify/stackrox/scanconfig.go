@@ -3,6 +3,8 @@ package stackrox
 import (
 	"context"
 	"fmt"
+
+	"github.com/guzalv/kind-ocp/internal/centralapi"
 )
 
 // The Central REST calls the proof makes beyond deployment: reading
@@ -10,65 +12,56 @@ import (
 // integration to report the cluster's profiles, and creating the one
 // scan config whose Sensor-side ScanSetting carries the discovered
 // node roles. The shapes are Central's public v1/v2 compliance API
-// (the gRPC-gateway JSON encoding of the API protos).
+// (the gRPC-gateway JSON encoding of the API protos); the connection
+// itself is the one the example shares (internal/centralapi).
 
-// clusterSummary is one cluster's registration as Central lists it.
+// clusterSummary is one cluster's registration as Central lists it —
+// the identity fields only: the example already waited for the
+// cluster's health, and the proof's contract is role discovery, not
+// health.
 type clusterSummary struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Status string `json:"healthStatus"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
-// clusters lists the clusters Central knows about. The healthStatus
-// field is read but not judged here: the example already waited for
-// HEALTHY, and the proof's contract is role discovery, not health.
-func (a *centralAPI) clusters(ctx context.Context) ([]clusterSummary, error) {
+// clusters lists the clusters Central knows about.
+func clusters(ctx context.Context, a *centralapi.API) ([]clusterSummary, error) {
 	var resp struct {
-		Clusters []struct {
-			ID           string `json:"id"`
-			Name         string `json:"name"`
-			HealthStatus struct {
-				OverallHealthStatus string `json:"overallHealthStatus"`
-			} `json:"healthStatus"`
-		} `json:"clusters"`
+		Clusters []clusterSummary `json:"clusters"`
 	}
-	if err := a.do(ctx, "GET", "/v1/clusters", nil, &resp); err != nil {
+	if err := a.Do(ctx, "GET", "/v1/clusters", nil, &resp); err != nil {
 		return nil, err
 	}
-	out := make([]clusterSummary, 0, len(resp.Clusters))
-	for _, c := range resp.Clusters {
-		out = append(out, clusterSummary{ID: c.ID, Name: c.Name, Status: c.HealthStatus.OverallHealthStatus})
-	}
-	return out, nil
+	return resp.Clusters, nil
 }
 
 // clusterID returns the Central-side ID of the cluster registered
 // under name. The Sensor cluster's name is its kind-ocp cluster name
 // (the example registers each Sensor under it).
-func (a *centralAPI) clusterID(ctx context.Context, name string) (string, error) {
-	clusters, err := a.clusters(ctx)
+func clusterID(ctx context.Context, a *centralapi.API, name string) (string, error) {
+	known, err := clusters(ctx, a)
 	if err != nil {
 		return "", err
 	}
-	for _, c := range clusters {
+	for _, c := range known {
 		if c.Name == name {
 			return c.ID, nil
 		}
 	}
-	return "", fmt.Errorf("central lists no cluster named %q (known: %v)", name, clusters)
+	return "", fmt.Errorf("central lists no cluster named %q (known: %v)", name, known)
 }
 
 // clusterProfiles lists the compliance profiles Central knows for one
 // cluster — the compliance integration's report of what the cluster's
 // Compliance Operator carries. An empty list means the integration
 // has not reported yet.
-func (a *centralAPI) clusterProfiles(ctx context.Context, clusterID string) ([]string, error) {
+func clusterProfiles(ctx context.Context, a *centralapi.API, clusterID string) ([]string, error) {
 	var resp struct {
 		Profiles []struct {
 			Name string `json:"name"`
 		} `json:"profiles"`
 	}
-	if err := a.do(ctx, "GET", "/v2/compliance/profiles/cluster?cluster_id="+clusterID, nil, &resp); err != nil {
+	if err := a.Do(ctx, "GET", "/v2/compliance/profiles/cluster?cluster_id="+clusterID, nil, &resp); err != nil {
 		return nil, err
 	}
 	names := make([]string, 0, len(resp.Profiles))
@@ -113,11 +106,11 @@ type scanSchedule struct {
 // no other scan configuration or external ScanSettingBinding on the
 // cluster already references them, so a conflict is a loud failure,
 // never a silent overlap.
-func (a *centralAPI) createScanConfig(ctx context.Context, req scanConfigRequest) (string, error) {
+func createScanConfig(ctx context.Context, a *centralapi.API, req scanConfigRequest) (string, error) {
 	var resp struct {
 		ID string `json:"id"`
 	}
-	if err := a.do(ctx, "POST", "/v2/compliance/scan/configurations", req, &resp); err != nil {
+	if err := a.Do(ctx, "POST", "/v2/compliance/scan/configurations", req, &resp); err != nil {
 		return "", err
 	}
 	if resp.ID == "" {

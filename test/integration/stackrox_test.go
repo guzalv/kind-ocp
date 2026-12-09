@@ -39,7 +39,11 @@ import (
 // the Compliance Operator's own proof (catalog, operator, scanner,
 // and content image pulls, then one ocp4-cis scan to results), and
 // the lifecycle's bounded waits. The Makefile's integration target
-// carries the matching headroom; alone:
+// carries the matching headroom (180 m). CI's integration job allows
+// 90 m — less than the suite's budget — so validating the full suite
+// in CI requires raising that job's timeout-minutes above the suite
+// budget first (the job must outlive the suite's own timeout, which
+// is what produces the failure output); alone:
 //
 //	go test -tags integration -count=1 -run TestStackRoxSensorRoleDiscovery -v -timeout 120m ./test/integration/
 func TestStackRoxSensorRoleDiscovery(t *testing.T) {
@@ -69,6 +73,33 @@ func TestStackRoxSensorRoleDiscovery(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", bin, "../../examples/stackrox").CombinedOutput(); err != nil {
 		t.Fatalf("building the stackrox example: %v\n%s", err, out)
 	}
+
+	// Preflight: the example shells out to the helm CLI for both
+	// charts. Failing on a missing helm here beats failing two
+	// full-profile clusters later, inside the example's deploy.
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Fatalf("the helm CLI: %v — the example deploys both charts through it", err)
+	}
+
+	// The façade client for the same prefix, and the cleanup that
+	// deletes the clusters afterward — registered BEFORE the example
+	// runs, not after it succeeds: the example creates the clusters,
+	// and a failure anywhere inside it (a Helm phase, a readiness
+	// wait) leaves them standing while t.TempDir reaps the workspace
+	// and the kubeconfigs, so the cleanup — never the example's
+	// success — is what removes them. The clusters are the example's
+	// (it created them); this client only reads and deletes, never
+	// re-creates.
+	client, _ := testClientAt(t, prefix, stateRoot, func(cfg *config.Config) {
+		cfg.Count = 2
+		cfg.Profile = config.DefaultProfile
+	}, nil)
+	t.Cleanup(func() {
+		if _, err := client.Delete(ctx); err != nil {
+			t.Logf("cleanup delete: %v", err)
+		}
+	})
+
 	args := []string{
 		"--prefix", prefix,
 		"--count", "2",
@@ -82,22 +113,8 @@ func TestStackRoxSensorRoleDiscovery(t *testing.T) {
 	out, err := run.CombinedOutput()
 	t.Logf("the stackrox example's run:\n%s", out)
 	if err != nil {
-		t.Fatalf("running the stackrox example: %v — the clusters are kept for debugging; kind-ocp delete with --prefix %s --state-root %s cleans up", err, prefix, stateRoot)
+		t.Fatalf("running the stackrox example: %v — the registered cleanup deletes the clusters it created", err)
 	}
-
-	// The façade client for the same prefix: the kubeconfigs the proof
-	// reads, and the cleanup that deletes the clusters afterward. The
-	// clusters are the example's (it created them); this client only
-	// reads and deletes, never re-creates.
-	client, _ := testClientAt(t, prefix, stateRoot, func(cfg *config.Config) {
-		cfg.Count = 2
-		cfg.Profile = config.DefaultProfile
-	}, nil)
-	t.Cleanup(func() {
-		if _, err := client.Delete(ctx); err != nil {
-			t.Logf("cleanup delete: %v", err)
-		}
-	})
 
 	centralKubeconfig, err := client.Kubeconfig(ctx, centralCluster)
 	if err != nil {

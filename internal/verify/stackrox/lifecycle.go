@@ -338,23 +338,25 @@ func (l *poolLifecycle) readScanSetting(ctx context.Context) ([]string, error) {
 // substrate gate: the custom pool counts exactly the one worker node
 // — its primary pool, since the MCO counts a node only toward its
 // primary pool and exactly one custom pool takes precedence over
-// worker — and the master pool keeps counting the control-plane
-// node. The worker pool's count is deliberately NOT gated: on this
-// substrate the daemon never writes the node annotations
-// isNodeManaged requires, so the MCO's node controller ignores node
-// label updates and the worker pool's count only ever moves through
-// node-registration and pool-object events — it stays at its last
-// count while the custom pool holds the node. The expected-role
-// oracle reads whatever the live counts are, so the union is correct
-// either way (the custom pool's worker-inheriting MC selector
-// re-contributes "worker" beside the stale count); the recorded
-// fidelity limit lives in PLAN §15.
+// worker — computed for the generation its spec now carries (see
+// poolCountState for why the generation is load-bearing), and the
+// master pool keeps counting the control-plane node. The worker
+// pool's count is deliberately NOT gated: on this substrate the
+// daemon never writes the node annotations isNodeManaged requires,
+// so the MCO's node controller ignores node label updates and the
+// worker pool's count only ever moves through node-registration and
+// pool-object events — it stays at its last count while the custom
+// pool holds the node. The expected-role oracle reads whatever the
+// live counts are, so the union is correct either way (the custom
+// pool's worker-inheriting MC selector re-contributes "worker"
+// beside the stale count); the recorded fidelity limit lives in
+// PLAN §15.
 func (l *poolLifecycle) waitForPoolCountingTheNode(ctx context.Context) error {
 	return kube.WaitForCondition(ctx, poolSettleTimeout,
 		fmt.Sprintf("the %s pool to count the worker node", l.pool),
 		fmt.Sprintf("the %s pool never counted the worker node — the MCO did not make it the node's primary pool; this is a STOP, never something to force", l.pool),
 		func(ctx context.Context) (bool, string) {
-			return l.poolCountState(ctx, 1)
+			return l.poolCountState(ctx)
 		})
 }
 
@@ -391,11 +393,26 @@ func (l *poolLifecycle) waitForPoolGone(ctx context.Context) error {
 }
 
 // poolCountState reads the pools' machineCounts and reports whether
-// the master and custom pools hold the counts this gate wants. The
-// worker pool's count is read for the message only — on this
-// substrate it does not move with the node's labels (see
-// waitForPoolCountingTheNode), so it is never gated.
-func (l *poolLifecycle) poolCountState(ctx context.Context, wantCustom int) (bool, string) {
+// the substrate is in the state the add and role-key-change gates
+// want: the custom pool counting exactly the one worker node — its
+// primary pool, since the MCO counts a node only toward its primary
+// pool and exactly one custom pool takes precedence over worker —
+// computed for the generation its spec now carries (the generation
+// requirement is why this is load-bearing: the apiserver bumps
+// metadata.generation the moment the selector update lands, while
+// the count stays the previous generation's until the MCO recomputes
+// the status — the shape where the pool exposes the new selector
+// with a count the new selector never produced, which would let the
+// role-key change pass on the add step's count. The pinned MCO's
+// node controller writes status.observedGeneration in the same
+// update that writes the count — updateStatus sets both from the
+// pool it read — so requiring the observed generation to cover the
+// spec's proves the count was computed under the selector the proof
+// and the Sensor read), and the master pool still counting the
+// control-plane node. The worker pool's count is read for the
+// message only — on this substrate it does not move with the node's
+// labels (see waitForPoolCountingTheNode), so it is never gated.
+func (l *poolLifecycle) poolCountState(ctx context.Context) (bool, string) {
 	workerCount := "unknown"
 	if pool, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, workerPoolName, metav1.GetOptions{}); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -406,27 +423,50 @@ func (l *poolLifecycle) poolCountState(ctx context.Context, wantCustom int) (boo
 	} else if found {
 		workerCount = fmt.Sprintf("%d", count)
 	}
-	for _, check := range []struct {
-		pool string
-		want int
-	}{
-		{pool: masterPoolName, want: 1},
-		{pool: l.pool, want: wantCustom},
-	} {
-		pool, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, check.pool, metav1.GetOptions{})
-		if err != nil {
-			return false, err.Error()
-		}
-		count, found, err := unstructured.NestedInt64(pool.Object, "status", "machineCount")
-		if err != nil {
-			return false, err.Error()
-		}
-		if !found {
-			return false, fmt.Sprintf("the %s pool reports no status.machineCount (the worker pool's is %s)", check.pool, workerCount)
-		}
-		if int(count) != check.want {
-			return false, fmt.Sprintf("the %s pool's status.machineCount = %d, want %d (the worker pool's is %s)", check.pool, count, check.want, workerCount)
-		}
+	if pool, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, masterPoolName, metav1.GetOptions{}); err != nil {
+		return false, err.Error()
+	} else if ok, why := poolCountIs(pool, masterPoolName, 1, workerCount); !ok {
+		return false, why
+	}
+	pool, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, l.pool, metav1.GetOptions{})
+	if err != nil {
+		return false, err.Error()
+	}
+	if ok, why := poolCountIs(pool, l.pool, 1, workerCount); !ok {
+		return false, why
+	}
+	generation, found, err := unstructured.NestedInt64(pool.Object, "metadata", "generation")
+	if err != nil {
+		return false, err.Error()
+	}
+	if !found {
+		return false, fmt.Sprintf("the %s pool reports no metadata.generation (the worker pool's count is %s)", l.pool, workerCount)
+	}
+	observed, found, err := unstructured.NestedInt64(pool.Object, "status", "observedGeneration")
+	if err != nil {
+		return false, err.Error()
+	}
+	if !found {
+		return false, fmt.Sprintf("the %s pool reports no status.observedGeneration — the MCO has not computed a status for its spec generation %d (the worker pool's count is %s)", l.pool, generation, workerCount)
+	}
+	if observed < generation {
+		return false, fmt.Sprintf("the %s pool's status was computed for generation %d, behind its spec's %d — the count may still be the previous selector's (the worker pool's is %s)", l.pool, observed, generation, workerCount)
+	}
+	return true, ""
+}
+
+// poolCountIs reports whether one pool's status.machineCount is the
+// wanted count, naming what it reads otherwise.
+func poolCountIs(pool *unstructured.Unstructured, name string, want int, workerCount string) (bool, string) {
+	count, found, err := unstructured.NestedInt64(pool.Object, "status", "machineCount")
+	if err != nil {
+		return false, err.Error()
+	}
+	if !found {
+		return false, fmt.Sprintf("the %s pool reports no status.machineCount (the worker pool's is %s)", name, workerCount)
+	}
+	if int(count) != want {
+		return false, fmt.Sprintf("the %s pool's status.machineCount = %d, want %d (the worker pool's is %s)", name, count, want, workerCount)
 	}
 	return true, ""
 }

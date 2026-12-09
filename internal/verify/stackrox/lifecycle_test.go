@@ -268,7 +268,7 @@ func TestPoolCountStateNamesMismatches(t *testing.T) {
 	ctx := context.Background()
 	// Without the probe pool, what the gate must name is its absence,
 	// with the worker pool's count carried for the record.
-	if ok, why := l.poolCountState(ctx, 1); ok {
+	if ok, why := l.poolCountState(ctx); ok {
 		t.Errorf("poolCountState without the probe pool = ok, want its absence named: %s", why)
 	} else if !strings.Contains(why, l.pool) {
 		t.Errorf("poolCountState's reason = %q, want the missing probe pool named", why)
@@ -276,7 +276,7 @@ func TestPoolCountStateNamesMismatches(t *testing.T) {
 	if err := stagePool(ctx, l, l.roleKeyA); err != nil {
 		t.Fatal(err)
 	}
-	if ok, why := l.poolCountState(ctx, 1); ok {
+	if ok, why := l.poolCountState(ctx); ok {
 		t.Errorf("poolCountState with the uncounted probe pool = ok, want its count named: %s", why)
 	} else if !strings.Contains(why, "no status.machineCount") {
 		t.Errorf("poolCountState's reason = %q, want the probe pool's missing count named", why)
@@ -425,6 +425,97 @@ func TestUpdatePoolSelectorRetriesOnConflict(t *testing.T) {
 	}
 	if conflicts != 1 {
 		t.Errorf("conflicts served = %d, want the first update refused and the retried one accepted", conflicts)
+	}
+}
+
+// stageRenamedPool rewrites the probe pool the way the apiserver and
+// the MCO would after the role-key change: the spec's selector moved
+// to the second key, the apiserver bumped metadata.generation, and
+// the status carries exactly what the caller names — the fake applies
+// neither, so the test stages the pairing the gate must judge.
+func stageRenamedPool(ctx context.Context, l *poolLifecycle, status map[string]any, generation int64) error {
+	pool, err := l.client.Dynamic.Resource(machineConfigPoolGVR).Get(ctx, l.pool, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if err := unstructured.SetNestedMap(pool.Object, map[string]any{
+		"matchLabels": map[string]any{l.roleKeyB: ""},
+	}, "spec", "nodeSelector"); err != nil {
+		return err
+	}
+	if err := unstructured.SetNestedField(pool.Object, generation, "metadata", "generation"); err != nil {
+		return err
+	}
+	pool.Object["status"] = status
+	_, err = l.client.Dynamic.Resource(machineConfigPoolGVR).Update(ctx, pool, metav1.UpdateOptions{})
+	return err
+}
+
+// The custom pool's count is accepted only with the generation it was
+// computed for. After the selector moves, the pool can expose the new
+// spec with the previous generation's count — the apiserver bumps the
+// generation at the update, the MCO writes observedGeneration and the
+// count together, later — and that pairing would let the role-key
+// change pass on the add step's count. The gate must reject the
+// stale pairing and accept the refreshed one.
+func TestPoolCountStateRequiresTheCountedGeneration(t *testing.T) {
+	l, _, _ := fakeLifecycleWorld(t)
+	ctx := context.Background()
+	if err := l.add(ctx); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	// The stale pairing: the new selector at generation 2, the count
+	// the MCO computed for generation 1.
+	if err := stageRenamedPool(ctx, l, map[string]any{
+		"machineCount":       int64(1),
+		"observedGeneration": int64(1),
+	}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := l.poolCountState(ctx); ok {
+		t.Fatal("poolCountState accepted a count computed for the previous generation")
+	} else if !strings.Contains(why, "generation") {
+		t.Errorf("poolCountState's reason = %q, want the stale generation named", why)
+	}
+	// The refreshed pairing: the MCO recomputed the status for
+	// generation 2 — the count is now the new selector's own.
+	if err := stageRenamedPool(ctx, l, map[string]any{
+		"machineCount":       int64(1),
+		"observedGeneration": int64(2),
+	}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := l.poolCountState(ctx); !ok {
+		t.Errorf("poolCountState rejected the refreshed count: %s", why)
+	}
+}
+
+// The role-key change's pool update is issued only when the node
+// carries the new role key and not the old one: the update event is
+// what re-counts the pool on this substrate, so the node must already
+// carry the new key when that count runs — the same discipline the
+// add step's create reactor pins, asserted here at the update.
+func TestChangeRoleKeyLabelsTheNodeBeforeTheSelectorUpdate(t *testing.T) {
+	l, fake, cs := fakeLifecycleWorld(t)
+	ctx := context.Background()
+	if err := l.add(ctx); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	fake.PrependReactor("update", "machineconfigpools", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		node, err := cs.CoreV1().Nodes().Get(ctx, l.workerNode, metav1.GetOptions{})
+		if err != nil {
+			return true, nil, err
+		}
+		if _, old := node.Labels[l.roleKeyA]; old {
+			return true, nil, fmt.Errorf("the pool's selector was updated while the node still carried the old role key %q", l.roleKeyA)
+		}
+		if _, fresh := node.Labels[l.roleKeyB]; !fresh {
+			return true, nil, fmt.Errorf("the pool's selector was updated before the node carried the new role key %q", l.roleKeyB)
+		}
+		return false, nil, nil
+	})
+	if err := l.changeRoleKey(ctx); err != nil {
+		t.Fatalf("changeRoleKey: %v", err)
 	}
 }
 

@@ -10,9 +10,13 @@ service on another and stayed connected.
 
 It is an example, not product functionality. The code drives kind-ocp
 through its public surface as an outside consumer would (`package
-main`, so nothing can import it); only its credential workspace reaches
-inside the module, reusing kind-ocp's `internal/fscheck` — the state
-tree's filesystem policy.
+main`, so nothing can import it); only its credential workspace and
+the Central connection reach inside the module, reusing kind-ocp's
+`internal/fscheck` (the state tree's filesystem policy) and
+`internal/centralapi` — the Central REST connection (port-forward,
+TLS trust, admin authentication, JSON requests) shared with the
+consumer proof, so there is one credential-bearing implementation,
+not one per consumer.
 
 ## What it does
 

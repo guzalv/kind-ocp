@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/centralapi"
 	"github.com/guzalv/kind-ocp/internal/fscheck"
 )
 
@@ -174,7 +175,7 @@ func checkHelmValuesPath(path string) error {
 func (h helmRunner) upgradeInstall(ctx context.Context, chartDir, kubeconfigPath, generatedValues, overrideValues string, timeout time.Duration) error {
 	args := []string{
 		"upgrade", "--install", releaseName(chartDir), chartDir,
-		"--namespace", stackroxNamespace, "--create-namespace",
+		"--namespace", centralapi.Namespace, "--create-namespace",
 		"--kubeconfig", kubeconfigPath,
 	}
 	values := []string{generatedValues}

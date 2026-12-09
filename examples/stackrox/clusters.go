@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 
@@ -18,6 +17,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/centralapi"
 	"github.com/guzalv/kind-ocp/internal/fscheck"
 	"github.com/guzalv/kind-ocp/kindocp"
 	"gopkg.in/yaml.v3"
@@ -53,20 +53,35 @@ func resolveConfig(prefix, stateRoot *string, count *int, sensorWorkers int, com
 		if sensorWorkers < 0 {
 			return nil, fmt.Errorf("--sensor-workers must be 0 or positive, got %d", sensorWorkers)
 		}
+		// The overrides below are one per Sensor cluster, so the count
+		// must be one create accepts before they are allocated:
+		// Resolve checks scope only, and create's own bound (reached
+		// only after this, inside kind-ocp) is what stops a typo like
+		// --count 250000 — which would otherwise build its override
+		// map before anything refused it. Every other check
+		// ValidateCreate makes is already guaranteed here by Resolve's
+		// defaults, so this is the count's refusal and no other
+		// behavior moves.
+		if err := cfg.ValidateCreate(); err != nil {
+			return nil, err
+		}
 		if cfg.Clusters == nil {
 			cfg.Clusters = map[string]config.ClusterOverride{}
 		}
-		for i := 2; i <= cfg.Count; i++ {
-			cfg.Clusters[fmt.Sprintf("%s-%d", cfg.Prefix, i)] = config.ClusterOverride{Workers: sensorWorkers}
+		// The config's own name generator, not a second one: the
+		// first cluster is Central and stays single-node.
+		for _, name := range cfg.ClusterNames()[1:] {
+			cfg.Clusters[name] = config.ClusterOverride{Workers: sensorWorkers}
 		}
 	}
 	// The route-shim layer's default watched namespace is
-	// consumer-neutral; this recipe's charts release into stackrox,
-	// so the scope follows them explicitly.
+	// consumer-neutral; this recipe's charts release into the
+	// namespace the connection's trust anchors pin
+	// (centralapi.Namespace), so the scope follows them explicitly.
 	var routeShim struct {
 		RouteShim yaml.Node `yaml:"route-shim"`
 	}
-	if err := yaml.Unmarshal([]byte(fmt.Sprintf("route-shim:\n  watchedNamespaces: [%s]\n", stackroxNamespace)), &routeShim); err != nil {
+	if err := yaml.Unmarshal([]byte(fmt.Sprintf("route-shim:\n  watchedNamespaces: [%s]\n", centralapi.Namespace)), &routeShim); err != nil {
 		return nil, err
 	}
 	cfg.Layers["route-shim"] = routeShim.RouteShim
@@ -251,47 +266,13 @@ func clientsetFor(kubeconfigPath string) (kubernetes.Interface, *rest.Config, er
 }
 
 // The chart-mandated names of the objects the example reads back (not
-// choices of this example).
+// choices of this example). The connection-level names — the release
+// namespace, the Central pod, the TLS trust — live in
+// internal/centralapi, shared with the consumer proof.
 const (
-	stackroxNamespace   = "stackrox"
 	centralServiceName  = "central"
 	centralExposureName = "central-loadbalancer"
-	centralPodLabel     = "app=central"
-	centralPodPort      = 8443
-
-	// centralTLSSecretName is the secret the chart's pre-install hook
-	// writes: Central's serving certificate, its key, and the CA that
-	// signed them (ca.pem), read through the authenticated Kubernetes
-	// API to verify the port-forwarded Central.
-	centralTLSSecretName = "central-tls"
-
-	// centralTLSCAKey is the CA entry inside the central-tls secret.
-	centralTLSCAKey = "ca.pem"
-
-	// centralTLSServerName is the DNS name the chart's generated
-	// serving certificate carries. The client dials the forwarded
-	// loopback address but verifies the certificate against this name,
-	// so a certificate without Central's identity does not pass.
-	centralTLSServerName = "central.stackrox.svc"
 )
-
-// centralCAPEM returns the CA that roots Central's serving certificate,
-// read through the authenticated Kubernetes API from the secret the
-// chart's install hook wrote, so the trust in Central's identity is
-// anchored where the cluster's own authentication already is, not in
-// the tunnel.
-func centralCAPEM(ctx context.Context, cs kubernetes.Interface) ([]byte, error) {
-	secret, err := cs.CoreV1().Secrets(stackroxNamespace).Get(ctx, centralTLSSecretName, metav1.GetOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("reading secret %s/%s (the chart's install hook writes it; was Central deployed with the central-services chart?): %w",
-			stackroxNamespace, centralTLSSecretName, err)
-	}
-	caPEM := secret.Data[centralTLSCAKey]
-	if len(caPEM) == 0 {
-		return nil, fmt.Errorf("secret %s/%s carries no %q entry", stackroxNamespace, centralTLSSecretName, centralTLSCAKey)
-	}
-	return caPEM, nil
-}
 
 // centralEndpoint resolves the address Sensors use to reach Central:
 // the central cluster's control-plane node address on the shared kind
@@ -348,43 +329,18 @@ func controlPlaneNodeAddress(ctx context.Context, cs kubernetes.Interface) (neti
 // allocated. The port is not pinned — Kubernetes picks one, and
 // reading it back is what makes the recipe re-runnable.
 func centralNodePort(ctx context.Context, cs kubernetes.Interface) (int32, error) {
-	svc, err := cs.CoreV1().Services(stackroxNamespace).Get(ctx, centralExposureName, metav1.GetOptions{})
+	svc, err := cs.CoreV1().Services(centralapi.Namespace).Get(ctx, centralExposureName, metav1.GetOptions{})
 	if err != nil {
 		return 0, fmt.Errorf("reading service %s/%s (was Central deployed with central.exposure.nodePort.enabled?): %w",
-			stackroxNamespace, centralExposureName, err)
+			centralapi.Namespace, centralExposureName, err)
 	}
 	for _, port := range svc.Spec.Ports {
 		if port.Port == 443 {
 			if port.NodePort == 0 {
-				return 0, fmt.Errorf("service %s/%s exposes port 443 without a NodePort", stackroxNamespace, centralExposureName)
+				return 0, fmt.Errorf("service %s/%s exposes port 443 without a NodePort", centralapi.Namespace, centralExposureName)
 			}
 			return port.NodePort, nil
 		}
 	}
-	return 0, fmt.Errorf("service %s/%s has no port 443", stackroxNamespace, centralExposureName)
-}
-
-// centralPodName finds the running Central pod for the port-forward:
-// the forward targets a pod, not the service.
-func centralPodName(ctx context.Context, cs kubernetes.Interface) (string, error) {
-	pods, err := cs.CoreV1().Pods(stackroxNamespace).List(ctx, metav1.ListOptions{LabelSelector: centralPodLabel})
-	if err != nil {
-		return "", fmt.Errorf("listing Central pods: %w", err)
-	}
-	for _, pod := range pods.Items {
-		if pod.Status.Phase == corev1.PodRunning {
-			return pod.Name, nil
-		}
-	}
-	return "", errors.New("no running Central pod found")
-}
-
-// apiServerURL normalizes a kubeconfig's server URL for building
-// subresource paths.
-func apiServerURL(restConfig *rest.Config) (*url.URL, error) {
-	u, err := url.Parse(restConfig.Host)
-	if err != nil {
-		return nil, fmt.Errorf("parsing the API server URL %q: %w", restConfig.Host, err)
-	}
-	return u, nil
+	return 0, fmt.Errorf("service %s/%s has no port 443", centralapi.Namespace, centralExposureName)
 }

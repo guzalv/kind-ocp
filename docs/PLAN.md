@@ -10031,3 +10031,139 @@ keep one stage-gate explanation at the GET, saying the Deployment's
 absence permits the recovery when the other checks pass — never
 that it proves the operator is still inside its daemon wait (it can
 clear that wait before creating the Deployment).
+
+**The review round over the landed 3b** (2026-12-09, on `f7133eb`)
+returned two P1s, a simplicity gate, and a P2; all four are fixed on
+the tree this record describes.
+
+The first P1 — the role-key change's gate could pass on the add
+step's count. Immediately after the selector update the pool exposes
+the new spec with a `machineCount` computed for the previous
+generation (the apiserver bumps `metadata.generation` at the update;
+the MCO recomputes the status later), and both the proof's oracle and
+the Sensor read that same object — so both could agree on a role set
+the MCO never counted under the renamed selector. The fix: the add
+and change steps' substrate gate (`poolCountState`) requires the
+probe pool's `status.observedGeneration` to cover its
+`metadata.generation` before accepting its count. The mechanism was
+verified against the pinned MCO's source before writing the gate: the
+node controller's `updateStatus`
+(`pkg/controller/node/status.go` at `b995189b`) writes
+`ObservedGeneration: pool.Generation` and `MachineCount` in the same
+status update, and its pool watch enqueues every pool spec update, so
+the gate converges on this substrate. The check stays out of the role
+oracle (the oracle remains the discovery's own rule, unchanged) and
+the worker pool's count stays deliberately ungated. Hermetically
+pinned: `TestPoolCountStateRequiresTheCountedGeneration` stages the
+post-rename pairing both ways — the stale count
+(`observedGeneration` 1 behind spec generation 2) is rejected, the
+refreshed count (2) accepted — and the test was proven against the
+pre-fix gate before landing: with the generation check neutered it
+fails with exactly "accepted a count computed for the previous
+generation". The change step's label-before-update order — previously
+documented and only live-gate-asserted — is now pinned by
+`TestChangeRoleKeyLabelsTheNodeBeforeTheSelectorUpdate` (an update
+reactor refuses the selector update while the node still carries the
+old key or does not yet carry the new one), closing the gap the
+verify round noted. `poolCountState` also lost its vestigial
+`wantCustom` parameter (both gates want exactly the one worker node;
+unparam flagged it once the generation check restructured the
+function).
+
+The second P1 — `--sensor-workers` allocated one override per
+cluster before anything validated the count. `Resolve` checks scope
+only, so `--count 250000 --sensor-workers 1` built its override map
+(the reviewer measured ~30 MB of peak growth at `--count 250000`)
+before kind-ocp's own `ValidateCreate` refused it at create. The fix:
+the workers branch validates through `cfg.ValidateCreate()` before
+allocating — every other check `ValidateCreate` makes is already
+guaranteed at that point by `Resolve`'s defaults, so the refusal is
+the count's and no other behavior moves — and the name generation is
+`cfg.ClusterNames()[1:]`, the config's own generator, not a second
+one. Pinned by
+`TestResolveConfigRefusesAnOutOfRangeCountWithSensorWorkers` (0, 65,
+and 250000 with workers on); the workers-off path keeps its pinned
+behavior (an explicit zero still resolves, for the recipe's own ≥2
+guard to refuse).
+
+The simplicity gate — the proof's `central.go` replicated the
+example's port-forward, CA loading, TLS policy, admin authentication,
+and JSON request path: a second credential-bearing implementation.
+The fix: `internal/centralapi`, the concrete Central connection both
+consumers share — the chart-mandated names (the release namespace,
+the pod label and port, the TLS secret and CA key, the serving
+certificate's DNS name; the namespace is pinned by the certificate's
+own SAN, which is why it is one constant and not one per consumer),
+the `PortForward` (the example's fuller cause-carrying
+implementation), the `API` (`New`, `Do`, and `Ping` — the one
+unauthenticated call the surface offers), `APIError` with
+`IsUnauthorized`/`IsConflict`, `CAPEM`, and `PodName`. Each consumer
+loads its own kubeconfig (the example the consumer way through
+`clientcmd`, the proof through kind-ocp's loader with its privacy
+check) and hands the loaded pieces in, so the loading policy stays
+with the caller. The example keeps its recipe calls as a `centralAPI`
+wrapper over `*centralapi.API` (zero call-site churn; `main.go` now
+builds the central clientset once and reuses it for the endpoint, the
+CA, and the forward); the proof's three API calls (`clusterID`,
+`clusterProfiles`, `createScanConfig`) are plain functions over the
+shared API, and the proof's unused status plumbing is gone
+(`clusterSummary` carries the identity fields only — the example
+already waited for the cluster's health). The connection-level tests
+moved with the code (TLS peer verification, refused redirect, non-200
+surfacing, the port-forward startup semantics, `CAPEM`, `PodName`);
+the example's test scaffolding stays for its recipe tests, which now
+also drive `generateCRS` against an untrusted peer end to end. The
+example's doc comment and README name both internal imports. Nothing
+shipped imports the new package — the proof's import-boundary test is
+unchanged and passing, and the boundary's rule (the proof is imported
+only by the tagged test and check-pins) is untouched by the proof
+importing a helper.
+
+The P2 — the tagged test registered its cleanup only after the
+example succeeded, so a Helm or readiness failure inside the example
+left both full-profile clusters running while `t.TempDir` reaped the
+workspace and the kubeconfigs. The fix: the façade client and its
+cleanup delete are registered before the example runs (the suite's
+own pattern — every other test registers cleanup before create), and
+a helm preflight (`exec.LookPath`) fails the test before any cluster
+exists. The first live-gate attempt exercised the new ordering on a
+real failure: Docker Desktop's DNS resolver failed the operator image
+pre-pull (`cdn01.quay.io … server misbehaving`), the example exited
+1, and the registered cleanup deleted both clusters — nothing
+stranded, the failure message naming the cleanup. The reviewer's
+CI-budget note is recorded rather than applied: the Makefile's 180 m
+suite budget exceeds the integration job's 90 m ceiling, and the
+one-line `ci.yaml` raise (the job must outlive the suite's own
+timeout, which is what produces the failure output) is blocked from
+this session by the protected-path policy on `.github`; the test's
+doc comment states the requirement, and a normal session must make
+that edit before the full suite is validated in CI.
+
+The gates on the fixed tree (2026-12-09): build exit 0; the full
+hermetic suite fresh (`-count=1`, 43 packages — the new
+`internal/centralapi` among them — zero failures); `go vet` clean
+plain and integration-tagged; golangci-lint 0 issues; gofmt clean;
+`git diff --check` clean; `make check-pins` exit 0 — the family entry
+current against the live registry, the charts entry carrying only the
+known 500.0.1 advisory. The live gate on fresh clusters, Docker idle
+before and after: `TestStackRoxSensorRoleDiscovery` PASS in 707.45 s
+— both full-profile clusters created (Sensor with workers=1), both
+repinned charts fetched and verified at 500.0.0, Central deployed, the
+Sensor cluster HEALTHY, the sensor pod at the pinned digest with the
+gate on, the Compliance Operator proven fit (v1.11.0-dev), the
+integration active, the scan configuration created, the ScanSetting
+reporting the standing roles `{master, worker}`, and the lifecycle —
+add converging to `{master, stackrox-3b-7bea54b3, worker}` in 5 s,
+the role-key change to `{master, stackrox-3b-7bea54b3r, worker}` with
+the substrate gate now holding the step until the MCO recomputed the
+count for the renamed selector's generation (the ScanSetting was
+already converged when the gate opened — the wait moved to before
+the judgment, which is the fix's whole point), the remove back to
+`{master, worker}` in 5 s. The cleanup deleted both clusters. The
+verify round's routing note stands outside this increment's scope:
+the Compliance Operator proof's own `:master` feed images re-published
+under the same tags (check-pins reports the two drifted digests), a
+maintenance action for the CO increment's procedure
+(`make pin-compliance-catalog`) with review, not a 3b change — the
+proof still deploys and verifies the pinned digest bytes, which this
+run demonstrated live.
