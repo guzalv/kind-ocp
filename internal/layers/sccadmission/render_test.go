@@ -115,6 +115,45 @@ func TestDecodeSettings(t *testing.T) {
 		}
 	})
 
+	t.Run("non-adjacent repeats in the override collapse to first occurrences", func(t *testing.T) {
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [team-b, team-a, team-b]\n")
+		env.LayerNames = compositionWithoutServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"team-b", "team-a"}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want the repeats collapsed in order to %v", s.WatchedNamespaces, want)
+		}
+	})
+
+	t.Run("repeats collapse before the composition appends", func(t *testing.T) {
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [team-b, team-a, team-b]\n")
+		env.LayerNames = compositionWithServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"team-b", "team-a", serviceca.OperandNamespace}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want the repeats collapsed then %s appended", s.WatchedNamespaces, serviceca.OperandNamespace)
+		}
+	})
+
+	t.Run("a repeated operand name in the override appears once", func(t *testing.T) {
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [team-a, "+serviceca.OperandNamespace+", team-b, "+serviceca.OperandNamespace+"]\n")
+		env.LayerNames = compositionWithServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"team-a", serviceca.OperandNamespace, "team-b"}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want each name once in first-occurrence order %v (no second %s appended)", s.WatchedNamespaces, want, serviceca.OperandNamespace)
+		}
+	})
+
 	t.Run("every setting is overridable and the rest keep their defaults", func(t *testing.T) {
 		s, err := decodeSettings(envWithSettings(t,
 			"scc-admission:\n  watchedNamespaces: [stackrox, scc-probe]\n  runAsUser: 10007\n"))

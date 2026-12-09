@@ -310,20 +310,33 @@ func requireFreshCluster(ctx context.Context, cs kubernetes.Interface) error {
 
 // serviceCASigningBundle reads the signing CA bundle the service-ca
 // layer's operand publishes, deciding the serving-cert path. A nil
-// return (the ConfigMap absent) means no service ca: the proof mints
-// the secret locally. A bundle means the platform path: the proof
-// waits for the signer to mint the operator's secret and validates
-// the chain against this bundle. Anything else — a failed read, or a
+// return means no service ca: the proof mints the secret locally. A
+// bundle means the platform path: the proof waits for the signer to
+// mint the operator's secret and validates the chain against this
+// bundle. The ConfigMap's absence alone does not decide the path:
+// the layer's operand Deployment is a separate object, and a cluster
+// that carries the Deployment without the bundle is a broken or
+// half-removed service-ca — reported, never minted around, because a
+// local mint there would complete the proof without the annotation
+// path it exists to exercise. Anything else — a failed read, or a
 // ConfigMap without its data — fails the proof rather than guessing,
 // because a wrong guess either masks the annotation contract or
 // starts an operator that cannot stay up.
 func serviceCASigningBundle(ctx context.Context, cs kubernetes.Interface) ([]byte, error) {
 	cm, err := cs.CoreV1().ConfigMaps(serviceca.OperandNamespace).Get(ctx, serviceca.SigningCABundleConfigMap, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
+	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("reading the service-ca signing bundle (%s/%s): %w — cannot decide how the operator's serving-cert secret is minted", serviceca.OperandNamespace, serviceca.SigningCABundleConfigMap, err)
+	}
+	if apierrors.IsNotFound(err) {
+		_, derr := cs.AppsV1().Deployments(serviceca.OperandNamespace).Get(ctx, serviceca.OperandDeployment, metav1.GetOptions{})
+		if derr != nil && !apierrors.IsNotFound(derr) {
+			return nil, fmt.Errorf("reading the service-ca operand Deployment (%s/%s): %w — cannot decide how the operator's serving-cert secret is minted", serviceca.OperandNamespace, serviceca.OperandDeployment, derr)
+		}
+		if derr == nil {
+			return nil, fmt.Errorf("the service-ca operand Deployment %s/%s exists but the signing bundle %s/%s does not: the service-ca layer is broken or half-removed — re-run create so the layer converges, then prove a fresh cluster; the proof will not mint the operator's serving-cert secret itself on a cluster that carries the service-ca layer",
+				serviceca.OperandNamespace, serviceca.OperandDeployment, serviceca.OperandNamespace, serviceca.SigningCABundleConfigMap)
+		}
+		return nil, nil
 	}
 	caPEM := []byte(cm.Data[serviceca.SigningCABundleKey])
 	if len(caPEM) == 0 {
@@ -434,20 +447,21 @@ func generateServingCert(now time.Time) (certPEM, keyPEM []byte, err error) {
 }
 
 // validatePlatformServingCert checks the signer-minted keypair against
-// the signing bundle the service ca published: the certificate
-// parses, is inside its validity window, usable for server auth, and
-// chains to that CA through a verified x509 path ending at a CA in
-// the bundle that is distinct from the leaf — not mere byte
-// existence, and not the leaf anchoring itself (Go accepts a
-// one-certificate path when the leaf itself sits in the trust pool) —
-// and the key pairs with it.
+// the signing bundle the service ca published: tls.X509KeyPair parses
+// the leaf and pairs it with tls.key, and the leaf must chain through
+// a verified x509 path to a CA in the bundle that is distinct from
+// the leaf — not mere byte existence, and not the leaf anchoring
+// itself (Go accepts a one-certificate path when the leaf itself sits
+// in the trust pool). The verification's own validity-window and
+// server-auth checks apply; the bundle parses through the serviceca
+// package's parser, the same one the layer's contract probe uses.
 func validatePlatformServingCert(crtPEM, keyPEM, caBundlePEM []byte) error {
-	chain, err := parseCertChain(crtPEM, "tls.crt")
+	pair, err := tls.X509KeyPair(crtPEM, keyPEM)
 	if err != nil {
-		return err
+		return fmt.Errorf("the minted keypair does not parse, or tls.key does not pair with the certificate: %w", err)
 	}
-	leaf := chain[0]
-	bundle, err := parseCertChain(caBundlePEM, "the service-ca signing bundle")
+	leaf := pair.Leaf
+	bundle, err := serviceca.ParseCerts(caBundlePEM, "the service-ca signing bundle")
 	if err != nil {
 		return err
 	}
@@ -456,10 +470,6 @@ func validatePlatformServingCert(crtPEM, keyPEM, caBundlePEM []byte) error {
 			return errors.New("the signing bundle carries the serving certificate itself — the bundle must anchor the certificate, not be it")
 		}
 	}
-	now := time.Now()
-	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
-		return fmt.Errorf("the certificate is outside its validity window (%s to %s)", leaf.NotBefore, leaf.NotAfter)
-	}
 	pool := x509.NewCertPool()
 	for _, ca := range bundle {
 		pool.AddCert(ca)
@@ -467,7 +477,7 @@ func validatePlatformServingCert(crtPEM, keyPEM, caBundlePEM []byte) error {
 	chains, err := leaf.Verify(x509.VerifyOptions{
 		Roots:       pool,
 		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		CurrentTime: now,
+		CurrentTime: time.Now(),
 	})
 	if err != nil {
 		return fmt.Errorf("the certificate does not chain to the service CA: %w", err)
@@ -476,36 +486,7 @@ func validatePlatformServingCert(crtPEM, keyPEM, caBundlePEM []byte) error {
 	if len(chains[0]) < 2 || !root.IsCA || !root.BasicConstraintsValid {
 		return errors.New("no verified path from the certificate to a service CA distinct from it")
 	}
-	if _, err := tls.X509KeyPair(crtPEM, keyPEM); err != nil {
-		return fmt.Errorf("tls.key does not pair with the certificate: %w", err)
-	}
 	return nil
-}
-
-// parseCertChain decodes every certificate in one PEM body, in order.
-// The signer writes the leaf followed by its issuing CA, and the
-// published bundle is a CA of its own, so both inputs are chains.
-func parseCertChain(body []byte, what string) ([]*x509.Certificate, error) {
-	var certs []*x509.Certificate
-	for len(body) > 0 {
-		var block *pem.Block
-		block, body = pem.Decode(body)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parsing %s: %w", what, err)
-		}
-		certs = append(certs, cert)
-	}
-	if len(certs) == 0 {
-		return nil, fmt.Errorf("%s carries no PEM certificate", what)
-	}
-	return certs, nil
 }
 
 // randomSerial returns a fresh certificate serial number: x509 rejects

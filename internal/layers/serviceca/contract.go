@@ -51,12 +51,12 @@ func expectedSANs(service, namespace string) []string {
 // and not the leaf anchoring itself), and the private key pairs with
 // the leaf's public key.
 func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace string) error {
-	chain, err := parseCerts(crtPEM, "tls.crt")
+	chain, err := ParseCerts(crtPEM, "tls.crt")
 	if err != nil {
 		return err
 	}
 	leaf := chain[0]
-	published, err := parseCerts(caBundlePEM, "the published CA bundle")
+	published, err := ParseCerts(caBundlePEM, "the published CA bundle")
 	if err != nil {
 		return err
 	}
@@ -95,18 +95,18 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace 
 // anchors the serving certificate through a verified x509 path to a
 // CA distinct from the leaf — the two halves of the contract meeting.
 func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte, service, namespace string) error {
-	injected, err := parseCerts(injectedPEM, "the injected service-ca.crt bundle")
+	injected, err := ParseCerts(injectedPEM, "the injected service-ca.crt bundle")
 	if err != nil {
 		return err
 	}
-	published, err := parseCerts(publishedPEM, "the published CA bundle")
+	published, err := ParseCerts(publishedPEM, "the published CA bundle")
 	if err != nil {
 		return err
 	}
 	if !sameCertSet(injected, published) {
 		return errors.New("the injected bundle is not the published CA bundle (the certificate sets differ)")
 	}
-	chain, err := parseCerts(crtPEM, "tls.crt")
+	chain, err := ParseCerts(crtPEM, "tls.crt")
 	if err != nil {
 		return err
 	}
@@ -151,8 +151,10 @@ func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now t
 	return nil
 }
 
-// parseCerts parses every PEM certificate in body.
-func parseCerts(body []byte, what string) ([]*x509.Certificate, error) {
+// ParseCerts parses every PEM certificate in body, in order. What
+// names the body in errors; a body carrying PEM blocks that are not
+// certificates, or certificates that do not parse, is refused.
+func ParseCerts(body []byte, what string) ([]*x509.Certificate, error) {
 	var certs []*x509.Certificate
 	rest := body
 	for {

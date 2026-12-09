@@ -190,7 +190,7 @@ func checkPublishedCA(ctx context.Context, client *kube.Client) ([]byte, string)
 	if len(caPEM) == 0 {
 		return nil, fmt.Sprintf("the published CA bundle %s/%s carries no %q data", OperandNamespace, SigningCABundleConfigMap, SigningCABundleKey)
 	}
-	certs, err := parseCerts(caPEM, "the published CA bundle")
+	certs, err := ParseCerts(caPEM, "the published CA bundle")
 	if err != nil {
 		return nil, err.Error()
 	}

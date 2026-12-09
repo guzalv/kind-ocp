@@ -307,10 +307,10 @@ func TestVerifyInjectedBundleRefusesForeignBundle(t *testing.T) {
 
 func TestParseCertsRefusesNonCertificatePEM(t *testing.T) {
 	key := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: []byte{1}})
-	if _, err := parseCerts(key, "the test key"); err == nil {
+	if _, err := ParseCerts(key, "the test key"); err == nil {
 		t.Error("a PEM block that is not a certificate was accepted as a certificate bundle")
 	}
-	if _, err := parseCerts([]byte("not pem at all"), "the test body"); err == nil {
+	if _, err := ParseCerts([]byte("not pem at all"), "the test body"); err == nil {
 		t.Error("non-PEM bytes were accepted as a certificate bundle")
 	}
 }

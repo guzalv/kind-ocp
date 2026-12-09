@@ -26,7 +26,9 @@
 // service-ca layer's operand namespace is appended automatically when
 // the applied composition includes the service-ca layer, so an
 // override replaces only the user part of the list and can no longer
-// drop the operand out from under the layer that needs it), runAsUser
+// drop the operand out from under the layer that needs it; the
+// effective list is deduplicated in order, first occurrences kept),
+// runAsUser
 // (default 1001), and builderImage — which
 // must be one valid image reference carrying a sha256 digest, because
 // the value is interpolated into the Dockerfile of a cluster-admin
@@ -77,6 +79,21 @@ func defaultSettings() settings {
 	}
 }
 
+// dedupInOrder drops repeats from names, keeping each name's first
+// occurrence.
+func dedupInOrder(names []string) []string {
+	seen := make(map[string]struct{}, len(names))
+	kept := make([]string, 0, len(names))
+	for _, name := range names {
+		if _, repeat := seen[name]; repeat {
+			continue
+		}
+		seen[name] = struct{}{}
+		kept = append(kept, name)
+	}
+	return kept
+}
+
 func decodeSettings(env layers.Env) (settings, error) {
 	s := defaultSettings()
 	if err := env.DecodeSettings(Name, &s); err != nil {
@@ -90,6 +107,10 @@ func decodeSettings(env layers.Env) (settings, error) {
 			return settings{}, fmt.Errorf("watchedNamespaces: %q is not a valid namespace name: %s", ns, strings.Join(errs, "; "))
 		}
 	}
+	// The effective list is deduplicated in order, each name's first
+	// occurrence kept: a repeated name would render two selector
+	// entries and run both probe loops twice for one namespace.
+	s.WatchedNamespaces = dedupInOrder(s.WatchedNamespaces)
 	// The service-ca layer's operand namespace is the one platform
 	// namespace whose pods need a UID injected at admission to run at
 	// all (its Deployment sets runAsNonRoot with no UID and its image

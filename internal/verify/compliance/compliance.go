@@ -237,8 +237,9 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	// operator: the operator's addMetrics exits when the secret is
 	// absent. On the platform path the signer mints it only after the
 	// operator has started, so there the proof waits for it below,
-	// after the install; on the local path it must exist first. The
-	// namespaces come first so the create has somewhere to land.
+	// between the CSV resolution and its Succeeded; on the local path
+	// it must exist first. The namespaces come first so the create
+	// has somewhere to land.
 	if err := client.Apply(ctx, fieldManager, namespaceObjects()); err != nil {
 		return fmt.Errorf("applying the proof's namespaces: %w", err)
 	}
@@ -268,24 +269,30 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 		return fmt.Errorf("applying the Compliance Operator install objects: %w", err)
 	}
 
-	// The platform path's own wait: the signer mints the secret only
-	// once the operator's addMetrics has created the annotated
-	// metrics Service, which requires OLM to resolve and install the
-	// Subscription's CSV first, so this one wait covers the operator's
-	// first start and its one restart. No fallback to a local mint on
-	// timeout — the fallback is what masked the annotation path.
-	if serviceCAPEM != nil {
-		if err := waitForPlatformServingCert(ctx, client.Clientset, serviceCAPEM, b.servingCert); err != nil {
-			return err
-		}
-	}
-
 	// Two waits under two fresh deadlines: the PoC reused one
 	// deadline across both, and the second wait could inherit the
 	// first's spent budget (BRIEF §7.4).
 	csv, err := waitForResolvedCSV(ctx, client.Dynamic, log, b.csvResolve)
 	if err != nil {
 		return err
+	}
+	// The platform path's own wait, between the CSV resolution and
+	// the CSV's Succeeded: the signer mints the secret only once the
+	// operator's addMetrics has created the annotated metrics
+	// Service, which requires OLM to have resolved and installed the
+	// Subscription's CSV, so this one wait covers the operator's
+	// first start and its one restart. After the resolution, so a
+	// Subscription that never resolves keeps the resolution wait's
+	// own diagnostic instead of a serving-cert timeout; before
+	// Succeeded, because the CSV cannot reach Succeeded while the
+	// operator restart-loops without the secret — a signer that
+	// never answers must fail here, in this wait's words, not at the
+	// CSV wait's. No fallback to a local mint on timeout — the
+	// fallback is what masked the annotation path.
+	if serviceCAPEM != nil {
+		if err := waitForPlatformServingCert(ctx, client.Clientset, serviceCAPEM, b.servingCert); err != nil {
+			return err
+		}
 	}
 	if err := waitForCSVSucceeded(ctx, client.Dynamic, csv, b.csvSucceeded); err != nil {
 		return err

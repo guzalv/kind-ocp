@@ -2342,11 +2342,14 @@ Decisions beyond the sources:
   Delivered. (1) `layers.Env` carries the applied composition
   (`LayerNames`, populated from the create plan and the state record
   on the verify path); `decodeSettings` resolves the one effective
-  list — the user's list validated as before, then
-  `serviceca.OperandNamespace` appended iff the composition contains
-  `serviceca.Name` and the name is not already present (the
-  empty-override refusal and DNS1123 validation run before the
-  append, so the append never rescues an invalid override). The
+  list — the user's list validated as before and deduplicated in
+  order (each name's first occurrence kept; a repeat would render
+  two selector entries and run both probe loops twice for one
+  namespace), then `serviceca.OperandNamespace` appended iff the
+  composition contains `serviceca.Name` and the name is not already
+  present (the empty-override refusal and DNS1123 validation run
+  before the append, so the append never rescues an invalid
+  override). The
   settings-level default is `[scc-probe]`; the full profile's
   effective list stays `[scc-probe, openshift-service-ca]`
   byte-identical, so full-profile behavior is unchanged (the
@@ -2361,20 +2364,34 @@ Decisions beyond the sources:
   platform path (no local mint, a bounded wait — its own
   `servingCert` budget, 15 min for the operator's cold first start
   plus the one restart addMetrics incurs — then a chain validation
-  of the minted `tls.crt` against that bundle: verified x509 path to
-  a CA distinct from the leaf, validity window, server-auth EKU, key
-  pairing; no fallback to a local mint on timeout or wrong chain);
-  absent → the local mint unchanged, secret-before-Subscription
-  preserved; a failed read or a bundle without its data fails the
+  of the minted keypair against that bundle through one validator:
+  `tls.X509KeyPair` parses the leaf and pairs it with `tls.key`, the
+  serviceca package's own `ParseCerts` (exported for the purpose)
+  parses the bundle, and `x509.Verify` with server-auth EKU at the
+  current time must return a path to a CA in the bundle distinct
+  from the leaf; no fallback to a local mint on timeout or wrong
+  chain); absent → corroborated against the service-ca operand
+  Deployment before the local mint is chosen: the operand and its
+  bundle are separate objects, so a bundle absent while the
+  Deployment exists is a broken or half-removed service-ca and
+  fails the proof (a local mint there would complete the proof
+  without the annotation path it exists to exercise), while absent
+  with neither object → the local mint unchanged,
+  secret-before-Subscription preserved; a failed read or a bundle
+  without its data fails the
   proof rather than guessing. Detection is live, not an Options
   flag: both consumers change behavior with no new setting, and the
   bundle is needed for the validation anyway. Design record: the
-  platform-path wait sits after the install-objects apply and before
-  the CSV waits — the signer mints only after the operator's
-  addMetrics creates the annotated metrics Service, which requires
-  OLM to have resolved and installed the CSV, so a failure there
-  names the whole causal chain (operator never started vs signer
-  never answered) in the wait's own message. One adjacent stale
+  platform-path wait sits between the CSV resolution and the CSV's
+  Succeeded — after the resolution so a Subscription that never
+  resolves keeps the resolution wait's own diagnostic instead of a
+  serving-cert timeout, and before Succeeded because the CSV cannot
+  reach Succeeded while the operator restart-loops without the
+  secret, so a signer that never answers fails in the secret wait's
+  own message, naming the whole causal chain (operator never
+  started vs signer never answered); the fake-apiserver test pins
+  the placement by call-trace order and fails on either misplacement
+  (verified by mutating both directions). One adjacent stale
   claim corrected in the same package doc: the proof's consumers are
   the tagged integration test and the StackRox proof ("one consumer"
   predated the StackRox consumer). Compat note: a pre-existing
@@ -2388,10 +2405,19 @@ Decisions beyond the sources:
   clean; unit regressions pin the five decode shapes (default
   ±service-ca, override + append, override already carrying the name
   under/without service-ca, empty-override refusal under service-ca)
-  and the platform path (no secret POST/PATCH in the call trace, the
-  wait resolving on the signer's mint, the one-shot guard refusing a
-  second run on the platform-minted secret, wrong-CA and
-  signer-never-mints failures, the validator's refusal set);
+  plus the dedup shapes (non-adjacent repeats in the override with
+  and without service-ca, an explicitly repeated operand name
+  collapsing to one entry) and the platform path (no secret write in
+  the call trace — the no-write assertion checks the secrets
+  collection URL for POST and the named secret for PATCH, the shapes
+  the wire actually records; the wait resolving on the signer's mint
+  and sitting between the CSV resolution and the CSV Succeeded wait,
+  pinned by call-trace order; the one-shot guard refusing a
+  second run on the platform-minted secret; wrong-CA and
+  signer-never-mints failures; the validator's refusal set; the
+  half-applied bundle — ConfigMap without its data — and the missing
+  bundle under a present operand Deployment both refused with no
+  local mint);
   integration, Docker 28.1.1 on darwin/arm64, 2026-12-09:
   TestCreateWithSCCAdmissionLayer PASS (53.98 s — the SCC-only
   exact-selector regression with the pinned default updated to
@@ -2406,6 +2432,21 @@ Decisions beyond the sources:
   PASS (478.26 s — the StackRox example's override keeps both names
   and stays valid via dedup; its compliance leg ran the platform
   path), TestCreateDefaultCountFullProfileAndVerify PASS (238.40 s).
+  Review fixes (same item, review round 1): the effective list now
+  deduplicates the user's input (the first delivery only avoided a
+  second appended operand name), the bundle-absent path decision is
+  corroborated against the operand Deployment, the validator is one
+  function on the standard `tls.X509KeyPair`/`x509.Verify` APIs with
+  the serviceca parser (the second PEM parser is gone), the wait
+  moved between the CSV resolution and Succeeded, the no-write and
+  placement assertions match the wire, and the QA probe for the
+  half-applied bundle was adopted into the suite; the two affected
+  integration tests re-run green after the fixes, 2026-12-09:
+  TestCreateWithSCCAdmissionLayer PASS (51.06 s),
+  TestComplianceOperatorFitness PASS (271.99 s — the platform path
+  with the wait between resolution and Succeeded, the operator up
+  and the secret minted 17 s after the install apply, scan 54
+  PASS/13 FAIL).
 
 - [ ] **openshift/api pin bump to the 5.x-era stable payload.** The
   CRD pin tracks the stable-4.22 era while both real-operator

@@ -105,7 +105,9 @@ Wherever the `service-ca` layer also applies, `openshift-service-ca`
 is part of the effective `watchedNamespaces` automatically: that
 layer's operand pods need a UID injected at admission, and an
 override that omits the name does not remove it (the override
-replaces only the user part of the list).
+replaces only the user part of the list). The effective list is
+deduplicated in order — a name repeated in the override appears
+once.
 
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles
