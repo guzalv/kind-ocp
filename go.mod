@@ -3,7 +3,7 @@ module github.com/guzalv/kind-ocp
 go 1.27.4
 
 require (
-	github.com/openshift/api v0.0.0-20261017154047-f94a02c852f1
+	github.com/openshift/api v0.0.0-20261109214721-7a9ff1ebb38f
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/mod v0.43.0
 	gopkg.in/yaml.v3 v3.0.1

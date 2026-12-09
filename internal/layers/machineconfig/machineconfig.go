@@ -187,9 +187,11 @@ const (
 // openshift-api-crds layer installs them (its CRDSources table); the
 // hermetic test pins every name here against that table so the two
 // cannot drift apart silently. Deliberately absent: osimagestreams —
-// the pinned openshift/api predates its v1 promotion, its informers
-// are feature-gated behind OSStreams (kept disabled, recorded in the
-// FeatureGate entry), and nothing else queries the kind.
+// the pinned operator's informers for it are feature-gated behind
+// OSStreams (kept disabled, recorded in the FeatureGate entry), and
+// nothing else queries the kind; the pinned openshift/api serves its
+// v1, but a CRD a gated-off informer never reads is install cost,
+// not a prerequisite.
 var requiredCRDs = []string{
 	"machineconfigpools.machineconfiguration.openshift.io",
 	"machineconfigs.machineconfiguration.openshift.io",

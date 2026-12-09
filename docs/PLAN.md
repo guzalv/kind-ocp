@@ -1221,12 +1221,12 @@ against the real files.
 
 Per-source choices, as built (one report entry each):
 
-- **openshift/api** — the Cincinnati update graph's stable-4.X
-  channel (trackedStableChannel, currently stable-4.22) names the
+- **openshift/api** — the Cincinnati update graph's stable-<minor>
+  channel (trackedStableChannel, currently stable-5.0) names the
   newest stable payload; the payload's image-references resolve its
   openshift/api component commit for exact provenance — never
-  `release-4.X` branch heads, which are not stable releases, and
-  never candidate or fast channels. On a commit difference the 19
+  `release-X.Y` branch heads, which are not stable releases, and
+  never candidate or fast channels. On a commit difference the 33
   consumed CRD manifests' content is compared, and only a manifest
   whose bytes differ is drift — bare commit movement is noise.
 - **kind node image and library** — the compatible
@@ -2339,7 +2339,7 @@ Decisions beyond the sources:
   pre-service-ca arrangement. Non-goals: no new user settings, no
   changes to the scc-admission default list.
 
-- [ ] **openshift/api pin bump to the 5.x-era stable payload.** The
+- [x] **openshift/api pin bump to the 5.x-era stable payload.** The
   CRD pin tracks the stable-4.22 era while both real-operator
   layers (service-ca, machine-config) pin release-5.2 — a fidelity
   gap, fidelity-only in effect (no consumer is blocked). Bump the
@@ -2356,6 +2356,246 @@ Decisions beyond the sources:
   Non-goals: no layer or profile changes ride along; any schema
   change that alters a layer's behavior gets its own analysis in
   the record, not a silent acceptance.
+
+  Delivered. The pin now tracks the payload the current stable 5.x
+  channel serves, resolved live 2026-12-09: stable-5.0 is the only
+  5.x stable channel serving payloads (stable-5.1 through -5.3
+  carry none), its newest is 5.0.4
+  (ocp-release@sha256:561d781f…), and the payload's
+  image-references name openshift/api commit
+  7a9ff1ebb38fe6f6ff2d244b81b4c428a7949dc0 — go.mod requires
+  v0.0.0-20261109214721-7a9ff1ebb38f (up from the 4.22.24-era
+  f94a02c852f1), `make generate` re-derived pin_gen.go (33
+  digests, largest manifest 207340 bytes, up from 203680), and
+  go.sum's only movement rides along: the two stale openshift/api
+  versions (54a3998d — the service-ca-era pin — and f94a02c) plus
+  a protobuf pre-release pair drop, the new pin's hashes add; the
+  module's own k8s.io requirements (v0.36.2) sit below the repo's
+  v0.37.2, so nothing else cascaded. The commit renamed 9 of the
+  33 manifest paths — six manifests moved onto their -Default
+  variant file (ingresses and networks in config, kubeletconfigs
+  in machineconfiguration, ingresscontrollers, kubeapiservers, and
+  openshiftapiservers in operator) and three off it
+  (containerruntimeconfigs and machineconfigpools in
+  machineconfiguration, machineconfigurations in operator) —
+  CRDSources moved in the same edit, still 33 entries, and its
+  variant-exception comment still holds at the new commit
+  (internalreleaseimages and machineconfignodes ship only
+  Hypershift and SelfManagedHA variants, verified in the module).
+  trackedStableChannel is stable-5.0; cincinnati.go's
+  present-tense comments no longer say stable-4.X (the inventory
+  entry's "observed for 4.22.22's" stays — a dated observation,
+  not a present-tense claim). The item's "20 consumed manifests"
+  was stale: 33 since the MCO round.
+
+  The diff review, vendored-content discipline: 17 of the 33
+  consumed manifests changed bytes; the other 16 are
+  byte-identical. Description-only: apiservers (the TLS-profile
+  docs reworked for supported-groups lists and Mozilla guidelines
+  5.7 → 5.8), scc (two typo fixes), and the same TLS-docs rework
+  inside kubeletconfigs and ingresscontrollers. Additive schema no
+  repo-written object touches: kubeapiservers (a status nodeUID per
+  deployment entry), machineconfignodes (status
+  irreconcilableChanges diff entries), machineconfigpools (spec
+  and status osImageStream references — the operator renders the
+  real pools, and the repo's two probe pools (the machine-config
+  layer's lifecycle probe, the StackRox verify probe) set selectors
+  only, leaving osImageStream unset; behavior-relevant, analysis
+  below), machineconfigurations (spec
+  irreconcilableValidationOverrides — the knob object is the
+  operator's; behavior-relevant, analysis below),
+  containerruntimeconfigs (three additional*Stores spec fields
+  with CEL path rules — no layer writes the kind;
+  behavior-relevant, analysis below), ingresses (maxItems 250 on
+  componentRoutes — no layer writes the kind), and
+  ingresscontrollers' status effectiveHAProxyVersion. Constraint
+  changes that bind nothing this repo applies: authentications —
+  everything under spec.oidcProviders (the kind carries no
+  oidcConfig): the username and groups claim-mapping entries gain
+  optional expression fields (uid's predates the bump, exclusivity
+  rule included) and their claim-required CEL rules become
+  claim/expression exclusivity (with a prefixPolicy rule and
+  minLength 1 on the username mapping's new expression — claim's
+  own minLength 1 predates the bump), claimValidationRules gains
+  a CEL type with its own exclusivity rule, and userValidationRules,
+  discoveryURL, and a discoveryURL-differs-from-issuerURL rule are
+  added — no layer writes an Authentication object, and the OAuth
+  singleton is a different kind, so it establishes nothing here;
+  images gains CEL format and length validation on registrySources'
+  allowed, blocked, and insecure registry entries (the Image singleton
+  writes blockedRegistries and insecureRegistries as empty lists
+  and leaves allowedRegistries unset — objects.yaml);
+  infrastructures and controllerconfigs (the same platform schema
+  inlined in both) replace the vsphere "vcenters at most 1
+  post-install" rule with add/remove-exclusivity and
+  required-once-set CEL rules, add a rule that every failureDomain
+  has a matching vcenters entry, and gain additive status.aws
+  cloudLoadBalancerConfig and ipFamily — the Infrastructure
+  singleton's platformSpec.type, platformStatus.type, and cpuPartitioning "None" values verified
+  still legal in the new schema, and the ControllerConfig is
+  rendered by the operator, never the layer; ingresscontrollers
+  re-expresses tuningOptions.maxConnections bounds as one CEL rule
+  with the same semantics (0, -1, or 2000–2000000) and widens the
+  haproxyVersion enum with "3.2" (the singleton sets replicas,
+  domain, and tlsSecurityProfile only). Annotation-only:
+  networks.config and openshiftapiservers (the Default-variant
+  file's feature-set stamp, the rename's other half). Relocated
+  content: routes' two spec.tls CEL rules swapped order — the same
+  rules, and CEL evaluation is order-independent.
+
+  Three of the additive fields do alter behavior — not of anything
+  this repo renders, but of the shipped MCO — so per the item's
+  own rule they get this analysis instead of silent acceptance:
+  they are newly accepted, effective cluster-scoped
+  configuration. At the old pin the API server could not persist
+  any of them: no old CRD schema the layer consumed carries its
+  field — each set lived only in the old module's featuregated
+  overlays (AdditionalStorageConfig, IrreconcilableMachineConfig,
+  OSStreams), which CRDSources never referenced — and structural
+  pruning drops unknown spec fields on write (the old
+  machineconfigurations CRD's preserve-unknown-fields covers only
+  its pre-existing observedConfig and unsupportedConfigOverrides;
+  the old machineconfigpools CRD carries none at all). The new
+  CRDs admit all three. The first two ride gates that were enabled
+  before the bump and stay enabled — AdditionalStorageConfig and
+  IrreconcilableMachineConfig in the payload's FeatureGate entry,
+  a set this diff does not touch. What the pinned release-5.2 MCO
+  then does with them, verified in its source: a written
+  ContainerRuntimeConfig's
+  additionalImageStores/additionalLayerStores render into CRI-O
+  storage options and its additionalArtifactStores into an
+  /etc/crio/crio.conf.d drop-in (container-runtime-config
+  helpers.go, behind additionalStorageConfigEnabled) — node host
+  storage and CRI-O configuration. A written MachineConfiguration
+  knob's storage validation overrides
+  (irreconcilableValidationOverrides.storage) stop the render
+  controller rejecting MachineConfig storage-section changes
+  existing nodes cannot apply (Disks, FileSystems, Raid:
+  common/reconcile.go skips the per-section rejection) — only
+  newly provisioned nodes receive the changed sections, and
+  existing nodes report the observed difference in
+  MachineConfigNode status. The render path consults the knob on
+  each render behind IrreconcilableMachineConfig; the operator
+  itself creates the empty cluster knob object (managementState
+  Managed, overrides unset), and the machineconfiguration-guards
+  admission policy constrains only the object's name.
+
+  The third, a MachineConfigPool's spec.osImageStream, meets an MCO
+  whose handling of it splits by gate, and the split is the
+  analysis. OSStreams is disabled in the FeatureGate entry
+  (unchanged by this diff), and behind that state the stream
+  machinery is inert: the render controller's stream lookup
+  returns nothing (render_controller.go:668–671), the operator
+  takes the OS image URLs from the machine-config-osimageurl
+  ConfigMap instead (operator sync.go, syncRenderConfig), and the
+  pool osImageStream reference admission policies deploy only
+  when the gate is on (operator sync.go:1516–1527) — with it off,
+  nothing resolves or validates the referenced stream name. Two
+  reads of the field carry no gate check at all: each worker-pool
+  update compares spec.osImageStream.name and requeues the custom
+  pools that inherit it (render_controller.go:238–243 —
+  bookkeeping, inert while the field is unset everywhere), and
+  the render itself rejects a pool that carries
+  spec.osImageStream.name while a source MachineConfig supplies a
+  nondefault osImageURL — "cannot override MachineConfig
+  osImageURL and set MachineConfigPool spec.osImageStream.name
+  simultaneously" (render_controller.go:844–861) — the failure
+  marks the pool RenderDegraded ("Failed to render configuration
+  for pool", render_controller.go:582–589) until one of the two
+  is unset. Default installs are unchanged here as well: the
+  MCO's own master and worker pools set selectors only, its pool
+  sync enforces metadata and leaves spec to the writer, the
+  repo's two probe pools set selectors only, and nothing on this
+  substrate takes the conflict's precondition — the os-image
+  ConfigMap's image fields are emptied (render.go), so the base
+  image is empty, and the operator's generated MachineConfigs are
+  skipped by the merge loop that reads a user-supplied
+  osImageURL (common/helpers.go, MergeMachineConfigs); tripping
+  it takes a principal writing both a custom MachineConfig with
+  spec.osImageURL and the pool field. The pool-write boundary is
+  the pre-existing one — the diff changes no RBAC (the
+  machine-config layer's rendered operator role reads pools
+  get/list/watch; the MCO's controller-side grants ship with the
+  operator, untouched by this diff) — so a principal who already
+  holds pool write can now persist spec.osImageStream where the
+  old schema pruned it, and with the gate off the persisted name
+  is neither resolved nor admitted, leaving the render conflict
+  as the effective new behavior. Leave spec.osImageStream unset
+  on this profile (nothing sets it), and before repinning an
+  existing cluster, review pool manifests for the field
+  alongside the delegations below.
+
+  Default installs are unchanged across all three: nothing this
+  repo renders sets any of the fields, no ContainerRuntimeConfig
+  exists unless a principal writes one, and the diff grants no
+  new RBAC — the machine-config layer's rendered RBAC is the
+  MCO's own (get/list/watch on containerruntimeconfigs). The
+  exposure boundary is existing write access to the three
+  cluster-scoped kinds: cluster-admin or a custom delegation can
+  now steer host storage, CRI-O configuration,
+  storage-reconciliation relaxation, and the pool render
+  conflict where the old schema silently discarded the fields.
+  Before repinning an existing cluster (the rollout note below),
+  review any custom write delegations on the three kinds — data
+  the old schema pruned does not reappear on reconcile (pruning
+  happened at write time; the stored objects never carried it),
+  but newly submitted or reapplied configuration now persists
+  where the old schema discarded it.
+
+  One comment corrected, no code: the MCO layer's
+  osimagestreams-exclusion rationale said the pinned openshift/api
+  predates the kind's v1 promotion — the new pin serves
+  machineconfiguration/v1 osimagestreams, so the comment now
+  records the standing reason (the operator's OSStreams-gated
+  informers, kept disabled in the FeatureGate entry; a CRD a
+  gated-off informer never reads is install cost, not a
+  prerequisite).
+
+  Gates (2026-12-09): build exit 0; `go vet` clean plain and
+  integration-tagged; golangci-lint 0 issues; gofmt clean;
+  `git diff --check` clean; `go test -count=1 ./...` — 43 packages,
+  zero failures, TestModulePin and TestCRDSourcesAgainstModule
+  included; `make check-pins` exit 0 with the openshift/api entry
+  current, naming stable-5.0 (the checker re-resolved the live
+  chain: the channel's newest 5.0.4 ships commit 7a9ff1eb, the
+  pin); `make integration` on a real daemon (Docker Desktop
+  28.1.1, aarch64, kind node v1.36.4) — the acceptance verifier's
+  independent re-run is the gate's proof: 20 of 20 tests PASS,
+  exit 0, 2937 s, the daemon idle before and after — the CO proof
+  (TestComplianceOperatorFitness), both machine-config tests,
+  service-ca, platform-objects, the openshift-api-crds tests, the
+  full-profile count tests, and TestStackRoxSensorRoleDiscovery:
+  both full-profile clusters built on the 5.0-era CRDs, the
+  release-5.2 service-ca and machine-config operators reconciled
+  against them, Central deployed, the Sensor HEALTHY, and the
+  compliance node-role discovery lifecycle converged. Dev's own
+  earlier run had 19 of 20 with the same StackRox test's helm wait
+  for Central expired at the 15 m budget while the machine
+  concurrently ran another checkout's identical test (a parallel
+  round's verification; two Central deployments on one daemon),
+  then PASSED in 473 s re-run alone — contention, superseded by
+  the verifier's clean full run. The security-review record fix
+  (the behavior analysis above) is docs-only — PLAN.md is not a
+  compiled input, so the integration evidence carries over — and
+  the fast gates re-ran clean on that tree: build, vet, lint,
+  gofmt, `git diff --check`, the unit suite (43 packages), and
+  `make check-pins`. The three-field extension that completes
+  the analysis (the machineconfigpools spec.osImageStream
+  paragraph, citations verified against the pinned release-5.2
+  MCO source and the old and new consumed CRDs) is docs-only the
+  same way, and the fast gates re-ran clean on the final tree.
+
+  Residual gap, narrower but present: the CRDs are 5.0-era while
+  both real-operator layers pin release-5.2 — the bump moves the
+  schemas toward the operators' release, not away from it (the 5.2
+  operators already ran against 4.22-era CRDs). Rollout: the CRD
+  pin is not part of the reuse contract (records carry node image
+  and profile), so a create re-run reconciles existing clusters
+  onto the new schemas through the layer's server-side apply —
+  expected convergence, the same machinery the second-create and
+  layer-retry integration tests exercise; no pre-existing-cluster
+  transition was run for this record, every integration cluster is
+  fresh.
 
 ## 10. Strimzi operator starter — design record
 

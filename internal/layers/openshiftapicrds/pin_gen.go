@@ -5,49 +5,49 @@ package openshiftapicrds
 // ModuleVersion is the pinned github.com/openshift/api version go.mod requires —
 // the single source of truth for which CRDs the openshiftapicrds layer fetches.
 // Bump it in go.mod, then regenerate this file (go generate ./internal/layers/openshiftapicrds).
-const ModuleVersion = "v0.0.0-20261017154047-f94a02c852f1"
+const ModuleVersion = "v0.0.0-20261109214721-7a9ff1ebb38f"
 
 // ModuleCommit is the full commit SHA ModuleVersion resolves to; every
 // CRD manifest is fetched from exactly this commit.
-const ModuleCommit = "f94a02c852f17a74216c277542c391b2c851d6ce"
+const ModuleCommit = "7a9ff1ebb38fe6f6ff2d244b81b4c428a7949dc0"
 
 // ModuleDigests maps each CRD's metadata.name to the SHA-256 of its
 // manifest bytes in the pinned module. Every cache read and every
 // download is validated against these digests, binding the bytes that
 // reach a cluster to the module go.mod pins.
 var ModuleDigests = map[string]string{
-	"apiservers.config.openshift.io":                            "ab34e114a1b28c6b57ae3ecf5404922c516a13012280e2e07087d38ee4214c19",
-	"authentications.config.openshift.io":                       "11010dec54a6e39ac9ab0a3744c06fe693ff26e327733a6fd68472d81607e228",
+	"apiservers.config.openshift.io":                            "94c2e1355fe7277f5953913fd7c07a7301fe15627b69a378feceb0168eaff073",
+	"authentications.config.openshift.io":                       "44e21edb7062783c9a494daec8a4411907ea266f3272d57465d36a16e5a63d33",
 	"clusteroperators.config.openshift.io":                      "8e1270b3736ba431b1c13047550f343d5ae38042d1ad4a067c72d31eab121a2c",
 	"clusterversions.config.openshift.io":                       "10b91f51a922ff39a529ab2c1b6e049cbe1ca929d9f815c9b4880c7d66a204ab",
 	"consoles.config.openshift.io":                              "7b6fa3da1d93be72d11f2efbd4468cc40e22682095b592036ac267e77b28f65e",
-	"containerruntimeconfigs.machineconfiguration.openshift.io": "a6d9b935e3cc91db2481581d9ad2d3a3dd8cacdc339c74e3f57e9854fb77a9fa",
-	"controllerconfigs.machineconfiguration.openshift.io":       "9e560ddb641b88489e216c90df5605005e8f39127f1a947e8cf35ae654a13eef",
+	"containerruntimeconfigs.machineconfiguration.openshift.io": "97d7ffca336ab1316e4e2d0e6bf8c46485118993800760de0837c996d0c636fd",
+	"controllerconfigs.machineconfiguration.openshift.io":       "b26131217f883c90b6a46dd17c63a1ab3eff1c00938b59c4f2d73055823d6ab7",
 	"dnses.config.openshift.io":                                 "9af7fa174d226a05451b7feaaaf8084f71f83ebb9d5b7aa291cd4646249995a6",
 	"featuregates.config.openshift.io":                          "e6b53b5e85565e24d8e6ceb16aecae8c64377db98e563e71a33a3dbabdd2973f",
-	"images.config.openshift.io":                                "47e8e02970b148f72360b79bd54fbd35561322d5c3f5d9f1666c44e9a40f84b8",
-	"infrastructures.config.openshift.io":                       "94a7dfd9887f26caea9a1883c636b87bdb51321330dddfefddb05eb588a448db",
-	"ingresscontrollers.operator.openshift.io":                  "245a127b4a748df57925e95197c450dc39d919fc678f3eac6da22319d5faedcb",
-	"ingresses.config.openshift.io":                             "40cce8a21f6f97e0c80f8643d1579e667e71bf7bd15efcfb815314efaab31379",
+	"images.config.openshift.io":                                "f03dae1686ce998450714b50c5a069b0e7eff71866c7d110d8d31f908394c886",
+	"infrastructures.config.openshift.io":                       "85e675f7850c3fe0a26221f4ff6f7a53ed29ac98e3d0cd669c21054a8984f53a",
+	"ingresscontrollers.operator.openshift.io":                  "78ab4dc0f4c7b00c215081d66da516ca68d21b9852b2a69dd47fd447dc64ff55",
+	"ingresses.config.openshift.io":                             "8cbd879b542991e36c917e0dac8844656d52cb8fbe55ed5fb4c89df733ba5afd",
 	"internalreleaseimages.machineconfiguration.openshift.io":   "67f5c671e326090e0162f92e5e33d7e6bdfb7f89b053a8093f23919761af334f",
-	"kubeapiservers.operator.openshift.io":                      "31fb2c0383f3fa6c6623a281106dedaf5995d06359dc6b2d28337a4a6dd25f2f",
-	"kubeletconfigs.machineconfiguration.openshift.io":          "deafd9e7eb130fce2bafcfdf36316d1b15b891359dd7f80492a2634bd45f40af",
-	"machineconfignodes.machineconfiguration.openshift.io":      "6341654acd5faec042ae62ea601dd163666c919c65634ced3ca25ab44be2881b",
-	"machineconfigpools.machineconfiguration.openshift.io":      "1f30fa0ab4d3a04cecff98b5355baeee08b3b270bd2f406520d4a2eb0cfed20a",
+	"kubeapiservers.operator.openshift.io":                      "f684bec42e6f29c261552db08bcc030a7692b70836e70f84c8dd589cd9f4e203",
+	"kubeletconfigs.machineconfiguration.openshift.io":          "fa9a968c79856a10b9c8bb474788b435d6ce911ef8cad8aea45e7218bf2e9e1b",
+	"machineconfignodes.machineconfiguration.openshift.io":      "160895755b8f417a59bbd75ae7fe4ab705163092497b7e518f9f6f50a0eecadd",
+	"machineconfigpools.machineconfiguration.openshift.io":      "e4fbf93842605097c7c801f64ab369d9bd342e04ea6a026c1adabd6909f7c096",
 	"machineconfigs.machineconfiguration.openshift.io":          "7068bd39e59218fec99b82c2eb8c60f93e81696e3142e05f05b0b2a7552d34b5",
-	"machineconfigurations.operator.openshift.io":               "f66c86e63a6768922ab56c14af4f90d8309c4b6f6c5b73df0b5baa3477eb4ce1",
+	"machineconfigurations.operator.openshift.io":               "4d37b5ef4156b9ffed2a1acb36d2cfb7f77a80319740b71b4679e124d140feca",
 	"machineosbuilds.machineconfiguration.openshift.io":         "33b2556fc457b033c159df2b23868f2dc2b3f1c1eb8d53ebcce8893ab2a4d73a",
 	"machineosconfigs.machineconfiguration.openshift.io":        "d7deceec3e184f506e09f51a7cf50fe8f2733813a14af59ed6692687dfc29345",
-	"networks.config.openshift.io":                              "88d2f82fd18796db006c2119d8c161c7daf166c896262d1e9e180c07ed2978e9",
+	"networks.config.openshift.io":                              "2e00ef1f51d083719c4798ea2185560d30cae18f2f19b608c3acf4bca268f2bf",
 	"networks.operator.openshift.io":                            "e23f8503315fda6a4ac763a582ce2cc60351e907068f650aaaeb119127bf95e0",
 	"nodes.config.openshift.io":                                 "3827cc47e10aede3e972c2b11a665a96e90f02d31b4751005af92ab47ec7e580",
 	"oauths.config.openshift.io":                                "3a1d6b18025731572477a1e1ef0f357cbe880c7653863e2396e456a34a4ef9d6",
-	"openshiftapiservers.operator.openshift.io":                 "7c3a8f559118d16a6775c9914ea864e602329787b6bc9b1b293aa4560bc688e9",
+	"openshiftapiservers.operator.openshift.io":                 "a7332791cc39bdb5676cc95ee8c1917be30647f22598cee0b4ac3551cd21b7c1",
 	"pinnedimagesets.machineconfiguration.openshift.io":         "374ebe8e956359a829007863b7d6d1e57af8ac3329f4ec6e4a3b3941cfc35f31",
 	"proxies.config.openshift.io":                               "83695e904764ae39616c5e19e35ea00b32d4daf9b5c1f03a39c93fc55ae4ecc9",
-	"routes.route.openshift.io":                                 "d35625a8448d4cdc0768a3860dc9b92af946026a699024faf9e1d4918e42c647",
+	"routes.route.openshift.io":                                 "65e2171923f7596a2a7b7da21891e9ed5906da8108ce15145b61924b9db73d82",
 	"schedulers.config.openshift.io":                            "3817505a908e7ba0dbdd1c9761c0cf41cfa4714b54a0c77db9070de00c4ff489",
-	"securitycontextconstraints.security.openshift.io":          "4194732f477a0a113da682ee3685f9edc6fc9df506ec4802575455db51a133c2",
+	"securitycontextconstraints.security.openshift.io":          "caeeb85886a16888227e7a924a9e8e861a7aa0cbf62cf0252a316f90692a2837",
 	"servicecas.operator.openshift.io":                          "d5c09f53951271fa946392657a3b76055b332ff7d50c3de9c215c6afa70db96e",
 }
 
@@ -55,4 +55,4 @@ var ModuleDigests = map[string]string{
 // in the pinned module. Cache reads stop there: an entry larger than
 // every pinned manifest cannot be one, so it is treated as corrupt
 // and replaced, never read whole into memory.
-const ModuleMaxManifestBytes = 203680
+const ModuleMaxManifestBytes = 207340

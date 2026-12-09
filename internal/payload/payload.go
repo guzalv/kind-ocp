@@ -55,11 +55,12 @@ func FeatureGate() *unstructured.Unstructured {
 //
 // Two of the eleven disabled gates deviate from a real 5.2
 // SelfManaged cluster and are recorded in docs/PLAN.md §15: OSStreams
-// (Default-enabled upstream; disabled here because the pinned
-// openshift/api — the CRD source the machine-config layer consumes —
-// predates the osimagestreams v1 promotion the gate's informer
-// requires, and the OS-stream path serves no consumer of that layer)
-// and UnifiedClusterManagedDNSAndLB (enabled upstream through the
+// (Default-enabled upstream; disabled here because its only readers
+// are the operator's osimagestreams informers, which stay gated off,
+// no consumer of this repo takes the OS-stream path, and the
+// openshift-api-crds layer accordingly installs no osimagestreams
+// CRD for them to list) and
+// UnifiedClusterManagedDNSAndLB (enabled upstream through the
 // SelfManaged cluster profile; its only effect gates SNO CoreDNS
 // rendering, which platform-None and HighlyAvailable never take).
 // The entry is keyed by Version and is the only entry.

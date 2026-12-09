@@ -18,7 +18,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 )
 
-// The openshift/api source: the Cincinnati update graph's stable-4.X
+// The openshift/api source: the Cincinnati update graph's stable-<minor>
 // channel names the newest stable payload, and the payload image
 // records every component's source commit in its
 // release-manifests/image-references. The checker resolves that chain
@@ -27,9 +27,9 @@ import (
 // module and that commit. Bare commit movement is noise: only a
 // manifest whose bytes differ is drift.
 //
-// Channel discipline: only a stable-4.X channel is ever consulted —
+// Channel discipline: only a stable-<minor> channel is ever consulted —
 // candidate and fast channels preview unreleased content, EUS channels
-// reorder the same payloads, and release-4.X branch heads move with
+// reorder the same payloads, and release-X.Y branch heads move with
 // every merge. The URL builder refuses any channel that is not
 // stable-<minor>, so the discipline holds even if the constant is
 // edited carelessly.
@@ -41,7 +41,7 @@ const (
 	// is compared against. When a bump moves the module to a newer
 	// cycle, move this constant with it — the report names the channel
 	// it consulted, so a stale constant is visible in every weekly run.
-	trackedStableChannel = "stable-4.22"
+	trackedStableChannel = "stable-5.0"
 
 	// payloadRefPrefix validates what the graph hands back: the payload
 	// must be the public OCP release image by digest.
@@ -87,7 +87,7 @@ var fullHex = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // digestHex matches a full 64-hex-character digest value.
 var digestHex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// stableChannel matches a stable-4.X channel name and nothing else —
+// stableChannel matches a stable-X.Y channel name and nothing else —
 // the discipline the URL builder enforces.
 var stableChannel = regexp.MustCompile(`^stable-[0-9]+\.[0-9]+$`)
 
@@ -162,7 +162,7 @@ func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 // issue.
 func stableChannelGraphURL(channel string) (string, error) {
 	if !stableChannel.MatchString(channel) {
-		return "", fmt.Errorf("channel %q is not a stable-<minor> Cincinnati channel: the source policy consults stable channels only (never candidate or fast channels, never release-4.X branch heads)", channel)
+		return "", fmt.Errorf("channel %q is not a stable-<minor> Cincinnati channel: the source policy consults stable channels only (never candidate or fast channels, never release-X.Y branch heads)", channel)
 	}
 	return cincinnatiGraphURL + "?channel=" + channel, nil
 }
