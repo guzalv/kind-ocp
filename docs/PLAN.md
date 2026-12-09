@@ -1221,12 +1221,12 @@ against the real files.
 
 Per-source choices, as built (one report entry each):
 
-- **openshift/api** — the Cincinnati update graph's stable-4.X
-  channel (trackedStableChannel, currently stable-4.22) names the
+- **openshift/api** — the Cincinnati update graph's stable-<minor>
+  channel (trackedStableChannel, currently stable-5.0) names the
   newest stable payload; the payload's image-references resolve its
   openshift/api component commit for exact provenance — never
-  `release-4.X` branch heads, which are not stable releases, and
-  never candidate or fast channels. On a commit difference the 19
+  `release-X.Y` branch heads, which are not stable releases, and
+  never candidate or fast channels. On a commit difference the 33
   consumed CRD manifests' content is compared, and only a manifest
   whose bytes differ is drift — bare commit movement is noise.
 - **kind node image and library** — the compatible
@@ -2339,7 +2339,7 @@ Decisions beyond the sources:
   pre-service-ca arrangement. Non-goals: no new user settings, no
   changes to the scc-admission default list.
 
-- [ ] **openshift/api pin bump to the 5.x-era stable payload.** The
+- [x] **openshift/api pin bump to the 5.x-era stable payload.** The
   CRD pin tracks the stable-4.22 era while both real-operator
   layers (service-ca, machine-config) pin release-5.2 — a fidelity
   gap, fidelity-only in effect (no consumer is blocked). Bump the
@@ -2356,6 +2356,122 @@ Decisions beyond the sources:
   Non-goals: no layer or profile changes ride along; any schema
   change that alters a layer's behavior gets its own analysis in
   the record, not a silent acceptance.
+
+  Delivered. The pin now tracks the payload the current stable 5.x
+  channel serves, resolved live 2026-12-09: stable-5.0 is the only
+  5.x stable channel serving payloads (stable-5.1 through -5.3
+  carry none), its newest is 5.0.4
+  (ocp-release@sha256:561d781f…), and the payload's
+  image-references name openshift/api commit
+  7a9ff1ebb38fe6f6ff2d244b81b4c428a7949dc0 — go.mod requires
+  v0.0.0-20261109214721-7a9ff1ebb38f (up from the 4.22.24-era
+  f94a02c852f1), `make generate` re-derived pin_gen.go (33
+  digests, largest manifest 207340 bytes, up from 203680), and
+  go.sum's only movement rides along: the two stale openshift/api
+  versions (54a3998d — the service-ca-era pin — and f94a02c) plus
+  a protobuf pre-release pair drop, the new pin's hashes add; the
+  module's own k8s.io requirements (v0.36.2) sit below the repo's
+  v0.37.2, so nothing else cascaded. The commit renamed 9 of the
+  33 manifest paths — six manifests moved onto their -Default
+  variant file (ingresses and networks in config, kubeletconfigs
+  in machineconfiguration, ingresscontrollers, kubeapiservers, and
+  openshiftapiservers in operator) and three off it
+  (containerruntimeconfigs and machineconfigpools in
+  machineconfiguration, machineconfigurations in operator) —
+  CRDSources moved in the same edit, still 33 entries, and its
+  variant-exception comment still holds at the new commit
+  (internalreleaseimages and machineconfignodes ship only
+  Hypershift and SelfManagedHA variants, verified in the module).
+  trackedStableChannel is stable-5.0; cincinnati.go's
+  present-tense comments no longer say stable-4.X (the inventory
+  entry's "observed for 4.22.22's" stays — a dated observation,
+  not a present-tense claim). The item's "20 consumed manifests"
+  was stale: 33 since the MCO round.
+
+  The diff review, vendored-content discipline: 17 of the 33
+  consumed manifests changed bytes; the other 16 are
+  byte-identical. Description-only: apiservers (the TLS-profile
+  docs reworked for supported-groups lists and Mozilla guidelines
+  5.7 → 5.8), scc (two typo fixes), and the same TLS-docs rework
+  inside kubeletconfigs and ingresscontrollers. Additive schema no
+  repo-written object touches: authentications (CEL
+  claim/expression mappings, validationRules type CEL,
+  userValidationRules, and discoveryURL, all under spec.oidcConfig
+  — the OAuth singleton uses HTPasswd identityProviders, nothing
+  writes oidcConfig), kubeapiservers (a status nodeUID per
+  deployment entry), machineconfignodes (status
+  irreconcilableChanges diff entries), machineconfigpools (spec
+  and status osImageStream references — pools are operator-created),
+  machineconfigurations (spec irreconcilableValidationOverrides —
+  the knob object is the operator's), containerruntimeconfigs
+  (three additional*Stores spec fields with CEL path rules — no
+  layer writes the kind), ingresses (maxItems 250 on
+  componentRoutes — no layer writes the kind), and
+  ingresscontrollers' status effectiveHAProxyVersion. Constraint
+  changes that bind nothing this repo applies: images gains CEL
+  format and length validation on registrySources' allowed,
+  blocked, and insecure registry entries (the Image singleton
+  writes all three lists empty); infrastructures and
+  controllerconfigs (the same platform schema inlined in both)
+  replace the vsphere "vcenters at most 1 post-install" rule with
+  add/remove-exclusivity and required-once-set CEL rules and gain
+  additive status.aws cloudLoadBalancerConfig and ipFamily — the
+  Infrastructure singleton's platformSpec.type,
+  platformStatus.type, and cpuPartitioning "None" values verified
+  still legal in the new schema, and the ControllerConfig is
+  rendered by the operator, never the layer; ingresscontrollers
+  re-expresses tuningOptions.maxConnections bounds as one CEL rule
+  with the same semantics (0, -1, or 2000–2000000) and widens the
+  haproxyVersion enum with "3.2" (the singleton sets replicas,
+  domain, and tlsSecurityProfile only). Annotation-only:
+  networks.config and openshiftapiservers (the Default-variant
+  file's feature-set stamp, the rename's other half). Relocated
+  content: routes' two spec.tls CEL rules swapped order — the same
+  rules, and CEL evaluation is order-independent. No schema change
+  alters a layer's behavior; none needed its own analysis beyond
+  this record. One comment corrected, no code: the MCO layer's
+  osimagestreams-exclusion rationale said the pinned openshift/api
+  predates the kind's v1 promotion — the new pin serves
+  machineconfiguration/v1 osimagestreams, so the comment now
+  records the standing reason (the operator's OSStreams-gated
+  informers, kept disabled in the FeatureGate entry; a CRD a
+  gated-off informer never reads is install cost, not a
+  prerequisite).
+
+  Gates (2026-12-09): build exit 0; `go vet` clean plain and
+  integration-tagged; golangci-lint 0 issues; gofmt clean;
+  `git diff --check` clean; `go test -count=1 ./...` — 43 packages,
+  zero failures, TestModulePin and TestCRDSourcesAgainstModule
+  included; `make check-pins` exit 0 with the openshift/api entry
+  current, naming stable-5.0 (the checker re-resolved the live
+  chain: the channel's newest 5.0.4 ships commit 7a9ff1eb, the
+  pin); `make integration` on a real daemon (Docker Desktop
+  28.1.1, aarch64, kind node v1.36.4): 19 of 20 tests PASS — the
+  CO proof (TestComplianceOperatorFitness), both machine-config
+  tests, service-ca, platform-objects, the openshift-api-crds
+  tests, the full-profile count tests — and
+  TestStackRoxSensorRoleDiscovery failed once with its helm wait
+  for Central expired at the 15 m budget while the machine
+  concurrently ran another checkout's identical test (a parallel
+  round's verification; two Central deployments on one daemon),
+  then PASSED in 473 s re-run alone, the daemon idle before and
+  after: both full-profile clusters built on the 5.0-era CRDs,
+  the release-5.2 service-ca and machine-config operators
+  reconciled against them, Central deployed, the Sensor HEALTHY,
+  and the compliance node-role discovery lifecycle converged —
+  the StackRox consumer proof the round wanted.
+
+  Residual gap, narrower but present: the CRDs are 5.0-era while
+  both real-operator layers pin release-5.2 — the bump moves the
+  schemas toward the operators' release, not away from it (the 5.2
+  operators already ran against 4.22-era CRDs). Rollout: the CRD
+  pin is not part of the reuse contract (records carry node image
+  and profile), so a create re-run reconciles existing clusters
+  onto the new schemas through the layer's server-side apply —
+  expected convergence, the same machinery the second-create and
+  layer-retry integration tests exercise; no pre-existing-cluster
+  transition was run for this record, every integration cluster is
+  fresh.
 
 ## 10. Strimzi operator starter — design record
 
