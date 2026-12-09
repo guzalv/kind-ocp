@@ -2402,9 +2402,10 @@ Decisions beyond the sources:
   layer's lifecycle probe, the StackRox verify probe) set selectors
   only, leaving osImageStream unset), machineconfigurations (spec
   irreconcilableValidationOverrides — the knob object is the
-  operator's), containerruntimeconfigs
-  (three additional*Stores spec fields with CEL path rules — no
-  layer writes the kind), ingresses (maxItems 250 on
+  operator's; behavior-relevant, analysis below),
+  containerruntimeconfigs (three additional*Stores spec fields
+  with CEL path rules — no layer writes the kind;
+  behavior-relevant, analysis below), ingresses (maxItems 250 on
   componentRoutes — no layer writes the kind), and
   ingresscontrollers' status effectiveHAProxyVersion. Constraint
   changes that bind nothing this repo applies: authentications —
@@ -2412,7 +2413,8 @@ Decisions beyond the sources:
   oidcConfig): the claim-mapping entries gain optional expression
   fields and their claim-required CEL rules become
   claim/expression exclusivity (with a prefixPolicy rule and
-  minLength 1 on the username claim), claimValidationRules gains
+  minLength 1 on the username mapping's new expression — claim's
+  own minLength 1 predates the bump), claimValidationRules gains
   a CEL type with its own exclusivity rule, and userValidationRules,
   discoveryURL, and a discoveryURL-differs-from-issuerURL rule are
   added — no layer writes an Authentication object, and the OAuth
@@ -2437,9 +2439,54 @@ Decisions beyond the sources:
   networks.config and openshiftapiservers (the Default-variant
   file's feature-set stamp, the rename's other half). Relocated
   content: routes' two spec.tls CEL rules swapped order — the same
-  rules, and CEL evaluation is order-independent. No schema change
-  alters a layer's behavior; none needed its own analysis beyond
-  this record. One comment corrected, no code: the MCO layer's
+  rules, and CEL evaluation is order-independent.
+
+  Two of the additive fields do alter behavior — not of anything
+  this repo renders, but of the shipped MCO — so per the item's
+  own rule they get this analysis instead of silent acceptance:
+  they are newly accepted, effective cluster-scoped
+  configuration. At the old pin the API server could not persist
+  either field: neither old CRD schema carries it, and structural
+  pruning drops unknown spec fields on write (the old
+  machineconfigurations CRD's preserve-unknown-fields covers only
+  its pre-existing observedConfig and unsupportedConfigOverrides).
+  The new CRDs admit both, and the gates that switch on their
+  consumers were enabled before the bump and stay enabled —
+  AdditionalStorageConfig and IrreconcilableMachineConfig in the
+  payload's FeatureGate entry, a set this diff does not touch. What
+  the pinned release-5.2 MCO then does with them, verified in its
+  source: a written ContainerRuntimeConfig's
+  additionalImageStores/additionalLayerStores render into CRI-O
+  storage options and its additionalArtifactStores into an
+  /etc/crio/crio.conf.d drop-in (container-runtime-config
+  helpers.go, behind additionalStorageConfigEnabled) — node host
+  storage and CRI-O configuration. A written MachineConfiguration
+  knob's storage validation overrides
+  (irreconcilableValidationOverrides.storage) stop the render
+  controller rejecting MachineConfig storage-section changes
+  existing nodes cannot apply (Disks, FileSystems, Raid:
+  common/reconcile.go skips the per-section rejection) — only
+  newly provisioned nodes receive the changed sections, and
+  existing nodes report the observed difference in
+  MachineConfigNode status. The render path consults the knob on
+  each render behind IrreconcilableMachineConfig; the operator
+  itself creates the empty cluster knob object (managementState
+  Managed, overrides unset), and the machineconfiguration-guards
+  admission policy constrains only the object's name. Default
+  installs are unchanged: nothing this repo renders sets either
+  field, no ContainerRuntimeConfig exists unless a principal
+  writes one, and the diff grants no new RBAC — the machine-config
+  layer's rendered RBAC is the MCO's own (get/list/watch on
+  containerruntimeconfigs). The exposure boundary is existing
+  write access to the two cluster-scoped kinds: cluster-admin or a
+  custom delegation can now steer host storage, CRI-O
+  configuration, and storage-reconciliation relaxation where the
+  old schema silently discarded the fields. Before repinning an
+  existing cluster (the rollout note below), review any custom
+  write delegations on the two kinds — what the old schema pruned
+  becomes effective on the next reconcile.
+
+  One comment corrected, no code: the MCO layer's
   osimagestreams-exclusion rationale said the pinned openshift/api
   predates the kind's v1 promotion — the new pin serves
   machineconfiguration/v1 osimagestreams, so the comment now
@@ -2471,7 +2518,12 @@ Decisions beyond the sources:
   concurrently ran another checkout's identical test (a parallel
   round's verification; two Central deployments on one daemon),
   then PASSED in 473 s re-run alone — contention, superseded by
-  the verifier's clean full run.
+  the verifier's clean full run. The security-review record fix
+  (the behavior analysis above) is docs-only — PLAN.md is not a
+  compiled input, so the integration evidence carries over — and
+  the fast gates re-ran clean on that tree: build, vet, lint,
+  gofmt, `git diff --check`, the unit suite (43 packages), and
+  `make check-pins`.
 
   Residual gap, narrower but present: the CRDs are 5.0-era while
   both real-operator layers pin release-5.2 — the bump moves the
