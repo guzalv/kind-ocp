@@ -496,11 +496,29 @@ func secretKey() string {
 	return "/api/v1/namespaces/" + OperatorNamespace + "/secrets/" + servingCertSecret
 }
 
-// serviceCAOperandDeploymentKey is the service-ca layer's operand
-// Deployment, the object whose presence corroborates that the layer
-// was applied even where its signing bundle is missing.
+// serviceCAOperandDeploymentKey and serviceCAOperatorDeploymentKey
+// are the service-ca layer's two Deployments, the objects whose
+// presence corroborates that the layer was applied even where its
+// signing bundle is missing.
 func serviceCAOperandDeploymentKey() string {
 	return "/apis/apps/v1/namespaces/" + serviceca.OperandNamespace + "/deployments/" + serviceca.OperandDeployment
+}
+
+func serviceCAOperatorDeploymentKey() string {
+	return "/apis/apps/v1/namespaces/" + serviceca.OperatorNamespace + "/deployments/" + serviceca.OperatorDeployment
+}
+
+// seedServiceCADeployment plants one of the service-ca layer's
+// Deployments in the fake's store: the corroboration shape, a
+// Deployment existing without the signing bundle.
+func (a *fakeAPIServer) seedServiceCADeployment(key, namespace, name string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.store[key] = &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+	}}
 }
 
 // servingCertWrites returns the trace's writes that could create or
@@ -696,6 +714,16 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	}
 	if configMapAt > catalogAt || podAt > catalogAt {
 		t.Errorf("the catalog server (ConfigMap %d, pod %d) was not staged before the CatalogSource apply (%d): the install must resolve against a serving catalog", configMapAt, podAt, catalogAt)
+	}
+
+	// Positive control for the no-write assertions the platform-path
+	// tests make through servingCertWrites: on the local path the
+	// proof creates the secret, so the helper must match that one
+	// create POST — a helper matching nothing would let every
+	// no-write assertion pass vacuously.
+	writes := servingCertWrites(calls)
+	if len(writes) != 1 || !strings.HasPrefix(writes[0], "POST ") {
+		t.Errorf("servingCertWrites = %v, want exactly the local mint's one create POST", writes)
 	}
 
 	// The staged catalog: the ConfigMap carries exactly the assembled
@@ -1104,7 +1132,7 @@ func TestProvePlatformPathMintsThroughTheServiceCA(t *testing.T) {
 		}
 		data[k] = decoded
 	}
-	if err := validatePlatformServingCert(data[corev1.TLSCertKey], data[corev1.TLSPrivateKeyKey], api.serviceCA.publishedPEM); err != nil {
+	if err := serviceca.VerifyKeypairChain(data[corev1.TLSCertKey], data[corev1.TLSPrivateKeyKey], api.serviceCA.publishedPEM); err != nil {
 		t.Errorf("the platform-minted secret does not validate against the published bundle: %v", err)
 	}
 
@@ -1179,8 +1207,8 @@ func TestProvePlatformPathTimesOutWhenTheSignerNeverMints(t *testing.T) {
 
 // TestProvePlatformPathFailsAWrongCASecret pins the chain validation:
 // a secret minted by a CA the cluster never saw exists and pairs, but
-// does not chain to the published bundle — the proof fails naming the
-// chain, not the wait.
+// does not chain to the published bundle — the proof fails at the
+// validation of the minted pair, not the wait.
 func TestProvePlatformPathFailsAWrongCASecret(t *testing.T) {
 	api := newFakeAPIServer(t)
 	// One CA's published bundle, another CA's minted pair.
@@ -1194,8 +1222,8 @@ func TestProvePlatformPathFailsAWrongCASecret(t *testing.T) {
 	if err == nil {
 		t.Fatal("prove succeeded on a secret chaining to a foreign CA, want the validation to fail it")
 	}
-	if !strings.Contains(err.Error(), "does not chain to the service CA") {
-		t.Errorf("error = %v, want the chain-validation failure naming the service CA", err)
+	if !strings.Contains(err.Error(), "is not the secret the service ca should have minted") {
+		t.Errorf("error = %v, want the validation failure naming the service ca", err)
 	}
 }
 
@@ -1225,8 +1253,8 @@ func TestProveFailsAHalfAppliedServiceCABundle(t *testing.T) {
 	}
 }
 
-// TestProveFailsAMissingBundleUnderTheServiceCAOperand pins the path
-// decision's corroboration: the signing-bundle ConfigMap's absence
+// TestProveFailsAMissingBundleUnderTheServiceCAOperand pins one
+// corroboration direction: the signing-bundle ConfigMap's absence
 // alone must not re-enable the local mint on a cluster that carries
 // the service-ca operand's Deployment — the operand and its bundle
 // are separate objects, and a cluster with one but not the other is a
@@ -1234,13 +1262,7 @@ func TestProveFailsAHalfAppliedServiceCABundle(t *testing.T) {
 // minting around it.
 func TestProveFailsAMissingBundleUnderTheServiceCAOperand(t *testing.T) {
 	api := newFakeAPIServer(t)
-	api.mu.Lock()
-	api.store[serviceCAOperandDeploymentKey()] = &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "apps/v1",
-		"kind":       "Deployment",
-		"metadata":   map[string]any{"name": serviceca.OperandDeployment, "namespace": serviceca.OperandNamespace},
-	}}
-	api.mu.Unlock()
+	api.seedServiceCADeployment(serviceCAOperandDeploymentKey(), serviceca.OperandNamespace, serviceca.OperandDeployment)
 
 	err := runProve(t, api, testBudgets())
 	if err == nil {
@@ -1256,45 +1278,58 @@ func TestProveFailsAMissingBundleUnderTheServiceCAOperand(t *testing.T) {
 	}
 }
 
-// TestValidatePlatformServingCert pins the validator's contract
-// directly: a signer-minted pair validates, and a wrong-CA, expired,
-// self-anchored, or mismatched pair is refused.
-func TestValidatePlatformServingCert(t *testing.T) {
-	ca := newFakeServiceCA(t)
-	if err := validatePlatformServingCert(ca.crtPEM, ca.keyPEM, ca.publishedPEM); err != nil {
-		t.Errorf("a signer-minted keypair does not validate: %v", err)
-	}
+// TestProveFailsAMissingBundleUnderTheServiceCAOperator pins the other
+// direction: the layer applies the operator Deployment itself (the
+// operand is the operator's own creation), so an operator without the
+// signing bundle is the same broken or half-removed service-ca — an
+// operator-only cluster is a partial install, not a fully removed
+// service-ca, and the local mint must stay off it.
+func TestProveFailsAMissingBundleUnderTheServiceCAOperator(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.seedServiceCADeployment(serviceCAOperatorDeploymentKey(), serviceca.OperatorNamespace, serviceca.OperatorDeployment)
 
-	// A keypair minted by another CA: the wrong-CA refusal.
-	foreign := newFakeServiceCA(t)
-	if err := validatePlatformServingCert(foreign.crtPEM, foreign.keyPEM, ca.publishedPEM); err == nil {
-		t.Error("a keypair chaining to a foreign CA validates, want the chain refusal")
+	err := runProve(t, api, testBudgets())
+	if err == nil {
+		t.Fatal("prove succeeded without the signing bundle on a cluster carrying the service-ca operator, want the refusal")
 	}
-
-	// A bundle carrying the leaf itself: the leaf must not anchor
-	// itself, the load-bearing Go behavior the distinct-root check
-	// exists for.
-	if err := validatePlatformServingCert(ca.crtPEM, ca.keyPEM, ca.crtPEM); err == nil {
-		t.Error("a leaf anchoring itself through its own presence in the bundle validates, want the self-anchor refusal")
-	}
-
-	// A mismatched pair: the certificate of one mint, the key of
-	// another.
-	other := newFakeServiceCA(t)
-	if err := validatePlatformServingCert(ca.crtPEM, other.keyPEM, ca.publishedPEM); err == nil {
-		t.Error("a certificate paired with another mint's key validates, want the pairing refusal")
-	}
-
-	// A bundle that is not PEM certificates: the parser's refusal.
-	if err := validatePlatformServingCert(ca.crtPEM, ca.keyPEM, []byte("junk")); err == nil {
-		t.Error("a garbage signing bundle validates, want the parse refusal")
-	}
-
-	// Garbage inputs: no PEM, no certificate.
-	for name, crt := range map[string][]byte{"empty": {}, "not pem": []byte("junk")} {
-		if err := validatePlatformServingCert(crt, ca.keyPEM, ca.publishedPEM); err == nil {
-			t.Errorf("%s: validatePlatformServingCert = nil, want a refusal", name)
+	for _, want := range []string{"signing bundle", serviceca.OperatorDeployment, "half-removed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q in it", err, want)
 		}
+	}
+	if writes := servingCertWrites(api.recordedCalls()); len(writes) > 0 {
+		t.Errorf("the proof minted the serving-cert secret itself on a cluster carrying the service-ca operator: %v", writes)
+	}
+}
+
+// TestProveFailsWhenTheServiceCADeploymentReadFails pins the
+// corroboration's read failure: a Deployment GET that errors (not
+// NotFound) fails the proof with the "cannot decide" refusal and no
+// local mint — the path decision never guesses against a cluster it
+// cannot read.
+func TestProveFailsWhenTheServiceCADeploymentReadFails(t *testing.T) {
+	api := newFakeAPIServer(t)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.TrimSuffix(r.URL.Path, "/") == serviceCAOperandDeploymentKey() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		api.server.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	kubeconfig := writeKubeconfig(t, proxy.URL)
+	err := prove(context.Background(), Options{KubeconfigPath: kubeconfig, Log: slogDiscard()}, testBudgets())
+	if err == nil {
+		t.Fatal("prove succeeded when the operand Deployment read failed, want the refusal")
+	}
+	for _, want := range []string{"reading the service-ca operand Deployment", "cannot decide"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q in it", err, want)
+		}
+	}
+	if writes := servingCertWrites(api.recordedCalls()); len(writes) > 0 {
+		t.Errorf("the proof minted the serving-cert secret itself while unable to decide the path: %v", writes)
 	}
 }
 

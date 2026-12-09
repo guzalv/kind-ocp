@@ -70,6 +70,12 @@ func newTestSigner(t *testing.T) *testSigner {
 // the operand's chain-writing) and tls.key. It panics on the key
 // generation errors no test meaningfully handles.
 func (s *testSigner) mintLeaf(sans []string) (crtPEM, keyPEM []byte) {
+	return s.mintLeafWithWindow(sans, time.Now().Add(-time.Hour), time.Now().Add(2*365*24*time.Hour))
+}
+
+// mintLeafWithWindow is mintLeaf with an explicit validity window: the
+// expiry regression mints a window that has already closed.
+func (s *testSigner) mintLeafWithWindow(sans []string, notBefore, notAfter time.Time) (crtPEM, keyPEM []byte) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		panic(err)
@@ -77,8 +83,8 @@ func (s *testSigner) mintLeaf(sans []string) (crtPEM, keyPEM []byte) {
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "proof.service-ca-proof.svc"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(2 * 365 * 24 * time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     sans,
@@ -305,12 +311,83 @@ func TestVerifyInjectedBundleRefusesForeignBundle(t *testing.T) {
 	}
 }
 
+// TestVerifyKeypairChainAcceptsAMintedPair pins the chain-only entry
+// point the compliance proof validates the operator's serving-cert
+// secret through: a keypair whose leaf the bundle's CA signed, paired
+// with its own key, validates with no service name checked — a leaf
+// carrying other SANs validates too, the one deliberate difference
+// from the layer's own check (the proof requires the chain; the
+// operator's metrics Service owns the name).
+func TestVerifyKeypairChainAcceptsAMintedPair(t *testing.T) {
+	ca := mintTestCA(t, expectedSANs(fixtureService, fixtureNamespace))
+	if err := VerifyKeypairChain(ca.leafPEM, ca.leafKey, ca.caPEM); err != nil {
+		t.Errorf("a keypair chained to the bundle with its own key was refused: %v", err)
+	}
+	elsewhere := mintTestCA(t, []string{"elsewhere.other-ns.svc", "elsewhere.other-ns.svc.cluster.local"})
+	if err := VerifyKeypairChain(elsewhere.leafPEM, elsewhere.leafKey, elsewhere.caPEM); err != nil {
+		t.Errorf("a keypair with other SANs was refused: %v — the entry point is chain-only", err)
+	}
+}
+
+// TestVerifyKeypairChainRefusesAForeignCA pins the entry point's chain
+// requirement: a pair that parses and pairs but chains to a CA the
+// bundle never carried is refused.
+func TestVerifyKeypairChainRefusesAForeignCA(t *testing.T) {
+	ca := mintTestCA(t, expectedSANs(fixtureService, fixtureNamespace))
+	other := mintTestCA(t, expectedSANs(fixtureService, fixtureNamespace))
+	if err := VerifyKeypairChain(ca.leafPEM, ca.leafKey, other.caPEM); err == nil {
+		t.Error("a keypair chaining to a CA the bundle never carried was accepted")
+	}
+}
+
+// TestVerifyKeypairChainRefusesASelfAnchor pins the distinct-CA
+// requirement on the chain-only path: the serving leaf offered as its
+// own bundle is refused, the load-bearing Go behavior (a one-certificate
+// path verifies when the leaf itself sits in the trust pool).
+func TestVerifyKeypairChainRefusesASelfAnchor(t *testing.T) {
+	ca := mintTestCA(t, expectedSANs(fixtureService, fixtureNamespace))
+	if err := VerifyKeypairChain(ca.leafOnlyPEM, ca.leafKey, ca.leafOnlyPEM); err == nil {
+		t.Error("the serving leaf was accepted as its own CA bundle")
+	}
+}
+
+func TestVerifyKeypairChainRefusesAMismatchedKey(t *testing.T) {
+	ca := mintTestCA(t, expectedSANs(fixtureService, fixtureNamespace))
+	other := mintTestCA(t, expectedSANs(fixtureService, fixtureNamespace))
+	if err := VerifyKeypairChain(ca.leafPEM, other.leafKey, ca.caPEM); err == nil {
+		t.Error("a private key from another certificate was accepted as the certificate's pair")
+	}
+}
+
+func TestVerifyKeypairChainRefusesGarbageInputs(t *testing.T) {
+	ca := mintTestCA(t, expectedSANs(fixtureService, fixtureNamespace))
+	if err := VerifyKeypairChain(ca.leafPEM, ca.leafKey, []byte("not pem at all")); err == nil {
+		t.Error("a non-PEM CA bundle was accepted")
+	}
+	if err := VerifyKeypairChain([]byte("not pem at all"), ca.leafKey, ca.caPEM); err == nil {
+		t.Error("a non-PEM certificate was accepted")
+	}
+}
+
+// TestVerifyKeypairChainRefusesAnExpiredLeaf pins the validity window
+// on the chain-only path: it has no window check of its own, so the
+// window is x509.Verify's CurrentTime — a leaf whose window closed,
+// signed by the bundle's own CA, is refused, not trusted on its chain.
+func TestVerifyKeypairChainRefusesAnExpiredLeaf(t *testing.T) {
+	signer := newTestSigner(t)
+	crt, key := signer.mintLeafWithWindow(expectedSANs(fixtureService, fixtureNamespace),
+		time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
+	if err := VerifyKeypairChain(crt, key, signer.caPEM); err == nil {
+		t.Error("an expired leaf signed by the bundle's own CA was accepted")
+	}
+}
+
 func TestParseCertsRefusesNonCertificatePEM(t *testing.T) {
 	key := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: []byte{1}})
-	if _, err := ParseCerts(key, "the test key"); err == nil {
+	if _, err := parseCerts(key, "the test key"); err == nil {
 		t.Error("a PEM block that is not a certificate was accepted as a certificate bundle")
 	}
-	if _, err := ParseCerts([]byte("not pem at all"), "the test body"); err == nil {
+	if _, err := parseCerts([]byte("not pem at all"), "the test body"); err == nil {
 		t.Error("non-PEM bytes were accepted as a certificate bundle")
 	}
 }

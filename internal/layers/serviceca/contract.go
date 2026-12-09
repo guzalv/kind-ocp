@@ -51,12 +51,12 @@ func expectedSANs(service, namespace string) []string {
 // and not the leaf anchoring itself), and the private key pairs with
 // the leaf's public key.
 func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace string) error {
-	chain, err := ParseCerts(crtPEM, "tls.crt")
+	chain, err := parseCerts(crtPEM, "tls.crt")
 	if err != nil {
 		return err
 	}
 	leaf := chain[0]
-	published, err := ParseCerts(caBundlePEM, "the published CA bundle")
+	published, err := parseCerts(caBundlePEM, "the published CA bundle")
 	if err != nil {
 		return err
 	}
@@ -77,7 +77,7 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace 
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 		return fmt.Errorf("the certificate is outside its validity window (%s to %s)", leaf.NotBefore, leaf.NotAfter)
 	}
-	if err := verifyServingPath(leaf, published, now, service, namespace); err != nil {
+	if err := verifyServingPath(leaf, published, now, expectedSANs(service, namespace)[0]); err != nil {
 		return fmt.Errorf("the certificate does not chain to the published CA: %w", err)
 	}
 	// tls.X509KeyPair pairs tls.key with tls.crt's first certificate
@@ -95,37 +95,60 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace 
 // anchors the serving certificate through a verified x509 path to a
 // CA distinct from the leaf — the two halves of the contract meeting.
 func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte, service, namespace string) error {
-	injected, err := ParseCerts(injectedPEM, "the injected service-ca.crt bundle")
+	injected, err := parseCerts(injectedPEM, "the injected service-ca.crt bundle")
 	if err != nil {
 		return err
 	}
-	published, err := ParseCerts(publishedPEM, "the published CA bundle")
+	published, err := parseCerts(publishedPEM, "the published CA bundle")
 	if err != nil {
 		return err
 	}
 	if !sameCertSet(injected, published) {
 		return errors.New("the injected bundle is not the published CA bundle (the certificate sets differ)")
 	}
-	chain, err := ParseCerts(crtPEM, "tls.crt")
+	chain, err := parseCerts(crtPEM, "tls.crt")
 	if err != nil {
 		return err
 	}
-	if err := verifyServingPath(chain[0], injected, time.Now(), service, namespace); err != nil {
+	if err := verifyServingPath(chain[0], injected, time.Now(), expectedSANs(service, namespace)[0]); err != nil {
 		return fmt.Errorf("the injected bundle does not anchor the minted serving certificate: %w", err)
 	}
 	return nil
 }
 
+// VerifyKeypairChain checks a TLS keypair against the CA bundle its
+// signer published — the chain-only form of the path policy below,
+// for consumers that hold a minted secret and its signer's bundle but
+// verify no service name: tls.X509KeyPair pairs tls.key with tls.crt's
+// leaf (in every key form the operand writes, without the caller
+// owning key parsing), and the leaf must chain through a verified x509
+// path to a CA in the bundle distinct from it. The compliance proof is
+// the consumer; the layer's own contract check verifies the service
+// name too and uses verifyServingSecret.
+func VerifyKeypairChain(crtPEM, keyPEM, caBundlePEM []byte) error {
+	pair, err := tls.X509KeyPair(crtPEM, keyPEM)
+	if err != nil {
+		return fmt.Errorf("the keypair does not parse, or the key does not pair with the certificate: %w", err)
+	}
+	bundle, err := parseCerts(caBundlePEM, "the CA bundle")
+	if err != nil {
+		return err
+	}
+	return verifyServingPath(pair.Leaf, bundle, time.Now(), "")
+}
+
 // verifyServingPath runs the x509 path verification of the serving
 // leaf against a bundle and requires the verified path to end at a CA
-// in the bundle that is distinct from the leaf. The distinct-CA
-// requirement is load-bearing: Go accepts a one-certificate path when
-// the leaf itself sits in the trust pool — no signature check, the
-// pool cert is the anchor — so a bundle whose certificate is the
-// serving leaf would otherwise anchor itself. The signer the operand
-// mints is a real CA (IsCA, BasicConstraintsValid — library-go's CA
-// template), so requiring a CA root costs the genuine bundle nothing.
-func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now time.Time, service, namespace string) error {
+// in the bundle that is distinct from the leaf. A non-empty dnsName is
+// verified against the leaf's SANs as part of the path verification;
+// an empty one is chain-only. The distinct-CA requirement is
+// load-bearing: Go accepts a one-certificate path when the leaf itself
+// sits in the trust pool — no signature check, the pool cert is the
+// anchor — so a bundle whose certificate is the serving leaf would
+// otherwise anchor itself. The signer the operand mints is a real CA
+// (IsCA, BasicConstraintsValid — library-go's CA template), so
+// requiring a CA root costs the genuine bundle nothing.
+func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now time.Time, dnsName string) error {
 	for _, cert := range bundle {
 		if cert.Equal(leaf) {
 			return errors.New("the bundle carries the serving certificate itself — a CA bundle must anchor the serving certificate, not be it")
@@ -136,7 +159,7 @@ func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now t
 		pool.AddCert(cert)
 	}
 	chains, err := leaf.Verify(x509.VerifyOptions{
-		DNSName:     expectedSANs(service, namespace)[0],
+		DNSName:     dnsName,
 		Roots:       pool,
 		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		CurrentTime: now,
@@ -151,10 +174,10 @@ func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now t
 	return nil
 }
 
-// ParseCerts parses every PEM certificate in body, in order. What
+// parseCerts parses every PEM certificate in body, in order. What
 // names the body in errors; a body carrying PEM blocks that are not
 // certificates, or certificates that do not parse, is refused.
-func ParseCerts(body []byte, what string) ([]*x509.Certificate, error) {
+func parseCerts(body []byte, what string) ([]*x509.Certificate, error) {
 	var certs []*x509.Certificate
 	rest := body
 	for {

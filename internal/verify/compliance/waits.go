@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 )
 
 // The custom resources the proof reads, as resource paths: the kinds
@@ -300,7 +301,7 @@ func waitForPlatformServingCert(ctx context.Context, cs kubernetes.Interface, ca
 	if err != nil {
 		return err
 	}
-	if err := validatePlatformServingCert(crt, key, caBundlePEM); err != nil {
+	if err := serviceca.VerifyKeypairChain(crt, key, caBundlePEM); err != nil {
 		return fmt.Errorf("the platform-minted %s/%s secret is not the secret the service ca should have minted: %w — the proof does not fall back to a locally minted secret on this path, because the annotation contract is what it exists to exercise", OperatorNamespace, servingCertSecret, err)
 	}
 	return nil

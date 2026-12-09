@@ -251,6 +251,46 @@ func TestDecodeSettings(t *testing.T) {
 	})
 }
 
+// TestDedupRendersEachWatchedNamespaceOnce carries the dedup contract
+// through the whole render: a watched list with non-adjacent repeats
+// (under a service-ca composition, so the appended operand namespace
+// rides along) renders one selector entry and one namespace object per
+// name, and the registration drift check accepts the layer's own
+// render.
+func TestDedupRendersEachWatchedNamespaceOnce(t *testing.T) {
+	env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [team-b, team-a, team-b]\n")
+	env.LayerNames = []string{"node-labels", serviceca.Name, Name}
+	s, err := decodeSettings(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mwc := mutatingWebhookConfiguration(s, nil)
+	var typed admissionregv1.MutatingWebhookConfiguration
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(mwc.Object, &typed); err != nil {
+		t.Fatal(err)
+	}
+	values := typed.Webhooks[0].NamespaceSelector.MatchExpressions[0].Values
+	want := []string{"team-b", "team-a", serviceca.OperandNamespace}
+	if !slices.Equal(values, want) {
+		t.Errorf("selector Values = %v, want exactly %v (one entry per name, first-occurrence order)", values, want)
+	}
+
+	names := map[string]int{}
+	for _, obj := range namespaceObjects(s) {
+		names[obj.GetName()]++
+	}
+	for _, name := range want {
+		if names[name] != 1 {
+			t.Errorf("namespace object %q appears %d times, want once (objects: %v)", name, names[name], names)
+		}
+	}
+
+	if problems := registrationDriftProblems(&typed, s); len(problems) > 0 {
+		t.Errorf("the drift check rejects the layer's own render: %v", problems)
+	}
+}
+
 // The deployment sets one env variable; the webhook reads it by name.
 // The two live in different packages (the webhook builds standalone),
 // so this pins the contract at the source level.

@@ -2448,6 +2448,55 @@ Decisions beyond the sources:
   and the secret minted 17 s after the install apply, scan 54
   PASS/13 FAIL).
 
+  Review fixes (same item, review round 2): the bundle-absent
+  corroboration now requires BOTH service-ca Deployments to be absent
+  before the local mint — the layer applies the operator Deployment
+  itself and the operator creates the operand, so an operator-only
+  cluster is a partial install, not a fully removed service-ca (the
+  operand-only refusal is unchanged; the operator-only refusal is
+  new, and mutation-testing the operand-only shape against it fails
+  the new regression exactly as the review described); a Deployment
+  read that errors (not NotFound) still fails the proof with the
+  "cannot decide" refusal, now a delivered regression. The CO proof's
+  serving-cert validation no longer duplicates the layer's path
+  policy: `ParseCerts` is private again and the serviceca package
+  exports `VerifyKeypairChain` — `tls.X509KeyPair` pairs the key with
+  the leaf, and the shared `verifyServingPath` (now taking the DNS
+  name as an argument; empty is chain-only) runs the self-anchor
+  refusal, the published-only pool, server-auth, and the
+  distinct-root requirement. The layer's contract keeps its DNS and
+  SAN checks; the proof's requirement stays chain-only (a leaf with
+  other SANs validates through the entry point — pinned beside the
+  layer's wrong-SAN refusal), and the wrong-CA proof regression is
+  retained against the shared helper. The validator's direct unit
+  tests moved to the serviceca package beside the entry point,
+  gaining the expiry case the old comment claimed (the chain-only
+  window is x509.Verify's CurrentTime); the proof-side tests cover it
+  end-to-end (platform path green, wrong-CA refused). The verify
+  node's three QA probes are adopted deliberately: the render-level
+  dedup check (TestDedupRendersEachWatchedNamespaceOnce), the failed
+  Deployment-read refusal (TestProveFailsWhenTheServiceCADeployment-
+  ReadFails), and the real-cluster duplicated-override regression
+  (TestCreateWithDuplicatedWatchedNamespaces); the servingCertWrites
+  positive control is folded into the local-mint happy path (exactly
+  one create POST), so no no-write assertion can pass vacuously.
+  Gates after round 2 (this tree): `go test -race -count=1 ./...`
+  green (43 ok packages), vet plain and integration-tagged,
+  golangci-lint 0 issues; integration, Docker 28.1.1 on darwin/arm64,
+  2026-12-09: TestCreateWithDuplicatedWatchedNamespaces PASS (39.54 s
+  — the adopted regression), TestServiceCALayer PASS (286.82 s — the
+  live annotation-contract probe through the shared path helper),
+  TestComplianceOperatorFitness PASS (246.96 s — the platform path,
+  its decision line observed in the log, "the platform's service ca
+  will mint the operator's serving-cert secret"; scan 54 PASS/13
+  FAIL, so the platform-minted keypair passed the shared validator).
+  TestCreateWithSCCAdmissionLayer was not re-run this round: the
+  scc-admission production code is unchanged (tests only), and it
+  passed on 4f4df8a (66 s, verify node); same for
+  TestStackRoxSensorRoleDiscovery and
+  TestCreateDefaultCountFullProfileAndVerify, whose behavior no part
+  of this round touches.
+
 - [ ] **openshift/api pin bump to the 5.x-era stable payload.** The
   CRD pin tracks the stable-4.22 era while both real-operator
   layers (service-ca, machine-config) pin release-5.2 — a fidelity
