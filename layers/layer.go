@@ -106,6 +106,14 @@ type Env struct {
 	// file, keyed by layer name; layers consume their section via
 	// DecodeSettings.
 	Settings map[string]yaml.Node
+
+	// LayerNames is the applied layer composition, in apply order —
+	// the same list the state record carries. Set on both the create
+	// and verify paths, so a layer can make its behavior depend on
+	// what else the composition includes (never on a new user
+	// setting). Empty when the embedding applies layers without
+	// resolving a composition.
+	LayerNames []string
 }
 
 // DecodeSettings decodes the config-file section for the named layer

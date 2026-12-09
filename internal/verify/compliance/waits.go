@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 )
 
 // The custom resources the proof reads, as resource paths: the kinds
@@ -269,6 +270,41 @@ func waitForBindingReady(ctx context.Context, dyn dynamic.Interface, timeout tim
 			}
 			return false, fmt.Sprintf("phase %s", why)
 		})
+}
+
+// waitForPlatformServingCert waits for the platform's service-ca
+// signer to mint the operator's serving-cert secret and validates the
+// minted keypair against the bundle the signer publishes. The secret
+// appears only after the operator's addMetrics has created the
+// annotated metrics Service — which requires OLM to have resolved and
+// installed the Subscription's CSV — so the wait covers the
+// operator's first start and its one restart by design. No fallback
+// to a locally minted secret: this path exists to prove the
+// annotation contract, and a fallback would re-mask it.
+func waitForPlatformServingCert(ctx context.Context, cs kubernetes.Interface, caBundlePEM []byte, timeout time.Duration) error {
+	var crt, key []byte
+	err := kube.WaitForCondition(ctx, timeout,
+		fmt.Sprintf("the platform-minted %s/%s secret", OperatorNamespace, servingCertSecret),
+		fmt.Sprintf("the %s/%s secret was not minted by the platform's service-ca signer — on this path the operator's addMetrics creates the annotated metrics Service and exits until the signer mints the secret, so its absence means the operator never started (read the Subscription's status and the operator pod's log) or the signer never answered (was the service-ca layer applied, and is its ClusterOperator healthy?)", OperatorNamespace, servingCertSecret),
+		func(ctx context.Context) (bool, string) {
+			secret, err := cs.CoreV1().Secrets(OperatorNamespace).Get(ctx, servingCertSecret, metav1.GetOptions{})
+			if err != nil {
+				return false, err.Error()
+			}
+			crt = secret.Data[corev1.TLSCertKey]
+			key = secret.Data[corev1.TLSPrivateKeyKey]
+			if len(crt) == 0 || len(key) == 0 {
+				return false, "the secret exists but carries no tls.crt/tls.key pair yet"
+			}
+			return true, ""
+		})
+	if err != nil {
+		return err
+	}
+	if err := serviceca.VerifyKeypairChain(crt, key, caBundlePEM); err != nil {
+		return fmt.Errorf("the platform-minted %s/%s secret is not the secret the service ca should have minted: %w — the proof does not fall back to a locally minted secret on this path, because the annotation contract is what it exists to exercise", OperatorNamespace, servingCertSecret, err)
+	}
+	return nil
 }
 
 // waitForScanResults is the proof's conclusion: the ocp4-cis scan

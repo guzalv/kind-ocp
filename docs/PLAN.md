@@ -2308,7 +2308,7 @@ Decisions beyond the sources:
   reference.md's create semantics, §3.5's wave description, §5.2's
   limiter sentence, and the CLI create help.
 
-- [ ] **scc-admission watched-namespaces and CO-proof serving-cert
+- [x] **scc-admission watched-namespaces and CO-proof serving-cert
   fixes.** Two queued corrections, one round because both touch the
   compliance stack's service-ca interplay. (1) scc-admission's
   `watchedNamespaces` override replaces the whole list, so a
@@ -2338,6 +2338,164 @@ Decisions beyond the sources:
   internal/verify/compliance/compliance.go:56 that describes the
   pre-service-ca arrangement. Non-goals: no new user settings, no
   changes to the scc-admission default list.
+
+  Delivered. (1) `layers.Env` carries the applied composition
+  (`LayerNames`, populated from the create plan and the state record
+  on the verify path); `decodeSettings` resolves the one effective
+  list — the user's list validated as before and deduplicated in
+  order (each name's first occurrence kept; a repeat would render
+  two selector entries and run both probe loops twice for one
+  namespace), then `serviceca.OperandNamespace` appended iff the
+  composition contains `serviceca.Name` and the name is not already
+  present (the empty-override refusal and DNS1123 validation run
+  before the append, so the append never rescues an invalid
+  override). The
+  settings-level default is `[scc-probe]`; the full profile's
+  effective list stays `[scc-probe, openshift-service-ca]`
+  byte-identical, so full-profile behavior is unchanged (the
+  service-ca operand still rolls out on the default configuration,
+  proven by TestServiceCALayer). The service-ca layer's operand
+  rollout error text no longer tells the operator to keep the
+  namespace in `watchedNamespaces` — the append makes that advice
+  impossible to need; it now names the actual remaining causes (the
+  scc-admission layer missing or broken). (2) The proof decides the
+  serving-cert path by reading the live signing bundle
+  (`signing-cabundle` in `openshift-service-ca`): present → the
+  platform path (no local mint, a bounded wait — its own
+  `servingCert` budget, 15 min for the operator's cold first start
+  plus the one restart addMetrics incurs — then a chain validation
+  of the minted keypair against that bundle through one validator:
+  `tls.X509KeyPair` parses the leaf and pairs it with `tls.key`, the
+  serviceca package's own `ParseCerts` (exported for the purpose)
+  parses the bundle, and `x509.Verify` with server-auth EKU at the
+  current time must return a path to a CA in the bundle distinct
+  from the leaf; no fallback to a local mint on timeout or wrong
+  chain); absent → corroborated against the service-ca operand
+  Deployment before the local mint is chosen: the operand and its
+  bundle are separate objects, so a bundle absent while the
+  Deployment exists is a broken or half-removed service-ca and
+  fails the proof (a local mint there would complete the proof
+  without the annotation path it exists to exercise), while absent
+  with neither object → the local mint unchanged,
+  secret-before-Subscription preserved; a failed read or a bundle
+  without its data fails the
+  proof rather than guessing. Detection is live, not an Options
+  flag: both consumers change behavior with no new setting, and the
+  bundle is needed for the validation anyway. Design record: the
+  platform-path wait sits between the CSV resolution and the CSV's
+  Succeeded — after the resolution so a Subscription that never
+  resolves keeps the resolution wait's own diagnostic instead of a
+  serving-cert timeout, and before Succeeded because the CSV cannot
+  reach Succeeded while the operator restart-loops without the
+  secret, so a signer that never answers fails in the secret wait's
+  own message, naming the whole causal chain (operator never
+  started vs signer never answered); the fake-apiserver test pins
+  the placement by call-trace order and fails on either misplacement
+  (verified by mutating both directions). One adjacent stale
+  claim corrected in the same package doc: the proof's consumers are
+  the tagged integration test and the StackRox proof ("one consumer"
+  predated the StackRox consumer). Compat note: a pre-existing
+  service-ca-free cluster created with default settings under an
+  older binary carries the registration scoped to
+  `[scc-probe, openshift-service-ca]`; verify under this binary
+  resolves `[scc-probe]` and FAILs the scc-admission drift check
+  naming the scope — the documented namespace-switch recovery
+  (re-run create) converges it. Gates: `go test -race ./...` green
+  (52 packages), vet plain and integration-tagged, golangci-lint
+  clean; unit regressions pin the five decode shapes (default
+  ±service-ca, override + append, override already carrying the name
+  under/without service-ca, empty-override refusal under service-ca)
+  plus the dedup shapes (non-adjacent repeats in the override with
+  and without service-ca, an explicitly repeated operand name
+  collapsing to one entry) and the platform path (no secret write in
+  the call trace — the no-write assertion checks the secrets
+  collection URL for POST and the named secret for PATCH, the shapes
+  the wire actually records; the wait resolving on the signer's mint
+  and sitting between the CSV resolution and the CSV Succeeded wait,
+  pinned by call-trace order; the one-shot guard refusing a
+  second run on the platform-minted secret; wrong-CA and
+  signer-never-mints failures; the validator's refusal set; the
+  half-applied bundle — ConfigMap without its data — and the missing
+  bundle under a present operand Deployment both refused with no
+  local mint);
+  integration, Docker 28.1.1 on darwin/arm64, 2026-12-09:
+  TestCreateWithSCCAdmissionLayer PASS (53.98 s — the SCC-only
+  exact-selector regression with the pinned default updated to
+  `[scc-probe]`, plus a new assertion that the service-ca-free
+  composition gains no `openshift-service-ca` namespace),
+  TestComplianceOperatorFitness PASS (253.52 s — the full-profile
+  cluster's override now names only `openshift-compliance`, dropping
+  the operand namespace: the consumer-bug regression, the operand
+  rolling out anyway and the proof completing on the platform path,
+  the secret chained to the live service CA, scan 54 PASS/13 FAIL),
+  TestServiceCALayer PASS (210.85 s), TestStackRoxSensorRoleDiscovery
+  PASS (478.26 s — the StackRox example's override keeps both names
+  and stays valid via dedup; its compliance leg ran the platform
+  path), TestCreateDefaultCountFullProfileAndVerify PASS (238.40 s).
+  Review fixes (same item, review round 1): the effective list now
+  deduplicates the user's input (the first delivery only avoided a
+  second appended operand name), the bundle-absent path decision is
+  corroborated against the operand Deployment, the validator is one
+  function on the standard `tls.X509KeyPair`/`x509.Verify` APIs with
+  the serviceca parser (the second PEM parser is gone), the wait
+  moved between the CSV resolution and Succeeded, the no-write and
+  placement assertions match the wire, and the QA probe for the
+  half-applied bundle was adopted into the suite; the two affected
+  integration tests re-run green after the fixes, 2026-12-09:
+  TestCreateWithSCCAdmissionLayer PASS (51.06 s),
+  TestComplianceOperatorFitness PASS (271.99 s — the platform path
+  with the wait between resolution and Succeeded, the operator up
+  and the secret minted 17 s after the install apply, scan 54
+  PASS/13 FAIL).
+
+  Review fixes (same item, review round 2): the bundle-absent
+  corroboration now requires BOTH service-ca Deployments to be absent
+  before the local mint — the layer applies the operator Deployment
+  itself and the operator creates the operand, so an operator-only
+  cluster is a partial install, not a fully removed service-ca (the
+  operand-only refusal is unchanged; the operator-only refusal is
+  new, and mutation-testing the operand-only shape against it fails
+  the new regression exactly as the review described); a Deployment
+  read that errors (not NotFound) still fails the proof with the
+  "cannot decide" refusal, now a delivered regression. The CO proof's
+  serving-cert validation no longer duplicates the layer's path
+  policy: `ParseCerts` is private again and the serviceca package
+  exports `VerifyKeypairChain` — `tls.X509KeyPair` pairs the key with
+  the leaf, and the shared `verifyServingPath` (now taking the DNS
+  name as an argument; empty is chain-only) runs the self-anchor
+  refusal, the published-only pool, server-auth, and the
+  distinct-root requirement. The layer's contract keeps its DNS and
+  SAN checks; the proof's requirement stays chain-only (a leaf with
+  other SANs validates through the entry point — pinned beside the
+  layer's wrong-SAN refusal), and the wrong-CA proof regression is
+  retained against the shared helper. The validator's direct unit
+  tests moved to the serviceca package beside the entry point,
+  gaining the expiry case the old comment claimed (the chain-only
+  window is x509.Verify's CurrentTime); the proof-side tests cover it
+  end-to-end (platform path green, wrong-CA refused). The verify
+  node's three QA probes are adopted deliberately: the render-level
+  dedup check (TestDedupRendersEachWatchedNamespaceOnce), the failed
+  Deployment-read refusal (TestProveFailsWhenTheServiceCADeployment-
+  ReadFails), and the real-cluster duplicated-override regression
+  (TestCreateWithDuplicatedWatchedNamespaces); the servingCertWrites
+  positive control is folded into the local-mint happy path (exactly
+  one create POST), so no no-write assertion can pass vacuously.
+  Gates after round 2 (this tree): `go test -race -count=1 ./...`
+  green (43 ok packages), vet plain and integration-tagged,
+  golangci-lint 0 issues; integration, Docker 28.1.1 on darwin/arm64,
+  2026-12-09: TestCreateWithDuplicatedWatchedNamespaces PASS (39.54 s
+  — the adopted regression), TestServiceCALayer PASS (286.82 s — the
+  live annotation-contract probe through the shared path helper),
+  TestComplianceOperatorFitness PASS (246.96 s — the platform path,
+  its decision line observed in the log, "the platform's service ca
+  will mint the operator's serving-cert secret"; scan 54 PASS/13
+  FAIL, so the platform-minted keypair passed the shared validator).
+  TestCreateWithSCCAdmissionLayer was not re-run this round: the
+  scc-admission production code is unchanged (tests only), and it
+  passed on 4f4df8a (66 s, verify node); same for
+  TestStackRoxSensorRoleDiscovery and
+  TestCreateDefaultCountFullProfileAndVerify, whose behavior no part
+  of this round touches.
 
 - [x] **openshift/api pin bump to the 5.x-era stable payload.** The
   CRD pin tracks the stable-4.22 era while both real-operator

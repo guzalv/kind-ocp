@@ -15,6 +15,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -33,12 +34,13 @@ const (
 	sccNameLabel        = "kubernetes.io/metadata.name"
 )
 
-// sccDefaultWatchedNamespaces pins the layer's default watched list —
-// scc-probe for the neutral probe, plus openshift-service-ca, the
-// service-ca layer's operand namespace whose pods need the UID
-// injected at admission. The layer keeps its default unexported, so a
-// change there must be mirrored here.
-var sccDefaultWatchedNamespaces = []string{sccWatchedNamespace, "openshift-service-ca"}
+// sccDefaultWatchedNamespaces pins the layer's default watched list
+// under this test's service-ca-free composition: the neutral probe
+// namespace alone. The service-ca layer's operand namespace is
+// appended only when the composition includes that layer, so this
+// SCC-only profile must not gain it. The layer keeps its default
+// unexported, so a change there must be mirrored here.
+var sccDefaultWatchedNamespaces = []string{sccWatchedNamespace}
 
 // TestCreateWithSCCAdmissionLayer exercises the scc-admission layer
 // end to end on a real Docker daemon: create with the scc-admission
@@ -138,6 +140,14 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 	}
 	if _, err := cs.CoreV1().Namespaces().Get(ctx, sccWatchedNamespace, metav1.GetOptions{}); err != nil {
 		t.Fatalf("reading the watched namespace: %v", err)
+	}
+	// The composition carries no service-ca layer, so the operand's
+	// namespace must not have been gained: neither watched nor
+	// created.
+	if _, err := cs.CoreV1().Namespaces().Get(ctx, "openshift-service-ca", metav1.GetOptions{}); err == nil {
+		t.Error("the openshift-service-ca namespace exists though the composition carries no service-ca layer: the automatic append leaked into a service-ca-free profile")
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatalf("reading the openshift-service-ca namespace: %v", err)
 	}
 	deployment, err := cs.AppsV1().Deployments(sccWebhookNamespace).Get(ctx, "scc-admission-webhook", metav1.GetOptions{})
 	if err != nil {
@@ -433,5 +443,103 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 	}
 	if n := len(recovered.Webhooks[0].MatchConditions); n != 0 {
 		t.Errorf("matchConditions after the recovery = %d, want 0 (the re-created registration carries only the layer's shape)", n)
+	}
+}
+
+// TestCreateWithDuplicatedWatchedNamespaces pins the effective list's
+// dedup on a real cluster: a watchedNamespaces override with
+// non-adjacent repeats must converge to one selector entry per name
+// (first-occurrence order), pass verify with the same duplicated
+// configuration, and actually mutate a pod in a repeated namespace.
+func TestCreateWithDuplicatedWatchedNamespaces(t *testing.T) {
+	requireDocker(t)
+	ctx := context.Background()
+	prefix := randomPrefix(t)
+	cluster := prefix + "-1"
+	stateRoot := filepath.Join(t.TempDir(), "state")
+
+	sccAdmissionLayers := []string{sccadmission.Name}
+	var sccSettings struct {
+		SCC yaml.Node `yaml:"scc-admission"`
+	}
+	// dup-a repeats around scc-probe, and scc-probe itself repeats:
+	// non-adjacent repeats of a user namespace and of the default
+	// probe namespace in one list.
+	if err := yaml.Unmarshal([]byte("scc-admission:\n  watchedNamespaces: [dup-a, scc-probe, dup-a, dup-b, scc-probe]\n"), &sccSettings); err != nil {
+		t.Fatal(err)
+	}
+	client, _ := testClientAt(t, prefix, stateRoot, func(cfg *config.Config) {
+		cfg.Profiles = map[string]config.Profile{"scc-admission-only": {Layers: sccAdmissionLayers}}
+		cfg.Profile = "scc-admission-only"
+		cfg.Layers = map[string]yaml.Node{sccadmission.Name: sccSettings.SCC}
+	}, nil)
+	if _, err := client.Delete(ctx); err != nil {
+		t.Fatalf("pre-clean delete: %v", err)
+	}
+	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+
+	if _, err := client.Create(ctx); err != nil {
+		t.Fatalf("create with a duplicated watchedNamespaces override: %v", err)
+	}
+	results, err := client.Verify(ctx, nil)
+	if err != nil {
+		t.Fatalf("verify with the duplicated configuration: %v", err)
+	}
+	requireAllPassAndLayerChecks(t, results, sccAdmissionLayers, "with the duplicated configuration")
+
+	kcPath, err := client.Kubeconfig(ctx, cluster)
+	if err != nil {
+		t.Fatalf("kubeconfig: %v", err)
+	}
+	kubeClient, err := kube.NewClient(kcPath)
+	if err != nil {
+		t.Fatalf("building kube client: %v", err)
+	}
+	cs := kubeClient.Clientset
+
+	mwc, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, sccadmission.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the MutatingWebhookConfiguration: %v", err)
+	}
+	expr := mwc.Webhooks[0].NamespaceSelector.MatchExpressions[0]
+	want := []string{"dup-a", sccWatchedNamespace, "dup-b"}
+	if !slices.Equal(expr.Values, want) {
+		t.Errorf("selector Values = %v, want the repeats collapsed in order to %v", expr.Values, want)
+	}
+	for _, ns := range want {
+		if _, err := cs.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil {
+			t.Errorf("reading the watched namespace %s: %v", ns, err)
+		}
+	}
+
+	// The repeated namespace is genuinely selected: a pod created
+	// there comes back with the UID injected at admission.
+	deployment, err := cs.AppsV1().Deployments(sccWebhookNamespace).Get(ctx, "scc-admission-webhook", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the webhook deployment: %v", err)
+	}
+	runAsNonRoot := true
+	probe := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "it-scc-probe-dup", Labels: map[string]string{"app": "it-scc-probe"}},
+		Spec: corev1.PodSpec{
+			SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: &runAsNonRoot},
+			RestartPolicy:   corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:            "probe",
+				Image:           deployment.Spec.Template.Spec.Containers[0].Image,
+				ImagePullPolicy: corev1.PullNever,
+				Args:            []string{"probe"},
+			}},
+		},
+	}
+	created, err := cs.CoreV1().Pods("dup-a").Create(ctx, probe, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("creating the probe pod in the repeated namespace: %v", err)
+	}
+	defer func() {
+		_ = cs.CoreV1().Pods("dup-a").Delete(context.Background(), probe.Name, metav1.DeleteOptions{})
+	}()
+	if uid := created.Spec.SecurityContext.RunAsUser; uid == nil || *uid != 1001 {
+		t.Errorf("the probe pod in the repeated namespace was admitted with runAsUser %v, want the injected 1001", uid)
 	}
 }

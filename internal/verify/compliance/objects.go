@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 )
 
 // fieldManager is the proof's server-side-apply ownership identity,
@@ -290,10 +292,11 @@ func servingCertDNSNames() []string {
 }
 
 // requireFreshCluster is the proof's one-shot guard: it refuses a
-// cluster that already carries the serving-cert secret. Nothing else
-// creates that secret (a real cluster's service-ca injects it; kind
-// has none) — so a cluster carrying it has carried the proof before,
-// and a second proof there would report a scan it never started.
+// cluster that already carries the serving-cert secret. Whichever
+// path mints that secret — the platform's service ca where the
+// cluster carries one, the proof itself where none does — a cluster
+// carrying it has carried the proof's operator before, and a second
+// proof there would report a scan it never started.
 func requireFreshCluster(ctx context.Context, cs kubernetes.Interface) error {
 	_, err := cs.CoreV1().Secrets(OperatorNamespace).Get(ctx, servingCertSecret, metav1.GetOptions{})
 	if err == nil {
@@ -303,6 +306,72 @@ func requireFreshCluster(ctx context.Context, cs kubernetes.Interface) error {
 		return fmt.Errorf("reading the %s/%s secret: %w", OperatorNamespace, servingCertSecret, err)
 	}
 	return nil
+}
+
+// serviceCASigningBundle reads the signing CA bundle the service-ca
+// layer's operand publishes, deciding the serving-cert path. A nil
+// return means no service ca: the proof mints the secret locally. A
+// bundle means the platform path: the proof waits for the signer to
+// mint the operator's secret and validates the chain against this
+// bundle. The ConfigMap's absence alone does not decide the path: the
+// layer's operator and operand Deployments are separate objects (the
+// layer applies the operator, the operator creates the operand, the
+// operand publishes the bundle), and a cluster that carries either
+// without the bundle is a broken or half-removed service-ca —
+// reported, never minted around, because a local mint there would
+// complete the proof without the annotation path it exists to
+// exercise. Anything else — a failed read, or a ConfigMap without its
+// data — fails the proof rather than guessing, because a wrong guess
+// either masks the annotation contract or starts an operator that
+// cannot stay up.
+func serviceCASigningBundle(ctx context.Context, cs kubernetes.Interface) ([]byte, error) {
+	cm, err := cs.CoreV1().ConfigMaps(serviceca.OperandNamespace).Get(ctx, serviceca.SigningCABundleConfigMap, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("reading the service-ca signing bundle (%s/%s): %w — cannot decide how the operator's serving-cert secret is minted", serviceca.OperandNamespace, serviceca.SigningCABundleConfigMap, err)
+	}
+	if apierrors.IsNotFound(err) {
+		present, err := presentServiceCADeployments(ctx, cs)
+		if err != nil {
+			return nil, err
+		}
+		if len(present) > 0 {
+			return nil, fmt.Errorf("the service-ca layer is present (%s) but the signing bundle %s/%s does not: the layer is broken or half-removed — re-run create so the layer converges, then prove a fresh cluster; the proof will not mint the operator's serving-cert secret itself on a cluster that carries the service-ca layer",
+				strings.Join(present, ", "), serviceca.OperandNamespace, serviceca.SigningCABundleConfigMap)
+		}
+		return nil, nil
+	}
+	caPEM := []byte(cm.Data[serviceca.SigningCABundleKey])
+	if len(caPEM) == 0 {
+		return nil, fmt.Errorf("the service-ca signing bundle %s/%s carries no %q data: the service-ca layer is half-applied — re-run create so the layer converges, then prove a fresh cluster", serviceca.OperandNamespace, serviceca.SigningCABundleConfigMap, serviceca.SigningCABundleKey)
+	}
+	return caPEM, nil
+}
+
+// presentServiceCADeployments reports which of the service-ca layer's
+// two Deployments exist: the operator the layer's own asset applies,
+// and the operand the operator self-applies. The bundle's absence
+// means no service-ca only when neither exists — either one alone
+// corroborates a service-ca whose bundle is missing. A read that
+// errors (beyond NotFound) fails the caller: the path decision cannot
+// be made against a cluster it cannot read.
+func presentServiceCADeployments(ctx context.Context, cs kubernetes.Interface) ([]string, error) {
+	deployments := []struct{ role, namespace, name string }{
+		{"operand", serviceca.OperandNamespace, serviceca.OperandDeployment},
+		{"operator", serviceca.OperatorNamespace, serviceca.OperatorDeployment},
+	}
+	var present []string
+	for _, d := range deployments {
+		_, err := cs.AppsV1().Deployments(d.namespace).Get(ctx, d.name, metav1.GetOptions{})
+		if err == nil {
+			present = append(present, fmt.Sprintf("the %s Deployment %s/%s", d.role, d.namespace, d.name))
+			continue
+		}
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		return nil, fmt.Errorf("reading the service-ca %s Deployment (%s/%s): %w — cannot decide how the operator's serving-cert secret is minted", d.role, d.namespace, d.name, err)
+	}
+	return present, nil
 }
 
 // createServingCert creates the serving-cert secret the operator's

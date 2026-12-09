@@ -2,11 +2,17 @@ package compliance
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +26,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 )
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the
@@ -52,6 +60,115 @@ type fakeAPIServer struct {
 	// scan whose results never arrive.
 	passResults int
 	failResults int
+	// serviceCA models the platform's service-ca when set: the
+	// signing bundle the layer's operand published (served from the
+	// signing-cabundle ConfigMap), and the keypair its signer mints
+	// into the proof's serving-cert secret once the operator's
+	// Deployment exists. Nil models no service-ca (the ConfigMap
+	// answers NotFound): the proof's local mint path.
+	serviceCA *fakeServiceCA
+	// signerNeverMints, when set, keeps the modeled signer from
+	// minting the serving-cert secret: the platform path's wait runs
+	// out of budget with the operator otherwise healthy.
+	signerNeverMints bool
+}
+
+// fakeServiceCA is the fake's service-ca: one CA published as the
+// signing bundle, and the serving keypair its signer mints with it.
+// The wrong-CA regression composes two of these — one CA's published
+// bundle with another CA's minted pair.
+type fakeServiceCA struct {
+	publishedPEM []byte
+	crtPEM       []byte
+	keyPEM       []byte
+}
+
+// newFakeServiceCA builds one service CA and the serving keypair its
+// signer mints for the operator's metrics Service: a leaf inside its
+// validity window, usable for server auth, signed by the CA. The
+// bundle the operand publishes is the CA alone, the shape the real
+// signer serves.
+func newFakeServiceCA(t *testing.T) *fakeServiceCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "fake-service-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafSerial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber: leafSerial,
+		Subject:      pkix.Name{CommonName: servingCertDNSNames()[2]},
+		DNSNames:     servingCertDNSNames(),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fakeServiceCA{
+		publishedPEM: caPEM,
+		crtPEM:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		keyPEM:       pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}),
+	}
+}
+
+// publishServiceCA turns the fake into a service-ca cluster: the
+// signing bundle ConfigMap the layer's operand publishes is served,
+// and the signer mints the proof's serving-cert secret once the
+// operator's Deployment exists — the actor the platform path's wait
+// drives, advanced inside the request handlers like every other
+// actor.
+func (a *fakeAPIServer) publishServiceCA(ca *fakeServiceCA) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.serviceCA = ca
+	a.store[serviceCABundleKey()] = &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": serviceca.SigningCABundleConfigMap, "namespace": serviceca.OperandNamespace},
+		"data":       map[string]any{serviceca.SigningCABundleKey: string(ca.publishedPEM)},
+	}}
+}
+
+func serviceCABundleKey() string {
+	return "/api/v1/namespaces/" + serviceca.OperandNamespace + "/configmaps/" + serviceca.SigningCABundleConfigMap
 }
 
 // The CSV names the fake's OLM installs: one real CSV, and one
@@ -164,7 +281,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		if sub, ok := a.store[subKey]; ok {
 			if _, found, _ := unstructured.NestedString(sub.Object, "status", "currentCSV"); !found {
 				_ = unstructured.SetNestedField(sub.Object, csvGhostName, "status", "currentCSV")
-				a.store[csvKey(csvInstalledName)] = &unstructured.Unstructured{Object: map[string]any{
+				a.store[csvKey()] = &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "operators.coreos.com/v1alpha1",
 					"kind":       "ClusterServiceVersion",
 					"metadata":   map[string]any{"name": csvInstalledName, "namespace": OperatorNamespace},
@@ -173,7 +290,7 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if a.csvSucceeds {
-		if csv, ok := a.store[csvKey(csvInstalledName)]; ok {
+		if csv, ok := a.store[csvKey()]; ok {
 			if _, found, _ := unstructured.NestedString(csv.Object, "status", "phase"); !found {
 				_ = unstructured.SetNestedField(csv.Object, "Succeeded", "status", "phase")
 				a.store[deploymentKey()] = &unstructured.Unstructured{Object: map[string]any{
@@ -185,8 +302,30 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// The platform's signer, on a service-ca cluster: the operator's
+	// addMetrics has created the annotated metrics Service by the time
+	// its Deployment exists, and the signer answers by minting the
+	// named secret — in the wire form the apiserver serves (secret
+	// data is base64 in JSON). signerNeverMints models a signer that
+	// never answers.
+	if a.serviceCA != nil && !a.signerNeverMints {
+		if _, deployed := a.store[deploymentKey()]; deployed {
+			if _, ok := a.store[secretKey()]; !ok {
+				a.store[secretKey()] = &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata":   map[string]any{"name": servingCertSecret, "namespace": OperatorNamespace},
+					"type":       "kubernetes.io/tls",
+					"data": map[string]any{
+						"tls.crt": base64.StdEncoding.EncodeToString(a.serviceCA.crtPEM),
+						"tls.key": base64.StdEncoding.EncodeToString(a.serviceCA.keyPEM),
+					},
+				}}
+			}
+		}
+	}
 	if a.createBundles {
-		if csv, ok := a.store[csvKey(csvInstalledName)]; ok {
+		if csv, ok := a.store[csvKey()]; ok {
 			if phase, _, _ := unstructured.NestedString(csv.Object, "status", "phase"); phase == "Succeeded" {
 				for _, bundle := range profileBundleNames() {
 					if _, ok := a.store[bundleKey(bundle)]; !ok {
@@ -335,8 +474,10 @@ func checkResult(name, status string) *unstructured.Unstructured {
 	}}
 }
 
-func csvKey(name string) string {
-	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/clusterserviceversions/" + name
+// csvKey is the one CSV the fake's OLM installs; the ghost
+// status.currentCSV value never materializes as an object.
+func csvKey() string {
+	return "/apis/operators.coreos.com/v1alpha1/namespaces/" + OperatorNamespace + "/clusterserviceversions/" + csvInstalledName
 }
 
 func deploymentKey() string {
@@ -353,6 +494,46 @@ func resultKey(name string) string {
 
 func secretKey() string {
 	return "/api/v1/namespaces/" + OperatorNamespace + "/secrets/" + servingCertSecret
+}
+
+// serviceCAOperandDeploymentKey and serviceCAOperatorDeploymentKey
+// are the service-ca layer's two Deployments, the objects whose
+// presence corroborates that the layer was applied even where its
+// signing bundle is missing.
+func serviceCAOperandDeploymentKey() string {
+	return "/apis/apps/v1/namespaces/" + serviceca.OperandNamespace + "/deployments/" + serviceca.OperandDeployment
+}
+
+func serviceCAOperatorDeploymentKey() string {
+	return "/apis/apps/v1/namespaces/" + serviceca.OperatorNamespace + "/deployments/" + serviceca.OperatorDeployment
+}
+
+// seedServiceCADeployment plants one of the service-ca layer's
+// Deployments in the fake's store: the corroboration shape, a
+// Deployment existing without the signing bundle.
+func (a *fakeAPIServer) seedServiceCADeployment(key, namespace, name string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.store[key] = &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+	}}
+}
+
+// servingCertWrites returns the trace's writes that could create or
+// mutate the serving-cert secret: a create POSTs to the namespace's
+// secrets collection (the trace never carries the created name), and
+// a server-side apply PATCHes by name.
+func servingCertWrites(calls []string) []string {
+	var writes []string
+	for _, call := range calls {
+		if strings.HasPrefix(call, "POST /api/v1/namespaces/"+OperatorNamespace+"/secrets") ||
+			strings.HasPrefix(call, "PATCH "+secretKey()) {
+			writes = append(writes, call)
+		}
+	}
+	return writes
 }
 
 func catalogSourceKey() string {
@@ -449,6 +630,7 @@ func testBudgets() budgets {
 		rollout:       5 * time.Second,
 		profileBundle: 5 * time.Second,
 		bindingReady:  5 * time.Second,
+		servingCert:   5 * time.Second,
 		scanResults:   5 * time.Second,
 	}
 }
@@ -532,6 +714,16 @@ func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	}
 	if configMapAt > catalogAt || podAt > catalogAt {
 		t.Errorf("the catalog server (ConfigMap %d, pod %d) was not staged before the CatalogSource apply (%d): the install must resolve against a serving catalog", configMapAt, podAt, catalogAt)
+	}
+
+	// Positive control for the no-write assertions the platform-path
+	// tests make through servingCertWrites: on the local path the
+	// proof creates the secret, so the helper must match that one
+	// create POST — a helper matching nothing would let every
+	// no-write assertion pass vacuously.
+	writes := servingCertWrites(calls)
+	if len(writes) != 1 || !strings.HasPrefix(writes[0], "POST ") {
+		t.Errorf("servingCertWrites = %v, want exactly the local mint's one create POST", writes)
 	}
 
 	// The staged catalog: the ConfigMap carries exactly the assembled
@@ -908,6 +1100,236 @@ func TestProveIsOneShot(t *testing.T) {
 		if !strings.HasPrefix(call, "GET ") {
 			t.Errorf("the refused second run mutated the cluster: %s", call)
 		}
+	}
+}
+
+// TestProvePlatformPathMintsThroughTheServiceCA pins the platform
+// path: on a cluster whose service-ca published its signing bundle,
+// the proof issues no serving-cert secret write of its own (the local
+// mint is what masked the annotation contract), the wait resolves on
+// the signer's mint, the minted keypair is validated against the
+// published bundle, and the one-shot guard still refuses a second
+// run — the platform-minted secret is the marker now.
+func TestProvePlatformPathMintsThroughTheServiceCA(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.publishServiceCA(newFakeServiceCA(t))
+	if err := runProve(t, api, testBudgets()); err != nil {
+		t.Fatalf("prove: %v", err)
+	}
+
+	// The platform-minted secret: present, and chaining to the
+	// published bundle (prove returning nil already ran that
+	// validation; this re-derives it independently).
+	secret := api.stored(secretKey())
+	if secret == nil {
+		t.Fatalf("no %s/%s secret stored", OperatorNamespace, servingCertSecret)
+	}
+	data := map[string][]byte{}
+	for k, v := range secret.Object["data"].(map[string]any) {
+		decoded, err := base64Decode(v.(string))
+		if err != nil {
+			t.Fatalf("secret field %s does not decode: %v", k, err)
+		}
+		data[k] = decoded
+	}
+	if err := serviceca.VerifyKeypairChain(data[corev1.TLSCertKey], data[corev1.TLSPrivateKeyKey], api.serviceCA.publishedPEM); err != nil {
+		t.Errorf("the platform-minted secret does not validate against the published bundle: %v", err)
+	}
+
+	// The proof wrote no secret: no create against the namespace's
+	// secrets collection and no apply against the named secret — the
+	// signer's mint is the only writer, and a local mint on this path
+	// would mask the annotation contract.
+	if writes := servingCertWrites(api.recordedCalls()); len(writes) > 0 {
+		t.Errorf("the proof wrote the serving-cert secret itself on the platform path: %v", writes)
+	}
+
+	// The platform path's wait sits between the CSV resolution and
+	// the CSV Succeeded wait: before the resolution a never-resolving
+	// Subscription would surface as a serving-cert timeout, and after
+	// Succeeded the wait would never run — the CSV cannot succeed
+	// while the operator restart-loops without the secret. The
+	// resolution reads the Subscription, the Succeeded wait reads the
+	// named CSV, and the secret wait's own read must fall between
+	// them (the one-shot guard's earlier secret read sits before both).
+	calls := api.recordedCalls()
+	subAt := slices.Index(calls, "GET "+subscriptionObjKey())
+	csvAt := slices.Index(calls, "GET "+csvKey())
+	if subAt < 0 || csvAt < 0 || subAt > csvAt {
+		t.Fatalf("calls = %v, want the resolution's Subscription read before the Succeeded wait's CSV read", calls)
+	}
+	if !slices.Contains(calls[subAt+1:csvAt], "GET "+secretKey()) {
+		t.Errorf("the platform path's serving-cert wait did not read the secret between the CSV resolution (call %d) and the CSV Succeeded wait (call %d) — the wait is misplaced: calls = %v", subAt, csvAt, calls)
+	}
+
+	// The one-shot guard holds on the platform path: the second run
+	// is refused by the platform-minted secret, and its refusal
+	// mutates nothing.
+	before := len(api.recordedCalls())
+	err := runProve(t, api, testBudgets())
+	if err == nil {
+		t.Fatal("a second prove on the same service-ca cluster succeeded, want the one-shot refusal")
+	}
+	if !strings.Contains(err.Error(), "one-shot") || !strings.Contains(err.Error(), servingCertSecret) {
+		t.Errorf("error = %v, want the one-shot refusal naming the %s secret", err, servingCertSecret)
+	}
+	for _, call := range api.recordedCalls()[before:] {
+		if !strings.HasPrefix(call, "GET ") {
+			t.Errorf("the refused second run mutated the cluster: %s", call)
+		}
+	}
+}
+
+// TestProvePlatformPathTimesOutWhenTheSignerNeverMints pins the
+// platform path's wait: a signer that never answers fails the proof
+// naming the secret and the remedy, with no fallback to a local mint
+// (the fallback is what masked the annotation path).
+func TestProvePlatformPathTimesOutWhenTheSignerNeverMints(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.publishServiceCA(newFakeServiceCA(t))
+	api.signerNeverMints = true
+	b := testBudgets()
+	b.servingCert = 1500 * time.Millisecond
+	err := runProve(t, api, b)
+	if err == nil {
+		t.Fatal("prove succeeded without the signer's mint, want the wait to fail")
+	}
+	for _, want := range []string{"was not minted", servingCertSecret, "service-ca signer"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q in it", err, want)
+		}
+	}
+	// No local fallback: the proof never wrote the secret.
+	if writes := servingCertWrites(api.recordedCalls()); len(writes) > 0 {
+		t.Errorf("the proof fell back to a local mint when the signer never answered: %v", writes)
+	}
+}
+
+// TestProvePlatformPathFailsAWrongCASecret pins the chain validation:
+// a secret minted by a CA the cluster never saw exists and pairs, but
+// does not chain to the published bundle — the proof fails at the
+// validation of the minted pair, not the wait.
+func TestProvePlatformPathFailsAWrongCASecret(t *testing.T) {
+	api := newFakeAPIServer(t)
+	// One CA's published bundle, another CA's minted pair.
+	published, foreign := newFakeServiceCA(t), newFakeServiceCA(t)
+	api.publishServiceCA(&fakeServiceCA{
+		publishedPEM: published.publishedPEM,
+		crtPEM:       foreign.crtPEM,
+		keyPEM:       foreign.keyPEM,
+	})
+	err := runProve(t, api, testBudgets())
+	if err == nil {
+		t.Fatal("prove succeeded on a secret chaining to a foreign CA, want the validation to fail it")
+	}
+	if !strings.Contains(err.Error(), "is not the secret the service ca should have minted") {
+		t.Errorf("error = %v, want the validation failure naming the service ca", err)
+	}
+}
+
+// TestProveFailsAHalfAppliedServiceCABundle pins one broken-bundle
+// shape: the ConfigMap exists but carries no data — the proof fails
+// naming the remedy instead of guessing, with no local mint.
+func TestProveFailsAHalfAppliedServiceCABundle(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.publishServiceCA(newFakeServiceCA(t))
+	// Empty the bundle's data: the ConfigMap exists, the key does not.
+	api.mu.Lock()
+	cm := api.store[serviceCABundleKey()]
+	cm.Object["data"] = map[string]any{}
+	api.mu.Unlock()
+
+	err := runProve(t, api, testBudgets())
+	if err == nil {
+		t.Fatal("prove succeeded on a half-applied service-ca bundle, want the refusal")
+	}
+	for _, want := range []string{"signing bundle", "half-applied"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q in it", err, want)
+		}
+	}
+	if writes := servingCertWrites(api.recordedCalls()); len(writes) > 0 {
+		t.Errorf("the proof fell back to a local mint on a half-applied bundle: %v", writes)
+	}
+}
+
+// TestProveFailsAMissingBundleUnderTheServiceCAOperand pins one
+// corroboration direction: the signing-bundle ConfigMap's absence
+// alone must not re-enable the local mint on a cluster that carries
+// the service-ca operand's Deployment — the operand and its bundle
+// are separate objects, and a cluster with one but not the other is a
+// broken or half-removed service-ca. The proof reports it instead of
+// minting around it.
+func TestProveFailsAMissingBundleUnderTheServiceCAOperand(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.seedServiceCADeployment(serviceCAOperandDeploymentKey(), serviceca.OperandNamespace, serviceca.OperandDeployment)
+
+	err := runProve(t, api, testBudgets())
+	if err == nil {
+		t.Fatal("prove succeeded without the signing bundle on a cluster carrying the service-ca operand, want the refusal")
+	}
+	for _, want := range []string{"signing bundle", serviceca.OperandDeployment, "half-removed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q in it", err, want)
+		}
+	}
+	if writes := servingCertWrites(api.recordedCalls()); len(writes) > 0 {
+		t.Errorf("the proof minted the serving-cert secret itself on a cluster carrying the service-ca operand: %v", writes)
+	}
+}
+
+// TestProveFailsAMissingBundleUnderTheServiceCAOperator pins the other
+// direction: the layer applies the operator Deployment itself (the
+// operand is the operator's own creation), so an operator without the
+// signing bundle is the same broken or half-removed service-ca — an
+// operator-only cluster is a partial install, not a fully removed
+// service-ca, and the local mint must stay off it.
+func TestProveFailsAMissingBundleUnderTheServiceCAOperator(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.seedServiceCADeployment(serviceCAOperatorDeploymentKey(), serviceca.OperatorNamespace, serviceca.OperatorDeployment)
+
+	err := runProve(t, api, testBudgets())
+	if err == nil {
+		t.Fatal("prove succeeded without the signing bundle on a cluster carrying the service-ca operator, want the refusal")
+	}
+	for _, want := range []string{"signing bundle", serviceca.OperatorDeployment, "half-removed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q in it", err, want)
+		}
+	}
+	if writes := servingCertWrites(api.recordedCalls()); len(writes) > 0 {
+		t.Errorf("the proof minted the serving-cert secret itself on a cluster carrying the service-ca operator: %v", writes)
+	}
+}
+
+// TestProveFailsWhenTheServiceCADeploymentReadFails pins the
+// corroboration's read failure: a Deployment GET that errors (not
+// NotFound) fails the proof with the "cannot decide" refusal and no
+// local mint — the path decision never guesses against a cluster it
+// cannot read.
+func TestProveFailsWhenTheServiceCADeploymentReadFails(t *testing.T) {
+	api := newFakeAPIServer(t)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.TrimSuffix(r.URL.Path, "/") == serviceCAOperandDeploymentKey() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		api.server.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	kubeconfig := writeKubeconfig(t, proxy.URL)
+	err := prove(context.Background(), Options{KubeconfigPath: kubeconfig, Log: slogDiscard()}, testBudgets())
+	if err == nil {
+		t.Fatal("prove succeeded when the operand Deployment read failed, want the refusal")
+	}
+	for _, want := range []string{"reading the service-ca operand Deployment", "cannot decide"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q in it", err, want)
+		}
+	}
+	if writes := servingCertWrites(api.recordedCalls()); len(writes) > 0 {
+		t.Errorf("the proof minted the serving-cert secret itself while unable to decide the path: %v", writes)
 	}
 }
 

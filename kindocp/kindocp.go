@@ -414,6 +414,7 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 		KubeconfigPath: kubeconfigPath,
 		Log:            log,
 		Settings:       c.cfg.Layers,
+		LayerNames:     plan.layerNames,
 	}
 	for _, layerName := range plan.layerNames {
 		l, ok := c.reg.Get(layerName)
@@ -836,6 +837,10 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		KubeconfigPath:    kubeconfigPath,
 		Log:               log,
 		Settings:          c.cfg.Layers,
+		// The recorded composition, so a layer whose check depends on
+		// what else was applied resolves the same list the create path
+		// did.
+		LayerNames: rec.Layers,
 	}
 	for _, layerName := range rec.Layers {
 		l, ok := c.reg.Get(layerName)

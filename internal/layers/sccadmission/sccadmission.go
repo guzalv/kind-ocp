@@ -22,11 +22,14 @@
 // cluster.
 //
 // Settings (`layers.scc-admission`, all optional): watchedNamespaces
-// (default [scc-probe, openshift-service-ca] — the neutral probe
-// namespace plus the service-ca layer's operand namespace, whose pods
-// need a UID injected to run; an override replaces the whole list, so
-// keep openshift-service-ca in it wherever the service-ca layer is
-// also applied), runAsUser (default 1001), and builderImage — which
+// (default [scc-probe] — a plainly generic probe namespace; the
+// service-ca layer's operand namespace is appended automatically when
+// the applied composition includes the service-ca layer, so an
+// override replaces only the user part of the list and can no longer
+// drop the operand out from under the layer that needs it; the
+// effective list is deduplicated in order, first occurrences kept),
+// runAsUser
+// (default 1001), and builderImage — which
 // must be one valid image reference carrying a sha256 digest, because
 // the value is interpolated into the Dockerfile of a cluster-admin
 // build.
@@ -38,6 +41,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,6 +53,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/internal/shell"
 	"github.com/guzalv/kind-ocp/layers"
 )
@@ -74,6 +79,21 @@ func defaultSettings() settings {
 	}
 }
 
+// dedupInOrder drops repeats from names, keeping each name's first
+// occurrence.
+func dedupInOrder(names []string) []string {
+	seen := make(map[string]struct{}, len(names))
+	kept := make([]string, 0, len(names))
+	for _, name := range names {
+		if _, repeat := seen[name]; repeat {
+			continue
+		}
+		seen[name] = struct{}{}
+		kept = append(kept, name)
+	}
+	return kept
+}
+
 func decodeSettings(env layers.Env) (settings, error) {
 	s := defaultSettings()
 	if err := env.DecodeSettings(Name, &s); err != nil {
@@ -86,6 +106,22 @@ func decodeSettings(env layers.Env) (settings, error) {
 		if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
 			return settings{}, fmt.Errorf("watchedNamespaces: %q is not a valid namespace name: %s", ns, strings.Join(errs, "; "))
 		}
+	}
+	// The effective list is deduplicated in order, each name's first
+	// occurrence kept: a repeated name would render two selector
+	// entries and run both probe loops twice for one namespace.
+	s.WatchedNamespaces = dedupInOrder(s.WatchedNamespaces)
+	// The service-ca layer's operand namespace is the one platform
+	// namespace whose pods need a UID injected at admission to run at
+	// all (its Deployment sets runAsNonRoot with no UID and its image
+	// runs as root). It rides along iff the applied composition
+	// includes the layer, appended after the user's list so an
+	// override replaces only the user part — the shape that keeps the
+	// full profile converging without consumer configuration while a
+	// consumer adding its own namespace can no longer drop the
+	// operand out from under the layer that needs it.
+	if slices.Contains(env.LayerNames, serviceca.Name) && !slices.Contains(s.WatchedNamespaces, serviceca.OperandNamespace) {
+		s.WatchedNamespaces = append(s.WatchedNamespaces, serviceca.OperandNamespace)
 	}
 	if s.RunAsUser <= 0 {
 		return settings{}, fmt.Errorf("runAsUser must be a positive (non-root) UID, got %d", s.RunAsUser)

@@ -46,9 +46,12 @@ explicit host, so it does not test hostless admission.
   `fsGroup` where the pod left them unset. It never denies a pod,
   and it does not evaluate `runAsNonRoot` (the pod-side gate that
   pairs with it in real OpenShift). Its default
-  watched namespaces are `scc-probe` and `openshift-service-ca` (the
-  service-ca layer's operand, whose pods need a UID injected to run);
-  an override replaces the whole list. The webhook's `failurePolicy`
+  watched namespace is `scc-probe` alone; wherever the applied
+  composition includes the `service-ca` layer, that layer's operand
+  namespace `openshift-service-ca` is appended to the effective list
+  automatically (its pods need a UID injected to run), and an
+  override replaces only the user part of the list. The webhook's
+  `failurePolicy`
   is `Ignore`: a failed webhook call does not block pod creation —
   the pod is admitted unmutated.
 - **service-ca** mints service-serving-cert secrets (the
@@ -94,14 +97,17 @@ profiles:                   # custom profiles
     layers: [olm, node-labels]
 layers:                     # per-layer settings
   scc-admission:
-    watchedNamespaces: [scc-probe, openshift-service-ca]
+    watchedNamespaces: [scc-probe]
     runAsUser: 1001
 ```
 
-Wherever the service-ca layer also applies, keep
-`openshift-service-ca` in `watchedNamespaces`: that layer's operand
-pods need a UID injected at admission, and a rollout without it
-fails naming this cause.
+Wherever the `service-ca` layer also applies, `openshift-service-ca`
+is part of the effective `watchedNamespaces` automatically: that
+layer's operand pods need a UID injected at admission, and an
+override that omits the name does not remove it (the override
+replaces only the user part of the list). The effective list is
+deduplicated in order — a name repeated in the override appears
+once.
 
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles

@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/guzalv/kind-ocp/assets"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/layers"
 )
 
@@ -34,14 +35,8 @@ func TestDecodeSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := defaultWatchedNamespaces
-		if len(s.WatchedNamespaces) != len(want) {
+		if !slices.Equal(s.WatchedNamespaces, want) {
 			t.Errorf("watchedNamespaces = %v, want the default %v", s.WatchedNamespaces, want)
-		} else {
-			for i, ns := range want {
-				if s.WatchedNamespaces[i] != ns {
-					t.Errorf("watchedNamespaces = %v, want the default %v", s.WatchedNamespaces, want)
-				}
-			}
 		}
 		if s.RunAsUser != defaultRunAsUser {
 			t.Errorf("runAsUser = %d, want the default %d", s.RunAsUser, defaultRunAsUser)
@@ -51,13 +46,121 @@ func TestDecodeSettings(t *testing.T) {
 		}
 	})
 
+	// The effective watched list is the user's list plus the
+	// service-ca operand namespace iff the applied composition
+	// includes the service-ca layer — the one platform namespace
+	// whose pods need the UID injection, appended so an override
+	// cannot drop it out from under the layer that needs it.
+	compositionWithServiceCA := []string{"node-labels", serviceca.Name, Name}
+	compositionWithoutServiceCA := []string{"node-labels", Name}
+
+	t.Run("a service-ca composition appends the operand namespace to the default", func(t *testing.T) {
+		s, err := decodeSettings(layers.Env{LayerNames: compositionWithServiceCA})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{defaultWatchedNamespace, serviceca.OperandNamespace}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want the default plus %s", s.WatchedNamespaces, serviceca.OperandNamespace)
+		}
+	})
+
+	t.Run("a composition without service-ca gains no namespace", func(t *testing.T) {
+		s, err := decodeSettings(layers.Env{LayerNames: compositionWithoutServiceCA})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(s.WatchedNamespaces, defaultWatchedNamespaces) {
+			t.Errorf("watchedNamespaces = %v, want the default %v unchanged (the composition adds nothing)", s.WatchedNamespaces, defaultWatchedNamespaces)
+		}
+	})
+
+	t.Run("an override replaces the user part, the composition appends after it", func(t *testing.T) {
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [stackrox, scc-probe]\n")
+		env.LayerNames = compositionWithServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"stackrox", "scc-probe", serviceca.OperandNamespace}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want the override plus the appended %s", s.WatchedNamespaces, serviceca.OperandNamespace)
+		}
+	})
+
+	t.Run("an override already carrying the operand namespace under service-ca is kept verbatim", func(t *testing.T) {
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [stackrox, "+serviceca.OperandNamespace+"]\n")
+		env.LayerNames = compositionWithServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"stackrox", serviceca.OperandNamespace}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want the override verbatim %v (the name is already present; no duplicate is appended)", s.WatchedNamespaces, want)
+		}
+	})
+
+	t.Run("an override carrying the operand namespace without service-ca is kept verbatim", func(t *testing.T) {
+		// The composition only ever adds; it never removes.
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [stackrox, "+serviceca.OperandNamespace+"]\n")
+		env.LayerNames = compositionWithoutServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"stackrox", serviceca.OperandNamespace}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want the override verbatim %v (a composition without service-ca removes nothing)", s.WatchedNamespaces, want)
+		}
+	})
+
+	t.Run("non-adjacent repeats in the override collapse to first occurrences", func(t *testing.T) {
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [team-b, team-a, team-b]\n")
+		env.LayerNames = compositionWithoutServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"team-b", "team-a"}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want the repeats collapsed in order to %v", s.WatchedNamespaces, want)
+		}
+	})
+
+	t.Run("repeats collapse before the composition appends", func(t *testing.T) {
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [team-b, team-a, team-b]\n")
+		env.LayerNames = compositionWithServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"team-b", "team-a", serviceca.OperandNamespace}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want the repeats collapsed then %s appended", s.WatchedNamespaces, serviceca.OperandNamespace)
+		}
+	})
+
+	t.Run("a repeated operand name in the override appears once", func(t *testing.T) {
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [team-a, "+serviceca.OperandNamespace+", team-b, "+serviceca.OperandNamespace+"]\n")
+		env.LayerNames = compositionWithServiceCA
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"team-a", serviceca.OperandNamespace, "team-b"}
+		if !slices.Equal(s.WatchedNamespaces, want) {
+			t.Errorf("watchedNamespaces = %v, want each name once in first-occurrence order %v (no second %s appended)", s.WatchedNamespaces, want, serviceca.OperandNamespace)
+		}
+	})
+
 	t.Run("every setting is overridable and the rest keep their defaults", func(t *testing.T) {
 		s, err := decodeSettings(envWithSettings(t,
 			"scc-admission:\n  watchedNamespaces: [stackrox, scc-probe]\n  runAsUser: 10007\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(s.WatchedNamespaces) != 2 || s.WatchedNamespaces[0] != "stackrox" || s.WatchedNamespaces[1] != "scc-probe" {
+		if !slices.Equal(s.WatchedNamespaces, []string{"stackrox", "scc-probe"}) {
 			t.Errorf("watchedNamespaces = %v, want the override", s.WatchedNamespaces)
 		}
 		if s.RunAsUser != 10007 {
@@ -79,6 +182,14 @@ func TestDecodeSettings(t *testing.T) {
 		_, err := decodeSettings(envWithSettings(t, "scc-admission:\n  watchedNamespaces: []\n"))
 		if err == nil || !strings.Contains(err.Error(), "watchedNamespaces") {
 			t.Fatalf("decodeSettings(empty watch list) = %v, want a rejection", err)
+		}
+		// The composition's append must not rescue an empty override:
+		// the user part has to name at least one namespace.
+		env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: []\n")
+		env.LayerNames = compositionWithServiceCA
+		_, err = decodeSettings(env)
+		if err == nil || !strings.Contains(err.Error(), "watchedNamespaces") {
+			t.Fatalf("decodeSettings(empty watch list under service-ca) = %v, want the same rejection", err)
 		}
 	})
 
@@ -138,6 +249,46 @@ func TestDecodeSettings(t *testing.T) {
 			t.Fatalf("decodeSettings(registry with port) = %v, want it accepted", err)
 		}
 	})
+}
+
+// TestDedupRendersEachWatchedNamespaceOnce carries the dedup contract
+// through the whole render: a watched list with non-adjacent repeats
+// (under a service-ca composition, so the appended operand namespace
+// rides along) renders one selector entry and one namespace object per
+// name, and the registration drift check accepts the layer's own
+// render.
+func TestDedupRendersEachWatchedNamespaceOnce(t *testing.T) {
+	env := envWithSettings(t, "scc-admission:\n  watchedNamespaces: [team-b, team-a, team-b]\n")
+	env.LayerNames = []string{"node-labels", serviceca.Name, Name}
+	s, err := decodeSettings(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mwc := mutatingWebhookConfiguration(s, nil)
+	var typed admissionregv1.MutatingWebhookConfiguration
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(mwc.Object, &typed); err != nil {
+		t.Fatal(err)
+	}
+	values := typed.Webhooks[0].NamespaceSelector.MatchExpressions[0].Values
+	want := []string{"team-b", "team-a", serviceca.OperandNamespace}
+	if !slices.Equal(values, want) {
+		t.Errorf("selector Values = %v, want exactly %v (one entry per name, first-occurrence order)", values, want)
+	}
+
+	names := map[string]int{}
+	for _, obj := range namespaceObjects(s) {
+		names[obj.GetName()]++
+	}
+	for _, name := range want {
+		if names[name] != 1 {
+			t.Errorf("namespace object %q appears %d times, want once (objects: %v)", name, names[name], names)
+		}
+	}
+
+	if problems := registrationDriftProblems(&typed, s); len(problems) > 0 {
+		t.Errorf("the drift check rejects the layer's own render: %v", problems)
+	}
 }
 
 // The deployment sets one env variable; the webhook reads it by name.
