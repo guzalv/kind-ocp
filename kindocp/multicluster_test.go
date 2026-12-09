@@ -70,10 +70,10 @@ type rendezvousLayer struct {
 
 func newRendezvousLayer(count int) *rendezvousLayer {
 	return &rendezvousLayer{
-		name:     "rendezvous",
-		count:    count,
-		timeout:  10 * time.Second,
-		release:  make(chan struct{}),
+		name:    "rendezvous",
+		count:   count,
+		timeout: 10 * time.Second,
+		release: make(chan struct{}),
 	}
 }
 

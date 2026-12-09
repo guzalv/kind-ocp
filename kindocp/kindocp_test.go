@@ -250,7 +250,7 @@ type recordingLayer struct {
 	applied    []string
 	verified   []layers.Env
 	verifyErr  error
-	applyErrAt string // cluster name that fails on Apply
+	applyErrAt string                      // cluster name that fails on Apply
 	onApply    func(cluster, layer string) // optional, called on every Apply
 }
 
