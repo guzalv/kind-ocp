@@ -2050,7 +2050,30 @@ Decisions beyond the sources:
   under `.github/` (the actions' own JSON assembly simplifies in
   an authorized session once the flag ships — separate change).
 
-- [x] **Fully parallel create.** `create --count N` provisions
+  Delivered. `-o json` emits one object per cluster — the table's fields
+  plus `kubeconfig`, the state copy's walk-verified path, identical to
+  what the `kubeconfig` command prints when the copy exists and null
+  when it does not; `list` never re-exports and never contacts the
+  provisioner for it, and a copy that exists but does not verify fails
+  the whole command closed, and so does a copy whose verified path is
+  not valid UTF-8: the JSON encoder would replace such bytes and name
+  a path the state checks never verified, so the refusal keeps every
+  emitted path a verified one (the table and the `kubeconfig`
+  command are unaffected; such a path arises when a trusted alias
+  resolves into a name that is not valid UTF-8 — legal in Linux
+  paths, pinned by a regression that skips on filesystems that
+  refuse such names). The field set is pinned by a unit golden
+  across the cluster classes (complete, pending, unmanaged, missing,
+  absent kubeconfig, unmanaged-with-exported-kubeconfig) and by
+  integration assertions that the JSON parses,
+  agrees with the table's cluster set, emits exactly the seven
+  fields, and carries the `kubeconfig` command's path; the default
+  table is byte-identical (the action's
+  first-column parse is the consumer it must not disturb). The settled
+  kubeconfig semantics are documented on the flag's help text, pinned by
+  test.
+
+- [ ] **Fully parallel create.** `create --count N` provisions
   cluster 1 alone first, then clusters 2..N concurrently, so every
   run costs about twice one cluster's time regardless of N — a
   serial price paid on the normal path to protect against an
@@ -2111,15 +2134,18 @@ Decisions beyond the sources:
   second cluster at its layer); the rendezvous now counts Applies
   inside Apply at once, requires all three, is pinned to fail a
   sequential wave, and the create test was renamed to match;
-  recordingLayer's unsynchronized appends are mutex-guarded, as are
-  two more test doubles the wider wave exposed (imageNeedingLayer's
-  loaded flag, the swapped-kubeconfig closure's call counts); layer
-  order is asserted within each cluster only; `go test -race ./...`
-  is green across all 40 packages. The openshift-api-crds cold fetch
-  runs under a single flight per cache directory (process-wide; the
-  directory name embeds the pin), pinned by a counting-transport
-  test: three concurrent cold loads issue exactly one request per
-  source, exactly one caller fetching. Integration gate run cold —
+  recordingLayer's unsynchronized appends are mutex-guarded, as is
+  the swapped-kubeconfig closure's call counts (its optional Apply
+  hook carries the per-cluster order assertions over a test-local
+  log); layer order is asserted within each cluster only;
+  `go test -race ./...` is green across all 40 packages. The
+  openshift-api-crds cold fetch runs under a single flight per cache
+  directory (process-wide; the directory name embeds the pin) that
+  shares the one attempt — a failed one included — with the
+  overlapping callers, pinned by counting-transport tests: three
+  concurrent cold loads issue exactly one request per source with
+  exactly one caller fetching, and a cold wave whose fetch fails
+  shares that one failed request while a later call retries it. Integration gate run cold —
   reset recorded: `docker network rm kind`; `docker image rm
   kindest/node@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed`,
   both verified absent before the run — and TestCreateCountThreeConcurrent
@@ -2134,29 +2160,6 @@ Decisions beyond the sources:
   Docs: the Create doc comment, the Provisioner interface comment,
   reference.md's create semantics, §3.5's wave description, §5.2's
   limiter sentence, and the CLI create help.
-
-  Delivered. `-o json` emits one object per cluster — the table's fields
-  plus `kubeconfig`, the state copy's walk-verified path, identical to
-  what the `kubeconfig` command prints when the copy exists and null
-  when it does not; `list` never re-exports and never contacts the
-  provisioner for it, and a copy that exists but does not verify fails
-  the whole command closed, and so does a copy whose verified path is
-  not valid UTF-8: the JSON encoder would replace such bytes and name
-  a path the state checks never verified, so the refusal keeps every
-  emitted path a verified one (the table and the `kubeconfig`
-  command are unaffected; such a path arises when a trusted alias
-  resolves into a name that is not valid UTF-8 — legal in Linux
-  paths, pinned by a regression that skips on filesystems that
-  refuse such names). The field set is pinned by a unit golden
-  across the cluster classes (complete, pending, unmanaged, missing,
-  absent kubeconfig, unmanaged-with-exported-kubeconfig) and by
-  integration assertions that the JSON parses,
-  agrees with the table's cluster set, emits exactly the seven
-  fields, and carries the `kubeconfig` command's path; the default
-  table is byte-identical (the action's
-  first-column parse is the consumer it must not disturb). The settled
-  kubeconfig semantics are documented on the flag's help text, pinned by
-  test.
 
 ## 10. Strimzi operator starter — design record
 

@@ -207,14 +207,9 @@ const imageNeedingRef = "localhost/kind-ocp/needs-image:test"
 
 // imageNeedingLayer models a layer like scc-admission that builds a
 // local image: it refuses to run without the image-building and
-// image-loading services and exercises both when it has them. Its
-// flag is mutex-guarded: create's concurrent wave calls into one
-// instance from several goroutines.
+// image-loading services and exercises both when it has them.
 type imageNeedingLayer struct {
 	name string
-
-	mu     sync.Mutex
-	loaded bool
 }
 
 func (l *imageNeedingLayer) Name() string { return l.name }
@@ -232,9 +227,6 @@ func (l *imageNeedingLayer) Apply(ctx context.Context, env layers.Env) error {
 	if err := env.LoadImage(ctx, imageNeedingRef); err != nil {
 		return err
 	}
-	l.mu.Lock()
-	l.loaded = true
-	l.mu.Unlock()
 	return nil
 }
 
@@ -259,6 +251,7 @@ type recordingLayer struct {
 	verified   []layers.Env
 	verifyErr  error
 	applyErrAt string // cluster name that fails on Apply
+	onApply    func(cluster, layer string) // optional, called on every Apply
 }
 
 func (l *recordingLayer) Name() string { return l.name }
@@ -267,7 +260,11 @@ func (l *recordingLayer) Apply(_ context.Context, env layers.Env) error {
 	l.mu.Lock()
 	l.applied = append(l.applied, env.ClusterName)
 	fail := l.applyErrAt == env.ClusterName
+	onApply := l.onApply
 	l.mu.Unlock()
+	if onApply != nil {
+		onApply(env.ClusterName, l.name)
+	}
 	if fail {
 		return errors.New("apply exploded")
 	}
@@ -295,49 +292,6 @@ func (l *recordingLayer) verifiedEnvs() []layers.Env {
 	defer l.mu.Unlock()
 	return slices.Clone(l.verified)
 }
-
-// applyOrderLog records the ordered stream of cluster/layer Apply
-// events across every layer that shares it. The wave's goroutines
-// append under the mutex, so the order across clusters is whatever
-// the wave did; only the order within one cluster is meaningful.
-type applyOrderLog struct {
-	mu     sync.Mutex
-	events []string // "cluster/layer"
-}
-
-func (l *applyOrderLog) record(cluster, layer string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.events = append(l.events, cluster+"/"+layer)
-}
-
-// layersFor returns the layer names one cluster applied, in order.
-func (l *applyOrderLog) layersFor(cluster string) []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var layers []string
-	for _, e := range l.events {
-		if layer, ok := strings.CutPrefix(e, cluster+"/"); ok {
-			layers = append(layers, layer)
-		}
-	}
-	return layers
-}
-
-// orderLayer records its Applies into a shared applyOrderLog.
-type orderLayer struct {
-	name string
-	log  *applyOrderLog
-}
-
-func (l *orderLayer) Name() string { return l.name }
-
-func (l *orderLayer) Apply(_ context.Context, env layers.Env) error {
-	l.log.record(env.ClusterName, l.name)
-	return nil
-}
-
-func (l *orderLayer) Verify(_ context.Context, _ layers.Env) error { return nil }
 
 // exportHookProvisioner wraps a provisioner and runs hook during
 // ExportKubeconfig — the seam for interference between two of verify's
@@ -460,9 +414,18 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	cfg := testConfig(t, 2, "full")
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
-	order := &applyOrderLog{}
-	l1 := &orderLayer{name: "one", log: order}
-	l2 := &orderLayer{name: "two", log: order}
+	// The wave's goroutines append under one mutex, so the order
+	// across clusters is whatever the wave did; only the order within
+	// one cluster is meaningful.
+	var orderMu sync.Mutex
+	order := map[string][]string{} // cluster → applied layer names, in order
+	note := func(cluster, layer string) {
+		orderMu.Lock()
+		defer orderMu.Unlock()
+		order[cluster] = append(order[cluster], layer)
+	}
+	l1 := &recordingLayer{name: "one", onApply: note}
+	l2 := &recordingLayer{name: "two", onApply: note}
 	for _, l := range []layers.Layer{l1, l2} {
 		if err := reg.Register(l); err != nil {
 			t.Fatal(err)
@@ -482,7 +445,7 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	// clusters the order is unordered — both clusters run in one
 	// concurrent wave.
 	for _, cluster := range []string{"p-1", "p-2"} {
-		if got := order.layersFor(cluster); !slices.Equal(got, []string{"one", "two"}) {
+		if got := order[cluster]; !slices.Equal(got, []string{"one", "two"}) {
 			t.Errorf("%s applied %v, want [one two] in order", cluster, got)
 		}
 	}
@@ -561,12 +524,6 @@ func TestCreateBindsImageServicesByProvisionerCapability(t *testing.T) {
 		client := newClient(t, prov, needsImage)
 		if _, err := client.Create(ctx); err != nil {
 			t.Fatal(err)
-		}
-		needsImage.mu.Lock()
-		loaded := needsImage.loaded
-		needsImage.mu.Unlock()
-		if !loaded {
-			t.Error("the layer saw no image services; Apply gets both when the provisioner implements the capabilities")
 		}
 		wantLoads := []loadedImage{
 			{cluster: "p-1", ref: imageNeedingRef},
