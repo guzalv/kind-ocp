@@ -28,10 +28,11 @@ func TestRegistrationOrder(t *testing.T) {
 	}
 }
 
-// Exactly the three layers that build images carry the
-// ImageBuildingLayer marker: create's buildx gate fires on the
-// marker, so a new image-building layer without it would silently
-// skip the check.
+// The layers carrying the ImageBuildingLayer marker are exactly the
+// three that build images: create's buildx gate fires on the marker,
+// so this pins the set against drift. It cannot catch a new layer
+// that calls Env.BuildImage without marking itself — that contract
+// is the marker's doc in layers/layer.go, enforced at review time.
 func TestImageBuildingLayers(t *testing.T) {
 	reg := NewRegistry()
 	want := []string{"monitoring", "route-shim", "scc-admission"}

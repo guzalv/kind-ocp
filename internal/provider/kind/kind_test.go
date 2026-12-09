@@ -927,8 +927,27 @@ func TestDockerAvailableNamesTheMissingPiece(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "the Docker daemon is not reachable") {
 			t.Fatalf("dockerAvailable(dead daemon) = %v, want the daemon message", err)
 		}
-		if err == nil || !strings.Contains(err.Error(), "DOCKER_HOST=unix:///no/such.sock") {
-			t.Errorf("the daemon message must name DOCKER_HOST: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "DOCKER_HOST override unix:///no/such.sock") {
+			t.Errorf("the daemon message must name the DOCKER_HOST override: %v", err)
+		}
+	})
+	t.Run("a found-but-unusable CLI surfaces the lookup error", func(t *testing.T) {
+		// A relative PATH entry: LookPath finds the binary but
+		// refuses a relative result, and the fix is the PATH entry,
+		// not installing Docker.
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "docker")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		t.Setenv("PATH", ".")
+		err := dockerAvailable()
+		if err == nil || !strings.Contains(err.Error(), "locating the docker CLI") {
+			t.Fatalf("dockerAvailable(relative PATH) = %v, want the lookup error", err)
+		}
+		if strings.Contains(err.Error(), "install Docker") {
+			t.Errorf("a relative PATH entry must not advise installing Docker: %v", err)
 		}
 	})
 	t.Run("CLI and daemon present", func(t *testing.T) {

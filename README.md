@@ -58,8 +58,10 @@ The quick start needs:
   quay.io and fetch upstream manifests from GitHub.
 
 A command that needs a missing prerequisite aborts with what to
-fix; the buildx plugin is required only when a selected layer
-builds images (profile `minimal` builds nothing).
+fix: every command checks the Docker CLI and daemon, and `create`
+requires the buildx plugin only when a selected layer builds
+images (profile `minimal` builds nothing). The remaining items —
+kubectl, network access — are on you.
 
 Platforms: linux/amd64 and macOS with Docker Desktop. On arm64 hosts
 the full profile's service-ca image is amd64-only and runs only

@@ -221,17 +221,22 @@ func (l *lifecycleOnlyProvisioner) ExportKubeconfig(ctx context.Context, name st
 }
 
 // buildxProbeProvisioner adds the BuildPrereqChecker capability to the
-// fake provisioner, with a controllable probe result and a count of the
-// probes create ran.
+// fake provisioner, with a controllable probe result and counts of the
+// probes create ran and the host-limit tunes it reached.
 type buildxProbeProvisioner struct {
 	*fakeProvisioner
 	probed   int
+	raised   int
 	probeErr error
 }
 
 func (b *buildxProbeProvisioner) CheckBuildPrereq(ctx context.Context) error {
 	b.probed++
 	return b.probeErr
+}
+
+func (b *buildxProbeProvisioner) RaiseHostLimits(ctx context.Context) {
+	b.raised++
 }
 
 // imageNeedingRef is the reference the image-needing test layer loads.
@@ -3113,9 +3118,13 @@ func TestCreateGatesOnTheBuildPrerequisite(t *testing.T) {
 		return client, prov
 	}
 
-	t.Run("an image-building layer is refused before any cluster exists", func(t *testing.T) {
-		client, prov := newClient(t, testConfig(t, 2, "full"), &imageNeedingLayer{name: "needs-image"})
-		prov.probeErr = errors.New("plugin not discoverable")
+	t.Run("an image-building layer is refused before any side effect", func(t *testing.T) {
+		cfg := testConfig(t, 2, "full")
+		client, prov := newClient(t, cfg, &imageNeedingLayer{name: "needs-image"})
+		// The runtime's refusal carries its own remedy, the shape the
+		// kind provisioner's probe error has; the client must pass it
+		// through while naming the layers that pulled it in.
+		prov.probeErr = errors.New("the buildx CLI plugin is not discoverable: exit status 1 — install it (https://github.com/docker/buildx#installing)")
 		_, err := client.Create(ctx)
 		if err == nil || !strings.Contains(err.Error(), "needs-image") ||
 			!strings.Contains(err.Error(), "buildx") ||
@@ -3128,15 +3137,24 @@ func TestCreateGatesOnTheBuildPrerequisite(t *testing.T) {
 		if len(prov.created) != 0 {
 			t.Errorf("clusters created (%v) before the prerequisite probe; want none", prov.created)
 		}
+		// The gate precedes the state store and the host tune: a
+		// refusal leaves no state root behind and never touches host
+		// limits.
+		if _, statErr := os.Stat(cfg.StateRoot); !os.IsNotExist(statErr) {
+			t.Errorf("state root %s exists after the refusal (stat err %v); want nothing created", cfg.StateRoot, statErr)
+		}
+		if prov.raised != 0 {
+			t.Errorf("host-limit tunes = %d after the refusal; want none", prov.raised)
+		}
 	})
 
-	t.Run("a passing probe lets the create proceed", func(t *testing.T) {
-		client, prov := newClient(t, testConfig(t, 1, "full"), &imageNeedingLayer{name: "needs-image"})
+	t.Run("a passing probe lets the create proceed, one probe per run", func(t *testing.T) {
+		client, prov := newClient(t, testConfig(t, 2, "full"), &imageNeedingLayer{name: "needs-image"})
 		if _, err := client.Create(ctx); err != nil {
 			t.Fatalf("create: %v", err)
 		}
 		if prov.probed != 1 {
-			t.Errorf("probes = %d, want exactly one", prov.probed)
+			t.Errorf("probes = %d, want one probe for the whole run, not one per cluster", prov.probed)
 		}
 	})
 
@@ -3148,6 +3166,30 @@ func TestCreateGatesOnTheBuildPrerequisite(t *testing.T) {
 		}
 		if prov.probed != 0 {
 			t.Errorf("probes = %d, want none for a non-building layer set", prov.probed)
+		}
+	})
+
+	t.Run("a custom profile that selects no building layer never probes", func(t *testing.T) {
+		// The registry holds a building layer too: selecting only the
+		// plain one must not fire the probe — the gate reads the
+		// selected set, not the whole registry.
+		cfg := testConfig(t, 1, "plain-only")
+		cfg.Profiles["plain-only"] = config.Profile{Layers: []string{"plain"}}
+		reg := layers.NewRegistry()
+		if err := reg.Register(&recordingLayer{name: "plain"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Register(&imageNeedingLayer{name: "zz-builds"}); err != nil {
+			t.Fatal(err)
+		}
+		prov := &buildxProbeProvisioner{fakeProvisioner: newFakeProvisioner(), probeErr: errors.New("plugin not discoverable")}
+		client := newTestClient(t, cfg, reg, prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		if _, err := client.Create(ctx); err != nil {
+			t.Fatalf("create = %v, want success: the selected profile builds nothing", err)
+		}
+		if prov.probed != 0 {
+			t.Errorf("probes = %d, want none — the building layer is registered but not selected", prov.probed)
 		}
 	})
 

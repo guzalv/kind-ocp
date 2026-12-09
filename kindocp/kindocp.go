@@ -279,7 +279,11 @@ func (c *Client) checkBuildPrereq(ctx context.Context, plans []clusterPlan) erro
 		return nil
 	}
 	if err := checker.CheckBuildPrereq(ctx); err != nil {
-		return fmt.Errorf("the selected layer(s) %s build images and need the buildx CLI plugin: %w — install it (https://github.com/docker/buildx#installing) or use a profile that builds nothing (for example minimal)",
+		// The runtime's error carries its own remedy (the kind
+		// provisioner names the buildx plugin and its install URL);
+		// this side names the layers that pulled the requirement in
+		// and the profile escape.
+		return fmt.Errorf("the selected layer(s) %s build images: %w — otherwise use a profile that builds nothing (for example minimal)",
 			strings.Join(building, ", "), err)
 	}
 	return nil

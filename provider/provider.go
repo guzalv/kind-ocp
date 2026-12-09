@@ -55,9 +55,14 @@ type ImageBuilder interface {
 // image builds need a prerequisite beyond the daemon itself (the
 // docker runtime's buildx CLI plugin): create probes it once, before
 // the first cluster, and only when a selected layer builds images.
+// The probe verifies that the prerequisite responds — not that every
+// flag the runtime's own BuildImage passes is supported; a runtime
+// whose build command differs must verify what that command needs.
 type BuildPrereqChecker interface {
 	// CheckBuildPrereq verifies everything BuildImage will need that
-	// BuildImage itself would report only mid-build. Bounded by ctx.
+	// BuildImage itself would report only mid-build, carrying its own
+	// remedy in the error. Bounded by ctx; a canceled context is
+	// returned as-is, never labeled a missing prerequisite.
 	CheckBuildPrereq(ctx context.Context) error
 }
 

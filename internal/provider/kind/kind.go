@@ -221,11 +221,17 @@ func (p *Provisioner) BuildImage(ctx context.Context, ref, contextDir string) er
 // build` resolves the buildx CLI plugin at invocation, so `docker
 // buildx version` — the same resolution, DOCKER_CONFIG included, and
 // needing no daemon — names a missing plugin before any cluster
-// exists instead of failing every BuildImage mid-run.
+// exists instead of failing every BuildImage mid-run. The install
+// remedy lives here, in the one package that knows the runtime is
+// Docker.
 func (p *Provisioner) CheckBuildPrereq(ctx context.Context) error {
 	run := p.dockerRun()
 	if _, err := run(ctx, "buildx", "version"); err != nil {
-		return fmt.Errorf("docker buildx version: %w", err)
+		// A canceled context is the caller's, not a missing plugin.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("the buildx CLI plugin is not discoverable (docker buildx version failed): %w — install it (https://github.com/docker/buildx#installing)", err)
 	}
 	return nil
 }
@@ -629,20 +635,27 @@ func clusterConfig(opts provider.CreateOptions) *v1alpha4.Cluster {
 }
 
 // dockerAvailable names which Docker prerequisite is missing and
-// what to do about it: the CLI on PATH (install Docker) or the
-// daemon (start it; DOCKER_HOST names where the CLI looked). New
-// calls it before anything else, so every command's first failure
-// is this message rather than a mid-run docker error.
+// what to do about it: the CLI on PATH (install Docker, or resolve
+// the lookup error it names) or the daemon's reachability from that
+// CLI (DOCKER_HOST names the override in effect, not necessarily
+// the endpoint — a Docker context can choose that too). New calls
+// it before anything else, so every command's first failure is
+// this message rather than a mid-run docker error.
 func dockerAvailable() error {
 	if _, err := exec.LookPath("docker"); err != nil {
-		return fmt.Errorf("docker CLI not on PATH — install Docker: https://docs.docker.com/get-docker/")
+		if errors.Is(err, exec.ErrNotFound) {
+			return fmt.Errorf("docker CLI not on PATH — install Docker: https://docs.docker.com/get-docker/")
+		}
+		// Not a missing binary (a relative PATH entry, a permission
+		// gap): the lookup error names the real fix.
+		return fmt.Errorf("locating the docker CLI on PATH: %w", err)
 	}
 	if out, err := exec.Command("docker", "info").CombinedOutput(); err != nil {
 		host := os.Getenv("DOCKER_HOST")
 		if host == "" {
 			host = "unset"
 		}
-		return fmt.Errorf("the Docker daemon is not reachable (docker info failed; DOCKER_HOST=%s) — start the daemon: %v: %s",
+		return fmt.Errorf("the Docker daemon is not reachable from the docker CLI (docker info failed; DOCKER_HOST override %s): %w: %s",
 			host, err, commandTail(out))
 	}
 	return nil
