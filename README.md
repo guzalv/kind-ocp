@@ -57,8 +57,9 @@ The quick start needs:
 - network access: the layers pull images from Docker Hub and
   quay.io and fetch upstream manifests from GitHub.
 
-From a checkout, `make check-prereqs` checks the Docker, buildx,
-and kubectl items above and reports what is missing.
+A command that needs a missing prerequisite aborts with what to
+fix; the buildx plugin is required only when a selected layer
+builds images (profile `minimal` builds nothing).
 
 Platforms: linux/amd64 and macOS with Docker Desktop. On arm64 hosts
 the full profile's service-ca image is amd64-only and runs only
