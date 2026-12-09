@@ -2,11 +2,17 @@ package compliance
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +26,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 )
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the
@@ -52,6 +60,159 @@ type fakeAPIServer struct {
 	// scan whose results never arrive.
 	passResults int
 	failResults int
+	// serviceCA models the platform's service-ca when set: the
+	// signing bundle the layer's operand published (served from the
+	// signing-cabundle ConfigMap), and the keypair its signer mints
+	// into the proof's serving-cert secret once the operator's
+	// Deployment exists. Nil models no service-ca (the ConfigMap
+	// answers NotFound): the proof's local mint path.
+	serviceCA *fakeServiceCA
+	// signerNeverMints, when set, keeps the modeled signer from
+	// minting the serving-cert secret: the platform path's wait runs
+	// out of budget with the operator otherwise healthy.
+	signerNeverMints bool
+}
+
+// fakeServiceCA is the fake's service-ca: one CA published as the
+// signing bundle, and the serving keypair its signer mints with it.
+// signer diverges from published in the wrong-CA regression — the
+// signer mints with a CA whose bundle the cluster never saw.
+type fakeServiceCA struct {
+	publishedPEM []byte
+	signer       *ecdsa.PrivateKey
+	signerCert   *x509.Certificate
+	crtPEM       []byte
+	keyPEM       []byte
+}
+
+// newFakeServiceCA builds one service CA and the serving keypair its
+// signer mints for the operator's metrics Service: a leaf inside its
+// validity window, usable for server auth, signed by the CA. The
+// bundle the operand publishes is the CA alone, the shape the real
+// signer serves.
+func newFakeServiceCA(t *testing.T) *fakeServiceCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "fake-service-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafSerial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber: leafSerial,
+		Subject:      pkix.Name{CommonName: servingCertDNSNames()[2]},
+		DNSNames:     servingCertDNSNames(),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fakeServiceCA{
+		publishedPEM: caPEM,
+		signer:       key,
+		signerCert:   caCert,
+		crtPEM:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		keyPEM:       pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}),
+	}
+}
+
+// mintWith returns a fakeServiceCA whose published bundle is the
+// receiver's but whose signer mints with other's CA: a secret that
+// exists, pairs, and chains to a CA the cluster never saw.
+func (c *fakeServiceCA) mintWith(t *testing.T, other *fakeServiceCA) *fakeServiceCA {
+	t.Helper()
+	diverged := &fakeServiceCA{
+		publishedPEM: c.publishedPEM,
+		signer:       other.signer,
+		signerCert:   other.signerCert,
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: servingCertDNSNames()[2]},
+		DNSNames:     servingCertDNSNames(),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, other.signerCert, &leafKey.PublicKey, other.signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diverged.crtPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	diverged.keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return diverged
+}
+
+// publishServiceCA turns the fake into a service-ca cluster: the
+// signing bundle ConfigMap the layer's operand publishes is served,
+// and the signer mints the proof's serving-cert secret once the
+// operator's Deployment exists — the actor the platform path's wait
+// drives, advanced inside the request handlers like every other
+// actor.
+func (a *fakeAPIServer) publishServiceCA(ca *fakeServiceCA) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.serviceCA = ca
+	a.store[serviceCABundleKey()] = &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": serviceca.SigningCABundleConfigMap, "namespace": serviceca.OperandNamespace},
+		"data":       map[string]any{serviceca.SigningCABundleKey: string(ca.publishedPEM)},
+	}}
+}
+
+func serviceCABundleKey() string {
+	return "/api/v1/namespaces/" + serviceca.OperandNamespace + "/configmaps/" + serviceca.SigningCABundleConfigMap
 }
 
 // The CSV names the fake's OLM installs: one real CSV, and one
@@ -181,6 +342,28 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 					"kind":       "Deployment",
 					"metadata":   map[string]any{"name": operatorDeployment, "namespace": OperatorNamespace},
 					"status":     map[string]any{"updatedReplicas": int64(1), "availableReplicas": int64(1), "replicas": int64(1)},
+				}}
+			}
+		}
+	}
+	// The platform's signer, on a service-ca cluster: the operator's
+	// addMetrics has created the annotated metrics Service by the time
+	// its Deployment exists, and the signer answers by minting the
+	// named secret — in the wire form the apiserver serves (secret
+	// data is base64 in JSON). signerNeverMints models a signer that
+	// never answers.
+	if a.serviceCA != nil && !a.signerNeverMints {
+		if _, deployed := a.store[deploymentKey()]; deployed {
+			if _, ok := a.store[secretKey()]; !ok {
+				a.store[secretKey()] = &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata":   map[string]any{"name": servingCertSecret, "namespace": OperatorNamespace},
+					"type":       "kubernetes.io/tls",
+					"data": map[string]any{
+						"tls.crt": base64.StdEncoding.EncodeToString(a.serviceCA.crtPEM),
+						"tls.key": base64.StdEncoding.EncodeToString(a.serviceCA.keyPEM),
+					},
 				}}
 			}
 		}
@@ -449,6 +632,7 @@ func testBudgets() budgets {
 		rollout:       5 * time.Second,
 		profileBundle: 5 * time.Second,
 		bindingReady:  5 * time.Second,
+		servingCert:   5 * time.Second,
 		scanResults:   5 * time.Second,
 	}
 }
@@ -907,6 +1091,149 @@ func TestProveIsOneShot(t *testing.T) {
 	for _, call := range api.recordedCalls()[before:] {
 		if !strings.HasPrefix(call, "GET ") {
 			t.Errorf("the refused second run mutated the cluster: %s", call)
+		}
+	}
+}
+
+// TestProvePlatformPathMintsThroughTheServiceCA pins the platform
+// path: on a cluster whose service-ca published its signing bundle,
+// the proof issues no serving-cert secret write of its own (the local
+// mint is what masked the annotation contract), the wait resolves on
+// the signer's mint, the minted keypair is validated against the
+// published bundle, and the one-shot guard still refuses a second
+// run — the platform-minted secret is the marker now.
+func TestProvePlatformPathMintsThroughTheServiceCA(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.publishServiceCA(newFakeServiceCA(t))
+	if err := runProve(t, api, testBudgets()); err != nil {
+		t.Fatalf("prove: %v", err)
+	}
+
+	// The platform-minted secret: present, and chaining to the
+	// published bundle (prove returning nil already ran that
+	// validation; this re-derives it independently).
+	secret := api.stored(secretKey())
+	if secret == nil {
+		t.Fatalf("no %s/%s secret stored", OperatorNamespace, servingCertSecret)
+	}
+	data := map[string][]byte{}
+	for k, v := range secret.Object["data"].(map[string]any) {
+		decoded, err := base64Decode(v.(string))
+		if err != nil {
+			t.Fatalf("secret field %s does not decode: %v", k, err)
+		}
+		data[k] = decoded
+	}
+	if err := validatePlatformServingCert(data[corev1.TLSCertKey], data[corev1.TLSPrivateKeyKey], api.serviceCA.publishedPEM); err != nil {
+		t.Errorf("the platform-minted secret does not validate against the published bundle: %v", err)
+	}
+
+	// The proof wrote no secret: no POST and no PATCH against the
+	// serving-cert secret — the signer's mint is the only writer, and
+	// a local mint on this path would mask the annotation contract.
+	for _, call := range api.recordedCalls() {
+		if strings.Contains(call, "/secrets/"+servingCertSecret) &&
+			(strings.HasPrefix(call, "POST ") || strings.HasPrefix(call, "PATCH ")) {
+			t.Errorf("the proof wrote the serving-cert secret itself on the platform path: %s", call)
+		}
+	}
+
+	// The one-shot guard holds on the platform path: the second run
+	// is refused by the platform-minted secret, and its refusal
+	// mutates nothing.
+	before := len(api.recordedCalls())
+	err := runProve(t, api, testBudgets())
+	if err == nil {
+		t.Fatal("a second prove on the same service-ca cluster succeeded, want the one-shot refusal")
+	}
+	if !strings.Contains(err.Error(), "one-shot") || !strings.Contains(err.Error(), servingCertSecret) {
+		t.Errorf("error = %v, want the one-shot refusal naming the %s secret", err, servingCertSecret)
+	}
+	for _, call := range api.recordedCalls()[before:] {
+		if !strings.HasPrefix(call, "GET ") {
+			t.Errorf("the refused second run mutated the cluster: %s", call)
+		}
+	}
+}
+
+// TestProvePlatformPathTimesOutWhenTheSignerNeverMints pins the
+// platform path's wait: a signer that never answers fails the proof
+// naming the secret and the remedy, with no fallback to a local mint
+// (the fallback is what masked the annotation path).
+func TestProvePlatformPathTimesOutWhenTheSignerNeverMints(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.publishServiceCA(newFakeServiceCA(t))
+	api.signerNeverMints = true
+	b := testBudgets()
+	b.servingCert = 1500 * time.Millisecond
+	err := runProve(t, api, b)
+	if err == nil {
+		t.Fatal("prove succeeded without the signer's mint, want the wait to fail")
+	}
+	for _, want := range []string{"was not minted", servingCertSecret, "service-ca signer"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q in it", err, want)
+		}
+	}
+	// No local fallback: the proof never wrote the secret.
+	for _, call := range api.recordedCalls() {
+		if strings.Contains(call, "/secrets/"+servingCertSecret) &&
+			(strings.HasPrefix(call, "POST ") || strings.HasPrefix(call, "PATCH ")) {
+			t.Errorf("the proof fell back to a local mint when the signer never answered: %s", call)
+		}
+	}
+}
+
+// TestProvePlatformPathFailsAWrongCASecret pins the chain validation:
+// a secret minted by a CA the cluster never saw exists and pairs, but
+// does not chain to the published bundle — the proof fails naming the
+// chain, not the wait.
+func TestProvePlatformPathFailsAWrongCASecret(t *testing.T) {
+	api := newFakeAPIServer(t)
+	published := newFakeServiceCA(t)
+	api.publishServiceCA(published.mintWith(t, newFakeServiceCA(t)))
+	err := runProve(t, api, testBudgets())
+	if err == nil {
+		t.Fatal("prove succeeded on a secret chaining to a foreign CA, want the validation to fail it")
+	}
+	if !strings.Contains(err.Error(), "does not chain to the service CA") {
+		t.Errorf("error = %v, want the chain-validation failure naming the service CA", err)
+	}
+}
+
+// TestValidatePlatformServingCert pins the validator's contract
+// directly: a signer-minted pair validates, and a wrong-CA, expired,
+// self-anchored, or mismatched pair is refused.
+func TestValidatePlatformServingCert(t *testing.T) {
+	ca := newFakeServiceCA(t)
+	if err := validatePlatformServingCert(ca.crtPEM, ca.keyPEM, ca.publishedPEM); err != nil {
+		t.Errorf("a signer-minted keypair does not validate: %v", err)
+	}
+
+	// A keypair minted by another CA: the wrong-CA refusal.
+	foreign := newFakeServiceCA(t)
+	if err := validatePlatformServingCert(foreign.crtPEM, foreign.keyPEM, ca.publishedPEM); err == nil {
+		t.Error("a keypair chaining to a foreign CA validates, want the chain refusal")
+	}
+
+	// A bundle carrying the leaf itself: the leaf must not anchor
+	// itself, the load-bearing Go behavior the distinct-root check
+	// exists for.
+	if err := validatePlatformServingCert(ca.crtPEM, ca.keyPEM, ca.crtPEM); err == nil {
+		t.Error("a leaf anchoring itself through its own presence in the bundle validates, want the self-anchor refusal")
+	}
+
+	// A mismatched pair: the certificate of one mint, the key of
+	// another.
+	other := newFakeServiceCA(t)
+	if err := validatePlatformServingCert(ca.crtPEM, other.keyPEM, ca.publishedPEM); err == nil {
+		t.Error("a certificate paired with another mint's key validates, want the pairing refusal")
+	}
+
+	// Garbage inputs: no PEM, no certificate.
+	for name, crt := range map[string][]byte{"empty": {}, "not pem": []byte("junk")} {
+		if err := validatePlatformServingCert(crt, ca.keyPEM, ca.publishedPEM); err == nil {
+			t.Errorf("%s: validatePlatformServingCert = nil, want a refusal", name)
 		}
 	}
 }

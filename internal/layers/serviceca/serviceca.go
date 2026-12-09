@@ -187,7 +187,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	env.Log.Info("the service-ca-operator is running", "namespace", OperatorNamespace)
 
 	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperandNamespace, OperandDeployment, operandRolloutTimeout); err != nil {
-		return fmt.Errorf("the service-ca operand Deployment did not roll out: %w — the operand sets runAsNonRoot without a UID and the image runs as root, so its pod needs a UID injected at admission (the platform's SCC behavior): keep %s in the scc-admission layer's watchedNamespaces (the full profile's default does; an override that drops it is the first suspect), and read the operator pod's log if the webhook does cover the namespace", err, OperandNamespace)
+		return fmt.Errorf("the service-ca operand Deployment did not roll out: %w — the operand sets runAsNonRoot without a UID and the image runs as root, so its pod needs a UID injected at admission (the platform's SCC behavior): the scc-admission layer adds %s to its watched namespaces automatically wherever this layer is applied, so a rollout failure here means the scc-admission layer itself is missing or broken (was it in the profile? is its webhook Deployment Available?) — and read the operator pod's log if the webhook does cover the namespace", err, OperandNamespace)
 	}
 	env.Log.Info("the service-ca operand is running", "namespace", OperandNamespace)
 

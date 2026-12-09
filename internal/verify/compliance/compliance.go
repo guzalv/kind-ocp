@@ -4,14 +4,17 @@
 // deployment proof, not a verify check: it leaves the operator and its
 // scan on the cluster, is never reachable from the create path
 // (TestNothingImportsTheProofOutsideItsConsumers enforces that), and
-// its one consumer is the tagged integration test.
+// its consumers are the tagged integration test and the StackRox
+// proof (which installs the operator as one step of its own).
 //
 // It is one-shot on a fresh cluster: Prove refuses a cluster that
 // already carries the proof's serving-cert secret, because every wait
 // would be satisfied by the earlier run's stale state. The
 // operator-specific gotchas live with the code that needs them: the
 // CatalogSource must sit in namespace `olm`, the serving-cert secret
-// must exist before the operator starts, and CSV resolution needs the
+// must exist before the operator can stay up (the platform's service
+// ca mints it where the cluster carries one; the proof mints it
+// locally where none does), and CSV resolution needs the
 // channel-head fallback.
 package compliance
 
@@ -23,6 +26,7 @@ import (
 	"time"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 )
 
 // DefaultCatalogServerImage is the digest-pinned image the proof's
@@ -53,9 +57,14 @@ const (
 	subscriptionName   = "compliance-operator-sub"
 	operatorDeployment = "compliance-operator"
 
-	// servingCertSecret must exist before the operator starts: the
-	// operator's addMetrics exits when it is absent (BRIEF §7.3),
-	// and kind has no service-ca to inject it.
+	// servingCertSecret must exist before the operator can stay up:
+	// the operator's addMetrics exits when it is absent, and restarts
+	// until it appears. Where the cluster carries a live service ca
+	// (the full profile), the platform's signer mints it through the
+	// annotation contract after the operator's addMetrics creates the
+	// annotated metrics Service — the path this proof waits for and
+	// validates; where none does, the proof mints it locally before
+	// the Subscription.
 	servingCertSecret = "compliance-operator-serving-cert"
 
 	// csvNamePrefix is the shape of every ClusterServiceVersion name
@@ -107,6 +116,14 @@ const (
 	profileBundleTimeout = 10 * time.Minute
 	bindingReadyTimeout  = 2 * time.Minute
 
+	// servingCertTimeout bounds the platform path's wait for the
+	// signer-minted secret: the operator's first start (a cold image
+	// pull included) plus the one restart its addMetrics design
+	// incurs until the platform's signer answers, so it keeps the
+	// same headroom the service-ca layer gives a cold operand
+	// rollout.
+	servingCertTimeout = 15 * time.Minute
+
 	// scanResultsTimeout keeps the headroom the PoC's fifteen-minute
 	// Central-side results window carried.
 	scanResultsTimeout = 20 * time.Minute
@@ -115,7 +132,7 @@ const (
 // budgets carries every wait's bound, so the unit tests can drive the
 // proof against a fake apiserver with budgets the test can out-live.
 type budgets struct {
-	preflight, catalogServer, csvResolve, csvSucceeded, rollout, profileBundle, bindingReady, scanResults time.Duration
+	preflight, catalogServer, csvResolve, csvSucceeded, rollout, profileBundle, bindingReady, servingCert, scanResults time.Duration
 }
 
 func defaultBudgets() budgets {
@@ -127,6 +144,7 @@ func defaultBudgets() budgets {
 		rollout:       rolloutTimeout,
 		profileBundle: profileBundleTimeout,
 		bindingReady:  bindingReadyTimeout,
+		servingCert:   servingCertTimeout,
 		scanResults:   scanResultsTimeout,
 	}
 }
@@ -204,16 +222,34 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 		return fmt.Errorf("assembling the proof's catalog: %w", err)
 	}
 
+	// The serving-cert path is decided by the cluster, not an option:
+	// a live service ca (its published signing bundle) is the thing
+	// that mints the operator's serving-cert secret on a real
+	// cluster, and the proof exists to exercise exactly that
+	// annotation contract. A nil bundle means no service ca — the
+	// proof mints the secret itself so the operator can start.
+	serviceCAPEM, err := serviceCASigningBundle(ctx, client.Clientset)
+	if err != nil {
+		return err
+	}
+
 	// The serving-cert secret before the Subscription that starts the
 	// operator: the operator's addMetrics exits when the secret is
-	// absent. The namespaces come first so the create has somewhere
-	// to land.
-	log.Info("creating the operator's serving-cert secret", "namespace", OperatorNamespace)
+	// absent. On the platform path the signer mints it only after the
+	// operator has started, so there the proof waits for it below,
+	// after the install; on the local path it must exist first. The
+	// namespaces come first so the create has somewhere to land.
 	if err := client.Apply(ctx, fieldManager, namespaceObjects()); err != nil {
 		return fmt.Errorf("applying the proof's namespaces: %w", err)
 	}
-	if err := createServingCert(ctx, client.Clientset); err != nil {
-		return err
+	if serviceCAPEM == nil {
+		log.Info("creating the operator's serving-cert secret", "namespace", OperatorNamespace)
+		if err := createServingCert(ctx, client.Clientset); err != nil {
+			return err
+		}
+	} else {
+		log.Info("the platform's service ca will mint the operator's serving-cert secret",
+			"namespace", OperatorNamespace, "signingBundle", serviceca.SigningCABundleConfigMap)
 	}
 
 	// The catalog before the install that resolves against it: a
@@ -230,6 +266,18 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	log.Info("installing the Compliance Operator through OLM", "catalog", catalogAddress(), "operatorNamespace", OperatorNamespace)
 	if err := client.Apply(ctx, fieldManager, installObjects()); err != nil {
 		return fmt.Errorf("applying the Compliance Operator install objects: %w", err)
+	}
+
+	// The platform path's own wait: the signer mints the secret only
+	// once the operator's addMetrics has created the annotated
+	// metrics Service, which requires OLM to resolve and install the
+	// Subscription's CSV first, so this one wait covers the operator's
+	// first start and its one restart. No fallback to a local mint on
+	// timeout — the fallback is what masked the annotation path.
+	if serviceCAPEM != nil {
+		if err := waitForPlatformServingCert(ctx, client.Clientset, serviceCAPEM, b.servingCert); err != nil {
+			return err
+		}
 	}
 
 	// Two waits under two fresh deadlines: the PoC reused one

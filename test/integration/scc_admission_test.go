@@ -15,6 +15,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -33,12 +34,13 @@ const (
 	sccNameLabel        = "kubernetes.io/metadata.name"
 )
 
-// sccDefaultWatchedNamespaces pins the layer's default watched list —
-// scc-probe for the neutral probe, plus openshift-service-ca, the
-// service-ca layer's operand namespace whose pods need the UID
-// injected at admission. The layer keeps its default unexported, so a
-// change there must be mirrored here.
-var sccDefaultWatchedNamespaces = []string{sccWatchedNamespace, "openshift-service-ca"}
+// sccDefaultWatchedNamespaces pins the layer's default watched list
+// under this test's service-ca-free composition: the neutral probe
+// namespace alone. The service-ca layer's operand namespace is
+// appended only when the composition includes that layer, so this
+// SCC-only profile must not gain it. The layer keeps its default
+// unexported, so a change there must be mirrored here.
+var sccDefaultWatchedNamespaces = []string{sccWatchedNamespace}
 
 // TestCreateWithSCCAdmissionLayer exercises the scc-admission layer
 // end to end on a real Docker daemon: create with the scc-admission
@@ -138,6 +140,14 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 	}
 	if _, err := cs.CoreV1().Namespaces().Get(ctx, sccWatchedNamespace, metav1.GetOptions{}); err != nil {
 		t.Fatalf("reading the watched namespace: %v", err)
+	}
+	// The composition carries no service-ca layer, so the operand's
+	// namespace must not have been gained: neither watched nor
+	// created.
+	if _, err := cs.CoreV1().Namespaces().Get(ctx, "openshift-service-ca", metav1.GetOptions{}); err == nil {
+		t.Error("the openshift-service-ca namespace exists though the composition carries no service-ca layer: the automatic append leaked into a service-ca-free profile")
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatalf("reading the openshift-service-ca namespace: %v", err)
 	}
 	deployment, err := cs.AppsV1().Deployments(sccWebhookNamespace).Get(ctx, "scc-admission-webhook", metav1.GetOptions{})
 	if err != nil {

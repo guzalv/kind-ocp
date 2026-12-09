@@ -63,25 +63,21 @@ const (
 	webhookPort       = int32(443)
 )
 
-// The layer's default settings. The default watched namespaces carry
-// no consumer's namespace: scc-probe exists so the default
-// configuration still proves admission end to end out of the box, and
-// openshift-service-ca is the service-ca layer's operand — the one
-// platform namespace whose pods need a UID injected at admission to
-// run at all (its Deployment sets runAsNonRoot with no UID and its
-// image runs as root), which is why the full profile converges
-// without consumer configuration. A consumer overriding
-// watchedNamespaces replaces the whole list and must keep
-// openshift-service-ca in it wherever the service-ca layer is also
-// applied.
+// The layer's default settings. The default watched namespace is
+// deliberately generic: it exists so the default configuration still
+// carries a namespace the live probe can mutate — proving admission
+// end to end out of the box — without naming any consumer's
+// namespace. The service-ca layer's operand namespace is not part of
+// the default: decodeSettings appends it when the applied
+// composition includes the service-ca layer, so an override that
+// drops it cannot wedge the operand's rollout.
 const (
 	defaultWatchedNamespace = "scc-probe"
-	serviceCAOperandNS      = "openshift-service-ca"
 	defaultRunAsUser        = int64(1001)
 )
 
 // defaultWatchedNamespaces is the default watchedNamespaces list.
-var defaultWatchedNamespaces = []string{defaultWatchedNamespace, serviceCAOperandNS}
+var defaultWatchedNamespaces = []string{defaultWatchedNamespace}
 
 // DefaultBuilderImage is the pinned builder stage of the webhook
 // image's docker build — the image's only pinned external input. The
