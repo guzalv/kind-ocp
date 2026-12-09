@@ -8,7 +8,7 @@ BIN := bin/kind-ocp
 DIST ?= dist
 RELEASE_NAMES := kind-ocp-linux-amd64 kind-ocp-linux-arm64 kind-ocp-darwin-amd64 kind-ocp-darwin-arm64
 
-.PHONY: build test lint integration generate regenerate pin-compliance-catalog pin-strimzi-catalog pin-monitoring-catalog check-pins release release-linux release-darwin release-checksums all
+.PHONY: build test lint integration generate regenerate pin-compliance-catalog pin-strimzi-catalog pin-monitoring-catalog check-pins check-prereqs release release-linux release-darwin release-checksums all
 all: build test lint
 
 ## build: compile the kind-ocp binary to $(BIN)
@@ -98,6 +98,14 @@ pin-monitoring-catalog:
 ## staleness signal, not breakage)
 check-pins:
 	$(GO) run ./tools/check-pins
+
+## check-prereqs: check the README's Prerequisites on this host
+## (docker CLI and daemon, buildx; kubectl reported but not
+## enforced) and list everything missing in one pass — never part
+## of other targets: a missing prerequisite is the user's to fix,
+## not a build failure to gate on
+check-prereqs:
+	tools/check-prereqs.sh
 
 ## release: cross-build the release artifacts into dist/ (gitignored):
 ## kind-ocp-<os>-<arch> for linux/amd64, linux/arm64, darwin/amd64, and
