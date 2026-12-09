@@ -2400,7 +2400,8 @@ Decisions beyond the sources:
   and status osImageStream references — the operator renders the
   real pools, and the repo's two probe pools (the machine-config
   layer's lifecycle probe, the StackRox verify probe) set selectors
-  only, leaving osImageStream unset), machineconfigurations (spec
+  only, leaving osImageStream unset; behavior-relevant, analysis
+  below), machineconfigurations (spec
   irreconcilableValidationOverrides — the knob object is the
   operator's; behavior-relevant, analysis below),
   containerruntimeconfigs (three additional*Stores spec fields
@@ -2410,8 +2411,9 @@ Decisions beyond the sources:
   ingresscontrollers' status effectiveHAProxyVersion. Constraint
   changes that bind nothing this repo applies: authentications —
   everything under spec.oidcProviders (the kind carries no
-  oidcConfig): the claim-mapping entries gain optional expression
-  fields and their claim-required CEL rules become
+  oidcConfig): the username and groups claim-mapping entries gain
+  optional expression fields (uid's predates the bump, exclusivity
+  rule included) and their claim-required CEL rules become
   claim/expression exclusivity (with a prefixPolicy rule and
   minLength 1 on the username mapping's new expression — claim's
   own minLength 1 predates the bump), claimValidationRules gains
@@ -2441,21 +2443,25 @@ Decisions beyond the sources:
   content: routes' two spec.tls CEL rules swapped order — the same
   rules, and CEL evaluation is order-independent.
 
-  Two of the additive fields do alter behavior — not of anything
+  Three of the additive fields do alter behavior — not of anything
   this repo renders, but of the shipped MCO — so per the item's
   own rule they get this analysis instead of silent acceptance:
   they are newly accepted, effective cluster-scoped
   configuration. At the old pin the API server could not persist
-  either field: neither old CRD schema carries it, and structural
+  any of them: no old CRD schema the layer consumed carries its
+  field — each set lived only in the old module's featuregated
+  overlays (AdditionalStorageConfig, IrreconcilableMachineConfig,
+  OSStreams), which CRDSources never referenced — and structural
   pruning drops unknown spec fields on write (the old
   machineconfigurations CRD's preserve-unknown-fields covers only
-  its pre-existing observedConfig and unsupportedConfigOverrides).
-  The new CRDs admit both, and the gates that switch on their
-  consumers were enabled before the bump and stay enabled —
-  AdditionalStorageConfig and IrreconcilableMachineConfig in the
-  payload's FeatureGate entry, a set this diff does not touch. What
-  the pinned release-5.2 MCO then does with them, verified in its
-  source: a written ContainerRuntimeConfig's
+  its pre-existing observedConfig and unsupportedConfigOverrides;
+  the old machineconfigpools CRD carries none at all). The new
+  CRDs admit all three. The first two ride gates that were enabled
+  before the bump and stay enabled — AdditionalStorageConfig and
+  IrreconcilableMachineConfig in the payload's FeatureGate entry,
+  a set this diff does not touch. What the pinned release-5.2 MCO
+  then does with them, verified in its source: a written
+  ContainerRuntimeConfig's
   additionalImageStores/additionalLayerStores render into CRI-O
   storage options and its additionalArtifactStores into an
   /etc/crio/crio.conf.d drop-in (container-runtime-config
@@ -2472,19 +2478,69 @@ Decisions beyond the sources:
   each render behind IrreconcilableMachineConfig; the operator
   itself creates the empty cluster knob object (managementState
   Managed, overrides unset), and the machineconfiguration-guards
-  admission policy constrains only the object's name. Default
-  installs are unchanged: nothing this repo renders sets either
-  field, no ContainerRuntimeConfig exists unless a principal
-  writes one, and the diff grants no new RBAC — the machine-config
-  layer's rendered RBAC is the MCO's own (get/list/watch on
-  containerruntimeconfigs). The exposure boundary is existing
-  write access to the two cluster-scoped kinds: cluster-admin or a
-  custom delegation can now steer host storage, CRI-O
-  configuration, and storage-reconciliation relaxation where the
-  old schema silently discarded the fields. Before repinning an
-  existing cluster (the rollout note below), review any custom
-  write delegations on the two kinds — what the old schema pruned
-  becomes effective on the next reconcile.
+  admission policy constrains only the object's name.
+
+  The third, a MachineConfigPool's spec.osImageStream, meets an MCO
+  whose handling of it splits by gate, and the split is the
+  analysis. OSStreams is disabled in the FeatureGate entry
+  (unchanged by this diff), and behind that state the stream
+  machinery is inert: the render controller's stream lookup
+  returns nothing (render_controller.go:668–671), the operator
+  takes the OS image URLs from the machine-config-osimageurl
+  ConfigMap instead (operator sync.go, syncRenderConfig), and the
+  pool osImageStream reference admission policies deploy only
+  when the gate is on (operator sync.go:1516–1527) — with it off,
+  nothing resolves or validates the referenced stream name. Two
+  reads of the field carry no gate check at all: each worker-pool
+  update compares spec.osImageStream.name and requeues the custom
+  pools that inherit it (render_controller.go:238–243 —
+  bookkeeping, inert while the field is unset everywhere), and
+  the render itself rejects a pool that carries
+  spec.osImageStream.name while a source MachineConfig supplies a
+  nondefault osImageURL — "cannot override MachineConfig
+  osImageURL and set MachineConfigPool spec.osImageStream.name
+  simultaneously" (render_controller.go:844–861) — the failure
+  marks the pool RenderDegraded ("Failed to render configuration
+  for pool", render_controller.go:582–589) until one of the two
+  is unset. Default installs are unchanged here as well: the
+  MCO's own master and worker pools set selectors only, its pool
+  sync enforces metadata and leaves spec to the writer, the
+  repo's two probe pools set selectors only, and nothing on this
+  substrate takes the conflict's precondition — the os-image
+  ConfigMap's image fields are emptied (render.go), so the base
+  image is empty, and the operator's generated MachineConfigs are
+  skipped by the merge loop that reads a user-supplied
+  osImageURL (common/helpers.go, MergeMachineConfigs); tripping
+  it takes a principal writing both a custom MachineConfig with
+  spec.osImageURL and the pool field. The pool-write boundary is
+  the pre-existing one — the diff changes no RBAC (the
+  machine-config layer's rendered operator role reads pools
+  get/list/watch; the MCO's controller-side grants ship with the
+  operator, untouched by this diff) — so a principal who already
+  holds pool write can now persist spec.osImageStream where the
+  old schema pruned it, and with the gate off the persisted name
+  is neither resolved nor admitted, leaving the render conflict
+  as the effective new behavior. Leave spec.osImageStream unset
+  on this profile (nothing sets it), and before repinning an
+  existing cluster, review pool manifests for the field
+  alongside the delegations below.
+
+  Default installs are unchanged across all three: nothing this
+  repo renders sets any of the fields, no ContainerRuntimeConfig
+  exists unless a principal writes one, and the diff grants no
+  new RBAC — the machine-config layer's rendered RBAC is the
+  MCO's own (get/list/watch on containerruntimeconfigs). The
+  exposure boundary is existing write access to the three
+  cluster-scoped kinds: cluster-admin or a custom delegation can
+  now steer host storage, CRI-O configuration,
+  storage-reconciliation relaxation, and the pool render
+  conflict where the old schema silently discarded the fields.
+  Before repinning an existing cluster (the rollout note below),
+  review any custom write delegations on the three kinds — data
+  the old schema pruned does not reappear on reconcile (pruning
+  happened at write time; the stored objects never carried it),
+  but newly submitted or reapplied configuration now persists
+  where the old schema discarded it.
 
   One comment corrected, no code: the MCO layer's
   osimagestreams-exclusion rationale said the pinned openshift/api
@@ -2523,7 +2579,11 @@ Decisions beyond the sources:
   compiled input, so the integration evidence carries over — and
   the fast gates re-ran clean on that tree: build, vet, lint,
   gofmt, `git diff --check`, the unit suite (43 packages), and
-  `make check-pins`.
+  `make check-pins`. The three-field extension that completes
+  the analysis (the machineconfigpools spec.osImageStream
+  paragraph, citations verified against the pinned release-5.2
+  MCO source and the old and new consumed CRDs) is docs-only the
+  same way, and the fast gates re-ran clean on the final tree.
 
   Residual gap, narrower but present: the CRDs are 5.0-era while
   both real-operator layers pin release-5.2 — the bump moves the
