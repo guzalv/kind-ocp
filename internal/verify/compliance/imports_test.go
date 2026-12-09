@@ -11,13 +11,16 @@ import (
 
 // The proof's import boundary: this package deploys an operator, which
 // is a deployment proof's job, not a layer's or the CLI's — so it must
-// never be imported by anything that ships in the binary. The three
+// never be imported by anything that ships in the binary. The four
 // allowed consumers are the tagged integration test under
 // test/integration, the catalog regeneration tool under
-// tools/pin-compliance-catalog (which reads only the proof's pins), and
-// the pins-staleness tool under tools/check-pins. A new legitimate
-// consumer would have to change this test — the boundary is a
-// decision, and decisions get reviewed.
+// tools/pin-compliance-catalog (which reads only the proof's pins), the
+// pins-staleness tool under tools/check-pins, and the StackRox
+// consumer proof under internal/verify/stackrox (which installs the
+// operator as one step of its own proof — a deployment proof composing
+// another, never a shipped path). A new legitimate consumer would have
+// to change this test — the boundary is a decision, and decisions get
+// reviewed.
 func TestNothingImportsTheProofOutsideItsConsumers(t *testing.T) {
 	const self = "github.com/guzalv/kind-ocp/internal/verify/compliance"
 	const repoRoot = "../../.."
@@ -55,6 +58,9 @@ func TestNothingImportsTheProofOutsideItsConsumers(t *testing.T) {
 			switch {
 			case strings.HasPrefix(rel, "internal"+string(filepath.Separator)+"verify"+string(filepath.Separator)+"compliance"+string(filepath.Separator)):
 				// The proof itself.
+			case strings.HasPrefix(rel, "internal"+string(filepath.Separator)+"verify"+string(filepath.Separator)+"stackrox"+string(filepath.Separator)):
+				// The StackRox consumer proof, which installs the
+				// operator through this proof as one step of its own.
 			case strings.HasPrefix(rel, "tools"+string(filepath.Separator)+"pin-compliance-catalog"+string(filepath.Separator)):
 				// The catalog regeneration tool, reading the proof's pins.
 			case strings.HasPrefix(rel, "tools"+string(filepath.Separator)+"check-pins"+string(filepath.Separator)):

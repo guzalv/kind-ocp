@@ -88,6 +88,7 @@ timeouts:
 clusters:                   # per-cluster overrides, keyed by full cluster name
   kind-ocp-1:
     profile: minimal        # e.g. the co-located Central pattern
+    workers: 1              # opt-in worker nodes (default 0: the single-node shape)
 profiles:                   # custom profiles
   olm-only:
     layers: [olm, node-labels]

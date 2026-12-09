@@ -9,7 +9,7 @@
 //     carries only a 12-hex commit prefix; the full SHA is recorded so
 //     runtime fetches address an immutable, unambiguous locator instead
 //     of handing the choice of commit to GitHub's resolver;
-//   - the expected digest of every one of the layer's 19 CRD manifests
+//   - the expected digest of every one of the layer's 33 CRD manifests
 //     is the SHA-256 of that file's bytes in the pinned module, read
 //     from the local module cache. The runtime validates every cache
 //     read and every download against these digests, so the bytes that

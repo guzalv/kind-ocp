@@ -9,6 +9,7 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
@@ -17,6 +18,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
 	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/guzalv/kind-ocp/internal/verify/stackrox"
 )
 
 // state is one inventory entry's outcome against its upstream.
@@ -126,7 +128,7 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 
 	return []entry{
 		{
-			name: "openshift/api CRDs (20 consumed manifests)",
+			name: "openshift/api CRDs (33 consumed manifests)",
 			pins: []string{
 				fmt.Sprintf("module github.com/openshift/api %s (commit %s)", openshiftapicrds.ModuleVersion, openshiftapicrds.ModuleCommit),
 				fmt.Sprintf("%d CRD manifest digests, verified at fetch", len(openshiftapicrds.ModuleDigests)),
@@ -194,9 +196,27 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				fmt.Sprintf("tag %s manifest list %s (provenance)", serviceca.OperatorImageTag, serviceca.OperatorImageListDigest),
 				fmt.Sprintf("payload version %s", serviceca.PayloadVersion),
 			},
-			enforcing: "internal/layers/serviceca/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, PayloadVersion, SourceDigests), internal/layers/serviceca/manifests/sources/*",
-			bump:      "edit OperatorCommit and OperatorImage together in internal/layers/serviceca/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move PayloadVersion to the matching release, and review the manifest diff like vendored content; make test and the integration suite (the live layer proof)",
+			enforcing: "internal/layers/serviceca/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, SourceDigests), internal/payload (Version, FeatureGateStatus — the payload-wide gate entry shared with the machine-config layer), internal/layers/serviceca/manifests/sources/*",
+			bump:      "edit OperatorCommit and OperatorImage together in internal/layers/serviceca/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move internal/payload's Version to the matching release (one source with the machine-config layer's — both layers write the same version-keyed FeatureGate entry), and register in internal/payload's FeatureGateStatus every gate the new commit queries; review the manifest diff like vendored content; make test and the integration suite (the live layer proof)",
 			check:     &sourceCheck{check: checkServiceCA, hosts: serviceCAHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "machine-config operator (layer)",
+			pins: []string{
+				fmt.Sprintf("%s@%s (the %s branch)", machineconfig.OperatorRepo, machineconfig.OperatorCommit, machineconfig.OperatorBranch),
+				"operator image " + machineconfig.OperatorImage,
+				fmt.Sprintf("tag %s manifest list %s (provenance)", machineconfig.OperatorImageTag, machineconfig.OperatorImageListDigest),
+				"kube-rbac-proxy sidecar " + machineconfig.KubeRbacProxyImage,
+				fmt.Sprintf("sidecar tag %s manifest list %s (provenance; the brancz registry, a second quay repository)", machineconfig.KubeRbacProxyImageTag, machineconfig.KubeRbacProxyImageListDigest),
+				fmt.Sprintf("payload version %s", machineconfig.PayloadVersion),
+			},
+			enforcing: "internal/layers/machineconfig/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, KubeRbacProxyImage, KubeRbacProxyImageListDigest, SourceDigests), internal/payload (Version, FeatureGateStatus — the payload-wide gate entry shared with the service-ca layer), internal/layers/machineconfig/manifests/sources/*",
+			bump:      "the operator pair and the sidecar pair move on separate cadences. The operator: edit OperatorCommit and OperatorImage together in internal/layers/machineconfig/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move internal/payload's Version to the matching release (one source with the service-ca layer's — both layers write the same version-keyed FeatureGate entry), and register in internal/payload's FeatureGateStatus every gate the new commit's operator/controller/daemon queries (library-go's Enabled panics on an unregistered name). The sidecar (quay.io/brancz/kube-rbac-proxy): re-pin only from the same project's releases, and re-scan the executable on every repin per the §14 procedure — crane export the pinned digest, go version -m for the toolchain and module versions, govulncheck -mode binary for the findings with their reachability reasoned against the source (PLAN §15's security round is the shape to follow; the otel paths to name: baggage via k8s.io/apiserver/pkg/server/options, the trace SDK via apiserver/options → component-base/tracing, the trace API via component-base/metrics), and note that the sidecar pin moves every pool's rendered MachineConfig names (each role's base config embeds it in its on-node crio metrics proxy). Both: re-record the tools/check-pins/testdata fixtures for any tag that moved (the path derives from the tag), review the manifest diff like vendored content, then make test and the integration suite (the live layer proof)",
+			check:     &sourceCheck{check: checkMachineConfig, hosts: machineConfigHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",
@@ -211,6 +231,21 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			enforcing: "examples/stackrox/chartpins/pins.go (CentralChartVersion, CentralChartSHA256, SecuredChartVersion, SecuredChartSHA256)",
 			bump:      "record the new versions and digests from https://charts.stackrox.io/index.yaml in examples/stackrox/chartpins/pins.go, then run the example once",
 			check:     &sourceCheck{check: checkCharts, hosts: chartsHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "StackRox master-build family (consumer proof)",
+			pins: []string{
+				"main " + stackrox.MainImage,
+				"central-db " + stackrox.CentralDBImage,
+				fmt.Sprintf("family tag %s (the master build of %s)", stackrox.FamilyTag, abbrev(stackrox.FamilyCommit)),
+			},
+			enforcing: "internal/verify/stackrox/pins.go (MainImage, CentralDBImage, FamilyTag, FamilyCommit) — the values overrides the proof renders and its sensor-pod check both read them",
+			bump:      "re-probe a current master-build family (both repositories carry the same tag): read the stackrox master head, pick its 5.1.x-N-g<commit> tag on quay.io/stackrox-io/main and quay.io/stackrox-io/central-db, verify the commit descends from the discovery merge, record both manifest-list digests and the tag/commit in internal/verify/stackrox/pins.go (the per-platform children are recorded in the pin comments), then run the integration suite (the live consumer proof). Remove the override entirely once a released chart's appVersion carries the discovery feature: the example then runs released images and this entry retires with the override",
+			check:     &sourceCheck{check: checkStackroxFamily, hosts: quayPinsHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",

@@ -45,6 +45,10 @@ type Record struct {
 	KindNodeImage string    `json:"kindNodeImage"`
 	Status        string    `json:"status"`
 	CreatedAt     time.Time `json:"createdAt"`
+	// Workers is the worker node count the cluster was created with:
+	// 0 for the single control-plane-node shape. A mismatch refuses
+	// reuse — kind-ocp does not add nodes to an existing cluster.
+	Workers int `json:"workers,omitempty"`
 	// InstanceID identifies the cluster instance this record was written
 	// for: the kube-system namespace UID (see kube.ClusterInstanceID). A
 	// cluster re-created under the same name is a different instance;

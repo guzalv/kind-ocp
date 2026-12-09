@@ -1,5 +1,7 @@
 package serviceca
 
+import "github.com/guzalv/kind-ocp/internal/payload"
+
 // The upstream provenance of the layer's managed content. The operator
 // is the real origin service-ca-operator at a full 40-hex commit (the
 // release-5.2 branch, the branch of the quay tag the image was read
@@ -82,9 +84,11 @@ const (
 	// blocks on library-go's FeatureGateAccess until a FeatureGate/
 	// cluster status entry matches the version the ClusterVersion
 	// status reports — both are written under this one constant so
-	// they cannot drift apart. 5.2.0 pairs with the pinned
-	// release-5.2 commit.
-	PayloadVersion = "5.2.0"
+	// they cannot drift apart. One source with the machine-config
+	// layer's pin — internal/payload's Version — because both layers
+	// write the same version-keyed FeatureGate entry. 5.2.0 pairs
+	// with the pinned release-5.2 commit.
+	PayloadVersion = payload.Version
 
 	// ServiceCASCRDName is the servicecas CRD the operator's
 	// pre-required ServiceCA CR needs. The openshift-api-crds layer

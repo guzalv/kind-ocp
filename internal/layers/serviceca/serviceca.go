@@ -63,6 +63,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/payload"
 	"github.com/guzalv/kind-ocp/layers"
 )
 
@@ -95,15 +96,15 @@ const (
 	SigningCABundleConfigMap = "signing-cabundle"
 	SigningCABundleKey       = "ca-bundle.crt"
 
-	// clusterVersionName and featureGateName are the two
-	// config.openshift.io singletons the operator's startup blocks
-	// on; configManagedNamespace is where its resource-sync
-	// controller publishes the CA bundle copy, and userConfigNamespace
-	// the user-config namespace it watches. All are applied by the
-	// layer — see the package record in docs/PLAN.md §14 for the
-	// behavior with them absent.
+	// clusterVersionName is the config.openshift.io singleton the
+	// operator's startup blocks on beside the FeatureGate; the
+	// FeatureGate's own name lives in internal/payload, the one
+	// builder both layers write it through. configManagedNamespace is
+	// where its resource-sync controller publishes the CA bundle copy,
+	// and userConfigNamespace the user-config namespace it watches.
+	// All are applied by the layer — see the package record in
+	// docs/PLAN.md §14 for the behavior with them absent.
 	clusterVersionName     = "version"
-	featureGateName        = "cluster"
 	configManagedNamespace = "openshift-config-managed"
 	userConfigNamespace    = "openshift-config"
 )
@@ -259,11 +260,12 @@ func requireMasterLabeledNode(ctx context.Context, client *kube.Client) error {
 //     its desired version from status.desired.version, so the
 //     spec-only singleton the config-openshift layer applies gets its
 //     status written through the subresource.
-//   - FeatureGate/cluster: a status entry for PayloadVersion with the
-//     three gates the operator queries registered as disabled — their
-//     Default-featureSet state on a real 5.2 cluster, and the
-//     accessor's Enabled panics on an unregistered name, so an entry
-//     missing one would crash the operator instead of defaulting it.
+//   - FeatureGate/cluster: the payload-wide status entry for
+//     PayloadVersion — internal/payload's one builder, shared with
+//     the machine-config layer — registering the gates the operator
+//     queries at their Default-featureSet state; the accessor's
+//     Enabled panics on an unregistered name, so an entry missing one
+//     would crash the operator instead of defaulting it.
 //   - openshift-config-managed, the resource-sync destination the
 //     operator publishes the CA bundle copy into, and openshift-config,
 //     the user-config namespace it watches.
@@ -279,14 +281,14 @@ func applyPreconditions(ctx context.Context, client *kube.Client, log *slog.Logg
 	if err := client.ApplyStatus(ctx, manager, clusterVersionStatus(generation)); err != nil {
 		return fmt.Errorf("writing the ClusterVersion %s status: %w", clusterVersionName, err)
 	}
-	if err := client.Apply(ctx, manager, []*unstructured.Unstructured{featureGate()}); err != nil {
-		return fmt.Errorf("applying the FeatureGate %s: %w", featureGateName, err)
+	if err := client.Apply(ctx, manager, []*unstructured.Unstructured{payload.FeatureGate()}); err != nil {
+		return fmt.Errorf("applying the FeatureGate %s: %w", payload.FeatureGateName, err)
 	}
-	if err := client.ApplyStatus(ctx, manager, featureGateStatus()); err != nil {
-		return fmt.Errorf("writing the FeatureGate %s status: %w", featureGateName, err)
+	if err := client.ApplyStatus(ctx, manager, payload.FeatureGateStatus()); err != nil {
+		return fmt.Errorf("writing the FeatureGate %s status entry for %s: %w", payload.FeatureGateName, PayloadVersion, err)
 	}
 	log.Info("applied the operator's CVO-less preconditions",
-		"featureGate", featureGateName, "clusterVersion", clusterVersionName,
+		"featureGate", payload.FeatureGateName, "clusterVersion", clusterVersionName,
 		"payloadVersion", PayloadVersion)
 	return nil
 }
@@ -338,43 +340,6 @@ func clusterVersionStatus(generation int64) *unstructured.Unstructured {
 			"availableUpdates":   []any{},
 			"observedGeneration": generation,
 			"versionHash":        OperatorImage,
-		},
-	}}
-}
-
-// featureGate builds the FeatureGate singleton's main-resource apply:
-// the Default feature set (""), what a real cluster carries unless an
-// admin opts into a preview set.
-func featureGate() *unstructured.Unstructured {
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "config.openshift.io/v1",
-		"kind":       "FeatureGate",
-		"metadata":   map[string]any{"name": featureGateName},
-		"spec":       map[string]any{"featureSet": ""},
-	}}
-}
-
-// featureGateStatus builds the FeatureGate status-only apply: one
-// featureGates entry for PayloadVersion with the three gates the
-// pinned commit's operator queries registered disabled — their state
-// under the Default feature set. The registration is load-bearing,
-// not documentation: library-go's featureGate.Enabled panics on a
-// name the entry does not carry, and the pinned commit's starter
-// queries ShortCertRotation and ConfigurablePKI while its config
-// observer queries TLSGroupPreferences — a gate dropped here crashes
-// the operator at its first sync instead of defaulting it.
-func featureGateStatus() *unstructured.Unstructured {
-	gate := func(name string) map[string]any { return map[string]any{"name": name} }
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "config.openshift.io/v1",
-		"kind":       "FeatureGate",
-		"metadata":   map[string]any{"name": featureGateName},
-		"status": map[string]any{
-			"featureGates": []any{map[string]any{
-				"version":  PayloadVersion,
-				"enabled":  []any{},
-				"disabled": []any{gate("ShortCertRotation"), gate("ConfigurablePKI"), gate("TLSGroupPreferences")},
-			}},
 		},
 	}}
 }

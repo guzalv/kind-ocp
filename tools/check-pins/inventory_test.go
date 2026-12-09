@@ -10,6 +10,7 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
 	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
@@ -33,12 +34,14 @@ func fixtureInventory(t *testing.T) []entry {
 // entry fails here (AC-1.1, AC-1.4).
 func TestInventoryEntrySet(t *testing.T) {
 	want := []string{
-		"openshift/api CRDs (20 consumed manifests)",
+		"openshift/api CRDs (33 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
+		"machine-config operator (layer)",
 		"StackRox charts (example)",
+		"StackRox master-build family (consumer proof)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof catalog server image",
 		"CO proof crane (registry reader)",
@@ -223,24 +226,26 @@ func TestInventoryRecordsTheBuilderExclusions(t *testing.T) {
 }
 
 // TestInventoryWiresTheLandedCheckers pins the checker wiring: the
-// thirteen landed source checks are attached to their entries with
-// their own host allowlists, and only those. Each wired checker runs
-// through the driver's own construction against the canned sources,
-// and classifies: eight current against the real pinned bytes, and
-// OLM, the Quay :master pins, the Strimzi catalog server image, and
-// the monitoring catalog server and Prometheus operand images
-// drifted — their synthetic canned bodies cannot hash to the
-// production reviewed digests.
+// landed source checks are attached to their entries with their own
+// host allowlists, and only those. Each wired checker runs through
+// the driver's own construction against the canned sources, and
+// classifies: ten current against the real pinned bytes, and OLM,
+// the Quay :master pins, the stackrox master-build family, the
+// Strimzi catalog server image, and the monitoring catalog server
+// and Prometheus operand images drifted — their synthetic canned
+// bodies cannot hash to the production reviewed digests.
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
 	wantState := map[string]state{
-		"openshift/api CRDs (20 consumed manifests)":       stateCurrent,
+		"openshift/api CRDs (33 consumed manifests)":       stateCurrent,
 		"kind node image and kind library":                 stateCurrent,
 		"OLM release and its configmap registry image":     stateDrifted,
 		"platform-objects managed content":                 stateCurrent,
 		"service-ca operator (layer)":                      stateCurrent,
+		"machine-config operator (layer)":                  stateCurrent,
 		"StackRox charts (example)":                        stateCurrent,
+		"StackRox master-build family (consumer proof)":    stateDrifted,
 		"CO proof workload image pins (Quay :master feed)": stateDrifted,
 		"CO proof crane (registry reader)":                 stateCurrent,
 		"Strimzi operator release (example)":               stateCurrent,
@@ -269,12 +274,14 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 		}
 	}
 	want := []string{
-		"openshift/api CRDs (20 consumed manifests)",
+		"openshift/api CRDs (33 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
+		"machine-config operator (layer)",
 		"StackRox charts (example)",
+		"StackRox master-build family (consumer proof)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof crane (registry reader)",
 		"Strimzi operator release (example)",
@@ -294,11 +301,14 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 // lives in, not the package directory around it.
 func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 	cases := []struct{ entry, file string }{
-		{"openshift/api CRDs (20 consumed manifests)", "internal/layers/openshiftapicrds/pin_gen.go"},
-		{"openshift/api CRDs (20 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
+		{"openshift/api CRDs (33 consumed manifests)", "internal/layers/openshiftapicrds/pin_gen.go"},
+		{"openshift/api CRDs (33 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
 		{"OLM release and its configmap registry image", "internal/layers/olm/olm.go"},
 		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
+		{"service-ca operator (layer)", "internal/layers/serviceca/pins.go"},
+		{"machine-config operator (layer)", "internal/layers/machineconfig/pins.go"},
 		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
+		{"StackRox master-build family (consumer proof)", "internal/verify/stackrox/pins.go"},
 		{"CO proof workload image pins (Quay :master feed)", "internal/verify/compliance/pins.go"},
 		{"CO proof catalog server image", "internal/verify/compliance/compliance.go"},
 		{"CO proof crane (registry reader)", "internal/verify/compliance/pins.go"},
@@ -342,13 +352,13 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 func TestInventoryAttributesCRDSourcesToItsFile(t *testing.T) {
 	var enforcing string
 	for _, e := range fixtureInventory(t) {
-		if e.name == "openshift/api CRDs (20 consumed manifests)" {
+		if e.name == "openshift/api CRDs (33 consumed manifests)" {
 			enforcing = e.enforcing
 			break
 		}
 	}
 	if enforcing == "" {
-		t.Fatal("no inventory entry named \"openshift/api CRDs (20 consumed manifests)\"")
+		t.Fatal("no inventory entry named \"openshift/api CRDs (33 consumed manifests)\"")
 	}
 	if !strings.Contains(enforcing, "openshiftapicrds.go (CRDSources)") {
 		t.Errorf("the enforcing line does not attribute CRDSources to openshiftapicrds.go: %q", enforcing)
@@ -425,9 +435,9 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 		}
 	}
 
-	assertContains("openshift/api CRDs (20 consumed manifests)",
+	assertContains("openshift/api CRDs (33 consumed manifests)",
 		openshiftapicrds.ModuleVersion+" (commit "+openshiftapicrds.ModuleCommit+")")
-	assertContains("openshift/api CRDs (20 consumed manifests)",
+	assertContains("openshift/api CRDs (33 consumed manifests)",
 		strconv.Itoa(len(openshiftapicrds.ModuleDigests))+" CRD manifest digests")
 	assertContains("kind node image and kind library", config.DefaultKindNodeImage)
 	assertContains("kind node image and kind library", "sigs.k8s.io/kind v0.33.0")
@@ -437,6 +447,9 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 		assertContains("OLM release and its configmap registry image", file+" "+digest[:8]+"…")
 	}
 	assertContains("platform-objects managed content", platformobjects.KubeAPIServerOperatorCommit)
+	assertContains("machine-config operator (layer)", machineconfig.OperatorCommit)
+	assertContains("machine-config operator (layer)", machineconfig.OperatorImage)
+	assertContains("machine-config operator (layer)", machineconfig.KubeRbacProxyImage)
 	assertContains("platform-objects managed content", platformobjects.KubeControllerManagerOperatorCommit)
 	assertContains("StackRox charts (example)",
 		chartpins.CentralChartVersion+" (sha256 "+chartpins.CentralChartSHA256+")")

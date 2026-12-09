@@ -14,11 +14,16 @@ const (
 
 	// CentralChartVersion and CentralChartSHA256 pin the
 	// stackrox-central-services chart: version and tarball SHA-256.
+	// The 500.0.0 tarball was re-published upstream on 2026-12-08 (the
+	// day 500.0.1 shipped), so the same-tag bytes moved under the pin;
+	// these digests are the index's current entries for 500.0.0,
+	// re-recorded 2026-12-09 per the bump procedure above.
 	CentralChartVersion = "500.0.0"
-	CentralChartSHA256  = "4a39146348a3419e7024f18841a81c50a20cbccb4aa3263fedda7936942484c2"
+	CentralChartSHA256  = "c5b54741ca4e47318731d95baab258bdbf5c22005c9b74633ed7ab6270d84bbd"
 
 	// SecuredChartVersion and SecuredChartSHA256 pin the
-	// stackrox-secured-cluster-services chart the same way.
+	// stackrox-secured-cluster-services chart the same way, re-recorded
+	// with the central chart's 2026-12-09 repin.
 	SecuredChartVersion = "500.0.0"
-	SecuredChartSHA256  = "db9a1f31dd48bd0f45610adadd74b3e541890df9111eaa4cbd619fac2254e788"
+	SecuredChartSHA256  = "549496a0801bd24475341ebb1844d998f2941d8a902ccf782573b9c7ca4a8c9d"
 )

@@ -84,6 +84,17 @@ const (
 	prometheusPodSelectorKey = "app.kubernetes.io/name"
 	prometheusPodSelectorVal = "prometheus"
 
+	// controlPlaneNodeRoleLabel is the node-role label kind's own
+	// bootstrap puts on every control-plane node — the node the
+	// apiserver serves from. Unlike the master label the node-labels
+	// layer converges (an OpenShift role the substrate's operators
+	// select, absent until that layer runs), this one is present on
+	// every kind cluster whatever layers the profile carries, so the
+	// proof instance's pin to the apiserver's node adds no layer
+	// prerequisite. The proof instance pins to it for the read path,
+	// not for capacity: see prometheusInstance.
+	controlPlaneNodeRoleLabel = "node-role.kubernetes.io/control-plane"
+
 	// ingressBoundaryName names the NetworkPolicy that closes the
 	// Prometheus web listener to workloads. The listener serves the
 	// query and remote-read APIs with no authentication of their own —
@@ -604,6 +615,24 @@ func namespaceNameSelector(namespace string) map[string]any {
 // cluster-monitoring's openshift.io/cluster-monitoring selector policy
 // is deliberately not reimplemented; the fidelity limits are recorded
 // in PLAN §11.
+//
+// The instance is pinned to the control-plane node for the read
+// path, not for capacity. The ingress boundary keeps the web listener
+// alive only to the node's own root processes — kindnet's exemption,
+// which is per node — and the verifier (and every reader through the
+// apiserver's service proxy) connects as a root process of the node
+// the apiserver runs on: the control-plane node. On the single-node
+// shape every cluster here has always had, the instance landed there
+// by default; on a cluster with worker nodes the scheduler would
+// spread it, the boundary would then drop the verifier's reads at the
+// worker's policy enforcement (proven live: the apiserver's proxied
+// connection times out while node-local reads answer), and the proof
+// could never pass. The pin puts the instance where the recorded read
+// path holds, on every node count, and keys on kind's own
+// control-plane label so an OLM+monitoring profile without the
+// node-labels layer stays valid; the boundary itself is unchanged —
+// a workload's connection is refused from any node, local or remote,
+// because its source is a pod, not the node's root.
 func prometheusInstance() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1",
@@ -616,6 +645,7 @@ func prometheusInstance() *unstructured.Unstructured {
 			"replicas":                        int64(1),
 			"image":                           monitoringpins.PrometheusImage,
 			"serviceAccountName":              prometheusServiceAccountName,
+			"nodeSelector":                    map[string]any{controlPlaneNodeRoleLabel: ""},
 			"serviceMonitorSelector":          map[string]any{},
 			"serviceMonitorNamespaceSelector": namespaceNameSelector(proofNamespace),
 			"ruleSelector":                    map[string]any{},
@@ -640,8 +670,12 @@ func prometheusInstance() *unstructured.Unstructured {
 // own read path — do not need an allowance on this substrate: kindnet
 // exempts the node's own root processes from its policy enforcement
 // (read from the node's nftables table and proven live, PLAN §11),
-// which is why the deny needs no allow list here. What this is not
-// is recorded in PLAN §11: it is not cluster-monitoring's
+// which is why the deny needs no allow list here. The exemption is
+// per node, which is why prometheusInstance pins the proof workload
+// to the control-plane node — the apiserver's node — instead of
+// letting a worker-bearing cluster's scheduler move the read path
+// onto a node whose policy enforcement would drop it. What this
+// is not is recorded in PLAN §11: it is not cluster-monitoring's
 // authenticated API (real OpenShift requires a bearer token for the
 // platform Prometheus's web endpoint; this substrate bounds the same
 // endpoint at ingress instead), and it does not stop whoever can

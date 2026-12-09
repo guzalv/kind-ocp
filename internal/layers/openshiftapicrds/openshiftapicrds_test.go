@@ -213,7 +213,7 @@ func TestLoadCRDs(t *testing.T) {
 		}
 	})
 
-	t.Run("cold cache fetches, installs, and serves all 20", func(t *testing.T) {
+	t.Run("cold cache fetches, installs, and serves all 33", func(t *testing.T) {
 		env := cacheEnv(t)
 		tr := moduleTransport(t)
 		objs, cached, err := loadCRDs(ctx, env, tr)
@@ -794,7 +794,7 @@ users:
 		return layers.Env{KubeconfigPath: kubeconfigFor(t, srv.URL), Log: slog.New(slog.DiscardHandler)}
 	}
 
-	t.Run("all 20 real and Established passes", func(t *testing.T) {
+	t.Run("all 33 real and Established passes", func(t *testing.T) {
 		if err := (Layer{}).Verify(context.Background(), envFor(t, allRealExcept(nil))); err != nil {
 			t.Fatalf("Verify(all real) = %v, want nil", err)
 		}

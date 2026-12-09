@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/guzalv/kind-ocp/internal/fscheck"
+	"github.com/guzalv/kind-ocp/provider"
+	"sigs.k8s.io/kind/pkg/apis/config/v1alpha4"
 	kindlog "sigs.k8s.io/kind/pkg/log"
 )
 
@@ -733,4 +735,167 @@ func TestBuildImageHonorsContextCancellation(t *testing.T) {
 	if calls := rec.recorded(); len(calls) != 0 {
 		t.Errorf("docker calls = %v, want none on a cancelled context", calls)
 	}
+}
+
+// clusterConfig is the one place kind-ocp shapes a cluster. The
+// opt-in worker count must not disturb the default: with Workers 0
+// the config is exactly the single control-plane node every earlier
+// kind-ocp create produced (the byte-identical regression for
+// increment 3a), and with Workers N it is that node plus N
+// worker-role nodes on the same pinned image.
+func TestClusterConfig(t *testing.T) {
+	const image = "kindest/node:v1.36.4@sha256:099e0493"
+	base := provider.CreateOptions{
+		Name:           "p-1",
+		NodeImage:      image,
+		KubeconfigPath: "/state/p-1/kubeconfig",
+	}
+
+	t.Run("default is exactly the single control-plane node", func(t *testing.T) {
+		got := clusterConfig(base)
+		want := &v1alpha4.Cluster{
+			TypeMeta: v1alpha4.TypeMeta{Kind: "Cluster", APIVersion: "kind.x-k8s.io/v1alpha4"},
+			Name:     "p-1",
+			Nodes: []v1alpha4.Node{{
+				Role:  v1alpha4.ControlPlaneRole,
+				Image: image,
+			}},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("clusterConfig(Workers 0) =\n%#v\nwant the pre-worker shape\n%#v", got, want)
+		}
+	})
+
+	t.Run("workers add worker-role nodes on the same image", func(t *testing.T) {
+		opts := base
+		opts.Workers = 3
+		got := clusterConfig(opts)
+		if len(got.Nodes) != 4 {
+			t.Fatalf("nodes = %d, want 4 (one control-plane, three workers)", len(got.Nodes))
+		}
+		if got.Nodes[0].Role != v1alpha4.ControlPlaneRole || got.Nodes[0].Image != image {
+			t.Errorf("node 0 = %s/%s, want the control-plane role on the pinned image", got.Nodes[0].Role, got.Nodes[0].Image)
+		}
+		for i, node := range got.Nodes[1:] {
+			if node.Role != v1alpha4.WorkerRole {
+				t.Errorf("node %d role = %q, want %q", i+1, node.Role, v1alpha4.WorkerRole)
+			}
+			if node.Image != image {
+				t.Errorf("node %d image = %q, want the same pinned image as the control-plane node", i+1, node.Image)
+			}
+		}
+	})
+
+	// Worker-bearing clusters suppress kubeadm's control-plane taint
+	// (kind removes it only on single-node clusters, and OpenShift's
+	// operators tolerate the master-keyed taint, not kind's
+	// control-plane-keyed one); the default shape carries no patch,
+	// byte-identical to the pre-worker cluster.
+	t.Run("the control-plane taint patch rides worker clusters only", func(t *testing.T) {
+		if got := clusterConfig(base); len(got.KubeadmConfigPatches) != 0 {
+			t.Errorf("Workers 0 kubeadm patches = %q, want none (the default shape is unchanged)", got.KubeadmConfigPatches)
+		}
+		opts := base
+		opts.Workers = 1
+		got := clusterConfig(opts)
+		if len(got.KubeadmConfigPatches) != 1 || got.KubeadmConfigPatches[0] != controlPlaneTaintPatch {
+			t.Errorf("Workers 1 kubeadm patches = %q, want exactly the control-plane taint suppression", got.KubeadmConfigPatches)
+		}
+	})
+
+	// A negative count cannot reach the provider (config.ValidateCreate
+	// refuses it), and the loop must not run for it either: tolerance,
+	// never a silent multi-node surprise.
+	t.Run("negative workers create none", func(t *testing.T) {
+		opts := base
+		opts.Workers = -2
+		got := clusterConfig(opts)
+		if len(got.Nodes) != 1 {
+			t.Errorf("nodes = %d, want 1 (the control-plane node only)", len(got.Nodes))
+		}
+		if len(got.KubeadmConfigPatches) != 0 {
+			t.Errorf("kubeadm patches = %q, want none (no workers means the default shape)", got.KubeadmConfigPatches)
+		}
+	})
+}
+
+// PullImage reaches every node container of the cluster through kind's
+// labels and hands each one crictl the typed reference as its own argv
+// element — never through a shell, and never a host-side pull: the
+// point is the node's own containerd store, the one the kubelet pulls
+// from.
+func TestPullImagePullsOnEveryNodeContainer(t *testing.T) {
+	rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
+		if args[0] == "ps" {
+			return []byte("node-one\nnode-two\n"), nil
+		}
+		return nil, nil
+	}}
+	p := &Provisioner{log: slog.Default(), docker: rec.run}
+	ref := "quay.example/repo@sha256:" + strings.Repeat("a", 64)
+	if err := p.PullImage(context.Background(), "c1", ref); err != nil {
+		t.Fatalf("PullImage = %v, want success", err)
+	}
+	calls := rec.recorded()
+	if len(calls) != 3 {
+		t.Fatalf("docker calls = %v, want the lookup and one exec per node", calls)
+	}
+	wantPS := []string{
+		"ps",
+		"--filter", "label=io.x-k8s.kind.cluster=c1",
+		"--format", "{{.ID}}",
+	}
+	if !reflect.DeepEqual(calls[0], wantPS) {
+		t.Errorf("lookup argv = %v, want %v (every node of the cluster, no role filter)", calls[0], wantPS)
+	}
+	for i, wantID := range []string{"node-one", "node-two"} {
+		want := []string{"exec", wantID, "crictl", "pull", ref}
+		if !reflect.DeepEqual(calls[i+1], want) {
+			t.Errorf("exec argv %d = %v, want %v", i+1, calls[i+1], want)
+		}
+	}
+}
+
+func TestPullImageRefusesBeforeDocker(t *testing.T) {
+	rec := &dockerRecorder{}
+	p := &Provisioner{log: slog.Default(), docker: rec.run}
+
+	if err := p.PullImage(context.Background(), "c1", ""); err == nil {
+		t.Error("PullImage(no reference) = nil, want a refusal")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := p.PullImage(ctx, "c1", "ref"); err == nil {
+		t.Error("PullImage(cancelled) = nil, want the context error")
+	}
+	if calls := rec.recorded(); len(calls) != 0 {
+		t.Errorf("docker calls = %v, want none: both refusals precede Docker", calls)
+	}
+}
+
+func TestPullImageNamesTheFailure(t *testing.T) {
+	t.Run("no node containers", func(t *testing.T) {
+		rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
+			return []byte("\n"), nil
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.PullImage(context.Background(), "c1", "ref")
+		if err == nil || !strings.Contains(err.Error(), "no running node containers") {
+			t.Fatalf("PullImage(empty ps) = %v, want a no-nodes refusal naming the cluster", err)
+		}
+	})
+	t.Run("a failed pull names the reference and the cluster", func(t *testing.T) {
+		rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
+			if args[0] == "ps" {
+				return []byte("node-one\n"), nil
+			}
+			return nil, fmt.Errorf("registry unreachable")
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.PullImage(context.Background(), "c1", "quay.example/repo@sha256:aa")
+		if err == nil || !strings.Contains(err.Error(), "quay.example/repo@sha256:aa") ||
+			!strings.Contains(err.Error(), "c1") || !strings.Contains(err.Error(), "registry unreachable") {
+			t.Fatalf("PullImage(failing exec) = %v, want the reference, the cluster, and the cause", err)
+		}
+	})
 }

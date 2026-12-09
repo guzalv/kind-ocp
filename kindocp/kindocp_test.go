@@ -17,9 +17,11 @@ import (
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/state"
@@ -34,12 +36,14 @@ type fakeProvisioner struct {
 	mu         sync.Mutex
 	clusters   map[string]bool // existing clusters
 	created    []string
+	createOpts []provider.CreateOptions // one per created cluster, in order
 	deleted    []string
 	exported   []string
 	createErr  map[string]error
 	kubeconfig map[string][]byte // content written per path
 	loaded     []loadedImage     // LoadImage calls, in order
 	built      []builtImage      // BuildImage calls, in order
+	pulls      []pulledImage     // PullImage calls, in order
 }
 
 // loadedImage records one LoadImage call.
@@ -83,6 +87,7 @@ func (f *fakeProvisioner) Create(_ context.Context, opts provider.CreateOptions)
 	}
 	f.clusters[opts.Name] = true
 	f.created = append(f.created, opts.Name)
+	f.createOpts = append(f.createOpts, opts)
 	f.kubeconfig[opts.KubeconfigPath] = []byte("new")
 	// kind writes the kubeconfig during create; the fake mirrors that.
 	if err := f.exportTo(opts.KubeconfigPath, "new"); err != nil {
@@ -140,6 +145,19 @@ func (f *fakeProvisioner) LoadImage(_ context.Context, cluster string, imageRef 
 		return fmt.Errorf("cluster %s does not exist", cluster)
 	}
 	f.loaded = append(f.loaded, loadedImage{cluster: cluster, ref: imageRef})
+	return nil
+}
+
+// pulledImage records one PullImage call.
+type pulledImage struct {
+	cluster string
+	ref     string
+}
+
+func (f *fakeProvisioner) PullImage(_ context.Context, cluster string, ref string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pulls = append(f.pulls, pulledImage{cluster: cluster, ref: ref})
 	return nil
 }
 
@@ -359,6 +377,26 @@ func readyClientset() kubernetes.Interface {
 	return clientsetFor(testInstanceID, corev1.ConditionTrue)
 }
 
+// workerReadyClientset serves the two-node shape a workers=1 create
+// converges on: the Ready control-plane node plus a Ready worker.
+func workerReadyClientset() kubernetes.Interface {
+	cs := clientsetFor(testInstanceID, corev1.ConditionTrue)
+	if err := cs.Tracker().Add(node("p-1-worker", corev1.ConditionTrue)); err != nil {
+		panic(err)
+	}
+	return cs
+}
+
+// node builds one Node with the given readiness.
+func node(name string, ready corev1.ConditionStatus) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{
+			Type: corev1.NodeReady, Status: ready,
+		}}},
+	}
+}
+
 // notReadyClientset returns a fake clientset with one not-Ready node.
 func notReadyClientset() kubernetes.Interface {
 	return clientsetFor(testInstanceID, corev1.ConditionFalse)
@@ -404,7 +442,7 @@ func TestNewDefaultsRegistry(t *testing.T) {
 	}
 	// The builtin registry's layer set is deliberate; assert its
 	// current shape so a new registration extends it deliberately.
-	want := []string{"config-openshift", "node-labels", "olm", "openshift-api-crds", "platform-objects", "scc-admission", "service-ca", "route-shim", "monitoring"}
+	want := []string{"config-openshift", "node-labels", "olm", "openshift-api-crds", "platform-objects", "scc-admission", "service-ca", "machine-config", "route-shim", "monitoring"}
 	if names := c.reg.Names(); !slices.Equal(names, want) {
 		t.Fatalf("default registry = %v, want the builtin registry %v", names, want)
 	}
@@ -470,6 +508,105 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	if err != nil || !found || rec.Profile != "full" || rec.Status != state.StatusComplete {
 		t.Errorf("state record for p-2 = (%v, %v, %v)", rec, found, err)
 	}
+}
+
+// The per-cluster worker count is a create-only shape: it reaches the
+// provisioner's CreateOptions and is recorded on the cluster's record
+// (both directions — the override and the default), so a later create
+// can refuse a shape change on reuse.
+func TestCreatePassesWorkersToProvisionerAndRecord(t *testing.T) {
+	cfg := testConfig(t, 2, "minimal")
+	cfg.Clusters["p-2"] = config.ClusterOverride{Workers: 1}
+	prov := newFakeProvisioner()
+	client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+	// The readiness gate requires the requested node count, so the
+	// worker-bearing cluster's clientset must serve its worker too.
+	client.clientset = func(kubeconfigPath string) (kubernetes.Interface, error) {
+		if strings.Contains(kubeconfigPath, "p-2") {
+			return workerReadyClientset(), nil
+		}
+		return readyClientset(), nil
+	}
+
+	records, err := client.Create(context.Background())
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if len(prov.createOpts) != 2 {
+		t.Fatalf("created %d clusters, want 2", len(prov.createOpts))
+	}
+	if prov.createOpts[0].Workers != 0 {
+		t.Errorf("cluster 1 CreateOptions.Workers = %d, want 0 (no override)", prov.createOpts[0].Workers)
+	}
+	if prov.createOpts[1].Workers != 1 {
+		t.Errorf("cluster 2 CreateOptions.Workers = %d, want 1 (the override)", prov.createOpts[1].Workers)
+	}
+	if records[0].Workers != 0 {
+		t.Errorf("cluster 1 record Workers = %d, want 0", records[0].Workers)
+	}
+	if records[1].Workers != 1 {
+		t.Errorf("cluster 2 record Workers = %d, want 1", records[1].Workers)
+	}
+	rec, found, err := client.store.Record("p-2")
+	if err != nil || !found || rec.Workers != 1 {
+		t.Errorf("state record for p-2 = (%v, %v, %v), want Workers 1", rec, found, err)
+	}
+}
+
+// A worker-bearing create holds its readiness gate open until the
+// requested worker appears: a Ready control plane alone is not the
+// cluster the create asked for, and a worker that never appears is a
+// loud failure before any layer runs.
+func TestCreateWaitsForTheRequestedWorkers(t *testing.T) {
+	t.Run("a missing worker fails the create naming the shortfall", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Clusters["p-1"] = config.ClusterOverride{Workers: 1}
+		cfg.Timeouts.NodeReady = 100 * time.Millisecond
+		prov := newFakeProvisioner()
+		reg := layers.NewRegistry()
+		applied := &recordingLayer{name: "never"}
+		if err := reg.Register(applied); err != nil {
+			t.Fatal(err)
+		}
+		client := newTestClient(t, cfg, reg, prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+
+		_, err := client.Create(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "waiting for nodes Ready") ||
+			!strings.Contains(err.Error(), "1 node(s) Ready, want at least 2") {
+			t.Fatalf("create = %v, want the readiness refusal naming the missing worker", err)
+		}
+		if !strings.Contains(err.Error(), "cluster p-1") {
+			t.Errorf("error %q must name the cluster", err)
+		}
+		if len(applied.applied) != 0 {
+			t.Errorf("layers ran (%v) before the requested workers were Ready; want none", applied.applied)
+		}
+	})
+
+	t.Run("a late worker opens the create", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		cfg.Clusters["p-1"] = config.ClusterOverride{Workers: 1}
+		cfg.Timeouts.NodeReady = 30 * time.Second
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		cs := clientsetFor(testInstanceID, corev1.ConditionTrue)
+		go func() {
+			time.Sleep(1100 * time.Millisecond)
+			if err := cs.Tracker().Add(node("p-1-worker", corev1.ConditionTrue)); err != nil {
+				t.Error(err)
+			}
+		}()
+		client.clientset = func(string) (kubernetes.Interface, error) { return cs, nil }
+
+		records, err := client.Create(context.Background())
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if records[0].Workers != 1 || records[0].Status != state.StatusComplete {
+			t.Errorf("record = %+v, want the worker-bearing cluster completed", records[0])
+		}
+	})
 }
 
 // findResult returns one cluster's check result, or nil when absent.
@@ -820,6 +957,29 @@ func TestCreateRejectsIncompatibleReuse(t *testing.T) {
 		}
 		if len(prov.deleted) != 0 {
 			t.Errorf("delete = %v, want nothing (mismatch never removes layers)", prov.deleted)
+		}
+	})
+
+	// Worker nodes cannot be added to or removed from an existing
+	// cluster: the shape is create-only, like the node image.
+	t.Run("workers mismatch", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		cfg.Clusters["p-1"] = config.ClusterOverride{Workers: 1}
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		rec := baseRecord
+		rec.Profile = "minimal"
+		rec.Workers = 0
+		rec.InstanceID = testInstanceID
+		seed(t, client, rec)
+		_, err := client.Create(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "0 worker node(s), requested 1") ||
+			!strings.Contains(err.Error(), "delete and re-create") {
+			t.Fatalf("error = %v, want a workers-mismatch rejection naming both counts", err)
+		}
+		if len(prov.deleted) != 0 {
+			t.Errorf("delete = %v, want nothing (mismatch never removes clusters)", prov.deleted)
 		}
 	})
 }
@@ -1371,6 +1531,54 @@ func TestVerifyCountAssertionUsesThePersistedExpectationNotTheConfig(t *testing.
 	}
 }
 
+// The readiness check requires the nodes the state record says the
+// cluster was created with, not just the nodes that answer the LIST:
+// a recorded worker that vanished (a node deleted outside kind-ocp)
+// must FAIL nodes-ready, never pass on the survivor's answer, and
+// both nodes Ready must PASS it.
+func TestVerifyNodesReadyRequiresTheRecordedWorkers(t *testing.T) {
+	verify := func(t *testing.T, cs kubernetes.Interface) CheckResult {
+		t.Helper()
+		cfg := testConfig(t, 1, "minimal")
+		client := newTestClient(t, cfg, layers.NewRegistry(), newFakeProvisioner("p-1"))
+		client.clientset = func(string) (kubernetes.Interface, error) { return cs, nil }
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Context: "kind-p-1", Profile: "minimal",
+			Status: state.StatusComplete, InstanceID: testInstanceID, Workers: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		results, err := client.Verify(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := findResult(results, "p-1", "nodes-ready")
+		if r == nil {
+			t.Fatalf("no nodes-ready result in %v", results)
+		}
+		return *r
+	}
+
+	t.Run("a vanished recorded worker fails the readiness check", func(t *testing.T) {
+		r := verify(t, readyClientset())
+		if r.Status != StatusFail {
+			t.Fatalf("nodes-ready = %s (%s), want FAIL — only the control plane answers a two-node record", r.Status, r.Detail)
+		}
+		for _, substr := range []string{"1 node(s) Ready, want at least 2", "worker node(s)"} {
+			if !strings.Contains(r.Detail, substr) {
+				t.Errorf("detail %q does not mention %q", r.Detail, substr)
+			}
+		}
+	})
+
+	t.Run("both nodes Ready passes", func(t *testing.T) {
+		r := verify(t, workerReadyClientset())
+		if r.Status != StatusPass {
+			t.Fatalf("nodes-ready = %s (%s), want PASS", r.Status, r.Detail)
+		}
+	})
+}
+
 // Old and corrupt state degrade to a SKIP, never a false FAIL and never
 // a blocked verify: no expectation (older binary), a value no create
 // could have written, or a marker that does not parse — which fails the
@@ -1767,6 +1975,93 @@ func TestVerifyRecordRemovedAfterSelectionFails(t *testing.T) {
 	// The identity query succeeds silently, so assert the fake client's
 	// actions instead: verify must never read kube-system for a cluster
 	// whose record is gone.
+	var nodeLists, namespaceGets int
+	for _, a := range cs.Actions() {
+		switch {
+		case a.GetVerb() == "list" && a.GetResource().Resource == "nodes":
+			nodeLists++
+		case a.GetVerb() == "get" && a.GetResource().Resource == "namespaces":
+			namespaceGets++
+		}
+	}
+	if namespaceGets != 0 {
+		t.Errorf("identity queries after the record vanished = %d, want 0; verify must stop at managed-state (client actions: %v)",
+			namespaceGets, cs.Actions())
+	}
+	if nodeLists != 1 {
+		t.Errorf("node lists = %d, want exactly the one nodes-ready check (client actions: %v)",
+			nodeLists, cs.Actions())
+	}
+}
+
+// A state record removed while the readiness LIST is in flight must
+// FAIL managed-state against current state: the record is read after
+// that LIST, so verify can never run the identity binding or the
+// layer checks on a snapshot the LIST outlived — and the readiness
+// result itself must come from the one-node minimum, never the
+// vanished record's worker expectation.
+func TestVerifyRecordRemovedDuringTheReadinessListFails(t *testing.T) {
+	cfg := testConfig(t, 1, "minimal")
+	prov := newFakeProvisioner("p-1")
+	reg := layers.NewRegistry()
+	l1 := &recordingLayer{name: "one"}
+	if err := reg.Register(l1); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, cfg, reg, prov)
+	cs := clientsetFor(testInstanceID, corev1.ConditionTrue)
+	client.clientset = func(string) (kubernetes.Interface, error) { return cs, nil }
+	if err := client.store.WriteRecord(state.Record{
+		Name: "p-1", Context: "kind-p-1", Profile: "full",
+		Layers: []string{"one"}, Status: state.StatusComplete, InstanceID: testInstanceID, Workers: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The record file's path is the state package's documented layout
+	// (<cluster dir>/record.json next to the kubeconfig).
+	kubeconfigPath, err := client.store.KubeconfigPath("p-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordPath := filepath.Join(filepath.Dir(kubeconfigPath), "record.json")
+	var removeErr error
+	cs.PrependReactor("list", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		removeErr = os.Remove(recordPath)
+		return false, nil, nil
+	})
+
+	results, err := client.Verify(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removeErr != nil {
+		t.Fatalf("removing the record during the readiness LIST: %v", removeErr)
+	}
+	var managedFail, layerChecks int
+	for _, r := range results {
+		switch {
+		case r.Check == "managed-state" && r.Status == StatusFail:
+			managedFail++
+		case strings.HasPrefix(r.Check, "layer:"):
+			layerChecks++
+		}
+	}
+	if managedFail != 1 {
+		t.Errorf("managed-state FAIL count = %d, want 1 (results: %v)", managedFail, results)
+	}
+	if layerChecks != 0 {
+		t.Errorf("layer checks = %d; a cluster whose record vanished during the LIST must stop at managed-state (results: %v)",
+			layerChecks, results)
+	}
+	// The readiness result: the record is gone, so no worker
+	// expectation can be applied — the vanished record's Workers=1
+	// must not fail the check a record-less cluster passes.
+	if r := findResult(results, "p-1", "nodes-ready"); r == nil || r.Status != StatusPass {
+		t.Errorf("p-1 nodes-ready = %+v, want PASS on the one-node minimum (results: %v)", r, results)
+	}
+	// The identity query succeeds silently, so assert the fake client's
+	// actions instead: verify must never read kube-system for a cluster
+	// whose record is gone, and the readiness LIST is the only one.
 	var nodeLists, namespaceGets int
 	for _, a := range cs.Actions() {
 		switch {
@@ -2666,4 +2961,92 @@ func TestKubeconfigExportRefusesStateRootMovedMidExport(t *testing.T) {
 	if again != exported {
 		t.Errorf("returned path = %s, want the verified export %s", again, exported)
 	}
+}
+
+// pullNeedingRef is the image the pull-needing layer asks to have
+// pulled onto the cluster's nodes.
+const pullNeedingRef = "quay.example/pinned@sha256:pull-test"
+
+// pullNeedingLayer refuses to run without the node image pull service
+// and records the pulls it made, so the binding tests can assert both
+// halves.
+type pullNeedingLayer struct {
+	name   string
+	pulled bool
+}
+
+func (l *pullNeedingLayer) Name() string { return l.name }
+
+func (l *pullNeedingLayer) Apply(ctx context.Context, env layers.Env) error {
+	if env.PullImage == nil {
+		return errors.New("no node image pull service: cannot pull " + pullNeedingRef)
+	}
+	if err := env.PullImage(ctx, pullNeedingRef); err != nil {
+		return err
+	}
+	l.pulled = true
+	return nil
+}
+
+func (l *pullNeedingLayer) Verify(_ context.Context, env layers.Env) error {
+	if env.PullImage != nil {
+		return errors.New("Verify's environment must not carry a node image pull service")
+	}
+	return nil
+}
+
+// The node image pull service is bound exactly when the provisioner
+// implements the capability, scoped to the cluster being applied, and
+// never in Verify's environments.
+func TestCreateBindsNodeImagePullByCapability(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a lifecycle-only provisioner leaves the service unset", func(t *testing.T) {
+		prov := &lifecycleOnlyProvisioner{inner: newFakeProvisioner()}
+		reg := layers.NewRegistry()
+		l := &pullNeedingLayer{name: "needs-pull"}
+		if err := reg.Register(l); err != nil {
+			t.Fatal(err)
+		}
+		client := newTestClient(t, testConfig(t, 1, "full"), reg, prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		_, err := client.Create(ctx)
+		if err == nil || !strings.Contains(err.Error(), "no node image pull service") {
+			t.Fatalf("create = %v, want the pull-needing layer's refusal", err)
+		}
+	})
+
+	t.Run("a provider with the capability gets the per-cluster binding, never in Verify", func(t *testing.T) {
+		prov := newFakeProvisioner()
+		reg := layers.NewRegistry()
+		l := &pullNeedingLayer{name: "needs-pull"}
+		if err := reg.Register(l); err != nil {
+			t.Fatal(err)
+		}
+		client := newTestClient(t, testConfig(t, 2, "full"), reg, prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		if _, err := client.Create(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !l.pulled {
+			t.Error("the layer saw no pull service; Apply gets one when the provisioner implements the capability")
+		}
+		wantPulls := []pulledImage{
+			{cluster: "p-1", ref: pullNeedingRef},
+			{cluster: "p-2", ref: pullNeedingRef},
+		}
+		if !reflect.DeepEqual(prov.pulls, wantPulls) {
+			t.Errorf("provisioner pulls = %v, want the layer's image pulled onto each cluster's nodes %v", prov.pulls, wantPulls)
+		}
+		results, err := client.Verify(ctx, nil)
+		if err != nil {
+			t.Fatalf("verify: %v", err)
+		}
+		for _, cluster := range []string{"p-1", "p-2"} {
+			r := findResult(results, cluster, "layer:"+l.Name())
+			if r == nil || r.Status != StatusPass {
+				t.Errorf("%s layer:%s = %+v, want PASS: Verify's environment must not carry a pull service", cluster, l.Name(), r)
+			}
+		}
+	})
 }

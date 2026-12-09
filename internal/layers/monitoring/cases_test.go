@@ -579,6 +579,16 @@ func TestProofObjectsShape(t *testing.T) {
 	if promSpec["replicas"] != float64(1) {
 		t.Errorf("the Prometheus replicas is %v, want 1", promSpec["replicas"])
 	}
+	// The control-plane pin, asserted independently of the render's
+	// constant: the boundary's survivors are the node's own root
+	// processes, so the read path lives on the apiserver's node. The
+	// key's presence is explicit — a map read collapses a missing key
+	// into the empty value.
+	pin, ok := promSpec["nodeSelector"].(map[string]any)
+	pinValue, pinFound := pin["node-role.kubernetes.io/control-plane"]
+	if !ok || len(pin) != 1 || !pinFound || pinValue != "" {
+		t.Errorf("the Prometheus nodeSelector is %v, want exactly the control-plane pin (the apiserver's node — the boundary's read path is node-local)", promSpec["nodeSelector"])
+	}
 	if promSpec["serviceAccountName"] != prometheusServiceAccountName {
 		t.Errorf("the Prometheus serviceAccountName is %v, want %s", promSpec["serviceAccountName"], prometheusServiceAccountName)
 	}
@@ -801,6 +811,23 @@ func TestVerifyRefusesAnUnscopedInstance(t *testing.T) {
 			name:  "the rule input surface naming another namespace",
 			stage: specScope("ruleNamespaceSelector", namespaceNameSelector("default")),
 			want:  "ruleNamespaceSelector is",
+		},
+		{
+			name: "the control-plane pin missing",
+			stage: func(prom map[string]any) {
+				delete(prom["spec"].(map[string]any), "nodeSelector")
+			},
+			want: "nodeSelector is map[]",
+		},
+		{
+			name:  "the control-plane pin emptied (any node)",
+			stage: specScope("nodeSelector", map[string]any{}),
+			want:  "want exactly the control-plane pin",
+		},
+		{
+			name:  "the control-plane pin carrying the wrong key at the empty value",
+			stage: specScope("nodeSelector", map[string]any{"node-role.kubernetes.io/worker": ""}),
+			want:  "want exactly the control-plane pin",
 		},
 	}
 	for _, tc := range cases {

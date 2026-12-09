@@ -11,23 +11,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"github.com/guzalv/kind-ocp/internal/centralapi"
 )
 
 // discardLogger keeps the wait functions' progress logging out of test
@@ -88,7 +81,7 @@ func mintCentralLeafUnder(t *testing.T, ca *x509.Certificate, caKey *ecdsa.Priva
 		Subject:      pkix.Name{CommonName: "CENTRAL_SERVICE: Central"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
-		DNSNames:     []string{centralTLSServerName},
+		DNSNames:     []string{centralapi.TLSServerName},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -97,15 +90,6 @@ func mintCentralLeafUnder(t *testing.T, ca *x509.Certificate, caKey *ecdsa.Priva
 		t.Fatal(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
-}
-
-// mintCentralCert mints a CA and a serving certificate under it. A
-// second, independent pair is a peer the client must not trust: same
-// name, different issuer.
-func mintCentralCert(t *testing.T) (caPEM []byte, cert tls.Certificate) {
-	t.Helper()
-	caPEM, ca, caKey := mintCentralCA(t)
-	return caPEM, mintCentralLeafUnder(t, ca, caKey)
 }
 
 // startCentralTLSServer serves h over TLS with a freshly minted
@@ -118,8 +102,7 @@ func startCentralTLSServer(t *testing.T, h http.Handler) (baseURL string, caPEM 
 }
 
 // startCentralTLSServerUnderCA serves h over TLS with a certificate the
-// given CA issued — a peer a client trusting that CA fully verifies, so
-// a test can prove the client never dialed it.
+// given CA issued — a peer a client trusting that CA fully verifies.
 func startCentralTLSServerUnderCA(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, h http.Handler) string {
 	t.Helper()
 	server := httptest.NewUnstartedServer(h)
@@ -475,261 +458,47 @@ func TestRevokeSurfacesACentralRefusal(t *testing.T) {
 	}
 }
 
-// The port-forward's teardown releases its listener before the
-// lifetime context is cancelled, so a local squatter can hold the port
-// when a call dials it. That peer must never see the admin password:
-// the client authenticates Central before any credential is sent. The
-// attacking server serves a perfectly formed certificate for the right
-// name — only the issuer differs, which is everything a local squatter
-// can forge.
-func TestCentralClientSendsNoAuthenticatedRequestToAnUnexpectedTLSPeer(t *testing.T) {
-	var requests atomic.Int64
+// The recipe's calls ride the shared connection's TLS policy, so the
+// recipe's own tests already exercise verified peers end to end: this
+// re-run drives generateCRS against a server whose certificate a
+// different CA issued, and no authenticated request may reach it. The
+// connection-level adversarial cases (untrusted peer, refused
+// redirect) are pinned in internal/centralapi's own tests.
+func TestGenerateCRSFailsAgainstAnUntrustedPeer(t *testing.T) {
 	rec := &authRecorder{}
-	_, attackerCert := mintCentralCert(t)
+	_, otherCA := mintCentralCert(t)
 	server := httptest.NewUnstartedServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
 		w.WriteHeader(http.StatusOK)
 	})))
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{attackerCert}}
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{otherCA}}
 	server.StartTLS()
 	t.Cleanup(server.Close)
 
 	trustedCA, _ := mintCentralCert(t)
 	api := newTestCentralAPI(t, server.URL, "test-password", trustedCA)
-	_, err := api.generateCRS(context.Background(), "squatted-crs", discardLogger())
-	if err == nil {
+	if _, err := api.generateCRS(context.Background(), "untrusted-crs", discardLogger()); err == nil {
 		t.Fatal("generateCRS succeeded against a TLS peer the client does not trust")
-	}
-	if !strings.Contains(err.Error(), "certificate") {
-		t.Fatalf("the error %q is not a certificate verification failure — the call must fail in the TLS handshake, before any credential is sent", err.Error())
-	}
-	if got := requests.Load(); got != 0 {
-		t.Errorf("the untrusted peer served %d requests, want 0 — no authenticated request may reach it", got)
 	}
 	if rec.user != "" || rec.password != "" {
 		t.Errorf("the untrusted peer received basic auth %q:%q, want none", rec.user, rec.password)
 	}
 }
 
-// Go's default redirect handling preserves the Authorization header
-// across port changes on the same hostname — a redirect answer would be
-// a second, unverified destination for the admin password. The target
-// here is signed by the same trusted CA as the redirecting server, so
-// zero requests on it prove the client refused the redirect rather
-// than failed the handshake.
-func TestCentralClientRefusesToFollowARedirect(t *testing.T) {
-	var redirectedTo atomic.Int64
-	rec := &authRecorder{}
+// mintCentralCert mints a CA and a serving certificate under it. A
+// second, independent pair is a peer the client must not trust: same
+// name, different issuer.
+func mintCentralCert(t *testing.T) (caPEM []byte, cert tls.Certificate) {
+	t.Helper()
 	caPEM, ca, caKey := mintCentralCA(t)
-	targetBase := startCentralTLSServerUnderCA(t, ca, caKey, rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		redirectedTo.Add(1)
-		w.WriteHeader(http.StatusOK)
-	})))
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/cluster-init/crs", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", targetBase+"/v1/cluster-init/crs")
-		w.WriteHeader(http.StatusFound)
-	})
-	base := startCentralTLSServerUnderCA(t, ca, caKey, mux)
-
-	api := newTestCentralAPI(t, base, "test-password", caPEM)
-	_, err := api.generateCRS(context.Background(), "redirected-crs", discardLogger())
-	if err == nil {
-		t.Fatal("generateCRS followed a redirect answer")
-	}
-	if !strings.Contains(err.Error(), "redirect") {
-		t.Fatalf("the error %q does not name the refused redirect", err.Error())
-	}
-	if got := redirectedTo.Load(); got != 0 {
-		t.Errorf("the redirect target served %d requests, want 0 — credentials never travel to a location the verified peer named", got)
-	}
-	if rec.user != "" || rec.password != "" {
-		t.Errorf("the redirect target received basic auth %q:%q, want none", rec.user, rec.password)
-	}
+	return caPEM, mintCentralLeafUnder(t, ca, caKey)
 }
 
-func TestNewCentralAPIRefusesABaseThatIsNotHTTPS(t *testing.T) {
-	if _, err := newCentralAPI("http://127.0.0.1:8443", "pw", nil); err == nil || !strings.Contains(err.Error(), "https") {
-		t.Fatalf("newCentralAPI on a plain-http base = %v, want a refusal — credentials do not travel in the clear", err)
-	}
-}
-
-// awaitForward runs the forward's readiness await in the background,
-// so a test can act on the forward while the startup is awaited.
-func awaitForward(pf *centralPortForward) <-chan error {
-	ch := make(chan error, 1)
-	go func() {
-		_, _, err := pf.awaitReady()
-		ch <- err
-	}()
-	return ch
-}
-
-// waitArrived waits, bounded, for the forward's dial to reach the fake
-// API server.
-func waitArrived(t *testing.T, arrived <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-arrived:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the port-forward request never reached the API server")
-	}
-}
-
-// waitForwardExit waits, bounded, for the tunnel's goroutine to exit —
-// after any failure of its own was published as the lifetime's cause.
-func waitForwardExit(t *testing.T, pf *centralPortForward) {
-	t.Helper()
-	select {
-	case <-pf.done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the port-forward's goroutine did not exit after the dial failed")
-	}
-}
-
-// portForwardAPIServer serves the two requests the forward makes: the
-// Central pod list that finds the pod, and the portforward endpoint
-// the SPDY dialer POSTs to. The portforward request is held until the
-// returned release function runs, then answered with a plain 404 —
-// never an upgrade — so ForwardPorts fails while starting; holding it
-// is what makes the forward observably "starting". release is
-// idempotent and registered for cleanup (cleanups run
-// last-registered-first, before the server's Close).
-func portForwardAPIServer(t *testing.T) (kubeconfigPath string, arrived <-chan struct{}, release func()) {
-	t.Helper()
-	var arrivedOnce sync.Once
-	arrivedCh := make(chan struct{})
-	releaseCh := make(chan struct{})
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/namespaces/stackrox/pods", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		list := corev1.PodList{
-			TypeMeta: metav1.TypeMeta{Kind: "PodList", APIVersion: "v1"},
-			Items:    []corev1.Pod{*centralPod("central-7f9c", corev1.PodRunning)},
-		}
-		_ = json.NewEncoder(w).Encode(&list)
-	})
-	mux.HandleFunc("POST /api/v1/namespaces/stackrox/pods/central-7f9c/portforward", func(w http.ResponseWriter, r *http.Request) {
-		arrivedOnce.Do(func() { close(arrivedCh) })
-		<-releaseCh
-		w.WriteHeader(http.StatusNotFound)
-	})
-	server := httptest.NewUnstartedServer(mux)
-	server.StartTLS()
-	t.Cleanup(server.Close)
-
-	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
-	content := fmt.Sprintf(`apiVersion: v1
-kind: Config
-clusters:
-- name: test
-  cluster:
-    server: %s
-    insecure-skip-tls-verify: true
-contexts:
-- name: test
-  context:
-    cluster: test
-    user: test
-current-context: test
-users:
-- name: test
-  user: {}
-`, server.URL)
-	if err := os.WriteFile(kubeconfig, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	release = sync.OnceFunc(func() { close(releaseCh) })
-	t.Cleanup(release)
-	return kubeconfig, arrivedCh, release
-}
-
-// A tunnel that dies on its own while starting reports its failure as
-// the startup result, read back from the lifetime context's cause.
-func TestAwaitReadyReportsATunnelThatDiesWhileStarting(t *testing.T) {
-	kubeconfig, arrived, release := portForwardAPIServer(t)
-	pf, err := startCentralPortForward(context.Background(), kubeconfig)
-	if err != nil {
-		t.Fatalf("startCentralPortForward = %v", err)
-	}
-	defer pf.close()
-	startup := awaitForward(pf)
-
-	waitArrived(t, arrived)
-	release()
-
-	select {
-	case err := <-startup:
-		if err == nil {
-			t.Fatal("awaitReady succeeded although the API server refused the upgrade")
-		}
-		for _, want := range []string{"before becoming ready", "upgrading connection"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("the error %q does not name %q — the tunnel's own failure must be the startup result", err.Error(), want)
-			}
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("awaitReady did not return after the dial failed")
-	}
-}
-
-// The caller's cancellation while the forward is starting must surface
-// as the startup result with no synchronization on the tunnel's own
-// outcome: the goroutine publishes its error through the context cause
-// (WithCancelCause), never through shared state the readiness await
-// could read while it is still being written. The interleaving: the
-// caller cancels while the dial is parked, the await answers
-// context.Canceled, and the publication lands afterwards — the
-// unsynchronized read-and-write pair that, as a shared variable, the
-// cause mechanism replaced. The test observes the publication through
-// the goroutine's exit, not the startup result.
-func TestAwaitReadyReportsParentCancellationWhileStarting(t *testing.T) {
-	kubeconfig, arrived, release := portForwardAPIServer(t)
-	parent, cancelParent := context.WithCancel(context.Background())
-	defer cancelParent()
-	pf, err := startCentralPortForward(parent, kubeconfig)
-	if err != nil {
-		t.Fatalf("startCentralPortForward = %v", err)
-	}
-	defer pf.close()
-	startup := awaitForward(pf)
-
-	// The dial is parked in the server: the caller's cancellation
-	// closes the lifetime while it stays parked.
-	waitArrived(t, arrived)
-	cancelParent()
-
-	// The dial fails on purpose with the await's answer already
-	// decided: the goroutine's publication is a no-op (the first cause
-	// won) and it exits.
-	release()
-
-	// The completion signal, observed before the startup result is
-	// received: the publication landed while the answer sits buffered.
-	waitForwardExit(t, pf)
-
-	select {
-	case err := <-startup:
-		if err == nil || !errors.Is(err, context.Canceled) {
-			t.Fatalf("awaitReady under caller cancellation = %v, want context.Canceled", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("awaitReady did not return after the caller was cancelled")
-	}
-}
-
-func TestNewCentralAPIRefusesUnusableTrust(t *testing.T) {
-	cases := map[string][]byte{
-		"no CA":       nil,
-		"garbage":     []byte("not a certificate"),
-		"empty block": []byte("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"),
-	}
-	for name, caPEM := range cases {
-		t.Run(name, func(t *testing.T) {
-			if _, err := newCentralAPI("https://127.0.0.1:8443", "pw", caPEM); err == nil {
-				t.Fatalf("newCentralAPI accepted trust material %q", name)
-			}
-		})
+func TestPingSurfacesTheEndpointOnAFailingCentral(t *testing.T) {
+	base, ca := startCentralTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	api := newTestCentralAPI(t, base, "pw", ca)
+	if err := api.Ping(context.Background()); err == nil || !strings.Contains(err.Error(), "/v1/ping") {
+		t.Fatalf("Ping on a failing Central = %v, want the endpoint named", err)
 	}
 }

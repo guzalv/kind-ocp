@@ -31,8 +31,8 @@ var crdGVR = schema.GroupVersionResource{
 // condition met, the timeout elapses, or ctx is done; an empty
 // observation keeps the previous one. The timeout bounds the whole
 // wait (the poll runs under a deadline context), and a condition
-// reported met after the deadline — a response that raced
-// cancellation — is rejected, never accepted as success. waitingFor
+// reported met after the deadline — a response that raced the
+// deadline — is rejected, never accepted as success. waitingFor
 // and notMet name the condition in the two failure messages.
 func pollCondition(
 	ctx context.Context,
@@ -45,19 +45,17 @@ func pollCondition(
 		func(ctx context.Context) (bool, error) {
 			// A tick on or past the deadline must not issue a doomed
 			// call whose cancellation text would overwrite the last
-			// real observation. The deadline is checked by timestamp,
-			// not ctx.Err(): the runtime's timer may not have fired
-			// yet on a deadline-aligned tick.
-			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			// real observation.
+			if PastDeadline(ctx) {
 				return false, context.DeadlineExceeded
 			}
 			met, observation := observe(ctx)
-			if observation != "" && ctx.Err() == nil {
+			if observation != "" && !PastDeadline(ctx) {
 				// Cancellation text says nothing about the condition;
 				// keeping it would overwrite the last real one.
 				last = observation
 			}
-			if met && ctx.Err() != nil {
+			if met && PastDeadline(ctx) {
 				// The poll helper accepts "done" even when the context
 				// ended during the callback; a post-deadline answer is
 				// recorded as late and rejected.
@@ -94,6 +92,22 @@ func WaitForCondition(
 	observe func(ctx context.Context) (met bool, observation string),
 ) error {
 	return pollCondition(ctx, timeout, waitingFor, notMet, observe)
+}
+
+// PastDeadline reports whether ctx is done or its deadline has passed
+// by timestamp — the one predicate the shared poll consults (on entry
+// to every tick and after every observation) and any mutation gated on
+// a wait's budget must consult too, so neither can drift from the
+// wait that bounds it. The timestamp matters beside ctx.Err: the
+// runtime's timer may not have fired yet on a deadline-aligned tick,
+// and a response decoded after cancellation (a call that started in
+// budget) must not be treated as an answer the wait can still act on.
+func PastDeadline(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // WaitForCRDsEstablished polls the named CustomResourceDefinitions until

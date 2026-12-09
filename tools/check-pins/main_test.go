@@ -52,12 +52,14 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	// Every entry appears, whatever its state; nothing is silently
 	// absent (AC-1.1).
 	for _, name := range []string{
-		"openshift/api CRDs (20 consumed manifests)",
+		"openshift/api CRDs (33 consumed manifests)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
+		"machine-config operator (layer)",
 		"StackRox charts (example)",
+		"StackRox master-build family (consumer proof)",
 		"CO proof workload image pins (Quay :master feed)",
 		"CO proof catalog server image",
 		"CO proof crane (registry reader)",
@@ -80,13 +82,13 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing the entry %q", name)
 		}
 	}
-	// The fourteen landed checks ran and classified against the
+	// The fifteen landed checks ran and classified against the
 	// canned sources, the excluded entries carry their recorded
-	// exclusions, and the summary counts match: 8 current, 5 drifted,
-	// 0 unknown, 9 excluded — a complete report classifies
+	// exclusions, and the summary counts match: 10 current, 6
+	// drifted, 0 unknown, 9 excluded — a complete report classifies
 	// everything.
 	for _, want := range []string{
-		"23 entries: 9 current, 5 drifted, 0 unknown, 9 excluded",
+		"25 entries: 10 current, 6 drifted, 0 unknown, 9 excluded",
 		"status:    current — the kind ",
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",
@@ -97,8 +99,8 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing %q", want)
 		}
 	}
-	if got := strings.Count(got, "status:    drifted\n"); got != 5 {
-		t.Errorf("the report carries %d plain drifted statuses, want 5 (OLM, the Quay pins, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
+	if got := strings.Count(got, "status:    drifted\n"); got != 6 {
+		t.Errorf("the report carries %d plain drifted statuses, want 6 (OLM, the Quay pins, the stackrox master-build family, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
 	}
 }
 

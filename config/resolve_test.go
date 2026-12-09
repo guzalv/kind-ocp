@@ -260,6 +260,72 @@ clusters:
 	}
 }
 
+// The per-cluster worker count: 0 is the default every omitted entry
+// means, a positive override is the opt-in worker nodes, and the
+// create-only bound refuses the counts no create should act on.
+func TestWorkersForPerClusterOverride(t *testing.T) {
+	file := writeConfig(t, `
+count: 2
+clusters:
+  kind-ocp-1:
+    workers: 1
+  kind-ocp-2:
+    workers: 0
+`)
+	cfg, err := Resolve(Flags{ConfigPath: strPtr(file)}, Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.WorkersFor("kind-ocp-1"); got != 1 {
+		t.Errorf("cluster 1 workers = %d, want 1 (the override)", got)
+	}
+	// An explicit workers: 0 is indistinguishable from an omitted
+	// entry — 0 IS the default, unlike count, where 0 is invalid.
+	if got := cfg.WorkersFor("kind-ocp-2"); got != 0 {
+		t.Errorf("cluster 2 workers = %d, want 0", got)
+	}
+	if got := cfg.WorkersFor("kind-ocp-3"); got != 0 {
+		t.Errorf("unknown cluster workers = %d, want 0 (the default)", got)
+	}
+	if err := cfg.ValidateCreate(); err != nil {
+		t.Errorf("ValidateCreate must accept workers within 0..%d: %v", maxWorkersPerCluster, err)
+	}
+}
+
+func TestValidateCreateWorkersBound(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Prefix:        "p",
+			Count:         1,
+			Profile:       "minimal",
+			KindNodeImage: "kindest/node:test",
+			Timeouts:      TimeoutsConfig{NodeReady: time.Minute},
+			Clusters:      map[string]ClusterOverride{},
+			Profiles:      map[string]Profile{},
+			Layers:        map[string]yaml.Node{},
+		}
+	}
+
+	for _, workers := range []int{-1, maxWorkersPerCluster + 1} {
+		cfg := base()
+		cfg.Clusters["p-1"] = ClusterOverride{Workers: workers}
+		err := cfg.ValidateCreate()
+		if err == nil || !strings.Contains(err.Error(), "p-1") || !strings.Contains(err.Error(), "workers") {
+			t.Fatalf("ValidateCreate(workers %d) = %v, want a refusal naming the cluster and the bound", workers, err)
+		}
+	}
+
+	// The bounds themselves are creatable: 0 is the default shape, the
+	// cap is the last accepted count.
+	for _, workers := range []int{0, maxWorkersPerCluster} {
+		cfg := base()
+		cfg.Clusters["p-1"] = ClusterOverride{Workers: workers}
+		if err := cfg.ValidateCreate(); err != nil {
+			t.Fatalf("ValidateCreate(workers %d) = %v, want nil", workers, err)
+		}
+	}
+}
+
 func TestResolveClusterOverrideScope(t *testing.T) {
 	// An override for a cluster outside the current count is a
 	// create-only problem: Resolve accepts it; ValidateCreate rejects it.

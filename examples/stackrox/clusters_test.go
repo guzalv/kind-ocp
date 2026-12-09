@@ -11,10 +11,10 @@ import (
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/centralapi"
 	"github.com/guzalv/kind-ocp/kindocp"
 	"github.com/guzalv/kind-ocp/provider"
 )
@@ -39,7 +39,7 @@ func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {
 	// The count is the flag's own default (2), as main hands it over:
 	// the recipe's Central-plus-Sensor floor, independent of
 	// kind-ocp's default.
-	cfg, err := resolveConfig(new(string), new(string), intPtr(2))
+	cfg, err := resolveConfig(new(string), new(string), intPtr(2), 0, false)
 	if err != nil {
 		t.Fatalf("resolveConfig with no flags = %v", err)
 	}
@@ -52,12 +52,20 @@ func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {
 	if cfg.StateRoot == "" {
 		t.Error("the state root did not resolve")
 	}
+	// The opt-ins are off: no per-cluster worker shape, no scc-admission
+	// override — the default recipe's clusters are exactly kind-ocp's.
+	if len(cfg.Clusters) != 0 {
+		t.Errorf("clusters = %v, want none without --sensor-workers", cfg.Clusters)
+	}
+	if _, ok := cfg.Layers["scc-admission"]; ok {
+		t.Error("scc-admission settings set without --compliance")
+	}
 }
 
 // The count always overlays: an explicit --count 0 is a real zero the
 // ≥2 guard refuses — never kind-ocp's default in disguise.
 func TestResolveConfigKeepsAnExplicitZeroCount(t *testing.T) {
-	cfg, err := resolveConfig(new(string), new(string), intPtr(0))
+	cfg, err := resolveConfig(new(string), new(string), intPtr(0), 0, false)
 	if err != nil {
 		t.Fatalf("resolveConfig with an explicit zero count = %v", err)
 	}
@@ -68,7 +76,7 @@ func TestResolveConfigKeepsAnExplicitZeroCount(t *testing.T) {
 
 func TestResolveConfigAppliesOverrides(t *testing.T) {
 	prefix, stateRoot, count := "stackrox-demo", "/tmp/example-state", intPtr(3)
-	cfg, err := resolveConfig(&prefix, &stateRoot, count)
+	cfg, err := resolveConfig(&prefix, &stateRoot, count, 0, false)
 	if err != nil {
 		t.Fatalf("resolveConfig = %v", err)
 	}
@@ -77,11 +85,77 @@ func TestResolveConfigAppliesOverrides(t *testing.T) {
 	}
 }
 
+// --sensor-workers shapes every Sensor cluster and never the Central
+// cluster: the knob kind-ocp's config surface exposes, scoped to the
+// recipe's own topology split.
+func TestResolveConfigSetsSensorWorkersOnSensorClustersOnly(t *testing.T) {
+	prefix := "workers-demo"
+	cfg, err := resolveConfig(&prefix, new(string), intPtr(3), 1, false)
+	if err != nil {
+		t.Fatalf("resolveConfig = %v", err)
+	}
+	if got := cfg.Clusters["workers-demo-1"]; got.Workers != 0 {
+		t.Errorf("central cluster workers = %d, want the default 0", got.Workers)
+	}
+	for _, name := range []string{"workers-demo-2", "workers-demo-3"} {
+		if got := cfg.Clusters[name]; got.Workers != 1 {
+			t.Errorf("%s workers = %d, want 1", name, got.Workers)
+		}
+	}
+}
+
+func TestResolveConfigRefusesNegativeSensorWorkers(t *testing.T) {
+	if _, err := resolveConfig(new(string), new(string), intPtr(2), -1, false); err == nil {
+		t.Fatal("resolveConfig accepted a negative --sensor-workers")
+	}
+}
+
+// --sensor-workers validates the count before the per-cluster
+// overrides are allocated: the overrides are one per Sensor cluster,
+// and a count create refuses (0, or above kind-ocp's bound — the
+// memory-exhaustion shape a large typo produces) must fail at
+// resolution, not after its override map was built.
+func TestResolveConfigRefusesAnOutOfRangeCountWithSensorWorkers(t *testing.T) {
+	for _, count := range []int{0, 65, 250000} {
+		if _, err := resolveConfig(new(string), new(string), intPtr(count), 1, false); err == nil {
+			t.Errorf("resolveConfig(--count %d --sensor-workers 1) = nil, want the count refused before the overrides are allocated", count)
+		}
+	}
+	// The refusal is the workers path's own: without the flag the
+	// explicit zero stays a zero for the recipe's ≥2 guard to refuse
+	// (pinned by its own test), and nothing is allocated either way.
+}
+
+// --compliance scopes the scc-admission layer to the union its
+// consumers need: the layer's documented defaults plus the Compliance
+// Operator's namespace. The whole list is replaced, so the defaults
+// are named here — dropping one would break the layer that needs it.
+func TestResolveConfigComplianceWatchesTheOperatorNamespace(t *testing.T) {
+	cfg, err := resolveConfig(new(string), new(string), intPtr(2), 0, true)
+	if err != nil {
+		t.Fatalf("resolveConfig = %v", err)
+	}
+	b, err := yaml.Marshal(cfg.Layers["scc-admission"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s struct {
+		WatchedNamespaces []string `yaml:"watchedNamespaces"`
+	}
+	if err := yaml.Unmarshal(b, &s); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"scc-probe", serviceCAOperandNamespace, complianceOperatorNamespace}
+	if !slices.Equal(s.WatchedNamespaces, want) {
+		t.Errorf("scc-admission watchedNamespaces = %v, want %v", s.WatchedNamespaces, want)
+	}
+}
+
 // The route-shim layer's default watched namespace is consumer-neutral,
 // so the recipe must scope the layer to the namespace its charts
 // release into instead of relying on the default.
 func TestResolveConfigScopesRouteShimToTheChartsNamespace(t *testing.T) {
-	cfg, err := resolveConfig(new(string), new(string), new(int))
+	cfg, err := resolveConfig(new(string), new(string), new(int), 0, false)
 	if err != nil {
 		t.Fatalf("resolveConfig = %v", err)
 	}
@@ -95,8 +169,8 @@ func TestResolveConfigScopesRouteShimToTheChartsNamespace(t *testing.T) {
 	if err := yaml.Unmarshal(b, &s); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(s.WatchedNamespaces, []string{stackroxNamespace}) {
-		t.Errorf("route-shim watchedNamespaces = %v, want [%s]", s.WatchedNamespaces, stackroxNamespace)
+	if !slices.Equal(s.WatchedNamespaces, []string{centralapi.Namespace}) {
+		t.Errorf("route-shim watchedNamespaces = %v, want [%s]", s.WatchedNamespaces, centralapi.Namespace)
 	}
 }
 
@@ -389,39 +463,8 @@ func TestStateTreePathNamesTheKindOCPStateDirectory(t *testing.T) {
 	}
 }
 
-func TestCentralCAPEMReadsTheChartSecret(t *testing.T) {
-	caPEM := []byte("-----BEGIN CERTIFICATE-----\ntest-ca\n-----END CERTIFICATE-----\n")
-	cs := fake.NewSimpleClientset(&corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: centralTLSSecretName, Namespace: stackroxNamespace},
-		Data:       map[string][]byte{centralTLSCAKey: caPEM},
-	})
-	got, err := centralCAPEM(context.Background(), cs)
-	if err != nil {
-		t.Fatalf("centralCAPEM = %v", err)
-	}
-	if string(got) != string(caPEM) {
-		t.Errorf("centralCAPEM returned %q, want the secret's CA entry verbatim", got)
-	}
-}
-
-func TestCentralCAPEMNamesWhatItCannotRead(t *testing.T) {
-	t.Run("missing secret", func(t *testing.T) {
-		_, err := centralCAPEM(context.Background(), fake.NewSimpleClientset())
-		if err == nil || !strings.Contains(err.Error(), centralTLSSecretName) {
-			t.Fatalf("centralCAPEM without the secret = %v, want the secret named", err)
-		}
-	})
-	t.Run("secret without the CA entry", func(t *testing.T) {
-		cs := fake.NewSimpleClientset(&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: centralTLSSecretName, Namespace: stackroxNamespace},
-			Data:       map[string][]byte{"cert.pem": []byte("leaf")},
-		})
-		_, err := centralCAPEM(context.Background(), cs)
-		if err == nil || !strings.Contains(err.Error(), centralTLSCAKey) {
-			t.Fatalf("centralCAPEM without the CA entry = %v, want the key named", err)
-		}
-	})
-}
+// The Central connection's own object reads (the CA from the chart's
+// secret, the running pod) are pinned in internal/centralapi's tests.
 
 func node(name string, labels map[string]string, addresses ...corev1.NodeAddress) *corev1.Node {
 	return &corev1.Node{
@@ -473,7 +516,7 @@ func TestControlPlaneNodeAddressFailsWithoutAnAddress(t *testing.T) {
 
 func centralExposureService(nodePort int32) *corev1.Service {
 	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: centralExposureName, Namespace: stackroxNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: centralExposureName, Namespace: centralapi.Namespace},
 		Spec: corev1.ServiceSpec{
 			Type: corev1.ServiceTypeNodePort,
 			Ports: []corev1.ServicePort{
@@ -499,26 +542,6 @@ func TestCentralNodePortNamesTheServiceWhenItIsMissing(t *testing.T) {
 	_, err := centralNodePort(context.Background(), cs)
 	if err == nil || !strings.Contains(err.Error(), centralExposureName) {
 		t.Fatalf("centralNodePort on a missing service = %v, want the service named for debugging", err)
-	}
-}
-
-func centralPod(name string, phase corev1.PodPhase) *corev1.Pod {
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: stackroxNamespace, Labels: map[string]string{"app": "central"}},
-		Status:     corev1.PodStatus{Phase: phase},
-	}
-}
-
-func TestCentralPodNameSkipsNonRunningPods(t *testing.T) {
-	var objects []runtime.Object
-	objects = append(objects, centralPod("central-pending", corev1.PodPending), centralPod("central-7f9c", corev1.PodRunning))
-	cs := fake.NewSimpleClientset(objects...)
-	name, err := centralPodName(context.Background(), cs)
-	if err != nil {
-		t.Fatalf("centralPodName = %v", err)
-	}
-	if name != "central-7f9c" {
-		t.Errorf("centralPodName = %q, want the running pod", name)
 	}
 }
 

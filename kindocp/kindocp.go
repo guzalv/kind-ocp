@@ -104,10 +104,9 @@ type Record struct {
 	KindNodeImage string    `json:"kindNodeImage"`
 	Status        string    `json:"status"`
 	CreatedAt     time.Time `json:"createdAt"`
-	// InstanceID identifies the cluster instance (the kube-system
-	// namespace UID), bound once the cluster's API answers and before any
-	// layer runs. It is empty only when the create never got that far;
-	// such records are never trusted for reuse.
+	// Workers is the worker node count the cluster was created with
+	// (0 for the single-node shape every earlier kind-ocp created).
+	Workers    int    `json:"workers,omitempty"`
 	InstanceID string `json:"instanceId,omitempty"`
 }
 
@@ -130,6 +129,7 @@ func fromStateRecord(r state.Record) Record {
 		KindNodeImage: r.KindNodeImage,
 		Status:        r.Status,
 		CreatedAt:     r.CreatedAt,
+		Workers:       r.Workers,
 		InstanceID:    r.InstanceID,
 	}
 }
@@ -278,10 +278,12 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 		return state.Record{}, err
 	}
 
+	workers := c.cfg.WorkersFor(plan.name)
 	created, err := c.prov.Create(ctx, provider.CreateOptions{
 		Name:           plan.name,
 		NodeImage:      c.cfg.KindNodeImage,
 		KubeconfigPath: kubeconfigPath,
+		Workers:        workers,
 	})
 	if err != nil {
 		return state.Record{}, fmt.Errorf("provisioning kind cluster: %w", err)
@@ -314,6 +316,7 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 		KindNodeImage: c.cfg.KindNodeImage,
 		Status:        state.StatusPending,
 		CreatedAt:     createdAt,
+		Workers:       workers,
 		InstanceID:    previousID,
 	}
 	// The pending record marks the cluster as managed before anything slow
@@ -326,7 +329,12 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 
 	// One bounded readiness check before any layer runs. kind's internal
 	// wait reports a timeout as success, so it is deliberately not used.
-	if err := c.waitNodesReady(ctx, kubeconfigPath); err != nil {
+	// The gate requires the node count this create asked for (control
+	// plane plus workers): a worker registers after the control plane,
+	// and a one-node answer must not open a worker-bearing cluster's
+	// layers — the one-pass node-labels layer would miss the worker and
+	// its pool would never count it.
+	if err := c.waitNodesReady(ctx, kubeconfigPath, workers); err != nil {
 		return state.Record{}, fmt.Errorf("waiting for nodes Ready: %w", err)
 	}
 
@@ -369,6 +377,7 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 		// it refuses to run rather than half-run.
 		env.BuildImage = nil
 		env.LoadImage = nil
+		env.PullImage = nil
 		if builder, ok := c.prov.(provider.ImageBuilder); ok {
 			env.BuildImage = builder.BuildImage
 		}
@@ -376,6 +385,12 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 			clusterName := plan.name
 			env.LoadImage = func(ctx context.Context, imageRef string) error {
 				return loader.LoadImage(ctx, clusterName, imageRef)
+			}
+		}
+		if puller, ok := c.prov.(provider.ImagePuller); ok {
+			clusterName := plan.name
+			env.PullImage = func(ctx context.Context, imageRef string) error {
+				return puller.PullImage(ctx, clusterName, imageRef)
 			}
 		}
 		if err := l.Apply(ctx, env); err != nil {
@@ -414,6 +429,12 @@ func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, kub
 				"kind-ocp does not upgrade nodes in place — delete and re-create",
 			rec.KindNodeImage, c.cfg.KindNodeImage)
 	}
+	if rec.Workers != c.cfg.WorkersFor(plan.name) {
+		return state.Record{}, fmt.Errorf(
+			"existing cluster was created with %d worker node(s), requested %d; "+
+				"kind-ocp does not add or remove nodes on reuse — delete and re-create",
+			rec.Workers, c.cfg.WorkersFor(plan.name))
+	}
 	if rec.Profile != plan.profile || !slices.Equal(rec.Layers, plan.layerNames) {
 		return state.Record{}, fmt.Errorf(
 			"existing cluster has profile %q applied, requested %q; "+
@@ -439,12 +460,16 @@ func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, kub
 	return rec, nil
 }
 
-func (c *Client) waitNodesReady(ctx context.Context, kubeconfigPath string) error {
+// waitNodesReady holds the create open until every node the provisioner
+// was asked for — the control plane plus the cluster's worker count —
+// is Ready, so worker-bearing clusters never run their layers before
+// the worker has joined.
+func (c *Client) waitNodesReady(ctx context.Context, kubeconfigPath string, workers int) error {
 	cs, err := c.clientset(kubeconfigPath)
 	if err != nil {
 		return err
 	}
-	return kube.WaitForNodesReady(ctx, cs, c.cfg.Timeouts.NodeReady)
+	return kube.WaitForNodesReady(ctx, cs, workers+1, c.cfg.Timeouts.NodeReady)
 }
 
 // clusterInstanceID reads the live cluster's instance identifier, bounded
@@ -698,12 +723,21 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		return results, vc
 	}
 
-	results = append(results, c.checkNodesReady(ctx, info, kubeconfigPath))
-
-	// One current record snapshot drives every record-derived check below.
-	// A record removed or replaced after selection must fail against
-	// current state, not pass checks written for stale data.
+	// The readiness LIST runs before the record is read, and the
+	// record's worker expectation is applied to its collected result
+	// after the read: a record that vanishes or changes during the
+	// LIST must FAIL managed-state against current state, never pass
+	// checks written for a stale snapshot. One LIST, one record read.
+	// The readiness check still runs on every running cluster: a
+	// record that cannot be read leaves its own one-node minimum and
+	// fails managed-state just below.
+	readyResult, readyCount := c.checkNodesReady(ctx, info, kubeconfigPath)
 	rec, found, err := c.store.Record(info.Name)
+	if err == nil && found && readyResult.Status == StatusPass && readyCount < rec.Workers+1 {
+		readyResult.Status = StatusFail
+		readyResult.Detail = fmt.Sprintf("%d node(s) Ready, want at least %d — the state record says this cluster was created with %d worker node(s) and a recorded node no longer answers; delete and re-create", readyCount, rec.Workers+1, rec.Workers)
+	}
+	results = append(results, readyResult)
 	if err != nil {
 		// A read that fails now must not silently skip the
 		// record-derived checks.
@@ -772,7 +806,8 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 }
 
 // checkRecordIdentity verifies that the record describes the live cluster,
-// from the snapshot the caller read after selecting the cluster. It FAILs
+// from the snapshot the caller read after the readiness LIST — the one read
+// that drives every record-derived check. It FAILs
 // create-status when the record is pending, and FAILs instance-id — with
 // stop=true, skipping the remaining layer checks — when the record is not
 // bound to a cluster instance, when the live identity cannot be read, or
@@ -889,14 +924,23 @@ func (c *Client) checkExpectedClusters(infos []ClusterInfo) CheckResult {
 		expected, strings.Join(missing, ", "), expected, c.cfg.Prefix))
 }
 
-func (c *Client) checkNodesReady(ctx context.Context, info ClusterInfo, kubeconfigPath string) CheckResult {
+// checkNodesReady asserts the cluster's nodes are Ready, returning
+// the check's result and the Ready node count it observed. The caller
+// reads the state record after this LIST and applies the record's
+// worker expectation to the collected result: a recorded worker that
+// vanished (a node deleted outside kind-ocp) must FAIL, never pass on
+// the nodes that happen to remain. A record that cannot assert a
+// worker count — missing, unreadable, or written before the field
+// existed — leaves this check's own one-node minimum, never a false
+// FAIL.
+func (c *Client) checkNodesReady(ctx context.Context, info ClusterInfo, kubeconfigPath string) (CheckResult, int) {
 	result := CheckResult{Cluster: info.Name, Check: "nodes-ready"}
 
 	cs, err := c.clientset(kubeconfigPath)
 	if err != nil {
 		result.Status = StatusFail
 		result.Detail = err.Error()
-		return result
+		return result, 0
 	}
 	// Bounded: a stalled response must fail the check, not hang verify.
 	checkCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeouts.NodeReady)
@@ -917,7 +961,7 @@ func (c *Client) checkNodesReady(ctx context.Context, info ClusterInfo, kubeconf
 		result.Status = StatusPass
 		result.Detail = fmt.Sprintf("%d node(s) Ready", ready)
 	}
-	return result
+	return result, ready
 }
 
 // Kubeconfig returns the path to a cluster's kubeconfig, exporting it from

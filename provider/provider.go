@@ -51,6 +51,20 @@ type ImageBuilder interface {
 	BuildImage(ctx context.Context, ref, contextDir string) error
 }
 
+// ImagePuller is an optional capability: pulling an image onto every
+// node of a named cluster through the node runtime the kubelet itself
+// uses, ahead of the kubelet's own pulls. A pod referencing the image
+// then starts without the pull delay that would otherwise stagger
+// nodes' first pods apart — the property the machine-config layer's
+// daemon-rollout convergence on worker-bearing clusters needs. Unlike
+// ImageLoader this fetches from the image's registry; like it, the
+// pull is idempotent per exact reference.
+type ImagePuller interface {
+	// PullImage pulls imageRef on every node of the named cluster.
+	// Bounded by ctx; a failure names the node it failed on.
+	PullImage(ctx context.Context, cluster string, imageRef string) error
+}
+
 // HostLimitRaiser is an optional capability for runtimes whose clusters
 // are containers on this host: kind implements it for
 // fs.inotify.max_user_instances, whose default (often 128) runs short
@@ -90,4 +104,9 @@ type CreateOptions struct {
 	// KubeconfigPath is where the kubeconfig is written; its parent
 	// must exist.
 	KubeconfigPath string
+	// Workers is the count of worker-role nodes to create beside the
+	// one control-plane node: 0 (the default) is the single-node
+	// shape; workers join on the same NodeImage. The caller validates
+	// the range.
+	Workers int
 }

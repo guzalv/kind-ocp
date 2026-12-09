@@ -45,6 +45,12 @@ type Timeouts struct {
 // generated cluster name (for example "kind-ocp-1").
 type ClusterOverride struct {
 	Profile string `yaml:"profile"`
+	// Workers is the cluster's worker node count. Zero (the default,
+	// also what an omitted entry means) keeps the single
+	// control-plane-node shape every kind-ocp cluster has always had;
+	// a positive count adds kind worker-role nodes on the same node
+	// image. Opt-in: no other consumer's create changes shape.
+	Workers int `yaml:"workers"`
 }
 
 // Profile is a named, user-defined set of layers.
@@ -165,6 +171,12 @@ func (c *Config) ProfileFor(cluster string) string {
 	return c.Profile
 }
 
+// WorkersFor returns the effective worker node count for a cluster:
+// the per-cluster override's value, 0 when unset — the opt-in default.
+func (c *Config) WorkersFor(cluster string) int {
+	return c.Clusters[cluster].Workers
+}
+
 // ValidateCreate checks the invariants only create needs: a usable
 // count, a non-empty profile and node image, positive timeouts, custom
 // profiles that do not shadow the built-in names, and cluster
@@ -193,10 +205,14 @@ func (c *Config) ValidateCreate() error {
 	for _, n := range names {
 		valid[n] = true
 	}
-	for name := range c.Clusters {
+	for name, o := range c.Clusters {
 		if !valid[name] {
 			return fmt.Errorf("clusters override for unknown cluster %q (generated clusters: %s)",
 				name, strings.Join(names, ", "))
+		}
+		if o.Workers < 0 || o.Workers > maxWorkersPerCluster {
+			return fmt.Errorf("clusters override for %s: workers must be between 0 and %d, got %d — worker nodes are full kind node containers on the same Docker daemon, and a typo would boot that many",
+				name, maxWorkersPerCluster, o.Workers)
 		}
 	}
 	return nil

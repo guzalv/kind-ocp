@@ -30,7 +30,11 @@ The example recipes' pins are documented where they live:
   and `OperatorImage`; the bump also moves `OperatorImageTag` in the
   same edit, and `OperatorBranch` when it crosses release lines (a
   same-cycle bump keeps it — the staleness check compares the pinned
-  commit against that branch). Re-fetching `manifests/sources` keeps
+  commit against that branch). The payload version and the
+  FeatureGate entry the operators read live in `internal/payload`
+  (the layer's `PayloadVersion` aliases `payload.Version` — one
+  source shared with the machine-config layer, because both layers'
+  operators read the same version-keyed FeatureGate entry). Re-fetching `manifests/sources` keeps
   the servicecas CRD excluded (the openshift-api-crds layer owns
   it). Re-record
   `tools/check-pins/testdata/service-ca-<tag>-manifest-list.json`
@@ -43,6 +47,22 @@ The example recipes' pins are documented where they live:
   the toolchain and module versions, `govulncheck -mode binary` for
   the findings with their reachability reasoned — and record the
   result in PLAN §14.
+- **machine-config operator (layer)**: the operator commit and its
+  image digests live in `internal/layers/machineconfig/pins.go`; the
+  payload version and the FeatureGate gate set live in
+  `internal/payload`, shared with the service-ca layer's entry (a
+  gate either operator queries must be registered there or that
+  operator crashes); the kube-rbac-proxy sidecar pair lives in
+  pins.go and moves on its own cadence (the brancz registry's
+  upstream releases, not origin tags). The bump re-probes the new
+  commit's era tag (origin CI tags are not commit-mapped), records
+  the linux/amd64 platform-manifest digest and the list digest,
+  re-fetches `manifests/sources` at the new commit, rewrites
+  `SourceDigests`, re-renders `manifests/operator.yaml` (the render
+  test pins it byte-for-byte), moves `internal/payload`'s `Version`,
+  and re-reads the new commit's source for the feature gates it
+  queries. Then `make test` and the integration suite (the live
+  layer proof).
 - **monitoring catalog (layer)**: a bundle whose operator Deployment
   changes shape needs the splice and the validator revisited
   together — the regeneration tool and the layer's assembly both
@@ -52,6 +72,21 @@ The example recipes' pins are documented where they live:
   `make pin-strimzi-catalog` — the regeneration command does not
   check the assembled size, and the catalog's assembly fails a
   stream that does not fit its ConfigMap's 1MiB bound.
+- **StackRox master-build family (consumer proof)**: the pins live in
+  `internal/verify/stackrox/pins.go` — one family tag naming one
+  stackrox master commit, with the manifest-list digests it resolves
+  to on both `quay.io/stackrox-io/main` and
+  `quay.io/stackrox-io/central-db`. A bump re-probes a current
+  master head (verify the commit descends from the ROX-7596 discovery
+  merge — the proof's contract depends on the feature being in the
+  build), records the new tag, commit, and both digests (the
+  per-platform children go in the pin comments), and runs the
+  integration suite: the proof's values overrides and its sensor-pod
+  check both read the pins, so a stale pin fails the live gate, not
+  silently. The whole override retires once a released chart's
+  appVersion carries the discovery feature — then the example runs
+  released images and the entry leaves the inventory with the pin
+  table.
 - **consumer actions**: the `kind_ocp_version` input default is kept
   identical in
   [create](../.github/actions/create/action.yml) and
