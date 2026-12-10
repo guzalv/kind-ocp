@@ -7,7 +7,9 @@ the tracked product, example, proof, and consumer-action pins. It
 compares each pin against its upstream source and prints one report:
 every entry current, drifted, unknown, or excluded with its recorded
 reason, with the bump instructions for each entry. The [pins-stale
-workflow](../.github/workflows/pins-stale.yaml) runs it weekly; the
+workflow](../.github/workflows/pins-stale.yaml) runs it daily
+(weekly until 2026-12-10, moved after two same-tag re-publishes
+garbage-collected pinned digests within four days); the
 report lives in the job's run log.
 
 The job is advisory: `make check-pins` exits 0 whenever it produced

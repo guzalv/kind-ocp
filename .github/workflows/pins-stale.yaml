@@ -29,9 +29,13 @@ name: pins-stale
 
 on:
   schedule:
-    # Weekly, Wednesdays 04:23 UTC: a quiet, arbitrary minute that
-    # never shares ci.yaml's nightly 04:17 slot.
-    - cron: "23 4 * * 3"
+    # Daily, 04:23 UTC: a quiet, arbitrary minute that never shares
+    # ci.yaml's nightly 04:17 slot. Daily since 2026-12-10 — twice in
+    # four days that week, an origin CI tag was re-published and the
+    # digest a layer had pinned was garbage-collected, and the weekly
+    # cadence learned of it only when a create failed outright; one
+    # day bounds the blind window.
+    - cron: "23 4 * * *"
   workflow_dispatch:
 
 permissions:
