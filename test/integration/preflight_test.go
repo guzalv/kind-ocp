@@ -148,14 +148,16 @@ func checkOrphanedClusters(ctx context.Context) error {
 // df` type — volumes included. The remedy must not destroy what
 // this suite does not own: a shared daemon also holds unrelated
 // artifacts, `docker system prune -a` removes every stopped
-// container on the daemon, and a bare `docker volume prune`
+// container on the daemon, `docker builder prune` drops cache
+// across the whole builder, and a bare `docker volume prune`
 // releases only anonymous volumes. So the message leads with
 // `docker system df -v` naming each artifact, removes per artifact
 // (`docker container rm`, `docker image rm`, `docker volume rm
 // <name>`) only what the operator owns and confirms disposable,
 // offers a dedicated daemon when ownership cannot be confirmed,
 // and confines the daemon-wide prune to a dedicated disposable
-// daemon with its blast radius named.
+// daemon and the builder prune to a dedicated disposable builder,
+// each with its blast radius named.
 func checkDaemonHeadroom(ctx context.Context) error {
 	out, err := dockerOutput(ctx, "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}")
 	if err != nil {
@@ -186,7 +188,8 @@ func checkDaemonHeadroom(ctx context.Context) error {
 	}
 	return fmt.Errorf(
 		"the Docker store is effectively full: %.0f bytes reclaimable, over the %d-byte (%d GiB) ceiling; by type: %s\n"+
-			"  reclaim it first: docker system df -v lists each reclaimable artifact by name and size — remove only ones you own and have confirmed disposable (docker container rm, docker image rm, docker volume rm <name>; docker builder prune for the regenerable build cache; a bare `docker volume prune` releases only anonymous volumes)\n"+
+			"  reclaim it first: docker system df -v lists each reclaimable artifact by name and size — remove only ones you own and have confirmed disposable (docker container rm, docker image rm, docker volume rm <name>; a bare `docker volume prune` releases only anonymous volumes)\n"+
+			"  build cache has no per-artifact removal: docker builder prune drops cache across the whole builder, other workloads' included, so it belongs only on a dedicated disposable builder\n"+
 			"  cannot confirm every artifact is yours? run the suite on a dedicated daemon instead of removing anything\n"+
 			"  docker system prune -a removes all stopped containers on the daemon — other workloads' included — so it belongs only on a dedicated disposable daemon\n"+
 			"  (the 2026-12-10 recorded cost: 64.34 GB reclaimable stretched a 1-second image build to 10m04s)",
@@ -441,20 +444,12 @@ esac`)
 	}
 }
 
-// mutatingSubcommands are the docker verbs the preflight must never
-// issue: it names remedy text, a human decides, and every state
-// change belongs to that decision, never to the gate.
-var mutatingSubcommands = []string{
-	"rm", "rmi", "kill", "stop", "start", "restart", "pause", "unpause",
-	"prune", "delete", "create", "run", "build", "pull", "push", "load",
-	"import", "commit", "tag",
-}
-
 // TestDaemonPreflightFailedVerdictNeverMutates pins the "fails,
-// never mutates" invariant: the shim logs every subcommand it is
-// asked for, and a verdict that failed on an orphan may show reads
-// only in that log — no rm, prune, kill, or other mutation beside
-// the failure.
+// never mutates" invariant exactly: the shim logs every subcommand
+// it is asked for, and a verdict that failed on an orphan issues the
+// one read that found it — `ps -a --format {{.Names}}` — and nothing
+// else: the orphan is decisive, so not even the store query runs,
+// and a state change never appears beside the failure.
 func TestDaemonPreflightFailedVerdictNeverMutates(t *testing.T) {
 	t.Setenv("CALL_LOG", filepath.Join(t.TempDir(), "calls"))
 	fakeDocker(t, `#!/bin/sh
@@ -475,15 +470,12 @@ esac`)
 	if readErr != nil {
 		t.Fatalf("the shim was never called: %v", readErr)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		if slices.Contains(mutatingSubcommands, fields[0]) ||
-			(len(fields) > 1 && slices.Contains(mutatingSubcommands, fields[1])) {
-			t.Errorf("the failed preflight issued %q — reads only, never mutations", line)
-		}
+	// Exactly the orphan listing — one call, no mutations, no store
+	// query: anything else in the log is a state change or an extra
+	// query this "fails, never mutates" gate must not make.
+	want := "ps -a --format {{.Names}}"
+	if calls := strings.TrimSpace(string(raw)); calls != want {
+		t.Errorf("the failed preflight issued %q — the orphan path's exact call log must be %q", calls, want)
 	}
 }
 
@@ -523,9 +515,12 @@ esac`)
 // also holds artifacts this suite does not own, so the message must
 // never lead with a daemon-wide prune: `docker system df -v` comes
 // first, removal is scoped to artifacts the operator owns and
-// confirms disposable, and the prune — which drops every stopped
-// container on the daemon — is confined to a dedicated disposable
-// daemon.
+// confirms disposable, and the prunes are confined with their blast
+// radii named — the daemon-wide prune, which drops every stopped
+// container on the daemon, to a dedicated disposable daemon; the
+// builder prune, which drops cache across the whole builder, out of
+// that ownership-scoped removal list and to a dedicated disposable
+// builder.
 func TestDaemonHeadroomNamesVolumeRemedy(t *testing.T) {
 	fakeDocker(t, `#!/bin/sh
 case "$1" in
@@ -559,5 +554,25 @@ esac`)
 	}
 	if !strings.Contains(msg, "all stopped containers") || !strings.Contains(msg, "dedicated disposable daemon") {
 		t.Errorf("the daemon-wide prune is not confined to a dedicated disposable daemon with its blast radius named: %v", err)
+	}
+	// `docker builder prune` drops cache across the whole builder, so
+	// it is not a per-artifact removal: the ownership-scoped removal
+	// list must not name it, and its own line must confine it to a
+	// dedicated disposable builder with the blast radius named.
+	scope := strings.Index(msg, "you own and have confirmed disposable")
+	if scope < 0 {
+		t.Fatalf("the remedy's ownership-scoping wording is missing, so the removal list cannot be checked: %v", err)
+	}
+	listEnd := strings.Index(msg[scope:], ")")
+	if listEnd < 0 {
+		t.Fatalf("the ownership-scoped removal list is unterminated: %v", err)
+	}
+	if strings.Contains(msg[scope:scope+listEnd], "docker builder prune") {
+		t.Errorf("`docker builder prune` is named inside the ownership-scoped removal list, but it removes across the whole builder: %v", err)
+	}
+	if !strings.Contains(msg, "docker builder prune") ||
+		!strings.Contains(msg, "across the whole builder") ||
+		!strings.Contains(msg, "dedicated disposable builder") {
+		t.Errorf("the builder prune is not confined to a dedicated disposable builder with its blast radius named: %v", err)
 	}
 }

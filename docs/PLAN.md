@@ -2791,8 +2791,9 @@ Decisions beyond the sources:
   bound) that also interrupts the 5 s cadence sleep, and the
   PastDeadline guards reject an answer that raced the deadline while
   keeping the last read's diagnostics — the last read error, or the
-  loaded groups when a read parsed. Signature, the 30 s caller
-  bound, the 5 s cadence, and the first-success return are
+  loaded groups when a read parsed. Signature, the caller bounds
+  (2 m for the rhacs.telemeter read, 30 s for the monitoring-proof
+  one), the 5 s cadence, and the first-success return are
   unchanged. Four unit tests against a fake service-proxy API server
   pin transient-failure-then-success (success after one full 5 s
   tick), a never-answering proxy ended at its bound, both deadline
@@ -2803,12 +2804,15 @@ Decisions beyond the sources:
   (sync.Once; a cached failure refails later callers), called after
   requireDocker by all 22 cluster-creating call sites. The orphan
   check is decisive alone — the store query runs only on a clean
-  container list — and every preflight docker CLI call runs under a
-  30 s bound (requireDocker's `docker info` included) plus a 500 ms
-  pipe grace (exec's WaitDelay): the kill reaches the CLI process
-  alone, and a stdout pipe it left in a descendant would hold
-  Output at EOF past the bound — the grace closes it, a wedged
-  answer failing closed; the gate never prunes or deletes. Orphans:
+  container list. Every preflight docker CLI call runs under the
+  shared 30 s bound, in two shapes: the orphan `docker ps` and the
+  store `docker system df` capture stdout, so a pipe the killed
+  CLI left in a descendant would hold Output at EOF past the
+  bound — the 500 ms pipe grace (exec's WaitDelay) closes it —
+  while requireDocker's `docker info` runs with Run's uncaptured
+  pipes — no descendant can hold the call — under the bound
+  alone. A wedged query fails closed either way; the gate never
+  prunes or deletes. Orphans:
   any stopped-or-running container under `kind-ocp-` or `kindocp-it-`
   (randomPrefix shares the family constant), named with the per-run
   remedy `kind-ocp delete --config '' --prefix <p>`. Headroom: the
@@ -2819,11 +2823,14 @@ Decisions beyond the sources:
   reclaimable artifact for the recorded 64.34 GB thrashing day's
   shape, and the operator removes per artifact (`docker container
   rm`, `docker image rm`, `docker volume rm <name>` for
-  named-volume bulk, `docker builder prune` for the regenerable
-  build cache) only what they own and confirm disposable — a bare
-  `docker volume prune` releases only anonymous volumes, and no
-  unconditional named-volume prune is recommended on a shared
-  daemon. When ownership cannot be confirmed the guidance is a
+  named-volume bulk) only what they own and confirm disposable —
+  a bare `docker volume prune` releases only anonymous volumes,
+  and no unconditional named-volume prune is recommended on a
+  shared daemon. Build cache has no per-artifact removal:
+  `docker builder prune` drops cache across the whole builder,
+  other workloads' included, so it belongs only on a dedicated
+  disposable builder. When ownership cannot be confirmed the
+  guidance is a
   dedicated daemon; `docker system prune -a` removes all stopped
   containers on the daemon, other workloads' included, so it
   belongs only on a dedicated disposable daemon. Unit tests with a PATH-shim
@@ -2832,12 +2839,15 @@ Decisions beyond the sources:
   (a 60 s child holds the killed CLI's stdout pipe; the grace, not
   the child, ends the read, and the probe kills its own orphan),
   the wedged store query failing closed the same way, the failed
-  verdict issuing read subcommands only, foreign-prefixed
+  verdict issuing exactly the orphan listing — `ps -a --format
+  {{.Names}}` and nothing else — foreign-prefixed
   containers passed through to the store check, and the headroom
   remedy's shared-daemon wording — df -v leading, removal scoped
-  to what the operator owns and confirms disposable, the
-  daemon-wide prune confined to a dedicated disposable daemon;
-  `TestParseDockerSize` pins the parser. The
+  to what the operator owns and confirms disposable, the prunes
+  confined with their blast radii named: the daemon-wide prune to
+  a dedicated disposable daemon, the builder prune out of the
+  ownership-scoped removal list and to a dedicated disposable
+  builder; `TestParseDockerSize` pins the parser. The
   timing wedges run on seconds-scale bounds: endpoint-security exec
   vetting (CrowdStrike Falcon on this fleet) delays a spawned
   shim's first command by ~0.5-1 s about a tenth of the time, and
