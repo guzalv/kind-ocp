@@ -203,6 +203,7 @@ func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, 
 // TestCreateCountThreeConcurrent's.
 func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	client, cfg := defaultProfileClient(t, prefix, config.DefaultCount)
@@ -305,6 +306,7 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 // and cleanup whole.
 func TestCreateCountThreeConcurrent(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	client, cfg := defaultProfileClient(t, prefix, 3)

@@ -48,6 +48,7 @@ import (
 //	go test -tags integration -count=1 -run TestStackRoxSensorRoleDiscovery -v -timeout 120m ./test/integration/
 func TestStackRoxSensorRoleDiscovery(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	stateRoot := filepath.Join(t.TempDir(), "state")

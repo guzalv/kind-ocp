@@ -2755,7 +2755,7 @@ Decisions beyond the sources:
   transition was run for this record, every integration cluster is
   fresh.
 
-- [ ] **Test hygiene: create-failure orphans, the monitoring poll,
+- [x] **Test hygiene: create-failure orphans, the monitoring poll,
   and daemon checks before heavy gates.** Three evidence-backed
   fixes, one round, all test-side. (1) The integration tests
   register their cluster cleanup after `client.Create` succeeds, so
@@ -2781,6 +2781,145 @@ Decisions beyond the sources:
   helper, make target, or suite-wide once — is po's to settle
   against the code). Non-goals: no product-code changes, no CI
   workflow edits.
+
+  Delivered. (1) The five after-Create registrations moved before the
+  Create they guard — serviceca ×1, machineconfig ×2, lifecycle's two
+  clientB sites — preserving per-client identity and the deliberate
+  rootA/rootB ordering. (2) `assertRuleGroupLoaded` polls under
+  `wait.PollUntilContextTimeout`: the bound is a deadline context the
+  ProxyGet read itself runs under (a stalled read is cancelled at the
+  bound) that also interrupts the 5 s cadence sleep, and the
+  PastDeadline guards reject an answer that raced the deadline while
+  keeping the last read's diagnostics — the last read error, or the
+  loaded groups when a read parsed. Signature, the caller bounds
+  (2 m for the rhacs.telemeter read, 30 s for the monitoring-proof
+  one), the 5 s cadence, and the first-success return are
+  unchanged. Four unit tests against a fake service-proxy API server
+  pin transient-failure-then-success (success after one full 5 s
+  tick), a never-answering proxy ended at its bound, both deadline
+  diagnostics, and the stalled-read handler's backup release — a
+  regression that stops bounding the read fails the assertion
+  instead of holding the suite open. (3) `requireCleanDaemon`
+  (test/integration/preflight_test.go): once per test binary
+  (sync.Once; a cached failure refails later callers), called after
+  requireDocker by all 22 cluster-creating call sites. The orphan
+  check is decisive alone — the store query runs only on a clean
+  container list. Every preflight docker CLI call runs under the
+  shared 30 s bound, in two shapes: the orphan `docker ps` and the
+  store `docker system df` capture stdout, so a pipe the killed
+  CLI left in a descendant would hold Output at EOF past the
+  bound — the 500 ms pipe grace (exec's WaitDelay) closes it —
+  while requireDocker's `docker info` runs with Run's uncaptured
+  pipes — no descendant can hold the call — under the bound
+  alone. A wedged query fails closed either way; the gate never
+  prunes or deletes. Orphans:
+  any stopped-or-running container under `kind-ocp-` or `kindocp-it-`
+  (randomPrefix shares the family constant), reported by name with
+  owner-verified cleanup guidance — never a paste-ready command and
+  never a prefix inference: a family match does not prove the
+  creating run's prefix (`kind-ocp-dev-1-control-plane` matches the
+  default family while a kind-ocp-dev-prefixed run leaves exactly
+  that name), and unpinned, the delete resolves its prefix from
+  `KIND_OCP_PREFIX`, a config file, then the default — so a
+  wrong-shell run selects another live prefix and clears that
+  prefix's clusters and state instead — while the default state
+  root, keyed by prefix and not by Docker context, means a
+  wrongly aimed delete clears this prefix's records for a different
+  daemon. The guidance requires the creating run's Docker context,
+  an explicit, verified `--prefix` and `--state-root` (its
+  `<prefix>/clusters/` names the run's clusters), confirmation that
+  the whole prefix-wide scope is disposable, and offers a dedicated
+  daemon when ownership or scope is unverifiable. Headroom: the
+  `docker system df` reclaimable sum against 16 GiB — kept; the
+  2026-12-10 clean store measured ~13 GB against it. The remedy
+  must not destroy what the suite does not own, so it never leads
+  with the daemon-wide prune: `docker system df -v` names each
+  reclaimable artifact for the recorded 64.34 GB thrashing day's
+  shape, and the operator removes per artifact (`docker container
+  rm`, `docker image rm`, `docker volume rm <name>` for
+  named-volume bulk) only what they own and confirm disposable —
+  a bare `docker volume prune` releases only anonymous volumes,
+  and no unconditional named-volume prune is recommended on a
+  shared daemon. Build cache has no per-artifact removal:
+  `docker builder prune` drops cache across the whole builder,
+  other workloads' included, so it belongs only on a dedicated
+  disposable builder. When ownership cannot be confirmed the
+  guidance is a
+  dedicated daemon; `docker system prune -a` removes all stopped
+  containers on the daemon, other workloads' included, so it
+  belongs only on a dedicated disposable daemon. Unit tests with a PATH-shim
+  `docker` pin the short-circuit (df never consulted once an orphan
+  is listed), the kill at the bound through the fd-inheriting wedge
+  (a 60 s child holds the killed CLI's stdout pipe; the grace, not
+  the child, ends the read, and the probe kills its own orphan),
+  the wedged store query failing closed the same way, the failed
+  verdict issuing exactly the orphan listing — `ps -a --format
+  {{.Names}}` and nothing else — the orphan remedy's safe shape (a
+  PATH-shim regression on the ambiguous default-family name
+  `kind-ocp-dev-1-control-plane`: the unscoped paste-ready delete
+  and any `--config ''` rejected, inferred prefixes rejected — the
+  family match must be labeled as no proof of the run's prefix and
+  the unpinned `KIND_OCP_PREFIX`/config/default resolution named —
+  the creating run's Docker context plus an explicit, verified
+  `--prefix` and `--state-root` required, the prefix-wide blast
+  radius — every generated cluster in the prefix and its state —
+  and the confirmation that the whole scope is disposable named, a
+  dedicated daemon offered when ownership cannot be verified),
+  foreign-prefixed
+  containers passed through to the store check, and the headroom
+  remedy's shared-daemon wording — df -v leading and pinned ahead of
+  both prune mentions, removal scoped
+  to what the operator owns and confirms disposable, the prunes
+  confined with their blast radii named: the daemon-wide prune to
+  a dedicated disposable daemon, the builder prune out of the
+  ownership-scoped removal list and to a dedicated disposable
+  builder, each confinement pinned on the prune's own line;
+  `TestParseDockerSize` pins the parser. The
+  timing wedges run on seconds-scale bounds: endpoint-security exec
+  vetting (CrowdStrike Falcon on this fleet) delays a spawned
+  shim's first command by ~0.5-1 s about a tenth of the time, and
+  the 500 ms-bounded wedges raced those stalls — the shim died
+  before its wedge engaged — which repeated reruns on this machine
+  caught after the review round's probe exposed the deeper problem:
+  a descendant holding the pipe keeps Output waiting past the kill.
+  The proof,
+  `TestFailedCreateCleanupLeavesNothing` (lifecycle_test.go): the
+  child subtest registers its cleanup before a Create that dies at
+  flakyLayer's first apply — full profile, cluster up, record bound —
+  asserts non-vacuity (one running managed pending cluster listed,
+  the per-prefix state dir present, a container under the prefix),
+  and its registered cleanup performs the delete; the parent asserts
+  the three empty views once the child has returned — no container
+  under the prefix (the residue query shared with multicluster), the
+  client's per-prefix state dir gone (under the parent's TempDir, so
+  the child's own cleanup cannot erase the evidence; the raw state
+  root is scaffolding Delete rightly leaves), an empty List — with no
+  manual delete anywhere, so the views pass only if that cleanup
+  reclaimed. Gates on this tree: build, gofmt, vet
+  (integration-tagged), `make lint` 0 issues — the integration-tagged
+  golangci run shows only the two pre-existing QF1001 findings,
+  reproducing on the pre-round tree. The proof test (26.6 s) and the
+  monitoring test through the new poll (302.4 s) re-ran green
+  standalone on the real daemon after this round's changes.
+  The 2026-12-10 `make integration` run (log preserved): 19 PASS +
+  4 FAIL of 23 top-level tests, 0 skips, zero orphans afterward —
+  every failed prefix's delete lines are in the log. All four FAILs
+  — TestServiceCALayer, whose cleanup registration this item moved
+  too, among them — trace to quay GC'ing the pinned machine-config
+  digest f4a234d9 mid-run (post-run probes: the digest gone, the
+  5.2 tag drifted again since); they are red through that blocker,
+  not through hygiene. The suite result is not this item's green
+  proof: the standalone post-round runs named above are that proof,
+  and TestServiceCALayer can re-run green only after the repin
+  round — its profile pulls the gone digest. The product-code repin
+  falls under this round's non-goals and is recorded as the blocker
+  for a green end-to-end run. Residuals: custom prefixes outside
+  the two families are not orphan-checked — a foreign-prefixed
+  container passes through to the store check, pinned by test; a
+  concurrent second suite trips the orphan
+  guard by design (the message warns); assertScrapeProof unchanged;
+  the pre-existing check-pins workflow-contract mismatch stands; the
+  red tests need the repin round, not test hygiene.
 
 - [x] **Pin drifts: the CO dev-feed repin and the StackRox chart
   pins.** Two drifted entries, one round, each following its own

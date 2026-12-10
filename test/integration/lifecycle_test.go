@@ -31,11 +31,14 @@ import (
 	"github.com/guzalv/kind-ocp/layers"
 )
 
+// dockerAvailable reports whether the daemon answers `docker info`,
+// killed at daemonQueryTimeout when it does not: a wedged daemon is
+// unavailable — locally the gate skips, in CI it fails — exactly the
+// split requireDocker documents, never an open-ended hang.
 func dockerAvailable() bool {
-	cmd := exec.Command("docker", "info")
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	return cmd.Run() == nil
+	ctx, cancel := context.WithTimeout(context.Background(), daemonQueryTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "docker", "info").Run() == nil
 }
 
 // requireDocker is the suite's Docker gate, and the split is the
@@ -58,14 +61,16 @@ func requireDocker(t *testing.T) {
 
 // randomPrefix returns a fresh per-run prefix. A fixed, pre-deleted prefix
 // hides failures behind leftovers from earlier runs; a random one starts
-// every run from provably empty state.
+// every run from provably empty state. The family name lives in
+// integrationPrefixTag: the daemon preflight treats any container that
+// carries it as a leftover from an integration run.
 func randomPrefix(t *testing.T) string {
 	t.Helper()
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("kindocp-it-%s", hex.EncodeToString(b[:]))
+	return fmt.Sprintf("%s-%s", integrationPrefixTag, hex.EncodeToString(b[:]))
 }
 
 // cliBinary builds the kind-ocp CLI for tests that exercise the real
@@ -149,6 +154,7 @@ func testClientAt(t *testing.T, prefix, stateRoot string, tweak func(*config.Con
 // — the PoC's stale-state bug — a create after delete starting clean.
 func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	client, cfg := testClient(t, prefix)
@@ -350,6 +356,7 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 // create refuses to reuse it.
 func TestSameNameReplacementRejected(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
@@ -371,12 +378,12 @@ func TestSameNameReplacementRejected(t *testing.T) {
 	if _, err := clientB.Delete(ctx); err != nil {
 		t.Fatalf("delete through root B: %v", err)
 	}
-	if _, err := clientB.Create(ctx); err != nil {
-		t.Fatalf("re-create under root B: %v", err)
-	}
 	t.Cleanup(func() {
 		_, _ = clientB.Delete(ctx)
 	})
+	if _, err := clientB.Create(ctx); err != nil {
+		t.Fatalf("re-create under root B: %v", err)
+	}
 
 	results, err := clientA.Verify(ctx, nil)
 	if err != nil {
@@ -420,6 +427,7 @@ func TestSameNameReplacementRejected(t *testing.T) {
 // delete recovers.
 func TestInterruptedCreateReplacementRejected(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
@@ -445,10 +453,10 @@ func TestInterruptedCreateReplacementRejected(t *testing.T) {
 	if _, err := clientB.Delete(ctx); err != nil {
 		t.Fatalf("delete through root B: %v", err)
 	}
+	t.Cleanup(func() { _, _ = clientB.Delete(ctx) })
 	if _, err := clientB.Create(ctx); err != nil {
 		t.Fatalf("re-create under root B: %v", err)
 	}
-	t.Cleanup(func() { _, _ = clientB.Delete(ctx) })
 
 	// The retry must not adopt the replacement — nor anything else
 	// carrying the name.
@@ -515,6 +523,7 @@ func (l *flakyLayer) Verify(_ context.Context, _ layers.Env) error { return nil 
 // the same instance, with the binding preserved.
 func TestLayerFailureRetryConvergesSameInstance(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
@@ -571,5 +580,107 @@ func TestLayerFailureRetryConvergesSameInstance(t *testing.T) {
 		if r.Status != kindocp.StatusPass && !singleClusterSkipOK(r) {
 			t.Errorf("check %s/%s = %s (%s), want PASS", r.Cluster, r.Check, r.Status, r.Detail)
 		}
+	}
+}
+
+// TestFailedCreateCleanupLeavesNothing is the create-failure orphan
+// fix's proof, read from the orphan's side. The cleanup every
+// cluster-creating test registers must fire on a create that FAILS
+// too — proved here by letting the child subtest's registered cleanup
+// itself perform the delete, then asserting from the parent, after
+// the child returns and its cleanup has run, that nothing is left
+// from three independent views: docker's own container listing
+// (stopped containers included, kindocp's inventory not consulted),
+// the state tree on disk, and the client's listed clusters. With no
+// manual delete anywhere, those views pass only if the registered
+// cleanup really reclaimed.
+//
+// The child drives the costliest shape to leak — the cluster is up
+// and its record bound when flakyLayer's first apply kills the run —
+// and asserts non-vacuity before returning: a create that failed
+// before provisioning anything would make every "nothing remains"
+// view in the parent pass for free. The raw state root is the
+// parent's TempDir for the same reason: had the child owned it, its
+// TempDir cleanup would wipe the per-prefix state dir the parent
+// judges, regardless of the delete.
+func TestFailedCreateCleanupLeavesNothing(t *testing.T) {
+	requireDocker(t)
+	requireCleanDaemon(t)
+	ctx := context.Background()
+	prefix := randomPrefix(t)
+	cluster := prefix + "-1"
+	stateRoot := filepath.Join(t.TempDir(), "state")
+
+	flaky := &flakyLayer{failFirst: true}
+	reg := layers.NewRegistry()
+	if err := reg.Register(flaky); err != nil {
+		t.Fatal(err)
+	}
+	fullProfile := func(cfg *config.Config) { cfg.Profile = "full" }
+	client, _ := testClientAt(t, prefix, stateRoot, fullProfile, reg)
+
+	t.Run("create fails; the registered cleanup reclaims", func(t *testing.T) {
+		// The registration shape this test exists to prove: BEFORE
+		// the create it guards, so the failure just provoked cannot
+		// orphan it. This cleanup, not any manual delete, is what the
+		// parent's three views below judge.
+		t.Cleanup(func() {
+			deleted, err := client.Delete(ctx)
+			if err != nil {
+				t.Errorf("the registered cleanup's delete: %v", err)
+				return
+			}
+			if !slices.Equal(deleted, []string{cluster}) {
+				t.Errorf("the registered cleanup's delete = %v, want [%s]", deleted, cluster)
+			}
+		})
+
+		if _, err := client.Create(ctx); err == nil ||
+			!strings.Contains(err.Error(), "layer it-flaky") {
+			t.Fatalf("create = %v, want the it-flaky layer failure", err)
+		}
+
+		// Non-vacuity: the failed create left the costliest shape
+		// behind — a running cluster with an honest pending record, a
+		// state tree, and a docker container — or the registered
+		// cleanup would have nothing to reclaim and the parent would
+		// prove nothing.
+		infos, err := client.List(ctx)
+		if err != nil {
+			t.Fatalf("list after the failed create: %v", err)
+		}
+		if len(infos) != 1 || infos[0].Name != cluster || infos[0].State != "running" ||
+			!infos[0].Managed || infos[0].Status != kindocp.RecordStatusPending {
+			t.Fatalf("list after the failed create = %+v, want one running managed pending %s", infos, cluster)
+		}
+		if _, err := os.Stat(client.StateRoot()); err != nil {
+			t.Fatalf("the failed create left no state tree to reclaim: %v", err)
+		}
+		out, err := dockerOutput(ctx, "ps", "-a", "--format", "{{.Names}}", "--filter", "name="+prefix)
+		if err != nil {
+			t.Fatalf("listing containers under %s: %v", prefix, err)
+		}
+		if live := strings.Fields(out); len(live) == 0 {
+			t.Fatalf("the failed create left no docker container under %s — the registered cleanup would prove nothing", prefix)
+		} else {
+			t.Logf("the failed create left %s, the shape the registered cleanup must reclaim", strings.Join(live, ", "))
+		}
+	})
+
+	// The child has returned, so its registered cleanup has fired.
+	// State goes by the client's own per-prefix dir — the directory
+	// the delete reclaims — not the raw input root: that raw root is
+	// test scaffolding under the parent's TempDir, and Delete leaves
+	// it (correctly) standing.
+	if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
+		t.Errorf("the state dir must be gone after the child's registered cleanup (stat err = %v)", err)
+	}
+	assertNoLeftoverContainers(t, prefix)
+	infos, err := client.List(ctx)
+	if err != nil {
+		t.Fatalf("list after the child's registered cleanup: %v", err)
+	}
+	if len(infos) != 0 {
+		t.Errorf("list after the child's registered cleanup = %+v, want no clusters", infos)
 	}
 }

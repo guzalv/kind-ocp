@@ -30,6 +30,7 @@ import (
 // test's own, deleted in cleanup, which is the disposal path.
 func TestComplianceOperatorFitness(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 

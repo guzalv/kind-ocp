@@ -52,6 +52,7 @@ import (
 // with the matching -timeout 60m headroom.
 func TestMachineConfigLayer(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 
@@ -61,6 +62,15 @@ func TestMachineConfigLayer(t *testing.T) {
 		cfg.Profile = config.DefaultProfile
 	}, reg)
 
+	// The cleanup is registered before the create, not after it
+	// succeeds: a create that fails mid-run (a pull, a layer apply)
+	// must not leave its cluster standing as the next suite's orphan.
+	t.Cleanup(func() {
+		if _, err := client.Delete(ctx); err != nil {
+			t.Logf("cleanup delete: %v", err)
+		}
+	})
+
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("create (profile %s): %v", cfg.Profile, err)
@@ -68,11 +78,6 @@ func TestMachineConfigLayer(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("records = %d, want 1", len(records))
 	}
-	t.Cleanup(func() {
-		if _, err := client.Delete(ctx); err != nil {
-			t.Logf("cleanup delete: %v", err)
-		}
-	})
 
 	// Every check passes and every registered layer's check ran —
 	// presence, not just the absence of failures, so a verify that
@@ -152,6 +157,7 @@ func TestMachineConfigLayer(t *testing.T) {
 // join beside the increment-2 cluster's.
 func TestMachineConfigLayerWithWorkerNode(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
@@ -163,6 +169,15 @@ func TestMachineConfigLayerWithWorkerNode(t *testing.T) {
 		cfg.Clusters[cluster] = config.ClusterOverride{Workers: 1}
 	}, reg)
 
+	// The cleanup is registered before the create, not after it
+	// succeeds: a create that fails mid-run (a pull, a layer apply)
+	// must not leave its cluster standing as the next suite's orphan.
+	t.Cleanup(func() {
+		if _, err := client.Delete(ctx); err != nil {
+			t.Logf("cleanup delete: %v", err)
+		}
+	})
+
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("create (profile %s, workers 1): %v", cfg.Profile, err)
@@ -173,11 +188,6 @@ func TestMachineConfigLayerWithWorkerNode(t *testing.T) {
 	if records[0].Workers != 1 {
 		t.Errorf("record workers = %d, want 1 (the shape the create was asked for)", records[0].Workers)
 	}
-	t.Cleanup(func() {
-		if _, err := client.Delete(ctx); err != nil {
-			t.Logf("cleanup delete: %v", err)
-		}
-	})
 
 	// The node shape, read directly: one control-plane node and one
 	// worker node, each carrying exactly the role labels its side of
