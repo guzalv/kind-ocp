@@ -23,17 +23,21 @@ const (
 	OperatorBranch = "release-5.2"
 
 	// OperatorCommit pins OperatorRepo: the release-5.2 branch head,
-	// probed 2026-12-06, and the same commit the pinned image's
+	// probed 2026-12-10, and the same commit the pinned image's
 	// vcs-ref label names. Every source under manifests/sources is
 	// this commit's bytes, and every digest in SourceDigests was
 	// computed from them.
-	OperatorCommit = "b995189b23e29ddfe6919c5bdd6972b01fd4f9e6"
+	OperatorCommit = "6fec2b2713eaf351d1099a87f10ce675dabf197e"
 
 	// OperatorImage is the digest-pinned image every MCO operand
 	// runs: the operator Deployment this layer applies, and the
 	// machine-config-controller, -daemon, and -server the operator
 	// self-applies (all four share one image; the 5.2 MCO stopped
-	// shipping separate operand images). Re-probed 2026-12-06.
+	// shipping separate operand images). Re-probed 2026-12-10
+	// (the 2026-12-06 pin was re-published under the same tag and
+	// garbage-collected, breaking every cold-daemon pull — the same
+	// origin-CI-tag hazard the service-ca layer's pin records; the
+	// weekly same-tag check watches for the next re-publish).
 	//
 	// The digest is the linux/amd64 PLATFORM MANIFEST digest inside
 	// the 5.2 tag's manifest list — not the list digest recorded in
@@ -43,7 +47,7 @@ const (
 	// pulls on any node: natively on amd64, under binfmt emulation on
 	// arm64 (the dev machine), where the rollout waits must show the
 	// pods Ready or fail naming.
-	OperatorImage = "quay.io/openshift/origin-machine-config-operator@sha256:fb094b35ff52822c28325ed90a4be33ae4b5f5fd55a85f3c98b3d600bffee42c"
+	OperatorImage = "quay.io/openshift/origin-machine-config-operator@sha256:f4a234d9671e56dc4edaa433ef85ff001d5211096052b66e2258867f4d527f66"
 
 	// OperatorImageTag is the quay.io tag the pinned operator digests
 	// were read from — the tag the weekly same-tag digest check
@@ -53,9 +57,9 @@ const (
 	// OperatorImageListDigest is the 5.2 tag's manifest-list digest,
 	// recorded for provenance: the list whose only platform manifest
 	// is the one OperatorImage pins. Both the 5.2 and 5.2.0 tags
-	// serve this list (re-probed 2026-12-06). Not the digest to
+	// serve this list (re-probed 2026-12-10). Not the digest to
 	// deploy — see OperatorImage.
-	OperatorImageListDigest = "sha256:b2b28fa47a8725c44e7735e1239984437d009d8a4b48600ac735351e1f6525df"
+	OperatorImageListDigest = "sha256:173ea844ff36a4e529670ee9ded759c14c49f51ca80b61fe3724e18c8dfeb14d"
 
 	// KubeRbacProxyImage is the digest-pinned metrics sidecar the
 	// operator renders into its controller and daemon operand pods

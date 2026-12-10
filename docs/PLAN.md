@@ -10860,3 +10860,69 @@ protected `.github` edit), the CO feed-image repin (the CO
 increment's maintenance procedure), and the `mco-3b-consumer-proof`
 tag pointing at the increment commit rather than the review fixes
 (the 3a precedent, a PO decision).
+
+**The 2026-12-10 emergency repin.** Upstream re-published the 5.2
+tag of the origin machine-config-operator and garbage-collected the
+2026-12-06 digest: every cold-daemon pull of `fb094b35…` failed
+"not found" — first observed live by the post-merge integration
+gate (five tests failing at the machine-config layer, four of them
+bounded at the operator-outrollout refusal and the worker gate's
+pre-pull failing fast on the registry 404; the service-ca layer
+rolled out fine minutes before each, so no other change was
+implicated). New pins, probed 2026-12-10: OperatorCommit
+`6fec2b27…` (release-5.2 head; the new image's vcs-ref labels the
+same commit), OperatorImage platform `f4a234d9…`, list
+`173ea844…` (both the 5.2 and 5.2.0 tags serve it). The twelve
+upstream commits between the pins are firstboot-failure-reporting
+work plus a MAPI bootimage fix: server-only code and tests, and the
+one manifest delta is the machine-config-server DaemonSet gaining
+`--tls-min-version={{.TLSMinVersion}}` — the operator's own bindata,
+tolerated by the layer (no exact operand-args assertion). All eight
+render-set sources are byte-identical at the new commit
+(SourceDigests unchanged, no re-fetch, no manifest diff); the
+feature-gate set the code queries is identical at both commits (14
+gates, the registered union already covers them); PayloadVersion
+stays 5.2.0; the kube-rbac-proxy sidecar pin (brancz v0.23.1) is a
+different registry and re-probed alive. The rendered asset
+regenerated (header, images.json, container image, --operator-image)
+and the check-pins fixture re-recorded from the registry's exact
+bytes; the stackrox verification's comment reference moved to the
+new commit.
+
+**The operator-binary scan, recorded for the first time** — the
+round's security record covers the sidecar exhaustively, but the
+operator image's own executable was never scan-recorded; this repin
+establishes the baseline. The binary reports `mod
+github.com/openshift/machine-config-operator
+v0.0.1-0.20261209235201-6fec2b2713ea+dirty`, go1.26.10 (Red Hat
+1.26.10-1.el9_8), x/net v0.62.0, k8s.io/apiserver v0.37.1. Binary
+GO-2026-6090 clean (the toolchain carries it). Eleven findings,
+each triaged at the pinned commit's source rather than waived: the
+four `github.com/docker/docker` findings (GO-2026-5746, -5668,
+-5617, -4887, -4883's module) match daemon-side symbols
+(`daemon.Daemon.*`, `authorization.Ctx`, plugin paths) while `go mod
+why github.com/docker/docker` answers "main module does not need
+package" — outside the import graph, stripped-binary symbol match
+only, the class the sidecar record already triaged; GO-2026-6778
+(docker/distribution) matches `client.manifests.Get`, a package no
+MCO code imports — its own imports are `registry/api/errcode` and
+`registry/api/v2` types in the imagepruner's error classification,
+and no registry-client session is ever constructed; the otel pair
+GO-2026-6975/-6974 reaches the binary only through vendored
+kubernetes paths — no MCO file outside vendor/ references otel, no
+propagator or TracerProvider is wired, the same triage the
+service-ca operator carries; GO-2026-6859 (MaxBytesReader header
+race) has a live precondition for the first time — the
+machine-config-server's new firstboot failure-reporting handler
+wraps its body in MaxBytesReader — but the handler is sequential:
+it decodes the whole body before writing any response header, and
+the race needs the header write concurrent with the read, so the
+precondition is present and the race is not; the two grpc findings
+GO-2026-6441 (xDS RBAC filter bypass — a proxy-server configuration
+the binary never bootstraps) and GO-2026-6348 (HTTP/2 DATA-frame
+fragmentation against a grpc SERVER — the binary serves no grpc
+listener; its one live session is pkg/daemon/cri's outbound CRI
+client to the node's own containerd socket, a node-local trusted
+peer, and on this substrate the daemon operand crashes at re-exec
+before any CRI session anyway). The stripped-binary caveat stands:
+the reasoning is recorded with the scan and re-done at every repin.
