@@ -2755,6 +2755,51 @@ Decisions beyond the sources:
   transition was run for this record, every integration cluster is
   fresh.
 
+- [ ] **Test hygiene: create-failure orphans, the monitoring poll,
+  and daemon checks before heavy gates.** Three evidence-backed
+  fixes, one round, all test-side. (1) The integration tests
+  register their cluster cleanup after `client.Create` succeeds, so
+  a failed Create leaks the clusters: live impact 2026-12-09, when
+  four orphans from a pin-death run held ~6-7 GiB of the 7.65 GiB
+  daemon and the next suite's peak-memory tests failed on
+  starvation. Fix the registration so cleanup runs regardless of
+  Create's outcome, with the lifecycle tests' deliberate
+  state-root and prefix switching respected. The proof is a test
+  whose Create fails (a failing layer) asserting afterward that no
+  container, state directory, or listed cluster remains. (2) The
+  monitoring proof's `assertRuleGroupLoaded` does a single read
+  with `t.Fatalf` inside a bounded poll (monitoring_test.go:797
+  region): one transient proxy-read error kills the test instead
+  of retrying inside the bound. Move the failure to the deadline
+  (bounded retry; the error is carried into the poll, not out of
+  it). (3) The 2026-12-10 suite ran with 64.34 GB of reclaimable
+  Docker artifacts and a 1-second image build stretched to 10m04s
+  — every late failure that day traces to that thrashing. Give the
+  heavyweight integration tests a cheap preflight that fails fast
+  with a named remedy when leftover kind-ocp-prefixed containers
+  exist or the Docker disk is effectively full (the exact shape —
+  helper, make target, or suite-wide once — is po's to settle
+  against the code). Non-goals: no product-code changes, no CI
+  workflow edits.
+
+- [ ] **Pin drifts: the CO dev-feed repin and the StackRox chart
+  pins.** Two drifted entries, one round, each following its own
+  recorded procedure with the diff reviewed like vendored content.
+  (1) The compliance proof's feed image (`:master`-tagged
+  compliance-operator-dev, internal/verify/compliance/pins.go
+  ImagePins) has moved upstream: re-probe, re-pin, and follow the
+  CO increment's own maintenance procedure (including the
+  executable re-scan it prescribes), then the compliance
+  integration proof. (2) Both StackRox charts (central-services
+  and secured-cluster-services, examples/stackrox/chartpins/
+  pins.go) drifted: record the new versions and digests from
+  charts.stackrox.io/index.yaml, update the chart pins and the
+  values they feed, and run the example once as the live proof,
+  including the consumer assertions the example carries. Non-goals:
+  no feature or profile changes; a chart whose new version changes
+  the example's contract gets its own analysis in the record, not
+  a silent bump.
+
 ## 10. Strimzi operator starter — design record
 
 Grounded decisions for the increments above. Live-probe dates inline;
