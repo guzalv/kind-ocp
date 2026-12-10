@@ -128,7 +128,7 @@ func run() error {
 		return err
 	}
 	fmt.Printf("wrote %d manifest files (%d bytes) to %s\n", written.Files, written.Bytes, outputDir)
-	fmt.Println("commit the result together with the pin bump; re-run the live proof on both default clusters")
+	fmt.Println("commit the result together with the pin bump; re-run the live proof on the default single cluster")
 	return nil
 }
 

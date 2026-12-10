@@ -554,7 +554,7 @@ the helm CLI at run time; its tests need no Docker, no helm, and no
 network.
 
 The two StackRox chart tarballs (central-services and
-secured-cluster-services 500.0.0, appVersion 5.0.0) are fetched once
+secured-cluster-services 500.0.1, appVersion 5.0.1) are fetched once
 per run from charts.stackrox.io, verified against recorded SHA-256
 digests before a bounded, traversal-refusing extraction. Sensors
 register with a cluster registration secret (CRS — init bundles are
@@ -2799,6 +2799,165 @@ Decisions beyond the sources:
   no feature or profile changes; a chart whose new version changes
   the example's contract gets its own analysis in the record, not
   a silent bump.
+
+  Record (2026-12-10) — the pin work is complete and statically
+  gated; the round's two live proofs could NOT run: upstream
+  garbage-collected the machine-config emergency-repin digest
+  hours after it was pinned, and every full-profile create dies at
+  that layer (the live evidence is in the closing paragraph). The
+  machine-config pins are this round's recorded non-goal, so the
+  box stays open until its own repin action lands and the two
+  proofs run. Everything below was observed, not assumed.
+
+  The CO repin. The live report named the drift: the entry moved
+  on exactly two of its four `:master` feeds, the operator feed
+  now hashing to `4a0c057e…` and the content feed to `95705837…`
+  (the openscap and must-gather feeds still at their pins).
+  ImagePins carries the two new digests; the regeneration run
+  re-proved every pinned feed a manifest list carrying
+  linux/amd64 and linux/arm64, and re-verified the catalog-server
+  pin (`b5ad7b09…`, unchanged) and the bundle (`7dcfa003…`,
+  unchanged — the floating `:latest` was not re-resolved, per
+  maintenance.md's GC hazard note). The regenerated CSV moved
+  exactly eight digests and nothing else — three alm-examples
+  `contentImage` values, the `RELATED_IMAGE_OPERATOR` and
+  `RELATED_IMAGE_PROFILE` env values, the Deployment `image:`,
+  and the two `relatedImages` entries — the 59e11f5 shape; the
+  same 32 manifest files, the CSV version still
+  `compliance-operator.v1.11.0-dev`, no install-shape change.
+  Two more regeneration runs over the committed pins wrote
+  byte-identical files. The catalog README's two moved rows were
+  rewritten, and its stale "both default clusters" phrase — the
+  regeneration tool's own closing line carried it too —
+  corrected to the default single cluster (`DefaultCount` is 1).
+
+  The executable re-scan, recorded per the standing supply-chain
+  procedure (§14/§15 shape) for the operator binary for the first
+  time — the 59e11f5 repin predates the procedure. The new
+  operator image's linux/amd64 child is `8d10241c…`; its
+  `/usr/local/bin/compliance-operator` is 106,888,040 bytes, ELF
+  x86-64 with debug_info (not stripped), built with go1.26.10 (Red
+  Hat 1.26.10-1.el9_8 — GO-2026-6090 fixed), mod
+  `github.com/ComplianceAsCode/compliance-operator` (devel), x/net
+  v0.62.0 (CVE-2026-33814 fixed), k8s.io/apiserver v0.35.7, otel
+  v1.45.0. The image config's vcs-ref label names `42057c5f…`, a
+  real upstream master merge (merged 2026-12-07T15:49:14Z, the
+  image built 15:51:03Z) — the label is the binding; a dev feed
+  carries no commit-mapped tag. Binary-mode govulncheck reports
+  four findings, each triaged against the pinned commit's own 120
+  non-vendor, non-test Go files. GO-2026-6859 (the net/http
+  MaxBytesReader header race; the toolchain fix is go1.26.11)
+  needs a served handler that limits a body with
+  MaxBytesReader/MaxBytesHandler and reads it concurrently with a
+  response-header write — the operator's own code and the whole
+  vendored tree use neither; it serves metrics on 0.0.0.0:8383 and
+  healthz through controller-runtime, no body-limited handler
+  anywhere, so the race's precondition is absent.
+  GO-2026-6974 (the otel trace-SDK U+FFFD attribute-limit bypass,
+  the five autoTracer/autoSpan symbols) and GO-2026-6975 (the W3C
+  baggage amplification) reach the binary only through vendored
+  kubernetes paths — no own-code otel reference, no
+  TracerProvider, no propagator wired (read across all 120 files)
+  — the same class the service-ca and MCO records triaged, with
+  GO-2026-6975 sitting at module level, not symbol level.
+  GO-2022-0451 (coreos/ignition v0.35.0, no fix released — the
+  disputed VMware guestinfo advisory) matches an indirect module
+  (go.mod marks it `// indirect`; no own-code import of any
+  `github.com/coreos` package), and its subject — the bootstrap
+  datasource of an ignition-provisioned VMware VM — does not exist
+  on this substrate's kind nodes. The content image (amd64 child
+  `a653b3b4…`) holds no application executable: a UBI userspace
+  carrying the SCAP data streams at `/` — so the scan's subject
+  stays the operator binary; the scanner-side executable lives in
+  the unchanged openscap image. The binary-mode caveat stands: a
+  binary scan matches symbol presence, not the call paths a source
+  scan walks, so the reasoning is recorded with the scan and
+  re-done at every repin.
+
+  The charts. The index records 500.0.1 as both charts' newest
+  plain version on one shared appVersion 5.0.1: central
+  `f8f833ae…`, secured `b6fe4a97…` (both entries created
+  2026-12-08); the tarballs were fetched and hash-verified against
+  those digests before the pins were written. The escalation check
+  the proof's pin file prescribes: 5.0.1 does not carry the
+  master-only role-discovery feature — GitHub's compare of the
+  discovery merge `b583ffe34f` (#24020) against the 5.0.1 tag
+  reports the histories diverged, 663 commits of master absent
+  from the release — so the master-build override stays and only
+  the example's released-chart pin moved. The contract review, the
+  two 500.0.0 tarballs (at the 2026-12-09 re-recorded digests)
+  against the two 500.0.1 tarballs, over every values key the
+  example generates: both charts' file sets identical, every
+  template byte-identical, central's values.yaml changed only in
+  two commented example tags. The deltas are Chart.yaml (version,
+  appVersion), four central default image tags (5.0.0 → 5.0.1:
+  central, central-db, scanner-v4, scanner-v4-db), and the secured
+  chart's image defaults (the main and scanner tags → 5.0.1, plus
+  the fact image 0.4.2 → 0.4.8 — a default the example never
+  deploys: the fact container renders only under
+  `collector.famEnabled`, off in the example's values). No
+  renamed or retired key, no new required field; the release-name
+  refusal in `_init.tpl` is byte-identical; writeCentralValues,
+  writeSensorValues, and their tests are untouched. A
+  `helm template` of both new charts under the mandated release
+  names with example-shaped values rendered clean, and the
+  old-vs-new rendered manifests differ only in version labels,
+  appVersion annotations, image tags, and the per-render random
+  material (generated certificates, the bcrypt admin hash) that
+  differs between any two renders of one chart version; the CRS
+  validation refused malformed fixtures with identical messages on
+  both versions. The version-naming consumers moved with the pins:
+  the example README's pins table and appVersion prose (also
+  correcting its stale "recorded in `charts.go`" pointer — the
+  pins live in chartpins/pins.go), §3.9 (500.0.1, appVersion
+  5.0.1), and the stackrox proof's pin-file comment (the released
+  chart stays 500.0.1 until a released appVersion carries the
+  discovery feature). The master-build family pins did not move.
+
+  One carried fix outside the two pins, needed for the round's
+  gates: the hermetic suite failed on a clean HEAD at
+  TestPinsStaleWorkflowContract. The 54066dc CI session moved the
+  pins-stale cron to daily (the recorded decision in the workflow
+  file and docs/maintenance.md) but left the contract test
+  mirroring the weekly shape. The test is the local mirror of the
+  protected file, so the mirror was realigned to the operative
+  schedule: day-of-week must be `*` on the daily cadence, the
+  literal weekday now refused as the weekly relic, the mutation
+  table's weekday case inverted to bite that way. No `.github`
+  edit, no inventory change.
+
+  Static gates on this tree (2026-12-10): the full hermetic suite
+  fresh (`-count=1`, 43 packages, zero failures); `go vet` clean
+  plain and integration-tagged; golangci-lint 0 issues; gofmt
+  clean; `git diff --check` clean; `make check-pins` exit 0 with
+  both this round's entries current — the CO entry (all four
+  `:master` feeds' manifests hash to their pins) and the charts
+  entry (both pinned digests match the index's records, 500.0.1
+  each chart's newest, one appVersion 5.0.1). The report's other
+  signals sit outside this round: the machine-config pair drifted
+  again (below), and one report run saw the kind release fetch
+  answer a transient GitHub 403 — unknown, not drift, by design.
+
+  The blocked live proofs. Both proofs create full-profile
+  clusters, and the machine-config layer is part of the full
+  profile — its pinned operator image no longer exists upstream.
+  The registry answers `MANIFEST_UNKNOWN` for the 2026-12-10
+  emergency-repin digests (`f4a234d9…` platform, `173ea844…`
+  list): the 5.2 tag was re-published again and the old digests
+  garbage-collected, hours after the emergency repin landed. The
+  first-hand evidence, observed live on the shared daemon: the
+  parallel round's integration cluster carried its
+  machine-config-operator pod in `ImagePullBackOff`, 0/1 for
+  six minutes. The replacement inputs are probed and recorded for
+  the machine-config round (no pin moved here, the non-goal
+  stands): the 5.2 tag's list is now `a5b7faf9…`, its linux/amd64
+  child `7e136f52…` (the 5.2.0 tag serves the same child), the
+  release-5.2 head is `ba21f8f6…`, and the kube-rbac-proxy
+  sidecar pin (`bb7c6fbf…`) still resolves. Until that repin
+  lands through its own recorded procedure,
+  TestComplianceOperatorFitness and the example run cannot pass,
+  and this round's two remaining gates — the live proof lines
+  with their numbers — stay open with the checkbox.
 
 ## 10. Strimzi operator starter — design record
 

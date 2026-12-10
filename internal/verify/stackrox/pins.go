@@ -9,7 +9,7 @@ package stackrox
 // of a master commit that descends from both. The two images are one
 // family: the same tag names the same commit on both repositories,
 // and the charts' compatibility contract requires Central and Sensor
-// to move together (a 5.1 sensor against the 5.0.0 chart's Central
+// to move together (a 5.1 sensor against the 5.0.x charts' Central
 // is unsupported).
 //
 // Nature: these are development-feed builds, not releases. The
@@ -23,7 +23,7 @@ package stackrox
 // marches on; the pin records one commit's bytes, deliberately).
 // Remove the override entirely — and this pin table with it — once a
 // released chart's appVersion carries the discovery feature; until
-// then the example's own chart pin stays the released 500.0.0 and
+// then the example's own chart pin stays the released 500.0.1 and
 // only this proof overrides the images.
 const (
 	// MainImage is the digest-pinned main image the proof's values
