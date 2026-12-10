@@ -23,27 +23,30 @@ const (
 	OperatorRepo = "github.com/openshift/service-ca-operator"
 
 	// OperatorBranch is the release branch the pin tracks — the branch
-	// the weekly staleness check compares the pinned commit against
-	// (a bump inside the same release cycle picks up its changes).
+	// the daily staleness check compares the pinned commit against
+	// (the job moved weekly→daily after the same-tag digest GCs of
+	// 2026-12).
 	OperatorBranch = "release-5.2"
 
 	// OperatorCommit pins OperatorRepo: release-5.2, probed
-	// 2026-12-08. Every source under manifests/sources is this
+	// 2026-12-10. Every source under manifests/sources is this
 	// commit's bytes, and every digest in SourceDigests was computed
 	// from them. The pinned image's build labels carry the same
 	// commit as their vcs-ref.
-	OperatorCommit = "2d72dc1b20a9fc49edbac2b35be985cf09ecadaf"
+	OperatorCommit = "b7704309af8f904a85e43a0f68bf480f539f1bb3"
 
 	// OperatorImage is the digest-pinned image both the operator and
 	// its operand run: the operand is the same image's `controller`
 	// subcommand (the CONTROLLER_IMAGE env the operator's render
-	// substitutes), so one digest pins both. Re-probed 2026-12-08
-	// (the 2026-12-04 pin was re-published under the same tag and
-	// garbage-collected, breaking every cold-daemon pull; the 5.2
-	// tag is an origin CI tag, not commit-mapped, so re-publishes
-	// are a standing hazard the weekly same-tag check watches for).
-	//
-	// The digest is the linux/amd64 PLATFORM MANIFEST digest inside
+	// substitutes), so one digest pins both. Re-probed 2026-12-10.
+	// The 2026-12-08 digest was restored to the same tag and
+	// garbage-collected — the fifth same-tag GC on the origin CI
+	// tags in one week (2026-12-06 and both 2026-12-10 machine-
+	// config pins, then this one) — and the tag is not
+	// commit-mapped, so the daily same-tag check is the early
+	// signal: on 2026-12-10 it flagged the drift hours before the
+	// old digest stopped resolving, and the repin resumed from
+	// recorded findings. The digest is the linux/amd64 PLATFORM MANIFEST digest inside
 	// the 5.2 tag's manifest list — not the list digest recorded in
 	// OperatorImageListDigest — because the image is amd64-only and
 	// containerd refuses to pull a manifest-list digest whose
@@ -59,17 +62,18 @@ const (
 	// and x/net v0.63.0 (CVE-2026-33814 fixed in v0.53.0). The full
 	// scan of the executable is recorded in PLAN §14's security-round
 	// record; every repin re-scans it (docs/maintenance.md).
-	OperatorImage = "quay.io/openshift/origin-service-ca-operator@sha256:75533f05330969a75508d6017b33220aef2020993ef660aba4e2a3216b51986f"
+	OperatorImage = "quay.io/openshift/origin-service-ca-operator@sha256:af43e397147b6800011cb765d52d6713926a25f7bb31178ce383eec19d843e76"
 
 	// OperatorImageTag is the quay.io tag the pinned digests were read
-	// from — the tag the weekly same-tag digest check re-reads.
+	// from — the tag the daily same-tag digest check re-reads.
 	OperatorImageTag = "5.2"
 
 	// OperatorImageListDigest is the 5.2 tag's manifest-list digest,
 	// recorded for provenance: the list whose only platform manifest
-	// is the one OperatorImage pins. Not the digest to deploy — see
-	// OperatorImage.
-	OperatorImageListDigest = "sha256:ba91886260003a98fdbf1640f3f8d8731d46e9d4f44dcb8a30a6fd2ac49c3288"
+	// is the one OperatorImage pins (both the 5.2 and 5.2.0 tags
+	// serve it, re-probed 2026-12-10). Not the digest to deploy —
+	// see OperatorImage.
+	OperatorImageListDigest = "sha256:f51d584ab728a812c4c7c56d62125785147fc4d26b6b2efb3fd03f6952485de8"
 
 	// UpstreamFloatingImage is the image reference the pinned
 	// commit's Deployment carries in both places it appears — the

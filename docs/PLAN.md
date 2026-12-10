@@ -9311,6 +9311,41 @@ both image refs), the render test's byte-identity holds, and the
 check-pins testdata re-recorded from the registry (the platform
 manifest's size is unchanged at 921 — only the digest moved).
 
+**The 2026-12-10 repin — the fifth same-tag GC in one week, and
+the check that caught it before the pull did.** Upstream
+re-published the service-ca 5.2 tag and garbage-collected the
+2026-12-08 digest: pinned platform `75533f05…` stopped resolving
+the same afternoon. The daily (since 2026-12-10) pins-stale check
+had flagged the drift roughly an hour before the digest died —
+the replacement was probed and recorded while the old pin still
+pulled, so this repin started from findings rather than from a
+failed gate. First observed live by the hygiene-merge live gate:
+both machine-config gates failed at their service-ca layer
+(0/1 replicas at the 15-minute bound — the operator image never
+pulled), and the dedicated service-ca test hit the package
+deadline behind them. New pins, probed 2026-12-10: OperatorCommit
+`b7704309…` (release-5.2 head; the new image's vcs-ref labels the
+same commit), platform `af43e397…`, list `f51d584a…` (both the 5.2
+and 5.2.0 tags serve it). The five upstream commits between the
+pins are a vendored library-go PKI API rework plus its adaptations
+(PKI registry names, bridge-cert SignatureAlgorithm clearing).
+All thirteen render-set sources byte-identical (SourceDigests
+unchanged); the feature-gate set the code queries is identical at
+both commits (the registered three); PayloadVersion stays 5.2.0.
+The executable re-scan, per the standing procedure: the binary
+reports `mod github.com/openshift/service-ca-operator
+v0.0.0-20261210072631-b7704309af8f+dirty`, go1.26.10 (Red Hat
+1.26.10-1.el9_8), x/net v0.63.0, k8s.io/apiserver v0.37.2 —
+byte-for-byte the same toolchain and module set as the recorded
+scan. Binary-mode govulncheck: the same four findings —
+GO-2026-6859, GO-2026-6975, GO-2026-6974, GO-2026-6505 — and the
+own-code diff between the pins greps clean against every recorded
+precondition (otel, MaxBytesReader/Handler, grpc, http/2), so the
+reachability reasoning carries verbatim. The rendered asset
+regenerated and the check-pins fixture re-recorded from the
+registry's exact bytes (its sha256 equals the recorded list
+digest).
+
 ## 15. Machine Config Operator layer — design record
 
 The §7 roadmap item as built. The problem it solves: a consumer that
