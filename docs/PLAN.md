@@ -2895,10 +2895,14 @@ Decisions beyond the sources:
   two commented example tags. The deltas are Chart.yaml (version,
   appVersion), four central default image tags (5.0.0 → 5.0.1:
   central, central-db, scanner-v4, scanner-v4-db), and the secured
-  chart's image defaults (the main and scanner tags → 5.0.1, plus
-  the fact image 0.4.2 → 0.4.8 — a default the example never
-  deploys: the fact container renders only under
-  `collector.famEnabled`, off in the example's values). No
+  chart's image defaults (main, scanner-v4, scanner-v4-db, and
+  collector tags 5.0.0 → 5.0.1, plus the fact image 0.4.2 → 0.4.8
+  — of these the example deploys only main: its secured values
+  disable scannerV4, `collectionMethod: NO_COLLECTION` leaves the
+  collector DaemonSet on its compliance container, which runs the
+  main image, so no collector-tagged image renders, and the fact
+  container renders only under `collector.famEnabled`, off in the
+  example's values). No
   renamed or retired key, no new required field; the release-name
   refusal in `_init.tpl` is byte-identical; writeCentralValues,
   writeSensorValues, and their tests are untouched. A
@@ -2989,12 +2993,15 @@ Decisions beyond the sources:
   TestComplianceOperatorFitness PASS 261.66 s — the operator
   running at v1.11.0-dev on the repinned feeds, both
   ProfileBundles VALID, one ocp4-cis scan to real results
-  (pass 55, fail 12), on a create whose machine-config layer was
-  the new pin; one `go run ./examples/stackrox`, default shape,
-  exit 0 — charts fetched and hash-verified at 500.0.1, Central
-  deployed, the registration secret minted, the Sensor deployed,
-  and `cluster healthy in Central … status=HEALTHY` — the
-  readiness gate — with the run's own cleanup honored after. The
+  (pass 55, fail 12 — one run-varying snapshot), on a create whose
+  machine-config layer was the new pin; one `go run
+  ./examples/stackrox`, default shape, exit 0 — charts fetched and
+  hash-verified at 500.0.1, Central deployed, the registration
+  secret minted, the Sensor deployed, and `cluster healthy in
+  Central … status=HEALTHY` — the readiness gate, about 5m27s
+  after the run's first log entry (a log-window figure, not a
+  measured process wall time) — with the run's own cleanup
+  honored after. The
   box ticks on this record. One residual, outside the round: the
   released v0.4.1 and the consumer actions' `kind_ocp_version`
   default still name the dead digest — every cold-daemon v0.4.1
@@ -11126,7 +11133,8 @@ one manifest delta is the machine-config-server DaemonSet gaining
 `--tls-min-version={{.TLSMinVersion}}` — the operator's own bindata,
 tolerated by the layer (no exact operand-args assertion). All eight
 render-set sources are byte-identical at the new commit
-(SourceDigests unchanged, no re-fetch, no manifest diff); the
+(SourceDigests unchanged, no change to committed sources, no
+manifest diff); the
 feature-gate set the code queries is identical at both commits (14
 gates, the registered union already covers them); PayloadVersion
 stays 5.2.0; the kube-rbac-proxy sidecar pin (brancz v0.23.1) is a
@@ -11143,9 +11151,12 @@ establishes the baseline. The binary reports `mod
 github.com/openshift/machine-config-operator
 v0.0.1-0.20261209235201-6fec2b2713ea+dirty`, go1.26.10 (Red Hat
 1.26.10-1.el9_8), x/net v0.62.0, k8s.io/apiserver v0.37.1. Binary
-GO-2026-6090 clean (the toolchain carries it). Eleven findings,
-each triaged at the pinned commit's source rather than waived: the
-four `github.com/docker/docker` findings (GO-2026-5746, -5668,
+GO-2026-6090 clean (the toolchain carries it). Eleven symbol
+findings, plus the module-only advisory GO-2022-0451 / CVE-2022-1706
+(named and triaged at the second repin's re-scan below, the module
+surface identical), each symbol finding triaged at the pinned
+commit's source rather than waived: the four
+`github.com/docker/docker` findings (GO-2026-5746, -5668,
 -5617, -4887, -4883's module) match daemon-side symbols
 (`daemon.Daemon.*`, `authorization.Ctx`, plugin paths) while `go mod
 why github.com/docker/docker` answers "main module does not need
@@ -11200,7 +11211,8 @@ event source — operator/status in-process dedup), and the two
 merges: no `install/` or bindata file appears in the range, all
 eight render-set sources fetched from the new commit hash
 byte-identical to the pin table (SourceDigests unchanged, no
-re-fetch, no manifest diff beyond the render's own pin sites), the
+change to committed sources, no manifest diff beyond the render's
+own pin sites), the
 feature-gate set the code queries is identical (the same 14 gates
 verified by a full `Enabled(` sweep of both commits' pkg/ and
 cmd/; the payload union already registers them), and
@@ -11222,9 +11234,32 @@ v0.0.1-0.20261210070248-ba21f8f6c851+dirty` — the binary names the
 pinned commit; x/net v0.62.0, otel v1.44.0, k8s.io/apiserver
 v0.37.1, grpc v1.82.2, docker v28.5.2 (`// indirect` in go.mod),
 distribution v2.8.3+incompatible — the same module surface as the
-previous pin's scan, as the source range predicts. Eleven findings,
-the identical set, each re-triaged against the new commit's source:
-the docker quartet (GO-2026-5746, -5668, -5617, -4887) and
+previous pin's scan, as the source range predicts. Eleven symbol
+findings, the identical set, plus one module-only advisory:
+GO-2022-0451 / CVE-2022-1706 (GHSA-hj57-j5cw-2mwp, "Ignition
+config accessible to unprivileged software on VMware") against
+`github.com/coreos/ignition` v0.35.0, a module its line never
+fixed. The advisory sits at Module Results only — none of its
+symbols match in the binary. Plain `-mode binary` output, this
+scan's shape, only counts it in its footer, unnamed, so the
+repin records keep `-show verbose` (or structured) output. It
+is not applicable on this substrate: the module reaches the
+binary only through ignition-config parsing and validation —
+pkg/controller/common/helpers.go:28–31 imports
+config/shared/errors, config/v2_x types, and config/validate —
+and the vendored v0.35.0 package set at the pinned commit is
+config/* alone, with no provisioning provider of any kind,
+VMware or otherwise (vendor/modules.txt at ba21f8f6). The
+advisory's subject — the VMware guestinfo/OVF bootstrap
+datasource of an ignition-provisioned VM — does not exist on
+this substrate's kind nodes (the §7 CO scan's triage of the
+same advisory reached the same conclusion), and the separately
+linked `github.com/coreos/ignition/v2` v2.26.0 sits above the
+advisory's v2.14.0 fix. Red Hat rates it Moderate (its CSAF
+record's aggregate severity). The Jira severity is uncertain —
+authenticated Jira access was unavailable. Each symbol finding
+re-triaged against the new commit's source: the docker quartet
+(GO-2026-5746, -5668, -5617, -4887) and
 GO-2026-4883's module match daemon-side symbols while the module
 stays indirect — import-graph-negative, stripped-binary symbol
 match only; GO-2026-6778 (docker/distribution `client.manifests.Get`)
