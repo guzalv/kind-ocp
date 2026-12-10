@@ -2814,8 +2814,16 @@ Decisions beyond the sources:
   alone. A wedged query fails closed either way; the gate never
   prunes or deletes. Orphans:
   any stopped-or-running container under `kind-ocp-` or `kindocp-it-`
-  (randomPrefix shares the family constant), named with the per-run
-  remedy `kind-ocp delete --config '' --prefix <p>`. Headroom: the
+  (randomPrefix shares the family constant), reported with the
+  prefixes involved and owner-verified cleanup guidance, never a
+  paste-ready command: the delete is prefix-wide — every generated
+  cluster in the prefix on the daemon the delete's shell targets,
+  plus that prefix's whole state directory — and the default state
+  root is keyed by prefix, not Docker context, so a blindly run hint
+  clears another daemon's records for the same prefix. The guidance
+  requires the creating run's Docker context and an explicit,
+  verified state root, and offers a dedicated daemon when ownership
+  or scope is unverifiable. Headroom: the
   `docker system df` reclaimable sum against 16 GiB — kept; the
   2026-12-10 clean store measured ~13 GB against it. The remedy
   must not destroy what the suite does not own, so it never leads
@@ -2840,14 +2848,22 @@ Decisions beyond the sources:
   the child, ends the read, and the probe kills its own orphan),
   the wedged store query failing closed the same way, the failed
   verdict issuing exactly the orphan listing — `ps -a --format
-  {{.Names}}` and nothing else — foreign-prefixed
+  {{.Names}}` and nothing else — the orphan remedy's safe shape (a
+  PATH-shim regression on a default-family match: the unscoped
+  paste-ready delete and any `--config ''` rejected, the creating
+  run's Docker context and an explicit, verified state root
+  required, the prefix-wide blast radius — every generated cluster
+  in the prefix and its state — named, a dedicated daemon offered
+  when ownership cannot be verified), foreign-prefixed
   containers passed through to the store check, and the headroom
-  remedy's shared-daemon wording — df -v leading, removal scoped
+  remedy's shared-daemon wording — df -v leading and pinned ahead of
+  both prune mentions, removal scoped
   to what the operator owns and confirms disposable, the prunes
   confined with their blast radii named: the daemon-wide prune to
   a dedicated disposable daemon, the builder prune out of the
   ownership-scoped removal list and to a dedicated disposable
-  builder; `TestParseDockerSize` pins the parser. The
+  builder, each confinement pinned on the prune's own line;
+  `TestParseDockerSize` pins the parser. The
   timing wedges run on seconds-scale bounds: endpoint-security exec
   vetting (CrowdStrike Falcon on this fleet) delays a spawned
   shim's first command by ~0.5-1 s about a tenth of the time, and

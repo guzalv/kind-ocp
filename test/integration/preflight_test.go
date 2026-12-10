@@ -97,7 +97,16 @@ func runDaemonPreflight(ctx context.Context) error {
 // stopped or running — under kind-ocp's own name families: the CLI's
 // default prefix and this suite's random one. The orphan's cost is
 // live evidence, not theory: on 2026-12-09 four orphans from a
-// pin-death run held ~6-7 of the 7.65 GiB daemon.
+// pin-death run held ~6-7 of the 7.65 GiB daemon. The remedy is
+// owner-verified guidance, never a paste-ready command: the delete
+// is prefix-wide (every generated cluster in the prefix on the
+// daemon the delete's shell targets, plus the prefix's whole state
+// directory), and the default state root is keyed by prefix, not by
+// Docker context, so a blindly run hint clears another daemon's
+// records for the same prefix. The message therefore requires the
+// creating run's Docker context and an explicit, verified state
+// root, and offers a dedicated daemon whenever ownership or scope
+// cannot be verified.
 func checkOrphanedClusters(ctx context.Context) error {
 	out, err := dockerOutput(ctx, "ps", "-a", "--format", "{{.Names}}")
 	if err != nil {
@@ -105,7 +114,7 @@ func checkOrphanedClusters(ctx context.Context) error {
 	}
 	suiteFamily := integrationPrefixTag + "-"
 	defaultFamily := config.DefaultPrefix + "-"
-	var orphans, remedies []string
+	var orphans, prefixes []string
 	for _, name := range strings.Fields(out) {
 		var prefix string
 		switch {
@@ -125,9 +134,8 @@ func checkOrphanedClusters(ctx context.Context) error {
 		default:
 			continue
 		}
-		remedy := fmt.Sprintf("kind-ocp delete --config '' --prefix %s", prefix)
-		if !slices.Contains(remedies, remedy) {
-			remedies = append(remedies, remedy)
+		if !slices.Contains(prefixes, prefix) {
+			prefixes = append(prefixes, prefix)
 		}
 	}
 	if len(orphans) == 0 {
@@ -135,10 +143,14 @@ func checkOrphanedClusters(ctx context.Context) error {
 	}
 	return fmt.Errorf(
 		"the Docker daemon holds leftover kind-ocp containers: %s\n"+
-			"  a concurrently running kind-ocp suite or example may own them — check before deleting\n"+
-			"  reclaim them first: %s\n"+
+			"  they may belong to a concurrently running kind-ocp suite or example — verify you own them before removing anything\n"+
+			"  prefixes involved: %s\n"+
+			"  cleanup is prefix-wide: kind-ocp delete removes every generated cluster in the prefix on the daemon its shell targets, and the prefix's whole state directory (kubeconfigs and records) under the state root it resolves\n"+
+			"  unpinned, that root is the default one, keyed by prefix, not by Docker context — a delete run in the wrong shell clears this prefix's state for a different daemon\n"+
+			"  to reclaim: confirm the orphans disposable, run kind-ocp delete in the creating run's own Docker context, and pass an explicit --state-root you have verified is that run's tree (its <prefix>/clusters/ names the run's clusters)\n"+
+			"  cannot verify ownership or the state root? remove nothing — run the heavy suite on a dedicated daemon instead\n"+
 			"  (the 2026-12-09 recorded cost: four orphans held ~6-7 of the 7.65 GiB daemon and starved the next suite's peak-memory tests)",
-		strings.Join(orphans, ", "), strings.Join(remedies, "; "))
+		strings.Join(orphans, ", "), strings.Join(prefixes, ", "))
 }
 
 // checkDaemonHeadroom fails when the daemon's reclaimable store is
@@ -328,8 +340,11 @@ esac`)
 		t.Fatal("runDaemonPreflight = nil error, want the orphan failure")
 	}
 	if !strings.Contains(err.Error(), "kindocp-it-0123abcd-1-control-plane") ||
-		!strings.Contains(err.Error(), "kind-ocp delete --config '' --prefix kindocp-it-0123abcd") {
-		t.Errorf("the orphan failure does not name the leftover and its remedy: %v", err)
+		!strings.Contains(err.Error(), "prefixes involved: kindocp-it-0123abcd") {
+		t.Errorf("the orphan failure does not name the leftover and its prefix: %v", err)
+	}
+	if strings.Contains(err.Error(), "kind-ocp delete --config '' --prefix") {
+		t.Errorf("the orphan failure issues the unscoped paste-ready delete: %v", err)
 	}
 	if strings.Contains(err.Error(), "effectively full") {
 		t.Errorf("the store check ran beside a decisive orphan: %v", err)
@@ -507,6 +522,57 @@ esac`)
 	}
 }
 
+// TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete pins the
+// orphan remedy's safe shape on the default family — the family whose
+// leftover the preflight once met with a paste-ready unscoped
+// delete: config lookup suppressed, only the prefix pinned. That
+// hint selected the default state root, which is keyed
+// by prefix, not by Docker context, so a blindly run delete could
+// clear another daemon's records for the same prefix while taking
+// every generated cluster in the prefix on the daemon it happened to
+// target. The remedy must stay guidance: no config-suppressing or
+// paste-ready command, the creating run's Docker context and an
+// explicit, verified state root required, the prefix-wide blast
+// radius named, and a dedicated daemon offered whenever ownership or
+// scope is not verifiable.
+func TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete(t *testing.T) {
+	fakeDocker(t, `#!/bin/sh
+case "$1" in
+  ps)
+    printf 'kind-ocp-1-control-plane\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`)
+	err := runDaemonPreflight(context.Background())
+	if err == nil {
+		t.Fatal("runDaemonPreflight = nil error, want the orphan failure")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "kind-ocp-1-control-plane") ||
+		!strings.Contains(msg, "prefixes involved: kind-ocp") {
+		t.Errorf("the orphan failure does not name the leftover and its prefix: %v", err)
+	}
+	if strings.Contains(msg, "kind-ocp delete --config '' --prefix") ||
+		strings.Contains(msg, "--config ''") {
+		t.Errorf("the orphan remedy is paste-ready or suppresses config lookup: %v", err)
+	}
+	if !strings.Contains(msg, "every generated cluster in the prefix") ||
+		!strings.Contains(msg, "whole state directory") {
+		t.Errorf("the orphan remedy does not name the prefix-wide blast radius: %v", err)
+	}
+	if !strings.Contains(msg, "Docker context") {
+		t.Errorf("the orphan remedy does not require the creating run's Docker context: %v", err)
+	}
+	if !strings.Contains(msg, "--state-root") || !strings.Contains(msg, "you have verified") {
+		t.Errorf("the orphan remedy does not require an explicit, verified state root: %v", err)
+	}
+	if !strings.Contains(msg, "dedicated daemon") {
+		t.Errorf("the orphan remedy does not offer a dedicated daemon when ownership or scope is unverified: %v", err)
+	}
+}
+
 // TestDaemonHeadroomNamesVolumeRemedy pins the rejection for the
 // store shape this daemon actually hit — reclaimable bulk sitting
 // under Local Volumes: 20 GB there must name the remedies that
@@ -546,8 +612,22 @@ esac`)
 		!strings.Contains(msg, "docker volume rm") {
 		t.Errorf("the remedy does not name the path that releases named volumes: %v", err)
 	}
-	if strings.Index(msg, "docker system df -v") > strings.Index(msg, "docker system prune -a") {
-		t.Errorf("the daemon-wide prune precedes the per-artifact listing: %v", err)
+	// `docker system df -v` names each artifact, so it must precede
+	// every prune mention: a prune leading the remedy reads as the
+	// first resort on a shared daemon.
+	dfIndex := strings.Index(msg, "docker system df -v")
+	if dfIndex < 0 {
+		t.Fatalf("the remedy never names docker system df -v: %v", err)
+	}
+	for _, prune := range []string{"docker system prune -a", "docker builder prune"} {
+		i := strings.Index(msg, prune)
+		if i < 0 {
+			t.Errorf("the remedy never names %s: %v", prune, err)
+			continue
+		}
+		if i < dfIndex {
+			t.Errorf("%s precedes the per-artifact listing: %v", prune, err)
+		}
 	}
 	if !strings.Contains(msg, "you own") || !strings.Contains(msg, "confirmed disposable") {
 		t.Errorf("the remedy does not scope removal to artifacts the operator owns and confirms disposable: %v", err)
@@ -574,5 +654,22 @@ esac`)
 		!strings.Contains(msg, "across the whole builder") ||
 		!strings.Contains(msg, "dedicated disposable builder") {
 		t.Errorf("the builder prune is not confined to a dedicated disposable builder with its blast radius named: %v", err)
+	}
+	// The confinement must sit on the prune's own line: disconnected
+	// substring checks could read a contradictory split — the command
+	// on one line, its blast radius on another — as scoped.
+	var builderLine string
+	for _, line := range strings.Split(msg, "\n") {
+		if strings.Contains(line, "docker builder prune") {
+			builderLine = line
+			break
+		}
+	}
+	if builderLine == "" {
+		t.Fatalf("the remedy has no docker builder prune line: %v", err)
+	}
+	if !strings.Contains(builderLine, "across the whole builder") ||
+		!strings.Contains(builderLine, "so it belongs only on a dedicated disposable builder") {
+		t.Errorf("the builder prune's confinement is not on the same line as the command: %q", builderLine)
 	}
 }
