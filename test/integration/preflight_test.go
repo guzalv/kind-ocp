@@ -145,12 +145,17 @@ func checkOrphanedClusters(ctx context.Context) error {
 // over daemonFullBytes: the suite's image builds then thrash the
 // disk (the 2026-12-10 evidence: 64.34 GB reclaimable, a 1-second
 // build stretched to 10m04s). The sum is over every `docker system
-// df` type — volumes included. But a bare `docker volume prune`
-// releases only anonymous volumes, so when the bulk sits in unused
-// named ones the generic prune commands reclaim nothing: the remedy
-// then names the targeted path — `docker system df -v` to list
-// them, `docker volume rm <name>` for each confirmed disposable —
-// never an unconditional named-volume prune on a shared daemon.
+// df` type — volumes included. The remedy must not destroy what
+// this suite does not own: a shared daemon also holds unrelated
+// artifacts, `docker system prune -a` removes every stopped
+// container on the daemon, and a bare `docker volume prune`
+// releases only anonymous volumes. So the message leads with
+// `docker system df -v` naming each artifact, removes per artifact
+// (`docker container rm`, `docker image rm`, `docker volume rm
+// <name>`) only what the operator owns and confirms disposable,
+// offers a dedicated daemon when ownership cannot be confirmed,
+// and confines the daemon-wide prune to a dedicated disposable
+// daemon with its blast radius named.
 func checkDaemonHeadroom(ctx context.Context) error {
 	out, err := dockerOutput(ctx, "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}")
 	if err != nil {
@@ -181,8 +186,9 @@ func checkDaemonHeadroom(ctx context.Context) error {
 	}
 	return fmt.Errorf(
 		"the Docker store is effectively full: %.0f bytes reclaimable, over the %d-byte (%d GiB) ceiling; by type: %s\n"+
-			"  reclaim it first: docker system prune -a and docker builder prune\n"+
-			"  if unused volumes are the bulk, a bare `docker volume prune` releases only anonymous volumes: docker system df -v names them — remove only confirmed-disposable ones with docker volume rm <name>\n"+
+			"  reclaim it first: docker system df -v lists each reclaimable artifact by name and size — remove only ones you own and have confirmed disposable (docker container rm, docker image rm, docker volume rm <name>; docker builder prune for the regenerable build cache; a bare `docker volume prune` releases only anonymous volumes)\n"+
+			"  cannot confirm every artifact is yours? run the suite on a dedicated daemon instead of removing anything\n"+
+			"  docker system prune -a removes all stopped containers on the daemon — other workloads' included — so it belongs only on a dedicated disposable daemon\n"+
 			"  (the 2026-12-10 recorded cost: 64.34 GB reclaimable stretched a 1-second image build to 10m04s)",
 		total, daemonFullBytes, daemonFullBytes>>30, strings.Join(rows, "; "))
 }
@@ -513,7 +519,13 @@ esac`)
 // store shape this daemon actually hit — reclaimable bulk sitting
 // under Local Volumes: 20 GB there must name the remedies that
 // release named volumes, because a bare `docker volume prune` removes
-// only anonymous ones and would reclaim nothing.
+// only anonymous ones and would reclaim nothing. The shared daemon
+// also holds artifacts this suite does not own, so the message must
+// never lead with a daemon-wide prune: `docker system df -v` comes
+// first, removal is scoped to artifacts the operator owns and
+// confirms disposable, and the prune — which drops every stopped
+// container on the daemon — is confined to a dedicated disposable
+// daemon.
 func TestDaemonHeadroomNamesVolumeRemedy(t *testing.T) {
 	fakeDocker(t, `#!/bin/sh
 case "$1" in
@@ -530,12 +542,22 @@ esac`)
 	if err == nil {
 		t.Fatal("runDaemonPreflight = nil error, want the headroom failure")
 	}
-	if !strings.Contains(err.Error(), "effectively full") ||
-		!strings.Contains(err.Error(), "Local Volumes") {
+	msg := err.Error()
+	if !strings.Contains(msg, "effectively full") ||
+		!strings.Contains(msg, "Local Volumes") {
 		t.Errorf("the failure does not report the store's state: %v", err)
 	}
-	if !strings.Contains(err.Error(), "docker system df -v") ||
-		!strings.Contains(err.Error(), "docker volume rm") {
+	if !strings.Contains(msg, "docker system df -v") ||
+		!strings.Contains(msg, "docker volume rm") {
 		t.Errorf("the remedy does not name the path that releases named volumes: %v", err)
+	}
+	if strings.Index(msg, "docker system df -v") > strings.Index(msg, "docker system prune -a") {
+		t.Errorf("the daemon-wide prune precedes the per-artifact listing: %v", err)
+	}
+	if !strings.Contains(msg, "you own") || !strings.Contains(msg, "confirmed disposable") {
+		t.Errorf("the remedy does not scope removal to artifacts the operator owns and confirms disposable: %v", err)
+	}
+	if !strings.Contains(msg, "all stopped containers") || !strings.Contains(msg, "dedicated disposable daemon") {
+		t.Errorf("the daemon-wide prune is not confined to a dedicated disposable daemon with its blast radius named: %v", err)
 	}
 }

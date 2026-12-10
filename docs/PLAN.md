@@ -2813,21 +2813,31 @@ Decisions beyond the sources:
   (randomPrefix shares the family constant), named with the per-run
   remedy `kind-ocp delete --config '' --prefix <p>`. Headroom: the
   `docker system df` reclaimable sum against 16 GiB — kept; the
-  2026-12-10 clean store measured ~13 GB against it. The remedy is
-  the targeted path for the recorded 64.34 GB thrashing day: `system
-  prune -a`, `builder prune`, then for named-volume bulk `docker
-  system df -v` and `docker volume rm <name>` per confirmed
-  disposable volume — a bare `docker volume prune` releases only
-  anonymous volumes, and no unconditional named-volume prune is
-  recommended on a shared daemon. Unit tests with a PATH-shim
+  2026-12-10 clean store measured ~13 GB against it. The remedy
+  must not destroy what the suite does not own, so it never leads
+  with the daemon-wide prune: `docker system df -v` names each
+  reclaimable artifact for the recorded 64.34 GB thrashing day's
+  shape, and the operator removes per artifact (`docker container
+  rm`, `docker image rm`, `docker volume rm <name>` for
+  named-volume bulk, `docker builder prune` for the regenerable
+  build cache) only what they own and confirm disposable — a bare
+  `docker volume prune` releases only anonymous volumes, and no
+  unconditional named-volume prune is recommended on a shared
+  daemon. When ownership cannot be confirmed the guidance is a
+  dedicated daemon; `docker system prune -a` removes all stopped
+  containers on the daemon, other workloads' included, so it
+  belongs only on a dedicated disposable daemon. Unit tests with a PATH-shim
   `docker` pin the short-circuit (df never consulted once an orphan
   is listed), the kill at the bound through the fd-inheriting wedge
   (a 60 s child holds the killed CLI's stdout pipe; the grace, not
   the child, ends the read, and the probe kills its own orphan),
   the wedged store query failing closed the same way, the failed
   verdict issuing read subcommands only, foreign-prefixed
-  containers passed through to the store check, and the
-  named-volume remedy; `TestParseDockerSize` pins the parser. The
+  containers passed through to the store check, and the headroom
+  remedy's shared-daemon wording — df -v leading, removal scoped
+  to what the operator owns and confirms disposable, the
+  daemon-wide prune confined to a dedicated disposable daemon;
+  `TestParseDockerSize` pins the parser. The
   timing wedges run on seconds-scale bounds: endpoint-security exec
   vetting (CrowdStrike Falcon on this fleet) delays a spawned
   shim's first command by ~0.5-1 s about a tenth of the time, and
