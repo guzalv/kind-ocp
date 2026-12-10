@@ -26,6 +26,7 @@ import (
 // conflict.
 func TestCreateWithOLMLayer(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"

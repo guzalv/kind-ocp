@@ -65,6 +65,7 @@ var (
 // converges back to "" on the next create.
 func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"

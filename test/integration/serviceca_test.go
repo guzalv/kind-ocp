@@ -33,6 +33,7 @@ import (
 // create loudly instead of being deleted around.
 func TestServiceCALayer(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 
@@ -42,6 +43,11 @@ func TestServiceCALayer(t *testing.T) {
 		cfg.Profile = config.DefaultProfile
 	}, reg)
 
+	// The cleanup is registered before the create, not after it
+	// succeeds: a create that fails mid-run (a pull, a layer apply)
+	// must not leave its cluster standing as the next suite's orphan.
+	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+
 	records, err := client.Create(ctx)
 	if err != nil {
 		t.Fatalf("create (profile %s): %v", cfg.Profile, err)
@@ -49,7 +55,6 @@ func TestServiceCALayer(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("records = %d, want 1", len(records))
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
 
 	// Every check passes and every registered layer's check ran —
 	// presence, not just the absence of failures, so a verify that

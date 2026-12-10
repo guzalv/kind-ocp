@@ -47,6 +47,7 @@ var fetchRegressionLayers = []string{"config-openshift", "openshift-api-crds"}
 // process reads them fresh — the same way a user's shell would.
 func TestSecondCreateWithoutCacheAndNetwork(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"

@@ -61,6 +61,7 @@ var sccDefaultWatchedNamespaces = []string{sccWatchedNamespace}
 // and the recovery, which converges.
 func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
@@ -453,6 +454,7 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 // configuration, and actually mutate a pod in a repeated namespace.
 func TestCreateWithDuplicatedWatchedNamespaces(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"

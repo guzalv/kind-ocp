@@ -72,6 +72,7 @@ var wantConfigMaps = []struct {
 // converging back on the next create.
 func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"

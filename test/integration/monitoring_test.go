@@ -63,6 +63,7 @@ var (
 // accepted by the served CRDs.
 func TestCreateWithMonitoringLayer(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
@@ -789,32 +790,47 @@ func assertScrapeProof(t *testing.T, ctx context.Context, cs kubernetes.Interfac
 
 // assertRuleGroupLoaded requires one rule group to be loaded in the
 // Prometheus instance, waiting through the operator's config
-// regeneration for a group the test just created.
+// regeneration for a group the test just created. The proxy read and
+// the unmarshal inside it can both fail transiently while that
+// regeneration runs; each is a retry on the poll's own cadence, never
+// a failure — the deadline decides, and it names the last read's
+// state: the loaded groups when a read parsed, the read error when
+// one did not.
 func assertRuleGroupLoaded(t *testing.T, ctx context.Context, cs kubernetes.Interface, group string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
+	var lastReadErr string
+	var lastLoaded []string
 	for {
 		body, err := cs.CoreV1().Services("openshift-monitoring").ProxyGet("http", "prometheus-operated", "web", "/api/v1/rules", nil).DoRaw(ctx)
 		if err != nil {
-			t.Fatalf("reading the rules API: %v", err)
-		}
-		var rules struct {
-			Data struct {
-				Groups []struct {
-					Name string `json:"name"`
-				} `json:"groups"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(body, &rules); err != nil {
-			t.Fatalf("parsing the rules API's answer: %v", err)
-		}
-		for _, g := range rules.Data.Groups {
-			if g.Name == group {
-				return
+			lastReadErr = fmt.Sprintf("reading the rules API: %v", err)
+		} else {
+			var rules struct {
+				Data struct {
+					Groups []struct {
+						Name string `json:"name"`
+					} `json:"groups"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(body, &rules); err != nil {
+				lastReadErr = fmt.Sprintf("parsing the rules API's answer: %v", err)
+			} else {
+				lastReadErr = ""
+				lastLoaded = lastLoaded[:0]
+				for _, g := range rules.Data.Groups {
+					lastLoaded = append(lastLoaded, g.Name)
+					if g.Name == group {
+						return
+					}
+				}
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the rule group %s is not loaded; loaded groups: %+v", group, rules.Data.Groups)
+			if lastReadErr != "" {
+				t.Fatalf("the rule group %s is not loaded; the last rules read failed: %s", group, lastReadErr)
+			}
+			t.Fatalf("the rule group %s is not loaded; loaded groups: %v", group, lastLoaded)
 		}
 		time.Sleep(5 * time.Second)
 	}

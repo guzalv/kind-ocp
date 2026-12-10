@@ -2755,7 +2755,7 @@ Decisions beyond the sources:
   transition was run for this record, every integration cluster is
   fresh.
 
-- [ ] **Test hygiene: create-failure orphans, the monitoring poll,
+- [x] **Test hygiene: create-failure orphans, the monitoring poll,
   and daemon checks before heavy gates.** Three evidence-backed
   fixes, one round, all test-side. (1) The integration tests
   register their cluster cleanup after `client.Create` succeeds, so
@@ -2781,6 +2781,88 @@ Decisions beyond the sources:
   helper, make target, or suite-wide once — is po's to settle
   against the code). Non-goals: no product-code changes, no CI
   workflow edits.
+
+  Delivered. (1) The five after-Create registrations moved before
+  the Create they guard: serviceca_test.go (TestServiceCALayer),
+  machineconfig_test.go (TestMachineConfigLayer,
+  TestMachineConfigLayerWithWorkerNode), and lifecycle_test.go's two
+  clientB sites (TestSameNameReplacementRejected,
+  TestInterruptedCreateReplacementRejected) — matching the file's own
+  register-before precedent (the rootA sites, the flakyLayer
+  companion, the StackRox example, stackrox_test.go:97). Each client
+  still deletes only through its own client and state root; the
+  deliberate rootA/rootB ordering is untouched. (2)
+  `assertRuleGroupLoaded` carries the ProxyGet read error and the
+  unmarshal error into the poll and retries both on the same 5 s
+  cadence; only the deadline fails, still naming the group, plus
+  the loaded groups when a read parsed and the last read error when
+  one did not. Signature, the 30 s caller bound, and the
+  first-success early return unchanged; `assertScrapeProof`'s own
+  unmarshal t.Fatalf calls left alone (a different hazard class
+  than the cited evidence). (3) `requireCleanDaemon`
+  (test/integration/preflight_test.go): once per test binary
+  (sync.Once; the first caller pays two cheap docker CLI queries and
+  a cached failure refails every later caller with the same
+  message), called after requireDocker by all 21 cluster-creating
+  call sites, failing closed on query or parse errors and never
+  pruning or deleting anything itself. The orphan check fails on
+  any stopped-or-running container under `kind-ocp-` or
+  `kindocp-it-` (randomPrefix now draws from the same shared
+  constant), listing the names with the concurrent-suite caution and
+  the shell-quoted per-run remedy `kind-ocp delete --config ''
+  --prefix <p>`. The headroom check sums `docker system df`
+  reclaimable against `daemonFullBytes` = 16 GiB (calibrated to the
+  recorded 64.34 GB day; tunable), quoting observed bytes and
+  per-type rows with the remedies `docker system prune -a; docker
+  volume prune; docker builder prune` — volume prune added because
+  the sum counts unused volumes, which `system prune` does not
+  remove. `TestParseDockerSize` pins the parser (live cells from
+  this daemon plus the recorded 64.34GB (66%) shape). The mandated
+  proof: `TestFailedCreateCleanupLeavesNothing` (lifecycle_test.go,
+  beside flakyLayer) — full profile, failFirst, the create dies
+  after the cluster is up and its record is bound; non-vacuity
+  asserted first (one running managed pending cluster listed, the
+  state tree present, a docker ps -a container under the prefix),
+  then the cleanup delete leaves nothing in three independent
+  views: no docker ps -a container under the prefix, `os.Stat`
+  IsNotExist on the state root, and an empty List; the registered
+  cleanup stays as the safety net (delete is idempotent). Gates:
+  build, gofmt, vet (integration-tagged), `make lint` 0 issues —
+  the integration-tagged golangci run shows only the two
+  pre-existing QF1001 findings, reproduced on a stashed tree; `make
+  test` green except the pre-existing tools/check-pins pins-stale
+  cron-contract failure, which also reproduces on a stashed tree
+  (.github is this item's non-goal). Negative-path observation: two
+  fabricated leftovers (`kindocp-it-9f2a3b4c-1-control-plane`,
+  `kind-ocp-2-control-plane`) tripped the gate in 1.7 s with both
+  names, both derived remedies (`--prefix kindocp-it-9f2a3b4c`,
+  `--prefix kind-ocp`) and the caution; a second gated test in the
+  same binary refailed from the cache in 0.19 s; clean → the gate
+  passed and the proof test ran green (29.9 s standalone, 28.13 s
+  in suite). Full `make integration`, 2026-12-10, Docker 28.1.1,
+  darwin/arm64, clean start (0 containers, ~13 GB reclaimable):
+  21/25 PASS, no skips — including the proof test, the monitoring
+  test through the rewritten poll (269.20 s), and both
+  machine-config layer tests (215.74 s, 229.55 s) — and zero
+  orphans afterward (docker ps -a empty; every failed test's
+  registered cleanup deleted its clusters, delete lines in the
+  suite log). The four FAILs (TestCreateDefaultCountFullProfileAndVerify,
+  TestCreateCountThreeConcurrent, TestServiceCALayer,
+  TestStackRoxSensorRoleDiscovery) all trace to the machine-config
+  operand pull: quay GC'd the pinned digest f4a234d9 (the
+  3432fe8 emergency repin's) mid-morning, after the same layers
+  had rolled out earlier in the same run; the stackrox pre-pull
+  recorded the registry's own "not found", and a post-run probe
+  confirms the digest gone while the 5.2 tag resolves at a new
+  sha256:7e136f52 — the recorded origin-CI-tag hazard again. The
+  repin is a product-code change this round's non-goals exclude;
+  recorded here as the blocker for a green end-to-end suite run,
+  not as a test-hygiene defect. Residuals: custom prefixes outside
+  the two families are unchecked; a second concurrent suite trips
+  the orphan guard by design (the message warns); assertScrapeProof
+  is unchanged; the pre-existing check-pins workflow-contract
+  mismatch stands; this run's four red tests need the repin round,
+  not a test-hygiene change.
 
 - [ ] **Pin drifts: the CO dev-feed repin and the StackRox chart
   pins.** Two drifted entries, one round, each following its own

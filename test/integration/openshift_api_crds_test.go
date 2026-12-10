@@ -88,6 +88,7 @@ var crdGVR = schema.GroupVersionResource{
 // the cache with the rest of the prefix's state.
 func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"

@@ -107,6 +107,7 @@ func routeStatusIngress(live *unstructured.Unstructured) (entry, cond map[string
 // collector.
 func TestCreateWithRouteShimLayer(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
@@ -668,6 +669,7 @@ func oneNodeIP(ctx context.Context, cs kubernetes.Interface) (string, error) {
 // Apply's probe had released its nodePort).
 func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 	requireDocker(t)
+	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 	cluster := prefix + "-1"
