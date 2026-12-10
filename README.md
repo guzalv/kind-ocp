@@ -94,6 +94,7 @@ export PATH="$HOME/.local/bin:$PATH"   # the pin: a kind-ocp already on PATH wou
 - [Troubleshooting](docs/troubleshooting.md)
 - [GitHub Actions](docs/github-actions.md)
 - [Maintenance](docs/maintenance.md)
+- [Comparisons — why kind-ocp instead of OpenShift, ROSA-HCP, CRC, MicroShift, MINC, SNO, or plain kind?](docs/comparisons.md)
 - [Roadmap and design records — maintainers](docs/PLAN.md)
 
 Examples: [Strimzi](examples/strimzi) (Kafka operators with
