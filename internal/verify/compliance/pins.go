@@ -54,7 +54,7 @@ func (p ImagePin) DigestRef() string {
 var ImagePins = []ImagePin{
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-dev:master",
-		Digest:   "sha256:28fe3dde52e0bb827a68ea64630200fa54dc6d4113df776d1703c84465be6d1d",
+		Digest:   "sha256:4a0c057e6477b5bba97e553037cebaf92cc2993735087e8e539ab7022cba7f5e",
 	},
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-openscap-dev:master",
@@ -62,7 +62,7 @@ var ImagePins = []ImagePin{
 	},
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev:master",
-		Digest:   "sha256:0f284805ded014b7ad84b2774dce9ac823983787b95f22a159d8308aa2c33f52",
+		Digest:   "sha256:95705837d6a46e8bc9f2016373b70d47ed751bba6efe3a3c448d5b181ef0e1b2",
 	},
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-must-gather-dev:master",

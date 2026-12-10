@@ -17,7 +17,9 @@ import (
 // The pins-stale workflow's structural contract (PLAN.md §7,
 // increment 5): the workflow staged beside this tool must be exactly
 // the job the authorized session will move into .github/workflows/ —
-// one weekly job, read-only permissions, no secrets, ci.yaml's own
+// one daily job (weekly until 2026-12-10, when two same-tag
+// re-publishes inside four days garbage-collected pinned digests
+// between runs), read-only permissions, no secrets, ci.yaml's own
 // SHA-pinned actions — and nothing in it may depend on where it
 // lives, so the move stays a pure git mv.
 //
@@ -164,9 +166,8 @@ func usesLines(body string) []string {
 }
 
 // parseLiteralInt reports whether field is one plain integer in
-// [lo, hi] — the weekly-cron contract for minute, hour, and weekday:
-// no `*`, no list, no range, no step — and returns the parsed
-// number.
+// [lo, hi] — the daily-cron contract for minute and hour: no `*`, no
+// list, no range, no step — and returns the parsed number.
 func parseLiteralInt(field string, lo, hi int) (int, bool) {
 	n, err := strconv.Atoi(field)
 	if err != nil || n < lo || n > hi {
@@ -246,10 +247,10 @@ func checkWorkflowContract(body []byte, ci ciFacts) error {
 		return fmt.Errorf("workflow_dispatch: must carry no inputs, got %v", dispatch)
 	}
 
-	// One weekly cron entry: a literal minute and hour (never `*`, a
-	// list, or a range), `*` day-of-month and month, exactly one
-	// weekday — on a minute none of ci.yaml's crons uses, so the
-	// nightly and the weekly never share a slot.
+	// One daily cron entry: a literal minute and hour (never `*`, a
+	// list, or a range), `*` day-of-month, month, and day-of-week —
+	// on a minute none of ci.yaml's crons uses, so the nightly and
+	// this job never share a slot.
 	crons := scheduleCrons(wf)
 	if len(crons) != 1 {
 		return fmt.Errorf("schedule: exactly one cron entry, got %d", len(crons))
@@ -267,13 +268,13 @@ func checkWorkflowContract(body []byte, ci ciFacts) error {
 		return fmt.Errorf("schedule: the cron hour must be a literal integer 0-23, got %q", hour)
 	}
 	if dom != "*" {
-		return fmt.Errorf("schedule: the cron day-of-month must stay * on a weekly schedule, got %q", dom)
+		return fmt.Errorf("schedule: the cron day-of-month must stay * on the daily schedule, got %q", dom)
 	}
 	if month != "*" {
-		return fmt.Errorf("schedule: the cron month must stay * on a weekly schedule, got %q", month)
+		return fmt.Errorf("schedule: the cron month must stay * on the daily schedule, got %q", month)
 	}
-	if _, ok := parseLiteralInt(dow, 0, 7); !ok {
-		return fmt.Errorf("schedule: the cron day-of-week must be exactly one literal weekday 0-7, got %q", dow)
+	if dow != "*" {
+		return fmt.Errorf("schedule: the cron day-of-week must stay * on the daily schedule (daily since 2026-12-10), got %q", dow)
 	}
 	// Compare parsed minute numbers, not spellings: `017` and `17`
 	// name the same minute, so a zero-padded spelling of ci.yaml's
@@ -373,7 +374,7 @@ const mutationWorkflow = `name: pins-stale
 
 on:
   schedule:
-    - cron: "23 4 * * 3"
+    - cron: "23 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -398,7 +399,7 @@ jobs:
 
 // mutationCI is the ci.yaml side the fixture is valid against: pins
 // byte-equal to the fixture's uses: lines, and a nightly minute (17)
-// the fixture's weekly minute (23) does not share.
+// the fixture's daily minute (23) does not share.
 var mutationCI = ciFacts{
 	checkoutPin: "uses: actions/checkout@1111111111111111111111111111111111111111 # v7.0.1",
 	setupGoPin:  "uses: actions/setup-go@2222222222222222222222222222222222222222 # v7.1.0",
@@ -417,7 +418,7 @@ func TestPinsStaleWorkflowContractMutations(t *testing.T) {
 
 	// withCron rewrites the fixture's schedule line.
 	withCron := func(fields ...string) string {
-		return strings.Replace(mutationWorkflow, `cron: "23 4 * * 3"`, `cron: "`+strings.Join(fields, " ")+`"`, 1)
+		return strings.Replace(mutationWorkflow, `cron: "23 4 * * *"`, `cron: "`+strings.Join(fields, " ")+`"`, 1)
 	}
 
 	cases := []struct {
@@ -438,29 +439,29 @@ func TestPinsStaleWorkflowContractMutations(t *testing.T) {
 			return strings.Replace(mutationWorkflow, "  workflow_dispatch:\n", "  workflow_dispatch:\n    inputs:\n      note:\n        description: probe\n", 1)
 		}, want: "workflow_dispatch: must carry no inputs"},
 		{name: "second cron entry", mutate: func() string {
-			return strings.Replace(mutationWorkflow, `cron: "23 4 * * 3"`, `cron: "23 4 * * 3"`+"\n    - cron: \"31 5 * * 4\"", 1)
+			return strings.Replace(mutationWorkflow, `cron: "23 4 * * *"`, `cron: "23 4 * * *"`+"\n    - cron: \"31 5 * * 4\"", 1)
 		}, want: "exactly one cron entry"},
 		{name: "cron minute wildcarded", mutate: func() string {
-			return withCron("*", "4", "*", "*", "3")
+			return withCron("*", "4", "*", "*", "*")
 		}, want: "the cron minute must be a literal integer"},
 		{name: "cron minute equals ci.yaml's", mutate: func() string {
-			return withCron("17", "4", "*", "*", "3")
+			return withCron("17", "4", "*", "*", "*")
 		}, want: "collides with ci.yaml's schedule minute"},
 		{name: "cron minute zero-padded onto ci.yaml's", mutate: func() string {
-			return withCron("017", "4", "*", "*", "3")
+			return withCron("017", "4", "*", "*", "*")
 		}, want: "collides with ci.yaml's schedule minute"},
 		{name: "cron hour wildcarded", mutate: func() string {
-			return withCron("23", "*", "*", "*", "3")
+			return withCron("23", "*", "*", "*", "*")
 		}, want: "the cron hour must be a literal integer"},
 		{name: "cron day-of-month pinned", mutate: func() string {
-			return withCron("23", "4", "1", "*", "3")
+			return withCron("23", "4", "1", "*", "*")
 		}, want: "day-of-month must stay *"},
 		{name: "cron month pinned", mutate: func() string {
-			return withCron("23", "4", "*", "1", "3")
+			return withCron("23", "4", "*", "1", "*")
 		}, want: "month must stay *"},
-		{name: "cron weekday wildcarded (daily)", mutate: func() string {
-			return withCron("23", "4", "*", "*", "*")
-		}, want: "day-of-week must be exactly one literal weekday"},
+		{name: "cron weekday pinned (the weekly relic)", mutate: func() string {
+			return withCron("23", "4", "*", "*", "3")
+		}, want: "day-of-week must stay * on the daily schedule"},
 		{name: "cron field dropped", mutate: func() string {
 			return withCron("23", "4", "*", "3")
 		}, want: "five space-separated fields"},

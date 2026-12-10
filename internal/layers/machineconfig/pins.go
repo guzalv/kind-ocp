@@ -18,8 +18,10 @@ const (
 	OperatorRepo = "github.com/openshift/machine-config-operator"
 
 	// OperatorBranch is the release branch the pin tracks — the branch
-	// the weekly staleness check compares the pinned commit against
-	// (a bump inside the same release cycle picks up its changes).
+	// the daily staleness check compares the pinned commit against
+	// (a bump inside the same release cycle picks up its changes;
+	// the job moved weekly→daily after two same-tag re-publishes
+	// garbage-collected pinned digests within four days).
 	OperatorBranch = "release-5.2"
 
 	// OperatorCommit pins OperatorRepo: the release-5.2 branch head,
@@ -27,17 +29,21 @@ const (
 	// vcs-ref label names. Every source under manifests/sources is
 	// this commit's bytes, and every digest in SourceDigests was
 	// computed from them.
-	OperatorCommit = "6fec2b2713eaf351d1099a87f10ce675dabf197e"
+	OperatorCommit = "ba21f8f6c851c0dddcefbc93a16f9730b70a6710"
 
 	// OperatorImage is the digest-pinned image every MCO operand
 	// runs: the operator Deployment this layer applies, and the
 	// machine-config-controller, -daemon, and -server the operator
 	// self-applies (all four share one image; the 5.2 MCO stopped
-	// shipping separate operand images). Re-probed 2026-12-10
-	// (the 2026-12-06 pin was re-published under the same tag and
-	// garbage-collected, breaking every cold-daemon pull — the same
-	// origin-CI-tag hazard the service-ca layer's pin records; the
-	// weekly same-tag check watches for the next re-publish).
+	// shipping separate operand images). Re-probed 2026-12-10, the
+	// second same-day emergency repin: the 5.2 tag has now been
+	// re-published and the previously pinned platform manifest
+	// garbage-collected three times in one week (the 2026-12-06
+	// digests, the first 2026-12-10 repin's, then its replacement
+	// within hours) — the same origin-CI-tag hazard the service-ca
+	// layer's pin records, watched by the daily pins-stale check
+	// since the weekly cadence learned of each death only when
+	// creates failed.
 	//
 	// The digest is the linux/amd64 PLATFORM MANIFEST digest inside
 	// the 5.2 tag's manifest list — not the list digest recorded in
@@ -47,19 +53,20 @@ const (
 	// pulls on any node: natively on amd64, under binfmt emulation on
 	// arm64 (the dev machine), where the rollout waits must show the
 	// pods Ready or fail naming.
-	OperatorImage = "quay.io/openshift/origin-machine-config-operator@sha256:f4a234d9671e56dc4edaa433ef85ff001d5211096052b66e2258867f4d527f66"
+	OperatorImage = "quay.io/openshift/origin-machine-config-operator@sha256:7e136f52bc7d5b65242d12273b61cc5dd41cd16cc9a18ac152614807131edc17"
 
 	// OperatorImageTag is the quay.io tag the pinned operator digests
-	// were read from — the tag the weekly same-tag digest check
+	// were read from — the tag the daily same-tag digest check
 	// re-reads.
 	OperatorImageTag = "5.2"
 
 	// OperatorImageListDigest is the 5.2 tag's manifest-list digest,
 	// recorded for provenance: the list whose only platform manifest
 	// is the one OperatorImage pins. Both the 5.2 and 5.2.0 tags
-	// serve this list (re-probed 2026-12-10). Not the digest to
-	// deploy — see OperatorImage.
-	OperatorImageListDigest = "sha256:173ea844ff36a4e529670ee9ded759c14c49f51ca80b61fe3724e18c8dfeb14d"
+	// serve this list (re-probed 2026-12-10, hours after the list
+	// the previous same-day repin recorded was garbage-collected
+	// with it). Not the digest to deploy — see OperatorImage.
+	OperatorImageListDigest = "sha256:a5b7faf938074d9633087eb0288d4a181d38787d58f5a5ff0d176cbe28ed10ee"
 
 	// KubeRbacProxyImage is the digest-pinned metrics sidecar the
 	// operator renders into its controller and daemon operand pods
@@ -111,7 +118,7 @@ const (
 // SourceDigests is the SHA-256 of every committed source manifest,
 // keyed by its file name under manifests/sources. The render test
 // pins the committed bytes against this table — a hand-edit or a bad
-// re-fetch fails the build, not a create run — and the weekly
+// re-fetch fails the build, not a create run — and the daily
 // staleness check re-reads the pinned commit's bytes against it, so
 // a pin bumped without re-fetching the sources is reported, not
 // silently honored. A bump of OperatorCommit re-fetches the sources
