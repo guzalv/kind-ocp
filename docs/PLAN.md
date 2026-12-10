@@ -2795,14 +2795,19 @@ Decisions beyond the sources:
   bound, the 5 s cadence, and the first-success return are
   unchanged. Four unit tests against a fake service-proxy API server
   pin transient-failure-then-success (success after one full 5 s
-  tick), a never-answering proxy ended at its bound, and both
-  deadline diagnostics. (3) `requireCleanDaemon`
+  tick), a never-answering proxy ended at its bound, both deadline
+  diagnostics, and the stalled-read handler's backup release — a
+  regression that stops bounding the read fails the assertion
+  instead of holding the suite open. (3) `requireCleanDaemon`
   (test/integration/preflight_test.go): once per test binary
   (sync.Once; a cached failure refails later callers), called after
   requireDocker by all 22 cluster-creating call sites. The orphan
   check is decisive alone — the store query runs only on a clean
   container list — and every preflight docker CLI call runs under a
-  30 s bound (requireDocker's `docker info` included), a killed
+  30 s bound (requireDocker's `docker info` included) plus a 500 ms
+  pipe grace (exec's WaitDelay): the kill reaches the CLI process
+  alone, and a stdout pipe it left in a descendant would hold
+  Output at EOF past the bound — the grace closes it, a wedged
   answer failing closed; the gate never prunes or deletes. Orphans:
   any stopped-or-running container under `kind-ocp-` or `kindocp-it-`
   (randomPrefix shares the family constant), named with the per-run
@@ -2816,9 +2821,21 @@ Decisions beyond the sources:
   anonymous volumes, and no unconditional named-volume prune is
   recommended on a shared daemon. Unit tests with a PATH-shim
   `docker` pin the short-circuit (df never consulted once an orphan
-  is listed), the kill at the bound (a wedged query fails closed
-  inside the gated test's watchdog), and the named-volume remedy;
-  `TestParseDockerSize` pins the parser. The proof,
+  is listed), the kill at the bound through the fd-inheriting wedge
+  (a 60 s child holds the killed CLI's stdout pipe; the grace, not
+  the child, ends the read, and the probe kills its own orphan),
+  the wedged store query failing closed the same way, the failed
+  verdict issuing read subcommands only, foreign-prefixed
+  containers passed through to the store check, and the
+  named-volume remedy; `TestParseDockerSize` pins the parser. The
+  timing wedges run on seconds-scale bounds: endpoint-security exec
+  vetting (CrowdStrike Falcon on this fleet) delays a spawned
+  shim's first command by ~0.5-1 s about a tenth of the time, and
+  the 500 ms-bounded wedges raced those stalls — the shim died
+  before its wedge engaged — which repeated reruns on this machine
+  caught after the review round's probe exposed the deeper problem:
+  a descendant holding the pipe keeps Output waiting past the kill.
+  The proof,
   `TestFailedCreateCleanupLeavesNothing` (lifecycle_test.go): the
   child subtest registers its cleanup before a Create that dies at
   flakyLayer's first apply — full profile, cluster up, record bound —
@@ -2840,14 +2857,19 @@ Decisions beyond the sources:
   The 2026-12-10 `make integration` run (log preserved): 19 PASS +
   4 FAIL of 23 top-level tests, 0 skips, zero orphans afterward —
   every failed prefix's delete lines are in the log. All four FAILs
-  trace to quay GC'ing the pinned machine-config digest f4a234d9
-  mid-run (post-run probes: the digest gone, the 5.2 tag drifted
-  again since); the product-code repin falls under this round's
-  non-goals and is recorded as the blocker for a green end-to-end
-  run, while every test this item touched or added was green in that
-  suite — including the proof test and the monitoring test through
-  the rewritten poll. Residuals: custom prefixes outside the two
-  families unchecked; a concurrent second suite trips the orphan
+  — TestServiceCALayer, whose cleanup registration this item moved
+  too, among them — trace to quay GC'ing the pinned machine-config
+  digest f4a234d9 mid-run (post-run probes: the digest gone, the
+  5.2 tag drifted again since); they are red through that blocker,
+  not through hygiene. The suite result is not this item's green
+  proof: the standalone post-round runs named above are that proof,
+  and TestServiceCALayer can re-run green only after the repin
+  round — its profile pulls the gone digest. The product-code repin
+  falls under this round's non-goals and is recorded as the blocker
+  for a green end-to-end run. Residuals: custom prefixes outside
+  the two families are not orphan-checked — a foreign-prefixed
+  container passes through to the store check, pinned by test; a
+  concurrent second suite trips the orphan
   guard by design (the message warns); assertScrapeProof unchanged;
   the pre-existing check-pins workflow-contract mismatch stands; the
   red tests need the repin round, not test hygiene.

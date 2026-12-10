@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +33,17 @@ const daemonFullBytes = 16 << 30
 // in about a second — only a wedged one crosses the bound, and it
 // fails the gate closed instead of hanging the first gated test.
 const daemonQueryTimeout = 30 * time.Second
+
+// daemonPipeGrace is the query bound's grace for a stdout pipe one
+// of the docker CLI's descendants inherited: CommandContext's kill
+// reaches the CLI process alone, and a pipe it left in a backgrounded
+// child would hold Output at EOF until that child itself exits —
+// hours past the bound. The grace (exec.Cmd's WaitDelay) closes the
+// pipe shortly after the kill instead, so a wedged query's effective
+// bound is its deadline plus this grace; a well-behaved query never
+// consumes it, because the countdown only starts at the exit or the
+// deadline.
+const daemonPipeGrace = 500 * time.Millisecond
 
 // integrationPrefixTag is the container-name family randomPrefix draws
 // from: any container carrying it outlived the integration run that
@@ -214,11 +226,15 @@ func parseDockerSize(s string) (float64, error) {
 }
 
 // dockerOutput runs one docker CLI query under ctx and returns its
-// stdout; a wedged daemon is killed at the context's bound instead of
-// holding the gate open. The error carries stderr when docker printed
-// any.
+// stdout; a wedged daemon is failed closed at the effective bound —
+// the context's deadline killing the CLI process, plus
+// daemonPipeGrace closing the stdout pipe a descendant inherited and
+// holds open past the kill. The error carries stderr when docker
+// printed any.
 func dockerOutput(ctx context.Context, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "docker", args...).Output()
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.WaitDelay = daemonPipeGrace
+	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
@@ -295,7 +311,7 @@ case "$1" in
     exit 0
     ;;
 esac`)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
 	err := runDaemonPreflight(ctx)
@@ -309,7 +325,10 @@ esac`)
 	if strings.Contains(err.Error(), "effectively full") {
 		t.Errorf("the store check ran beside a decisive orphan: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+	// Seconds, not tighter: endpoint-security exec vetting can add
+	// ~1 s to any shim start; the marker absence below is the proof,
+	// this cap only guards promptness.
+	if elapsed := time.Since(start); elapsed > 7*time.Second {
 		t.Errorf("the preflight took %s with a decisive orphan listed; the store query was not short-circuited", elapsed)
 	}
 	if _, statErr := os.Stat(os.Getenv("DF_MARKER")); !os.IsNotExist(statErr) {
@@ -317,27 +336,55 @@ esac`)
 	}
 }
 
-// TestDaemonPreflightBoundedQueryFailsClosed pins what the
-// short-circuit alone cannot give: a CLI query that never answers is
-// killed at the bound handed to it and fails the gate closed with its
-// remedy, instead of hanging the first gated test. The wedge is the
-// shell process itself (a busy loop, not the `sleep` child a killed
-// shell would orphan — an orphan keeps Output's pipe open and
-// un-determines the measurement).
+// TestDaemonPreflightBoundedQueryFailsClosed pins the bound's whole
+// chain for a query that never answers: the CLI process is killed at
+// the bound, and the stdout pipe it leaves in a backgrounded child —
+// Output would otherwise wait on EOF until the child itself exited —
+// is closed within daemonPipeGrace. The wedge is a 60 s sleep that
+// inherits the pipe, exactly the fd-holding descendant the hazard
+// shaped itself as; the shim records the child's pid and the probe
+// kills it, so the child cannot outlive the test that wedged with
+// it. The bound is seconds, not milliseconds, because
+// endpoint-security exec vetting (CrowdStrike Falcon on this fleet)
+// delays a spawned shim's first command by ~0.5-1 s about a tenth of
+// the time — at a 500 ms bound that delay raced the kill, the sleep
+// was never forked, and the pidfile was not there to read. At 5 s
+// the stall class cannot decide the test.
 func TestDaemonPreflightBoundedQueryFailsClosed(t *testing.T) {
+	pidfile := filepath.Join(t.TempDir(), "wedge-child.pid")
+	t.Setenv("WEDGE_PIDFILE", pidfile)
 	fakeDocker(t, `#!/bin/sh
 case "$1" in
   ps)
-    while :; do :; done
+    /bin/sleep 60 &
+    echo $! > "$WEDGE_PIDFILE"
+    wait
     ;;
   *)
     exit 0
     ;;
 esac`)
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	// The production gate's bound is daemonQueryTimeout on the real
+	// daemon; 5 s here proves the same chain without the wait.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
 	err := runDaemonPreflight(ctx)
+	elapsed := time.Since(start)
+	raw, readErr := os.ReadFile(pidfile)
+	if readErr != nil {
+		t.Fatalf("the wedge never recorded its child: %v (the preflight itself: err=%v, elapsed=%s)", readErr, err, elapsed)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if convErr != nil {
+		t.Fatalf("the wedge's recorded child %q is not a pid: %v", raw, convErr)
+	}
+	if aliveErr := syscall.Kill(pid, 0); aliveErr != nil {
+		t.Fatalf("the wedge's child %d is gone; without it alive the pipe-hold is not pinned: %v", pid, aliveErr)
+	}
+	if killErr := syscall.Kill(pid, syscall.SIGKILL); killErr != nil && killErr != syscall.ESRCH {
+		t.Fatalf("killing the wedge's child %d: %v", pid, killErr)
+	}
 	if err == nil {
 		t.Fatal("runDaemonPreflight = nil error, want the kill at the bound to fail the gate")
 	}
@@ -345,8 +392,120 @@ esac`)
 		!strings.Contains(err.Error(), "fails closed") {
 		t.Errorf("the killed query did not fail closed: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("a wedged query held the preflight for %s; the bound must kill it inside the gated test's watchdog", elapsed)
+	// 5 s bound + daemonPipeGrace + exec-vetting slack: the wedge
+	// child's own 60 s must never become the gate's clock.
+	if elapsed > 8*time.Second {
+		t.Errorf("a wedged query held the preflight for %s; the 5 s bound plus the %s grace must close it", elapsed, daemonPipeGrace)
+	}
+}
+
+// TestDaemonPreflightWedgedStoreQueryFailsClosed pins the store
+// half's fail-closed: a clean container list that reaches a wedged
+// `docker system df` fails the gate at the bound with the store
+// query's remedy — before, only the ps wedge was pinned. The same
+// seconds-scale bound as the ps wedge: endpoint-security exec
+// vetting delays shim starts ~0.5-1 s at times, and a sub-second
+// bound killed the listing query before the store one was reached.
+func TestDaemonPreflightWedgedStoreQueryFailsClosed(t *testing.T) {
+	fakeDocker(t, `#!/bin/sh
+case "$1" in
+  ps)
+    ;;
+  system)
+    while :; do :; done
+    ;;
+  *)
+    exit 0
+    ;;
+esac`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := runDaemonPreflight(ctx)
+	if err == nil {
+		t.Fatal("runDaemonPreflight = nil error, want the wedged store query to fail the gate")
+	}
+	if !strings.Contains(err.Error(), "reading the store's reclaimable sizes") ||
+		!strings.Contains(err.Error(), "fails closed") {
+		t.Errorf("the wedged store query did not fail closed: %v", err)
+	}
+	// 5 s bound + daemonPipeGrace + exec-vetting slack.
+	if elapsed := time.Since(start); elapsed > 8*time.Second {
+		t.Errorf("a wedged store query held the preflight for %s; the bound must close it", elapsed)
+	}
+}
+
+// mutatingSubcommands are the docker verbs the preflight must never
+// issue: it names remedy text, a human decides, and every state
+// change belongs to that decision, never to the gate.
+var mutatingSubcommands = []string{
+	"rm", "rmi", "kill", "stop", "start", "restart", "pause", "unpause",
+	"prune", "delete", "create", "run", "build", "pull", "push", "load",
+	"import", "commit", "tag",
+}
+
+// TestDaemonPreflightFailedVerdictNeverMutates pins the "fails,
+// never mutates" invariant: the shim logs every subcommand it is
+// asked for, and a verdict that failed on an orphan may show reads
+// only in that log — no rm, prune, kill, or other mutation beside
+// the failure.
+func TestDaemonPreflightFailedVerdictNeverMutates(t *testing.T) {
+	t.Setenv("CALL_LOG", filepath.Join(t.TempDir(), "calls"))
+	fakeDocker(t, `#!/bin/sh
+printf '%s\n' "$*" >> "$CALL_LOG"
+case "$1" in
+  ps)
+    printf 'kindocp-it-0123abcd-1-control-plane\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`)
+	err := runDaemonPreflight(context.Background())
+	if err == nil {
+		t.Fatal("runDaemonPreflight = nil error, want the orphan failure")
+	}
+	raw, readErr := os.ReadFile(os.Getenv("CALL_LOG"))
+	if readErr != nil {
+		t.Fatalf("the shim was never called: %v", readErr)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if slices.Contains(mutatingSubcommands, fields[0]) ||
+			(len(fields) > 1 && slices.Contains(mutatingSubcommands, fields[1])) {
+			t.Errorf("the failed preflight issued %q — reads only, never mutations", line)
+		}
+	}
+}
+
+// TestDaemonPreflightIgnoresForeignPrefixes pins the gate's contract
+// with other tooling on the shared daemon: a container outside
+// kind-ocp's two name families is not an orphan, so the orphan check
+// passes it by and the verdict comes from the store check alone.
+func TestDaemonPreflightIgnoresForeignPrefixes(t *testing.T) {
+	t.Setenv("DF_MARKER", filepath.Join(t.TempDir(), "df-consulted"))
+	fakeDocker(t, `#!/bin/sh
+case "$1" in
+  ps)
+    printf 'someother-tool-1-control-plane\n'
+    ;;
+  system)
+    printf 'consulted\n' >> "$DF_MARKER"
+    printf 'Images\t1.00GB (50%%)\nLocal Volumes\t1.00GB (50%%)\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`)
+	err := runDaemonPreflight(context.Background())
+	if err != nil {
+		t.Fatalf("runDaemonPreflight = %v, want the foreign-prefixed container passed by", err)
+	}
+	if _, statErr := os.Stat(os.Getenv("DF_MARKER")); statErr != nil {
+		t.Error("the store check never ran; the foreign-prefixed container did not pass through the orphan check")
 	}
 }
 

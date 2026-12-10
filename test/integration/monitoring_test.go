@@ -911,12 +911,21 @@ func TestAssertRuleGroupLoadedRetriesTransientFailure(t *testing.T) {
 
 // TestAssertRuleGroupLoadedBoundsStalledRead proves the deadline
 // bounds the read itself: a proxy that never answers is cancelled at
-// the bound, so no wedged read can hold the poll open past it.
+// the bound, so no wedged read can hold the poll open past it. The
+// handler's backup release keeps that a failed assertion under
+// regressions: if the read ever stops carrying the poll's deadline,
+// the backup ends the request after 2× the bound and the test calls
+// it out instead of holding the suite open.
 func TestAssertRuleGroupLoadedBoundsStalledRead(t *testing.T) {
-	cs := fakeRulesServer(t, func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-	})
 	const bound = 2 * time.Second
+	var backupReleased atomic.Bool
+	cs := fakeRulesServer(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * bound):
+			backupReleased.Store(true)
+		}
+	})
 	start := time.Now()
 	err := waitRuleGroupLoaded(context.Background(), cs, "kind-ocp.monitoring-proof", bound)
 	elapsed := time.Since(start)
@@ -925,6 +934,9 @@ func TestAssertRuleGroupLoadedBoundsStalledRead(t *testing.T) {
 	}
 	if elapsed > 2*bound {
 		t.Errorf("the stalled read held the poll for %s; the deadline must end the read at the %s bound", elapsed, bound)
+	}
+	if backupReleased.Load() {
+		t.Errorf("the stalled read was never cancelled at the %s bound; the backup release ended it — the poll's deadline no longer bounds the read", bound)
 	}
 	if !strings.Contains(err.Error(), "kind-ocp.monitoring-proof") {
 		t.Errorf("the deadline failure %q does not name the rule group", err)
