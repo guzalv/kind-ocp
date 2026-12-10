@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +24,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/kube"
@@ -792,46 +797,160 @@ func assertScrapeProof(t *testing.T, ctx context.Context, cs kubernetes.Interfac
 // Prometheus instance, waiting through the operator's config
 // regeneration for a group the test just created. The proxy read and
 // the unmarshal inside it can both fail transiently while that
-// regeneration runs; each is a retry on the poll's own cadence, never
-// a failure — the deadline decides, and it names the last read's
+// regeneration runs; each is a retry on the poll's cadence, never a
+// failure — the deadline decides, and it names the last read's
 // state: the loaded groups when a read parsed, the read error when
 // one did not.
 func assertRuleGroupLoaded(t *testing.T, ctx context.Context, cs kubernetes.Interface, group string, timeout time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	var lastReadErr string
-	var lastLoaded []string
-	for {
-		body, err := cs.CoreV1().Services("openshift-monitoring").ProxyGet("http", "prometheus-operated", "web", "/api/v1/rules", nil).DoRaw(ctx)
-		if err != nil {
-			lastReadErr = fmt.Sprintf("reading the rules API: %v", err)
-		} else {
-			var rules struct {
-				Data struct {
-					Groups []struct {
-						Name string `json:"name"`
-					} `json:"groups"`
-				} `json:"data"`
+	if err := waitRuleGroupLoaded(ctx, cs, group, timeout); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitRuleGroupLoaded is assertRuleGroupLoaded's deadline machinery,
+// split out so the unit tests can drive it against a fake API server
+// with a short bound. It runs in internal/kube's poll shape
+// (wait.PollUntilContextTimeout): the bound is a deadline context the
+// read itself runs under, so a stalled proxy read is cancelled at the
+// bound — not merely inspected after the read returns — and it
+// interrupts the cadence sleep. The PastDeadline guards follow the
+// shared poll's model: cancellation text never overwrites the last
+// real read's state, and an answer that raced past the deadline is
+// rejected, never accepted as success.
+func waitRuleGroupLoaded(ctx context.Context, cs kubernetes.Interface, group string, timeout time.Duration) error {
+	var last string
+	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, timeout, true,
+		func(ctx context.Context) (bool, error) {
+			if kube.PastDeadline(ctx) {
+				return false, context.DeadlineExceeded
 			}
-			if err := json.Unmarshal(body, &rules); err != nil {
-				lastReadErr = fmt.Sprintf("parsing the rules API's answer: %v", err)
-			} else {
-				lastReadErr = ""
-				lastLoaded = lastLoaded[:0]
-				for _, g := range rules.Data.Groups {
-					lastLoaded = append(lastLoaded, g.Name)
-					if g.Name == group {
-						return
-					}
-				}
+			found, observation := readRuleGroup(ctx, cs, group)
+			if observation != "" && !kube.PastDeadline(ctx) {
+				last = observation
 			}
+			if found && kube.PastDeadline(ctx) {
+				last = "the group answered, but after the wait was over; not accepted"
+				return false, nil
+			}
+			return found, nil
+		})
+	if err == nil {
+		return nil
+	}
+	if last != "" {
+		return fmt.Errorf("the rule group %s is not loaded; %s", group, last)
+	}
+	return fmt.Errorf("the rule group %s is not loaded; no rules read completed within %s: %w", group, timeout, err)
+}
+
+// readRuleGroup reads the rules API once through the service proxy,
+// reporting whether the wanted group is loaded. The observation is
+// the read's diagnostic for the deadline message: the proxy read
+// error, the unmarshal error, or the groups a parsed read saw.
+func readRuleGroup(ctx context.Context, cs kubernetes.Interface, group string) (found bool, observation string) {
+	body, err := cs.CoreV1().Services("openshift-monitoring").ProxyGet("http", "prometheus-operated", "web", "/api/v1/rules", nil).DoRaw(ctx)
+	if err != nil {
+		return false, fmt.Sprintf("the rules read failed: %v", err)
+	}
+	var rules struct {
+		Data struct {
+			Groups []struct {
+				Name string `json:"name"`
+			} `json:"groups"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &rules); err != nil {
+		return false, fmt.Sprintf("parsing the rules API's answer: %v", err)
+	}
+	loaded := make([]string, 0, len(rules.Data.Groups))
+	for _, g := range rules.Data.Groups {
+		loaded = append(loaded, g.Name)
+	}
+	return slices.Contains(loaded, group), fmt.Sprintf("loaded groups: %v", loaded)
+}
+
+// fakeRulesServer serves handler at the service-proxy rules path a
+// real cluster answers, so a client built against it exercises
+// assertRuleGroupLoaded's exact read — with no cluster at all.
+func fakeRulesServer(t *testing.T, handler http.HandlerFunc) kubernetes.Interface {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cs
+}
+
+// TestAssertRuleGroupLoadedRetriesTransientFailure proves the fix's
+// own case: the first read fails transiently and the poll carries
+// that error into the next cadence tick instead of failing the test —
+// success arrives on the second read, after one full 5 s tick.
+func TestAssertRuleGroupLoadedRetriesTransientFailure(t *testing.T) {
+	var calls atomic.Int32
+	cs := fakeRulesServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, "transient regeneration noise", http.StatusInternalServerError)
+			return
 		}
-		if time.Now().After(deadline) {
-			if lastReadErr != "" {
-				t.Fatalf("the rule group %s is not loaded; the last rules read failed: %s", group, lastReadErr)
-			}
-			t.Fatalf("the rule group %s is not loaded; loaded groups: %v", group, lastLoaded)
-		}
-		time.Sleep(5 * time.Second)
+		// Best effort: a failed write surfaces as the poll's next read error.
+		_, _ = fmt.Fprintf(w, `{"data":{"groups":[{"name":"kind-ocp.monitoring-proof"}]}}`)
+	})
+	start := time.Now()
+	// The real caller's 30 s bound; success must arrive long before it.
+	assertRuleGroupLoaded(t, context.Background(), cs, "kind-ocp.monitoring-proof", 30*time.Second)
+	if n := calls.Load(); n != 2 {
+		t.Errorf("the poll made %d reads, want 2 (one transient failure, one success)", n)
+	}
+	if elapsed := time.Since(start); elapsed < 4*time.Second {
+		t.Errorf("the successful read came after %s; the retry must follow the 5 s cadence, not hammer", elapsed)
+	}
+}
+
+// TestAssertRuleGroupLoadedBoundsStalledRead proves the deadline
+// bounds the read itself: a proxy that never answers is cancelled at
+// the bound, so no wedged read can hold the poll open past it.
+func TestAssertRuleGroupLoadedBoundsStalledRead(t *testing.T) {
+	cs := fakeRulesServer(t, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	const bound = 2 * time.Second
+	start := time.Now()
+	err := waitRuleGroupLoaded(context.Background(), cs, "kind-ocp.monitoring-proof", bound)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("a stalled rules read passed the %s bound", bound)
+	}
+	if elapsed > 2*bound {
+		t.Errorf("the stalled read held the poll for %s; the deadline must end the read at the %s bound", elapsed, bound)
+	}
+	if !strings.Contains(err.Error(), "kind-ocp.monitoring-proof") {
+		t.Errorf("the deadline failure %q does not name the rule group", err)
+	}
+}
+
+// TestAssertRuleGroupLoadedDeadlineNamesLoadedGroups pins the
+// deadline's diagnostic when reads parse but never hold the group.
+func TestAssertRuleGroupLoadedDeadlineNamesLoadedGroups(t *testing.T) {
+	cs := fakeRulesServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"data":{"groups":[{"name":"someone-elses-group"}]}}`)
+	})
+	err := waitRuleGroupLoaded(context.Background(), cs, "kind-ocp.monitoring-proof", 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "loaded groups: [someone-elses-group]") {
+		t.Errorf("err = %v, want the deadline to name the loaded groups a parsed read saw", err)
+	}
+}
+
+// TestAssertRuleGroupLoadedDeadlineNamesReadError pins the deadline's
+// diagnostic when no read ever succeeds.
+func TestAssertRuleGroupLoadedDeadlineNamesReadError(t *testing.T) {
+	cs := fakeRulesServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "still regenerating", http.StatusInternalServerError)
+	})
+	err := waitRuleGroupLoaded(context.Background(), cs, "kind-ocp.monitoring-proof", 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "the rules read failed") {
+		t.Errorf("err = %v, want the deadline to name the last read's error", err)
 	}
 }

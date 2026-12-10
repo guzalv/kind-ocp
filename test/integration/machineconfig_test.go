@@ -180,7 +180,7 @@ func TestMachineConfigLayerWithWorkerNode(t *testing.T) {
 
 	records, err := client.Create(ctx)
 	if err != nil {
-		t.Fatalf("create (profile %s): %v", cfg.Profile, err)
+		t.Fatalf("create (profile %s, workers 1): %v", cfg.Profile, err)
 	}
 	if len(records) != 1 {
 		t.Fatalf("records = %d, want 1", len(records))
