@@ -430,7 +430,7 @@ func (l *poolLifecycle) waitForPoolGone(ctx context.Context) error {
 // controller selects the nodes it counts from the pool object its
 // sync read at its start, but stamps status.observedGeneration from a
 // fresh pool read at status-write time (pkg/controller/node/status.go
-// at the pinned 6fec2b27: getNodesForPool over the sync's pool, then
+// at the pinned ba21f8f6: getNodesForPool over the sync's pool, then
 // mcpLister.Get for the generation), so one live object can carry a
 // count the old selector produced stamped with the new generation —
 // no field pairing on the object proves which selector produced its

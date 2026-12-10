@@ -11,8 +11,8 @@
 #
 # Rendered from the committed sources by the package's render — do not
 # hand-edit. Source:
-# github.com/openshift/machine-config-operator@6fec2b2713eaf351d1099a87f10ce675dabf197e
-# image: quay.io/openshift/origin-machine-config-operator@sha256:f4a234d9671e56dc4edaa433ef85ff001d5211096052b66e2258867f4d527f66
+# github.com/openshift/machine-config-operator@ba21f8f6c851c0dddcefbc93a16f9730b70a6710
+# image: quay.io/openshift/origin-machine-config-operator@sha256:7e136f52bc7d5b65242d12273b61cc5dd41cd16cc9a18ac152614807131edc17
 # kube-rbac-proxy: quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -542,7 +542,7 @@ data:
   images.json: >
     {
       "releaseVersion": "5.2.0",
-      "machineConfigOperator": "quay.io/openshift/origin-machine-config-operator@sha256:f4a234d9671e56dc4edaa433ef85ff001d5211096052b66e2258867f4d527f66",
+      "machineConfigOperator": "quay.io/openshift/origin-machine-config-operator@sha256:7e136f52bc7d5b65242d12273b61cc5dd41cd16cc9a18ac152614807131edc17",
       "infraImage": "",
       "keepalivedImage": "",
       "corednsImage": "",
@@ -583,12 +583,12 @@ spec:
     spec:
       containers:
       - name: machine-config-operator
-        image: quay.io/openshift/origin-machine-config-operator@sha256:f4a234d9671e56dc4edaa433ef85ff001d5211096052b66e2258867f4d527f66
+        image: quay.io/openshift/origin-machine-config-operator@sha256:7e136f52bc7d5b65242d12273b61cc5dd41cd16cc9a18ac152614807131edc17
         args:
         - "start"
         - "--images-json=/etc/mco/images/images.json"
         - "--payload-version=5.2.0"
-        - "--operator-image=quay.io/openshift/origin-machine-config-operator@sha256:f4a234d9671e56dc4edaa433ef85ff001d5211096052b66e2258867f4d527f66"
+        - "--operator-image=quay.io/openshift/origin-machine-config-operator@sha256:7e136f52bc7d5b65242d12273b61cc5dd41cd16cc9a18ac152614807131edc17"
         resources:
           requests:
             cpu: 20m
