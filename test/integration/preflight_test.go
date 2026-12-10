@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,15 +97,16 @@ func runDaemonPreflight(ctx context.Context) error {
 // default prefix and this suite's random one. The orphan's cost is
 // live evidence, not theory: on 2026-12-09 four orphans from a
 // pin-death run held ~6-7 of the 7.65 GiB daemon. The remedy is
-// owner-verified guidance, never a paste-ready command: the delete
-// is prefix-wide (every generated cluster in the prefix on the
-// daemon the delete's shell targets, plus the prefix's whole state
-// directory), and the default state root is keyed by prefix, not by
-// Docker context, so a blindly run hint clears another daemon's
-// records for the same prefix. The message therefore requires the
-// creating run's Docker context and an explicit, verified state
-// root, and offers a dedicated daemon whenever ownership or scope
-// cannot be verified.
+// owner-verified guidance, never a paste-ready command and never a
+// prefix inference: a name matching a family does not prove the
+// creating run's prefix — a kind-ocp-dev run leaves containers that
+// match the default kind-ocp family — and an unpinned delete
+// resolves its prefix from KIND_OCP_PREFIX, a config file, then the
+// default, so a wrong-shell run selects another live prefix. The
+// message therefore requires the creating run's Docker context and
+// an explicit, verified prefix and state root, has the operator
+// confirm the prefix-wide scope disposable, and offers a dedicated
+// daemon whenever ownership or scope cannot be verified.
 func checkOrphanedClusters(ctx context.Context) error {
 	out, err := dockerOutput(ctx, "ps", "-a", "--format", "{{.Names}}")
 	if err != nil {
@@ -114,28 +114,10 @@ func checkOrphanedClusters(ctx context.Context) error {
 	}
 	suiteFamily := integrationPrefixTag + "-"
 	defaultFamily := config.DefaultPrefix + "-"
-	var orphans, prefixes []string
+	var orphans []string
 	for _, name := range strings.Fields(out) {
-		var prefix string
-		switch {
-		case strings.HasPrefix(name, suiteFamily):
+		if strings.HasPrefix(name, suiteFamily) || strings.HasPrefix(name, defaultFamily) {
 			orphans = append(orphans, name)
-			// randomPrefix is integrationPrefixTag-<8 hex>, so the
-			// run's full kind-ocp prefix is the first three name
-			// segments of any container it left behind.
-			if segs := strings.Split(name, "-"); len(segs) >= 4 {
-				prefix = strings.Join(segs[:3], "-")
-			} else {
-				prefix = name
-			}
-		case strings.HasPrefix(name, defaultFamily):
-			orphans = append(orphans, name)
-			prefix = config.DefaultPrefix
-		default:
-			continue
-		}
-		if !slices.Contains(prefixes, prefix) {
-			prefixes = append(prefixes, prefix)
 		}
 	}
 	if len(orphans) == 0 {
@@ -144,13 +126,14 @@ func checkOrphanedClusters(ctx context.Context) error {
 	return fmt.Errorf(
 		"the Docker daemon holds leftover kind-ocp containers: %s\n"+
 			"  they may belong to a concurrently running kind-ocp suite or example — verify you own them before removing anything\n"+
-			"  prefixes involved: %s\n"+
+			"  the names show only the family they matched, never the creating run's prefix — a kind-ocp-dev run leaves containers that match the default kind-ocp family too\n"+
 			"  cleanup is prefix-wide: kind-ocp delete removes every generated cluster in the prefix on the daemon its shell targets, and the prefix's whole state directory (kubeconfigs and records) under the state root it resolves\n"+
-			"  unpinned, that root is the default one, keyed by prefix, not by Docker context — a delete run in the wrong shell clears this prefix's state for a different daemon\n"+
-			"  to reclaim: confirm the orphans disposable, run kind-ocp delete in the creating run's own Docker context, and pass an explicit --state-root you have verified is that run's tree (its <prefix>/clusters/ names the run's clusters)\n"+
-			"  cannot verify ownership or the state root? remove nothing — run the heavy suite on a dedicated daemon instead\n"+
+			"  unpinned, the delete resolves its prefix from KIND_OCP_PREFIX, a config file, then the default — a wrong-shell run selects another live prefix and clears that prefix's clusters and state instead\n"+
+			"  the default state root is keyed by prefix, not by Docker context — a delete run in the wrong shell clears this prefix's state for a different daemon\n"+
+			"  to reclaim: identify the creating run, and run kind-ocp delete in that run's own Docker context, passing an explicit --prefix and an explicit --state-root you have verified are that run's (its <prefix>/clusters/ names the run's clusters) — confirm the whole prefix-wide scope is disposable first\n"+
+			"  cannot verify the run's prefix, the orphans' ownership, or the state root? remove nothing — run the heavy suite on a dedicated daemon instead\n"+
 			"  (the 2026-12-09 recorded cost: four orphans held ~6-7 of the 7.65 GiB daemon and starved the next suite's peak-memory tests)",
-		strings.Join(orphans, ", "), strings.Join(prefixes, ", "))
+		strings.Join(orphans, ", "))
 }
 
 // checkDaemonHeadroom fails when the daemon's reclaimable store is
@@ -340,8 +323,11 @@ esac`)
 		t.Fatal("runDaemonPreflight = nil error, want the orphan failure")
 	}
 	if !strings.Contains(err.Error(), "kindocp-it-0123abcd-1-control-plane") ||
-		!strings.Contains(err.Error(), "prefixes involved: kindocp-it-0123abcd") {
-		t.Errorf("the orphan failure does not name the leftover and its prefix: %v", err)
+		!strings.Contains(err.Error(), "never the creating run's prefix") {
+		t.Errorf("the orphan failure does not name the leftover and warn that a family match is not the creating run's prefix: %v", err)
+	}
+	if strings.Contains(err.Error(), "prefixes involved") {
+		t.Errorf("the orphan failure reports inferred prefixes as the creating run's: %v", err)
 	}
 	if strings.Contains(err.Error(), "kind-ocp delete --config '' --prefix") {
 		t.Errorf("the orphan failure issues the unscoped paste-ready delete: %v", err)
@@ -523,23 +509,27 @@ esac`)
 }
 
 // TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete pins the
-// orphan remedy's safe shape on the default family — the family whose
-// leftover the preflight once met with a paste-ready unscoped
-// delete: config lookup suppressed, only the prefix pinned. That
-// hint selected the default state root, which is keyed
-// by prefix, not by Docker context, so a blindly run delete could
-// clear another daemon's records for the same prefix while taking
-// every generated cluster in the prefix on the daemon it happened to
-// target. The remedy must stay guidance: no config-suppressing or
-// paste-ready command, the creating run's Docker context and an
-// explicit, verified state root required, the prefix-wide blast
-// radius named, and a dedicated daemon offered whenever ownership or
-// scope is not verifiable.
+// orphan remedy's safe shape on the default family, fed the name
+// that breaks family-based prefix inference:
+// kind-ocp-dev-1-control-plane matches the default kind-ocp family,
+// while a kind-ocp-dev-prefixed run leaves exactly that name behind.
+// A remedy reporting an inferred prefix of kind-ocp would direct a
+// delete scoped to kind-ocp: it clears kind-ocp's state — a live
+// run's records, if one exists — while the orphan survives, not
+// being of kind-ocp's generated shape. The remedy must stay guidance
+// with nothing inferred: no config-suppressing or paste-ready
+// command, no family match presented as the run's prefix, the
+// unpinned KIND_OCP_PREFIX/config/default resolution named as the
+// misselection hazard, the creating run's Docker context plus an
+// explicit, verified prefix and state root required, the
+// prefix-wide blast radius and the confirm-scope requirement named,
+// and a dedicated daemon offered whenever ownership or scope is not
+// verifiable.
 func TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete(t *testing.T) {
 	fakeDocker(t, `#!/bin/sh
 case "$1" in
   ps)
-    printf 'kind-ocp-1-control-plane\n'
+    printf 'kind-ocp-dev-1-control-plane\n'
     ;;
   *)
     exit 0
@@ -550,23 +540,37 @@ esac`)
 		t.Fatal("runDaemonPreflight = nil error, want the orphan failure")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "kind-ocp-1-control-plane") ||
-		!strings.Contains(msg, "prefixes involved: kind-ocp") {
-		t.Errorf("the orphan failure does not name the leftover and its prefix: %v", err)
+	if !strings.Contains(msg, "kind-ocp-dev-1-control-plane") {
+		t.Errorf("the orphan failure does not name the leftover: %v", err)
 	}
 	if strings.Contains(msg, "kind-ocp delete --config '' --prefix") ||
 		strings.Contains(msg, "--config ''") {
 		t.Errorf("the orphan remedy is paste-ready or suppresses config lookup: %v", err)
 	}
+	if strings.Contains(msg, "prefixes involved") {
+		t.Errorf("the orphan remedy reports inferred prefixes as the creating run's: %v", err)
+	}
+	if !strings.Contains(msg, "never the creating run's prefix") ||
+		!strings.Contains(msg, "a kind-ocp-dev run") {
+		t.Errorf("the orphan remedy does not warn that a family match is not the creating run's prefix: %v", err)
+	}
+	if !strings.Contains(msg, "KIND_OCP_PREFIX") {
+		t.Errorf("the orphan remedy does not name the unpinned prefix resolution that lets a wrong-shell delete select another live prefix: %v", err)
+	}
+	if !strings.Contains(msg, "an explicit --prefix") ||
+		!strings.Contains(msg, "an explicit --state-root") ||
+		!strings.Contains(msg, "you have verified") {
+		t.Errorf("the orphan remedy does not require an explicit, verified prefix and state root from the creating run: %v", err)
+	}
 	if !strings.Contains(msg, "every generated cluster in the prefix") ||
 		!strings.Contains(msg, "whole state directory") {
 		t.Errorf("the orphan remedy does not name the prefix-wide blast radius: %v", err)
 	}
+	if !strings.Contains(msg, "confirm the whole prefix-wide scope is disposable") {
+		t.Errorf("the orphan remedy does not require confirming the prefix-wide scope disposable: %v", err)
+	}
 	if !strings.Contains(msg, "Docker context") {
 		t.Errorf("the orphan remedy does not require the creating run's Docker context: %v", err)
-	}
-	if !strings.Contains(msg, "--state-root") || !strings.Contains(msg, "you have verified") {
-		t.Errorf("the orphan remedy does not require an explicit, verified state root: %v", err)
 	}
 	if !strings.Contains(msg, "dedicated daemon") {
 		t.Errorf("the orphan remedy does not offer a dedicated daemon when ownership or scope is unverified: %v", err)

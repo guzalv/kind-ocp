@@ -2814,16 +2814,22 @@ Decisions beyond the sources:
   alone. A wedged query fails closed either way; the gate never
   prunes or deletes. Orphans:
   any stopped-or-running container under `kind-ocp-` or `kindocp-it-`
-  (randomPrefix shares the family constant), reported with the
-  prefixes involved and owner-verified cleanup guidance, never a
-  paste-ready command: the delete is prefix-wide — every generated
-  cluster in the prefix on the daemon the delete's shell targets,
-  plus that prefix's whole state directory — and the default state
-  root is keyed by prefix, not Docker context, so a blindly run hint
-  clears another daemon's records for the same prefix. The guidance
-  requires the creating run's Docker context and an explicit,
-  verified state root, and offers a dedicated daemon when ownership
-  or scope is unverifiable. Headroom: the
+  (randomPrefix shares the family constant), reported by name with
+  owner-verified cleanup guidance — never a paste-ready command and
+  never a prefix inference: a family match does not prove the
+  creating run's prefix (`kind-ocp-dev-1-control-plane` matches the
+  default family while a kind-ocp-dev-prefixed run leaves exactly
+  that name), and unpinned, the delete resolves its prefix from
+  `KIND_OCP_PREFIX`, a config file, then the default — so a
+  wrong-shell run selects another live prefix and clears that
+  prefix's clusters and state instead — while the default state
+  root, keyed by prefix and not by Docker context, means a
+  wrongly aimed delete clears this prefix's records for a different
+  daemon. The guidance requires the creating run's Docker context,
+  an explicit, verified `--prefix` and `--state-root` (its
+  `<prefix>/clusters/` names the run's clusters), confirmation that
+  the whole prefix-wide scope is disposable, and offers a dedicated
+  daemon when ownership or scope is unverifiable. Headroom: the
   `docker system df` reclaimable sum against 16 GiB — kept; the
   2026-12-10 clean store measured ~13 GB against it. The remedy
   must not destroy what the suite does not own, so it never leads
@@ -2849,12 +2855,17 @@ Decisions beyond the sources:
   the wedged store query failing closed the same way, the failed
   verdict issuing exactly the orphan listing — `ps -a --format
   {{.Names}}` and nothing else — the orphan remedy's safe shape (a
-  PATH-shim regression on a default-family match: the unscoped
-  paste-ready delete and any `--config ''` rejected, the creating
-  run's Docker context and an explicit, verified state root
-  required, the prefix-wide blast radius — every generated cluster
-  in the prefix and its state — named, a dedicated daemon offered
-  when ownership cannot be verified), foreign-prefixed
+  PATH-shim regression on the ambiguous default-family name
+  `kind-ocp-dev-1-control-plane`: the unscoped paste-ready delete
+  and any `--config ''` rejected, inferred prefixes rejected — the
+  family match must be labeled as no proof of the run's prefix and
+  the unpinned `KIND_OCP_PREFIX`/config/default resolution named —
+  the creating run's Docker context plus an explicit, verified
+  `--prefix` and `--state-root` required, the prefix-wide blast
+  radius — every generated cluster in the prefix and its state —
+  and the confirmation that the whole scope is disposable named, a
+  dedicated daemon offered when ownership cannot be verified),
+  foreign-prefixed
   containers passed through to the store check, and the headroom
   remedy's shared-daemon wording — df -v leading and pinned ahead of
   both prune mentions, removal scoped
