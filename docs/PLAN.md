@@ -11472,3 +11472,86 @@ Compliance Operator fitness proof, and one example run — all five
 PASS with their numbers in §7's closing record; the first
 observed evidence that the previously failing cold-daemon
 full-profile create converges again on the new pin.
+
+**The 2026-12-11 repin — the fourth same-tag GC in one week, found by
+a review before it failed a create.** The evening 2026-12-10
+re-publish of the 5.2 tag garbage-collected the second same-day
+repin's digests (platform `7e136f52…`, list `a5b7faf9…`): the pinned
+platform manifest stopped resolving between the pins-stale check's
+12-10 probe and the 2026-12-11 production-readiness review, whose
+registry probes named the pin dead on `main` (the review's P0-1;
+P0-2 records the origin-CI-tag dependency as the root cause). This
+repin is the interim remedy: the released-payload re-pin that
+retires the origin-CI-tag dependency for good is planned work, not
+landed. New pins, probed 2026-12-11: commit `ae173b5c…` (the
+release-5.2 branch head, verified against the branch API; the same
+commit the new image's vcs-ref label names), platform manifest
+`a54a0f0c…` (linux/amd64, the list's only manifest), list
+`dd66a666…` — both the 5.2 and 5.2.0 tags serve it. The two commits
+between the pins are OWNERS_ALIASES-only (an Edge owners offboarding
+merge): no install/, bindata, or source change — all eight render
+sources byte-identical against the pin table (SourceDigests
+unchanged), payload version 5.2.0 and the 14-gate FeatureGate
+registration unchanged, the rendered asset moved at its five pin
+sites only. The sidecar `bb7c6fbf…` re-probed alive (its scan
+stands).
+
+**The 2026-12-11 operator-binary re-scan** — the same build, a moved
+database. The binary reports mod
+`github.com/openshift/machine-config-operator
+v0.0.1-0.20261210195914-ae173b5c8b51+dirty`, go1.26.10 (Red Hat
+1.26.10-1.el9_8, `X:strictfipsruntime`) — byte-for-byte the previous
+pin's toolchain and module set (x/net v0.62.0, otel v1.44.0,
+k8s.io/apiserver v0.37.1, grpc v1.82.2, docker v28.5.2 `// indirect`,
+distribution v2.8.3+incompatible). Eighteen symbol findings, not the
+previous eleven: the seven new advisories (GO-2026-7037, -7038,
+-7039, -7049, -7051, -7052, -7067) entered the OSV feed after the
+2026-12-10 scan — the module surface is unchanged, so the database
+moved, not the binary. Triage at the pinned source:
+GO-2026-7067 (docker Swarm overlay frame injection) joins the
+import-graph-negative docker class — `github.com/docker/docker`
+stays `// indirect` in the pinned go.mod, the matched symbols are
+daemon and authorization machinery, and no daemon runs in the
+operator (upstream fix: none published yet). GO-2026-7052
+(ReverseProxy trailer CPU burn), -7051 (IDNA CPU burn), -7049 (HTTPS
+proxy HTTP/2 pooling), and -7039 (multipart Content-Disposition
+memory pin) are symbol-presence matches only: no pkg/ or cmd/ file
+outside vendor references httputil, http2, Trailer, idna, or
+mime/multipart (the one api_test.go match is a test, not the
+binary), and none of the operator's HTTP shapes declares trailers,
+parses multipart forms, dials through an HTTPS proxy, or
+IDNA-processes hostnames — its endpoints are cluster-internal DNS
+names. GO-2026-7037 (media type parsing allocations) and -7038
+(encoding/json unused-error memory) are the same Red Hat go1.26.10
+stdlib DoS class as the toolchain advisory GO-2026-6090 the record
+already carries: the fixes land in go1.26.12 / go1.27.5, which
+upstream picks up at its next publish — nothing a kind-ocp pin
+change does. The eleven previous findings re-triaged identically,
+the source range being OWNERS-only (the sweeps re-run: no otel
+reference outside vendor, the docker quartet's daemon-side symbols,
+no grpc listener, no registry client session, the firstboot handler
+decoding the whole body before any header write). The module-only
+advisory GO-2022-0451 carries verbatim: the vendored ignition v0.35.0
+set at the pinned commit is config/* alone (vendor/modules.txt), no
+provisioning provider of any kind exists. The stripped-binary caveat
+stands: a binary scan matches symbol presence, not call paths.
+
+Gates (2026-12-11, the repinned tree): the hermetic suite fresh
+(`-count=1`, 43 packages, zero failures — the render's byte-identity,
+the sources' pin-table match, and the fixture's list-digest assertion
+included); `go vet` clean plain and integration-tagged;
+golangci-lint 0 issues; gofmt clean; `git diff --check` clean;
+`make check-pins` exit 0 with the machine-config entry current — the
+8 pinned manifests hash to the table, the release-5.2 branch serves
+byte-identical bytes, and both pinned tags resolve to both pinned
+digests (the fixture's bytes hash to the recorded list digest; the
+only drift in the report is the CO `:master` dev-feed, recorded, not
+chased). The live machine-config gates on this VM's shared daemon,
+after the owner approved removing the two legacy origin-run clusters
+the daemon preflight refused (kind-ocp-1/2, 2 weeks old, deleted via
+the prefix-scoped `kind-ocp delete`, state cleared): the layer PASS
+327.33s, the worker-node layer PASS 287.07s, cleanup honored, no
+orphans. (One environment note for this VM: the shipped umask is 002,
+under which internal/verify/stackrox's values tests fail the state
+root's group-writable-ancestor refusal — environmental, the review's
+P2-15 records the class; the gates above ran under umask 022.)
