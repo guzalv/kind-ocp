@@ -3148,6 +3148,193 @@ Decisions beyond the sources:
   carries the repin (docs/maintenance.md "Release binaries"; a
   user/maintenance decision).
 
+- [ ] **StackRox proof: the compliance-profile never reports — the
+  diagnosis round (STOP, unchecked on purpose).** Since the
+  2026-12-10 evening, every TestStackRoxSensorRoleDiscovery run dies
+  in the same 10-minute wait: Central's
+  `/v2/compliance/profiles/cluster?cluster_id=<sensor>` serves the
+  valid empty body `{"profiles":[], "totalCount":0}` until the bound,
+  so the scan configuration cannot be created. This round triaged the
+  owner's ordered hypothesis list — the CO deployment, the Central
+  deployment, the Sensor deployment, the Central–Sensor channel, the
+  Sensor–CO interaction — on live reproductions, with a
+  consumed-input delta table first. Verdict: every input the proof
+  deploys is byte-identical between the last green run and every
+  failing run except the service-ca operator image (the sole delta at
+  the first failing CI run) and, from 2026-12-11 on, the
+  machine-config operator image; nothing kind-ocp wires sits on the
+  failing path, which the boundary probes below exonerate from both
+  sides; the profile report dies inside the pinned upstream Sensor
+  build itself, on the watch-delivery path of the profile informer
+  that the upstream CRD-watcher rebuild registers late when the
+  Compliance Operator is installed after the Sensor — the exact
+  ordering this proof drives. No upstream fix exists to re-pin onto,
+  so this is the STOP branch of the round's decision tree: the box
+  stays unchecked, no code changed, and the evidence below is the
+  handoff to the owner. Non-goals held: no client-side retry or remap
+  (disproven and dropped), no wait-bound change, no re-pin of any
+  input the delta table clears, no proof-shape change (a
+  CO-before-Sensor reorder would reverse §7-3b's recorded decision
+  and stop exercising the fresh-install ordering the proof exists to
+  pin — an owner decision, not a round default).
+
+  Record (2026-12-12). The delta table (git + registry, first-hand,
+  no cluster needed). StackRox family: `main` and `central-db` still
+  at the pins recorded 2026-12-09 (`899a9327…`, `f732627c…`), and
+  quay serves the FamilyTag `5.1.x-834-g15d36bd596` at exactly the
+  pinned manifest-list digest `899a9327…` today (registry
+  Docker-Content-Digest, corrected over `docker manifest inspect`'s
+  per-platform child answer) — the "master-build tag moved" suspect
+  is dead: the tag serves the pinned bytes verbatim. Charts: both
+  500.0.1 tarballs re-fetched this round and hash-identical to the
+  recorded `f8f833ae…`/`b6fe4a97…`. CO: the bundle and all four
+  `:master` feeds at their 3dc0c91 digests (`4a0c057e`, `3392d800`,
+  `95705837`, `32ee7fd9`), deployed and verified inside every run
+  below; the pins-stale report's CO dev-feed drift is tag-side only
+  (the deployment is digest-pinned). Node image: config/defaults.go
+  pins the digest ref `kindest/node:v1.36.4@sha256:099e0493…` and
+  Docker Hub's registry serves that same index digest for the tag
+  today. platformobjects, openshiftapicrds, payload, OLM, the kind
+  library: no commits between the passing tree and the failing
+  trees. The git-visible input deltas, all there are:
+  service-ca `5.2` platform `af43e397…` (commit `b7704309…`,
+  go1.26.10) landed 9f5050e 2026-12-10 15:23+01 — the only
+  consumed-input difference between the 12-10 morning PASS tree
+  (5bacc63, service-ca still the 12-08-pinned image) and the first
+  FAIL tree (2048a0a, CI run 48629949824); and machine-config
+  `5.2` platform `a54a0f0c…` (commit `ae173b5c…`) landed e5f43bd
+  2026-12-11 16:32Z, present in every later FAIL. Both tags serve
+  their pins today (first-hand), so both pins are current — the
+  deltas are real image-version changes, not drift. Run table:
+  12-09 local PASS 753.52 s; 12-10 morning local PASS 460.99 s
+  (pin-drifts record: profile leg and full lifecycle included, so
+  profiles did reach Central that day); 12-10 21:27Z CI 48629949824
+  FAIL (48567173222 earlier that day is build+smoke only, not
+  evidence); 12-11 local FAIL 1520.20 s and the capture session;
+  12-11 20:47Z CI 48872517268 FAIL; 48367049737 stays canceled-
+  not-evidence; and this round's four local reproductions
+  (2026-12-11T23:14Z→2026-12-12T00:55Z): FAIL 1218.41 s, 1239.15 s,
+  1647.18 s, 1206.02 s — every one passing checkSensorPod, the CO
+  install, ProfileBundles VALID, and one ocp4-cis scan to real
+  results first. The 12-11 action-self-test failure at e5f43bd was
+  not examined (released-binary path, out of scope).
+
+  The live triage, first-hand from the instrumented reproductions
+  (timestamps from the last run; evidence under
+  /tmp/opencode/sxdiag/evidence*/). (1) The CO deployment is green:
+  CSV `compliance-operator.v1.11.0-dev` Succeeded, both bundles
+  VALID, and all 48 Profile CRs — ocp4-cis-node included, live at
+  00:42:25Z — appear in `openshift-compliance` (counts 0→19→48
+  across the profile-pods' run). (2) The Central deployment is
+  green and ingestion-capable: `ROX_COMPLIANCE_ENHANCEMENTS: true`
+  in its boot flags, its hello therefore advertises
+  ComplianceV2Integrations (also proven indirectly below), its
+  profile pipeline upserts on any non-remove action, and its logs
+  carry zero `ComplianceOperatorProfileV2` messages in every run —
+  the only mentions are the per-minute reconciliation maps deleting
+  zero. (3) The Sensor deployment is green and exactly pinned
+  (checkSensorPod's own assertions), and its listener machinery
+  reacts to the late CO install exactly as upstream designed: all
+  nine CO CRDs "status changed to available" at 00:41:49.5Z,
+  "Connection restart requested: Compliance Operator resources
+  have been updated…", informers rebuilt 00:42:00.8–02.6Z, "All 31
+  informers have synced successfully" at 00:42:03.7Z — on empty
+  lists, the Profile CRs still 19+ seconds in the future. (4) The
+  channel is alive: deduper state exchanged at both hellos, and
+  Central receives the sibling `ComplianceOperatorScanV2` +
+  `ComplianceOperatorResultV2` events at 00:43:13Z+ (rejected by
+  the report manager with "this scan is not handled by any known
+  scan configuration" — expected with no scan config yet, and the
+  proof those messages provide: the sensor's first-wave CO informers
+  and centralcaps gate work). (5) The Sensor–CO interaction is
+  where it dies, silently and selectively: of the CO informers
+  rebuilt at 00:42:00Z, the six first-wave ones (results, rules,
+  scan-setting-bindings, scans, suites, remediations) deliver
+  their later-created objects to Central — but the profile
+  informer, the only second-wave CO informer
+  (resource_event_handler.go creates it after the dynamic
+  informer factory has already started once, then starts the
+  factory again), dispatched nothing for the 48 Profile objects
+  created 19–54 s after it synced. Three independent watches
+  started before the creations — kubectl as admin, kubectl as
+  `system:serviceaccount:stackrox:sensor` on `profiles`, and the
+  same SA watch on `compliancescans` as control — received
+  every one of the 48 additions, ocp4-cis-node at 00:42:25Z
+  included, while the sensor's own profile informer produced zero
+  events and not one error line on either side. An external
+  watch from the sensor's own identity gets everything the
+  informer's RBAC and apiserver allow; the informer itself emits
+  nothing.
+
+  Root cause, one sentence: the pinned upstream Sensor build
+  (`899a9327…`, commit 15d36bd596) silently drops the profile
+  informer's watch events in the late-CO-install ordering this
+  proof drives — the CRD-watcher connection restart registers the
+  profile informer on an already-started dynamic informer factory,
+  it syncs on the empty list, and the ADDs the apiserver provably
+  delivers on the wire are never dispatched as
+  `ComplianceOperatorProfileV2`, so Central never learns
+  ocp4-cis-node and the proof's wait expires on a valid empty
+  body. Distinguishing observation: the four-way contrast above —
+  external SA watch receives 48/48 at 00:42:25Z; the sibling scan
+  informer dispatches at 00:43:13Z; the profile informer, synced
+  19 s before the creations, produces zero ProfileV2 at Central
+  through the full 10-minute bound — on a cluster where the CO,
+  Central, the channel, and the Sensor's own readiness gates are
+  all provably green. The mechanism boundary is what the evidence
+  pins: the loss sits inside the pinned sensor bytes, downstream
+  of a working apiserver watch and upstream of a working gRPC
+  channel; the exact internal step (late-registered dynamic
+  informer vs. event-pipeline drop) is not isolable from outside
+  the binary and is upstream's to debug. The path's own history
+  sharpens the suspicion: resource_event_handler.go took its
+  current two-wave CO-informer shape in the role-discovery merge
+  itself (b583ffe34f, #24020 — the ancestry the family pin exists
+  to descend from), and upstream has touched nothing on the
+  profile chain since (the commits after the family commit
+  through 2026-12-12 are dependency bumps only).
+
+  The branch, per the round's decision tree: (c), upstream —
+  STOP. A re-pin (branch a) is excluded on evidence, not
+  preference: no upstream fix exists to re-pin onto (the profile
+  chain is untouched since #24020; a newer master build carries
+  the same defective path plus unrelated dependency churn), and
+  the "re-pin back to the 12-10-verified digests" premise is void
+  anyway — the deployment has carried exactly those digests since
+  before the 12-10 PASS, and the tag still serves them. Substrate
+  wiring (branch b) is excluded at the boundary: the proof's
+  checks assert the sensor's pinned bytes and gate, the external
+  probes exonerate RBAC and the apiserver watch under the sensor's
+  own identity, and Central ingests whatever the channel carries —
+  nothing kind-ocp wires sits between the watch and the dispatch.
+  The only environmental correlate, the service-ca and
+  machine-config image changes, is recorded as correlation
+  without mechanism: those images run as pods that cannot stand
+  on the exonerated path, and no causal step connects them to a
+  watch that provably delivers. One honest open question, recorded
+  for the owner: the 12-09 and 12-10 runs passed with the same
+  pinned bytes and the same install order — the 460.99 s record
+  shows the full lifecycle including the scan-configuration
+  creation, so profiles reached Central those days — and the
+  run-specific factor that delivered then and stopped delivering
+  from 12-10 21:27Z is not recoverable from retained evidence
+  (those clusters and gate logs are gone). Four deterministic
+  failures against boundary evidence beat two unexplained greens;
+  the defect is upstream's, the trigger for its flip is not
+  identified, and both sides of that sentence are this record's
+  handoff. The instrumented runs used uncommitted, reverted-after
+  diag knobs only (ROX_LOGLEVEL=DEBUG envVars in the proof's
+  values overrides — which this build's log pipeline did not
+  lower, so the logs captured are Info-level); no pin, proof
+  code, or shape changed. Next steps are the owner's: an upstream
+  issue with this record's evidence, or a deliberate reversal of
+  §7-3b's install-order decision — either one exceeds this
+  round's mandate. Box stays unchecked; Evidence:
+  /tmp/opencode/sxdiag/ (evidence…/sensor.log, central.log,
+  co-state.log, watch-{admin,sa,sa-scan}-*.log with all 48
+  deliveries, counts.log, crd-profile.log; probes.sh scripts
+  alongside).
+
 ## 10. Strimzi operator starter — design record
 
 Grounded decisions for the increments above. Live-probe dates inline;
