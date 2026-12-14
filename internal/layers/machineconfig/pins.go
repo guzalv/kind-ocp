@@ -25,26 +25,26 @@ const (
 	OperatorBranch = "release-5.2"
 
 	// OperatorCommit pins OperatorRepo: the release-5.2 branch head,
-	// probed 2026-12-11, and the same commit the pinned image's
+	// probed 2026-12-14, and the same commit the pinned image's
 	// vcs-ref label names. Every source under manifests/sources is
 	// this commit's bytes, and every digest in SourceDigests was
 	// computed from them.
-	OperatorCommit = "ae173b5c8b5180fba9944182f86d4db3d03e619e"
+	OperatorCommit = "e9c9c326bb331f9a50fdc078bedcb99f443be92f"
 
 	// OperatorImage is the digest-pinned image every MCO operand
 	// runs: the operator Deployment this layer applies, and the
 	// machine-config-controller, -daemon, and -server the operator
 	// self-applies (all four share one image; the 5.2 MCO stopped
-	// shipping separate operand images). Re-probed 2026-12-11, the
-	// third MCO emergency repin: the 5.2 tag was re-published again
-	// the evening of 2026-12-10 and the second same-day repin's
-	// platform manifest garbage-collected with it — the fourth
-	// same-tag GC in one week across this layer and service-ca (the
-	// 2026-12-06 digests, the first and second 2026-12-10 MCO
-	// repins', the 12-08 and 12-10 service-ca repins' predecessors)
-	// — the origin-CI-tag hazard the service-ca layer's pin records,
-	// watched by the daily pins-stale check since the weekly cadence
-	// learned of each death only when creates failed.
+	// shipping separate operand images). Re-probed 2026-12-14, the
+	// fourth MCO emergency repin: the 5.2 tag was re-published for
+	// the e9c9c326 merge and the 12-11 repin's platform manifest
+	// garbage-collected with it — the fifth same-tag GC in one week
+	// across this layer and service-ca (the 2026-12-06 digests, the
+	// two 2026-12-10 MCO repins', the 12-11 repin's, the 12-08 and
+	// 12-10 service-ca repins' predecessors) — the origin-CI-tag
+	// hazard the service-ca layer's pin records, watched by the
+	// daily pins-stale check since the weekly cadence learned of
+	// each death only when creates failed.
 	//
 	// The digest is the linux/amd64 PLATFORM MANIFEST digest inside
 	// the 5.2 tag's manifest list — not the list digest recorded in
@@ -54,7 +54,7 @@ const (
 	// pulls on any node: natively on amd64, under binfmt emulation on
 	// arm64 (the dev machine), where the rollout waits must show the
 	// pods Ready or fail naming.
-	OperatorImage = "quay.io/openshift/origin-machine-config-operator@sha256:a54a0f0c36177d6994b8ac02f7ba9104c8cbba42e2195aacad97bf0847c382c1"
+	OperatorImage = "quay.io/openshift/origin-machine-config-operator@sha256:fadba34d5f993280e1a3b357dd91fadcc758ae74db5aecd8ed37b730e149a3b2"
 
 	// OperatorImageTag is the quay.io tag the pinned operator digests
 	// were read from — the tag the daily same-tag digest check
@@ -64,11 +64,10 @@ const (
 	// OperatorImageListDigest is the 5.2 tag's manifest-list digest,
 	// recorded for provenance: the list whose only platform manifest
 	// is the one OperatorImage pins. Both the 5.2 and 5.2.0 tags
-	// serve this list (re-probed 2026-12-11, after the evening
-	// 12-10 re-publish garbage-collected the list the second
-	// same-day repin recorded). Not the digest to deploy — see
-	// OperatorImage.
-	OperatorImageListDigest = "sha256:dd66a6669148b17fa8454f29ff8f8dee8607176508597840a3faae80c23b51fb"
+	// serve this list (re-probed 2026-12-14, after the e9c9c326
+	// re-publish garbage-collected the list the 12-11 repin
+	// recorded). Not the digest to deploy — see OperatorImage.
+	OperatorImageListDigest = "sha256:629e3d0b519215a92db0cee5f61843a38ebc5688f3ce4515a57937c9ace35c3b"
 
 	// KubeRbacProxyImage is the digest-pinned metrics sidecar the
 	// operator renders into its controller and daemon operand pods

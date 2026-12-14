@@ -11742,3 +11742,115 @@ orphans. (One environment note for this VM: the shipped umask is 002,
 under which internal/verify/stackrox's values tests fail the state
 root's group-writable-ancestor refusal — environmental, the review's
 P2-15 records the class; the gates above ran under umask 022.)
+
+**The 2026-12-14 repin — the fifth same-tag GC in one week, found by
+a create this time.** The 12-11 repin's platform manifest
+(`a54a0f0c…`) stopped resolving on quay.io: the 5.2 tag was
+re-published for the `e9c9c326…` merge (release-5.2 head, merged
+2026-12-11T23:22Z, image built 23:35Z) and the 12-11 digests
+garbage-collected with it. First observed here as a hard create
+failure on the live consumer-proof gate (both clusters: the
+operator's rollout bound expired on cluster 1 with 0/1 replicas,
+cluster 2's pre-pull answered `not found`), then confirmed at the
+registry (`docker manifest inspect` names the pin dead; the tag
+serves the new list). New pins, probed 2026-12-14: commit
+`e9c9c326…` (the release-5.2 branch head, verified against the
+branch API; the same commit the new image's vcs-ref label names),
+platform manifest `fadba34d…` (linux/amd64, the list's only
+manifest), list `629e3d0b…` — both the 5.2 and 5.2.0 tags serve it.
+The three commits between the pins are one PR
+(OCPBUGS-126565: kube-rbac-proxy `readOnlyRootFilesystem` plus
+volume mounts, in the MCD operand DaemonSet and the three role
+templates' crio-metrics-proxy files — runtime-rendered operand
+content, no install/ change): all eight render sources
+byte-identical against the pin table (SourceDigests unchanged),
+payload version 5.2.0 and the 14-gate FeatureGate registration
+unchanged, the rendered asset moved at its five pin sites only, and
+the sidecar `bb7c6fbf…` untouched (its scan stands). The fixture
+`openshift-origin-machine-config-operator-5.2-manifest-list.json`
+re-recorded from the registry (its bytes hash to the new list
+digest).
+
+**The 2026-12-14 operator-binary re-scan** — the same module set, a
+moved database. The binary reports mod
+`github.com/openshift/machine-config-operator
+v0.0.1-0.20261211232248-e9c9c326bb33+dirty`, go1.26.10 (Red Hat
+1.26.10-1.el9_8, `X:strictfipsruntime`) — the recorded toolchain and
+module set verbatim (x/net v0.62.0, otel v1.44.0, grpc v1.82.2,
+docker v28.5.2 `// indirect`, distribution v2.8.3+incompatible).
+Seventeen symbol findings, not the 12-11 scan's eighteen: the module
+surface is unchanged, and the one delta is GO-2026-7038 no longer
+reported — the database moved, not the binary. Every remaining
+finding carries its recorded triage verbatim: the docker
+import-graph-negative class (GO-2026-7067, -5746, -5668, -5617,
+-4887, -4883, all daemon-side symbols, no daemon in the operator),
+the x/net symbol-presence pair (GO-2026-7052, -7051), the Red Hat
+go1.26.10 stdlib DoS class (GO-2026-7049, -7039, -7037, -6859 — the
+fixes land in go1.26.11/12, which upstream picks up at its next
+publish), the otel pair (GO-2026-6975, -6974), the distribution
+digest advisory (GO-2026-6778), and the grpc pair (GO-2026-6441,
+-6348). The stripped-binary caveat stands: a binary scan matches
+symbol presence, not call paths.
+
+Gates (2026-12-14, the repinned tree): the hermetic suite fresh
+(`-count=1`, umask 022, zero failures — the render's byte-identity,
+the sources' pin-table match, and the fixture's list-digest assertion
+included); `go vet` clean plain and integration-tagged;
+golangci-lint 0 issues; gofmt clean; `git diff --check` clean;
+`make check-pins` exit 0 with the machine-config entry current (the
+live report: the 8 pinned manifests hash to the table, the
+release-5.2 branch serves byte-identical bytes, both pinned tags
+resolve to both pinned digests). The live machine-config gates on
+this VM's shared daemon: the layer PASS 282.72s, the worker-node
+layer PASS 310.01s, cleanup honored, no orphans (the two clusters
+the same gates always build — the repinned operator rolled out and
+the pools counted on both). The StackRox consumer proof — the gate
+that surfaced the dead pin — re-runs on the repinned tree with the
+install-order round below; its number lands in that round's §7
+record. One round-hygiene note beside the gates: the 12-11 diagnosis
+round's uncommitted investigation tool
+(`test/integration/profile_informer_repro_test.go`, a fixed-prefix,
+no-cleanup repro the ledger's "reverted" missed because it was never
+tracked) was deleted — it broke gofmt and would have joined the
+integration suite as a live test.
+
+
+**The 2026-12-14 operator-binary re-scan** — the same module set, a
+moved database. The binary reports mod
+`github.com/openshift/machine-config-operator
+v0.0.1-0.20261211232248-e9c9c326bb33+dirty`, go1.26.10 (Red Hat
+1.26.10-1.el9_8, `X:strictfipsruntime`) — the recorded toolchain and
+module set verbatim (x/net v0.62.0, otel v1.44.0, grpc v1.82.2,
+docker v28.5.2 `// indirect`, distribution v2.8.3+incompatible).
+Seventeen symbol findings, not the 12-11 scan's eighteen: the module
+surface is unchanged, and the one delta is GO-2026-7038 no longer
+reported — the database moved, not the binary. Every remaining
+finding carries its recorded triage verbatim: the docker import-graph
+-negative class (GO-2026-7067, -5746, -5668, -5617, -4887, -4883,
+all daemon-side symbols, no daemon in the operator), the x/net
+symbol-presence pair (GO-2026-7052, -7051), the Red Hat go1.26.10
+stdlib DoS class (GO-2026-7049, -7039, -7037, -6859 — the fixes land
+in go1.26.11/12, which upstream picks up at its next publish), the
+otel pair (GO-2026-6975, -6974), the distribution digest advisory
+(GO-2026-6778), and the grpc pair (GO-2026-6441, -6348). The
+stripped-binary caveat stands: a binary scan matches symbol presence,
+not call paths.
+
+Gates (2026-12-14, the repinned tree): the hermetic suite fresh
+(`-count=1`, umask 022, zero failures — the render's byte-identity,
+the sources' pin-table match, and the fixture's list-digest assertion
+included); `go vet` clean plain and integration-tagged;
+golangci-lint 0 issues; gofmt clean; `git diff --check` clean;
+`make check-pins` exit 0 with the machine-config entry current (the
+live report: the 8 pinned manifests hash to the table, the
+release-5.2 branch serves byte-identical bytes, both pinned tags
+resolve to both pinned digests). The live gates run with the
+consumer-proof round below: the two machine-config layer gates and
+the StackRox consumer proof together prove the repinned image on two
+fresh full-profile clusters (their numbers in the round's closing
+record). One round-hygiene note beside the gates: the 12-11
+diagnosis round's uncommitted investigation tool
+(`test/integration/profile_informer_repro_test.go`, a fixed-prefix,
+no-cleanup repro the ledger's "reverted" missed because it was never
+tracked) was deleted — it broke gofmt and would have joined the
+integration suite as a live test.
