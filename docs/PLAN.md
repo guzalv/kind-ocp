@@ -3148,8 +3148,9 @@ Decisions beyond the sources:
   carries the repin (docs/maintenance.md "Release binaries"; a
   user/maintenance decision).
 
-- [ ] **StackRox proof: the compliance-profile never reports — the
-  diagnosis round (STOP, unchecked on purpose).** Since the
+- [x] **StackRox proof: the compliance-profile never reports — the
+  diagnosis round (STOP) — REFUTED 2026-12-14, see the correction
+  below.** Since the
   2026-12-10 evening, every TestStackRoxSensorRoleDiscovery run dies
   in the same 10-minute wait: Central's
   `/v2/compliance/profiles/cluster?cluster_id=<sensor>` serves the
@@ -3177,6 +3178,35 @@ Decisions beyond the sources:
   CO-before-Sensor reorder would reverse §7-3b's recorded decision
   and stop exercising the fresh-install ordering the proof exists to
   pin — an owner decision, not a round default).
+
+  Correction (2026-12-14, owner-mandated investigations —
+  `~/ai/current-work/profile-informer-event-loss-report.md`). The
+  record above is REFUTED: there is no upstream Sensor bug. The
+  claimed mechanism (an informer added to an already-started dynamic
+  factory dispatches nothing) is impossible in the vendored
+  client-go v0.37.3 (`dynamicinformer/informer.go`: `Start()` tracks
+  `startedInformers`, so a second `Start()` runs the new informer;
+  verified in the real module source). Two independent clean
+  reproductions — one on kind-ocp in the ORIGINAL install order, one
+  on a real cluster with the Sensor pod restarted before CO
+  reinstall — deliver the Profile CRs to Central the same second they
+  appear. The one reproduced symptom (Central serving zero profiles
+  for 15+ minutes) traced to the host disk at 100% wedging Central's
+  postgres; a rerun with 16G free was fully green. The 2026-12-12
+  record's evidence covered only the apiserver leg; the
+  sensor→Central→DB legs were unverified, and the original 12-11
+  failure's exact cause is unprovable without its artifacts — leading
+  explanation, disk pressure. Consequences: the install-order
+  reversal round started on this diagnosis was cancelled and its
+  changes discarded (the §7-3b ordering stands as recorded); no
+  StackRox change or re-pin is warranted; the evidence below is kept
+  as the record of a wrong but honestly-reached verdict. Hardening
+  follow-up: the integration preflight warns on HOST disk headroom
+  (the daemon-reclaimable check did not cover it), and Central-side
+  silent profile loss under DB distress remains a candidate
+  upstream observability ticket — owner's call, not kind-ocp scope.
+  (The host-disk warning is queued, not landed: it rides the
+  preflight-narrowing round that follows this correction.)
 
   Record (2026-12-12). The delta table (git + registry, first-hand,
   no cluster needed). StackRox family: `main` and `central-db` still
