@@ -4,6 +4,8 @@ package integration
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -20,11 +22,24 @@ import (
 )
 
 // daemonFullBytes is the reclaimable-bytes ceiling the heavyweight
-// integration suite runs under. Calibration: the 2026-12-10 suite ran
-// with 64.34 GB of reclaimable Docker artifacts and a 1-second image
-// build stretched to 10m04s — every late failure that day traced to
-// that thrashing. Raise it only with a recorded run above it.
+// integration suite warns under (advisory since the 2026-12-14
+// shared-machine narrowing — a shared daemon's store is mostly other
+// users' artifacts, which this suite can neither attribute nor
+// safely remedy). Calibration: the 2026-12-10 suite ran with 64.34
+// GB of reclaimable Docker artifacts and a 1-second image build
+// stretched to 10m04s — every late failure that day traced to that
+// thrashing. Raise it only with a recorded run above it.
 const daemonFullBytes = 16 << 30
+
+// hostFreeFloor is the advisory host-disk free-space floor: the
+// preflight warns when a filesystem holding the suite's work — the
+// daemon's host disk, the state-root tmpdir — drops below it.
+// Calibration: the 2026-12-14 refuted profile-loss diagnosis traced
+// the recorded symptom (Central serving zero compliance profiles for
+// 15+ minutes) to a 100%-full host disk wedging Central's postgres
+// while every daemon-side check stayed green; a rerun with 16G free
+// was green. Retune it only with a recorded run.
+const hostFreeFloor = 16 << 30
 
 // daemonQueryTimeout bounds every preflight exchange with the Docker
 // CLI, requireDocker's `docker info` included: this gate runs once,
@@ -44,11 +59,41 @@ const daemonQueryTimeout = 30 * time.Second
 // deadline.
 const daemonPipeGrace = 500 * time.Millisecond
 
-// integrationPrefixTag is the container-name family randomPrefix draws
-// from: any container carrying it outlived the integration run that
-// created it. config.DefaultPrefix is the other family checked; any
-// other prefix a consumer chose is out of scope by design.
+// integrationPrefixTag is the container-name family this suite's
+// prefixes draw from. Since the 2026-12-14 shared-machine narrowing
+// the family is split per run: every prefix this binary draws is
+// kindocp-it-<runToken>-<test>, and the preflight fails closed only
+// on this run's own family — any other container under this tag, or
+// under the CLI's config.DefaultPrefix, may be another engineer's
+// live run on the shared daemon and gets a warning, never a failure.
 const integrationPrefixTag = "kindocp-it"
+
+// runTokenEnv overrides the run token: the preflight proofs use it
+// to pose as an earlier crashed invocation of a known token, and a
+// deliberate rerun of such an invocation uses it to have the
+// preflight refuse that run's leftovers as its own.
+const runTokenEnv = "KIND_OCP_IT_RUN_TOKEN"
+
+// runToken identifies this test binary among all the kind-ocp runs
+// that may share a daemon. It is drawn fresh per binary, so a
+// container under this run's family provably belongs to an
+// invocation that shared this token — this run's own earlier
+// attempt, or a concurrent run sharing the override — and the
+// preflight can fail closed on it while every foreign kind-ocp
+// container only warns. Deterministic tokens (host, uid, checkout
+// derived) are rejected: they would re-block parallel runs on this
+// shared daemon, the exact failure the 2026-12-14 owner decision
+// retires.
+var runToken = func() string {
+	if v := strings.TrimSpace(os.Getenv(runTokenEnv)); v != "" {
+		return v
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("drawing the integration run token: %v", err))
+	}
+	return hex.EncodeToString(b[:])
+}()
 
 var (
 	daemonPreflightOnce sync.Once
@@ -60,19 +105,29 @@ var (
 // pays at most two cheap docker CLI queries, and every later caller
 // shares the verdict: a cached failure refails each one with the same
 // message instead of re-querying a daemon that first failure already
-// rejected. It fails, never mutates: both daemon problems it detects
-// carry a named remedy, and a query that cannot answer — error, or
-// wedged past daemonQueryTimeout — fails closed rather than guess.
-// requireDocker keeps the local no-Docker skip; this gate then
-// refuses to start hours of cluster work beside a leftover it
-// already knows will starve it — the 2026-12-09 run's next suite
-// lost its peak-memory tests to exactly that.
+// rejected. One condition fails closed — a leftover under this run's
+// own family, or a container listing that cannot answer — and it
+// fails, never mutates, carrying a named remedy. Everything else the
+// shared daemon might hold is advisory (2026-12-14 shared-machine
+// narrowing): foreign kind-ocp containers, a full or unreadable
+// store, low host disk — each is logged as a warning beside the
+// verdict, because on a shared machine none of it is this suite's to
+// attribute or safely remedy. requireDocker keeps the local
+// no-Docker skip; this gate then still refuses to start hours of
+// cluster work beside a leftover it can prove is this run's own —
+// the 2026-12-09 run's next suite lost its peak-memory tests to
+// exactly that.
 func requireCleanDaemon(t *testing.T) {
 	t.Helper()
 	daemonPreflightOnce.Do(func() {
+		t.Logf("this integration run's own container family: %s-%s-*", integrationPrefixTag, runToken)
 		ctx, cancel := context.WithTimeout(context.Background(), daemonQueryTimeout)
 		defer cancel()
-		daemonPreflightErr = runDaemonPreflight(ctx)
+		warnings, err := runDaemonPreflight(ctx)
+		for _, w := range warnings {
+			t.Log(w)
+		}
+		daemonPreflightErr = err
 	})
 	if daemonPreflightErr != nil {
 		t.Fatal(daemonPreflightErr)
@@ -80,68 +135,83 @@ func requireCleanDaemon(t *testing.T) {
 }
 
 // runDaemonPreflight is the once-per-binary verdict's body: the
-// orphan check first, the store check only on a clean container list.
-// An orphan is decisive on its own — it names its remedy, and the
-// suite would refuse even on an empty store — so the preflight never
-// waits on `docker system df` (seconds on a stalled daemon, unbounded
-// on a wedged one) to report it.
-func runDaemonPreflight(ctx context.Context) error {
-	if err := checkOrphanedClusters(ctx); err != nil {
-		return err
+// orphan check first, and alone it can refuse — its match is this
+// run's own family, so a hit is decisive and nothing else is
+// consulted (the failed verdict's docker call log is exactly
+// `ps -a --format {{.Names}}`; the store query never even runs on a
+// wedged daemon). The store and host-disk checks are advisory: each
+// returns warnings the verdict carries past, never a failure — on
+// the shared daemon this machine runs, neither the store nor the
+// host disk is this suite's alone to judge.
+func runDaemonPreflight(ctx context.Context) ([]string, error) {
+	warnings, err := checkOrphanedClusters(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return checkDaemonHeadroom(ctx)
+	warnings = append(warnings, checkDaemonHeadroom(ctx)...)
+	warnings = append(warnings, checkHostDiskHeadroom("/", os.TempDir())...)
+	return warnings, nil
 }
 
-// checkOrphanedClusters fails when the daemon holds any container —
-// stopped or running — under kind-ocp's own name families: the CLI's
-// default prefix and this suite's random one. The orphan's cost is
-// live evidence, not theory: on 2026-12-09 four orphans from a
-// pin-death run held ~6-7 of the 7.65 GiB daemon. The remedy is
-// owner-verified guidance, never a paste-ready command and never a
-// prefix inference: a name matching a family does not prove the
-// creating run's prefix — a kind-ocp-dev run leaves containers that
-// match the default kind-ocp family — and an unpinned delete
-// resolves its prefix from KIND_OCP_PREFIX, a config file, then the
-// default, so a wrong-shell run selects another live prefix. The
-// message therefore requires the creating run's Docker context and
-// an explicit, verified prefix and state root, has the operator
-// confirm the prefix-wide scope disposable, and offers a dedicated
-// daemon whenever ownership or scope cannot be verified.
-func checkOrphanedClusters(ctx context.Context) error {
+// checkOrphanedClusters fails closed on containers under this run's
+// own family — kindocp-it-<runToken>- — and warns on every other
+// kind-ocp family member: the CLI's default prefix, or another
+// suite run's token. On the shared daemon this gate runs beside,
+// those may be another engineer's live clusters, and a name match
+// proves nothing about ownership — so they are named and passed by.
+// The same-family refusal's cost is live evidence, not theory: on
+// 2026-12-09 four orphans from a pin-death run held ~6-7 of the
+// 7.65 GiB daemon. The remedy is owner-verified guidance, never a
+// paste-ready command and never a prefix inference: an unpinned
+// delete resolves its prefix from KIND_OCP_PREFIX, a config file,
+// then the default, so a wrong-shell run selects another live
+// prefix. The message therefore requires the creating run's Docker
+// context and an explicit, verified prefix and state root, has the
+// operator confirm the prefix-wide scope disposable, and offers a
+// dedicated daemon whenever ownership or scope cannot be verified.
+func checkOrphanedClusters(ctx context.Context) ([]string, error) {
 	out, err := dockerOutput(ctx, "ps", "-a", "--format", "{{.Names}}")
 	if err != nil {
-		return fmt.Errorf("listing the daemon's containers (docker ps -a): %w — the preflight fails closed rather than guess; fix the daemon and re-run", err)
+		return nil, fmt.Errorf("listing the daemon's containers (docker ps -a): %w — the preflight fails closed rather than guess; fix the daemon and re-run", err)
 	}
-	suiteFamily := integrationPrefixTag + "-"
-	defaultFamily := config.DefaultPrefix + "-"
-	var orphans []string
+	ownFamily := integrationPrefixTag + "-" + runToken + "-"
+	var orphans, foreign []string
 	for _, name := range strings.Fields(out) {
-		if strings.HasPrefix(name, suiteFamily) || strings.HasPrefix(name, defaultFamily) {
+		switch {
+		case strings.HasPrefix(name, ownFamily):
 			orphans = append(orphans, name)
+		case strings.HasPrefix(name, integrationPrefixTag+"-") || strings.HasPrefix(name, config.DefaultPrefix+"-"):
+			foreign = append(foreign, name)
 		}
 	}
-	if len(orphans) == 0 {
-		return nil
+	if len(orphans) > 0 {
+		return nil, fmt.Errorf(
+			"the Docker daemon holds leftover containers under this run's own family %s*: %s\n"+
+				"  this binary created nothing yet — the preflight runs before it creates anything — so they are an earlier invocation's leftovers (one sharing this token through "+runTokenEnv+") or a concurrent run sharing it; verify nothing is live before removing anything\n"+
+				"  cleanup is prefix-wide: kind-ocp delete removes every generated cluster in the prefix on the daemon its shell targets, and the prefix's whole state directory (kubeconfigs and records) under the state root it resolves\n"+
+				"  unpinned, the delete resolves its prefix from KIND_OCP_PREFIX, a config file, then the default — a wrong-shell run selects another live prefix and clears that prefix's clusters and state instead\n"+
+				"  the default state root is keyed by prefix, not by Docker context — a delete run in the wrong shell clears this prefix's state for a different daemon\n"+
+				"  to reclaim: identify the creating run, and run kind-ocp delete in that run's own Docker context, passing an explicit --prefix and an explicit --state-root you have verified are that run's (its <prefix>/clusters/ names the run's clusters) — confirm the whole prefix-wide scope is disposable first\n"+
+				"  cannot verify the run's prefix, the orphans' ownership, or the state root? remove nothing — run the heavy suite on a dedicated daemon instead\n"+
+				"  (the 2026-12-09 recorded cost: four orphans held ~6-7 of the 7.65 GiB daemon and starved the next suite's peak-memory tests)",
+			ownFamily, strings.Join(orphans, ", "))
 	}
-	return fmt.Errorf(
-		"the Docker daemon holds leftover kind-ocp containers: %s\n"+
-			"  they may belong to a concurrently running kind-ocp suite or example — verify you own them before removing anything\n"+
-			"  the names show only the family they matched, never the creating run's prefix — a kind-ocp-dev run leaves containers that match the default kind-ocp family too\n"+
-			"  cleanup is prefix-wide: kind-ocp delete removes every generated cluster in the prefix on the daemon its shell targets, and the prefix's whole state directory (kubeconfigs and records) under the state root it resolves\n"+
-			"  unpinned, the delete resolves its prefix from KIND_OCP_PREFIX, a config file, then the default — a wrong-shell run selects another live prefix and clears that prefix's clusters and state instead\n"+
-			"  the default state root is keyed by prefix, not by Docker context — a delete run in the wrong shell clears this prefix's state for a different daemon\n"+
-			"  to reclaim: identify the creating run, and run kind-ocp delete in that run's own Docker context, passing an explicit --prefix and an explicit --state-root you have verified are that run's (its <prefix>/clusters/ names the run's clusters) — confirm the whole prefix-wide scope is disposable first\n"+
-			"  cannot verify the run's prefix, the orphans' ownership, or the state root? remove nothing — run the heavy suite on a dedicated daemon instead\n"+
-			"  (the 2026-12-09 recorded cost: four orphans held ~6-7 of the 7.65 GiB daemon and starved the next suite's peak-memory tests)",
-		strings.Join(orphans, ", "))
+	if len(foreign) > 0 {
+		return []string{fmt.Sprintf(
+			"preflight warning: the daemon holds kind-ocp containers outside this run's own family (%s*): %s — they may be another engineer's live clusters or an earlier run's leftovers; this suite cannot attribute them on a shared daemon, leaves them untouched, and proceeds",
+			ownFamily, strings.Join(foreign, ", "))}, nil
+	}
+	return nil, nil
 }
 
-// checkDaemonHeadroom fails when the daemon's reclaimable store is
-// over daemonFullBytes: the suite's image builds then thrash the
-// disk (the 2026-12-10 evidence: 64.34 GB reclaimable, a 1-second
-// build stretched to 10m04s). The sum is over every `docker system
-// df` type — volumes included. The remedy must not destroy what
-// this suite does not own: a shared daemon also holds unrelated
+// checkDaemonHeadroom is advisory: over daemonFullBytes, or on a
+// store it cannot read or parse, it returns a warning and lets the
+// verdict pass — the 2026-12-14 shared-machine narrowing demoted the
+// 2026-12-10 full-store refusal because a shared daemon's
+// reclaimable store is mostly other users' artifacts this suite can
+// neither attribute nor safely remedy. The sum is over every
+// `docker system df` type — volumes included. The warning keeps the
+// ownership-safe remedy: a shared daemon also holds unrelated
 // artifacts, `docker system prune -a` removes every stopped
 // container on the daemon, `docker builder prune` drops cache
 // across the whole builder, and a bare `docker volume prune`
@@ -153,10 +223,10 @@ func checkOrphanedClusters(ctx context.Context) error {
 // and confines the daemon-wide prune to a dedicated disposable
 // daemon and the builder prune to a dedicated disposable builder,
 // each with its blast radius named.
-func checkDaemonHeadroom(ctx context.Context) error {
+func checkDaemonHeadroom(ctx context.Context) []string {
 	out, err := dockerOutput(ctx, "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}")
 	if err != nil {
-		return fmt.Errorf("reading the store's reclaimable sizes (docker system df): %w — the preflight fails closed rather than guess; fix the daemon and re-run", err)
+		return []string{fmt.Sprintf("preflight warning: the store's reclaimable sizes are unreadable (docker system df): %v — advisory on a shared daemon, the run proceeds", err)}
 	}
 	var rows []string
 	total := 0.0
@@ -166,29 +236,74 @@ func checkDaemonHeadroom(ctx context.Context) error {
 		}
 		fields := strings.Split(line, "\t")
 		if len(fields) != 2 {
-			return fmt.Errorf("unexpected `docker system df --format` row %q in %q — the preflight fails closed on output it cannot parse", line, strings.TrimSpace(out))
+			return []string{fmt.Sprintf("preflight warning: unexpected `docker system df --format` row %q in %q — unreadable, so unmeasured; advisory, the run proceeds", line, strings.TrimSpace(out))}
 		}
 		size, err := parseDockerSize(fields[1])
 		if err != nil {
-			return fmt.Errorf("row %q: %w", line, err)
+			return []string{fmt.Sprintf("preflight warning: row %q: %v — unreadable, so unmeasured; advisory, the run proceeds", line, err)}
 		}
 		total += size
 		rows = append(rows, line)
 	}
 	if len(rows) == 0 {
-		return fmt.Errorf("`docker system df --format` returned no rows in %q — the preflight fails closed on output it cannot parse", strings.TrimSpace(out))
+		return []string{fmt.Sprintf("preflight warning: `docker system df --format` returned no rows in %q — unreadable, so unmeasured; advisory, the run proceeds", strings.TrimSpace(out))}
 	}
 	if total <= daemonFullBytes {
 		return nil
 	}
-	return fmt.Errorf(
-		"the Docker store is effectively full: %.0f bytes reclaimable, over the %d-byte (%d GiB) ceiling; by type: %s\n"+
-			"  reclaim it first: docker system df -v lists each reclaimable artifact by name and size — remove only ones you own and have confirmed disposable (docker container rm, docker image rm, docker volume rm <name>; a bare `docker volume prune` releases only anonymous volumes)\n"+
+	return []string{fmt.Sprintf(
+		"preflight warning: the Docker store is effectively full: %.0f bytes reclaimable, over the %d-byte (%d GiB) ceiling; by type: %s\n"+
+			"  to reclaim: docker system df -v lists each reclaimable artifact by name and size — remove only ones you own and have confirmed disposable (docker container rm, docker image rm, docker volume rm <name>; a bare `docker volume prune` releases only anonymous volumes)\n"+
 			"  build cache has no per-artifact removal: docker builder prune drops cache across the whole builder, other workloads' included, so it belongs only on a dedicated disposable builder\n"+
 			"  cannot confirm every artifact is yours? run the suite on a dedicated daemon instead of removing anything\n"+
 			"  docker system prune -a removes all stopped containers on the daemon — other workloads' included — so it belongs only on a dedicated disposable daemon\n"+
-			"  (the 2026-12-10 recorded cost: 64.34 GB reclaimable stretched a 1-second image build to 10m04s)",
-		total, daemonFullBytes, daemonFullBytes>>30, strings.Join(rows, "; "))
+			"  (advisory since the 2026-12-14 shared-machine narrowing; the 2026-12-10 recorded cost: 64.34 GB reclaimable stretched a 1-second image build to 10m04s)",
+		total, daemonFullBytes, daemonFullBytes>>30, strings.Join(rows, "; "))}
+}
+
+// hostDisk reports a path's filesystem identity (an opaque string,
+// used only to dedupe one filesystem seen under two paths — the
+// daemon's / and the state-root tmpdir are usually one) and the
+// bytes available on it. A var so the host-disk unit tests can fake
+// the source.
+var hostDisk = func(path string) (fsid string, free uint64, err error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return "", 0, err
+	}
+	return fmt.Sprint(st.Fsid), st.Bavail * uint64(st.Bsize), nil
+}
+
+// checkHostDiskHeadroom warns — never fails, the same shared-machine
+// rationale as the store check — when a filesystem holding the
+// suite's work has less than hostFreeFloor free. Added 2026-12-14:
+// every daemon-side check stayed green the day a 100%-full host disk
+// wedged Central's postgres and stalled compliance-profile delivery
+// for 15+ minutes (the refuted profile-loss diagnosis, §9's
+// correction); a rerun with 16G free was green. The daemon's host
+// disk is judged through /, the state roots through the tmpdir they
+// are created under.
+func checkHostDiskHeadroom(paths ...string) []string {
+	var warns []string
+	seen := map[string]bool{}
+	for _, path := range paths {
+		fsid, free, err := hostDisk(path)
+		if err != nil {
+			warns = append(warns, fmt.Sprintf("preflight warning: host-disk headroom for %s is unknown (%v) — advisory, the run proceeds", path, err))
+			continue
+		}
+		if seen[fsid] {
+			continue
+		}
+		seen[fsid] = true
+		if free >= hostFreeFloor {
+			continue
+		}
+		warns = append(warns, fmt.Sprintf(
+			"preflight warning: the host filesystem holding %s has %.1f GiB free, under the %d GiB floor — advisory, the run proceeds; a full host disk wedges cluster databases while the daemon's own checks stay green (2026-12-14: Central's postgres on a 100%%-full host)",
+			path, float64(free)/(1<<30), hostFreeFloor>>30))
+	}
+	return warns
 }
 
 // parseDockerSize parses a `docker system df` size cell into bytes:
@@ -279,6 +394,34 @@ func TestParseDockerSize(t *testing.T) {
 	}
 }
 
+// ownContainerName returns a container name under this run's own
+// family — the shape an earlier invocation sharing this token, or a
+// concurrent run sharing the override, leaves behind.
+func ownContainerName() string {
+	return fmt.Sprintf("%s-%s-0123abcd-1-control-plane", integrationPrefixTag, runToken)
+}
+
+// warningNaming returns the first warning carrying needle, "" when
+// none does.
+func warningNaming(warnings []string, needle string) string {
+	for _, w := range warnings {
+		if strings.Contains(w, needle) {
+			return w
+		}
+	}
+	return ""
+}
+
+// withHostDisk swaps the host-disk free-space source for the test's
+// duration; the package's tests run sequentially (none call
+// t.Parallel), so the package var cannot race another reader.
+func withHostDisk(t *testing.T, fake func(path string) (fsid string, free uint64, err error)) {
+	t.Helper()
+	old := hostDisk
+	hostDisk = fake
+	t.Cleanup(func() { hostDisk = old })
+}
+
 // fakeDocker installs a PATH shim answering the preflight's docker
 // CLI calls per the given script: the preflight exec's the first
 // `docker` on PATH, so each test drives deterministic, stallable
@@ -295,17 +438,17 @@ func fakeDocker(t *testing.T, script string) {
 }
 
 // TestDaemonPreflightShortCircuitsOnOrphan pins the decisive-orphan
-// ordering: with a leftover listed, the preflight reports it and its
-// remedy without ever consulting the store — the shim's `system df`
-// records being asked, then wedges, and neither may happen, or the
-// first gated test burns its watchdog on a stalled query after the
-// verdict was already decided.
+// ordering: with a leftover under this run's own family listed, the
+// preflight reports it and its remedy without ever consulting the
+// store — the shim's `system df` records being asked, then wedges,
+// and neither may happen, or the first gated test burns its watchdog
+// on a stalled query after the verdict was already decided.
 func TestDaemonPreflightShortCircuitsOnOrphan(t *testing.T) {
 	t.Setenv("DF_MARKER", filepath.Join(t.TempDir(), "df-consulted"))
-	fakeDocker(t, `#!/bin/sh
+	fakeDocker(t, fmt.Sprintf(`#!/bin/sh
 case "$1" in
   ps)
-    printf 'kindocp-it-0123abcd-1-control-plane\n'
+    printf '%s\n'
     ;;
   system)
     printf 'consulted\n' >> "$DF_MARKER"
@@ -314,17 +457,20 @@ case "$1" in
   *)
     exit 0
     ;;
-esac`)
+esac`, ownContainerName()))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	err := runDaemonPreflight(ctx)
+	warnings, err := runDaemonPreflight(ctx)
 	if err == nil {
 		t.Fatal("runDaemonPreflight = nil error, want the orphan failure")
 	}
-	if !strings.Contains(err.Error(), "kindocp-it-0123abcd-1-control-plane") ||
-		!strings.Contains(err.Error(), "never the creating run's prefix") {
-		t.Errorf("the orphan failure does not name the leftover and warn that a family match is not the creating run's prefix: %v", err)
+	if len(warnings) != 0 {
+		t.Errorf("the refused verdict carried warnings beside the failure: %v", warnings)
+	}
+	if !strings.Contains(err.Error(), ownContainerName()) ||
+		!strings.Contains(err.Error(), integrationPrefixTag+"-"+runToken+"-") {
+		t.Errorf("the orphan failure does not name the leftover and this run's own family: %v", err)
 	}
 	if strings.Contains(err.Error(), "prefixes involved") {
 		t.Errorf("the orphan failure reports inferred prefixes as the creating run's: %v", err)
@@ -379,7 +525,7 @@ esac`)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	err := runDaemonPreflight(ctx)
+	_, err := runDaemonPreflight(ctx)
 	elapsed := time.Since(start)
 	raw, readErr := os.ReadFile(pidfile)
 	if readErr != nil {
@@ -409,14 +555,15 @@ esac`)
 	}
 }
 
-// TestDaemonPreflightWedgedStoreQueryFailsClosed pins the store
-// half's fail-closed: a clean container list that reaches a wedged
-// `docker system df` fails the gate at the bound with the store
-// query's remedy — before, only the ps wedge was pinned. The same
-// seconds-scale bound as the ps wedge: endpoint-security exec
-// vetting delays shim starts ~0.5-1 s at times, and a sub-second
-// bound killed the listing query before the store one was reached.
-func TestDaemonPreflightWedgedStoreQueryFailsClosed(t *testing.T) {
+// TestDaemonPreflightWedgedStoreQueryWarnsOnly pins the store half's
+// demotion (2026-12-14): a clean container list that reaches a
+// wedged `docker system df` no longer fails the gate — the query is
+// killed at the bound and the verdict passes carrying a warning that
+// names it. The same seconds-scale bound as before:
+// endpoint-security exec vetting delays shim starts ~0.5-1 s at
+// times, and a sub-second bound killed the listing query before the
+// store one was reached.
+func TestDaemonPreflightWedgedStoreQueryWarnsOnly(t *testing.T) {
 	fakeDocker(t, `#!/bin/sh
 case "$1" in
   ps)
@@ -431,13 +578,12 @@ esac`)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	err := runDaemonPreflight(ctx)
-	if err == nil {
-		t.Fatal("runDaemonPreflight = nil error, want the wedged store query to fail the gate")
+	warnings, err := runDaemonPreflight(ctx)
+	if err != nil {
+		t.Fatalf("runDaemonPreflight = %v, want the wedged store query demoted to a warning", err)
 	}
-	if !strings.Contains(err.Error(), "reading the store's reclaimable sizes") ||
-		!strings.Contains(err.Error(), "fails closed") {
-		t.Errorf("the wedged store query did not fail closed: %v", err)
+	if w := warningNaming(warnings, "reclaimable sizes are unreadable"); w == "" {
+		t.Errorf("the wedged store query produced no warning: %v", warnings)
 	}
 	// 5 s bound + daemonPipeGrace + exec-vetting slack.
 	if elapsed := time.Since(start); elapsed > 8*time.Second {
@@ -447,23 +593,24 @@ esac`)
 
 // TestDaemonPreflightFailedVerdictNeverMutates pins the "fails,
 // never mutates" invariant exactly: the shim logs every subcommand
-// it is asked for, and a verdict that failed on an orphan issues the
-// one read that found it — `ps -a --format {{.Names}}` — and nothing
-// else: the orphan is decisive, so not even the store query runs,
-// and a state change never appears beside the failure.
+// it is asked for, and a verdict that failed on this run's own
+// orphan issues the one read that found it — `ps -a --format
+// {{.Names}}` — and nothing else: the orphan is decisive, so not
+// even the store query runs, and a state change never appears
+// beside the failure.
 func TestDaemonPreflightFailedVerdictNeverMutates(t *testing.T) {
 	t.Setenv("CALL_LOG", filepath.Join(t.TempDir(), "calls"))
-	fakeDocker(t, `#!/bin/sh
-printf '%s\n' "$*" >> "$CALL_LOG"
+	fakeDocker(t, fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> "$CALL_LOG"
 case "$1" in
   ps)
-    printf 'kindocp-it-0123abcd-1-control-plane\n'
+    printf '%s\n'
     ;;
   *)
     exit 0
     ;;
-esac`)
-	err := runDaemonPreflight(context.Background())
+esac`, ownContainerName()))
+	_, err := runDaemonPreflight(context.Background())
 	if err == nil {
 		t.Fatal("runDaemonPreflight = nil error, want the orphan failure")
 	}
@@ -480,10 +627,11 @@ esac`)
 	}
 }
 
-// TestDaemonPreflightIgnoresForeignPrefixes pins the gate's contract
-// with other tooling on the shared daemon: a container outside
-// kind-ocp's two name families is not an orphan, so the orphan check
-// passes it by and the verdict comes from the store check alone.
+// TestDaemonPreflightIgnoresForeignPrefixes pins the gate's outer
+// boundary with other tooling on the shared daemon: a container
+// outside every kind-ocp name family is not this suite's business at
+// all — not an orphan, not even a warning — so the orphan check
+// passes it by and the verdict comes from the advisory checks alone.
 func TestDaemonPreflightIgnoresForeignPrefixes(t *testing.T) {
 	t.Setenv("DF_MARKER", filepath.Join(t.TempDir(), "df-consulted"))
 	fakeDocker(t, `#!/bin/sh
@@ -499,48 +647,103 @@ case "$1" in
     exit 0
     ;;
 esac`)
-	err := runDaemonPreflight(context.Background())
+	warnings, err := runDaemonPreflight(context.Background())
 	if err != nil {
 		t.Fatalf("runDaemonPreflight = %v, want the foreign-prefixed container passed by", err)
+	}
+	if w := warningNaming(warnings, "someother-tool"); w != "" {
+		t.Errorf("an unrelated container drew a warning: %q", w)
 	}
 	if _, statErr := os.Stat(os.Getenv("DF_MARKER")); statErr != nil {
 		t.Error("the store check never ran; the foreign-prefixed container did not pass through the orphan check")
 	}
 }
 
-// TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete pins the
-// orphan remedy's safe shape on the default family, fed the name
-// that breaks family-based prefix inference:
-// kind-ocp-dev-1-control-plane matches the default kind-ocp family,
-// while a kind-ocp-dev-prefixed run leaves exactly that name behind.
-// A remedy reporting an inferred prefix of kind-ocp would direct a
-// delete scoped to kind-ocp: it clears kind-ocp's state — a live
-// run's records, if one exists — while the orphan survives, not
-// being of kind-ocp's generated shape. The remedy must stay guidance
-// with nothing inferred: no config-suppressing or paste-ready
-// command, no family match presented as the run's prefix, the
-// unpinned KIND_OCP_PREFIX/config/default resolution named as the
-// misselection hazard, the creating run's Docker context plus an
-// explicit, verified prefix and state root required, the
-// prefix-wide blast radius and the confirm-scope requirement named,
-// and a dedicated daemon offered whenever ownership or scope is not
-// verifiable.
-func TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete(t *testing.T) {
+// TestDaemonPreflightWarnsOnForeignSuiteToken pins the shared-daemon
+// contract for another suite run's containers: a
+// kindocp-it-<otherToken> container is foreign — indistinguishable
+// from a live concurrent run, which is why it can never fail the
+// gate — so the preflight passes with a warning that names the
+// container and this run's own family, so the operator can attribute
+// what was seen.
+func TestDaemonPreflightWarnsOnForeignSuiteToken(t *testing.T) {
 	fakeDocker(t, `#!/bin/sh
 case "$1" in
   ps)
-    printf 'kind-ocp-dev-1-control-plane\n'
+    printf 'kindocp-it-ffffffffffff-0123abcd-1-control-plane\n'
+    ;;
+  system)
+    printf 'Images\t1.00GB (50%%)\n'
     ;;
   *)
     exit 0
     ;;
 esac`)
-	err := runDaemonPreflight(context.Background())
+	warnings, err := runDaemonPreflight(context.Background())
+	if err != nil {
+		t.Fatalf("runDaemonPreflight = %v, want the foreign suite run passed by with a warning", err)
+	}
+	w := warningNaming(warnings, "kindocp-it-ffffffffffff-0123abcd-1-control-plane")
+	if w == "" || !strings.Contains(w, integrationPrefixTag+"-"+runToken+"-") {
+		t.Errorf("the foreign-container warning does not name the container and this run's own family: %v", warnings)
+	}
+}
+
+// TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete pins both
+// halves of the 2026-12-14 narrowing on the name that used to fail
+// the family-wide gate. First the inversion: kind-ocp-dev-*
+// — the name a kind-ocp-dev-prefixed CLI run leaves behind — is
+// foreign now, so it draws a warning naming it and this run's own
+// family, and the verdict passes. Then the refusal it moved onto: a
+// same-token orphan fails closed, and its remedy must stay guidance
+// with nothing inferred — no config-suppressing or paste-ready
+// command, the unpinned KIND_OCP_PREFIX/config/default resolution
+// named as the misselection hazard, the creating run's Docker
+// context plus an explicit, verified prefix and state root required,
+// the prefix-wide blast radius and the confirm-scope requirement
+// named, and a dedicated daemon offered whenever ownership or scope
+// is not verifiable.
+func TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete(t *testing.T) {
+	// The inversion: a default-family container is another run's —
+	// live or leftover, indistinguishable on a shared daemon — and
+	// never fails the gate.
+	fakeDocker(t, `#!/bin/sh
+case "$1" in
+  ps)
+    printf 'kind-ocp-dev-1-control-plane\n'
+    ;;
+  system)
+    printf 'Images\t1.00GB (50%%)\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`)
+	warnings, err := runDaemonPreflight(context.Background())
+	if err != nil {
+		t.Fatalf("runDaemonPreflight = %v, want the foreign default-family container passed by with a warning", err)
+	}
+	if w := warningNaming(warnings, "kind-ocp-dev-1-control-plane"); w == "" ||
+		!strings.Contains(w, integrationPrefixTag+"-"+runToken+"-") {
+		t.Errorf("the foreign-container warning does not name the container and this run's own family: %v", warnings)
+	}
+
+	// The refusal: this run's own family fails closed, remedy attached.
+	fakeDocker(t, fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  ps)
+    printf '%s\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`, ownContainerName()))
+	_, err = runDaemonPreflight(context.Background())
 	if err == nil {
-		t.Fatal("runDaemonPreflight = nil error, want the orphan failure")
+		t.Fatal("runDaemonPreflight = nil error, want the same-token orphan failure")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "kind-ocp-dev-1-control-plane") {
+	if !strings.Contains(msg, ownContainerName()) {
 		t.Errorf("the orphan failure does not name the leftover: %v", err)
 	}
 	if strings.Contains(msg, "kind-ocp delete --config '' --prefix") ||
@@ -549,10 +752,6 @@ esac`)
 	}
 	if strings.Contains(msg, "prefixes involved") {
 		t.Errorf("the orphan remedy reports inferred prefixes as the creating run's: %v", err)
-	}
-	if !strings.Contains(msg, "never the creating run's prefix") ||
-		!strings.Contains(msg, "a kind-ocp-dev run") {
-		t.Errorf("the orphan remedy does not warn that a family match is not the creating run's prefix: %v", err)
 	}
 	if !strings.Contains(msg, "KIND_OCP_PREFIX") {
 		t.Errorf("the orphan remedy does not name the unpinned prefix resolution that lets a wrong-shell delete select another live prefix: %v", err)
@@ -577,19 +776,20 @@ esac`)
 	}
 }
 
-// TestDaemonHeadroomNamesVolumeRemedy pins the rejection for the
-// store shape this daemon actually hit — reclaimable bulk sitting
-// under Local Volumes: 20 GB there must name the remedies that
-// release named volumes, because a bare `docker volume prune` removes
-// only anonymous ones and would reclaim nothing. The shared daemon
-// also holds artifacts this suite does not own, so the message must
-// never lead with a daemon-wide prune: `docker system df -v` comes
-// first, removal is scoped to artifacts the operator owns and
-// confirms disposable, and the prunes are confined with their blast
-// radii named — the daemon-wide prune, which drops every stopped
-// container on the daemon, to a dedicated disposable daemon; the
-// builder prune, which drops cache across the whole builder, out of
-// that ownership-scoped removal list and to a dedicated disposable
+// TestDaemonHeadroomNamesVolumeRemedy pins the advisory warning for
+// the store shape this daemon actually hit — reclaimable bulk
+// sitting under Local Volumes: 20 GB there must still name the
+// remedies that release named volumes (a bare `docker volume prune`
+// removes only anonymous ones and would reclaim nothing) while the
+// verdict now passes (2026-12-14 demotion). The shared daemon also
+// holds artifacts this suite does not own, so the warning must never
+// lead with a daemon-wide prune: `docker system df -v` comes first,
+// removal is scoped to artifacts the operator owns and confirms
+// disposable, and the prunes are confined with their blast radii
+// named — the daemon-wide prune, which drops every stopped container
+// on the daemon, to a dedicated disposable daemon; the builder
+// prune, which drops cache across the whole builder, out of that
+// ownership-scoped removal list and to a dedicated disposable
 // builder.
 func TestDaemonHeadroomNamesVolumeRemedy(t *testing.T) {
 	fakeDocker(t, `#!/bin/sh
@@ -603,41 +803,40 @@ case "$1" in
     exit 0
     ;;
 esac`)
-	err := runDaemonPreflight(context.Background())
-	if err == nil {
-		t.Fatal("runDaemonPreflight = nil error, want the headroom failure")
+	warnings, err := runDaemonPreflight(context.Background())
+	if err != nil {
+		t.Fatalf("runDaemonPreflight = %v, want the over-ceiling store demoted to a warning", err)
 	}
-	msg := err.Error()
-	if !strings.Contains(msg, "effectively full") ||
-		!strings.Contains(msg, "Local Volumes") {
-		t.Errorf("the failure does not report the store's state: %v", err)
+	msg := warningNaming(warnings, "effectively full")
+	if msg == "" || !strings.Contains(msg, "Local Volumes") {
+		t.Fatalf("the over-ceiling store produced no warning reporting its state: %v", warnings)
 	}
 	if !strings.Contains(msg, "docker system df -v") ||
 		!strings.Contains(msg, "docker volume rm") {
-		t.Errorf("the remedy does not name the path that releases named volumes: %v", err)
+		t.Errorf("the warning does not name the path that releases named volumes: %q", msg)
 	}
 	// `docker system df -v` names each artifact, so it must precede
-	// every prune mention: a prune leading the remedy reads as the
+	// every prune mention: a prune leading the warning reads as the
 	// first resort on a shared daemon.
 	dfIndex := strings.Index(msg, "docker system df -v")
 	if dfIndex < 0 {
-		t.Fatalf("the remedy never names docker system df -v: %v", err)
+		t.Fatalf("the warning never names docker system df -v: %q", msg)
 	}
 	for _, prune := range []string{"docker system prune -a", "docker builder prune"} {
 		i := strings.Index(msg, prune)
 		if i < 0 {
-			t.Errorf("the remedy never names %s: %v", prune, err)
+			t.Errorf("the warning never names %s: %q", prune, msg)
 			continue
 		}
 		if i < dfIndex {
-			t.Errorf("%s precedes the per-artifact listing: %v", prune, err)
+			t.Errorf("%s precedes the per-artifact listing: %q", prune, msg)
 		}
 	}
 	if !strings.Contains(msg, "you own") || !strings.Contains(msg, "confirmed disposable") {
-		t.Errorf("the remedy does not scope removal to artifacts the operator owns and confirms disposable: %v", err)
+		t.Errorf("the warning does not scope removal to artifacts the operator owns and confirms disposable: %q", msg)
 	}
 	if !strings.Contains(msg, "all stopped containers") || !strings.Contains(msg, "dedicated disposable daemon") {
-		t.Errorf("the daemon-wide prune is not confined to a dedicated disposable daemon with its blast radius named: %v", err)
+		t.Errorf("the daemon-wide prune is not confined to a dedicated disposable daemon with its blast radius named: %q", msg)
 	}
 	// `docker builder prune` drops cache across the whole builder, so
 	// it is not a per-artifact removal: the ownership-scoped removal
@@ -645,19 +844,19 @@ esac`)
 	// dedicated disposable builder with the blast radius named.
 	scope := strings.Index(msg, "you own and have confirmed disposable")
 	if scope < 0 {
-		t.Fatalf("the remedy's ownership-scoping wording is missing, so the removal list cannot be checked: %v", err)
+		t.Fatalf("the warning's ownership-scoping wording is missing, so the removal list cannot be checked: %q", msg)
 	}
 	listEnd := strings.Index(msg[scope:], ")")
 	if listEnd < 0 {
-		t.Fatalf("the ownership-scoped removal list is unterminated: %v", err)
+		t.Fatalf("the ownership-scoped removal list is unterminated: %q", msg)
 	}
 	if strings.Contains(msg[scope:scope+listEnd], "docker builder prune") {
-		t.Errorf("`docker builder prune` is named inside the ownership-scoped removal list, but it removes across the whole builder: %v", err)
+		t.Errorf("`docker builder prune` is named inside the ownership-scoped removal list, but it removes across the whole builder: %q", msg)
 	}
 	if !strings.Contains(msg, "docker builder prune") ||
 		!strings.Contains(msg, "across the whole builder") ||
 		!strings.Contains(msg, "dedicated disposable builder") {
-		t.Errorf("the builder prune is not confined to a dedicated disposable builder with its blast radius named: %v", err)
+		t.Errorf("the builder prune is not confined to a dedicated disposable builder with its blast radius named: %q", msg)
 	}
 	// The confinement must sit on the prune's own line: disconnected
 	// substring checks could read a contradictory split — the command
@@ -670,10 +869,98 @@ esac`)
 		}
 	}
 	if builderLine == "" {
-		t.Fatalf("the remedy has no docker builder prune line: %v", err)
+		t.Fatalf("the warning has no docker builder prune line: %q", msg)
 	}
 	if !strings.Contains(builderLine, "across the whole builder") ||
 		!strings.Contains(builderLine, "so it belongs only on a dedicated disposable builder") {
 		t.Errorf("the builder prune's confinement is not on the same line as the command: %q", builderLine)
+	}
+}
+
+// TestHostDiskHeadroomAdvisory pins the host-disk check's advisory
+// shape: a warning per filesystem below the floor (naming the path
+// and the floor), one warning when both checked paths sit on one
+// filesystem, silence above the floor, and a warning — never a
+// failure — when the free-space source itself cannot answer.
+func TestHostDiskHeadroomAdvisory(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		fake    func(path string) (fsid string, free uint64, err error)
+		wantLen int
+		want    string
+	}{
+		{
+			name:    "low space warns per filesystem",
+			fake:    func(path string) (string, uint64, error) { return "fs-" + path, 10 << 30, nil },
+			wantLen: 2,
+			want:    "under the 16 GiB floor",
+		},
+		{
+			name:    "one filesystem warns once",
+			fake:    func(path string) (string, uint64, error) { return "fs-one", 13 << 30, nil },
+			wantLen: 1,
+			want:    "under the 16 GiB floor",
+		},
+		{
+			name:    "high space stays silent",
+			fake:    func(path string) (string, uint64, error) { return "fs-" + path, 17 << 30, nil },
+			wantLen: 0,
+		},
+		{
+			name:    "an unreadable source warns",
+			fake:    func(path string) (string, uint64, error) { return "", 0, errors.New("statfs: boom") },
+			wantLen: 2,
+			want:    "is unknown",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			withHostDisk(t, c.fake)
+			warns := checkHostDiskHeadroom("/a", "/b")
+			if len(warns) != c.wantLen {
+				t.Fatalf("checkHostDiskHeadroom = %v, want %d warnings", warns, c.wantLen)
+			}
+			for _, w := range warns {
+				if c.want == "" {
+					if strings.Contains(w, "floor") {
+						t.Errorf("a high-space run drew a floor warning: %q", w)
+					}
+					continue
+				}
+				if !strings.Contains(w, c.want) {
+					t.Errorf("warning %q does not carry %q", w, c.want)
+				}
+			}
+		})
+	}
+}
+
+// TestDaemonPreflightWarnsOnLowHostDisk pins the host-disk check's
+// place in the verdict: low free space never fails the gate — the
+// full preflight passes with the warning naming the path and the
+// floor. The calibration this warning exists for is in §9's
+// correction: a 100%-full host disk wedged Central's postgres while
+// every daemon-side check stayed green.
+func TestDaemonPreflightWarnsOnLowHostDisk(t *testing.T) {
+	withHostDisk(t, func(path string) (string, uint64, error) {
+		return "fs-" + path, 10 << 30, nil
+	})
+	fakeDocker(t, `#!/bin/sh
+case "$1" in
+  ps)
+    ;;
+  system)
+    printf 'Images\t1.00GB (50%%)\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`)
+	warnings, err := runDaemonPreflight(context.Background())
+	if err != nil {
+		t.Fatalf("runDaemonPreflight = %v, want the low host disk demoted to a warning", err)
+	}
+	w := warningNaming(warnings, "host filesystem")
+	if w == "" || !strings.Contains(w, "16 GiB floor") {
+		t.Errorf("the low host disk produced no floor-naming warning: %v", warnings)
 	}
 }

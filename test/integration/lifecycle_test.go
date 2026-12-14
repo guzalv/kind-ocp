@@ -59,18 +59,21 @@ func requireDocker(t *testing.T) {
 	t.Skip("Docker is not available; skipping integration test (local only — under CI this gate is fatal)")
 }
 
-// randomPrefix returns a fresh per-run prefix. A fixed, pre-deleted prefix
-// hides failures behind leftovers from earlier runs; a random one starts
-// every run from provably empty state. The family name lives in
-// integrationPrefixTag: the daemon preflight treats any container that
-// carries it as a leftover from an integration run.
+// randomPrefix returns a fresh per-test prefix inside this binary's
+// run family: kindocp-it-<runToken>-<test>. A fixed, pre-deleted
+// prefix hides failures behind leftovers from earlier runs; the
+// random per-test part starts every test from provably empty state,
+// and the run token — fresh per test binary, KIND_OCP_IT_RUN_TOKEN
+// to override — lets the daemon preflight match this run's own
+// containers and only this run's: every other kind-ocp-prefixed
+// container on the shared daemon is foreign and only warned about.
 func randomPrefix(t *testing.T) string {
 	t.Helper()
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("%s-%s", integrationPrefixTag, hex.EncodeToString(b[:]))
+	return fmt.Sprintf("%s-%s-%s", integrationPrefixTag, runToken, hex.EncodeToString(b[:]))
 }
 
 // cliBinary builds the kind-ocp CLI for tests that exercise the real
