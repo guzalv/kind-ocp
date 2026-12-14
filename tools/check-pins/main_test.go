@@ -20,8 +20,11 @@ func realRepoFiles() repoFiles {
 // TestRunProducesACompleteReport is the run-level contract: the real
 // inventory, rendered end to end against the real go.mod, the real
 // consumer-action YAML, and canned upstream responses, produces the
-// report header and exits nil — whatever the classifications. The
-// canned sources mix current and drifted entries (which pins the
+// report header and exits nil — every canned classification is
+// advisory (drift, unknown, exclusion), and every canned pinned
+// digest resolves, so the existence gate's fail-loud pass does not
+// fire (TestRunFailsWhenAPinnedDigestIsMissing pins the other side).
+// The canned sources mix current and drifted entries (which pins the
 // exit-0 contract: drifted entries still complete the report), and
 // the exclusions carry their recorded reasons, so the summary
 // carries no unknown.
@@ -53,11 +56,13 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	// absent (AC-1.1).
 	for _, name := range []string{
 		"openshift/api CRDs (33 consumed manifests)",
+		"tracked release payload (the operator layers' provenance source)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
 		"machine-config operator (layer)",
+		"pinned image digest existence (internal/)",
 		"StackRox charts (example)",
 		"StackRox master-build family (consumer proof)",
 		"CO proof workload image pins (Quay :master feed)",
@@ -82,25 +87,27 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing the entry %q", name)
 		}
 	}
-	// The fifteen landed checks ran and classified against the
-	// canned sources, the excluded entries carry their recorded
-	// exclusions, and the summary counts match: 10 current, 6
-	// drifted, 0 unknown, 9 excluded — a complete report classifies
-	// everything.
+	// The landed checks ran and classified against the canned
+	// sources, the excluded entries carry their recorded exclusions,
+	// and the summary counts match: 11 current, 7 drifted, 0 unknown,
+	// 9 excluded — a complete report classifies everything, and every
+	// pinned digest resolved (the existence gate's fail-loud pass did
+	// not fire).
 	for _, want := range []string{
-		"25 entries: 10 current, 6 drifted, 0 unknown, 9 excluded",
+		"27 entries: 11 current, 7 drifted, 0 missing, 0 not-anonymously-pullable, 0 unknown, 9 excluded",
 		"status:    current — the kind ",
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",
 		"status:    current — no Strimzi release newer than ",
+		"status:    current — all 21 pinned image digests resolve",
 		"status:    excluded — no stable upstream tag exists",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the report is missing %q", want)
 		}
 	}
-	if got := strings.Count(got, "status:    drifted\n"); got != 6 {
-		t.Errorf("the report carries %d plain drifted statuses, want 6 (OLM, the Quay pins, the stackrox master-build family, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
+	if got := strings.Count(got, "status:    drifted\n"); got != 7 {
+		t.Errorf("the report carries %d plain drifted statuses, want 7 (OLM, the Quay pins, the tracked payload, the stackrox master-build family, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
 	}
 }
 

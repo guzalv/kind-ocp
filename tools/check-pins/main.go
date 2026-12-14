@@ -16,13 +16,19 @@
 // never fails the run. The source checks speak upstream only through
 // the bounded HTTP client (see httpclient.go).
 //
-// Exit status: 0 whenever the tool produced a complete report,
-// whatever the classifications — drift persists until a human merges a
-// bump anyway. Non-zero only on structural failure: an unexpected
-// argument, an unreadable inventory, a report that cannot be produced,
-// or a broken tool constant. The tool performs no writes outside its
-// own output; the recorded future policy for issue writes is a design
-// record in docs/PLAN.md, not code.
+// Exit status: 0 whenever the tool produced a complete report whose
+// pinned image digests all resolve — drift persists until a human
+// merges a bump anyway, so drift stays advisory. Non-zero on
+// structural failure — an unexpected argument, an unreadable
+// inventory, a report that cannot be produced, or a broken tool
+// constant — and on a pinned image digest that no longer resolves at
+// its registry: missing (the registry garbage-collected it) or not
+// anonymously pullable (kind nodes pull anonymously). That failure is
+// the point of the existence gate (review P1-1): a pin whose bytes
+// are gone fails every create at rollout, and the daily job must say
+// so loudly, not report it as drift. The tool performs no writes
+// outside its own output; the recorded future policy for issue writes
+// is a design record in docs/PLAN.md, not code.
 package main
 
 import (
@@ -31,6 +37,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -64,8 +71,9 @@ type repoFiles struct {
 // run produces one complete report on w. It fails on any argument
 // (check-pins defines none) before anything is read or rendered, and
 // takes the HTTP transport the source checks run over (tests replay
-// canned responses through a fake). Otherwise it fails only on
-// structural problems — see the package doc for the exit semantics.
+// canned responses through a fake). Otherwise it fails on structural
+// problems and on pinned image digests that no longer resolve — see
+// the package doc for the exit semantics.
 func run(ctx context.Context, w io.Writer, args []string, files repoFiles, transport http.RoundTripper) error {
 	if len(args) > 0 {
 		return fmt.Errorf("unexpected argument %q: check-pins takes no arguments or flags", args[0])
@@ -94,5 +102,28 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 		}
 		entries[i].outcome = res
 	}
-	return render(w, time.Now().UTC(), entries)
+	if err := render(w, time.Now().UTC(), entries); err != nil {
+		return err
+	}
+	// The report is complete; fail loudly over any pinned image
+	// digest that no longer resolves. The report itself stays
+	// advisory about drift and unknowns — this pass reads only the
+	// existence gate's two failing states.
+	var unresolvable []string
+	for _, e := range entries {
+		switch e.outcome.state {
+		case stateMissing, stateUnpullable:
+			for _, d := range e.outcome.details {
+				switch d.kind {
+				case driftMissingDigest, driftUnpullableDigest:
+					unresolvable = append(unresolvable, d.text)
+				}
+			}
+		}
+	}
+	if len(unresolvable) > 0 {
+		return fmt.Errorf("%d pinned image digest(s) no longer resolve at their registry — every create using them fails at rollout (the full report is above):\n%s",
+			len(unresolvable), strings.Join(unresolvable, "\n"))
+	}
+	return nil
 }

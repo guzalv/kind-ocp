@@ -57,6 +57,32 @@ func TestReportRendering(t *testing.T) {
 			},
 		},
 		{
+			name:      "missing entry",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome: result{
+				state:  stateMissing,
+				reason: "20 of 21 pinned image digests resolve; 1 missing, 0 not anonymously pullable, 0 unknown",
+				details: []driftDetail{
+					{kind: driftMissingDigest, text: "somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… no longer resolves — every create using it fails at rollout"},
+				},
+			},
+		},
+		{
+			name:      "not-anonymously-pullable entry",
+			pins:      []string{"pin"},
+			enforcing: "somewhere.go (SomeConst)",
+			bump:      "edit it, then make test",
+			outcome: result{
+				state:  stateUnpullable,
+				reason: "20 of 21 pinned image digests resolve; 0 missing, 1 not anonymously pullable, 0 unknown",
+				details: []driftDetail{
+					{kind: driftUnpullableDigest, text: "somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… is not anonymously pullable — kind nodes pull anonymously: every create using it fails at rollout"},
+				},
+			},
+		},
+		{
 			name:      "unknown entry",
 			pins:      []string{"pin"},
 			enforcing: "somewhere.go (SomeConst)",
@@ -79,13 +105,16 @@ func TestReportRendering(t *testing.T) {
 	}
 	want := `kind-ocp pins staleness report — 2026-11-27T17:00:00Z
 
-Weekly, advisory, check-only. Drift means a pin no longer matches its
+Daily, advisory-about-drift, check-only. Drift means a pin no longer matches its
 source — an upstream moved, or the repo's own pins came untied — not
 that anything was updated. Bumps are human-merged; this tool edits nothing.
 A same-tag digest change is also an integrity signal: the enforcing
 code refuses bytes that no longer match a reviewed digest.
+One exception is not advisory: a pinned image digest that no longer
+resolves (missing, or not anonymously pullable) fails the run — every
+create using it fails at rollout.
 
-6 entries: 2 current, 2 drifted, 1 unknown, 1 excluded
+8 entries: 2 current, 2 drifted, 1 missing, 1 not-anonymously-pullable, 1 unknown, 1 excluded
 
 current entry
   pinned:    pin one
@@ -115,6 +144,20 @@ content-drifted entry
   bump:      edit it, then make test
   status:    drifted
     - content change: 3 of the 33 consumed manifests changed
+
+missing entry
+  pinned:    pin
+  enforcing: somewhere.go (SomeConst)
+  bump:      edit it, then make test
+  status:    missing — 20 of 21 pinned image digests resolve; 1 missing, 0 not anonymously pullable, 0 unknown
+    - missing digest: somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… no longer resolves — every create using it fails at rollout
+
+not-anonymously-pullable entry
+  pinned:    pin
+  enforcing: somewhere.go (SomeConst)
+  bump:      edit it, then make test
+  status:    not anonymously pullable — 20 of 21 pinned image digests resolve; 0 missing, 1 not anonymously pullable, 0 unknown
+    - not anonymously pullable: somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… is not anonymously pullable — kind nodes pull anonymously: every create using it fails at rollout
 
 unknown entry
   pinned:    pin
@@ -228,8 +271,8 @@ func TestReportCoversEveryInventoryEntry(t *testing.T) {
 			t.Errorf("the report is missing the pending-checker note for %q", e.name)
 		}
 	}
-	wantSummary := fmt.Sprintf("%d entries: %d current, %d drifted, %d unknown, %d excluded",
-		len(entries), counts[stateCurrent], counts[stateDrifted], counts[stateUnknown], counts[stateExcluded])
+	wantSummary := fmt.Sprintf("%d entries: %d current, %d drifted, %d missing, %d not-anonymously-pullable, %d unknown, %d excluded",
+		len(entries), counts[stateCurrent], counts[stateDrifted], counts[stateMissing], counts[stateUnpullable], counts[stateUnknown], counts[stateExcluded])
 	if !strings.Contains(got, wantSummary) {
 		t.Errorf("the report summary is missing %q", wantSummary)
 	}

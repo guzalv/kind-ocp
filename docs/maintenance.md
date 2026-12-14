@@ -6,16 +6,27 @@
 the tracked product, example, proof, and consumer-action pins. It
 compares each pin against its upstream source and prints one report:
 every entry current, drifted, unknown, or excluded with its recorded
-reason, with the bump instructions for each entry. The [pins-stale
+reason, with the bump instructions for each entry — and, since the
+digest-existence gate, a pinned image digest that no longer resolves
+reports the entry missing or not-anonymously-pullable instead. The
+[pins-stale
 workflow](../.github/workflows/pins-stale.yaml) runs it daily
 (weekly until 2026-12-10, moved after two same-tag re-publishes
 garbage-collected pinned digests within four days); the
 report lives in the job's run log.
 
-The job is advisory: `make check-pins` exits 0 whenever it produced
-a complete report — drift never fails the job. A non-zero exit means
-a structural failure: the report could not be produced at all. An
-upstream outage reports the entry as unknown, never as drift.
+The job is advisory about drift: `make check-pins` exits 0 on any
+complete report whose pinned image digests all resolve — drift never
+fails the job, because a bump is a human decision. A non-zero exit
+means either a structural failure (the report could not be produced
+at all) or a pinned image digest that no longer resolves at its
+registry: missing (the registry answers 404 — the origin CI tags'
+garbage-collection mode) or not-anonymously-pullable (401/403 even
+after the anonymous token handshake; kind nodes pull anonymously, so
+a pin only an authenticated pull can read fails every create at
+rollout). The failing pin, its layer, and the failure mode are named
+on stderr and in the report; an upstream outage reports the entry as
+unknown, never as drift and never a failed run.
 
 The defaults live in [config/defaults.go](../config/defaults.go)
 (the globals), the layers' own constants, and the consumer actions'

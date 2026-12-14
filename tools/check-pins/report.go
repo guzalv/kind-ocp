@@ -18,18 +18,21 @@ import (
 func render(w io.Writer, generated time.Time, entries []entry) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "kind-ocp pins staleness report — %s\n\n", generated.Format(time.RFC3339))
-	b.WriteString("Weekly, advisory, check-only. Drift means a pin no longer matches its\n")
+	b.WriteString("Daily, advisory-about-drift, check-only. Drift means a pin no longer matches its\n")
 	b.WriteString("source — an upstream moved, or the repo's own pins came untied — not\n")
 	b.WriteString("that anything was updated. Bumps are human-merged; this tool edits nothing.\n")
 	b.WriteString("A same-tag digest change is also an integrity signal: the enforcing\n")
-	b.WriteString("code refuses bytes that no longer match a reviewed digest.\n\n")
+	b.WriteString("code refuses bytes that no longer match a reviewed digest.\n")
+	b.WriteString("One exception is not advisory: a pinned image digest that no longer\n")
+	b.WriteString("resolves (missing, or not anonymously pullable) fails the run — every\n")
+	b.WriteString("create using it fails at rollout.\n\n")
 
 	counts := make(map[state]int)
 	for _, e := range entries {
 		counts[e.outcome.state]++
 	}
-	fmt.Fprintf(&b, "%d entries: %d current, %d drifted, %d unknown, %d excluded\n\n",
-		len(entries), counts[stateCurrent], counts[stateDrifted], counts[stateUnknown], counts[stateExcluded])
+	fmt.Fprintf(&b, "%d entries: %d current, %d drifted, %d missing, %d not-anonymously-pullable, %d unknown, %d excluded\n\n",
+		len(entries), counts[stateCurrent], counts[stateDrifted], counts[stateMissing], counts[stateUnpullable], counts[stateUnknown], counts[stateExcluded])
 
 	for i, e := range entries {
 		if i > 0 {
@@ -54,6 +57,10 @@ func render(w io.Writer, generated time.Time, entries []entry) error {
 			}
 		case stateDrifted:
 			b.WriteString("  status:    drifted\n")
+		case stateMissing:
+			fmt.Fprintf(&b, "  status:    missing — %s\n", sanitizeForReport(e.outcome.reason))
+		case stateUnpullable:
+			fmt.Fprintf(&b, "  status:    not anonymously pullable — %s\n", sanitizeForReport(e.outcome.reason))
 		case stateUnknown:
 			fmt.Fprintf(&b, "  status:    unknown — %s\n", sanitizeForReport(e.outcome.reason))
 		case stateExcluded:

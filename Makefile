@@ -92,10 +92,12 @@ pin-strimzi-catalog:
 pin-monitoring-catalog:
 	$(GO) run ./tools/pin-monitoring-catalog
 
-## check-pins: weekly advisory staleness report for every pinned external
+## check-pins: daily advisory staleness report for every pinned external
 ## input, compared against its upstream source (needs network; check-only —
-## never edits anything, and exits 0 on any complete report: drift is a
-## staleness signal, not breakage)
+## never edits anything; exits 0 on any complete report whose pinned image
+## digests all resolve: drift is a staleness signal, not breakage, but a
+## digest that no longer resolves is breakage — every create using it
+## fails at rollout)
 check-pins:
 	$(GO) run ./tools/check-pins
 

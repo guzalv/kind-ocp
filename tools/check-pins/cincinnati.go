@@ -16,22 +16,25 @@ import (
 	"strings"
 
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
+	"github.com/guzalv/kind-ocp/internal/payload"
 )
 
-// The openshift/api source: the Cincinnati update graph's stable-<minor>
-// channel names the newest stable payload, and the payload image
-// records every component's source commit in its
-// release-manifests/image-references. The checker resolves that chain
-// to the openshift/api commit the newest stable payload ships, then
-// compares the consumed CRD manifests' content between the pinned
-// module and that commit. Bare commit movement is noise: only a
-// manifest whose bytes differ is drift.
+// The Cincinnati update graph is the source of two checks. The
+// openshift/api check resolves the stable-<minor> channel's newest
+// payload to the openshift/api commit it ships, then compares the
+// consumed CRD manifests' content between the pinned module and that
+// commit. Bare commit movement is noise: only a manifest whose bytes
+// differ is drift. The tracked-payload check resolves the same kind
+// of channel to the payload itself: the channel's newest payload
+// against the identity internal/payload records — the provenance
+// source the operator layers' re-pins derive from, and the
+// newer-payload signal a bump starts from.
 //
 // Channel discipline: only a stable-<minor> channel is ever consulted —
 // candidate and fast channels preview unreleased content, EUS channels
 // reorder the same payloads, and release-X.Y branch heads move with
 // every merge. The URL builder refuses any channel that is not
-// stable-<minor>, so the discipline holds even if the constant is
+// stable-<minor>, so the discipline holds even if a constant is
 // edited carelessly.
 const (
 	// cincinnatiGraphURL is the Cincinnati update graph endpoint.
@@ -120,7 +123,7 @@ func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 	if err != nil {
 		return unknownResult("the Cincinnati graph fetch failed: %v", err), nil
 	}
-	version, payloadRef, err := newestStablePayload(graphBody)
+	version, payloadRef, err := newestStablePayload(graphBody, trackedStableChannel)
 	if err != nil {
 		return unknownResult("%v", err), nil
 	}
@@ -157,6 +160,145 @@ func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 	}, nil
 }
 
+// payloadHosts lists exactly the hosts the tracked-payload check
+// consults: the Cincinnati graph and the payload registry (whose blob
+// requests redirect to CDN hosts under *.quay.io).
+var payloadHosts = []string{
+	"api.openshift.com",
+	"quay.io", "*.quay.io",
+}
+
+// trackedPayloadSourceLocations are the payload components the
+// operator layers' re-pins derive from, keyed the way the
+// image-references lookup works: by source location, not by tag
+// name. kube-rbac-proxy is on the list because the machine-config
+// layer's sidecar pin must be re-decided against what the payload's
+// MCO renders, and the payload's own kube-rbac-proxy component is
+// that decision's alternative.
+var trackedPayloadSourceLocations = []string{
+	"https://github.com/openshift/service-ca-operator",
+	"https://github.com/openshift/machine-config-operator",
+	"https://github.com/openshift/kube-rbac-proxy",
+}
+
+// payloadComponent is one component of a payload's image-references:
+// the tag name it ships under, the commit its source location built
+// from, and the digest of the image the payload carries for it.
+type payloadComponent struct {
+	name   string
+	commit string
+	digest string // bare hex, without the sha256: prefix
+}
+
+// checkTrackedPayload runs the tracked-payload provenance check
+// (production: internal/payload's tracked identity). It returns an
+// error only for a broken tool constant — a tracked channel that is
+// not a stable-<minor> name; every upstream problem is an unknown
+// result.
+func checkTrackedPayload(ctx context.Context, c *boundedClient) (result, error) {
+	return checkTrackedPayloadAgainst(ctx, c, payload.TrackedChannel, payload.TrackedPayload)
+}
+
+// checkTrackedPayloadAgainst is checkTrackedPayload with the tracked
+// identity as parameters, so the tests run the walk against
+// fixture identities — the production digest addresses bytes the
+// unit suite cannot embed.
+func checkTrackedPayloadAgainst(ctx context.Context, c *boundedClient, channel, trackedPayload string) (result, error) {
+	graphURL, err := stableChannelGraphURL(channel)
+	if err != nil {
+		return result{}, err
+	}
+	graphBody, err := c.get(ctx, graphURL)
+	if err != nil {
+		return unknownResult("the %s graph fetch failed: %v", channel, err), nil
+	}
+	version, payloadRef, err := newestStablePayload(graphBody, channel)
+	if err != nil {
+		return unknownResult("%v", err), nil
+	}
+	comps, err := payloadComponents(ctx, c, payloadRef, trackedPayloadSourceLocations)
+	if err != nil {
+		return unknownResult("%v", err), nil
+	}
+	describe := func() string {
+		parts := make([]string, 0, len(trackedPayloadSourceLocations))
+		for _, loc := range trackedPayloadSourceLocations {
+			comp := comps[loc]
+			parts = append(parts, fmt.Sprintf("%s to commit %s (image sha256:%s)", comp.name, abbrev(comp.commit), abbrev(comp.digest)))
+		}
+		return strings.Join(parts, ", ")
+	}
+	if payloadRef == trackedPayload {
+		return result{
+			state:  stateCurrent,
+			reason: fmt.Sprintf("the newest payload in %s is %s, the tracked payload %s, and its image-references map %s", channel, version, payloadDigestTail(trackedPayload), describe()),
+		}, nil
+	}
+	return result{
+		state: stateDrifted,
+		details: []driftDetail{{
+			kind: driftNewerRelease,
+			text: fmt.Sprintf("the newest payload in %s is %s (%s), not the tracked %s: its image-references map %s — the bump signal; a re-pin follows the payload-source procedure and the deployed-image source decision recorded in docs/PLAN.md §17",
+				channel, version, payloadDigestTail(payloadRef), payloadDigestTail(trackedPayload), describe()),
+		}},
+	}, nil
+}
+
+// payloadDigestTail abbreviates one payload reference's digest for a
+// report line: abbrev alone would truncate the whole reference at its
+// eighth byte ("quay.io/…"), which names nothing.
+func payloadDigestTail(ref string) string {
+	_, digest, _ := strings.Cut(ref, "@sha256:")
+	return "ocp-release@sha256:" + abbrev(digest)
+}
+
+// payloadComponents resolves one payload reference to the components
+// its image-references map to the given source locations: the shared
+// image-references read, plus a per-location exactly-one-match
+// lookup. Zero or several tags claiming a location, a commit that is
+// not a full 40-hex SHA, or a from reference that is not
+// digest-addressed, is an unknown result — the same ambiguity
+// discipline the openshift/api lookup holds: the checker never
+// guesses which tag is the component.
+func payloadComponents(ctx context.Context, c *boundedClient, payloadRef string, locations []string) (map[string]payloadComponent, error) {
+	refsBody, err := payloadImageReferences(ctx, c, payloadRef)
+	if err != nil {
+		return nil, err
+	}
+	var refs imageReferences
+	if err := json.Unmarshal(refsBody, &refs); err != nil {
+		return nil, fmt.Errorf("the payload's image-references does not parse: %v", err)
+	}
+	out := make(map[string]payloadComponent, len(locations))
+	for _, loc := range locations {
+		matches := 0
+		var comp payloadComponent
+		for _, tag := range refs.Spec.Tags {
+			if tag.Annotations[sourceLocationAnnotation] != loc {
+				continue
+			}
+			matches++
+			comp = payloadComponent{name: tag.Name, commit: tag.Annotations[commitIDAnnotation]}
+			_, digestPart, found := strings.Cut(tag.From.Name, "@sha256:")
+			if !found || !digestHex.MatchString(digestPart) {
+				return nil, fmt.Errorf("the payload's %s component carries image %q, not a sha256-digest-addressed reference", loc, tag.From.Name)
+			}
+			comp.digest = digestPart
+		}
+		switch {
+		case matches == 0:
+			return nil, fmt.Errorf("the payload's image-references carries no component built from %s", loc)
+		case matches > 1:
+			return nil, fmt.Errorf("the payload's image-references carries %d components built from %s; the component is ambiguous", matches, loc)
+		}
+		if !fullHex.MatchString(comp.commit) {
+			return nil, fmt.Errorf("the payload's %s component carries commit %q, not a full 40-hex SHA", loc, comp.commit)
+		}
+		out[loc] = comp
+	}
+	return out, nil
+}
+
 // stableChannelGraphURL builds the graph URL for one channel,
 // enforcing the channel discipline before any request exists to
 // issue.
@@ -176,13 +318,12 @@ type cincinnatiGraph struct {
 	} `json:"nodes"`
 }
 
-// newestStablePayload reduces the tracked channel's graph to its
-// newest release: the node with the highest X.Y.Z version. Nodes with
-// other version shapes are skipped; a graph with no GA node, or a
-// newest node whose payload is not the public OCP release image by
-// digest, is an unknown result.
-func newestStablePayload(graphBody []byte) (version, payloadRef string, err error) {
-	channel := trackedStableChannel
+// newestStablePayload reduces one channel's graph to its newest
+// release: the node with the highest X.Y.Z version. Nodes with other
+// version shapes are skipped; a graph with no GA node, or a newest
+// node whose payload is not the public OCP release image by digest,
+// is an unknown result.
+func newestStablePayload(graphBody []byte, channel string) (version, payloadRef string, err error) {
 	var graph cincinnatiGraph
 	if err := json.Unmarshal(graphBody, &graph); err != nil {
 		return "", "", fmt.Errorf("the %s graph does not parse as JSON: %v", channel, err)
@@ -256,65 +397,79 @@ type registryManifest struct {
 }
 
 // imageReferences is the subset of a payload's image-references file
-// the component lookup reads: the tags with their build annotations.
+// the component lookup reads: the tags with their build annotations
+// and their digest-addressed from references.
 type imageReferences struct {
 	Spec struct {
 		Tags []struct {
 			Name        string            `json:"name"`
 			Annotations map[string]string `json:"annotations"`
+			From        struct {
+				Name string `json:"name"`
+			} `json:"from"`
 		} `json:"tags"`
 	} `json:"spec"`
 }
 
-// payloadOpenShiftAPICommit resolves one payload reference to the
-// openshift/api commit it ships: fetch the payload manifest and its
-// last layer (both verified against the digests that addressed them),
-// and read the openshift/api component's commit annotation out of the
-// layer's image-references. Exactly one component must claim the
-// openshift/api source location — zero or several is an unknown
-// result, never a guess. A layer that is oversized, not the manifests
-// layer, or not hash-consistent is an unknown result too: the checker
-// reads the one layout the current upstream build produces.
-func payloadOpenShiftAPICommit(ctx context.Context, c *boundedClient, payloadRef string) (string, error) {
+// payloadImageReferences resolves one payload reference to its
+// release-manifests/image-references body: fetch the payload manifest
+// and its last layer (both verified against the digests that
+// addressed them), and extract the image-references file out of the
+// layer. The layer is exactly the one the current upstream build
+// produces — oversized, not last, not hash-consistent, or missing the
+// file are all unknown results: the checker reads the one layout
+// there is, never a guess at a restructured one.
+func payloadImageReferences(ctx context.Context, c *boundedClient, payloadRef string) ([]byte, error) {
 	digest := strings.TrimPrefix(payloadRef, payloadRefPrefix)
 	manifestBody, err := c.getWith(ctx, payloadRegistry+"/manifests/"+digest, manifestAccept)
 	if err != nil {
-		return "", fmt.Errorf("reading the payload image's manifest: %v", err)
+		return nil, fmt.Errorf("reading the payload image's manifest: %v", err)
 	}
 	if err := verifyDigest(manifestBody, digest); err != nil {
-		return "", fmt.Errorf("the payload image's manifest: %v", err)
+		return nil, fmt.Errorf("the payload image's manifest: %v", err)
 	}
 	var manifest registryManifest
 	if err := json.Unmarshal(manifestBody, &manifest); err != nil {
-		return "", fmt.Errorf("the payload image's manifest does not parse: %v", err)
+		return nil, fmt.Errorf("the payload image's manifest does not parse: %v", err)
 	}
 	if len(manifest.Manifests) > 0 {
-		return "", fmt.Errorf("the payload digest resolved to a multi-arch manifest index, not a single-arch manifest: a shape the checker does not follow")
+		return nil, fmt.Errorf("the payload digest resolved to a multi-arch manifest index, not a single-arch manifest: a shape the checker does not follow")
 	}
 	if len(manifest.Layers) == 0 {
-		return "", fmt.Errorf("the payload image's manifest carries no layers")
+		return nil, fmt.Errorf("the payload image's manifest carries no layers")
 	}
 	layer := manifest.Layers[len(manifest.Layers)-1]
 	if !strings.HasPrefix(layer.Digest, "sha256:") || !digestHex.MatchString(strings.TrimPrefix(layer.Digest, "sha256:")) {
-		return "", fmt.Errorf("the payload image's manifest carries an invalid layer digest %q", layer.Digest)
+		return nil, fmt.Errorf("the payload image's manifest carries an invalid layer digest %q", layer.Digest)
 	}
 	if layer.Size > c.maxBody {
-		return "", fmt.Errorf("the payload image's last layer is %d bytes, past the %d-byte body cap: not the ~2 MB release-manifests layer the current upstream build appends",
+		return nil, fmt.Errorf("the payload image's last layer is %d bytes, past the %d-byte body cap: not the ~2 MB release-manifests layer the current upstream build appends",
 			layer.Size, c.maxBody)
 	}
 	blob, err := c.get(ctx, payloadRegistry+"/blobs/"+layer.Digest)
 	if err != nil {
-		return "", fmt.Errorf("reading the payload image's layer %s: %v", abbrev(layer.Digest), err)
+		return nil, fmt.Errorf("reading the payload image's layer %s: %v", abbrev(layer.Digest), err)
 	}
 	if err := verifyDigest(blob, layer.Digest); err != nil {
-		return "", fmt.Errorf("the payload image's layer %s: %v", abbrev(layer.Digest), err)
+		return nil, fmt.Errorf("the payload image's layer %s: %v", abbrev(layer.Digest), err)
 	}
 	refsBody, found, err := imageReferencesFromLayer(blob)
 	if err != nil {
-		return "", fmt.Errorf("reading %s out of the payload image's last layer: %v", imageReferencesPath, err)
+		return nil, fmt.Errorf("reading %s out of the payload image's last layer: %v", imageReferencesPath, err)
 	}
 	if !found {
-		return "", fmt.Errorf("the payload image's last layer does not carry %s: an older or restructured build is a layout the checker does not guess from", imageReferencesPath)
+		return nil, fmt.Errorf("the payload image's last layer does not carry %s: an older or restructured build is a layout the checker does not guess from", imageReferencesPath)
+	}
+	return refsBody, nil
+}
+
+// payloadOpenShiftAPICommit resolves one payload reference to the
+// openshift/api commit it ships: the shared image-references read,
+// plus the openshift/api component's exactly-one-match lookup.
+func payloadOpenShiftAPICommit(ctx context.Context, c *boundedClient, payloadRef string) (string, error) {
+	refsBody, err := payloadImageReferences(ctx, c, payloadRef)
+	if err != nil {
+		return "", err
 	}
 	return openShiftAPICommitFromReferences(refsBody)
 }

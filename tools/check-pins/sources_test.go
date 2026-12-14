@@ -128,6 +128,24 @@ func strimziTestClient(tr *fakeTransport) *boundedClient {
 	return c
 }
 
+// trackedPayloadTestClient builds the tracked-payload checker's
+// client the same way, over the payload hosts its graph and registry
+// reads run under.
+func trackedPayloadTestClient(tr *fakeTransport) *boundedClient {
+	c := newBoundedClient(tr, payloadHosts...)
+	c.sleep = (&recordedSleeper{}).sleep
+	return c
+}
+
+// existenceTestClient builds the existence gate's client the same
+// way, over the three registries' hosts.
+func existenceTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
+	c := newBoundedClient(tr, existenceHosts...)
+	sleeper := &recordedSleeper{}
+	c.sleep = sleeper.sleep
+	return c, sleeper
+}
+
 // strimziOPMTestClient builds the Strimzi catalog-server image
 // checker's client the same way, over the quay.io allowlist its
 // registry read (and any token handshake) runs under.
@@ -135,6 +153,49 @@ func strimziOPMTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, quayPinsHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
+}
+
+// doubled repeats every queue's responses once, so two checks can
+// consult the same fixture flow: both Cincinnati entries — the
+// openshift/api comparison and the tracked-payload provenance walk —
+// fetch the same graph, payload manifest, and layer.
+func doubled(queues map[string][]fakeResponse) map[string][]fakeResponse {
+	out := make(map[string][]fakeResponse, len(queues))
+	for u, responses := range queues {
+		out[u] = append(append([]fakeResponse{}, responses...), responses...)
+	}
+	return out
+}
+
+// existenceCannedFiles serves every real pinned image digest's
+// manifest read for the run-level report. quay.io and docker.io
+// targets are served directly (their public repositories' behavior);
+// the two that challenge anonymous reads — ghcr.io, and quay.io's
+// redhat-user-workloads namespace — exercise the full
+// 401 → anonymous token → authorized-retry handshake, so the
+// run-level report proves the machinery end to end. It returns the
+// handshake queues (first read refused, retry served) and the files
+// everything else reads through.
+func existenceCannedFiles(t *testing.T) (queues map[string][]fakeResponse, files map[string]fakeResponse) {
+	t.Helper()
+	queues = map[string][]fakeResponse{}
+	files = map[string]fakeResponse{}
+	body := manifestWithLayers("canned existence fixture body")
+	for _, target := range existenceTargets() {
+		manifestURL, repo, reg, err := pinnedDigestURL(target.ref)
+		if err != nil {
+			t.Fatalf("the real pin %q does not parse: %v", target.ref, err)
+		}
+		githubChallenges := reg.auth.service == "ghcr.io"
+		redhatChallenges := reg.auth.service == quayAuthService && strings.HasPrefix(repo, "redhat-user-workloads/")
+		if !githubChallenges && !redhatChallenges {
+			files[manifestURL] = fakeResponse{status: 200, body: body}
+			continue
+		}
+		queues[manifestURL] = []fakeResponse{{status: 401}, {status: 200, body: body}}
+		files[anonymousTokenURL(reg.auth, repo)] = fakeResponse{status: 200, body: quayTokenJSON("fixture-anonymous-token")}
+	}
+	return queues, files
 }
 
 // graphFor renders a stable-channel graph whose newest node is the
@@ -231,6 +292,50 @@ func imageReferencesLayer(apiCommit string) string {
 		return layerWithTags(otherComponentTag())
 	}
 	return layerWithTags(apiComponentTag(apiCommit), otherComponentTag())
+}
+
+// The tracked-payload fixture components: fabricated commits and
+// digests in the shapes the live imageReferences carry (full 40-hex
+// commits, bare 64-hex digests), one per tracked source location.
+var (
+	fixtureServiceCACommit = strings.Repeat("1", 40)
+	fixtureMCOCommit       = strings.Repeat("2", 40)
+	fixtureKRPCommit       = strings.Repeat("3", 40)
+	fixtureServiceCADigest = strings.Repeat("4", 64)
+	fixtureMCODigest       = strings.Repeat("5", 64)
+	fixtureKRPDigest       = strings.Repeat("6", 64)
+)
+
+// operatorComponentTag renders one image-references tag built from
+// one of the tracked operator source locations, with its commit
+// annotation and digest-addressed from reference.
+func operatorComponentTag(name, sourceLocation, commit, digest string) string {
+	return fmt.Sprintf(`{"name":%q,"from":{"kind":"DockerImage","name":"quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:%s"},"annotations":{"io.openshift.build.source-location":%q,"io.openshift.build.commit.id":%q}}`,
+		name, digest, sourceLocation, commit)
+}
+
+// trackedPayloadComponents is the fixture component set, aligned by
+// index with trackedPayloadSourceLocations.
+func trackedPayloadComponents() []struct{ name, commit, digest string } {
+	return []struct{ name, commit, digest string }{
+		{"service-ca-operator", fixtureServiceCACommit, fixtureServiceCADigest},
+		{"machine-config-operator", fixtureMCOCommit, fixtureMCODigest},
+		{"kube-rbac-proxy", fixtureKRPCommit, fixtureKRPDigest},
+	}
+}
+
+// trackedPayloadLayer renders the gzipped release-manifests layer both
+// Cincinnati checks read: the openshift/api component at apiCommit
+// plus the three tracked operator components. The fixture mirrors the
+// trackedPayloadSourceLocations table by index, so a location added
+// without a fixture component fails loudly as a missing component.
+func trackedPayloadLayer(apiCommit string) string {
+	tags := []string{apiComponentTag(apiCommit), otherComponentTag()}
+	comps := trackedPayloadComponents()
+	for i, comp := range comps {
+		tags = append(tags, operatorComponentTag(comp.name, trackedPayloadSourceLocations[i], comp.commit, comp.digest))
+	}
+	return layerWithTags(tags...)
 }
 
 // testFixturePayloadVersion is the release version the canned graphs
@@ -618,18 +723,31 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 
 // cannedSourcesTransport serves canned sources under which every
 // landed check completes a real comparison against the real pins:
-// eight checkers classify current; OLM, the Quay :master pins, the
-// Strimzi catalog server image, and the monitoring catalog server
-// and Prometheus operand images classify drifted (synthetic bodies
-// cannot hash to the production reviewed digests), pinning the
-// contract that a drifted entry still completes the report, exit 0.
-// The monitoring opm pin holds the same value as the Strimzi
-// example's, so its manifest URL is already served; the monitoring
-// crane pin holds the same module and version as the CO proof's, so
-// the one crane listing serves all three entries.
+// nine checkers classify current; OLM, the Quay :master pins, the
+// tracked payload (the canned graph's newest payload is the fixture,
+// not the real tracked digest — the bytes the real one addresses
+// cannot be embedded), the Strimzi catalog server image, and the
+// monitoring catalog server and Prometheus operand images classify
+// drifted (synthetic bodies cannot hash to the production reviewed
+// digests), pinning the contract that a drifted entry still completes
+// the report, exit 0 — as long as every pinned digest resolves, which
+// the existence gate's canned responses are all served to do. The
+// monitoring opm pin holds the same value as the Strimzi example's,
+// so its manifest URL is already served; the monitoring crane pin
+// holds the same module and version as the CO proof's, so the one
+// crane listing serves all three entries.
 func cannedSourcesTransport(t *testing.T) *fakeTransport {
+	t.Helper()
+	queues := doubled(newCincinnatiFixture(trackedPayloadLayer(openshiftapicrds.ModuleCommit)).queues())
+	existenceQueues, existenceFiles := existenceCannedFiles(t)
+	for u, responses := range existenceQueues {
+		if _, clash := queues[u]; clash {
+			panic("canned fixture serves two queues for " + u)
+		}
+		queues[u] = responses
+	}
 	return &fakeTransport{
-		queues: cincinnatiQueues(openshiftapicrds.ModuleCommit),
+		queues: queues,
 		files: mergeFiles(
 			platformUpstreamFiles(t, nil),
 			serviceCACannedFiles(t, nil),
@@ -643,6 +761,7 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 			strimziReleaseFiles(strimziCurrentListing()),
 			strimziOPMCannedFiles(t),
 			monitoringPrometheusCannedFiles(t),
+			existenceFiles,
 		),
 	}
 }

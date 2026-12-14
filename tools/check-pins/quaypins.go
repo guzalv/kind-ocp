@@ -47,6 +47,18 @@ const (
 	quayAuthEndpoint = "https://quay.io/v2/auth"
 )
 
+// registryAuth is one registry's anonymous-read shape: the endpoint
+// and service name its bearer-token handshake uses. The pinned-image
+// existence gate reads three registries through this shape
+// (existence.go); the tag reads use the quay entry.
+type registryAuth struct {
+	endpoint string
+	service  string
+}
+
+// quayRegistryAuth is quay.io's anonymous handshake.
+var quayRegistryAuth = registryAuth{endpoint: quayAuthEndpoint, service: quayAuthService}
+
 // quayPinsHosts lists exactly the hosts the Quay :master check
 // consults: the quay.io registry API — both the manifest reads and
 // the anonymous auth endpoint its token handshake uses (manifest
@@ -156,7 +168,16 @@ func fetchQuayManifest(ctx context.Context, c *boundedClient, manifestURL, repos
 // value crosses only into the Authorization header of the retry; it
 // is never quoted in a diagnostic.
 func quayAnonymousToken(ctx context.Context, c *boundedClient, repository string) (string, error) {
-	body, err := c.get(ctx, quayTokenURL(repository))
+	return registryAnonymousToken(ctx, c, quayRegistryAuth, repository)
+}
+
+// registryAnonymousToken is quayAnonymousToken over any registry the
+// pinned-image table names: one anonymous pull-scoped token from the
+// registry's fixed token endpoint. The endpoint is a reviewed
+// constant per registry, not read from a WWW-Authenticate challenge —
+// the same fixed-endpoint discipline the quay handshake holds.
+func registryAnonymousToken(ctx context.Context, c *boundedClient, auth registryAuth, repository string) (string, error) {
+	body, err := c.get(ctx, anonymousTokenURL(auth, repository))
 	if err != nil {
 		return "", fmt.Errorf("obtaining the registry's anonymous read token: %w", err)
 	}
@@ -169,15 +190,21 @@ func quayAnonymousToken(ctx context.Context, c *boundedClient, repository string
 	return token.Token, nil
 }
 
+// anonymousTokenURL renders the anonymous token request URL for one
+// registry and repository.
+func anonymousTokenURL(auth registryAuth, repository string) string {
+	q := url.Values{
+		"service": {auth.service},
+		"scope":   {"repository:" + repository + ":pull"},
+	}
+	return auth.endpoint + "?" + q.Encode()
+}
+
 // quayTokenURL renders the anonymous token request URL for one
 // repository — the checker's and the tests' one spelling of it, so a
 // fixture can never drift from the handshake.
 func quayTokenURL(repository string) string {
-	q := url.Values{
-		"service": {quayAuthService},
-		"scope":   {"repository:" + repository + ":pull"},
-	}
-	return quayAuthEndpoint + "?" + q.Encode()
+	return anonymousTokenURL(quayRegistryAuth, repository)
 }
 
 // splitFloatingImage splits a floating name:tag reference into its

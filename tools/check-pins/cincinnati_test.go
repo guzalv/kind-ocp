@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
+	"github.com/guzalv/kind-ocp/internal/payload"
 )
 
 // TestStableChannelDiscipline pins the channel rule: only a
@@ -324,7 +326,7 @@ func TestNewestStablePayload(t *testing.T) {
 	t.Run("mixed minors and skipped shapes", func(t *testing.T) {
 		graph := fmt.Sprintf(`{"nodes":[{"version":"4.21.9","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.0-rc.1","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.18.44","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.10","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.9","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"}]}`,
 			older, newest, older, newest, older)
-		version, payload, err := newestStablePayload([]byte(graph))
+		version, payload, err := newestStablePayload([]byte(graph), trackedStableChannel)
 		if err != nil {
 			t.Fatalf("newestStablePayload: %v", err)
 		}
@@ -336,13 +338,13 @@ func TestNewestStablePayload(t *testing.T) {
 		}
 	})
 	t.Run("empty graph", func(t *testing.T) {
-		if _, _, err := newestStablePayload([]byte(`{"nodes":[]}`)); err == nil {
+		if _, _, err := newestStablePayload([]byte(`{"nodes":[]}`), trackedStableChannel); err == nil {
 			t.Error("an empty graph produced a payload, want an error")
 		}
 	})
 	t.Run("non-release payload", func(t *testing.T) {
 		graph := `{"nodes":[{"version":"4.22.10","payload":"registry.example/other@sha256:` + newest + `"}]}`
-		if _, _, err := newestStablePayload([]byte(graph)); err == nil {
+		if _, _, err := newestStablePayload([]byte(graph), trackedStableChannel); err == nil {
 			t.Error("a foreign payload produced a result, want an error")
 		}
 	})
@@ -562,4 +564,203 @@ func TestImageReferencesScanIsBounded(t *testing.T) {
 			t.Errorf("a boundary-cut scan reported the file found: body %q", body)
 		}
 	})
+}
+
+// The tracked-payload provenance walk, current path: the channel's
+// newest payload is the tracked identity, and its image-references map
+// all three tracked components to full commits and digest-addressed
+// images — current, naming the channel, the version, the payload
+// digest, and every component's commit and digest.
+func TestCheckTrackedPayloadCurrent(t *testing.T) {
+	fixture := newCincinnatiFixture(trackedPayloadLayer(openshiftapicrds.ModuleCommit))
+	tracked := "quay.io/openshift-release-dev/ocp-release@sha256:" + fixture.payloadDigest
+	tr := &fakeTransport{queues: fixture.queues()}
+	c := trackedPayloadTestClient(tr)
+	res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, tracked)
+	if err != nil {
+		t.Fatalf("checkTrackedPayloadAgainst: %v", err)
+	}
+	if res.state != stateCurrent {
+		t.Fatalf("state = %v, want current; reason %q, details %+v", res.state, res.reason, res.details)
+	}
+	// Exactly the three protocol requests ran: graph, payload
+	// manifest, image-references layer.
+	if got := tr.requestCount(); got != 3 {
+		t.Errorf("the check made %d requests, want 3 (graph, manifest, layer)", got)
+	}
+	for _, want := range []string{
+		payload.TrackedChannel,
+		testFixturePayloadVersion,
+		"service-ca-operator to commit " + abbrev(fixtureServiceCACommit) + " (image sha256:" + abbrev(fixtureServiceCADigest) + ")",
+		"machine-config-operator to commit " + abbrev(fixtureMCOCommit) + " (image sha256:" + abbrev(fixtureMCODigest) + ")",
+		"kube-rbac-proxy to commit " + abbrev(fixtureKRPCommit) + " (image sha256:" + abbrev(fixtureKRPDigest) + ")",
+	} {
+		if !strings.Contains(res.reason, want) {
+			t.Errorf("the current reason does not name %q: %s", want, res.reason)
+		}
+	}
+}
+
+// The newer-payload detector: the channel's newest payload differs
+// from the tracked identity, so the entry drifts (advisory) naming the
+// new version, digest, and the three components' commits and digests —
+// the bump signal the payload-source procedure starts from.
+func TestCheckTrackedPayloadDriftedNamesTheNewerPayload(t *testing.T) {
+	fixture := newCincinnatiFixture(trackedPayloadLayer(openshiftapicrds.ModuleCommit))
+	tracked := "quay.io/openshift-release-dev/ocp-release@sha256:" + strings.Repeat("9", 64)
+	tr := &fakeTransport{queues: fixture.queues()}
+	c := trackedPayloadTestClient(tr)
+	res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, tracked)
+	if err != nil {
+		t.Fatalf("checkTrackedPayloadAgainst: %v", err)
+	}
+	if res.state != stateDrifted || len(res.details) != 1 || res.details[0].kind != driftNewerRelease {
+		t.Fatalf("state %v, details %+v, want drifted with one newer-release detail", res.state, res.details)
+	}
+	detail := res.details[0].text
+	for _, want := range []string{
+		"the newest payload in " + payload.TrackedChannel + " is " + testFixturePayloadVersion,
+		"ocp-release@sha256:" + abbrev(fixture.payloadDigest),
+		payloadDigestTail(tracked),
+		"service-ca-operator to commit " + abbrev(fixtureServiceCACommit),
+		"machine-config-operator to commit " + abbrev(fixtureMCOCommit),
+		"kube-rbac-proxy to commit " + abbrev(fixtureKRPCommit),
+	} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("the drift detail does not name %q: %s", want, detail)
+		}
+	}
+}
+
+// TestCheckTrackedPayloadUnknownShapes pins the ambiguity discipline
+// on every unclassifiable shape: an outage, a graph with no GA node, a
+// payload whose image-references is missing a tracked component, a
+// duplicated component, a short commit, and a component whose image
+// is not digest-addressed are all unknown results naming the broken
+// invariant — never a guess, never drift.
+func TestCheckTrackedPayloadUnknownShapes(t *testing.T) {
+	duplicatedSCA := layerWithTags(
+		operatorComponentTag("service-ca-operator", trackedPayloadSourceLocations[0], strings.Repeat("7", 40), strings.Repeat("7", 64)),
+		operatorComponentTag("service-ca-operator-again", trackedPayloadSourceLocations[0], strings.Repeat("8", 40), strings.Repeat("8", 64)),
+		operatorComponentTag("machine-config-operator", trackedPayloadSourceLocations[1], fixtureMCOCommit, fixtureMCODigest),
+		operatorComponentTag("kube-rbac-proxy", trackedPayloadSourceLocations[2], fixtureKRPCommit, fixtureKRPDigest),
+	)
+	shortCommit := layerWithTags(
+		operatorComponentTag("service-ca-operator", trackedPayloadSourceLocations[0], "abc", fixtureServiceCADigest),
+		operatorComponentTag("machine-config-operator", trackedPayloadSourceLocations[1], fixtureMCOCommit, fixtureMCODigest),
+		operatorComponentTag("kube-rbac-proxy", trackedPayloadSourceLocations[2], fixtureKRPCommit, fixtureKRPDigest),
+	)
+	floatingFrom := layerWithTags(
+		`{"name":"service-ca-operator","from":{"kind":"DockerImage","name":"quay.io/openshift-release-dev/ocp-v5.0-art-dev:latest"},"annotations":{"io.openshift.build.source-location":`+quote(trackedPayloadSourceLocations[0])+`,"io.openshift.build.commit.id":`+quote(fixtureServiceCACommit)+`}}`,
+		operatorComponentTag("machine-config-operator", trackedPayloadSourceLocations[1], fixtureMCOCommit, fixtureMCODigest),
+		operatorComponentTag("kube-rbac-proxy", trackedPayloadSourceLocations[2], fixtureKRPCommit, fixtureKRPDigest),
+	)
+	missingComponent := imageReferencesLayer(openshiftapicrds.ModuleCommit)
+	cases := []struct {
+		name   string
+		queues func() map[string][]fakeResponse
+		reason string
+	}{
+		{
+			name: "the graph fetch fails",
+			queues: func() map[string][]fakeResponse {
+				url, err := stableChannelGraphURL(payload.TrackedChannel)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return map[string][]fakeResponse{url: {{status: 503, body: "down"}}}
+			},
+			reason: "graph fetch failed",
+		},
+		{
+			name: "the graph carries no GA release",
+			queues: func() map[string][]fakeResponse {
+				url, err := stableChannelGraphURL(payload.TrackedChannel)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return map[string][]fakeResponse{url: {{status: 200, body: `{"nodes":[{"version":"5.0.0-rc.1","payload":"quay.io/openshift-release-dev/ocp-release@sha256:` + strings.Repeat("c", 64) + `"}]}`}}}
+			},
+			reason: "carries no plain X.Y.Z release node",
+		},
+		{
+			name: "a tracked component is missing",
+			queues: func() map[string][]fakeResponse {
+				return newCincinnatiFixture(missingComponent).queues()
+			},
+			reason: "carries no component built from " + trackedPayloadSourceLocations[0],
+		},
+		{
+			name: "a tracked component is duplicated",
+			queues: func() map[string][]fakeResponse {
+				return newCincinnatiFixture(duplicatedSCA).queues()
+			},
+			reason: "2 components built from " + trackedPayloadSourceLocations[0],
+		},
+		{
+			name: "a tracked component carries a short commit",
+			queues: func() map[string][]fakeResponse {
+				return newCincinnatiFixture(shortCommit).queues()
+			},
+			reason: "not a full 40-hex SHA",
+		},
+		{
+			name: "a tracked component's image is not digest-addressed",
+			queues: func() map[string][]fakeResponse {
+				return newCincinnatiFixture(floatingFrom).queues()
+			},
+			reason: "not a sha256-digest-addressed reference",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &fakeTransport{queues: tc.queues()}
+			c := trackedPayloadTestClient(tr)
+			res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, "quay.io/openshift-release-dev/ocp-release@sha256:"+strings.Repeat("9", 64))
+			if err != nil {
+				t.Fatalf("an unexpected shape failed the run: %v", err)
+			}
+			if res.state != stateUnknown {
+				t.Fatalf("state = %v, want unknown; details %+v", res.state, res.details)
+			}
+			if !strings.Contains(res.reason, tc.reason) {
+				t.Errorf("the unknown reason %q does not name %q", res.reason, tc.reason)
+			}
+		})
+	}
+}
+
+// TestCheckTrackedPayloadRefusesANonStableChannel pins the structural
+// failure: a tracked channel constant that is not a stable-<minor>
+// name fails the run before any request exists to issue.
+func TestCheckTrackedPayloadRefusesANonStableChannel(t *testing.T) {
+	c := trackedPayloadTestClient(&fakeTransport{})
+	_, err := checkTrackedPayloadAgainst(context.Background(), c, "fast-5.0", payload.TrackedPayload)
+	if err == nil || !strings.Contains(err.Error(), "stable channels only") {
+		t.Fatalf("a non-stable tracked channel returned %v, want the channel-discipline refusal", err)
+	}
+}
+
+// TestTrackedPayloadConstantsParse holds the production tracked
+// identity to its own URL builders: the channel is a stable-<minor>
+// name and the payload is the public ocp-release image by digest, so
+// the production check can issue its requests.
+func TestTrackedPayloadConstantsParse(t *testing.T) {
+	if _, err := stableChannelGraphURL(payload.TrackedChannel); err != nil {
+		t.Errorf("the tracked channel %q is refused: %v", payload.TrackedChannel, err)
+	}
+	digest, ok := strings.CutPrefix(payload.TrackedPayload, payloadRefPrefix+"sha256:")
+	if !ok || !digestHex.MatchString(digest) {
+		t.Errorf("the tracked payload %q is not %ssha256:<digest>", payload.TrackedPayload, payloadRefPrefix)
+	}
+}
+
+// quote renders s as one JSON string — the test-side spelling of the
+// tag renderers' marshalling.
+func quote(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		panic("test bug: " + err.Error())
+	}
+	return string(b)
 }

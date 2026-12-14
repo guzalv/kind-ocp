@@ -17,6 +17,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
+	"github.com/guzalv/kind-ocp/internal/payload"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
 
@@ -35,11 +36,13 @@ func fixtureInventory(t *testing.T) []entry {
 func TestInventoryEntrySet(t *testing.T) {
 	want := []string{
 		"openshift/api CRDs (33 consumed manifests)",
+		"tracked release payload (the operator layers' provenance source)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
 		"machine-config operator (layer)",
+		"pinned image digest existence (internal/)",
 		"StackRox charts (example)",
 		"StackRox master-build family (consumer proof)",
 		"CO proof workload image pins (Quay :master feed)",
@@ -238,22 +241,24 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
 	wantState := map[string]state{
-		"openshift/api CRDs (33 consumed manifests)":       stateCurrent,
-		"kind node image and kind library":                 stateCurrent,
-		"OLM release and its configmap registry image":     stateDrifted,
-		"platform-objects managed content":                 stateCurrent,
-		"service-ca operator (layer)":                      stateCurrent,
-		"machine-config operator (layer)":                  stateCurrent,
-		"StackRox charts (example)":                        stateCurrent,
-		"StackRox master-build family (consumer proof)":    stateDrifted,
-		"CO proof workload image pins (Quay :master feed)": stateDrifted,
-		"CO proof crane (registry reader)":                 stateCurrent,
-		"Strimzi operator release (example)":               stateCurrent,
-		"Strimzi catalog server image (example)":           stateDrifted,
-		"Strimzi crane (registry reader)":                  stateCurrent,
-		"monitoring crane (registry reader)":               stateCurrent,
-		"monitoring catalog server image":                  stateDrifted,
-		"monitoring Prometheus operand image":              stateDrifted,
+		"openshift/api CRDs (33 consumed manifests)":                       stateCurrent,
+		"tracked release payload (the operator layers' provenance source)": stateDrifted,
+		"kind node image and kind library":                                 stateCurrent,
+		"OLM release and its configmap registry image":                     stateDrifted,
+		"platform-objects managed content":                                 stateCurrent,
+		"service-ca operator (layer)":                                      stateCurrent,
+		"machine-config operator (layer)":                                  stateCurrent,
+		"pinned image digest existence (internal/)":                        stateCurrent,
+		"StackRox charts (example)":                                        stateCurrent,
+		"StackRox master-build family (consumer proof)":                    stateDrifted,
+		"CO proof workload image pins (Quay :master feed)":                 stateDrifted,
+		"CO proof crane (registry reader)":                                 stateCurrent,
+		"Strimzi operator release (example)":                               stateCurrent,
+		"Strimzi catalog server image (example)":                           stateDrifted,
+		"Strimzi crane (registry reader)":                                  stateCurrent,
+		"monitoring crane (registry reader)":                               stateCurrent,
+		"monitoring catalog server image":                                  stateDrifted,
+		"monitoring Prometheus operand image":                              stateDrifted,
 	}
 	var wired []string
 	for _, e := range entries {
@@ -275,11 +280,13 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	}
 	want := []string{
 		"openshift/api CRDs (33 consumed manifests)",
+		"tracked release payload (the operator layers' provenance source)",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
 		"service-ca operator (layer)",
 		"machine-config operator (layer)",
+		"pinned image digest existence (internal/)",
 		"StackRox charts (example)",
 		"StackRox master-build family (consumer proof)",
 		"CO proof workload image pins (Quay :master feed)",
@@ -303,10 +310,15 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 	cases := []struct{ entry, file string }{
 		{"openshift/api CRDs (33 consumed manifests)", "internal/layers/openshiftapicrds/pin_gen.go"},
 		{"openshift/api CRDs (33 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
+		{"tracked release payload (the operator layers' provenance source)", "internal/payload/payload.go"},
+		{"tracked release payload (the operator layers' provenance source)", "tools/check-pins/cincinnati.go"},
 		{"OLM release and its configmap registry image", "internal/layers/olm/olm.go"},
 		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
 		{"service-ca operator (layer)", "internal/layers/serviceca/pins.go"},
 		{"machine-config operator (layer)", "internal/layers/machineconfig/pins.go"},
+		{"pinned image digest existence (internal/)", "internal/payload/payload.go"},
+		{"pinned image digest existence (internal/)", "internal/layers/sccadmission/render.go"},
+		{"pinned image digest existence (internal/)", "internal/verify/compliance/compliance.go"},
 		{"StackRox charts (example)", "examples/stackrox/chartpins/pins.go"},
 		{"StackRox master-build family (consumer proof)", "internal/verify/stackrox/pins.go"},
 		{"CO proof workload image pins (Quay :master feed)", "internal/verify/compliance/pins.go"},
@@ -439,6 +451,12 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 		openshiftapicrds.ModuleVersion+" (commit "+openshiftapicrds.ModuleCommit+")")
 	assertContains("openshift/api CRDs (33 consumed manifests)",
 		strconv.Itoa(len(openshiftapicrds.ModuleDigests))+" CRD manifest digests")
+	assertContains("tracked release payload (the operator layers' provenance source)", payload.TrackedChannel)
+	assertContains("tracked release payload (the operator layers' provenance source)",
+		payload.TrackedVersion+" "+payload.TrackedPayload)
+	for _, target := range existenceTargets() {
+		assertContains("pinned image digest existence (internal/)", target.ref)
+	}
 	assertContains("kind node image and kind library", config.DefaultKindNodeImage)
 	assertContains("kind node image and kind library", "sigs.k8s.io/kind v0.33.0")
 	assertContains("OLM release and its configmap registry image", olm.DefaultVersion)

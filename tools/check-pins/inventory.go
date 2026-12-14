@@ -17,6 +17,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
 	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
+	"github.com/guzalv/kind-ocp/internal/payload"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 	"github.com/guzalv/kind-ocp/internal/verify/stackrox"
 )
@@ -35,6 +36,16 @@ const (
 	// stateExcluded: no reviewed source policy; the entry carries the
 	// recorded reason instead of a checker.
 	stateExcluded
+	// stateMissing: a pinned image digest no longer resolves at its
+	// registry (the existence gate; 404 / manifest unknown) — not
+	// staleness but breakage: every create using the pin fails at
+	// rollout, so the run fails loudly.
+	stateMissing
+	// stateUnpullable: a pinned image digest is served only to
+	// authenticated pulls (the existence gate; 401/403 even with the
+	// anonymous token) — kind nodes pull anonymously, so every create
+	// using the pin fails at rollout and the run fails loudly.
+	stateUnpullable
 )
 
 // driftKind labels what moved, keeping same-tag digest changes
@@ -55,6 +66,12 @@ const (
 	// registry image untied from the OLM release's go.mod) — which
 	// pin moved is not implied, so it is not a newer release.
 	driftVersionMismatch driftKind = "version mismatch"
+	// The existence gate's detail kinds label resolution failures, not
+	// staleness: the pinned bytes are gone or unreadable, so every
+	// create using the pin fails at rollout.
+	driftMissingDigest     driftKind = "missing digest"
+	driftUnpullableDigest  driftKind = "not anonymously pullable"
+	driftUnreachableDigest driftKind = "unreachable"
 )
 
 // driftDetail is one drift line: its kind and its specifics.
@@ -126,6 +143,11 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 		monitoringImagePins = append(monitoringImagePins, fmt.Sprintf("%s -> %s", pin.Floating, pin.Digest))
 	}
 
+	existencePins := make([]string, 0, len(existenceTargets()))
+	for _, target := range existenceTargets() {
+		existencePins = append(existencePins, fmt.Sprintf("%s %s", target.what, target.ref))
+	}
+
 	return []entry{
 		{
 			name: "openshift/api CRDs (33 consumed manifests)",
@@ -136,6 +158,20 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			enforcing: "go.mod (github.com/openshift/api), internal/layers/openshiftapicrds/pin_gen.go (ModuleVersion, ModuleCommit, ModuleDigests), internal/layers/openshiftapicrds/openshiftapicrds.go (CRDSources), and tools/check-pins/cincinnati.go (trackedStableChannel, the stable minor compared against)",
 			bump:      "bump the go.mod github.com/openshift/api requirement, then make generate (re-derives the pin file); make test keeps the pin file and go.mod in sync; when the bump moves to a commit that renamed manifest paths (the weekly check reports manifests absent at the payload's commit — observed for 4.22.22's), update CRDSources in internal/layers/openshiftapicrds to the new paths in the same edit, or make generate cannot derive the pin file; when the bump moves to a newer release cycle, move trackedStableChannel in tools/check-pins/cincinnati.go to that cycle's stable minor",
 			check:     &sourceCheck{check: checkOpenShiftAPI, hosts: openshiftAPIHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "tracked release payload (the operator layers' provenance source)",
+			pins: []string{
+				fmt.Sprintf("channel %s", payload.TrackedChannel),
+				fmt.Sprintf("payload %s %s", payload.TrackedVersion, payload.TrackedPayload),
+			},
+			enforcing: "internal/payload/payload.go (TrackedChannel, TrackedVersion, TrackedPayload), tools/check-pins/cincinnati.go (trackedPayloadSourceLocations — the components the imageReferences lookup maps: service-ca-operator, machine-config-operator, kube-rbac-proxy)",
+			bump:      "a newer payload is the bump signal, not a bump: re-derive the component commits and digests from the new payload's image-references (the drift detail names them), then re-pin both operator layers together per docs/maintenance.md — the re-pin is STOP-gated on the owner's deployed-image source decision, whose branches docs/PLAN.md §17 records; move TrackedChannel, TrackedVersion, and TrackedPayload together, and only with the re-pin that deploys them",
+			check:     &sourceCheck{check: checkTrackedPayload, hosts: payloadHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",
@@ -217,6 +253,17 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 			enforcing: "internal/layers/machineconfig/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, KubeRbacProxyImage, KubeRbacProxyImageListDigest, SourceDigests), internal/payload (Version, FeatureGateStatus — the payload-wide gate entry shared with the service-ca layer), internal/layers/machineconfig/manifests/sources/*",
 			bump:      "the operator pair and the sidecar pair move on separate cadences. The operator: edit OperatorCommit and OperatorImage together in internal/layers/machineconfig/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move internal/payload's Version to the matching release (one source with the service-ca layer's — both layers write the same version-keyed FeatureGate entry), and register in internal/payload's FeatureGateStatus every gate the new commit's operator/controller/daemon queries (library-go's Enabled panics on an unregistered name). The sidecar (quay.io/brancz/kube-rbac-proxy): re-pin only from the same project's releases, and re-scan the executable on every repin per the §14 procedure — crane export the pinned digest, go version -m for the toolchain and module versions, govulncheck -mode binary for the findings with their reachability reasoned against the source (PLAN §15's security round is the shape to follow; the otel paths to name: baggage via k8s.io/apiserver/pkg/server/options, the trace SDK via apiserver/options → component-base/tracing, the trace API via component-base/metrics), and note that the sidecar pin moves every pool's rendered MachineConfig names (each role's base config embeds it in its on-node crio metrics proxy). Both: re-record the tools/check-pins/testdata fixtures for any tag that moved (the path derives from the tag), review the manifest diff like vendored content, then make test and the integration suite (the live layer proof)",
 			check:     &sourceCheck{check: checkMachineConfig, hosts: machineConfigHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name:      "pinned image digest existence (internal/)",
+			pins:      existencePins,
+			enforcing: "internal/payload/payload.go (TrackedPayload), internal/layers/serviceca/pins.go (OperatorImage), internal/layers/machineconfig/pins.go (OperatorImage, KubeRbacProxyImage), internal/layers/olm/olm.go (DefaultConfigmapRegistryImage), internal/layers/monitoring/monitoringpins/pins.go (BundleImage, CatalogServerImage, PrometheusImage, BuilderImage, ImagePins), internal/layers/sccadmission/render.go (DefaultBuilderImage), internal/layers/routeshim/render.go (DefaultBuilderImage), internal/verify/compliance/compliance.go (DefaultCatalogServerImage), internal/verify/compliance/pins.go (BundleImage, ImagePins), internal/verify/stackrox/pins.go (MainImage, CentralDBImage) — every digest-pinned registry image under internal/, read by tools/check-pins/existence.go (existenceTargets). The tag-provenance manifest-list digests (OperatorImageListDigest and kin) are excluded by policy: nothing pulls them, and the same-tag checks already report their deaths as drift",
+			bump:      "no bump procedure: the entry resolves what the pins already hold. A missing digest is that pin's emergency-repin procedure (docs/maintenance.md); a not-anonymously-pullable digest is a deployed-image source decision (docs/PLAN.md §17) — never a pull secret, never a silent substitution",
+			check:     &sourceCheck{check: checkImageDigests, hosts: existenceHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",

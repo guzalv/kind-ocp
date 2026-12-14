@@ -770,6 +770,53 @@ clusters 89 s, suite ~17 min.
   `.github/` was executed per `action/MOVE.md`, removed once it
   landed.
 
+- [x] **Released-payload pins — provenance, existence gate, newer-payload
+  detector.** Branch-independent groundwork for the re-pin (review
+  P0-2; owner decision 2026-12-11: pin released versions only — no CI
+  builds). internal/payload records the tracked payload identity —
+  the Cincinnati channel (stable-5.0), the version (5.0.4), and the
+  digest-pinned ocp-release image whose imageReferences map the
+  service-ca-operator, machine-config-operator, and kube-rbac-proxy
+  components to public commits — while `payload.Version` stays 5.2.0
+  (the emulated release moves only with the re-pin). check-pins gains
+  a payload-provenance entry that resolves the tracked channel
+  through the existing Cincinnati machinery, asserts exactly one
+  imageReferences tag per component, and classifies current (naming
+  the payload and all three components) or drifted-advisory (a newer
+  payload exists — the bump signal). check-pins also gains the
+  digest-existence gate (review P1-1): every registry image digest
+  pinned under internal/ resolves by digest against its registry
+  (quay.io, ghcr.io, docker.io) in the same run, with missing
+  (404) and not-anonymously-pullable (401/403 after the anonymous
+  token) distinguished from unreachable (unknown, advisory) — and the
+  two former FAIL the run naming the pin, its layer, and the failure
+  mode, where drift stays advisory. Design record: §17.
+
+- [ ] **Released-payload re-pin of both operator layers (STOP-gated).**
+  One increment, both layers: payload.Version is shared, the 5.2 MCO
+  refuses a mismatched images.json version, and the 5.0.4 service-ca
+  operator blocks on a version-matched FeatureGate entry, so a
+  staggered move cannot gate green between increments. The FIRST
+  action is the STOP: confirm the deployed-image source decision
+  (§17's branches) — under the mirror branch, the confirmation must
+  name a public repository anonymously serving the three payload
+  digests; unconfirmed, or the mirror not serving all three, the
+  round reports blocked with the decision request. Then: sources
+  re-fetched at the payload's component commits, images re-pinned to
+  the payload digests through the mirror, payload.Version → 5.0.4
+  with the FeatureGate table re-derived, the kube-rbac-proxy sidecar
+  re-decided against what the 5.0.4 MCO renders, check-pins repointed
+  from the release-5.2 branch head to the payload machinery, and
+  executable scans on every re-pinned image. Never a CI-build
+  fallback, never a pull secret, never a silent substitution.
+
+- [ ] **Released-payload docs.** maintenance.md's service-ca and
+  machine-config bump procedures rewritten for the payload source (a
+  bump starts from the newer-payload detector's report; the mirror
+  update is an owner action), the PLAN §17 record finalized with the
+  landed evidence, and reference.md's two layers' entries gain the
+  image source, version, and digest chain. README untouched.
+
 ## 8. Consumer GitHub Actions — design record
 
 The §7 roadmap item as built. Everything stages under `action/`
@@ -12044,3 +12091,157 @@ test-hygiene record describes the preflight as family-wide; that
 description is superseded by this record, not rewritten — history
 stays. Gates and live proofs: the roadmap item's Delivered
 paragraph above.
+
+## 17. Released-payload pins — design record
+
+The §7 roadmap item as scoped (run_00mxn9n0al, 2026-12-14). The
+problem: the service-ca and machine-config layers pin origin CI tag
+digests on the unreleased release-5.2 stream, and upstream
+garbage-collects them — four same-tag GCs in one week, each one
+killing creates between daily check-pins runs. The owner's 2026-12-11
+ruling: pin released versions only — no CI builds, no CI-build
+mirroring. The fix's shape: both layers' operator pins come from a
+released payload — stable-5.0's 5.0.4, the same payload the
+openshift/api CRDs already render from — so pinned digests are
+immutable release digests that do not vanish.
+
+### The verified facts (all probed live)
+
+1. stable-5.0's newest payload is 5.0.4,
+   `quay.io/openshift-release-dev/ocp-release@sha256:561d781f…`,
+   anonymously pullable (200). The graph also carries 5.0.0, 5.0.1,
+   5.0.3.
+2. Its imageReferences map all three components to public commits,
+   with images in `quay.io/openshift-release-dev/ocp-v5.0-art-dev`:
+   service-ca-operator ed872ba1 → sha256:0d52a930…,
+   machine-config-operator aa5d2b3b → sha256:c77801f7…,
+   kube-rbac-proxy 14b6905a → sha256:c3a8b314…. Both operator
+   commits are public on github.com/openshift, both render sets exist
+   at those commits, and the payload's own release-manifests carry
+   the components' rendered manifests (the re-render cross-check).
+3. ocp-v5.0-art-dev DENIES anonymous pulls: the anonymous token
+   carries `actions: []`, and the manifest read returns 401 before
+   and after the handshake. kind nodes pull anonymously (the
+   machine-config layer's pull-secret fixture is an empty
+   dockerconfigjson), so the payload digests cannot be the deployed
+   images as-is.
+4. The OKD fallback is exhausted: every OKD channel probed (four
+   channels, the origin release-controller graph, okd-content) is
+   empty or 4.10/4.15-era.
+5. The interim origin CI pins are alive today (MCO fadba34d,
+   service-ca af43e397, kube-rbac-proxy bb7c6fbf, all 200): the round
+   is preventive, not an outage. Until the re-pin lands, the
+   maintenance.md origin-CI procedure is the emergency path if an
+   interim pin dies.
+
+### The one open decision — the STOP
+
+The constraint set {pin released payload digests, kind nodes pull
+anonymously, no CI-build mirroring} is satisfiable only if the
+payload component images are served somewhere anonymous pulls can
+read. The branches:
+
+- **(a) Project-controlled public mirror serving the payload digests
+  unchanged.** A digest-preserving copy (skopeo/crane copy) keeps the
+  manifest digest, so the pinned digest remains the payload's
+  immutable release digest. Owner actions: create the public repo,
+  pull the three digests with an authenticated read of
+  ocp-v5.0-art-dev (requires Red Hat registry access — if the owner
+  cannot read that repo even authenticated, this branch dies too),
+  push, set retention, name the repo. Adopting (a) revises the
+  recorded reading of the 12-11 ruling ("rules out the
+  mirror-registry option" — a ruling that targeted CI builds). That
+  revision is the owner's to confirm; this round must not make it by
+  inference.
+- **(b) Keep origin CI images.** Contradicts "no CI builds";
+  rejected by the objective's own words, listed for completeness.
+- **(c) Land only the branch-independent work and park the re-pin.**
+  Contradicts the re-affirmed goal, but keeps every deliverable that
+  does not depend on the decision.
+
+**STOP rule (the re-pin increment's FIRST action, before any other
+work): confirm the branch.** Under (a) the confirmation must name the
+mirror repository, and the round probes it anonymously for all three
+payload digests. If the branch is unconfirmed, or the mirror does not
+exist and serve all three digests to anonymous pulls, the round
+reports blocked with the decision request. Never work around: no
+CI-build images, no pull secrets, no silent substitution, no partial
+work. If the owner confirms (b) or (c), the re-pin does not run and
+the round ends after the docs record.
+
+The structural correction to the original objective: its suggested
+service-ca-then-MCO order cannot gate green separately, so the re-pin
+is ONE coupled increment covering both layers — payload.Version is
+shared, the 5.2 MCO refuses an images.json or os-image ConfigMap
+whose version differs from its own, and the 5.0.4 service-ca operator
+blocks until a FeatureGate status entry matches its version. A
+staggered move leaves one layer's live gate red between increments.
+The "smaller render set first" order survives as the work order
+inside the increment (service-ca's render set first, then the MCO's
+eight manifests).
+
+### What increment 1 landed (2026-12-14)
+
+- internal/payload records the tracked identity: TrackedChannel
+  (stable-5.0), TrackedVersion (5.0.4), TrackedPayload (the
+  digest-pinned ocp-release image). Version stays 5.2.0 — the
+  tracked payload is the provenance source the re-pin derives from;
+  Version is the emulated release the layers deploy, and it moves
+  only with the re-pin.
+- check-pins' payload-provenance entry: resolves the tracked channel
+  through the existing Cincinnati machinery, reads
+  release-manifests/image-references out of the payload layer, and
+  asserts exactly one tag per tracked source location with a full
+  40-hex commit and a digest-addressed image (zero or several
+  matches is unknown, never a guess). Current names the channel,
+  version, payload digest, and all three components; a newer payload
+  drifts (advisory) naming the same for the new payload — the bump
+  signal.
+- The digest-existence gate (review P1-1): every registry image
+  digest pinned under internal/ resolves by digest against its
+  registry in the same run — 21 pins across quay.io, ghcr.io, and
+  docker.io (registry-1.docker.io API, auth.docker.io handshake).
+  The states are distinct: resolvable (200, proven a manifest),
+  missing (404 — fails the run), not-anonymously-pullable (401/403
+  even with the anonymous token — fails the run), unreachable
+  (network/5xx — unknown, advisory). The failing pin, its layer, and
+  the failure mode appear on stderr and in the report. Live proof:
+  exit 0 in 32 s, all 21 resolve, provenance current with fact 2's
+  values. §9's exit-semantics description ("exits 0 on any complete
+  report, non-zero only on structural failure") is superseded by
+  this record, not rewritten — history stays.
+- Boundaries the gate deliberately draws: only digest references
+  (deployed or provenance) — the tag-provenance manifest-list digests
+  (OperatorImageListDigest and kin) stay on the advisory same-tag
+  checks' path, because nothing pulls them and a re-published tag
+  already reports their deaths as drift; and internal/ only — the
+  kind node image pin (config/defaults.go) keeps its own
+  release-notes comparison. Two channel constants coexist
+  deliberately: cincinnati.go's trackedStableChannel (the
+  openshift/api comparison) and internal/payload's TrackedChannel
+  (the provenance source) are both stable-5.0 today, each reported
+  with the channel it consulted; when the re-pin moves the layers,
+  TrackedChannel moves with them.
+
+### Pending authorized-session edit
+
+The pins-stale workflow's header comment still describes the old
+advisory-only exit semantics; the objective authorized the
+comment-only update, but the workflow-session guard refuses edits
+under the workflows directory (the staged-move discipline, §8's
+precedent). The exact replacement — a normal session applies it
+verbatim, and the workflow contract test stays green (it pins no
+comment text):
+
+    # Pins-staleness CI (PLAN.md §7, design record §9): a daily,
+    # advisory-about-drift, check-only job that compares every pinned
+    # external input against its upstream source and prints the drift
+    # report into this job's log. Drift never fails the run. One thing
+    # besides structural failure does: a pinned image digest that no
+    # longer resolves at its registry — missing, or not anonymously
+    # pullable — because every create using it fails at rollout
+    # (docs/maintenance.md, "Pins-staleness job").
+
+(The same edit retires the header's stale "weekly" — the schedule has
+been daily since 2026-12-10.) maintenance.md and the Makefile's
+check-pins comment already describe the new semantics.
