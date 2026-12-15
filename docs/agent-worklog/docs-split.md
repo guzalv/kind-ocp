@@ -3,6 +3,34 @@
 Retroactive backfill note: this entry is the convention's first entry, written
 with the change itself.
 
+## 2026-12-15 — forward-only pass: roadmap collapsed to pointers, design records condensed
+
+**Status:** Landed (branch `docs/plan-split`)  **Commits:** this branch, after `61ce049`
+
+### What
+PLAN.md 3175 → ~820 lines: §7's twenty completed items collapse to one-line
+pointers (design record + worklog); unchecked items keep full text. The ten
+design records were condensed by a rewrite team to standing knowledge only.
+`docs/README.md` codifies the writing rules; the worklog is the sole home of
+change history.
+
+### Why
+Owner direction: docs must contain only what is relevant going forward —
+review-round fix logs, increment landing narratives, and refuted-diagnosis
+retellings were noise for anyone working on a topic next month.
+
+### Decisions & trade-offs
+- Checked items keep their exact checkbox + title so the conductor's
+  increment gating is unchanged; the per-item spec text of completed items
+  is history and lives in the worklog.
+- New rounds' scope nodes write new items in full per the §7 intro.
+- The worklog keeps its dense historical entries deliberately — traceability
+  is its purpose; conciseness applies to PLAN and design records.
+
+### Follow-ups
+- Wire the rules into the round agents (`.opencode/agents/dev.md`,
+  `writer.md`, `docs-reviewer.md`) once the in-flight P3 round completes.
+
 ## 2026-12-15 — PLAN.md split into lean roadmap + topic design records; agent worklog adopted (fb21116)
 
 **Status:** Landed (branch `docs/plan-split`)  **Commits:** `fb21116`

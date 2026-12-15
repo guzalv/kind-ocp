@@ -240,6 +240,12 @@ published release, and a tag-scoped delete can hit either. Never
 delete a published release to re-run a build — fix forward with a
 new tag.
 
+## Local gates on the VM
+
+The shipped umask on the opencode-vm is 002. Under it,
+`internal/verify/stackrox`'s values tests fail the state root's
+group-writable-ancestor refusal. Run local gates with `umask 022`.
+
 ## Lint toolchain
 
 `make lint` needs a golangci-lint binary built with a Go at least as

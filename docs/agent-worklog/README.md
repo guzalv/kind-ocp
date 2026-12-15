@@ -55,7 +55,7 @@ Open items, debt deliberately avoided, links to related topics.
 Keep entries terse but complete enough to reconstruct intent months later.
 If a `docs/design/<topic>.md` record exists, link it and do not duplicate
 its content — the worklog entry records the *change event*; the design
-record holds the *standing rationale*.
+record holds the *standing rationale*. Style follows `docs/README.md`.
 
 ## Note on retroactive entries
 
