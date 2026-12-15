@@ -17,6 +17,9 @@ name: repro-stackrox
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ci-investigation]
+    paths: ['.github/workflows/repro-stackrox.yaml']
 
 permissions:
   contents: read
