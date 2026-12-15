@@ -1,0 +1,307 @@
+# TEMPORARY reproduction harness for the ci-investigation round —
+# DELETE BEFORE THE ROUND'S PR. Not part of the repo's CI surface.
+#
+# Reproduces the nightly TestStackRoxSensorRoleDiscovery failure
+# ("unexpected end of JSON input" from Central's
+# /v2/compliance/profiles/cluster after the 10m wait) with evidence
+# captures: a 30s sampler for runner memory/disk pressure, OOM kills,
+# stackrox pod restarts, Central and central-db logs, and a raw HTTP
+# probe of the failing endpoint through the same kind of port-forward
+# the proof uses. Two jobs:
+#   single-test — the stackrox test alone on a fresh runner (tests the
+#                  peak-load-alone variant of the hypothesis),
+#   full-suite  — `make integration`, the exact nightly recipe (tests
+#                  the accumulation variant; the nightly runs the full
+#                  suite and this test runs last).
+name: repro-stackrox
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  single-test:
+    name: stackrox test alone with captures
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91c6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - name: Capture the pre-test environment
+        run: |
+          {
+            nproc
+            free -h
+            df -h / /tmp
+            docker system df
+            docker info 2>/dev/null | grep -E 'Total Memory|CPUs|Storage Driver|Docker Root Dir'
+            uname -a
+            grep PRETTY /etc/os-release
+          } | tee "$RUNNER_TEMP/pre.log"
+      - name: Start the 30s capture monitor
+        run: |
+          RT="$RUNNER_TEMP"
+          cat > "$RT/monitor.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          # 30s sampler: runner resources, stackrox pods/logs, raw Central API
+          # probes. Errors land in the log and never stop the loop.
+          OUT="$1"
+          RT="$(dirname "$OUT")"
+          : >> "$OUT"
+          PF_PID=""
+          CA=""
+          PW=""
+          while true; do
+            {
+              echo "===== $(date -u +%FT%TZ) ====="
+              echo "--- node"; nproc; uptime
+              echo "--- free -h"; free -h
+              echo "--- df -h"; df -h / /tmp
+              echo "--- psi memory"; cat /proc/pressure/memory 2>/dev/null
+              echo "--- psi io"; cat /proc/pressure/io 2>/dev/null
+              echo "--- containers"; timeout 20 docker ps -a --format '{{.Names}} {{.Status}}' 2>&1
+              if [ -n "$(docker ps -q 2>/dev/null)" ]; then
+                echo "--- docker stats"
+                timeout 25 docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}' 2>&1 | sort
+              fi
+              echo "--- oom kernel lines"; sudo -n dmesg 2>/dev/null | grep -iE 'oom|out of memory|killed process' | tail -5
+              for kc in /tmp/*/*/state/clusters/*/kubeconfig; do
+                [ -f "$kc" ] || continue
+                cluster="$(basename "$(dirname "$kc")")"
+                if ! KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get pods >/dev/null 2>&1; then
+                  continue
+                fi
+                echo "--- stackrox pods on $cluster"
+                KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get pods -o wide 2>&1
+                echo "--- recent events on $cluster"
+                KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get events --sort-by=.lastTimestamp 2>&1 | tail -12
+                if KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get deploy central >/dev/null 2>&1; then
+                  echo "--- central-db logs ($cluster)"
+                  KUBECONFIG="$kc" timeout 20 kubectl -n stackrox logs deploy/central-db --tail=40 --timestamps 2>&1
+                  echo "--- central logs ($cluster, filtered)"
+                  KUBECONFIG="$kc" timeout 20 kubectl -n stackrox logs deploy/central --tail=300 --timestamps 2>&1 \
+                    | grep -iE 'error|warn|fatal|panic|compliance|profile' | tail -25
+                  if [ ! -s "$RT/repro-ca.pem" ]; then
+                    KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get secret central-tls \
+                      -o jsonpath='{.data.ca\.pem}' 2>/dev/null | base64 -d > "$RT/repro-ca.pem" && CA=yes
+                  else
+                    CA=yes
+                  fi
+                  if [ -z "$PW" ]; then
+                    pwfile=$(ls /tmp/*/*/state-stackrox-example/*/admin-password 2>/dev/null | head -1)
+                    if [ -n "$pwfile" ]; then PW="$(tr -d '\r\n' < "$pwfile")"; fi
+                  fi
+                  if [ -n "$PF_PID" ] && ! kill -0 "$PF_PID" 2>/dev/null; then
+                    echo "--- port-forward died; restarting"
+                    PF_PID=""
+                  fi
+                  if [ -z "$PF_PID" ]; then
+                    nohup kubectl --kubeconfig "$kc" -n stackrox port-forward deploy/central 18443:8443 \
+                      > "$RT/repro-pf.log" 2>&1 &
+                    PF_PID=$!
+                    sleep 5
+                  fi
+                  if [ -n "$CA" ] && [ -n "$PW" ] && [ -n "$PF_PID" ] && kill -0 "$PF_PID" 2>/dev/null; then
+                    probe() {
+                      code=$(curl -sS --http1.1 --max-time 15 --cacert "$RT/repro-ca.pem" \
+                        --resolve central.stackrox.svc:18443:127.0.0.1 -u "admin:$PW" \
+                        -D "$RT/repro-h.txt" -o "$RT/repro-b.json" \
+                        -w '%{http_code} bytes=%{size_download} ct=%{content_type}' \
+                        "https://central.stackrox.svc:18443$2" 2>&1)
+                      echo "--- probe $1: $code"
+                      grep -iE '^HTTP/|content-length|content-encoding|transfer-encoding' "$RT/repro-h.txt" 2>/dev/null | tr -d '\r'
+                      echo "body[:300]: $(head -c 300 "$RT/repro-b.json" 2>/dev/null)"
+                    }
+                    probe ping /v1/ping
+                    cl=$(curl -sS --http1.1 --max-time 15 --cacert "$RT/repro-ca.pem" \
+                      --resolve central.stackrox.svc:18443:127.0.0.1 -u "admin:$PW" \
+                      "https://central.stackrox.svc:18443/v1/clusters" 2>/dev/null)
+                    echo "--- clusters: $(echo "$cl" | head -c 300)"
+                    for id in $(echo "$cl" | jq -r '.clusters[]?.id' 2>/dev/null); do
+                      probe "profiles:$id" "/v2/compliance/profiles/cluster?cluster_id=$id"
+                    done
+                  fi
+                else
+                  echo "(no central deploy on $cluster — sensor cluster)"
+                fi
+              done
+            } >> "$OUT" 2>&1
+            sleep 30
+          done
+          SCRIPT
+          chmod +x "$RT/monitor.sh"
+          nohup bash "$RT/monitor.sh" "$RT/monitor.log" > "$RT/monitor-stderr.log" 2>&1 &
+          echo "monitor pid $!"
+      - name: Run the stackrox test alone
+        run: |
+          set -o pipefail
+          go test -tags integration -count=1 -run '^TestStackRoxSensorRoleDiscovery$' -timeout 75m -v ./test/integration/ 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Final capture
+        if: always()
+        run: |
+          {
+            nproc; free -h; df -h / /tmp; docker system df; docker ps -a
+            cat /proc/pressure/memory 2>/dev/null
+            sudo -n dmesg 2>/dev/null | tail -200
+          } > "$RUNNER_TEMP/final.log" 2>&1 || true
+      - name: Upload captures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repro-single-test
+          path: |
+            ${{ runner.temp }}/pre.log
+            ${{ runner.temp }}/monitor.log
+            ${{ runner.temp }}/monitor-stderr.log
+            ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/final.log
+            ${{ runner.temp }}/repro-pf.log
+          if-no-files-found: warn
+
+  full-suite:
+    name: full nightly recipe with captures
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91c6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - name: Capture the pre-test environment
+        run: |
+          {
+            nproc
+            free -h
+            df -h / /tmp
+            docker system df
+            docker info 2>/dev/null | grep -E 'Total Memory|CPUs|Storage Driver|Docker Root Dir'
+            uname -a
+            grep PRETTY /etc/os-release
+          } | tee "$RUNNER_TEMP/pre.log"
+      - name: Start the 30s capture monitor
+        run: |
+          RT="$RUNNER_TEMP"
+          cat > "$RT/monitor.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          OUT="$1"
+          RT="$(dirname "$OUT")"
+          : >> "$OUT"
+          PF_PID=""
+          CA=""
+          PW=""
+          while true; do
+            {
+              echo "===== $(date -u +%FT%TZ) ====="
+              echo "--- node"; nproc; uptime
+              echo "--- free -h"; free -h
+              echo "--- df -h"; df -h / /tmp
+              echo "--- psi memory"; cat /proc/pressure/memory 2>/dev/null
+              echo "--- psi io"; cat /proc/pressure/io 2>/dev/null
+              echo "--- containers"; timeout 20 docker ps -a --format '{{.Names}} {{.Status}}' 2>&1
+              if [ -n "$(docker ps -q 2>/dev/null)" ]; then
+                echo "--- docker stats"
+                timeout 25 docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}' 2>&1 | sort
+              fi
+              echo "--- oom kernel lines"; sudo -n dmesg 2>/dev/null | grep -iE 'oom|out of memory|killed process' | tail -5
+              for kc in /tmp/*/*/state/clusters/*/kubeconfig; do
+                [ -f "$kc" ] || continue
+                cluster="$(basename "$(dirname "$kc")")"
+                if ! KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get pods >/dev/null 2>&1; then
+                  continue
+                fi
+                echo "--- stackrox pods on $cluster"
+                KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get pods -o wide 2>&1
+                echo "--- recent events on $cluster"
+                KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get events --sort-by=.lastTimestamp 2>&1 | tail -12
+                if KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get deploy central >/dev/null 2>&1; then
+                  echo "--- central-db logs ($cluster)"
+                  KUBECONFIG="$kc" timeout 20 kubectl -n stackrox logs deploy/central-db --tail=40 --timestamps 2>&1
+                  echo "--- central logs ($cluster, filtered)"
+                  KUBECONFIG="$kc" timeout 20 kubectl -n stackrox logs deploy/central --tail=300 --timestamps 2>&1 \
+                    | grep -iE 'error|warn|fatal|panic|compliance|profile' | tail -25
+                  if [ ! -s "$RT/repro-ca.pem" ]; then
+                    KUBECONFIG="$kc" timeout 20 kubectl -n stackrox get secret central-tls \
+                      -o jsonpath='{.data.ca\.pem}' 2>/dev/null | base64 -d > "$RT/repro-ca.pem" && CA=yes
+                  else
+                    CA=yes
+                  fi
+                  if [ -z "$PW" ]; then
+                    pwfile=$(ls /tmp/*/*/state-stackrox-example/*/admin-password 2>/dev/null | head -1)
+                    if [ -n "$pwfile" ]; then PW="$(tr -d '\r\n' < "$pwfile")"; fi
+                  fi
+                  if [ -n "$PF_PID" ] && ! kill -0 "$PF_PID" 2>/dev/null; then
+                    echo "--- port-forward died; restarting"
+                    PF_PID=""
+                  fi
+                  if [ -z "$PF_PID" ]; then
+                    nohup kubectl --kubeconfig "$kc" -n stackrox port-forward deploy/central 18443:8443 \
+                      > "$RT/repro-pf.log" 2>&1 &
+                    PF_PID=$!
+                    sleep 5
+                  fi
+                  if [ -n "$CA" ] && [ -n "$PW" ] && [ -n "$PF_PID" ] && kill -0 "$PF_PID" 2>/dev/null; then
+                    probe() {
+                      code=$(curl -sS --http1.1 --max-time 15 --cacert "$RT/repro-ca.pem" \
+                        --resolve central.stackrox.svc:18443:127.0.0.1 -u "admin:$PW" \
+                        -D "$RT/repro-h.txt" -o "$RT/repro-b.json" \
+                        -w '%{http_code} bytes=%{size_download} ct=%{content_type}' \
+                        "https://central.stackrox.svc:18443$2" 2>&1)
+                      echo "--- probe $1: $code"
+                      grep -iE '^HTTP/|content-length|content-encoding|transfer-encoding' "$RT/repro-h.txt" 2>/dev/null | tr -d '\r'
+                      echo "body[:300]: $(head -c 300 "$RT/repro-b.json" 2>/dev/null)"
+                    }
+                    probe ping /v1/ping
+                    cl=$(curl -sS --http1.1 --max-time 15 --cacert "$RT/repro-ca.pem" \
+                      --resolve central.stackrox.svc:18443:127.0.0.1 -u "admin:$PW" \
+                      "https://central.stackrox.svc:18443/v1/clusters" 2>/dev/null)
+                    echo "--- clusters: $(echo "$cl" | head -c 300)"
+                    for id in $(echo "$cl" | jq -r '.clusters[]?.id' 2>/dev/null); do
+                      probe "profiles:$id" "/v2/compliance/profiles/cluster?cluster_id=$id"
+                    done
+                  fi
+                else
+                  echo "(no central deploy on $cluster — sensor cluster)"
+                fi
+              done
+            } >> "$OUT" 2>&1
+            sleep 30
+          done
+          SCRIPT
+          chmod +x "$RT/monitor.sh"
+          nohup bash "$RT/monitor.sh" "$RT/monitor.log" > "$RT/monitor-stderr.log" 2>&1 &
+          echo "monitor pid $!"
+      - name: Run the full integration suite (nightly recipe)
+        run: |
+          set -o pipefail
+          make integration 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Final capture
+        if: always()
+        run: |
+          {
+            nproc; free -h; df -h / /tmp; docker system df; docker ps -a
+            cat /proc/pressure/memory 2>/dev/null
+            sudo -n dmesg 2>/dev/null | tail -200
+          } > "$RUNNER_TEMP/final.log" 2>&1 || true
+      - name: Upload captures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repro-full-suite
+          path: |
+            ${{ runner.temp }}/pre.log
+            ${{ runner.temp }}/monitor.log
+            ${{ runner.temp }}/monitor-stderr.log
+            ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/final.log
+            ${{ runner.temp }}/repro-pf.log
+          if-no-files-found: warn
