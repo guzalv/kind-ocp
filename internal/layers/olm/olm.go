@@ -51,10 +51,13 @@ const Name = "olm"
 // names are fixed by the release layout.
 const (
 	// DefaultVersion is the OLM release kind-ocp installs by default,
-	// overridable through the layer's config section. The default's two
-	// manifest files are verified against reviewed SHA-256 digests
-	// (ReviewedReleaseDigests); an override has no reviewed digest, so
-	// whoever sets it trusts the release publisher's bytes.
+	// overridable through the layer's config section. Whichever release
+	// runs, its two manifest files are verified against reviewed
+	// SHA-256 digests before anything is applied: the default against
+	// the compiled table (ReviewedReleaseDigests), an override against
+	// the crdManifestsDigest and olmManifestsDigest settings, which
+	// the override must carry — an override without them is a settings
+	// error, never an unverified install.
 	DefaultVersion = "v0.46.0"
 
 	// DefaultConfigmapRegistryImage is the pin for the one image

@@ -386,6 +386,13 @@ func (s *Store) KubeconfigPath(name string) (string, error) {
 // WriteRecord persists the cluster record (0600), creating the cluster
 // directory as needed. An existing record.json must verify as a private,
 // caller-owned regular file first.
+//
+// The record is staged and renamed like SetExpectedClusters: the temp
+// file is created exclusively (0600) in the record's own directory, so
+// the rename never crosses a filesystem, and only a fully written file
+// replaces the target. A reader therefore sees the previous complete
+// record or the new one, never partial JSON; a failed write leaves the
+// previous record intact and no temp file behind.
 func (s *Store) WriteRecord(rec Record) error {
 	dir, err := s.ensureClusterDir(rec.Name)
 	if err != nil {
@@ -399,7 +406,21 @@ func (s *Store) WriteRecord(rec Record) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, b, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, "."+recordName+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("writing record %s: %w", path, err)
+	}
+	// Unconditional and deferred: any failure never leaves this writer's
+	// staging file behind.
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("writing record %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("writing record %s: %w", path, err)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("writing record %s: %w", path, err)
 	}
 	return nil

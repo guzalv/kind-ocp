@@ -5,6 +5,83 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-15 — atomic record.json writes (should-8)
+
+**Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)
+
+### What
+- `WriteRecord` stages the record in an exclusively created temp file
+  (0600) inside the record's own directory and renames it over
+  record.json — the SetExpectedClusters pattern: a reader sees the
+  previous complete record or the new one, never partial JSON. The
+  CheckWriteTarget preflight and its refusal semantics are unchanged;
+  a failed write leaves the previous record intact and no temp file
+  behind.
+- Folded from the should-7 gates (no new increments opened): the
+  stale `DefaultVersion` comment (P2) now states the digest rule
+  should-7 enforces; check-pins' bump-guidance parenthetical (P3)
+  likewise; install.sh refuses an explicitly empty `--bin-dir` (P3,
+  security's new finding — the same explicitly-empty class as
+  `--version`).
+
+### Why
+Review should-8: WriteRecord wrote record.json with a plain
+os.WriteFile, so a crash mid-write left partial JSON — a record every
+reader must then treat as corrupt, for a file create rewrites twice
+per run.
+
+### How
+- WriteRecord mirrors SetExpectedClusters line for line: CreateTemp in
+  dir, unconditional deferred remove, write, close, rename. The rename
+  never crosses a filesystem; the final file carries the temp's 0600
+  (an existing record previously kept its old mode — 0400 and 0600
+  both passed the preflight; 0600 is the policy mode).
+- The mid-write failure probe (state_linux_test.go) lowers RLIMIT_FSIZE
+  to 8 bytes: the empty temp file is created, the record's bytes fail
+  mid-write, and only the deferred remove can clean up. Verified
+  empirically first: the write fails EFBIG and the Go runtime swallows
+  SIGXFSZ (the process stays alive).
+
+### Decisions & trade-offs
+- The rlimit probe is Linux-only: it needs a deterministic mid-write
+  failure, and RLIMIT_FSIZE gives it on Linux, while darwin's
+  Setrlimit restore semantics can clobber the hard limit for the rest
+  of the process. The other two probes run everywhere.
+- No failure-injection seam for the rename step: within one directory,
+  create and rename need identical permissions, so no black-box test
+  can split them; the rlimit probe covers the write/close/rename paths
+  that share the deferred remove.
+
+### Testing / verification
+- internal/state: `TestWriteRecordFailedWritePreservesRecord` (a 0500
+  cluster directory injected after the preflight — the previous record
+  intact and readable, no staging file, the tree still removable),
+  `TestWriteRecordReplacesTheRecordAtomically` (SameFile identity
+  changes, 0600 mode, complete content, no staging file),
+  `TestWriteRecordMidWriteFailureLeavesNoStagingFile` (the rlimit
+  probe — previous record intact, no staging file).
+- Gates (observed, umask 022): `go test -count=1 ./...` green (exit 0,
+  no FAIL); `make lint` 0 issues; `go vet -tags integration
+  ./test/integration/...` clean; TestDeleteProvesOwnership (13
+  subtests) and TestCreateEagerValidation pass unmodified.
+- tools/release: `TestInstallScriptEmptyBinDirRefused` pins the new
+  refusal (names the flag, fetches nothing, creates nothing — the
+  run's HOME untouched).
+- Live daemon (Docker, umask 022): `go test -tags integration
+  -count=1 -run TestCreateDeleteLifecycleMinimal` PASS (75 s) —
+  create writes the PENDING record, the rewrite lands COMPLETE, reuse
+  reads it, delete proves ownership through it. The suite reclaimed my
+  container; the parallel round's container untouched.
+
+### Follow-ups
+- Remaining unchecked in PLAN §7, in resume order: should-10, should-6.
+- Carried over, unchanged: the 0640-seeded "group-writable kubeconfig"
+  subtest name; weight-0 primary reporting before the alternates
+  error; the integration cleanup swallow
+  (test/integration/route_shim_test.go:125,705); security's
+  future-refusal candidates (spec.httpHeaders.actions, spec.path); the
+  CLI failure-hint printing `--config ''` verbatim.
+
 ## 2026-12-15 — reproducible explicitly-selected inputs (should-7)
 
 **Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)

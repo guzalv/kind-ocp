@@ -49,6 +49,11 @@ while [ $# -gt 0 ]; do
             ;;
         --bin-dir)
             [ $# -ge 2 ] || fail "--bin-dir needs a value"
+            # An explicitly empty value is the same mistake class as an
+            # empty --version (an unquoted empty variable, a failed
+            # substitution); the default destination would write where
+            # the caller did not ask.
+            [ -n "$2" ] || fail "--bin-dir must not be empty (omit it to use the default location)"
             bin_dir=$2
             shift 2
             ;;

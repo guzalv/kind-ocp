@@ -342,6 +342,30 @@ func TestInstallScriptEmptyVersionRefused(t *testing.T) {
 	}
 }
 
+// TestInstallScriptEmptyBinDirRefused pins the refusal of an explicitly
+// empty --bin-dir value — the same explicitly-empty mistake class as
+// an empty --version. Silently falling back to the default would
+// install into a location the caller did not ask for; the refusal
+// names the flag, fetches nothing, and creates nothing.
+func TestInstallScriptEmptyBinDirRefused(t *testing.T) {
+	f := newFixtureRelease()
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", ""}}.run(t, srv.URL+"/releases")
+	if res.err == nil {
+		t.Fatalf("the run installed successfully despite --bin-dir ''; stdout:\n%s", res.stdout)
+	}
+	if !strings.Contains(res.stderr, "--bin-dir must not be empty") {
+		t.Fatalf("the refusal does not name the empty --bin-dir; stderr:\n%s", res.stderr)
+	}
+	if len(f.requests) != 0 {
+		t.Fatalf("the refused run still fetched from the release tree: %v", f.requests)
+	}
+	if _, err := os.Stat(filepath.Join(res.home, ".local")); err == nil {
+		t.Fatal("the default bin directory was created despite the refusal")
+	}
+}
+
 // TestInstallScriptPathHint complements the platform-mapping runs
 // (which assert the hint prints when the bin dir is off PATH): with
 // the bin dir on PATH, no hint.
