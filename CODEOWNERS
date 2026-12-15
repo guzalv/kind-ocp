@@ -1,2 +1,2 @@
-# Usernames survive a repo transfer; the file stays valid pre- and post-move.
+# Everything is owned by the repo owner; usernames survive a repo transfer.
 * @guzalv

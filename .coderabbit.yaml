@@ -1,10 +1,12 @@
-# CodeRabbit config-as-code. Installing the CodeRabbit app on this
-# repository is deferred to P4 (org-side action after the transfer);
-# until then this file sits inert.
+# CodeRabbit config-as-code; the app install itself is deferred to P4
+# (org-side, post-transfer), so this file is inert until then.
 language: "en-US"
 reviews:
-  # Automation-written churn: PLAN.md is re-gated by the round tooling
-  # and every landed change set appends a worklog entry.
+  auto_review:
+    enabled: true
   path_filters:
+    # Automation-written churn, not human review material: the round
+    # conductor rewrites PLAN increment checkboxes, and every change
+    # set appends a worklog entry.
     - "!docs/PLAN.md"
     - "!docs/agent-worklog/**"
