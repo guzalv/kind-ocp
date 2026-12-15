@@ -98,13 +98,13 @@ func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, c
 	if err != nil {
 		return unknownResult("%v", err), nil
 	}
-	// Looked up by the literal source-location string, never by
-	// table position: the report text below names each layer, and a
-	// reorder of trackedPayloadSourceLocations must not silently
-	// misattribute names to digests.
-	serviceCAComp := comps["https://github.com/openshift/service-ca-operator"]
-	machineConfigComp := comps["https://github.com/openshift/machine-config-operator"]
-	kubeRbacProxyComp := comps["https://github.com/openshift/kube-rbac-proxy"]
+	// Looked up by the literal source-location string (the shared
+	// constants), never by table position: the report text below
+	// names each layer, and a reorder of trackedPayloadSourceLocations
+	// must not silently misattribute names to digests.
+	serviceCAComp := comps[serviceCASourceLocation]
+	machineConfigComp := comps[machineConfigSourceLocation]
+	kubeRbacProxyComp := comps[kubeRbacProxySourceLocation]
 
 	var details []driftDetail
 	bind := func(layer, deployed string, comp payloadComponent) {

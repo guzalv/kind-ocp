@@ -245,12 +245,6 @@ type quayImagePin struct {
 	platform string
 	// what names the image in drift messages.
 	what string
-	// commitBound marks the pair whose tag is bound to the operator
-	// commit's release line (origin CI tags are not commit-mapped, so
-	// a re-publish means re-probe and re-pin together); an upstream
-	// release tag (the brancz sidecar) is re-pinned on its own
-	// cadence.
-	commitBound bool
 }
 
 // quayImageManifestList is the subset of a tag's manifest list the
@@ -271,7 +265,7 @@ type quayImageManifestList struct {
 // deploys, because the images are amd64-only and a manifest-list
 // digest whose platforms do not include the node's is refused at pull
 // time. The caller keeps the component-specific re-pin path through
-// the pin's what and commitBound fields.
+// the pin's what field.
 func checkQuayImagePin(ctx context.Context, c *boundedClient, pin quayImagePin) (*driftDetail, error) {
 	manifestURL := "https://quay.io/v2/" + pin.repo + "/manifests/" + pin.tag
 	body, err := fetchQuayManifest(ctx, c, manifestURL, pin.repo)
@@ -306,10 +300,7 @@ func checkQuayImagePin(ctx context.Context, c *boundedClient, pin quayImagePin) 
 	if len(problems) == 0 {
 		return nil, nil
 	}
-	fix := "re-pin the sidecar from the upstream release line and re-scan its executable per the §14 procedure"
-	if pin.commitBound {
-		fix = "the tag is not commit-mapped (origin CI tags), so re-probe both digests and re-pin together with the operator commit"
-	}
+	fix := "re-pin the sidecar from the upstream release line and re-scan its executable per the maintenance procedure (docs/maintenance.md)"
 	return &driftDetail{
 		kind: driftSameTagDigest,
 		text: fmt.Sprintf("the %s's pinned tag %s was re-published: %s — %s", pin.what, pin.tag, strings.Join(problems, "; "), fix),

@@ -864,7 +864,7 @@ clusters 89 s, suite ~17 min.
 
   Delivered; execution record in §17.
 
-- [ ] **OKD-stream docs record.** maintenance.md: the self-build
+- [x] **OKD-stream docs record.** maintenance.md: the self-build
   fallback recorded as the emergency path if the SCOS stream ever GCs
   a pinned digest or stalls (trial-proven mechanics, /tmp/opencode/
   build-our-own-study.md; named owner decision required before use),
@@ -877,6 +877,8 @@ clusters 89 s, suite ~17 min.
   record, the amd64-only limit stated (status quo), the trust basis
   named. reference.md: the two layers' entries gain the OKD source,
   version 5.0.0-okd-scos.10, and the digest chain. README untouched.
+
+  Delivered; execution record in §17.
 
 ## 8. Consumer GitHub Actions — design record
 
@@ -12406,7 +12408,14 @@ tag (`haproxy-router-haproxy32` → `haproxy-router`), the Deployment
 lost the readOnlyRootFilesystem securityContext and its memory request
 moved 180Mi → 50Mi, and the ClusterOperator status stub shrank — all
 anchor shapes held, and the render's rewrites shrank to match (two
-fewer on-prem empties, one placeholder tag renamed). ParseGeneric
+fewer on-prem empties, one placeholder tag renamed). The Deployment's
+lost readOnlyRootFilesystem is an accepted posture change, recorded
+as such: the operator container now runs with a writable root
+filesystem — upstream-faithful bytes were the re-pin's contract, the
+render does not restore what upstream dropped, and the operator is a
+cluster-admin workload on a disposable cluster (the drop was
+reviewed with the security gate, which found no compensating
+exposure). ParseGeneric
 verified against the MCO's vendored apimachinery at the pinned commit:
 "5.0.0-okd-scos.10" parses (5.0.0) where the boot-image skew
 comparisons need it.
@@ -12478,17 +12487,45 @@ of the 5.0 source, triaged per-binary against the deployed shape:
 - The otel set (6975/6974/6505/5158): the standing triage holds — no
   propagator, no TracerProvider, no exporter configured; otel
   reaches the binaries only through vendored component-base.
-- The MCO-only sets: the grpc advisories (6348/6443/6441/6061) sit
-  in the daemon's CRI client — a unix-socket client to the node's
-  own trusted runtime, never a served gRPC endpoint, no xDS; the
-  Moby set (7067/4883/4887/5617/5668/5746) targets daemon-side
-  features of a Moby the MCO does not run (the module reaches the
-  binary through imagebuilder's parser); GO-2026-6778 targets the
-  distribution registry client's pull verification, while the MCO
-  vendors only the reference parser, and on this substrate
-  baseOSContainerImage is empty — nothing pulls a layered OS image;
-  the x/crypto/ssh set (6303/6354/6355/5932) has no own-code import
-  and no SSH endpoint in any operand.
+- The grpc advisories: 6441 is daemon-only (its CRI client — a
+  unix-socket client to the node's own trusted runtime, never a
+  served gRPC endpoint, no xDS); 6348/6443/6061 reach the MCO
+  binaries AND the service-ca operator, through vendored
+  k8s.io/apiserver paths (the etcd3 storage and cacher code its
+  library-go apiserver vendors) — the no-served-endpoint conclusion
+  holds for both, because the sco's apiserver serves through
+  Serve(tls.NewListener) and the MCO's own servers set empty
+  TLSNextProto maps; the Moby set (7067/4883/4887/5617/5668/5746)
+  targets daemon-side features of a Moby the MCO does not run (the
+  module reaches the binary through imagebuilder's parser);
+  GO-2026-6778 targets the distribution registry client's pull
+  verification, while the MCO vendors only the reference parser, and
+  on this substrate baseOSContainerImage is empty — nothing pulls a
+  layered OS image; the x/crypto/ssh set (6303/6354/6355) has no
+  own-code import and no SSH endpoint in any operand.
+- GO-2026-5932 is NOT part of that ssh set: it is the openpgp
+  unmaintained-package advisory, and its only importer in the MCO's
+  vendor tree is containers/image's signature mechanism
+  (signature/mechanism_openpgp.go) — the same inert
+  container-signature path 6778's registry-client finding sits in
+  (nothing on this substrate verifies a container signature).
+- GO-2026-6860/6866 (x/net html) appear in all four MCO binaries;
+  the only importer is k8s.io/apimachinery's
+  util/proxy/transport.go, and no component serves a reverse proxy
+  that would parse untrusted HTML. kbrp carries the same pair
+  through vendored paths, per its own triage below.
+- GO-2026-6629 (x/text/secure/precis panic, listed by binary-mode
+  govulncheck in all four MCO binaries) is a scan artifact, not a
+  deployed finding: the precis package is not vendored at
+  aa5d2b3b (vendor/modules.txt carries x/text/secure/bidirule
+  only), and zero precis symbols exist in the deployed binaries'
+  function tables — govulncheck's module-level x/text match lists
+  symbols the stripped binaries cannot contain.
+- GO-2026-5970 (x/text norm infinite loop, the sco binary): norm is
+  present, but its only runtime importers at ed872ba1 are
+  x/net/idna and x/text/cases — the same no-untrusted-hostname
+  reasoning as 7051/5026 (the operator dials cluster-internal names
+  from in-cluster config).
 - kbrp's 12 findings are the classes §15 already triaged for this
   pin (stdlib 7052/7051/7049/7039/7038/7037 on go1.27.3, otel
   6975/6974, html 6866/6860 through vendored paths, 6859, openpgp
@@ -12559,6 +12596,79 @@ or stalls; recording it in docs/maintenance.md is the next increment's
 work, together with the bump-procedure rewrite for the OKD stream
 (the origin-CI interim-pin procedure there is superseded by this
 record until then).
+
+### What the OKD round's increment 3 landed (2026-12-15)
+
+The docs record — the round's last §7 item. Everything below was
+probed or run the day of landing.
+
+- **maintenance.md**: both operator layers' bump procedures
+  rewritten for the OKD stream — a bump starts from the
+  newer-payload detector's report, moves internal/payload's tracked
+  identity and Version together, and re-derives every layer pin from
+  the new payload's image-references; the executable-scan procedure
+  and its §17 record destination are now part of both bullets; the
+  kbrp sidecar's re-decision rule (evidence, never default) is
+  written down where the pins' comments point. The origin-CI
+  interim-pin procedure retired with the constants it described
+  (OperatorBranch, OperatorImageTag, era-tag re-probes, the
+  manifest-list fixture re-record — none exist anymore). The
+  self-build fallback is recorded as the emergency path: the named
+  owner decision it requires, the trial-proven mechanics (public
+  vendored commits; CI-registry FROM lines substituted with
+  docker.io/library/golang and quay.io/centos/centos:stream10; the
+  MCO builder's one added apt line; GHCR hosting; the label-based
+  provenance check that replaces the payload binding), and the
+  honest one-time and recurring cost. The gate's "missing" failure
+  mode now points at it.
+- **reference.md**: both layers' entries name the OKD source and
+  5.0.0-okd-scos.10 with the digest chain (graph → scos-release
+  payload → image-references → the deployed scos-content digests)
+  and the kbrp exception. The machine-config row was ADDED to the
+  layer table — a pre-existing gap this increment closed: the
+  registry's eighth layer (builtin order: …service-ca,
+  machine-config, route-shim…) was missing from the table entirely,
+  so reference.md documented nine of ten layers. The row states what
+  the layer applies and what verify checks, the dependency text
+  gains machine-config's prerequisites (openshift-api-crds,
+  node-labels, service-ca), and the scope note now says the daemon
+  never manages a kind node instead of reading as if no
+  machine-config layer existed.
+- **The gate-folded cleanups (both approvers' P3s)**: the dead
+  commitBound machinery is gone (quaypins.go's field, its branch,
+  and the origin-CI fix text — the brancz sidecar's fix text is
+  unconditional and names the maintenance procedure); the
+  Version == TrackedVersion invariant has its unit pin
+  (internal/payload's first test file — a bump moving one constant
+  without the other now fails `make test`, not only the live
+  binding entry); binding.go's three lookups share named constants
+  with the provenance table (cincinnati.go), so a table edit can no
+  longer leave the binding reading zero-value components.
+- **The scan record completed (the security gate's required
+  items)**: 6629 and 5970 triage lines, the 5932 openpgp split from
+  the ssh set, the grpc set's sco reach through vendored
+  k8s.io/apiserver paths, the 6860/6866 MCO importer named — all
+  folded into the increment-2 record above, every fact re-verified
+  against the scan outputs and the pinned commits' vendor trees
+  before writing. The readOnlyRootFilesystem drop is recorded as an
+  accepted posture change, not just a byte delta.
+- **Live gates**: `make check-pins` exits 0 — 28 entries, 17
+  current, 2 drifted (the pre-existing advisory pair: the CO-proof
+  dev feed, a newer Strimzi release), 0 missing, 0
+  not-anonymously-pullable, 0 unknown in this run (the
+  api.github.com rate-limit unknowns of the prior runs did not
+  recur), 9 excluded; the provenance and binding entries current;
+  all 21 pinned image digests resolve anonymously. gofmt clean, vet
+  clean, the full unit suite green, lint 0 issues.
+- **Hygiene**: the stray `trusting_joliot` container and the
+  selfbuild study image left the shared daemon (the parallel
+  CI-investigation round's containers were not touched); the round's
+  /tmp bulk was cleaned — the extracted scan roots, the
+  reachability-probe source trees and tarballs, and the self-build
+  trees (the three working Dockerfiles are preserved under
+  /tmp/opencode/selfbuild-dockerfiles/, the govulncheck outputs stay
+  under /tmp/opencode/scan-increment2/, both ephemeral by nature:
+  the durable record is this section and maintenance.md).
 
 ### Pending authorized-session edit
 

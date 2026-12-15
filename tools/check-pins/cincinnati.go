@@ -196,17 +196,27 @@ var payloadHosts = []string{
 	"quay.io", "*.quay.io",
 }
 
-// trackedPayloadSourceLocations are the payload components the
-// operator layers' re-pins derive from, keyed the way the
-// image-references lookup works: by source location, not by tag
-// name. kube-rbac-proxy is on the list because the machine-config
+// The payload components the operator layers' re-pins derive from,
+// as named constants shared by the image-references walk and the
+// binding entry's lookups: the binding reads each component by its
+// literal source-location string, never by table position, and the
+// shared constant keeps the table and the lookups from drifting
+// apart. kube-rbac-proxy is among them because the machine-config
 // layer's sidecar pin must be re-decided against what the payload's
 // MCO renders, and the payload's own kube-rbac-proxy component is
 // that decision's alternative.
+const (
+	serviceCASourceLocation     = "https://github.com/openshift/service-ca-operator"
+	machineConfigSourceLocation = "https://github.com/openshift/machine-config-operator"
+	kubeRbacProxySourceLocation = "https://github.com/openshift/kube-rbac-proxy"
+)
+
+// trackedPayloadSourceLocations lists them in the order the
+// provenance entry's report names the components.
 var trackedPayloadSourceLocations = []string{
-	"https://github.com/openshift/service-ca-operator",
-	"https://github.com/openshift/machine-config-operator",
-	"https://github.com/openshift/kube-rbac-proxy",
+	serviceCASourceLocation,
+	machineConfigSourceLocation,
+	kubeRbacProxySourceLocation,
 }
 
 // payloadComponent is one component of a payload's image-references:

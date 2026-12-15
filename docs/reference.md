@@ -18,6 +18,11 @@ also needs `config-openshift` (its preconditions read the
 ClusterVersion singleton that layer applies), `node-labels` (both of
 its Deployments select the master node label, checked at preflight),
 and `scc-admission` (its operand pods rely on the UID injection);
+`machine-config` needs `openshift-api-crds` (its thirteen CRD
+prerequisites, checked Established at preflight), `node-labels` (its
+operator and controller Deployments select the master node label),
+and `service-ca` (its operand Services' serving-cert annotations
+mint their secrets from the CA that layer publishes);
 `monitoring` installs through `olm`. route-shim admits a hostless
 Route only when `IngressController/default` in
 `openshift-ingress-operator` carries a `spec.domain` — the object
@@ -34,9 +39,10 @@ explicit host, so it does not test hostless admission.
 | 4 | `openshift-api-crds` | the real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached under the prefix's state directory | every CRD Established and carrying the real schema's shape — properties defined, no unknown fields preserved — not the placeholder's; the served schema is the check, not the pinned bytes |
 | 5 | `platform-objects` | platform singletons and the standard SCC set, regenerated from pinned upstream commits | the SCC set, the control-plane ConfigMaps, populated singleton status |
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
-| 7 | `service-ca` | upstream service-ca-operator, installed without the CVO | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
-| 8 | `route-shim` | a Go controller giving Routes in its watched namespaces a NodePort exposure path (one NodePort Service per Route, owned by the Route) | in each watched namespace, `verify` fetches the expected HTTP response through a temporary Route's NodePort, then removes the probe resources |
-| 9 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; a probe pod in another namespace cannot connect to the web listener |
+| 7 | `service-ca` | the OKD payload's service-ca-operator, installed without the CVO | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
+| 8 | `machine-config` | the OKD payload's machine-config-operator rendered from its own pinned upstream install/ manifests, every running image digest-pinned, installed CVO-less (the layer applies what the operator needs beyond its manifests: the global-config singletons, the FeatureGate status entry, the namespaces, the pull-secret) | the `machineconfiguration.openshift.io/v1` API served; the operator and controller Deployments Available at the pinned image; the daemon and server DaemonSets deployed, the daemon's kube-rbac-proxy sidecar compared by image against the pin on the pod template and proven Running on its own live pods; the master and worker pools Managed with rendered MachineConfigs from exactly the pinned controller; a probe-owned custom pool driven through its full lifecycle and removed; the ClusterOperator's conditions recorded — Degraded is this substrate's expected state, never required healthy |
+| 9 | `route-shim` | a Go controller giving Routes in its watched namespaces a NodePort exposure path (one NodePort Service per Route, owned by the Route) | in each watched namespace, `verify` fetches the expected HTTP response through a temporary Route's NodePort, then removes the probe resources |
+| 10 | `monitoring` | the `monitoring.coreos.com/v1` CRDs, the prometheus operator through a pinned OLM catalog, one Prometheus in `openshift-monitoring` | the exporter scraped through a chart-shaped ServiceMonitor; a rule group loaded and evaluated; a probe pod in another namespace cannot connect to the web listener |
 
 - **scc-admission** is an *emulation*, not an implementation, of
   OpenShift SCC admission. It reads only pod-level
@@ -61,6 +67,19 @@ explicit host, so it does not test hostless admission.
   components: the upstream manifests grant the operator cluster-admin
   and enforce no admin-only namespace boundary, and the operand
   mounts the cluster's signing key.
+- **service-ca** and **machine-config** deploy the OKD stable
+  stream's release `5.0.0-okd-scos.10`, and their pins are the
+  payload's own: the check-pins binding entry proves the chain live —
+  the updates.okd.io stable-5.0 graph names the tracked payload
+  (`quay.io/okd/scos-release@sha256:5832475a…`), that payload's
+  image-references map the components to their public source commits
+  and image digests, and the deployed operator images
+  (`quay.io/okd/scos-content@sha256:e830d67b…` service-ca,
+  `sha256:8726f93d…` machine-config) must equal them. The one
+  deliberate exception is the machine-config layer's kube-rbac-proxy
+  sidecar: it keeps the brancz v0.23.1 pin, a recorded security
+  decision (PLAN §17; the bump procedure and its re-decision rule
+  live in [maintenance.md](maintenance.md#defaults-and-pins)).
 - **monitoring**'s NetworkPolicy provides default-deny ingress for
   the governing Service's pod set. Verify checks that policy and
   probes from one unrelated workload; another policy can allow
@@ -161,9 +180,12 @@ bump procedure, are inventoried by `make check-pins` — see
 ## Scope and limitations
 
 - **Not OpenShift.** No OAuth, console, marketplace, image builds,
-  MachineConfig remediation, OpenShift routing, or integrated image
-  registry. The registry's operator and API are not applied at all.
-  `rhcos4-*` node scans cannot work on kind nodes.
+  MachineConfig node remediation, OpenShift routing, or integrated
+  image registry. The machine-config layer deploys the real operator
+  and renders real MachineConfigs, but its daemon never manages a
+  kind node — the substrate limit recorded in PLAN §15 — so no node
+  is ever remediating. The registry's operator and API are not
+  applied at all. `rhcos4-*` node scans cannot work on kind nodes.
 - **Route exposure runs through route-shim, not a router.** The
   `Route` CRD is the real one, digest-verified. The shim reconciles
   Routes only in the namespaces `layers.route-shim.watchedNamespaces`

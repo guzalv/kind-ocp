@@ -20,8 +20,9 @@ complete report whose pinned image digests all resolve — drift never
 fails the job, because a bump is a human decision. A non-zero exit
 means either a structural failure (the report could not be produced
 at all) or a pinned image digest that no longer resolves at its
-registry: missing (the registry answers 404 — the origin CI tags'
-garbage-collection mode) or not-anonymously-pullable (401/403 even
+registry: missing (the registry answers 404 — a released-payload
+digest should never, which is why one that does is the emergency
+path below) or not-anonymously-pullable (401/403 even
 after the anonymous token handshake; kind nodes pull anonymously, so
 a pin only an authenticated pull can read fails every create at
 rollout). The failing pin, its layer, and the failure mode are named
@@ -39,43 +40,61 @@ The example recipes' pins are documented where they live:
 
 ## Bump steps the report does not cover
 
-- **service-ca operator (layer)**: the report names `OperatorCommit`
-  and `OperatorImage`; the bump also moves `OperatorImageTag` in the
-  same edit, and `OperatorBranch` when it crosses release lines (a
-  same-cycle bump keeps it — the staleness check compares the pinned
-  commit against that branch). The payload version and the
-  FeatureGate entry the operators read live in `internal/payload`
-  (the layer's `PayloadVersion` aliases `payload.Version` — one
-  source shared with the machine-config layer, because both layers'
-  operators read the same version-keyed FeatureGate entry). Re-fetching `manifests/sources` keeps
-  the servicecas CRD excluded (the openshift-api-crds layer owns
-  it). Re-record
-  `tools/check-pins/testdata/service-ca-<tag>-manifest-list.json`
-  from the registry. Read the new commit's starter and
-  config-observation code for the feature gates it queries and make
-  the layer's FeatureGate status entry register exactly those
-  (library-go's `Enabled` panics on an unregistered name). Scan the
-  new image's executable — `crane export` the pinned digest, `go
-  version` and `go version -m` on `usr/bin/service-ca-operator` for
-  the toolchain and module versions, `govulncheck -mode binary` for
-  the findings with their reachability reasoned — and record the
-  result in PLAN §14.
-- **machine-config operator (layer)**: the operator commit and its
-  image digests live in `internal/layers/machineconfig/pins.go`; the
-  payload version and the FeatureGate gate set live in
-  `internal/payload`, shared with the service-ca layer's entry (a
-  gate either operator queries must be registered there or that
-  operator crashes); the kube-rbac-proxy sidecar pair lives in
-  pins.go and moves on its own cadence (the brancz registry's
-  upstream releases, not origin tags). The bump re-probes the new
-  commit's era tag (origin CI tags are not commit-mapped), records
-  the linux/amd64 platform-manifest digest and the list digest,
-  re-fetches `manifests/sources` at the new commit, rewrites
-  `SourceDigests`, re-renders `manifests/operator.yaml` (the render
-  test pins it byte-for-byte), moves `internal/payload`'s `Version`,
-  and re-reads the new commit's source for the feature gates it
-  queries. Then `make test` and the integration suite (the live
-  layer proof).
+Both operator layers (service-ca, machine-config) pin the OKD/SCOS
+stable stream: `internal/payload`'s `TrackedChannel`/`TrackedVersion`/
+`TrackedPayload` name the tracked release (updates.okd.io
+stable-5.0's `5.0.0-okd-scos.10` today), and each layer's
+`OperatorCommit` and `OperatorImage` are that payload's component —
+the source commit and the `quay.io/okd/scos-content` image digest its
+image-references name. A bump therefore never starts from a registry
+tag: it starts from the newer-payload detector's drift report (the
+check-pins provenance entry names the newer payload and its
+components), and every derived value is re-derived from the NEW
+payload's image-references. Both layers move in ONE coupled bump:
+`payload.Version`, the FeatureGate status entry, and every
+version-matched surface ride one constant shared by both layers, and
+a staggered move leaves one layer's live gate red.
+
+- **service-ca operator (layer)**: with `internal/payload`'s
+  `TrackedVersion`/`TrackedPayload`/`Version` moved together
+  (`Version` must equal `TrackedVersion` — a unit test pins it),
+  re-derive `OperatorCommit` and `OperatorImage` from the new
+  payload's image-references, re-fetch `manifests/sources` at the new
+  commit (keeping the servicecas CRD excluded — the
+  openshift-api-crds layer owns it), re-record `SourceDigests`, and
+  re-render the operator asset (the render test pins it
+  byte-for-byte). Re-derive the FeatureGate status entry: read the
+  new commit's starter and config-observation code for the feature
+  gates it queries and make the layer's entry register exactly those
+  (library-go's `Enabled` panics on an unregistered name) — the entry
+  is shared with the machine-config layer, so register the union both
+  operators query. Scan the new image's executable — `crane export`
+  the pinned digest, `go version` and `go version -m` on
+  `usr/bin/service-ca-operator` for the toolchain and module
+  versions, `govulncheck -mode binary` for the findings with their
+  reachability reasoned — and record the result in the PLAN §17
+  re-pin record. Then `make test` and the integration suite (the
+  live layer proof).
+- **machine-config operator (layer)**: same start and same payload
+  move (both layers bump together). Re-derive `OperatorCommit` and
+  `OperatorImage` from the new payload's image-references, re-fetch
+  the install/ sources at the new commit, re-record `SourceDigests`,
+  and re-render `manifests/operator.yaml` (the render test pins it
+  byte-for-byte); the images.json, the os-image ConfigMap's
+  `releaseVersion`, and `--payload-version` all ride
+  `internal/payload`'s `Version` and need no separate edit. Re-read
+  the new commit's source for the feature gates it queries (the
+  shared FeatureGate entry). The kube-rbac-proxy sidecar is
+  re-decided against the new payload's kube-rbac-proxy component on
+  evidence, never moved by default: scan both executables per the
+  executable-scan procedure and keep the brancz pin unless the
+  payload's component clears the per-advisory triage (the 2026-12-15
+  decision kept brancz v0.23.1 because the SCOS component vendors
+  the reachable x/net set; the reason lives in
+  `internal/layers/machineconfig/pins.go` and PLAN §17). Scan all
+  four deployed binaries (operator, controller, daemon, server) and
+  record the triage in the PLAN §17 re-pin record. Then `make test`
+  and the integration suite.
 - **monitoring catalog (layer)**: a bundle whose operator Deployment
   changes shape needs the splice and the validator revisited
   together — the regeneration tool and the layer's assembly both
@@ -111,6 +130,68 @@ The example recipes' pins are documented where they live:
   (the script's header lists its prerequisites), and dispatch the
   [self-test workflow](../.github/workflows/action-self-test.yaml)
   remotely and require green.
+
+## The self-build fallback (emergency path)
+
+If the SCOS stream ever GCs a pinned `scos-content` digest or stalls —
+the daily digest-existence gate reports a deployed digest missing or
+not-anonymously-pullable, and no newer payload in the tracked channel
+can be re-pinned onto — the fallback is building the component images
+ourselves from the payload's public commits. It is an EMERGENCY path
+with a standing cost, so a named owner decision is required before
+use; it is never an agent's own call. What the decision buys and
+costs: the bytes become ours (a third variant matching neither the
+OCP payload nor OKD's own build), the digests are immutable by
+construction, every input is anonymously pullable — and kind-ocp
+inherits the security-patch duty that OKD otherwise carries (~1–3
+h/month once automated, with emergency spikes), plus ~2–3 focused
+days of one-time setup.
+
+The mechanics are trial-proven (2026-12-15 study: all three images
+built end-to-end on this VM from the exact payload commits, every
+input pulled anonymously):
+
+1. The payload's image-references still name the commits to build —
+   the provenance half of check-pins keeps working; only the digest
+   half of the binding changes. All three repos vendor their
+   dependencies, so builds are offline after the clone.
+2. Upstream Dockerfiles' FROM lines point at
+   `registry.ci.openshift.org`, which denies anonymous pulls. The
+   substitutions that work: builder `docker.io/library/golang` at the
+   repo's go.mod version, runtime base
+   `quay.io/centos/centos:stream10` (what OKD itself builds on; the
+   MCO's runtime stage then dnf-installs nmstate, util-linux,
+   buildah, fuse-overlayfs, and cpp from mirror.stream.centos.org).
+   kube-rbac-proxy can alternatively build onto
+   `gcr.io/distroless/static:nonroot-amd64`.
+3. The MCO's builder stage needs one added RUN line —
+   `apt-get install -y pkg-config libgpgme-dev` (cgo via
+   containers/image); missing C headers of this class are the
+   expected per-bump breakage on a plain-Debian builder. The other
+   two images need only the FROM substitutions.
+4. Host the results where anonymous pulls work and nothing
+   auto-GCs: GHCR (a `GITHUB_TOKEN` with `packages:write` suffices,
+   and GHCR keeps every version until explicitly deleted) or
+   quay.io with tag-expiration explicitly disabled. Stamp
+   `io.openshift.build.commit.id` and
+   `io.openshift.build.source-location` labels like the CI builds
+   do — the provenance entry needs them.
+5. Provenance model change: the deployed-image binding entry can no
+   longer compare against the payload's image-references. Replace it
+   with a label-based check — the pinned digest resolves anonymously
+   (the existence gate, unchanged), the image's commit label equals
+   the payload's component commit, and the layer's pins.go matches
+   both. Zero or several matches is unknown, never a guess.
+6. Scan the executables per the executable-scan procedure above
+   before any re-pin lands, and record the triage in the PLAN §17
+   record.
+
+The full study with the trial evidence and the honest comparison
+against the SCOS and mirror options is machine-local and ephemeral
+(`/tmp/opencode/build-our-own-study.md`, 2026-12-15); the mechanics
+above are the durable part. The trial's three working Dockerfiles
+are kept beside it in `/tmp/opencode/selfbuild-dockerfiles/` while
+/tmp survives.
 
 ## Release binaries
 
