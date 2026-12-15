@@ -29,7 +29,7 @@ clusters; it deploys nothing.
 | Regeneration tool | ported to Go (`tools/regenerate`), fetches SHA-pinned upstream files over HTTPS, splices between `BEGIN/END UPSTREAM` markers | repo stays single-language; no python/PyYAML dependency |
 | Module path | `github.com/guzalv/kind-ocp` | final |
 | License | Apache-2.0 | org standard |
-| CI cadence | lint + unit on every PR; integration job (create + verify + CO proof, ~10–20 min, one runner) behind an `integration` label, `workflow_dispatch`, and a nightly schedule on the default branch | fast PR feedback; nightly determinism signal for the pinned external inputs |
+| CI cadence | lint + unit + integration (create + verify + CO proof, ~10–20 min, one runner) on every PR, plus `workflow_dispatch` and a nightly schedule on the default branch | shift-left: full test signal on every PR; nightly determinism signal for the pinned external inputs |
 | Binary distribution | `go install` initially; goreleaser deferred | |
 
 ## 3. Architecture
