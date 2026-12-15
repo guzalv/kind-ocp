@@ -2,19 +2,24 @@
 // (operator-framework) from a pinned release onto the cluster.
 //
 // The release fetch is pinned twice: the version selects the release,
-// and the default release's two manifest files are verified against
+// and both of the release's manifest files are verified against
 // reviewed SHA-256 digests before anything is decoded or applied —
 // GitHub release assets are mutable under a tag, and these are the
-// bytes applied with cluster-admin credentials. An overridden version
-// has no reviewed digest and is trusted as pinned. The release ships
+// bytes applied with cluster-admin credentials. The default release
+// is verified against a compiled table of reviewed digests; an
+// overridden version has no compiled review, so its settings must
+// carry the digests the operator reviewed (crdManifestsDigest and
+// olmManifestsDigest) — an override without them is a settings
+// error, never an unverified install. The release ships
 // two floating image references, which Apply closes: the
 // catalog-operator's --configmapServerImage is replaced with the
 // pinned configmapRegistryImage setting, and the operatorhubio-catalog
 // CatalogSource (the public community catalog, which nothing kind-ocp
 // targets consumes) is dropped rather than pinned.
 //
-// Settings (`layers.olm`, both optional): version (default v0.46.0)
-// and configmapRegistryImage. Waits are bounded by fixed budgets, not
+// Settings (`layers.olm`, all optional): version (default v0.46.0),
+// configmapRegistryImage, and — for a non-default version only — the
+// two manifest digests. Waits are bounded by fixed budgets, not
 // settings (AC-3.1).
 package olm
 
@@ -106,11 +111,14 @@ const (
 // time.
 var versionPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
-// settings is the olm layer's resolved configuration: the two pins.
-// Unset keys keep the defaults.
+// settings is the olm layer's resolved configuration: the two pins
+// and, for an overridden version, the digests its manifests are
+// verified against. Unset keys keep the defaults.
 type settings struct {
 	Version                string `yaml:"version"`
 	ConfigmapRegistryImage string `yaml:"configmapRegistryImage"`
+	CrdManifestsDigest     string `yaml:"crdManifestsDigest"`
+	OlmManifestsDigest     string `yaml:"olmManifestsDigest"`
 }
 
 func defaultSettings() settings {
@@ -131,7 +139,55 @@ func decodeSettings(env layers.Env) (settings, error) {
 	if s.ConfigmapRegistryImage == "" {
 		return settings{}, errors.New("configmapRegistryImage must be a non-empty image reference")
 	}
+	if err := s.validateDigests(); err != nil {
+		return settings{}, err
+	}
 	return s, nil
+}
+
+// digestPattern matches a bare SHA-256 digest: 64 lowercase hex
+// characters, the shape the verification compares.
+var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// validateDigests keeps an explicitly selected version reproducible:
+// a non-default release must carry reviewed digests for both manifest
+// files, and the default release must not (it keeps the compiled,
+// reviewed table). It is plan-time validation, pure: no fetch and no
+// hashing — the bytes are compared only when they are fetched at
+// apply time.
+func (s settings) validateDigests() error {
+	if s.Version == DefaultVersion {
+		if s.CrdManifestsDigest != "" || s.OlmManifestsDigest != "" {
+			return fmt.Errorf("layers.olm.crdManifestsDigest/olmManifestsDigest are only valid with a non-default version: %s is verified against the compiled reviewed table — drop the digest settings or set version to a non-default release", DefaultVersion)
+		}
+		return nil
+	}
+	if s.CrdManifestsDigest == "" || s.OlmManifestsDigest == "" {
+		return fmt.Errorf("OLM %s: an overridden version requires reviewed sha256 digests for both release manifests — set layers.olm.crdManifestsDigest and layers.olm.olmManifestsDigest to the digests of the release's %s and %s, or drop the version override (the default %s is verified against the compiled table)",
+			s.Version, crdsManifest, olmManifest, DefaultVersion)
+	}
+	for _, d := range []struct{ key, digest string }{
+		{"crdManifestsDigest", s.CrdManifestsDigest},
+		{"olmManifestsDigest", s.OlmManifestsDigest},
+	} {
+		if !digestPattern.MatchString(d.digest) {
+			return fmt.Errorf("layers.olm.%s must be a sha256 digest (64 lowercase hex characters), got %q", d.key, d.digest)
+		}
+	}
+	return nil
+}
+
+// manifestDigests returns the digest table the fetched release bytes
+// are verified against: the settings' reviewed digests for an
+// overridden version, the compiled table for the default.
+func (s settings) manifestDigests() map[string]string {
+	if s.Version != DefaultVersion {
+		return map[string]string{
+			crdsManifest: s.CrdManifestsDigest,
+			olmManifest:  s.OlmManifestsDigest,
+		}
+	}
+	return reviewedReleaseDigests
 }
 
 // releaseManifestURL builds the download URL for one file of an OLM
@@ -174,7 +230,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	if err != nil {
 		return fmt.Errorf("building Kubernetes clients: %w", err)
 	}
-	objs, err := fetchRelease(ctx, http.DefaultTransport, s.Version, fetchRetryWindow, fetchRetryInterval)
+	objs, err := fetchRelease(ctx, http.DefaultTransport, s, fetchRetryWindow, fetchRetryInterval)
 	if err != nil {
 		return err
 	}
@@ -249,17 +305,19 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Dura
 }
 
 // fetchRelease downloads both manifests of the pinned release,
-// verifies them against the reviewed digests before decoding, and
-// decodes them into objects, CRD manifest first. Each manifest's
-// GET goes through fetchManifestWithRetry — a transient failure of
-// one delivery no longer deletes a half-built cluster. The retry
-// budgets are parameters the unit tests shorten, the verify split's
-// pattern. The transport is a parameter so the fetch and
-// verification are unit-testable against a replaying transport.
-func fetchRelease(ctx context.Context, transport http.RoundTripper, version string, retryWindow, retryInterval time.Duration) ([]*unstructured.Unstructured, error) {
+// verifies them against the settings' effective digest table
+// (manifestDigests) before decoding, and decodes them into objects,
+// CRD manifest first. Each manifest's GET goes through
+// fetchManifestWithRetry — a transient failure of one delivery no
+// longer deletes a half-built cluster. The retry budgets are
+// parameters the unit tests shorten, the verify split's pattern. The
+// transport is a parameter so the fetch and verification are
+// unit-testable against a replaying transport.
+func fetchRelease(ctx context.Context, transport http.RoundTripper, s settings, retryWindow, retryInterval time.Duration) ([]*unstructured.Unstructured, error) {
+	digests := s.manifestDigests()
 	var objs []*unstructured.Unstructured
 	for _, file := range []string{crdsManifest, olmManifest} {
-		url, err := releaseManifestURL(version, file)
+		url, err := releaseManifestURL(s.Version, file)
 		if err != nil {
 			return nil, err
 		}
@@ -267,7 +325,7 @@ func fetchRelease(ctx context.Context, transport http.RoundTripper, version stri
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyReviewedDigest(reviewedReleaseDigests, version, file, body); err != nil {
+		if err := verifyReviewedDigest(digests, s.Version, file, body); err != nil {
 			return nil, err
 		}
 		fileObjs, err := kube.DecodeManifests(bytes.NewReader(body))
@@ -364,15 +422,14 @@ func ReviewedReleaseDigests() map[string]string {
 	return maps.Clone(reviewedReleaseDigests)
 }
 
-// verifyReviewedDigest refuses manifest bytes that are not the reviewed
-// ones. It runs only for the default release; an overridden version is
-// trusted as pinned and skips the check. A default-release file with
-// no recorded digest fails closed: a changed release layout must not
+// verifyReviewedDigest refuses manifest bytes that are not the
+// reviewed ones. The table it verifies against is the caller's
+// effective table — the compiled reviewed digests for the default
+// release, the settings' digests for an override — so every fetched
+// manifest is verified, whatever version it names. A file with no
+// recorded digest fails closed: a changed release layout must not
 // silently skip verification.
 func verifyReviewedDigest(digests map[string]string, version, file string, body []byte) error {
-	if version != DefaultVersion {
-		return nil
-	}
 	want, ok := digests[file]
 	if !ok {
 		return fmt.Errorf("OLM %s has no reviewed digest for %s; the release layout changed — revisit the olm layer's release pins",

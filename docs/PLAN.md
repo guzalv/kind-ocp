@@ -118,7 +118,10 @@ because the identifier is also the registry and config key.
   Layers that consume upstream releases never trust a tag: OLM release
   assets are mutable under a tag, so the release's manifests and the
   catalog-operator image are digest-verified or pinned via
-  `configmapRegistryImage`; a user version override is trusted as pinned.
+  `configmapRegistryImage`; a non-default OLM version must carry its
+  own reviewed digests (`crdManifestsDigest`/`olmManifestsDigest`
+  settings) or the settings are refused — no fetch is trusted
+  unverified.
 
   Pinned upstream content is applied verbatim, never edited: the
   openshift/api CRDs are digest-verified bytes, so upstream shapes carry
@@ -786,7 +789,7 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **Delete proves ownership (review must-1, 2026-12-15 production-readiness round).** Done — standing design: §3.4; history: docs/agent-worklog/review-findings-hardening.md.
 - [x] **Refuse OpenShift behavior the shim cannot provide (review must-2).** Done — history: docs/agent-worklog/review-findings-hardening.md.
 - [x] **Validate the requested feature set before provisioning (review must-3).** Done — history: docs/agent-worklog/review-findings-hardening.md.
-- [ ] **Reproducible explicitly-selected inputs (review should-7).** install.sh rejects an explicitly empty `--version ''` (absent flag still resolves latest; test in tools/release/install_test.go). The OLM version override requires reviewed hashes for both release manifests: new `crdManifestsDigest`/`olmManifestsDigest` settings, sha256-verified before anything is applied with cluster-admin credentials; missing or unverified digests fail closed with the remedy; the default keeps the compiled, reviewed table. Tests: no digests → error before any apply; correct digests → applies; wrong digest → fails.
+- [x] **Reproducible explicitly-selected inputs (review should-7).** Done — standing behavior: reference.md's Configuration; history: docs/agent-worklog/review-findings-hardening.md.
 - [ ] **Atomic record.json writes (review should-8).** WriteRecord switches to the SetExpectedClusters pattern — temp file (0600, same directory) + rename — so a reader sees the previous complete record or the new one, never partial JSON. CheckWriteTarget preflight and the refusal semantics stay; a failed write leaves the previous record intact and no temp file behind.
 - [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
 - [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.

@@ -5,6 +5,104 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-15 — reproducible explicitly-selected inputs (should-7)
+
+**Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)
+
+### What
+- `install.sh` refuses an explicitly empty `--version` value — an
+  unquoted empty variable, a failed substitution — instead of
+  silently resolving the newest release; an absent flag still
+  resolves latest.
+- The olm layer's version override is reproducible: two new settings,
+  `crdManifestsDigest` and `olmManifestsDigest`, carry the reviewed
+  sha256 digests of the release's two manifest files. A non-default
+  version without both digests is refused with the remedy (the keys,
+  the files they name, or dropping the override); a malformed digest
+  (not 64 lowercase hex) is refused; digest settings beside the
+  default version are refused too — that release keeps the compiled,
+  reviewed table.
+- Every fetched OLM manifest is digest-verified, whatever the
+  version: `fetchRelease` verifies against the settings' effective
+  table before anything is decoded or applied. The old "an overridden
+  version is trusted as pinned" skip is gone.
+
+### Why
+Review should-7: explicitly selected inputs must be reproducible.
+install.sh `--version ''` resolved latest (something the caller did
+not ask for), and an OLM version override applied unverified bytes
+with cluster-admin credentials — GitHub release assets are mutable
+under a tag, and these manifests are exactly those bytes.
+
+### How
+- install.sh: the `--version` case rejects an empty `$2` before
+  assigning; no separate "was set" flag needed.
+- olm: `settings.validateDigests` (plan-time, pure — no fetch, no
+  hashing; the bytes are compared only when fetched at apply time)
+  runs inside `decodeSettings`, so must-3's plan-time validation
+  covers it for free; `settings.manifestDigests` picks the effective
+  table; `fetchRelease` takes the settings instead of a bare version;
+  `verifyReviewedDigest` lost its version skip and keeps its
+  missing-entry fail-closed.
+
+### Decisions & trade-offs
+- Digests are only valid with a non-default version: an ignored
+  setting is never the answer (must-3's rule), and the default
+  release already has the compiled review.
+- Bare hex digests, the shape the compiled table stores and
+  `sha256sum` prints — not `sha256:`-prefixed strings; the refusal
+  names the shape.
+- The override digests are the consumer's trust decision, like the
+  image overrides: nothing re-reviews what they point at; the failure
+  mode is loud (a mismatch refuses before any apply).
+
+### Testing / verification
+- tools/release: `TestInstallScriptEmptyVersionRefused` (the refusal
+  names the flag, fetches nothing, installs nothing;
+  absent-flag-still-resolves-latest stays pinned by the existing
+  platform-mapping test). `go test ./tools/release/` green after the
+  edit; the README install block is untouched.
+- olm unit: decode subtests (override without digests, one digest
+  only, malformed hex, digests beside the default — all refused; a
+  valid override decodes); fetch subtests (an override is verified
+  against its digests — correct digests decode, a wrong digest fails
+  closed at the first file; the default-path and retry subtests
+  re-based on the settings signature);
+  `TestVerifyReviewedDigest`'s "trusted as pinned" subtest replaced
+  by "a non-default version verifies against the table it is given";
+  `TestApplyRejectsBadSettingsBeforeAnyWork` gains the
+  override-without-digests refusal at both Apply and Verify.
+- kindocp: `TestCreateEagerValidation` gains three subtests —
+  override without digests and digests beside the default both fail
+  create with zero provisioner calls and no state tree
+  (`assertNothingStarted`); a valid override plans (the
+  false-rejection guard).
+- Gates (observed, umask 022): `go test -count=1 ./...` green (44
+  packages); `make lint` 0 issues; `go vet -tags integration
+  ./test/integration/...` clean.
+- CLI proof (real binary, umask 022): both refusal configs exit 1
+  with the remedy text and leave no state tree; a valid override
+  plans and proceeds to provisioning (killed at 20 s; the killed run
+  left no container — `delete --recover` cleared its state; the
+  daemon's only container was the parallel round's, untouched).
+- Live daemon (Docker, umask 022): `go test -tags integration
+  -count=1 -run TestCreateWithOLMLayer` PASS (63 s) — the default
+  path through the refactored `fetchRelease` creates, verifies, and
+  reconciles, and the suite's settings-flow step refuses
+  `version: latest` through the real create path. That step's stale
+  apply-time comment corrected (the refusal has been plan-time since
+  must-3); its assertion is unchanged.
+
+### Follow-ups
+- Remaining unchecked in PLAN §7, in resume order: should-8,
+  should-10, should-6.
+- Carried over, unchanged: the 0640-seeded "group-writable kubeconfig"
+  subtest name; weight-0 primary reporting before the alternates
+  error; the integration cleanup swallow
+  (test/integration/route_shim_test.go:125,705); security's
+  future-refusal candidates (spec.httpHeaders.actions, spec.path);
+  the CLI failure-hint printing `--config ''` verbatim.
+
 ## 2026-12-15 — validate the requested feature set before provisioning (must-3)
 
 **Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)
@@ -23,10 +121,11 @@ one gated increment per roadmap item (docs/PLAN.md §7).
   validation through each layer's own Apply-time decode — one decode
   path, no duplication) and `PrerequisiteLayer` (the layers Apply
   assumes).
-- The four in-tree settings-less layers (config-openshift,
-  node-labels, openshift-api-crds, platform-objects) implement a
-  rejecting `ValidateSettings` — any key under their section is an
-  error, the monitoring precedent generalized.
+- The four settings-less layers that had no validator
+  (config-openshift, node-labels, openshift-api-crds,
+  platform-objects) implement a rejecting `ValidateSettings` — any
+  key under their section is an error, generalizing the one
+  monitoring (the fifth settings-less layer) already carried.
 - Prerequisites declared, each edge traced to builtin.go's documented
   rationale: platform-objects, route-shim, service-ca, machine-config
   → openshift-api-crds; service-ca → scc-admission; machine-config →

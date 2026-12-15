@@ -26,6 +26,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/builtin"
+	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/state"
 	"github.com/guzalv/kind-ocp/layers"
 	"github.com/guzalv/kind-ocp/provider"
@@ -1026,6 +1027,55 @@ func TestCreateEagerValidation(t *testing.T) {
 
 		if _, err := client.planClusters(); err != nil {
 			t.Fatalf("expected [olm] to plan: %v", err)
+		}
+	})
+
+	// An explicitly selected OLM version is reproducible or refused:
+	// the override must carry reviewed digests for both release
+	// manifests, and digest settings beside the default version are a
+	// mistake. Both fail create at plan time, before anything is
+	// provisioned.
+	t.Run("olm version override without digests", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["olm"] = layerSection(t, "version: v0.47.0")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the missing digests to fail create")
+		}
+		if !strings.Contains(err.Error(), "crdManifestsDigest") || !strings.Contains(err.Error(), "olmManifestsDigest") {
+			t.Errorf("error %q must name both digest settings", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	t.Run("olm digest settings beside the default version", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["olm"] = layerSection(t, "version: "+olm.DefaultVersion+"\ncrdManifestsDigest: "+strings.Repeat("a", 64)+"\nolmManifestsDigest: "+strings.Repeat("b", 64))
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the digest settings to fail create")
+		}
+		if !strings.Contains(err.Error(), "only valid with a non-default version") {
+			t.Errorf("error %q must name the only-valid-with-override rule", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	// The valid override plans: a reviewed override is supported, not
+	// merely refused — this guards against false rejections.
+	t.Run("olm override with both digests plans", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["olm"] = layerSection(t, "version: v0.47.0\ncrdManifestsDigest: "+strings.Repeat("a", 64)+"\nolmManifestsDigest: "+strings.Repeat("b", 64))
+		client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+
+		if _, err := client.planClusters(); err != nil {
+			t.Fatalf("expected the override to plan: %v", err)
 		}
 	})
 }
