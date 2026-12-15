@@ -1,0 +1,13 @@
+# Operator image digest pins live in internal/layers/*/pins.go and are
+# managed by the manual re-pin procedure in docs/maintenance.md —
+# deliberately no docker ecosystem here.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "go_modules"
+    directory: "/"
+    schedule:
+      interval: "weekly"
