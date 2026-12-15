@@ -11,8 +11,8 @@
 #
 # Rendered from the committed sources by the package's render — do not
 # hand-edit. Source:
-# github.com/openshift/machine-config-operator@e9c9c326bb331f9a50fdc078bedcb99f443be92f
-# image: quay.io/openshift/origin-machine-config-operator@sha256:fadba34d5f993280e1a3b357dd91fadcc758ae74db5aecd8ed37b730e149a3b2
+# github.com/openshift/machine-config-operator@aa5d2b3b4a7c359c49b701a271b2acca44a1edf7
+# image: quay.io/okd/scos-content@sha256:8726f93de442a4676fb66222c0e47c91ccefdb26be758005510285901ad44626
 # kube-rbac-proxy: quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -541,8 +541,8 @@ metadata:
 data:
   images.json: >
     {
-      "releaseVersion": "5.2.0",
-      "machineConfigOperator": "quay.io/openshift/origin-machine-config-operator@sha256:fadba34d5f993280e1a3b357dd91fadcc758ae74db5aecd8ed37b730e149a3b2",
+      "releaseVersion": "5.0.0-okd-scos.10",
+      "machineConfigOperator": "quay.io/okd/scos-content@sha256:8726f93de442a4676fb66222c0e47c91ccefdb26be758005510285901ad44626",
       "infraImage": "",
       "keepalivedImage": "",
       "corednsImage": "",
@@ -550,9 +550,7 @@ data:
       "baremetalRuntimeCfgImage": "",
       "oauthProxy": "",
       "kubeRbacProxy": "quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac",
-      "dockerRegistryImage": "",
-      "frrK8sImage": "",
-      "kubeVipImage": ""
+      "dockerRegistryImage": ""
     }
 ---
 apiVersion: apps/v1
@@ -583,21 +581,19 @@ spec:
     spec:
       containers:
       - name: machine-config-operator
-        image: quay.io/openshift/origin-machine-config-operator@sha256:fadba34d5f993280e1a3b357dd91fadcc758ae74db5aecd8ed37b730e149a3b2
+        image: quay.io/okd/scos-content@sha256:8726f93de442a4676fb66222c0e47c91ccefdb26be758005510285901ad44626
         args:
         - "start"
         - "--images-json=/etc/mco/images/images.json"
-        - "--payload-version=5.2.0"
-        - "--operator-image=quay.io/openshift/origin-machine-config-operator@sha256:fadba34d5f993280e1a3b357dd91fadcc758ae74db5aecd8ed37b730e149a3b2"
+        - "--payload-version=5.0.0-okd-scos.10"
+        - "--operator-image=quay.io/okd/scos-content@sha256:8726f93de442a4676fb66222c0e47c91ccefdb26be758005510285901ad44626"
         resources:
           requests:
             cpu: 20m
-            memory: 180Mi
+            memory: 50Mi
         env:
           - name: RELEASE_VERSION
-            value: "5.2.0"
-        securityContext:
-          readOnlyRootFilesystem: true
+            value: "5.0.0-okd-scos.10"
         terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
         - name: images
@@ -641,7 +637,7 @@ metadata:
     include.release.openshift.io/self-managed-high-availability: "true"
     include.release.openshift.io/single-node-developer: "true"
 data:
-  releaseVersion: 5.2.0
+  releaseVersion: 5.0.0-okd-scos.10
   # This (will eventually) replace the below when https://github.com/openshift/enhancements/pull/1032
   # progresses towards the default.
   baseOSContainerImage: ""

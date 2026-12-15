@@ -23,7 +23,7 @@ func TestCheckDeployedPayloadBindingCurrent(t *testing.T) {
 	deployedMCO := fixtureDeployedPin(fixtureMCODigest)
 	tr := &fakeTransport{queues: fixture.queues()}
 	c := bindingTestClient(tr)
-	res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, deployedSCA, deployedMCO)
+	res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, fixture.payloadRef(), deployedSCA, deployedMCO)
 	if err != nil {
 		t.Fatalf("checkDeployedPayloadBindingAgainst: %v", err)
 	}
@@ -39,6 +39,7 @@ func TestCheckDeployedPayloadBindingCurrent(t *testing.T) {
 		"service-ca-operator to image sha256:" + abbrev(fixtureServiceCADigest) + " — the image the service-ca layer deploys",
 		"machine-config-operator to image sha256:" + abbrev(fixtureMCODigest) + " — the image the machine-config layer deploys",
 		"kube-rbac-proxy maps to image sha256:" + abbrev(fixtureKRPDigest),
+		"the recorded sidecar decision's evidence, deliberately unbound",
 	} {
 		if !strings.Contains(res.reason, want) {
 			t.Errorf("the current reason does not name %q: %s", want, res.reason)
@@ -59,7 +60,7 @@ func TestCheckDeployedPayloadBindingDriftsWhileTheLayersDeployOtherPins(t *testi
 	deployedMCO := fixtureDeployedPin(strings.Repeat("d", 64))
 	tr := &fakeTransport{queues: fixture.queues()}
 	c := bindingTestClient(tr)
-	res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, deployedSCA, deployedMCO)
+	res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, fixture.payloadRef(), deployedSCA, deployedMCO)
 	if err != nil {
 		t.Fatalf("checkDeployedPayloadBindingAgainst: %v", err)
 	}
@@ -88,8 +89,7 @@ func TestCheckDeployedPayloadBindingDriftsWhileTheLayersDeployOtherPins(t *testi
 	for _, want := range []string{
 		"sha256:" + abbrev(strings.Repeat("c", 64)),
 		"the tracked payload's service-ca-operator component (image sha256:" + abbrev(fixtureServiceCADigest) + ")",
-		"the re-pin-pending state",
-		"docs/PLAN.md §17",
+		"the §17 procedure (docs/PLAN.md)",
 	} {
 		if !strings.Contains(sca, want) {
 			t.Errorf("the service-ca drift detail does not name %q: %s", want, sca)
@@ -112,7 +112,7 @@ func TestCheckDeployedPayloadBindingNamesOnlyTheUnboundLayer(t *testing.T) {
 	fixture := newOKDFixture(t, trackedPayloadLayer())
 	tr := &fakeTransport{queues: fixture.queues()}
 	c := bindingTestClient(tr)
-	res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion,
+	res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, fixture.payloadRef(),
 		fixtureDeployedPin(fixtureServiceCADigest), fixtureDeployedPin(strings.Repeat("d", 64)))
 	if err != nil {
 		t.Fatalf("checkDeployedPayloadBindingAgainst: %v", err)
@@ -161,29 +161,36 @@ func TestCheckDeployedPayloadBindingUnknownShapes(t *testing.T) {
 	cases := []struct {
 		name   string
 		queues map[string][]fakeResponse
-		reason string
+		// trackedPayload is the recorded-identity argument the walk
+		// cross-checks the graph's node against; each case carries
+		// the identity its graph is consistent with.
+		trackedPayload string
+		reason         string
 	}{
 		{
-			name:   "the tracked version is absent from the graph",
-			queues: absentVersion.queues(),
-			reason: "carries no node for version " + payload.TrackedVersion,
+			name:           "the tracked version is absent from the graph",
+			queues:         absentVersion.queues(),
+			trackedPayload: fixture.payloadRef(),
+			reason:         "carries no node for version " + payload.TrackedVersion,
 		},
 		{
-			name:   "one version string carries two payloads",
-			queues: duplicatedNode.queues(),
-			reason: "the release is ambiguous",
+			name:           "one version string carries two payloads",
+			queues:         duplicatedNode.queues(),
+			trackedPayload: fixture.payloadRef(),
+			reason:         "the release is ambiguous",
 		},
 		{
-			name:   "a bound component is missing",
-			queues: newOKDFixture(t, missingComponent).queues(),
-			reason: "carries no component built from " + trackedPayloadSourceLocations[1],
+			name:           "a bound component is missing",
+			queues:         newOKDFixture(t, missingComponent).queues(),
+			trackedPayload: okdPayloadRefPrefix + "sha256:" + newOKDFixture(t, missingComponent).payloadDigest,
+			reason:         "carries no component built from " + trackedPayloadSourceLocations[1],
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := &fakeTransport{queues: tc.queues}
 			c := bindingTestClient(tr)
-			res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion,
+			res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, tc.trackedPayload,
 				fixtureDeployedPin(fixtureServiceCADigest), fixtureDeployedPin(fixtureMCODigest))
 			if err != nil {
 				t.Fatalf("an unexpected shape failed the run: %v", err)
@@ -198,6 +205,50 @@ func TestCheckDeployedPayloadBindingUnknownShapes(t *testing.T) {
 	}
 }
 
+// TestCheckDeployedPayloadBindingRefusesAnUnrecordedPayload pins the
+// recorded-identity cross-check: the graph's node for the tracked
+// version carrying any payload other than the recorded identity is
+// an unknown result, never a comparison — binding-current must
+// provably mean bound to the RECORDED payload, so a stream that
+// re-points the node (or a recording that moved without the re-pin)
+// refuses rather than guesses.
+func TestCheckDeployedPayloadBindingRefusesAnUnrecordedPayload(t *testing.T) {
+	fixture := newOKDFixture(t, trackedPayloadLayer())
+	repointed := fixture
+	repointed.graphBody = remapFixtureGraph(t, fixture.graphBody, func(graph map[string]any) {
+		for _, n := range graph["nodes"].([]any) {
+			node, ok := n.(map[string]any)
+			if !ok {
+				t.Fatal("the fixture graph carries a non-object node")
+			}
+			if node["version"] == payload.TrackedVersion {
+				node["payload"] = okdPayloadRefPrefix + "sha256:" + strings.Repeat("e", 64)
+			}
+		}
+	})
+	tr := &fakeTransport{queues: repointed.queues()}
+	c := bindingTestClient(tr)
+	res, err := checkDeployedPayloadBindingAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, fixture.payloadRef(),
+		fixtureDeployedPin(fixtureServiceCADigest), fixtureDeployedPin(fixtureMCODigest))
+	if err != nil {
+		t.Fatalf("checkDeployedPayloadBindingAgainst: %v", err)
+	}
+	if res.state != stateUnknown {
+		t.Fatalf("state = %v, want unknown; details %+v", res.state, res.details)
+	}
+	for _, want := range []string{
+		"not the recorded",
+		"refusing to compare a deployed pin against an unverified payload",
+	} {
+		if !strings.Contains(res.reason, want) {
+			t.Errorf("the unknown reason %q does not name %q", res.reason, want)
+		}
+	}
+	if tr.requestCount() != 1 {
+		t.Errorf("the check made %d requests, want 1 (the graph; the walk stops at the cross-check)", tr.requestCount())
+	}
+}
+
 // TestCheckDeployedPayloadBindingRefusesBrokenConstants pins the
 // structural failures: a tracked channel that is not a stable-<minor>
 // name, a tracked version outside the OKD stable grammar, or a
@@ -206,15 +257,15 @@ func TestCheckDeployedPayloadBindingUnknownShapes(t *testing.T) {
 // a shape it cannot parse, and never touches the network first.
 func TestCheckDeployedPayloadBindingRefusesBrokenConstants(t *testing.T) {
 	empty := bindingTestClient(&fakeTransport{})
-	if _, err := checkDeployedPayloadBindingAgainst(context.Background(), empty, "fast-5.0", payload.TrackedVersion,
+	if _, err := checkDeployedPayloadBindingAgainst(context.Background(), empty, "fast-5.0", payload.TrackedVersion, okdPayloadRefPrefix+"sha256:"+strings.Repeat("a", 64),
 		fixtureDeployedPin(fixtureServiceCADigest), fixtureDeployedPin(fixtureMCODigest)); err == nil || !strings.Contains(err.Error(), "stable channels only") {
 		t.Fatalf("a non-stable tracked channel returned %v, want the channel-discipline refusal", err)
 	}
-	if _, err := checkDeployedPayloadBindingAgainst(context.Background(), empty, payload.TrackedChannel, "5.0.4",
+	if _, err := checkDeployedPayloadBindingAgainst(context.Background(), empty, payload.TrackedChannel, "5.0.4", okdPayloadRefPrefix+"sha256:"+strings.Repeat("a", 64),
 		fixtureDeployedPin(fixtureServiceCADigest), fixtureDeployedPin(fixtureMCODigest)); err == nil || !strings.Contains(err.Error(), "not a stable OKD release version") {
 		t.Fatalf("a plain OCP tracked version returned %v, want the OKD-grammar refusal", err)
 	}
-	if _, err := checkDeployedPayloadBindingAgainst(context.Background(), empty, payload.TrackedChannel, payload.TrackedVersion,
+	if _, err := checkDeployedPayloadBindingAgainst(context.Background(), empty, payload.TrackedChannel, payload.TrackedVersion, okdPayloadRefPrefix+"sha256:"+strings.Repeat("a", 64),
 		"quay.io/openshift/origin-service-ca-operator:5.2", fixtureDeployedPin(fixtureMCODigest)); err == nil || !strings.Contains(err.Error(), "the service-ca layer's OperatorImage") {
 		t.Fatalf("a floating deployed pin returned %v, want the malformed-pin refusal naming the layer", err)
 	}

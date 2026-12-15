@@ -2,78 +2,59 @@ package serviceca
 
 import "github.com/guzalv/kind-ocp/internal/payload"
 
-// The upstream provenance of the layer's managed content. The operator
-// is the real origin service-ca-operator at a full 40-hex commit (the
-// release-5.2 branch, the branch of the quay tag the image was read
-// from), and its image is that tag's linux/amd64 platform-manifest
-// digest — the digest containerd will actually pull — with the tag's
-// manifest-list digest recorded beside it for provenance, re-probed
-// the day the pin was taken. The two pins are not cryptographically
-// bound, but the image's own build labels name the commit the
-// manifests are pinned at (vcs-ref 2d72dc1b…, the same OperatorCommit
-// below) — a pairing the pre-5.2 "same-era tag" convention could not
-// make. To bump either, edit it here, re-fetch the sources at the new
-// commit, re-render the operator asset, scan the new image's
-// executable (docs/maintenance.md's service-ca procedure), and review
-// the resulting diff like any vendored content.
+// The upstream provenance of the layer's managed content. The
+// operator is the real openshift service-ca-operator at a full
+// 40-hex commit, and its image is the OKD/SCOS payload's
+// service-ca-operator component digest: both derive from the tracked
+// release payload's image-references (docs/PLAN.md §17's branch (d),
+// the 2026-12-15 decision), which map the component to its source
+// commit and its quay.io/okd/scos-content image. The pairing is
+// cryptographically bound by the check-pins deployed-image binding
+// entry: the graph names the tracked version's node, the node's
+// payload digest resolves, its image-references name this commit and
+// this image digest, and the deployed pin must equal the component —
+// current means bound, not merely resolvable. Released payload
+// digests are immutable by construction, so the same-tag
+// garbage-collection hazard of the origin CI era cannot recur; the
+// digest-existence gate still watches resolvability daily. To bump,
+// follow the newer-payload detector's drift report: re-derive the
+// commit and digest from the new payload's image-references,
+// re-fetch the sources at the new commit, re-render the operator
+// asset, re-scan the new image's executable
+// (docs/maintenance.md's service-ca procedure), and review the
+// resulting diff like any vendored content.
 const (
 	// OperatorRepo is the repository behind the rendered manifests:
 	// openshift's own service-ca-operator (renamed from
 	// cluster-service-ca-operator).
 	OperatorRepo = "github.com/openshift/service-ca-operator"
 
-	// OperatorBranch is the release branch the pin tracks — the branch
-	// the daily staleness check compares the pinned commit against
-	// (the job moved weekly→daily after the same-tag digest GCs of
-	// 2026-12).
-	OperatorBranch = "release-5.2"
-
-	// OperatorCommit pins OperatorRepo: release-5.2, probed
-	// 2026-12-10. Every source under manifests/sources is this
-	// commit's bytes, and every digest in SourceDigests was computed
-	// from them. The pinned image's build labels carry the same
-	// commit as their vcs-ref.
-	OperatorCommit = "b7704309af8f904a85e43a0f68bf480f539f1bb3"
+	// OperatorCommit pins OperatorRepo at the OKD payload's
+	// service-ca-operator component commit (the image-references
+	// io.openshift.build.commit.id of the 5.0.0-okd-scos.10
+	// scos-release payload, probed 2026-12-15). Every source under
+	// manifests/sources is this commit's bytes, and every digest in
+	// SourceDigests was computed from them.
+	OperatorCommit = "ed872ba14b615ca5726ae90e987268877a0b0b20"
 
 	// OperatorImage is the digest-pinned image both the operator and
 	// its operand run: the operand is the same image's `controller`
 	// subcommand (the CONTROLLER_IMAGE env the operator's render
-	// substitutes), so one digest pins both. Re-probed 2026-12-10.
-	// The 2026-12-08 digest was restored to the same tag and
-	// garbage-collected — the fifth same-tag GC on the origin CI
-	// tags in one week (2026-12-06 and both 2026-12-10 machine-
-	// config pins, then this one) — and the tag is not
-	// commit-mapped, so the daily same-tag check is the early
-	// signal: on 2026-12-10 it flagged the drift hours before the
-	// old digest stopped resolving, and the repin resumed from
-	// recorded findings. The digest is the linux/amd64 PLATFORM MANIFEST digest inside
-	// the 5.2 tag's manifest list — not the list digest recorded in
-	// OperatorImageListDigest — because the image is amd64-only and
-	// containerd refuses to pull a manifest-list digest whose
-	// platforms do not include the node's ("no match for platform in
-	// manifest", observed live on the arm64 kind node, 2026-12-04).
-	// A single-manifest digest pulls on any node: natively on amd64
-	// (CI), under binfmt emulation on arm64 (the dev machine), where
-	// the rollout waits must show the pods Ready or fail naming.
+	// substitutes), so one digest pins both. It is the tracked
+	// payload's service-ca-operator component — a single-arch
+	// linux/amd64 manifest in quay.io/okd/scos-content, anonymously
+	// pullable (verified live 2026-12-15: a 200 manifest read with
+	// the anonymous token; the OCP 5.0.4 payload's own components
+	// deny anonymous reads, which is why branch (d) exists). A
+	// single-manifest digest pulls on any node: natively on amd64
+	// (this machine and the CI runners), under binfmt emulation on
+	// arm64, where the rollout waits must show the pods Ready or
+	// fail naming.
 	//
-	// The image contains go1.26.10 (Red Hat 1.26.10-1.el9_8) — the
-	// GO-2026-6090 TLS fix this pin exists for (fixed on this branch
-	// in go1.26.6; the previous 4.22-era image carried go1.25.9) —
-	// and x/net v0.63.0 (CVE-2026-33814 fixed in v0.53.0). The full
-	// scan of the executable is recorded in PLAN §14's security-round
-	// record; every repin re-scans it (docs/maintenance.md).
-	OperatorImage = "quay.io/openshift/origin-service-ca-operator@sha256:af43e397147b6800011cb765d52d6713926a25f7bb31178ce383eec19d843e76"
-
-	// OperatorImageTag is the quay.io tag the pinned digests were read
-	// from — the tag the daily same-tag digest check re-reads.
-	OperatorImageTag = "5.2"
-
-	// OperatorImageListDigest is the 5.2 tag's manifest-list digest,
-	// recorded for provenance: the list whose only platform manifest
-	// is the one OperatorImage pins (both the 5.2 and 5.2.0 tags
-	// serve it, re-probed 2026-12-10). Not the digest to deploy —
-	// see OperatorImage.
-	OperatorImageListDigest = "sha256:f51d584ab728a812c4c7c56d62125785147fc4d26b6b2efb3fd03f6952485de8"
+	// The executable's toolchain and module findings are recorded in
+	// PLAN §17's re-pin record; every repin re-scans it
+	// (docs/maintenance.md).
+	OperatorImage = "quay.io/okd/scos-content@sha256:e830d67b8e4aaf7192384552afda182f0d427ff124aa956903929146edb2e0e8"
 
 	// UpstreamFloatingImage is the image reference the pinned
 	// commit's Deployment carries in both places it appears — the
@@ -90,8 +71,9 @@ const (
 	// status reports — both are written under this one constant so
 	// they cannot drift apart. One source with the machine-config
 	// layer's pin — internal/payload's Version — because both layers
-	// write the same version-keyed FeatureGate entry. 5.2.0 pairs
-	// with the pinned release-5.2 commit.
+	// write the same version-keyed FeatureGate entry, and the
+	// deployed operators carry the tracked payload's own version
+	// string.
 	PayloadVersion = payload.Version
 
 	// ServiceCASCRDName is the servicecas CRD the operator's

@@ -829,7 +829,7 @@ clusters 89 s, suite ~17 min.
   drifted advisively naming both layers, zero missing, zero
   unpullable.
 
-- [ ] **The coupled service-ca + machine-config re-pin (§17 branch
+- [x] **The coupled service-ca + machine-config re-pin (§17 branch
   (d)).** ONE increment, both layers: payload.Version is shared, the
   5.2 MCO refuses a mismatched images.json version, and the SCOS
   service-ca operator blocks on a version-matched FeatureGate entry,
@@ -861,6 +861,8 @@ clusters 89 s, suite ~17 min.
   re-recorded per maintenance.md; the scos-content deployed digests
   ride the existence gate). Never a mirror, never a pull secret,
   never a silent substitution.
+
+  Delivered; execution record in §17.
 
 - [ ] **OKD-stream docs record.** maintenance.md: the self-build
   fallback recorded as the emergency path if the SCOS stream ever GCs
@@ -12372,6 +12374,191 @@ facts below probed live from this machine the day of landing.
   zero unpullable. The two other drifted entries are pre-existing
   advisory drift (the CO-proof dev feed, a newer Strimzi release).
   Gates: full unit suite green, vet clean, lint 0 issues.
+
+### What the OKD round's increment 2 landed (2026-12-15)
+
+The coupled re-pin itself — the §7 item "The coupled service-ca +
+machine-config re-pin (§17 branch (d))". All facts below probed live
+from this machine the day of landing; the scan artifacts live under
+/tmp/opencode/scan-increment2/.
+
+**The re-pin.** Both layers' operator pins moved onto the tracked
+payload's components, and internal/payload's Version moved with them:
+service-ca OperatorCommit ed872ba1… with OperatorImage
+`quay.io/okd/scos-content@sha256:e830d67b…`; machine-config
+OperatorCommit aa5d2b3b… with OperatorImage
+`quay.io/okd/scos-content@sha256:8726f93d…`; Version
+"5.0.0-okd-scos.10" — the tracked payload's own version string, now
+equal to TrackedVersion by construction. The version-matched surfaces
+all ride the one constant and compare by string equality in the
+operators' own code (verified at the pinned commits: the MCO's
+`optr.vStore.Get("operator")` is `--payload-version` verbatim and its
+images.json/os-image ConfigMap reads refuse a mismatched releaseVersion;
+the service-ca operator's FeatureGate accessor derives its desired
+version from the ClusterVersion status the layer writes, because the
+upstream OPERATOR_IMAGE_VERSION env stays the "0.0.1-snapshot"
+placeholder). The service-ca render set was byte-identical at the new
+commit — all 13 sources and SourceDigests unchanged — so only the
+header and the two pinned image refs changed in its asset. The MCO
+render set changed in three of eight sources: the images.json dropped
+`frrK8sImage` and `kubeVipImage` and renamed the haproxy placeholder
+tag (`haproxy-router-haproxy32` → `haproxy-router`), the Deployment
+lost the readOnlyRootFilesystem securityContext and its memory request
+moved 180Mi → 50Mi, and the ClusterOperator status stub shrank — all
+anchor shapes held, and the render's rewrites shrank to match (two
+fewer on-prem empties, one placeholder tag renamed). ParseGeneric
+verified against the MCO's vendored apimachinery at the pinned commit:
+"5.0.0-okd-scos.10" parses (5.0.0) where the boot-image skew
+comparisons need it.
+
+**The FeatureGate table re-derived.** The union of gates the two
+deployed operators query at their Default-feature-set state, read
+from the pinned commits' own code and vendored openshift/api:
+service-ca queries two (ShortCertRotation, ConfigurablePKI — the
+5.2 line's TLSGroupPreferences observer does not exist at ed872ba1);
+the MCO queries ten (every `Enabled(features.…)` in its pkg/ and
+cmd/: AdditionalStorageConfig, BootImageSkewEnforcement,
+ConfigurablePKI, CRIOCredentialProviderConfig,
+ImageModeStatusReporting, IrreconcilableMachineConfig,
+ManagedBootImagesCPMS, NoRegistryClusterInstall, OSStreams,
+SigstoreImageVerification). Eleven gates, one overlap. Seven enabled
+at Default per the vendored declarations (the old table's four plus
+BootImageSkewEnforcement, NoRegistryClusterInstall,
+SigstoreImageVerification), four disabled (ConfigurablePKI,
+ImageModeStatusReporting, ShortCertRotation — and OSStreams, the one
+recorded deviation: Default-enabled upstream, disabled here because
+its only readers are the osimagestream informers that this very
+registration gates off, and the openshift-api-crds layer installs no
+osimagestreams CRD). The old table's BGP/CAPI/Gomaxprocs/TLS entries
+left with the 5.2 commit's code that queried them; the tests pin the
+new counts.
+
+**kube-rbac-proxy: keep brancz v0.23.1 — the recorded decision.**
+The SCOS payload's kube-rbac-proxy component (14b6905a…,
+scos-content@sha256:31494a07…) vendors the same vulnerable x/net
+v0.58.0 the origin image did — the source vintage, not the registry,
+carries the pre-auth HTTP/2 finding set
+(GO-2026-6603/6610/6611/6612/6617), reachable in the proxy's shape
+(h2 terminated on the metrics port, auth in the handler). Moving the
+sidecar onto the payload component would restore a triaged reachable
+regression with no compensating gain (116 MB vs 17.9 MB). The brancz
+v0.23.1 binary ships x/net v0.61.0 — the fixed set (re-verified in
+this round's scan). The reason is recorded in the provenance
+(machineconfig/pins.go) and the binding entry reads the payload's
+kbrp component as the decision's evidence, deliberately unbound.
+
+**The executable scans (sol condition 2), exact deployed digests.**
+Toolchains first: all three SCOS binaries carry go1.26.10 (Red Hat
+1.26.10-1.el9_8) — the same toolchain the origin images carried, so
+the stdlib halves of the advisories are unchanged from before; kbrp
+brancz carries go1.27.3. Binary-mode govulncheck: service-ca SCOS 20
+findings (origin 9), MCO operator 26 / controller 30 / daemon 30 /
+server 23 (origin 17/18), kbrp 12 (unchanged pin, x/net v0.61.0 —
+the five-finding set absent). The delta is the older module vintage
+of the 5.0 source, triaged per-binary against the deployed shape:
+
+- The five-finding set (6603/6610/6611/6612/6617): the server-side
+  members are unreachable — the service-ca operator never enables h2
+  (library-go ControllerCommandConfig defaults HTTP2 off; its
+  apiserver serves through Serve(tls.NewListener), which never
+  auto-configures h2), the MCO's own servers set empty TLSNextProto
+  maps (pkg/server/api.go:349, pkg/controller/common/metrics.go:159),
+  and the MCS is not deployed in this render (inert Service, no
+  pods). GO-2026-6610 (the client-side h2 Transport framing bug —
+  response smuggling when relaying h2 to a non-strict HTTP/1
+  downstream) is not reachable: no component relays; the operators'
+  h2 clients talk only to the cluster's own API server.
+- The stdlib advisories new since the origin scans (7052/7051/7049/
+  7039/7037 fixed go1.26.12; 6859 fixed go1.26.11): 7052 needs an
+  httputil.ReverseProxy (none serves), 7051/5026 need IDNA
+  processing of untrusted host names (the metrics/healthz servers
+  parse none), 7049 needs an HTTPS proxy env the pods do not carry,
+  7039/7037 need multipart parsing of untrusted input (none), 6859
+  needs a MaxBytesReader handler (none — the standing triage).
+- The otel set (6975/6974/6505/5158): the standing triage holds — no
+  propagator, no TracerProvider, no exporter configured; otel
+  reaches the binaries only through vendored component-base.
+- The MCO-only sets: the grpc advisories (6348/6443/6441/6061) sit
+  in the daemon's CRI client — a unix-socket client to the node's
+  own trusted runtime, never a served gRPC endpoint, no xDS; the
+  Moby set (7067/4883/4887/5617/5668/5746) targets daemon-side
+  features of a Moby the MCO does not run (the module reaches the
+  binary through imagebuilder's parser); GO-2026-6778 targets the
+  distribution registry client's pull verification, while the MCO
+  vendors only the reference parser, and on this substrate
+  baseOSContainerImage is empty — nothing pulls a layered OS image;
+  the x/crypto/ssh set (6303/6354/6355/5932) has no own-code import
+  and no SSH endpoint in any operand.
+- kbrp's 12 findings are the classes §15 already triaged for this
+  pin (stdlib 7052/7051/7049/7039/7038/7037 on go1.27.3, otel
+  6975/6974, html 6866/6860 through vendored paths, 6859, openpgp
+  module-level 5932): no new reachable class, x/net v0.61.0 holds.
+
+The binary-mode caveat stands: a stripped-binary scan cannot prove
+symbol-level reachability the way a source scan can, which is why the
+reasoning is recorded with the scan and re-done at every repin.
+
+**The fresh-cluster proof (sol condition 3).** TestMachineConfigLayer
+(full profile, fresh kind cluster, anonymous pulls — no pull secret)
+PASS in 258.75s on this amd64 host: the service-ca operator and
+operand Running at
+scos-content@sha256:e830d67b… within 13s of apply, ClusterOperator
+Available=True; the MCO Deployment applied at
+scos-content@sha256:8726f93d…, the daemon pod reporting `Version:
+26bfcc90 (aa5d2b3b4a7c359c49b701a271b2acca44a1edf7)` — the exact
+pinned commit — with `kube-rbac-proxy=ready` (the brancz sidecar
+Running beside it); both built-in pools managed with rendered configs
+generated by exactly the pinned controller (rendered-master-88d1…,
+rendered-worker-7314…, 4 sources each); every registered layer's
+verify check PASS including layer:machine-config and layer:service-ca
+(the sidecar image comparison and the cert-injection contract). The
+daemon's `failed to re-exec: permission denied` termination on kind's
+Ubuntu-container node is the recorded substrate limit, byte-identical
+to the origin-pin run's (§15) — the MCS stays Pending for the same
+recorded reason.
+
+**check-pins coherence (sol condition 3, continued).** The origin-CI
+halves retired with the CI pins: both layers' branch-head staleness
+comparisons and the origin operator tag re-reads are gone (no entry
+describes a stream a deployed pin no longer comes from), the retired
+constants (OperatorBranch, OperatorImageTag,
+OperatorImageListDigest) left the layers' pins.go, and the two origin
+manifest-list fixtures left testdata — the brancz sidecar's tag check
+is the one tag-based comparison left, because the sidecar is the one
+pin that still comes from a tag. The staleness signal is now the
+provenance entry's newer-payload detector; the digest authority is
+the binding entry, hardened in this increment with both approvers'
+P2s: the graph's node for the tracked version is cross-checked
+against the RECORDED payload identity (a mismatch is unknown, never a
+comparison — binding-current provably means bound to the recorded
+payload), and the components are looked up by their literal
+source-location strings, not table position. The scos-content
+deployed digests ride the digest-existence gate unchanged (it reads
+the layers' OperatorImage constants), and the fixtures re-recorded:
+live `make check-pins` exits 0 — 28 entries, 17 current, 2 drifted
+(both pre-existing: the CO-proof dev feed, a newer Strimzi release),
+0 missing, 0 not-anonymously-pullable, 0 unknown; the provenance
+entry current naming stable-5.0 on updates.okd.io and all three
+components; the binding entry current — the deployed digests are the
+recorded payload's components; all 21 pinned image digests resolve
+anonymously.
+
+**Limits and trust basis.** The scos-content digests are
+linux/amd64 single-arch manifests: native on this machine and the
+CI runners (the amd64-only limit is the status quo the impact study
+recorded — under binfmt emulation on arm64 hosts, as before). The
+trust basis is the OKD publishing pipeline itself — the
+updates.okd.io graph, the quay.io/okd registries, and the payload's
+own image-references — probed anonymously and bound by digest; no
+signature chain exists to verify (the sol review's condition 3
+recorded that gap for the owner). Digest integrity is bound, publisher
+identity is trusted-but-recorded. The self-build fallback
+(trial-proven, /tmp/opencode/build-our-own-study.md) stays the
+documented emergency path if the SCOS stream ever GCs a pinned digest
+or stalls; recording it in docs/maintenance.md is the next increment's
+work, together with the bump-procedure rewrite for the OKD stream
+(the origin-CI interim-pin procedure there is superseded by this
+record until then).
 
 ### Pending authorized-session edit
 

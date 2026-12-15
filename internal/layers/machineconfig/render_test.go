@@ -97,7 +97,6 @@ func TestPinnedImagesAreDigestPinned(t *testing.T) {
 	for name, ref := range map[string]string{
 		"the operator image":              OperatorImage,
 		"the kube-rbac-proxy image":       KubeRbacProxyImage,
-		"the operator list digest":        OperatorImageListDigest,
 		"the kube-rbac-proxy list digest": KubeRbacProxyImageListDigest,
 	} {
 		if !digestRefPattern.MatchString(ref) && !strings.HasPrefix(ref, "sha256:") {
@@ -334,23 +333,19 @@ func TestValidateOperatorAssetRefusesTaggedRefs(t *testing.T) {
 // name, so a dropped gate crashes the operator at its first query.
 // The entry is internal/payload's one shared builder — this test is
 // this layer's half of the contract (the service-ca layer's test
-// pins its own operator's three gates against the same entry).
+// pins its own operator's two gates against the same entry).
 func TestFeatureGateStatusRegistersQueriedGates(t *testing.T) {
 	queried := []string{
 		"AdditionalStorageConfig",
-		"BGPBasedVIPManagement",
-		"ClusterAPIMachineManagement",
+		"BootImageSkewEnforcement",
 		"ConfigurablePKI",
 		"CRIOCredentialProviderConfig",
-		"GomaxprocsInjection",
 		"ImageModeStatusReporting",
 		"IrreconcilableMachineConfig",
-		"MachineAPIMigration",
-		"ManagedBootImagesAWSCAPI",
 		"ManagedBootImagesCPMS",
+		"NoRegistryClusterInstall",
 		"OSStreams",
-		"TLSGroupPreferences",
-		"UnifiedClusterManagedDNSAndLB",
+		"SigstoreImageVerification",
 	}
 	status := payload.FeatureGateStatus()
 	entries, found, err := unstructured.NestedSlice(status.Object, "status", "featureGates")
@@ -384,7 +379,7 @@ func TestFeatureGateStatusRegistersQueriedGates(t *testing.T) {
 		}
 	}
 	if len(enabled)+len(disabled) != len(queried)+1 {
-		t.Errorf("the entry registers %d gates, want the payload-wide %d (the MCO's %d plus the service-ca operator's ShortCertRotation — its other two overlap)", len(enabled)+len(disabled), len(queried)+1, len(queried))
+		t.Errorf("the entry registers %d gates, want the payload-wide %d (the MCO's %d plus the service-ca operator's ShortCertRotation — its other one overlaps)", len(enabled)+len(disabled), len(queried)+1, len(queried))
 	}
 }
 

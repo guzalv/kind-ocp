@@ -40,10 +40,11 @@ import (
 //
 // Boundary: the gate covers the digest references internal/ deploys
 // or derives provenance from. The tag-provenance manifest-list
-// digests (OperatorImageListDigest and kin) stay on the advisory
-// same-tag check's path — they record where a tag's content came
-// from, nothing pulls them, and their death is already reported as
-// drift when the tag is re-published.
+// digest that remains (the kube-rbac-proxy sidecar's
+// KubeRbacProxyImageListDigest) stays on the advisory same-tag
+// check's path — it records where a tag's content came from, nothing
+// pulls it, and its death is already reported as drift when the tag
+// is re-published.
 //
 // Every ref is validated before any request is issued: a malformed
 // pin, or a pin on a registry outside the table below, is a broken

@@ -67,10 +67,10 @@ const (
 	// pin moved is not implied, so it is not a newer release.
 	driftVersionMismatch driftKind = "version mismatch"
 	// driftUnboundImage: a deployed operator image is not the tracked
-	// payload's component — the re-pin-pending state (docs/PLAN.md
-	// §17): the coupled re-pin moves the layer onto the payload's
-	// component, and until it lands every create deploys the other
-	// image.
+	// payload's component (docs/PLAN.md §17) — a bump moved the
+	// tracked identity without the coupled re-pin, or a layer pin was
+	// edited away from the payload's image-references: the §17
+	// procedure re-derives both layers' pins from the tracked payload.
 	driftUnboundImage driftKind = "unbound deployed image"
 	// The existence gate's detail kinds label resolution failures, not
 	// staleness: the pinned bytes are gone or unreadable, so every
@@ -191,7 +191,7 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				"machine-config operator image " + machineconfig.OperatorImage,
 			},
 			enforcing: "internal/payload/payload.go (TrackedChannel, TrackedVersion), internal/layers/serviceca/pins.go (OperatorImage), internal/layers/machineconfig/pins.go (OperatorImage), tools/check-pins/binding.go (the binding walk: the OKD graph names the tracked version's node, its payload's image-references name the component digests, the deployed pins are compared by digest)",
-			bump:      "no bump procedure of its own: the entry reports the coupled re-pin's state. It drifts (advisory) while the layers deploy images that are not the tracked payload's components — the re-pin-pending state — and goes current when both layers' OperatorImage digests equal the payload's service-ca-operator and machine-config-operator components (the §17 branch (d) procedure, docs/PLAN.md). kube-rbac-proxy is read as the sidecar re-decision's evidence and deliberately not bound to the deployed brancz pin",
+			bump:      "no bump procedure of its own: the entry is the deployed-image authority. It is current when both layers' OperatorImage digests equal the tracked payload's service-ca-operator and machine-config-operator components — bound to the recorded payload, proven by the whole anonymous chain; it drifts (advisory) when a deployed pin is not the payload's component, meaning a bump moved the tracked identity without the coupled re-pin or a layer pin was mis-edited — the §17 procedure (docs/PLAN.md) re-derives both layers' pins from the payload's image-references. kube-rbac-proxy is read as the recorded sidecar decision's evidence and deliberately not bound to the deployed brancz pin",
 			check:     &sourceCheck{check: checkDeployedPayloadBinding, hosts: bindingHosts},
 			outcome: result{
 				state:  stateUnknown,
@@ -248,13 +248,12 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 		{
 			name: "service-ca operator (layer)",
 			pins: []string{
-				fmt.Sprintf("%s@%s (the %s branch)", serviceca.OperatorRepo, serviceca.OperatorCommit, serviceca.OperatorBranch),
+				fmt.Sprintf("%s@%s", serviceca.OperatorRepo, serviceca.OperatorCommit),
 				"operator image " + serviceca.OperatorImage,
-				fmt.Sprintf("tag %s manifest list %s (provenance)", serviceca.OperatorImageTag, serviceca.OperatorImageListDigest),
 				fmt.Sprintf("payload version %s", serviceca.PayloadVersion),
 			},
-			enforcing: "internal/layers/serviceca/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, SourceDigests), internal/payload (Version, FeatureGateStatus — the payload-wide gate entry shared with the machine-config layer), internal/layers/serviceca/manifests/sources/*",
-			bump:      "edit OperatorCommit and OperatorImage together in internal/layers/serviceca/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move internal/payload's Version to the matching release (one source with the machine-config layer's — both layers write the same version-keyed FeatureGate entry), and register in internal/payload's FeatureGateStatus every gate the new commit queries; review the manifest diff like vendored content; make test and the integration suite (the live layer proof)",
+			enforcing: "internal/layers/serviceca/pins.go (OperatorCommit, OperatorImage, SourceDigests), internal/payload (Version, TrackedVersion, TrackedPayload, FeatureGateStatus — the payload-wide gate entry shared with the machine-config layer), internal/layers/serviceca/manifests/sources/*, and the check-pins deployed-image binding entry (the deployed digest must be the tracked payload's service-ca-operator component)",
+			bump:      "a bump is the newer-payload detector's drift report, not a tag re-probe: re-derive the commit and image digest from the new payload's image-references, move TrackedVersion and TrackedPayload together with this layer's OperatorCommit and OperatorImage (the coupled re-pin, one increment with the machine-config layer — internal/payload's Version moves too), re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), and register in internal/payload's FeatureGateStatus every gate the new commit queries; review the manifest diff like vendored content; make test and the integration suite (the live layer proof)",
 			check:     &sourceCheck{check: checkServiceCA, hosts: serviceCAHosts},
 			outcome: result{
 				state:  stateUnknown,
@@ -264,15 +263,14 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 		{
 			name: "machine-config operator (layer)",
 			pins: []string{
-				fmt.Sprintf("%s@%s (the %s branch)", machineconfig.OperatorRepo, machineconfig.OperatorCommit, machineconfig.OperatorBranch),
+				fmt.Sprintf("%s@%s", machineconfig.OperatorRepo, machineconfig.OperatorCommit),
 				"operator image " + machineconfig.OperatorImage,
-				fmt.Sprintf("tag %s manifest list %s (provenance)", machineconfig.OperatorImageTag, machineconfig.OperatorImageListDigest),
 				"kube-rbac-proxy sidecar " + machineconfig.KubeRbacProxyImage,
 				fmt.Sprintf("sidecar tag %s manifest list %s (provenance; the brancz registry, a second quay repository)", machineconfig.KubeRbacProxyImageTag, machineconfig.KubeRbacProxyImageListDigest),
 				fmt.Sprintf("payload version %s", machineconfig.PayloadVersion),
 			},
-			enforcing: "internal/layers/machineconfig/pins.go (OperatorCommit, OperatorImage, OperatorImageListDigest, KubeRbacProxyImage, KubeRbacProxyImageListDigest, SourceDigests), internal/payload (Version, FeatureGateStatus — the payload-wide gate entry shared with the service-ca layer), internal/layers/machineconfig/manifests/sources/*",
-			bump:      "the operator pair and the sidecar pair move on separate cadences. The operator: edit OperatorCommit and OperatorImage together in internal/layers/machineconfig/pins.go — origin CI tags are not commit-mapped, so re-probe the new commit's era tag and record its platform-manifest digest and list digest — then re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), move internal/payload's Version to the matching release (one source with the service-ca layer's — both layers write the same version-keyed FeatureGate entry), and register in internal/payload's FeatureGateStatus every gate the new commit's operator/controller/daemon queries (library-go's Enabled panics on an unregistered name). The sidecar (quay.io/brancz/kube-rbac-proxy): re-pin only from the same project's releases, and re-scan the executable on every repin per the §14 procedure — crane export the pinned digest, go version -m for the toolchain and module versions, govulncheck -mode binary for the findings with their reachability reasoned against the source (PLAN §15's security round is the shape to follow; the otel paths to name: baggage via k8s.io/apiserver/pkg/server/options, the trace SDK via apiserver/options → component-base/tracing, the trace API via component-base/metrics), and note that the sidecar pin moves every pool's rendered MachineConfig names (each role's base config embeds it in its on-node crio metrics proxy). Both: re-record the tools/check-pins/testdata fixtures for any tag that moved (the path derives from the tag), review the manifest diff like vendored content, then make test and the integration suite (the live layer proof)",
+			enforcing: "internal/layers/machineconfig/pins.go (OperatorCommit, OperatorImage, KubeRbacProxyImage, KubeRbacProxyImageTag, KubeRbacProxyImageListDigest, SourceDigests), internal/payload (Version, TrackedVersion, TrackedPayload, FeatureGateStatus — the payload-wide gate entry shared with the service-ca layer), internal/layers/machineconfig/manifests/sources/*, and the check-pins deployed-image binding entry (the deployed digest must be the tracked payload's machine-config-operator component)",
+			bump:      "the operator and the sidecar move on separate cadences. The operator: a bump is the newer-payload detector's drift report, not a tag re-probe — re-derive the commit and image digest from the new payload's image-references, move TrackedVersion and TrackedPayload together with this layer's OperatorCommit and OperatorImage (the coupled re-pin, one increment with the service-ca layer — internal/payload's Version moves too), re-fetch manifests/sources at the new commit, rewrite SourceDigests, re-render the operator asset (the render test pins it byte-for-byte), and register in internal/payload's FeatureGateStatus every gate the new commit's operator/controller/daemon queries (library-go's Enabled panics on an unregistered name). The sidecar (quay.io/brancz/kube-rbac-proxy): re-pin only from the same project's releases, and re-scan the executable on every repin per the maintenance procedure — crane export the pinned digest, go version -m for the toolchain and module versions, govulncheck -mode binary for the findings with their reachability reasoned against the source (PLAN §15's security round is the shape to follow) — and note that the sidecar pin moves every pool's rendered MachineConfig names (each role's base config embeds it in its on-node crio metrics proxy); the payload's own kube-rbac-proxy component is read by the binding entry as the recorded decision's evidence and stays deliberately unbound. Both: re-record the tools/check-pins/testdata fixtures for any tag that moved (the path derives from the tag), review the manifest diff like vendored content, then make test and the integration suite (the live layer proof)",
 			check:     &sourceCheck{check: checkMachineConfig, hosts: machineConfigHosts},
 			outcome: result{
 				state:  stateUnknown,
@@ -282,7 +280,7 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 		{
 			name:      "pinned image digest existence (internal/)",
 			pins:      existencePins,
-			enforcing: "internal/payload/payload.go (TrackedPayload), internal/layers/serviceca/pins.go (OperatorImage), internal/layers/machineconfig/pins.go (OperatorImage, KubeRbacProxyImage), internal/layers/olm/olm.go (DefaultConfigmapRegistryImage), internal/layers/monitoring/monitoringpins/pins.go (BundleImage, CatalogServerImage, PrometheusImage, BuilderImage, ImagePins), internal/layers/sccadmission/render.go (DefaultBuilderImage), internal/layers/routeshim/render.go (DefaultBuilderImage), internal/verify/compliance/compliance.go (DefaultCatalogServerImage), internal/verify/compliance/pins.go (BundleImage, ImagePins), internal/verify/stackrox/pins.go (MainImage, CentralDBImage) — every digest-pinned registry image under internal/, read by tools/check-pins/existence.go (existenceTargets). The tag-provenance manifest-list digests (OperatorImageListDigest and kin) are excluded by policy: nothing pulls them, and the same-tag checks already report their deaths as drift",
+			enforcing: "internal/payload/payload.go (TrackedPayload), internal/layers/serviceca/pins.go (OperatorImage), internal/layers/machineconfig/pins.go (OperatorImage, KubeRbacProxyImage), internal/layers/olm/olm.go (DefaultConfigmapRegistryImage), internal/layers/monitoring/monitoringpins/pins.go (BundleImage, CatalogServerImage, PrometheusImage, BuilderImage, ImagePins), internal/layers/sccadmission/render.go (DefaultBuilderImage), internal/layers/routeshim/render.go (DefaultBuilderImage), internal/verify/compliance/compliance.go (DefaultCatalogServerImage), internal/verify/compliance/pins.go (BundleImage, ImagePins), internal/verify/stackrox/pins.go (MainImage, CentralDBImage) — every digest-pinned registry image under internal/, read by tools/check-pins/existence.go (existenceTargets). The one tag-provenance manifest-list digest left (KubeRbacProxyImageListDigest) is excluded by policy: nothing pulls it, and the same-tag check already reports its death as drift",
 			bump:      "no bump procedure: the entry resolves what the pins already hold. A missing digest is that pin's emergency-repin procedure (docs/maintenance.md); a not-anonymously-pullable digest is a deployed-image source decision (docs/PLAN.md §17) — never a pull secret, never a silent substitution",
 			check:     &sourceCheck{check: checkImageDigests, hosts: existenceHosts},
 			outcome: result{

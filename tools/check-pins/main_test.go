@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/guzalv/kind-ocp/internal/payload"
 )
 
 // realRepoFiles points run at the repository's real pin sources,
@@ -90,12 +92,17 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	}
 	// The landed checks ran and classified against the canned
 	// sources, the excluded entries carry their recorded exclusions,
-	// and the summary counts match: 11 current, 8 drifted, 0 unknown,
+	// and the summary counts match: 11 current, 7 drifted, 1 unknown,
 	// 9 excluded — a complete report classifies everything, and every
 	// pinned digest resolved (the existence gate's fail-loud pass did
-	// not fire).
+	// not fire). The deployed-image binding entry is the one unknown:
+	// the canned graph's tracked node carries the fixture payload,
+	// not the production recorded identity, and the cross-check
+	// refuses to compare a deployed pin against an unverified
+	// payload — the same synthetic-fixture limit that drifts OLM and
+	// the Quay pins, expressed as the refusal it is.
 	for _, want := range []string{
-		"28 entries: 11 current, 8 drifted, 0 missing, 0 not-anonymously-pullable, 0 unknown, 9 excluded",
+		"28 entries: 11 current, 7 drifted, 0 missing, 0 not-anonymously-pullable, 1 unknown, 9 excluded",
 		"status:    current — the kind ",
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",
@@ -107,17 +114,16 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing %q", want)
 		}
 	}
-	if got := strings.Count(got, "status:    drifted\n"); got != 8 {
-		t.Errorf("the report carries %d plain drifted statuses, want 8 (OLM, the Quay pins, the tracked payload, the deployed-image binding, the stackrox master-build family, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
+	if got := strings.Count(got, "status:    drifted\n"); got != 7 {
+		t.Errorf("the report carries %d plain drifted statuses, want 7 (OLM, the Quay pins, the tracked payload, the stackrox master-build family, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
 	}
-	// The binding entry's drift is the re-pin-pending state, named
-	// per layer with both digests.
+	// The binding entry's unknown names the cross-check's refusal.
 	for _, want := range []string{
-		"- unbound deployed image: the service-ca layer deploys ",
-		"the re-pin-pending state",
+		"status:    unknown — the stable-5.0 graph's node for " + payload.TrackedVersion + " carries payload ",
+		"refusing to compare a deployed pin against an unverified payload",
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("the report is missing the binding drift line %q", want)
+			t.Errorf("the report is missing the binding unknown line %q", want)
 		}
 	}
 }

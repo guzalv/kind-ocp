@@ -234,20 +234,22 @@ func TestInventoryRecordsTheBuilderExclusions(t *testing.T) {
 // landed source checks are attached to their entries with their own
 // host allowlists, and only those. Each wired checker runs through
 // the driver's own construction against the canned sources, and
-// classifies: ten current against the real pinned bytes, and OLM,
-// the Quay :master pins, the tracked payload, the deployed-image
-// binding (the deployed origin-CI pins cannot equal the fixture
-// payload's components), the stackrox master-build family, the
-// Strimzi catalog server image, and the monitoring catalog server
-// and Prometheus operand images drifted — their synthetic canned
-// bodies cannot hash to the production reviewed digests.
+// classifies: eleven current against the real pinned bytes; OLM, the
+// Quay :master pins, the tracked payload, the stackrox master-build
+// family, the Strimzi catalog server image, and the monitoring
+// catalog server and Prometheus operand images drifted — their
+// synthetic canned bodies cannot hash to the production reviewed
+// digests; and the deployed-image binding unknown — the canned
+// graph's tracked node carries the fixture payload, not the
+// production recorded identity, and the cross-check refuses to
+// compare a deployed pin against an unverified payload.
 func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	entries := inventory("v0.33.0", fixturePins(t))
 	tr := cannedSourcesTransport(t)
 	wantState := map[string]state{
 		"openshift/api CRDs (33 consumed manifests)":                       stateCurrent,
 		"tracked release payload (the operator layers' provenance source)": stateDrifted,
-		"deployed operator images bound to the tracked payload":            stateDrifted,
+		"deployed operator images bound to the tracked payload":            stateUnknown,
 		"kind node image and kind library":                                 stateCurrent,
 		"OLM release and its configmap registry image":                     stateDrifted,
 		"platform-objects managed content":                                 stateCurrent,

@@ -99,12 +99,10 @@ func rewritesFor(pinnedImage, pinnedKubeRbacProxy string) map[string][]rewrite {
 			{`"infraImage": "` + placeholder("pod") + `"`, `"infraImage": ""`, 1},
 			{`"keepalivedImage": "` + placeholder("keepalived-ipfailover") + `"`, `"keepalivedImage": ""`, 1},
 			{`"corednsImage": "` + placeholder("coredns") + `"`, `"corednsImage": ""`, 1},
-			{`"haproxyImage": "` + placeholder("haproxy-router-haproxy32") + `"`, `"haproxyImage": ""`, 1},
+			{`"haproxyImage": "` + placeholder("haproxy-router") + `"`, `"haproxyImage": ""`, 1},
 			{`"baremetalRuntimeCfgImage": "` + placeholder("baremetal-runtimecfg") + `"`, `"baremetalRuntimeCfgImage": ""`, 1},
 			{`"oauthProxy": "` + placeholder("oauth-proxy") + `"`, `"oauthProxy": ""`, 1},
 			{`"dockerRegistryImage": "` + placeholder("docker-registry") + `"`, `"dockerRegistryImage": ""`, 1},
-			{`"frrK8sImage": "` + placeholder("metallb-frr") + `"`, `"frrK8sImage": ""`, 1},
-			{`"kubeVipImage": "` + placeholder("kube-vip") + `"`, `"kubeVipImage": ""`, 1},
 		},
 		"0000_80_machine-config_05_osimageurl.yaml": {
 			{"releaseVersion: 0.0.1-snapshot", "releaseVersion: " + PayloadVersion, 1},
@@ -315,7 +313,7 @@ func expectedObjects() []objectRefLike {
 // value must still be an exact digest ref, so a future upstream
 // rewrite cannot smuggle a floating ref back through a field nothing
 // pulls on this substrate.
-var onPremImagesJSONKeys = []string{"infraImage", "keepalivedImage", "corednsImage", "haproxyImage", "baremetalRuntimeCfgImage", "oauthProxy", "dockerRegistryImage", "frrK8sImage", "kubeVipImage"}
+var onPremImagesJSONKeys = []string{"infraImage", "keepalivedImage", "corednsImage", "haproxyImage", "baremetalRuntimeCfgImage", "oauthProxy", "dockerRegistryImage"}
 
 // osImageConfigMapKeys are the os-image ConfigMap's data keys that
 // carry image references: the two layered-OS payload images the

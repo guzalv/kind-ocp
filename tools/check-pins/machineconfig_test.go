@@ -2,13 +2,16 @@ package main
 
 // The machine-config source check's fixtures and refusal paths: the
 // canned sources serve the committed manifests' real bytes (the
-// layer's own render test pins them against SourceDigests) at both
-// the pinned commit and the release branch, and the two recorded
-// quay.io manifest lists at the pinned tags — under which the checker
+// layer's own render test pins them against SourceDigests) at the
+// pinned commit, and the recorded quay.io manifest list at the
+// kube-rbac-proxy sidecar's pinned tag — under which the checker
 // classifies current. The refusal paths pin what the checker must do
-// when the upstreams move: a re-published tag in either registry, a
-// branch that changed bytes, and a pin table that no longer describes
-// its commit.
+// when the upstreams move: a re-published sidecar tag, and a pin
+// table that no longer describes its commit. The origin-CI-era
+// operator branch and tag halves retired with the re-pin
+// (docs/PLAN.md §17); the deployed operator digest's authority is
+// the deployed-image binding entry, its resolvability the existence
+// gate.
 
 import (
 	"context"
@@ -30,7 +33,7 @@ func machineConfigCommittedSources(t *testing.T) map[string][]byte {
 	if err != nil {
 		t.Fatalf("reading the layer's committed sources: %v", err)
 	}
-	out := map[string][]byte{}
+	out := make(map[string][]byte, len(entries))
 	for _, e := range entries {
 		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
@@ -72,18 +75,14 @@ func machineConfigImageManifestURL(repo, tag string) string {
 // machineConfigCannedFiles serves every source the machine-config
 // check consults, with every pin-side value read from the enforcing
 // constants: the committed manifests' bytes at the pinned commit and
-// at the release branch, and the two recorded quay.io manifest
-// lists. A mutation function sees every served file's URL.
+// the recorded brancz manifest list. A mutation function sees every
+// served file's URL.
 func machineConfigCannedFiles(t *testing.T, mutate func(url string, resp fakeResponse) fakeResponse) map[string]fakeResponse {
 	t.Helper()
 	sources := machineConfigCommittedSources(t)
 	files := map[string]fakeResponse{}
 	for name, body := range sources {
-		files[machineConfigManifestURL(machineconfig.OperatorCommit, name)] = fakeResponse{status: 200, body: string(body)}
-		files[machineConfigManifestURL(machineconfig.OperatorBranch, name)] = fakeResponse{status: 200, body: string(body)}
-	}
-	files[machineConfigImageManifestURL("openshift/origin-machine-config-operator", machineconfig.OperatorImageTag)] = fakeResponse{
-		status: 200, body: recordedMachineConfigManifestList(t, "openshift/origin-machine-config-operator", machineconfig.OperatorImageTag, machineconfig.OperatorImageListDigest),
+		files[machineConfigManifestURL(name)] = fakeResponse{status: 200, body: string(body)}
 	}
 	files[machineConfigImageManifestURL("brancz/kube-rbac-proxy", machineconfig.KubeRbacProxyImageTag)] = fakeResponse{
 		status: 200, body: recordedMachineConfigManifestList(t, "brancz/kube-rbac-proxy", machineconfig.KubeRbacProxyImageTag, machineconfig.KubeRbacProxyImageListDigest),
@@ -97,9 +96,9 @@ func machineConfigCannedFiles(t *testing.T, mutate func(url string, resp fakeRes
 }
 
 // TestCheckMachineConfigCurrent runs the checker against the canned
-// sources and pins the current classification with its reason — both
-// registries named, because the sidecar's is the check's second
-// registry.
+// sources and pins the current classification with its reason — the
+// brancz registry named, because the sidecar's is the check's one
+// tag-based comparison.
 func TestCheckMachineConfigCurrent(t *testing.T) {
 	tr := &fakeTransport{files: machineConfigCannedFiles(t, nil)}
 	c, _ := apiTestClient(tr)
@@ -110,37 +109,10 @@ func TestCheckMachineConfigCurrent(t *testing.T) {
 	if res.state != stateCurrent {
 		t.Fatalf("state = %v, want current (reason %q, details %+v)", res.state, res.reason, res.details)
 	}
-	for _, want := range []string{"hash to the pin table", machineconfig.OperatorBranch, machineconfig.OperatorImageTag, machineconfig.KubeRbacProxyImageTag} {
+	for _, want := range []string{"hash to the pin table", machineconfig.KubeRbacProxyImageTag, "deployed-payload binding entry", "digest-existence gate"} {
 		if !strings.Contains(res.reason, want) {
 			t.Errorf("the current reason does not name %q: %s", want, res.reason)
 		}
-	}
-}
-
-// TestCheckMachineConfigDriftedOnBranchMovement pins the staleness
-// half: a release branch whose bytes differ from the pinned commit's
-// is content drift — a pin bump inside the cycle would pick it up —
-// and the detail names the changed manifest.
-func TestCheckMachineConfigDriftedOnBranchMovement(t *testing.T) {
-	tr := &fakeTransport{files: machineConfigCannedFiles(t, func(url string, resp fakeResponse) fakeResponse {
-		if url == machineConfigManifestURL(machineconfig.OperatorBranch, "0000_80_machine-config_04_deployment.yaml") {
-			resp.body = resp.body + "# a branch edit\n"
-		}
-		return resp
-	})}
-	c, _ := apiTestClient(tr)
-	res, err := checkMachineConfig(context.Background(), c)
-	if err != nil {
-		t.Fatalf("checkMachineConfig: %v", err)
-	}
-	if res.state != stateDrifted {
-		t.Fatalf("state = %v, want drifted (reason %q)", res.state, res.reason)
-	}
-	if len(res.details) != 1 || res.details[0].kind != driftContent {
-		t.Fatalf("details = %+v, want one content-change detail", res.details)
-	}
-	if !strings.Contains(res.details[0].text, "0000_80_machine-config_04_deployment.yaml") || !strings.Contains(res.details[0].text, machineconfig.OperatorBranch) {
-		t.Errorf("the drift detail does not name the changed manifest and branch: %s", res.details[0].text)
 	}
 }
 
@@ -150,7 +122,7 @@ func TestCheckMachineConfigDriftedOnBranchMovement(t *testing.T) {
 // detail names it as such.
 func TestCheckMachineConfigDriftedOnAPinTableThatLiesAboutItsCommit(t *testing.T) {
 	tr := &fakeTransport{files: machineConfigCannedFiles(t, func(url string, resp fakeResponse) fakeResponse {
-		if url == machineConfigManifestURL(machineconfig.OperatorCommit, "0000_80_machine-config_02_images.configmap.yaml") {
+		if url == machineConfigManifestURL("0000_80_machine-config_02_images.configmap.yaml") {
 			resp.body = resp.body + "# a hand edit\n"
 		}
 		return resp
@@ -174,55 +146,35 @@ func TestCheckMachineConfigDriftedOnAPinTableThatLiesAboutItsCommit(t *testing.T
 	}
 }
 
-// TestCheckMachineConfigDriftedOnATagRePublish pins the image half
-// for both registries: a pinned tag resolving to a different
+// TestCheckMachineConfigDriftedOnATagRePublish pins the sidecar's
+// image half: the pinned brancz tag resolving to a different
 // manifest list is same-tag digest drift, and the detail names the
-// re-pin path — together with the operator commit for the origin tag
-// (not commit-mapped), and the upstream release line plus the
-// executable re-scan for the brancz sidecar.
+// re-pin path — the upstream release line plus the executable
+// re-scan.
 func TestCheckMachineConfigDriftedOnATagRePublish(t *testing.T) {
 	republishedList := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","size":920,"digest":"sha256:%064d","platform":{"architecture":"amd64","os":"linux"}}]}`, 1)
-	for _, tc := range []struct {
-		name string
-		url  string
-		want string
-	}{
-		{
-			name: "operator image",
-			url:  machineConfigImageManifestURL("openshift/origin-machine-config-operator", machineconfig.OperatorImageTag),
-			want: "re-pin together with the operator commit",
-		},
-		{
-			name: "kube-rbac-proxy sidecar",
-			url:  machineConfigImageManifestURL("brancz/kube-rbac-proxy", machineconfig.KubeRbacProxyImageTag),
-			want: "re-scan its executable",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tr := &fakeTransport{files: machineConfigCannedFiles(t, func(url string, resp fakeResponse) fakeResponse {
-				if url == tc.url {
-					resp.body = republishedList
-				}
-				return resp
-			})}
-			c, _ := apiTestClient(tr)
-			res, err := checkMachineConfig(context.Background(), c)
-			if err != nil {
-				t.Fatalf("checkMachineConfig: %v", err)
-			}
-			if res.state != stateDrifted {
-				t.Fatalf("state = %v, want drifted (reason %q)", res.state, res.reason)
-			}
-			found := false
-			for _, d := range res.details {
-				if d.kind == driftSameTagDigest && strings.Contains(d.text, "re-published") && strings.Contains(d.text, tc.want) {
-					found = true
-				}
-			}
-			if !found {
-				t.Errorf("no detail names the tag re-publish with its re-pin path (%q): %+v", tc.want, res.details)
-			}
-		})
+	tr := &fakeTransport{files: machineConfigCannedFiles(t, func(url string, resp fakeResponse) fakeResponse {
+		if url == machineConfigImageManifestURL("brancz/kube-rbac-proxy", machineconfig.KubeRbacProxyImageTag) {
+			resp.body = republishedList
+		}
+		return resp
+	})}
+	c, _ := apiTestClient(tr)
+	res, err := checkMachineConfig(context.Background(), c)
+	if err != nil {
+		t.Fatalf("checkMachineConfig: %v", err)
+	}
+	if res.state != stateDrifted {
+		t.Fatalf("state = %v, want drifted (reason %q)", res.state, res.reason)
+	}
+	found := false
+	for _, d := range res.details {
+		if d.kind == driftSameTagDigest && strings.Contains(d.text, "re-published") && strings.Contains(d.text, "re-scan its executable") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no detail names the tag re-publish with its re-pin path: %+v", res.details)
 	}
 }
 
@@ -232,7 +184,7 @@ func TestCheckMachineConfigDriftedOnATagRePublish(t *testing.T) {
 // classifies.
 func TestCheckMachineConfigUnknownOnAFetchFailure(t *testing.T) {
 	files := machineConfigCannedFiles(t, nil)
-	delete(files, machineConfigManifestURL(machineconfig.OperatorCommit, "0000_80_machine-config_00_rbac.yaml"))
+	delete(files, machineConfigManifestURL("0000_80_machine-config_00_rbac.yaml"))
 	tr := &fakeTransport{files: files}
 	c, _ := apiTestClient(tr)
 	res, err := checkMachineConfig(context.Background(), c)

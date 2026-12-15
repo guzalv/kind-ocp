@@ -499,6 +499,13 @@ func (f okdFixture) queues() map[string][]fakeResponse {
 	}
 }
 
+// payloadRef is the fixture's tracked payload identity — the
+// scos-release reference the recorded graph's tracked-version node
+// carries — for the binding tests' recorded-identity cross-check.
+func (f okdFixture) payloadRef() string {
+	return okdPayloadRefPrefix + "sha256:" + f.payloadDigest
+}
+
 // moduleCRDFiles serves every consumed CRD manifest's real pinned
 // bytes (from the module cache — the same source the pin file's
 // digests were generated from) at the given commit, keyed by the

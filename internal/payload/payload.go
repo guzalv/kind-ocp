@@ -13,17 +13,14 @@
 // One builder, one version constant, one gate table: the layers apply
 // the entry under their own field managers and cannot drift apart.
 //
-// The tracked payload below is a different fact from Version: the
-// tracked payload is the released OKD/SCOS payload the operator
-// layers' provenance derives from (the source the re-pin reads its
-// component commits and digests from), while Version is the emulated
-// release the layers still deploy. They disagree today by design: the
-// layers pin origin CI builds of the unreleased 5.2 stream, and the
-// tracked payload is the OKD stable stream's newest release —
-// 5.0.0-okd-scos.10, branch (d) of the 2026-12-15 decision
-// (docs/PLAN.md §17) — whose scos-content components the layers
-// re-pin onto in one coupled increment, moving Version to the
-// tracked version with them.
+// The tracked payload and Version are one identity since the coupled
+// re-pin (docs/PLAN.md §17): the layers deploy the OKD stable
+// stream's newest release — 5.0.0-okd-scos.10, branch (d) of the
+// 2026-12-15 decision — so the emulated release Version names is the
+// tracked payload's own version string, the string the deployed SCOS
+// operators carry and their version-matched surfaces compare by
+// equality. check-pins' binding entry proves the three agree live:
+// the deployed operator images are the tracked payload's components.
 package payload
 
 import "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -32,17 +29,19 @@ import "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 // written into — the object every version-matched operator reads.
 const FeatureGateName = "cluster"
 
-// Version is the origin release every layer that writes the
-// FeatureGate entry is pinned from — today 5.2.0, the release both
-// the service-ca and machine-config layers pin. It is the key the
-// entry lives under and the version the layers' own version-matched
-// surfaces carry (the service-ca layer's ClusterVersion status, the
+// Version is the release every layer that writes the FeatureGate
+// entry is pinned from — 5.0.0-okd-scos.10, the OKD stable stream's
+// release the service-ca and machine-config layers deploy (the
+// tracked payload's own version string; the operators compare by
+// string equality, never by parsing). It is the key the entry lives
+// under and the version the layers' own version-matched surfaces
+// carry (the service-ca layer's ClusterVersion status, the
 // machine-config layer's --payload-version render): one constant, so
-// a release bump moves them together. It moves only with the coupled
-// layer re-pin onto the tracked payload, never ahead of it: the
+// a release bump moves them together. It moves only with a coupled
+// layer re-pin onto a newer tracked payload, never ahead of it: the
 // version-keyed surfaces must match the operators the layers
 // actually deploy.
-const Version = "5.2.0"
+const Version = "5.0.0-okd-scos.10"
 
 // TrackedChannel is the Cincinnati stable-<minor> channel whose
 // newest payload is the provenance source: the channel the
@@ -59,11 +58,12 @@ const TrackedChannel = "stable-5.0"
 // TrackedVersion is the version of the tracked payload — the OKD
 // stable stream's release name the provenance check reports, selects
 // out of the channel graph, and keys the deployed-pin binding's node
-// lookup with. The coupled re-pin moves the layers' emulated release
-// (Version) onto this exact string: the deployed SCOS operators carry
-// it, and their version-matched surfaces (the MCO's images.json and
-// os-image ConfigMap, the service-ca FeatureGate entry) compare by
-// string equality.
+// lookup with. It equals Version since the coupled re-pin: the
+// deployed SCOS operators carry this exact string, and their
+// version-matched surfaces (the MCO's images.json and os-image
+// ConfigMap, the service-ca FeatureGate entry) compare by string
+// equality. A bump moves both together — never one ahead of the
+// other.
 const TrackedVersion = "5.0.0-okd-scos.10"
 
 // TrackedPayload is the digest-pinned OKD release payload the
@@ -96,25 +96,31 @@ func FeatureGate() *unstructured.Unstructured {
 
 // FeatureGateStatus builds the FeatureGate status-only apply: one
 // featureGates entry for Version registering the payload-wide gate
-// set — every gate any 5.2.0 operator in the profile queries — at
-// its Default-feature-set state. The registration is load-bearing,
+// set — every gate either deployed operator in the profile queries —
+// at its Default-feature-set state. The registration is load-bearing,
 // not documentation: library-go's featureGate.Enabled panics on a
 // name the entry does not carry, and an entry missing one would
 // crash the operator at its first query instead of defaulting it.
 // Each layer's test pins the gates its own pinned operator queries
 // against this one entry.
 //
-// Two of the eleven disabled gates deviate from a real 5.2
-// SelfManaged cluster and are recorded in docs/PLAN.md §15: OSStreams
-// (Default-enabled upstream; disabled here because its only readers
-// are the operator's osimagestreams informers, which stay gated off,
-// no consumer of this repo takes the OS-stream path, and the
-// openshift-api-crds layer accordingly installs no osimagestreams
-// CRD for them to list) and
-// UnifiedClusterManagedDNSAndLB (enabled upstream through the
-// SelfManaged cluster profile; its only effect gates SNO CoreDNS
-// rendering, which platform-None and HighlyAvailable never take).
-// The entry is keyed by Version and is the only entry.
+// The set is the union re-derived at the deployed commits from the
+// re-pin (docs/PLAN.md §17): the machine-config operator at
+// aa5d2b3b… queries ten gates (every Enabled(features.…) call in its
+// pkg/ and cmd/), the service-ca operator at ed872ba1… two
+// (ShortCertRotation, ConfigurablePKI — the 5.2 line's
+// TLSGroupPreferences observer does not exist at this commit), one
+// overlap. Eleven gates, each at the Default-feature-set state its
+// vendored openshift/api declares.
+//
+// One disabled gate deviates from a real 5.0 SelfManaged cluster and
+// is recorded in docs/PLAN.md §17: OSStreams (Default-enabled
+// upstream; disabled here because its only readers are the
+// operator's osimagestream informers, which this very registration
+// gates off, no consumer of this repo takes the OS-stream path, and
+// the openshift-api-crds layer accordingly installs no
+// osimagestreams CRD for them to list). The entry is keyed by
+// Version and is the only entry.
 func FeatureGateStatus() *unstructured.Unstructured {
 	gate := func(name string) map[string]any { return map[string]any{"name": name} }
 	return &unstructured.Unstructured{Object: map[string]any{
@@ -126,22 +132,18 @@ func FeatureGateStatus() *unstructured.Unstructured {
 				"version": Version,
 				"enabled": []any{
 					gate("AdditionalStorageConfig"),
+					gate("BootImageSkewEnforcement"),
 					gate("CRIOCredentialProviderConfig"),
 					gate("IrreconcilableMachineConfig"),
 					gate("ManagedBootImagesCPMS"),
+					gate("NoRegistryClusterInstall"),
+					gate("SigstoreImageVerification"),
 				},
 				"disabled": []any{
-					gate("BGPBasedVIPManagement"),
-					gate("ClusterAPIMachineManagement"),
 					gate("ConfigurablePKI"),
-					gate("GomaxprocsInjection"),
 					gate("ImageModeStatusReporting"),
-					gate("MachineAPIMigration"),
-					gate("ManagedBootImagesAWSCAPI"),
 					gate("OSStreams"),
 					gate("ShortCertRotation"),
-					gate("TLSGroupPreferences"),
-					gate("UnifiedClusterManagedDNSAndLB"),
 				},
 			}},
 		},

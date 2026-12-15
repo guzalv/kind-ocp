@@ -16,25 +16,29 @@ import (
 // digests must be the tracked OKD payload's components. The entry
 // carries the whole chain in one walk, all anonymously: the OKD
 // channel graph names the tracked version's node, the node's payload
-// digest resolves at the scos-release registry, that payload's
+// digest is cross-checked against the RECORDED payload identity
+// (internal/payload's TrackedPayload — a stream that re-points the
+// tracked version's node, or a recording that moved without the
+// re-pin, is unknown, never a guessed comparison), the payload's
 // image-references name the component digests, and those are compared
-// against the layers' deployed pins by digest. While the layers
-// deploy pins the payload does not carry — today, origin CI builds of
-// the unreleased 5.2 stream — the entry drifts advisively with both
-// digests named per layer: the re-pin-pending state. It goes current
-// only when both layers deploy the payload's components.
+// against the layers' deployed pins by digest. Since the coupled
+// re-pin landed, both layers deploy the payload's components and the
+// entry is current: binding-current provably means bound to the
+// recorded payload's components.
 //
 // kube-rbac-proxy stays in the image-references read as the sidecar
-// re-decision's evidence and is deliberately unbound: the deployed
-// sidecar keeps the brancz registry's pin, and moving it onto the
-// SCOS component is a separate, evidence-gated decision (§17).
+// decision's evidence and is deliberately unbound: the deployed
+// sidecar keeps the brancz registry's pin, the recorded owner
+// decision (internal/layers/machineconfig/pins.go).
 //
 // The tracked-payload provenance entry (cincinnati.go) completes the
 // chain's first hop from the other side: it proves the tracked
 // version's node is the channel's newest. This entry reads only the
 // tracked version's own node, so a newer release publishing in the
 // channel cannot flip it — provenance drift stays the bump signal,
-// binding drift stays re-pin-pending.
+// binding drift means a deployed pin is not the payload's component
+// (a bump that moved the tracked identity without the re-pin, or a
+// layer pin mis-edited away from the payload's image-references).
 
 // bindingHosts lists exactly the hosts the binding check consults:
 // the OKD stream's Cincinnati graph and the scos-release registry
@@ -52,7 +56,7 @@ var bindingHosts = []string{
 // deployed pin without a sha256 digest; every upstream problem is an
 // unknown result.
 func checkDeployedPayloadBinding(ctx context.Context, c *boundedClient) (result, error) {
-	return checkDeployedPayloadBindingAgainst(ctx, c, payload.TrackedChannel, payload.TrackedVersion,
+	return checkDeployedPayloadBindingAgainst(ctx, c, payload.TrackedChannel, payload.TrackedVersion, payload.TrackedPayload,
 		serviceca.OperatorImage, machineconfig.OperatorImage)
 }
 
@@ -60,10 +64,10 @@ func checkDeployedPayloadBinding(ctx context.Context, c *boundedClient) (result,
 // with the tracked identity and the deployed pins as parameters, so
 // the tests run the binding against fixture identities — the
 // production payload addresses bytes the unit suite cannot embed.
-// Both deployed pins are parsed before any request is issued, the
-// same refusal discipline the existence gate holds: a malformed pin
-// fails the run before the network is touched.
-func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, channel, trackedVersion, deployedServiceCA, deployedMachineConfig string) (result, error) {
+// All three deployed pins are parsed before any request is issued,
+// the same refusal discipline the existence gate holds: a malformed
+// pin fails the run before the network is touched.
+func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, channel, trackedVersion, trackedPayload, deployedServiceCA, deployedMachineConfig string) (result, error) {
 	if _, err := parseTrackedOKDVersion(trackedVersion); err != nil {
 		return result{}, err
 	}
@@ -87,13 +91,20 @@ func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, c
 	if err != nil {
 		return unknownResult("%v", err), nil
 	}
+	if payloadRef != trackedPayload {
+		return unknownResult("the %s graph's node for %s carries payload %s, not the recorded %s — the stream re-pointed the tracked version's node or the recorded identity moved without the re-pin; refusing to compare a deployed pin against an unverified payload", channel, trackedVersion, payloadDigestTail(payloadRef), payloadDigestTail(trackedPayload)), nil
+	}
 	comps, err := payloadComponents(ctx, c, payloadRef, okdPayloadRefPrefix, okdPayloadRegistry, trackedPayloadSourceLocations)
 	if err != nil {
 		return unknownResult("%v", err), nil
 	}
-	serviceCAComp := comps[trackedPayloadSourceLocations[0]]
-	machineConfigComp := comps[trackedPayloadSourceLocations[1]]
-	kubeRbacProxyComp := comps[trackedPayloadSourceLocations[2]]
+	// Looked up by the literal source-location string, never by
+	// table position: the report text below names each layer, and a
+	// reorder of trackedPayloadSourceLocations must not silently
+	// misattribute names to digests.
+	serviceCAComp := comps["https://github.com/openshift/service-ca-operator"]
+	machineConfigComp := comps["https://github.com/openshift/machine-config-operator"]
+	kubeRbacProxyComp := comps["https://github.com/openshift/kube-rbac-proxy"]
 
 	var details []driftDetail
 	bind := func(layer, deployed string, comp payloadComponent) {
@@ -102,7 +113,7 @@ func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, c
 		}
 		details = append(details, driftDetail{
 			kind: driftUnboundImage,
-			text: fmt.Sprintf("the %s layer deploys sha256:%s, not the tracked payload's %s component (image sha256:%s) — the re-pin-pending state; the coupled re-pin onto the payload's components is recorded in docs/PLAN.md §17",
+			text: fmt.Sprintf("the %s layer deploys sha256:%s, not the tracked payload's %s component (image sha256:%s) — a bump moved the tracked identity without the coupled re-pin, or the layer's pin was edited away from the payload's image-references; re-derive both layers' pins from the tracked payload per the §17 procedure (docs/PLAN.md)",
 				layer, abbrev(deployed), comp.name, abbrev(comp.digest)),
 		})
 	}
@@ -111,7 +122,7 @@ func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, c
 	if len(details) == 0 {
 		return result{
 			state: stateCurrent,
-			reason: fmt.Sprintf("the tracked payload %s (%s) maps service-ca-operator to image sha256:%s — the image the service-ca layer deploys — and machine-config-operator to image sha256:%s — the image the machine-config layer deploys; kube-rbac-proxy maps to image sha256:%s, the sidecar re-decision's evidence, deliberately unbound (the deployed sidecar keeps its own recorded pin)",
+			reason: fmt.Sprintf("the tracked payload %s (%s, the recorded identity) maps service-ca-operator to image sha256:%s — the image the service-ca layer deploys — and machine-config-operator to image sha256:%s — the image the machine-config layer deploys; kube-rbac-proxy maps to image sha256:%s, the recorded sidecar decision's evidence, deliberately unbound (the deployed sidecar keeps the brancz pin)",
 				trackedVersion, payloadDigestTail(payloadRef), abbrev(serviceCAComp.digest), abbrev(machineConfigComp.digest), abbrev(kubeRbacProxyComp.digest)),
 		}, nil
 	}

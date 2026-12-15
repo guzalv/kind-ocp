@@ -570,8 +570,9 @@ func prePullOperandImages(ctx context.Context, env layers.Env, workers int) erro
 //     created only when absent — see ensurePullSecret;
 //   - FeatureGate/cluster with the payload-wide status entry for
 //     PayloadVersion — internal/payload's one builder, shared with the
-//     service-ca layer, registering every gate any 5.2.0 operator in
-//     the profile queries at its Default-feature-set state;
+//     service-ca layer, registering every gate either deployed
+//     operator in the profile queries at its Default-feature-set
+//     state;
 //   - kube-system/root-ca and openshift-config/initial-kube-apiserver-server-ca
 //     with the cluster's real kube CA bytes — the operator reads both
 //     while no bootstrap-complete marker exists, and this substrate

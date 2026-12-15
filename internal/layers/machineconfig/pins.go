@@ -1,15 +1,19 @@
 package machineconfig
 
 // The upstream provenance of the layer's managed content. The
-// operator is the real origin machine-config-operator at a full
-// 40-hex commit (the release-5.2 branch head), and its image is
-// digest-pinned. The two pins ARE bound to each other by the image's
-// own build metadata: its vcs-ref label names OperatorCommit, the
-// pairing the service-ca security round established. To bump either,
-// edit here, re-fetch the sources at the new commit, re-render the
-// operator asset, re-scan both executables (docs/maintenance.md's
-// machine-config procedure), and review the diff like any vendored
-// content.
+// operator is the real openshift machine-config-operator at a full
+// 40-hex commit, and its image is the OKD/SCOS payload's
+// machine-config-operator component digest: both derive from the
+// tracked release payload's image-references (docs/PLAN.md §17's
+// branch (d), the 2026-12-15 decision), which map the component to
+// its source commit and its quay.io/okd/scos-content image. The
+// check-pins deployed-image binding entry proves the binding live.
+// To bump, follow the newer-payload detector's drift report:
+// re-derive the commit and digest from the new payload's
+// image-references, re-fetch the sources at the new commit,
+// re-render the operator asset, re-scan both executables
+// (docs/maintenance.md's machine-config procedure), and review the
+// diff like any vendored content.
 
 import "github.com/guzalv/kind-ocp/internal/payload"
 
@@ -17,82 +21,74 @@ const (
 	// OperatorRepo is the repository behind the rendered manifests.
 	OperatorRepo = "github.com/openshift/machine-config-operator"
 
-	// OperatorBranch is the release branch the pin tracks — the branch
-	// the daily staleness check compares the pinned commit against
-	// (a bump inside the same release cycle picks up its changes;
-	// the job moved weekly→daily after two same-tag re-publishes
-	// garbage-collected pinned digests within four days).
-	OperatorBranch = "release-5.2"
-
-	// OperatorCommit pins OperatorRepo: the release-5.2 branch head,
-	// probed 2026-12-14, and the same commit the pinned image's
-	// vcs-ref label names. Every source under manifests/sources is
-	// this commit's bytes, and every digest in SourceDigests was
-	// computed from them.
-	OperatorCommit = "e9c9c326bb331f9a50fdc078bedcb99f443be92f"
+	// OperatorCommit pins OperatorRepo at the OKD payload's
+	// machine-config-operator component commit (the
+	// image-references io.openshift.build.commit.id of the
+	// 5.0.0-okd-scos.10 scos-release payload, probed 2026-12-15).
+	// Every source under manifests/sources is this commit's bytes,
+	// and every digest in SourceDigests was computed from them.
+	OperatorCommit = "aa5d2b3b4a7c359c49b701a271b2acca44a1edf7"
 
 	// OperatorImage is the digest-pinned image every MCO operand
 	// runs: the operator Deployment this layer applies, and the
 	// machine-config-controller, -daemon, and -server the operator
-	// self-applies (all four share one image; the 5.2 MCO stopped
-	// shipping separate operand images). Re-probed 2026-12-14, the
-	// fourth MCO emergency repin: the 5.2 tag was re-published for
-	// the e9c9c326 merge and the 12-11 repin's platform manifest
-	// garbage-collected with it — the fifth same-tag GC in one week
-	// across this layer and service-ca (the 2026-12-06 digests, the
-	// two 2026-12-10 MCO repins', the 12-11 repin's, the 12-08 and
-	// 12-10 service-ca repins' predecessors) — the origin-CI-tag
-	// hazard the service-ca layer's pin records, watched by the
-	// daily pins-stale check since the weekly cadence learned of
-	// each death only when creates failed.
-	//
-	// The digest is the linux/amd64 PLATFORM MANIFEST digest inside
-	// the 5.2 tag's manifest list — not the list digest recorded in
-	// OperatorImageListDigest — because the image is amd64-only and
-	// containerd refuses to pull a manifest-list digest whose
-	// platforms do not include the node's. A single-manifest digest
-	// pulls on any node: natively on amd64, under binfmt emulation on
-	// arm64 (the dev machine), where the rollout waits must show the
-	// pods Ready or fail naming.
-	OperatorImage = "quay.io/openshift/origin-machine-config-operator@sha256:fadba34d5f993280e1a3b357dd91fadcc758ae74db5aecd8ed37b730e149a3b2"
-
-	// OperatorImageTag is the quay.io tag the pinned operator digests
-	// were read from — the tag the daily same-tag digest check
-	// re-reads.
-	OperatorImageTag = "5.2"
-
-	// OperatorImageListDigest is the 5.2 tag's manifest-list digest,
-	// recorded for provenance: the list whose only platform manifest
-	// is the one OperatorImage pins. Both the 5.2 and 5.2.0 tags
-	// serve this list (re-probed 2026-12-14, after the e9c9c326
-	// re-publish garbage-collected the list the 12-11 repin
-	// recorded). Not the digest to deploy — see OperatorImage.
-	OperatorImageListDigest = "sha256:629e3d0b519215a92db0cee5f61843a38ebc5688f3ce4515a57937c9ace35c3b"
+	// self-applies (all four share one image). It is the tracked
+	// payload's machine-config-operator component — a single-arch
+	// linux/amd64 manifest in quay.io/okd/scos-content, anonymously
+	// pullable (verified live 2026-12-15: a 200 manifest read with
+	// the anonymous token). A single-manifest digest pulls on any
+	// node: natively on amd64, under binfmt emulation on arm64,
+	// where the rollout waits must show the pods Ready or fail
+	// naming.
+	OperatorImage = "quay.io/okd/scos-content@sha256:8726f93de442a4676fb66222c0e47c91ccefdb26be758005510285901ad44626"
 
 	// KubeRbacProxyImage is the digest-pinned metrics sidecar the
 	// operator renders into its controller and daemon operand pods
 	// (the server DaemonSet carries no sidecar at the pinned commit),
 	// and into every rendered node MachineConfig's on-node
 	// kube-rbac-proxy-crio pod — which is why the pools' rendered
-	// MachineConfig names move with this pin. It is deliberately NOT
-	// the origin 5.2 image: that build ships x/net v0.58.0, open to
-	// the pre-auth HTTP/2 denial-of-service set the proxy's own shape
-	// makes reachable (it terminates HTTP/2 on the metrics port and
-	// authenticates in the handler, after protocol processing), so
-	// the pin is the same project's v0.23.1, the release whose
-	// changelog names exactly those findings as fixed. The pin is the
-	// brancz registry's linux/amd64 platform manifest inside the
-	// v0.23.1 tag's manifest list — a second registry beside
-	// quay.io/openshift — with the list digest recorded beside it.
-	// The repin history, the executable scan, and the residual
-	// findings' reachability triage live in docs/PLAN.md §15's
-	// security round; every repin re-scans the executable
-	// (docs/maintenance.md), and the layer's Verify compares the live
-	// controller and daemon sidecar images against this pin.
+	// MachineConfig names move with this pin. It is deliberately
+	// NEITHER the origin 5.2 image NOR the SCOS payload's
+	// kube-rbac-proxy component, and both refusals are recorded
+	// decisions:
+	//
+	// The origin image (the pre-re-pin state) shipped x/net v0.58.0,
+	// open to the pre-auth HTTP/2 denial-of-service set
+	// (GO-2026-6603/6610/6611/6612/6617) the proxy's own shape makes
+	// reachable: it terminates HTTP/2 on the metrics port and
+	// authenticates in the handler, after protocol processing —
+	// the finding set the §15 security round triaged as reachable
+	// (docs/PLAN.md §15).
+	//
+	// The SCOS payload's kube-rbac-proxy component (the OKD
+	// stream's own build, commit 14b6905a…, image
+	// quay.io/okd/scos-content@sha256:31494a07…) vendors exactly
+	// the same vulnerable x/net v0.58.0 — the source vintage, not
+	// the registry, carries the finding set — so moving the sidecar
+	// onto the payload component would restore a reachable-CVE
+	// regression the brancz pin exists to eliminate, with no
+	// compensating gain (the SCOS image is also 116 MB against the
+	// brancz build's 17.9 MB). The re-pin's owner decision
+	// (docs/PLAN.md §17, 2026-12-15) keeps the brancz registry's
+	// v0.23.1, the release whose changelog names exactly those
+	// findings as fixed and whose binary ships x/net v0.61.0 — the
+	// fixed set. check-pins' binding entry reads the payload's
+	// kube-rbac-proxy component as this decision's evidence,
+	// deliberately unbound.
+	//
+	// The pin is the brancz registry's linux/amd64 platform manifest
+	// inside the v0.23.1 tag's manifest list — a second registry
+	// beside quay.io — with the list digest recorded beside it. The
+	// executable scan and the residual findings' reachability triage
+	// live in docs/PLAN.md §15's security round; every repin
+	// re-scans the executable (docs/maintenance.md), and the layer's
+	// Verify compares the live controller and daemon sidecar images
+	// against this pin.
 	KubeRbacProxyImage = "quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbfbb00cc2892e97fd102b8f01eb19eef09ce216385a7cf68ea7a9e7fac"
 
 	// KubeRbacProxyImageTag is the brancz registry tag the pinned
-	// sidecar digests were read from.
+	// sidecar digests were read from — the tag the daily same-tag
+	// digest check re-reads.
 	KubeRbacProxyImageTag = "v0.23.1"
 
 	// KubeRbacProxyImageListDigest is the v0.23.1 tag's manifest-list
@@ -109,10 +105,12 @@ const (
 	// the FeatureGate status entry's version. One source with the
 	// service-ca layer's pin — internal/payload's Version — because
 	// both layers write the same version-keyed FeatureGate entry and
-	// their versions cannot move apart. The operator refuses to read
-	// an images.json or os-image ConfigMap whose version differs from
-	// its own, and its FeatureGate accessor blocks on a status entry
-	// matching this version.
+	// their versions cannot move apart. The operator compares by
+	// string equality throughout (it refuses to read an images.json
+	// or os-image ConfigMap whose version differs from its own, and
+	// its FeatureGate accessor blocks on a status entry matching
+	// this version), and the tracked payload's own version string
+	// is what the deployed operators carry.
 	PayloadVersion = payload.Version
 )
 
@@ -129,8 +127,8 @@ var SourceDigests = map[string]string{
 	"0000_80_machine-config_00_namespace.yaml":                 "b6ec71bb55ce647357b7fe480f5be734c83aa9786176a2894122f10139f45fd5",
 	"0000_80_machine-config_00_rbac.yaml":                      "6a0d5d4da9ff7c8a3599fbcbc897dc9beb9ac87786c07e7d3a5cb1e3b35fb867",
 	"0000_80_machine-config_00_service.yaml":                   "ff157c3cd61921aaa6e74428ab3c302f1b5bf2e82be025072048570a48261007",
-	"0000_80_machine-config_02_images.configmap.yaml":          "31e3773e9bac9ffe22e66e7fe166ba8f6c26265274de0b884b24a4fcd4527331",
-	"0000_80_machine-config_04_deployment.yaml":                "60b7d4802759d53e16419ec7b00ecf8de387053b5f2283d5b63373e34af6112d",
+	"0000_80_machine-config_02_images.configmap.yaml":          "73e27e895ced2807d0f7bb3cc0826e0aca9a24b75e9bcda960765c1b08cc9448",
+	"0000_80_machine-config_04_deployment.yaml":                "7f9e61bc953f27f58f3587a669f86b3a575275f564bf90d6019c5fb97303ba0d",
 	"0000_80_machine-config_05_osimageurl.yaml":                "95bf0ea75ffccd2be9bea85f2bd3dfaa10167f9d7b65220f3af6b85d07c494fc",
-	"0000_80_machine-config_06_clusteroperator.yaml":           "cb368c2e51d20137116eec385b4d51b271b796a6173f6cabc0a719282988c6f3",
+	"0000_80_machine-config_06_clusteroperator.yaml":           "87f54cf69c6ce40246cff4f34864f3983ed1ff210b2d63dc3cd530158684ae14",
 }

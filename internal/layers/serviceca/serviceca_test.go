@@ -16,20 +16,18 @@ import (
 	"github.com/guzalv/kind-ocp/internal/payload"
 )
 
-// The gates the pinned commit queries, each disabled — its
-// Default-featureSet state. ShortCertRotation and ConfigurablePKI
+// The gates the pinned commit queries, each at its Default-featureSet
+// state — disabled for both. ShortCertRotation and ConfigurablePKI
 // are queried by the starter (pkg/operator/starter.go at the pinned
-// commit); TLSGroupPreferences by the config observer the 5.2 line
-// added (pkg/operator/configobservation), which is why it joined this
-//
-//	list with the 65de774e repin.
-var queriedGates = []string{"ShortCertRotation", "ConfigurablePKI", "TLSGroupPreferences"}
+// commit); the 5.2 line's TLSGroupPreferences config observer does
+// not exist at this commit, so it left the list with the re-pin.
+var queriedGates = []string{"ShortCertRotation", "ConfigurablePKI"}
 
 // TestFeatureGateStatusRegistersEveryQueriedGate pins this layer's
 // half of the payload-wide contract: every gate the pinned commit
 // queries is registered in the one shared entry (internal/payload's
 // builder — the machine-config layer's test pins its own operator's
-// fourteen gates against the same entry).
+// ten gates against the same entry).
 func TestFeatureGateStatusRegistersEveryQueriedGate(t *testing.T) {
 	obj := payload.FeatureGateStatus()
 	entries, found, err := unstructured.NestedSlice(obj.Object, "status", "featureGates")
@@ -57,12 +55,12 @@ func TestFeatureGateStatusRegistersEveryQueriedGate(t *testing.T) {
 			t.Errorf("the entry registers %s %d times, want exactly once — the pinned commit's operator queries it, and library-go's Enabled panics on an unregistered name", gate, seen[gate])
 		}
 	}
-	// The entry is the payload-wide union, not this operator's three
-	// gates alone: the machine-config layer's operator queries
-	// fourteen more (two of them overlapping this operator's three),
-	// and both layers write the one shared entry (internal/payload).
-	if total := len(seen); total != 15 {
-		t.Errorf("the entry registers %d gates, want the payload-wide 15 (this operator's three, two overlapping, plus the machine-config layer's fourteen)", total)
+	// The entry is the payload-wide union, not this operator's two
+	// gates alone: the machine-config layer's operator queries nine
+	// more (one overlapping this operator's two), and both layers
+	// write the one shared entry (internal/payload).
+	if total := len(seen); total != 11 {
+		t.Errorf("the entry registers %d gates, want the payload-wide 11 (this operator's two, one overlapping, plus the machine-config layer's ten)", total)
 	}
 }
 
