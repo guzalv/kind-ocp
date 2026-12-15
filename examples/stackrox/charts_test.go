@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -54,45 +55,74 @@ func digestOf(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestFetchVerifiedReturnsPinnedBytes(t *testing.T) {
+func TestFetchBoundedReturnsTheBytes(t *testing.T) {
 	body := []byte("a chart archive")
 	tr := &fakeTransport{status: http.StatusOK, body: body}
-	got, err := fetchVerified(context.Background(), clientWith(tr), "https://charts.example/chart.tgz", digestOf(body))
+	got, err := fetchBounded(context.Background(), clientWith(tr), "https://charts.example/chart.tgz")
 	if err != nil {
-		t.Fatalf("fetchVerified = %v, want the pinned bytes", err)
+		t.Fatalf("fetchBounded = %v, want the fetched bytes", err)
 	}
 	if !bytes.Equal(got, body) {
-		t.Fatalf("fetchVerified returned %q, want %q", got, body)
+		t.Fatalf("fetchBounded returned %q, want %q", got, body)
 	}
 }
 
-func TestFetchVerifiedRefusesBytesThatDoNotHashToThePin(t *testing.T) {
-	tr := &fakeTransport{status: http.StatusOK, body: []byte("attacker bytes")}
-	_, err := fetchVerified(context.Background(), clientWith(tr), "https://charts.example/chart.tgz", digestOf([]byte("pinned bytes")))
-	if err == nil || !strings.Contains(err.Error(), "does not match its pin") {
-		t.Fatalf("fetchVerified with wrong bytes = %v, want a digest mismatch naming both hashes", err)
+func TestFetchChartAcceptsUpstreamDriftWithAWarning(t *testing.T) {
+	archive := chartArchive(t, map[string]string{
+		"stackrox-central-services/Chart.yaml": "name: stackrox-central-services\n",
+	})
+	tr := &fakeTransport{status: http.StatusOK, body: archive}
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+	pin, err := fetchChart(context.Background(), log, clientWith(tr), t.TempDir(),
+		"stackrox-central-services", "500.0.1", digestOf([]byte("different bytes")))
+	if err != nil {
+		t.Fatalf("fetchChart with drifted bytes = %v, want the fetch to proceed under the version pin", err)
 	}
-	if !strings.Contains(err.Error(), digestOf([]byte("pinned bytes"))) {
-		t.Errorf("the mismatch error does not name the wanted digest: %v", err)
+	if pin == nil || pin.version != "500.0.1" {
+		t.Fatalf("fetchChart returned %v, want the pin record", pin)
+	}
+	out := logBuf.String()
+	if !strings.Contains(out, "re-published") || !strings.Contains(out, digestOf([]byte("different bytes"))) {
+		t.Errorf("the drift warning does not name the recorded digest: %q", out)
+	}
+	if !strings.Contains(out, digestOf(archive)) {
+		t.Errorf("the drift warning does not name the fetched digest: %q", out)
 	}
 }
 
-func TestFetchVerifiedRefusesNonHTTPSBeforeRequesting(t *testing.T) {
+func TestFetchChartSilentWhenBytesMatchTheRecord(t *testing.T) {
+	archive := chartArchive(t, map[string]string{
+		"stackrox-central-services/Chart.yaml": "name: stackrox-central-services\n",
+	})
+	tr := &fakeTransport{status: http.StatusOK, body: archive}
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+	if _, err := fetchChart(context.Background(), log, clientWith(tr), t.TempDir(),
+		"stackrox-central-services", "500.0.1", digestOf(archive)); err != nil {
+		t.Fatalf("fetchChart = %v, want success", err)
+	}
+	if strings.Contains(logBuf.String(), "re-published") {
+		t.Errorf("a matching fetch logged a drift warning: %q", logBuf.String())
+	}
+}
+
+func TestFetchBoundedRefusesNonHTTPSBeforeRequesting(t *testing.T) {
 	tr := &fakeTransport{status: http.StatusOK, body: []byte("x")}
-	_, err := fetchVerified(context.Background(), clientWith(tr), "http://charts.example/chart.tgz", digestOf([]byte("x")))
+	_, err := fetchBounded(context.Background(), clientWith(tr), "http://charts.example/chart.tgz")
 	if err == nil || !strings.Contains(err.Error(), "non-https") {
-		t.Fatalf("fetchVerified over http = %v, want a pre-request refusal", err)
+		t.Fatalf("fetchBounded over http = %v, want a pre-request refusal", err)
 	}
 	if len(tr.urls) != 0 {
 		t.Errorf("the http URL was requested anyway: %v", tr.urls)
 	}
 }
 
-func TestFetchVerifiedSurfacesHTTPStatus(t *testing.T) {
+func TestFetchBoundedSurfacesHTTPStatus(t *testing.T) {
 	tr := &fakeTransport{status: http.StatusNotFound, statusText: "404 Not Found", body: nil}
-	_, err := fetchVerified(context.Background(), clientWith(tr), "https://charts.example/chart.tgz", digestOf(nil))
+	_, err := fetchBounded(context.Background(), clientWith(tr), "https://charts.example/chart.tgz")
 	if err == nil || !strings.Contains(err.Error(), "404") {
-		t.Fatalf("fetchVerified on a 404 = %v, want the status in the error", err)
+		t.Fatalf("fetchBounded on a 404 = %v, want the status in the error", err)
 	}
 }
 
@@ -210,7 +240,7 @@ func TestWriteFileBoundedRefusesAStreamThatContradictsTheHeader(t *testing.T) {
 func TestFetchChartFetchesThePinnedVersionAndExtractsIt(t *testing.T) {
 	archive := chartArchive(t, map[string]string{"stackrox-test/Chart.yaml": "name: stackrox-test\n"})
 	tr := &fakeTransport{status: http.StatusOK, body: archive}
-	pin, err := fetchChart(context.Background(), clientWith(tr), t.TempDir(), "stackrox-test", "1.2.3", digestOf(archive))
+	pin, err := fetchChart(context.Background(), discardLogger(), clientWith(tr), t.TempDir(), "stackrox-test", "1.2.3", digestOf(archive))
 	if err != nil {
 		t.Fatalf("fetchChart = %v", err)
 	}
@@ -227,7 +257,7 @@ func TestFetchChartRefusesAnArchiveThatIsNotOneChart(t *testing.T) {
 	// layout helm packages ship.
 	archive := chartArchive(t, map[string]string{"Chart.yaml": "name: loose\n", "values.yaml": "# values\n"})
 	tr := &fakeTransport{status: http.StatusOK, body: archive}
-	_, err := fetchChart(context.Background(), clientWith(tr), t.TempDir(), "stackrox-test", "1.2.3", digestOf(archive))
+	_, err := fetchChart(context.Background(), discardLogger(), clientWith(tr), t.TempDir(), "stackrox-test", "1.2.3", digestOf(archive))
 	if err == nil || !strings.Contains(err.Error(), "exactly one top-level directory") {
 		t.Fatalf("fetchChart on a loose archive = %v, want a layout refusal", err)
 	}
@@ -244,7 +274,7 @@ func TestFetchChartReplacesAnEarlierExtraction(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := &fakeTransport{status: http.StatusOK, body: newArchive}
-	if _, err := fetchChart(context.Background(), clientWith(tr), dir, "stackrox-test", "1.2.3", digestOf(newArchive)); err != nil {
+	if _, err := fetchChart(context.Background(), discardLogger(), clientWith(tr), dir, "stackrox-test", "1.2.3", digestOf(newArchive)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {

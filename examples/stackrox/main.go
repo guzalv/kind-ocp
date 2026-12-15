@@ -118,11 +118,11 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides
 		return err
 	}
 
-	centralChart, securedChart, err := fetchCharts(ctx, work)
+	centralChart, securedChart, err := fetchCharts(ctx, log, work)
 	if err != nil {
 		return err
 	}
-	log.Info("charts fetched and verified", "central", centralChart.version, "secured", securedChart.version)
+	log.Info("charts fetched", "central", centralChart.version, "secured", securedChart.version)
 
 	centralCluster := records[0].Name
 	sensorClusters := make([]string, 0, len(records)-1)

@@ -555,8 +555,12 @@ network.
 
 The two StackRox chart tarballs (central-services and
 secured-cluster-services 500.0.1, appVersion 5.0.1) are fetched once
-per run from charts.stackrox.io, verified against recorded SHA-256
-digests before a bounded, traversal-refusing extraction. Sensors
+per run from charts.stackrox.io by pinned version, with the recorded
+SHA-256 reported as a drift warning when upstream re-publishes the
+version (digest enforcement dropped 2026-12-15: upstream re-publishes
+tarballs under the same version, and the charts deploy tag-floating
+images, so the digest never bounded the deployed bytes), before a
+bounded, traversal-refusing extraction. Sensors
 register with a cluster registration secret (CRS — init bundles are
 deprecated in Central 5.0) generated through Central's REST API over a
 client-go port-forward. The CRS name is deterministic, so a re-run
