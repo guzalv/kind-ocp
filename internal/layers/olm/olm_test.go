@@ -81,16 +81,52 @@ func TestDecodeSettings(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit version overrides the default", func(t *testing.T) {
-		s, err := decodeSettings(envWithSettings(t, "olm:\n  version: v0.47.0\n"))
+	t.Run("explicit version overrides the default, with its reviewed digests", func(t *testing.T) {
+		s, err := decodeSettings(envWithSettings(t, "olm:\n  version: v0.47.0\n  crdManifestsDigest: "+strings.Repeat("a", 64)+"\n  olmManifestsDigest: "+strings.Repeat("b", 64)+"\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if s.Version != "v0.47.0" {
 			t.Errorf("version = %q, want v0.47.0", s.Version)
 		}
+		if s.CrdManifestsDigest != strings.Repeat("a", 64) || s.OlmManifestsDigest != strings.Repeat("b", 64) {
+			t.Errorf("digests = %q/%q, want the configured pair", s.CrdManifestsDigest, s.OlmManifestsDigest)
+		}
 		if s.ConfigmapRegistryImage != DefaultConfigmapRegistryImage {
 			t.Errorf("configmapRegistryImage = %q, want the default pin kept", s.ConfigmapRegistryImage)
+		}
+	})
+
+	// An overridden version has no compiled review: without digests
+	// for both manifests the fetch would apply unverified bytes with
+	// cluster-admin credentials, so the settings are refused.
+	t.Run("version override without digests is an error", func(t *testing.T) {
+		_, err := decodeSettings(envWithSettings(t, "olm:\n  version: v0.47.0\n"))
+		if err == nil || !strings.Contains(err.Error(), "crdManifestsDigest") || !strings.Contains(err.Error(), "olmManifestsDigest") {
+			t.Fatalf("decodeSettings(override, no digests) = %v, want an error naming both digest settings", err)
+		}
+	})
+
+	t.Run("version override with one digest is an error", func(t *testing.T) {
+		_, err := decodeSettings(envWithSettings(t, "olm:\n  version: v0.47.0\n  crdManifestsDigest: "+strings.Repeat("a", 64)+"\n"))
+		if err == nil || !strings.Contains(err.Error(), "olmManifestsDigest") {
+			t.Fatalf("decodeSettings(override, one digest) = %v, want an error naming the missing digest", err)
+		}
+	})
+
+	t.Run("malformed digest is an error", func(t *testing.T) {
+		_, err := decodeSettings(envWithSettings(t, "olm:\n  version: v0.47.0\n  crdManifestsDigest: not-a-digest\n  olmManifestsDigest: "+strings.Repeat("b", 64)+"\n"))
+		if err == nil || !strings.Contains(err.Error(), "crdManifestsDigest") || !strings.Contains(err.Error(), "sha256") {
+			t.Fatalf("decodeSettings(malformed digest) = %v, want an error naming the key and the shape", err)
+		}
+	})
+
+	// The default release keeps the compiled, reviewed table; digest
+	// settings beside it are a mistake, never silently ignored.
+	t.Run("digests without a version override are an error", func(t *testing.T) {
+		_, err := decodeSettings(envWithSettings(t, "olm:\n  version: "+DefaultVersion+"\n  crdManifestsDigest: "+strings.Repeat("a", 64)+"\n  olmManifestsDigest: "+strings.Repeat("b", 64)+"\n"))
+		if err == nil || !strings.Contains(err.Error(), "only valid with a non-default version") {
+			t.Fatalf("decodeSettings(default version, digests) = %v, want the only-valid-with-override rejection", err)
 		}
 	})
 
@@ -152,6 +188,17 @@ func TestApplyRejectsBadSettingsBeforeAnyWork(t *testing.T) {
 	if err := l.Verify(context.Background(), envWithSettings(t, "olm:\n  version: latest\n")); err == nil ||
 		!strings.Contains(err.Error(), "invalid OLM version") {
 		t.Fatalf("Verify(bad version) = %v, want the version rejection", err)
+	}
+	// The digest refusal holds at the layer boundary too: plan-time
+	// validation catches it first in the create path, but a direct
+	// Apply or Verify caller gets the same refusal before any work.
+	err = l.Apply(context.Background(), envWithSettings(t, "olm:\n  version: v0.47.0\n"))
+	if err == nil || !strings.Contains(err.Error(), "crdManifestsDigest") {
+		t.Fatalf("Apply(override, no digests) = %v, want the digest refusal", err)
+	}
+	if err := l.Verify(context.Background(), envWithSettings(t, "olm:\n  version: v0.47.0\n")); err == nil ||
+		!strings.Contains(err.Error(), "crdManifestsDigest") {
+		t.Fatalf("Verify(override, no digests) = %v, want the digest refusal", err)
 	}
 }
 
@@ -564,9 +611,10 @@ func (t *fileTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // The version pin does not bind the bytes — GitHub release assets are
 // mutable under a tag — and the manifest bytes are applied with
-// cluster-admin credentials. fetchRelease must verify the default
-// release's files against their reviewed digests before decoding
-// anything, and must trust an overridden version as pinned.
+// cluster-admin credentials. fetchRelease must verify every release's
+// files against the effective digest table (the compiled reviewed
+// digests for the default, the settings' digests for an override)
+// before decoding anything.
 func TestFetchRelease(t *testing.T) {
 	t.Run("default release bytes are verified before decoding", func(t *testing.T) {
 		// Garbage bodies: even undecodable bytes must produce the
@@ -576,7 +624,7 @@ func TestFetchRelease(t *testing.T) {
 			crdsManifest: "not the reviewed crds.yaml",
 			olmManifest:  "not the reviewed olm.yaml",
 		}}
-		_, err := fetchRelease(context.Background(), tr, DefaultVersion, testRetryWindow, testRetryInterval)
+		_, err := fetchRelease(context.Background(), tr, defaultSettings(), testRetryWindow, testRetryInterval)
 		if err == nil || !strings.Contains(err.Error(), "digest") {
 			t.Fatalf("fetchRelease(default, unreviewed bytes) = %v, want a digest mismatch", err)
 		}
@@ -588,12 +636,18 @@ func TestFetchRelease(t *testing.T) {
 		}
 	})
 
-	t.Run("overridden version is fetched without a digest check", func(t *testing.T) {
+	// An overridden version is verified against the digests its
+	// settings carry: matching bytes decode, mismatching bytes fail
+	// closed at the first file.
+	t.Run("overridden version is verified against its digest settings", func(t *testing.T) {
+		crdBody := "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n"
+		olmBody := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
 		tr := &fileTransport{bodies: map[string]string{
-			crdsManifest: "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n",
-			olmManifest:  "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n",
+			crdsManifest: crdBody,
+			olmManifest:  olmBody,
 		}}
-		objs, err := fetchRelease(context.Background(), tr, "v0.47.0", testRetryWindow, testRetryInterval)
+		s := overrideSettings(sha256Hex([]byte(crdBody)), sha256Hex([]byte(olmBody)))
+		objs, err := fetchRelease(context.Background(), tr, s, testRetryWindow, testRetryInterval)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -609,23 +663,44 @@ func TestFetchRelease(t *testing.T) {
 		}
 	})
 
+	t.Run("overridden version with wrong digests fails closed", func(t *testing.T) {
+		crdBody := "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n"
+		tr := &fileTransport{bodies: map[string]string{
+			crdsManifest: crdBody,
+			olmManifest:  "not fetched",
+		}}
+		s := overrideSettings(sha256Hex([]byte("different bytes entirely")), sha256Hex([]byte("unused")))
+		_, err := fetchRelease(context.Background(), tr, s, testRetryWindow, testRetryInterval)
+		if err == nil || !strings.Contains(err.Error(), "digest") {
+			t.Fatalf("fetchRelease(override, wrong digest) = %v, want a digest mismatch", err)
+		}
+		if !strings.Contains(err.Error(), "v0.47.0") || !strings.Contains(err.Error(), crdsManifest) {
+			t.Errorf("error = %v, want it to name the version and the file", err)
+		}
+		if len(tr.requests) != 1 {
+			t.Errorf("%d requests, want the fetch to stop at the first mismatching file", len(tr.requests))
+		}
+	})
+
 	t.Run("a transient delivery is retried within the window", func(t *testing.T) {
 		// The observed create failure, replayed: a GitHub CDN
 		// 618 jwt:expired — a delivered status, not a dial failure —
-		// twice, then the manifest. An overridden version keeps the
-		// fetch off the digest table so the canned bodies decode
-		// directly.
+		// twice, then the manifest. The override's digests match the
+		// canned bodies, so the successful delivery verifies.
+		crdBody := "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n"
+		olmBody := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
 		tr := &flakyTransport{answers: map[string][]cannedAnswer{
 			crdsManifest: {
 				{status: 618, body: "jwt:expired"},
 				{status: 618, body: "jwt:expired"},
-				{status: http.StatusOK, body: "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n"},
+				{status: http.StatusOK, body: crdBody},
 			},
 			olmManifest: {
-				{status: http.StatusOK, body: "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"},
+				{status: http.StatusOK, body: olmBody},
 			},
 		}}
-		objs, err := fetchRelease(context.Background(), tr, "v0.47.0", testRetryWindow, testRetryInterval)
+		s := overrideSettings(sha256Hex([]byte(crdBody)), sha256Hex([]byte(olmBody)))
+		objs, err := fetchRelease(context.Background(), tr, s, testRetryWindow, testRetryInterval)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -641,7 +716,8 @@ func TestFetchRelease(t *testing.T) {
 		tr := &flakyTransport{answers: map[string][]cannedAnswer{
 			crdsManifest: {{status: http.StatusNotFound, body: "Not Found"}},
 		}}
-		_, err := fetchRelease(context.Background(), tr, "v0.47.0", testRetryWindow, testRetryInterval)
+		s := overrideSettings(sha256Hex([]byte("bytes never fetched")), sha256Hex([]byte("bytes never fetched")))
+		_, err := fetchRelease(context.Background(), tr, s, testRetryWindow, testRetryInterval)
 		if err == nil || !strings.Contains(err.Error(), "404") {
 			t.Fatalf("fetchRelease(404) = %v, want the status named", err)
 		}
@@ -649,6 +725,19 @@ func TestFetchRelease(t *testing.T) {
 			t.Errorf("%s was requested %d times, want 1 (a permanent status is never retried)", crdsManifest, got)
 		}
 	})
+}
+
+// overrideSettings builds decoded settings for an overridden version
+// with its two reviewed digests — the shape validateDigests accepts —
+// for the fetch-level tests that must not re-run the decode. The
+// version is the test suite's stand-in override, v0.47.0.
+func overrideSettings(crdDigest, olmDigest string) settings {
+	return settings{
+		Version:                "v0.47.0",
+		ConfigmapRegistryImage: DefaultConfigmapRegistryImage,
+		CrdManifestsDigest:     crdDigest,
+		OlmManifestsDigest:     olmDigest,
+	}
 }
 
 // testRetryWindow and testRetryInterval shorten the fetch retry's
@@ -845,10 +934,17 @@ func TestVerifyReviewedDigest(t *testing.T) {
 		}
 	})
 
-	t.Run("overridden version is trusted as pinned", func(t *testing.T) {
+	t.Run("a non-default version verifies against the table it is given", func(t *testing.T) {
+		// The old behavior skipped verification for an overridden
+		// version; the settings' digests now make every fetched
+		// manifest verifiable, whatever version it names.
 		pins := map[string]string{crdsManifest: sha256Hex(otherBody)}
-		if err := verifyReviewedDigest(pins, "v0.47.0", crdsManifest, body); err != nil {
-			t.Fatalf("verifyReviewedDigest(override) = %v, want nil", err)
+		if err := verifyReviewedDigest(pins, "v0.47.0", crdsManifest, otherBody); err != nil {
+			t.Fatalf("verifyReviewedDigest(override, match) = %v, want nil", err)
+		}
+		err := verifyReviewedDigest(pins, "v0.47.0", crdsManifest, body)
+		if err == nil || !strings.Contains(err.Error(), "sha256:") {
+			t.Fatalf("verifyReviewedDigest(override, mismatch) = %v, want the digest mismatch", err)
 		}
 	})
 

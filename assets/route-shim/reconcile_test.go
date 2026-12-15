@@ -319,6 +319,40 @@ func TestDecide(t *testing.T) {
 			svc: testService(), wantAdmit: true, wantHost: "w1.example.com",
 			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
 		},
+		{
+			// The review's 50/50 shape: a primary weighted against an
+			// alternate. The split is router behavior the shim cannot
+			// provide, so the Route is refused rather than admitted
+			// primary-only with the split silently dropped.
+			name: "a 50/50 Route is refused: weighted splitting is router behavior",
+			route: testRoute("split", func(r *route) {
+				r.Spec.Host = "split.example.com"
+				r.Spec.To.Weight = int64Ptr(50)
+				r.Spec.AlternateBackends = []routeBackendRef{{Kind: "Service", Name: "web2", Weight: int64Ptr(50)}}
+			}),
+			svc: testService(), wantReason: reasonAlternateBackends,
+		},
+		{
+			// The refusal is presence-based: an alternate without a
+			// weight still splits (the CRD defaults both to 100).
+			name: "an unweighted alternate backend is refused the same way",
+			route: testRoute("splitdefaulted", func(r *route) {
+				r.Spec.Host = "sd.example.com"
+				r.Spec.AlternateBackends = []routeBackendRef{{Name: "web2"}}
+			}),
+			svc: testService(), wantReason: reasonAlternateBackends,
+		},
+		{
+			// An explicitly empty list is the API's "no alternates":
+			// the CRD round-trips it, so it must not refuse.
+			name: "an explicitly empty alternateBackends list is admitted",
+			route: testRoute("emptyalt", func(r *route) {
+				r.Spec.Host = "ea.example.com"
+				r.Spec.AlternateBackends = []routeBackendRef{}
+			}),
+			svc: testService(), wantAdmit: true, wantHost: "ea.example.com",
+			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -429,6 +463,25 @@ func TestBackendShapeRefusalsNameTheirCause(t *testing.T) {
 	}
 }
 
+// The alternateBackends refusal must name the field and the behavior
+// it cannot provide, so a Route author can act on it: remove the
+// field, or split traffic elsewhere.
+func TestAlternateBackendsRefusalNamesTheCause(t *testing.T) {
+	v := decide(testRoute("split", func(r *route) {
+		r.Spec.Host = "split.example.com"
+		r.Spec.To.Weight = int64Ptr(50)
+		r.Spec.AlternateBackends = []routeBackendRef{{Kind: "Service", Name: "web2", Weight: int64Ptr(50)}}
+	}), testService(), "domain.example.com")
+	if v.admitted || v.reason != reasonAlternateBackends {
+		t.Fatalf("verdict = %+v, want the alternate-backends refusal", v)
+	}
+	for _, want := range []string{"spec.alternateBackends", "weight", "remove spec.alternateBackends"} {
+		if !strings.Contains(v.message, want) {
+			t.Errorf("message %q does not name %q", v.message, want)
+		}
+	}
+}
+
 // routeOnlyRefusal is decide's head: exactly the refusals the Route's
 // own fields name, nothing that needs a cluster input. The loop
 // resolves these before any read, so the boundary itself is a pinned
@@ -468,6 +521,24 @@ func TestRouteOnlyRefusal(t *testing.T) {
 				r.Spec.To.Weight = int64Ptr(0)
 			}),
 			wantReason: reasonBackendShape,
+		},
+		{
+			// alternateBackends is the Route's own face: the refusal
+			// needs no cluster input, so the loop revokes a standing
+			// exposure without the backend or domain reads.
+			name: "alternate backends beside the primary",
+			route: testRoute("split", func(r *route) {
+				r.Spec.AlternateBackends = []routeBackendRef{{Name: "web2", Weight: int64Ptr(50)}}
+			}),
+			wantReason: reasonAlternateBackends,
+		},
+		{
+			// An empty list names no backend: the Route is primary-only
+			// on its face, like one that never carried the field.
+			name: "an explicitly empty alternateBackends list",
+			route: testRoute("emptyalt", func(r *route) {
+				r.Spec.AlternateBackends = []routeBackendRef{}
+			}),
 		},
 		{
 			name: "edge termination",

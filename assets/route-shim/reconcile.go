@@ -35,16 +35,17 @@ const (
 // The refusal reasons. Every reason names a cause the Route's author
 // can act on; the message under it says exactly what the shim lacks.
 const (
-	reasonNoDomainSource   = "NoDomainSource"
-	reasonDomainReadFailed = "DomainSourceReadFailed"
-	reasonUnsupportedTLS   = "UnsupportedTermination"
-	reasonUnsupportedName  = "UnsupportedRouteName"
-	reasonBackendMissing   = "BackendNotFound"
-	reasonBackendShape     = "UnsupportedBackend"
-	reasonPortUnresolved   = "UnresolvedTargetPort"
-	reasonUnsupportedProto = "UnsupportedProtocol"
-	reasonCollision        = "ServiceNameCollision"
-	reasonStaleOwned       = "StaleOwnedService"
+	reasonNoDomainSource    = "NoDomainSource"
+	reasonDomainReadFailed  = "DomainSourceReadFailed"
+	reasonUnsupportedTLS    = "UnsupportedTermination"
+	reasonUnsupportedName   = "UnsupportedRouteName"
+	reasonBackendMissing    = "BackendNotFound"
+	reasonBackendShape      = "UnsupportedBackend"
+	reasonAlternateBackends = "UnsupportedAlternateBackends"
+	reasonPortUnresolved    = "UnresolvedTargetPort"
+	reasonUnsupportedProto  = "UnsupportedProtocol"
+	reasonCollision         = "ServiceNameCollision"
+	reasonStaleOwned        = "StaleOwnedService"
 )
 
 // intOrString is the API's string-or-number port shape.
@@ -91,17 +92,15 @@ type objectMeta struct {
 type route struct {
 	Metadata objectMeta `json:"metadata"`
 	Spec     struct {
-		Host           string `json:"host,omitempty"`
-		WildcardPolicy string `json:"wildcardPolicy,omitempty"`
-		To             struct {
-			Kind string `json:"kind,omitempty"`
-			Name string `json:"name"`
-			// Weight is the backend's share of the traffic. Nil means
-			// the field was absent (the CRD defaults it to 100); a
-			// non-nil zero means the Route disabled this backend.
-			Weight *int64 `json:"weight,omitempty"`
-		} `json:"to"`
-		Port *struct {
+		Host           string          `json:"host,omitempty"`
+		WildcardPolicy string          `json:"wildcardPolicy,omitempty"`
+		To             routeBackendRef `json:"to"`
+		// AlternateBackends is the Route CRD's traffic-split backends
+		// beside spec.to. The shim decodes the entries only to count
+		// them: the whole feature is refused on the Route's face
+		// (below), so no entry's value is ever resolved or fetched.
+		AlternateBackends []routeBackendRef `json:"alternateBackends,omitempty"`
+		Port              *struct {
 			TargetPort intOrString `json:"targetPort"`
 		} `json:"port,omitempty"`
 		TLS *struct {
@@ -111,6 +110,17 @@ type route struct {
 	Status struct {
 		Ingress []routeIngress `json:"ingress,omitempty"`
 	} `json:"status"`
+}
+
+// routeBackendRef is one backend reference under spec: spec.to, or an
+// entry of spec.alternateBackends. The weight is a pointer for the
+// same reason spec.to's is: an unset weight is the CRD's default 100,
+// a present zero is the API's "send no traffic here", and collapsing
+// them would admit a disabled backend.
+type routeBackendRef struct {
+	Kind   string `json:"kind,omitempty"`
+	Name   string `json:"name"`
+	Weight *int64 `json:"weight,omitempty"`
 }
 
 // routeIngress is the status shape the real router writes and the shim
@@ -203,6 +213,13 @@ func routeOnlyRefusal(r route) (verdict, bool) {
 	if w := r.Spec.To.Weight; w != nil && *w == 0 {
 		return refuse(reasonBackendShape,
 			fmt.Sprintf("spec.to.weight is 0: the Route's contract sends no traffic to the backend %q (the CRD defaults an unset weight to 100), so the shim exposes nothing for it — refusing rather than exposing a backend the Route disabled", r.Spec.To.Name)), true
+	}
+	// Weighted splitting across backends is router behavior: a
+	// NodePort forwards everything to one backend, so admitting this
+	// Route would silently drop the split its spec promises.
+	if n := len(r.Spec.AlternateBackends); n > 0 {
+		return refuse(reasonAlternateBackends,
+			fmt.Sprintf("spec.alternateBackends names %d backend(s) beside spec.to: splitting traffic between backends by weight is router behavior the NodePort shim cannot provide, and admitting this Route would expose spec.to's backend alone, silently dropping the split the Route's contract promises — remove spec.alternateBackends to expose the primary backend", n)), true
 	}
 	if tls := r.Spec.TLS; tls != nil && tls.Termination == "edge" {
 		return refuse(reasonUnsupportedTLS,

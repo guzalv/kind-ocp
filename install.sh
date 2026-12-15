@@ -39,11 +39,21 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --version)
             [ $# -ge 2 ] || fail "--version needs a value"
+            # An explicitly empty value is a mistake (an unquoted
+            # empty variable, a failed substitution); resolving the
+            # newest release would install something the caller did
+            # not ask for.
+            [ -n "$2" ] || fail "--version must not be empty (omit it to resolve the newest release)"
             version=$2
             shift 2
             ;;
         --bin-dir)
             [ $# -ge 2 ] || fail "--bin-dir needs a value"
+            # An explicitly empty value is the same mistake class as an
+            # empty --version (an unquoted empty variable, a failed
+            # substitution); the default destination would write where
+            # the caller did not ask.
+            [ -n "$2" ] || fail "--bin-dir must not be empty (omit it to use the default location)"
             bin_dir=$2
             shift 2
             ;;

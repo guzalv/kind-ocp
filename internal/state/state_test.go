@@ -1809,6 +1809,108 @@ func TestRecordSymlinksAreRefused(t *testing.T) {
 	}
 }
 
+// A failed record write preserves the tree exactly: the previous record
+// stays readable and unchanged, no staging file survives, and the tree
+// still verifies as removable. The forced failure (a read-only cluster
+// directory) fails the staging-file creation — the first write step,
+// after the preflight has passed.
+func TestWriteRecordFailedWritePreservesRecord(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	store := Open(root)
+	if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete, Context: "kind-p-1"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(store.recordPath("p-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, clustersDir, "p-1")
+	// 0500 carries no group or other bits, so the walk still accepts the
+	// directory; the staging file cannot be created — the first write step.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+	if err := store.WriteRecord(Record{Name: "p-1", Status: StatusPending}); err == nil {
+		t.Fatal("WriteRecord must fail when its staging file cannot be created")
+	}
+	rec, found, err := store.Record("p-1")
+	if err != nil || !found || rec.Status != StatusComplete {
+		t.Fatalf("the previous record did not survive the failed write: (%+v, %v, %v)", rec, found, err)
+	}
+	if after, rerr := os.ReadFile(store.recordPath("p-1")); rerr != nil || string(after) != string(before) {
+		t.Errorf("record.json changed across the failed write: (%q, %v)", after, rerr)
+	}
+	// Restore writability; the tree must still verify as removable.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	if want := []string{recordName}; !slices.Equal(names, want) {
+		t.Errorf("the cluster directory holds %q after the failed write, want exactly %q (no staging file left behind)", names, want)
+	}
+	removal, err := store.RemovableRoot()
+	if err != nil {
+		t.Fatalf("a failed record write must not make the tree unremovable: %v", err)
+	}
+	if err := removal.Remove(); err != nil {
+		t.Fatalf("removal = %v", err)
+	}
+}
+
+// A successful rewrite replaces record.json rather than truncating it in
+// place: the file's identity changes, the new content is complete, the
+// file carries the staging file's 0600 mode, and no staging file
+// survives.
+func TestWriteRecordReplacesTheRecordAtomically(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	store := Open(root)
+	if err := store.WriteRecord(Record{Name: "p-1", Status: StatusPending}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(store.recordPath("p-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(store.recordPath("p-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Error("record.json kept its identity across the rewrite; it was truncated in place, not replaced")
+	}
+	if perm := after.Mode().Perm(); perm != 0o600 {
+		t.Errorf("record.json mode = %04o, want 0600 (the staging file's mode)", perm)
+	}
+	rec, found, err := store.Record("p-1")
+	if err != nil || !found || rec.Status != StatusComplete {
+		t.Fatalf("Record after the rewrite = (%+v, %v, %v), want (complete, true, nil)", rec, found, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, clustersDir, "p-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	if want := []string{recordName}; !slices.Equal(names, want) {
+		t.Errorf("the cluster directory holds %q after the rewrite, want exactly %q (no staging file left behind)", names, want)
+	}
+}
+
 // Remove must never remove a directory kind-ocp cannot prove is its own:
 // unmarked foreign directories survive, and so does a marked state root
 // whose permissions stopped verifying.

@@ -154,6 +154,13 @@ func (Layer) Name() string { return Name }
 // buildx plugin only for layers that build.
 func (Layer) BuildsImages() {}
 
+// ValidateSettings checks the layer's section at plan time through the
+// same decode Apply runs.
+func (Layer) ValidateSettings(env layers.Env) error {
+	_, err := decodeSettings(env)
+	return err
+}
+
 // Apply builds the webhook image from the embedded source
 // (digest-pinned builder), loads it into the cluster, then converges
 // the cluster side: namespaces, TLS secret, Deployment, Service, and

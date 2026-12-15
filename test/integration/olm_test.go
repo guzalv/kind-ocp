@@ -40,7 +40,7 @@ func TestCreateWithOLMLayer(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	records, err := client.Create(ctx)
 	if err != nil {
@@ -100,9 +100,9 @@ func TestCreateWithOLMLayer(t *testing.T) {
 
 	// 6. A layer settings section flows through the real create path: a
 	// floating version is rejected when the layer decodes its settings,
-	// after the reuse checks pass (same state root, matching record) and
-	// before any cluster work happens. The failed apply leaves the
-	// record pending; delete recovers regardless of status.
+	// at plan time — before the reuse checks, before any state exists,
+	// and before any cluster work happens. delete recovers regardless
+	// of status.
 	var layersCfg map[string]yaml.Node
 	if err := yaml.Unmarshal([]byte("olm:\n  version: latest\n"), &layersCfg); err != nil {
 		t.Fatal(err)

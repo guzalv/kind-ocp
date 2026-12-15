@@ -102,7 +102,7 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	// 1. First run against a cold cache: the 33 manifests are fetched
 	// from the pinned commit over the network.

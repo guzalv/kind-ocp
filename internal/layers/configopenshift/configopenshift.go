@@ -78,6 +78,14 @@ type Layer struct{}
 // Name returns "config-openshift".
 func (Layer) Name() string { return Name }
 
+// ValidateSettings refuses any section: the layer has no settings, so
+// any key under layers.config-openshift is a typo or a stale knob, not
+// a silently ignored one.
+func (Layer) ValidateSettings(env layers.Env) error {
+	var s struct{}
+	return env.DecodeSettings(Name, &s)
+}
+
 // Apply converges the cluster to the layer's desired state: bootstrap
 // the placeholder CRDs (created only where absent — see the package
 // comment for why), wait for all of them to be Established, apply the

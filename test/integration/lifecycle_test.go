@@ -167,7 +167,11 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = client.Delete(ctx)
+		// Recovery mode: the cleanup must reclaim this test's own
+		// clusters whatever shape a failed create left behind — an
+		// unbound record or a retain-kept half-created cluster is
+		// exactly what plain delete refuses.
+		_, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true})
 	})
 
 	records, err := client.Create(ctx)
@@ -337,17 +341,21 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 	}
 
 	// 8. A cluster without a matching state record is rejected: a second
-	// client over a different state root must refuse to reuse it.
-	otherClient, otherCfg := testClient(t, prefix)
+	// client over a different state root must refuse to reuse it — and
+	// refuse to delete it too, leaving the cluster and this root's
+	// records intact. Only the owning root's delete removes it (the
+	// wrong-state-root refusal; --recover is the documented override).
+	otherClient, _ := testClient(t, prefix)
 	if _, err := otherClient.Create(ctx); err == nil ||
 		!strings.Contains(err.Error(), "not managed by kind-ocp") {
 		t.Fatalf("create through a foreign state root = %v, want an unmanaged-reuse rejection", err)
 	}
-	if err := os.MkdirAll(otherCfg.StateRoot, 0o700); err != nil {
-		t.Fatal(err)
+	if _, err := otherClient.Delete(ctx); err == nil || !errors.Is(err, kindocp.ErrUnproven) {
+		t.Fatalf("delete through a foreign state root = %v, want the unproven refusal", err)
 	}
-	if _, err := otherClient.Delete(ctx); err != nil {
-		t.Fatalf("foreign client must still be able to delete by prefix: %v", err)
+	if deleted, err := client.Delete(ctx); err != nil ||
+		!slices.Equal(deleted, []string{cluster}) {
+		t.Fatalf("delete through the owning root = (%v, %v), want ([%s], nil)", deleted, err, cluster)
 	}
 }
 
@@ -368,22 +376,24 @@ func TestSameNameReplacementRejected(t *testing.T) {
 	if _, err := clientA.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() {
-		_, _ = clientA.Delete(ctx)
-	})
+	t.Cleanup(func() { _, _ = clientA.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 	if _, err := clientA.Create(ctx); err != nil {
 		t.Fatalf("create under root A: %v", err)
 	}
 
 	// Delete the cluster through a foreign root B, then re-create the
-	// same name under it; root A's state is untouched.
+	// same name under it; root A's state is untouched. B cannot prove
+	// it owns A's cluster, so its plain delete refuses and leaves both
+	// the cluster and A's records intact — the recovery option is what
+	// removes it.
 	clientB, _ := testClient(t, prefix)
-	if _, err := clientB.Delete(ctx); err != nil {
-		t.Fatalf("delete through root B: %v", err)
+	if _, err := clientB.Delete(ctx); err == nil || !errors.Is(err, kindocp.ErrUnproven) {
+		t.Fatalf("plain delete through the foreign root B = %v, want the unproven refusal", err)
 	}
-	t.Cleanup(func() {
-		_, _ = clientB.Delete(ctx)
-	})
+	if _, err := clientB.Delete(ctx, kindocp.DeleteOptions{Recover: true}); err != nil {
+		t.Fatalf("recover delete through root B: %v", err)
+	}
+	t.Cleanup(func() { _, _ = clientB.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 	if _, err := clientB.Create(ctx); err != nil {
 		t.Fatalf("re-create under root B: %v", err)
 	}
@@ -414,9 +424,14 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		t.Fatalf("create through root A = %v, want a different-instance rejection", err)
 	}
 
-	if deleted, err := clientA.Delete(ctx); err != nil ||
+	// A's record is bound to the replaced-away instance, so plain
+	// delete refuses; the recovery option removes the replacement.
+	if _, err := clientA.Delete(ctx); err == nil || !errors.Is(err, kindocp.ErrUnproven) {
+		t.Fatalf("plain delete through root A = %v, want the unproven refusal", err)
+	}
+	if deleted, err := clientA.Delete(ctx, kindocp.DeleteOptions{Recover: true}); err != nil ||
 		!slices.Equal(deleted, []string{cluster}) {
-		t.Fatalf("delete through root A = (%v, %v), want ([%s], nil)", deleted, err, cluster)
+		t.Fatalf("recover delete through root A = (%v, %v), want ([%s], nil)", deleted, err, cluster)
 	}
 }
 
@@ -444,19 +459,24 @@ func TestInterruptedCreateReplacementRejected(t *testing.T) {
 	if _, err := clientA.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = clientA.Delete(ctx) })
+	t.Cleanup(func() { _, _ = clientA.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 	if _, err := clientA.Create(ctx); err == nil ||
 		!strings.Contains(err.Error(), "waiting for nodes Ready") {
 		t.Fatalf("create under root A = %v, want a readiness timeout", err)
 	}
 
 	// Delete the cluster through a foreign root B and re-create the same
-	// name under it; root A's state is untouched.
+	// name under it; root A's state is untouched. B cannot prove
+	// ownership of A's interrupted cluster, so its plain delete
+	// refuses; the recovery option removes it.
 	clientB, _ := testClient(t, prefix)
-	if _, err := clientB.Delete(ctx); err != nil {
-		t.Fatalf("delete through root B: %v", err)
+	if _, err := clientB.Delete(ctx); err == nil || !errors.Is(err, kindocp.ErrUnproven) {
+		t.Fatalf("plain delete through the foreign root B = %v, want the unproven refusal", err)
 	}
-	t.Cleanup(func() { _, _ = clientB.Delete(ctx) })
+	if _, err := clientB.Delete(ctx, kindocp.DeleteOptions{Recover: true}); err != nil {
+		t.Fatalf("recover delete through root B: %v", err)
+	}
+	t.Cleanup(func() { _, _ = clientB.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 	if _, err := clientB.Create(ctx); err != nil {
 		t.Fatalf("re-create under root B: %v", err)
 	}
@@ -492,10 +512,15 @@ func TestInterruptedCreateReplacementRejected(t *testing.T) {
 		t.Errorf("layer checks ran against an unverified cluster: %v", results)
 	}
 
-	// Delete through A still recovers everything by generated name.
-	if deleted, err := retryA.Delete(ctx); err != nil ||
+	// Delete through A: the unbound record proves nothing, so plain
+	// delete refuses; the recovery option removes the cluster by
+	// generated name.
+	if _, err := retryA.Delete(ctx); err == nil || !errors.Is(err, kindocp.ErrUnproven) {
+		t.Fatalf("plain delete through root A = %v, want the unproven refusal", err)
+	}
+	if deleted, err := retryA.Delete(ctx, kindocp.DeleteOptions{Recover: true}); err != nil ||
 		!slices.Equal(deleted, []string{cluster}) {
-		t.Fatalf("delete through root A = (%v, %v), want ([%s], nil)", deleted, err, cluster)
+		t.Fatalf("recover delete through root A = (%v, %v), want ([%s], nil)", deleted, err, cluster)
 	}
 }
 
@@ -541,7 +566,7 @@ func TestLayerFailureRetryConvergesSameInstance(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	if _, err := client.Create(ctx); err == nil ||
 		!strings.Contains(err.Error(), "layer it-flaky") {

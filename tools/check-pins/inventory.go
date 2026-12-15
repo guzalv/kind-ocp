@@ -224,7 +224,7 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				"configmap registry image " + olm.DefaultConfigmapRegistryImage,
 			},
 			enforcing: "internal/layers/olm/olm.go (DefaultVersion, reviewedReleaseDigests, DefaultConfigmapRegistryImage)",
-			bump:      "bump DefaultVersion, then review the new release's crds.yaml and olm.yaml assets and record their digests in the reviewedReleaseDigests table — the table verifies the fetched bytes, so leaving the old digests fails the bump; keep DefaultConfigmapRegistryImage tied to that release (the release's go.mod names the operator-registry version; the digest is that tag's manifest on quay.io), then make test and the integration suite (an overridden version has no reviewed digest)",
+			bump:      "bump DefaultVersion, then review the new release's crds.yaml and olm.yaml assets and record their digests in the reviewedReleaseDigests table — the table verifies the fetched bytes, so leaving the old digests fails the bump; keep DefaultConfigmapRegistryImage tied to that release (the release's go.mod names the operator-registry version; the digest is that tag's manifest on quay.io), then make test and the integration suite (an override must instead carry its own reviewed digests in the layer settings)",
 			check:     &sourceCheck{check: checkOLM, hosts: olmHosts},
 			outcome: result{
 				state:  stateUnknown,

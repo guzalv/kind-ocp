@@ -66,6 +66,14 @@ type Layer struct{}
 // Name returns "node-labels".
 func (Layer) Name() string { return Name }
 
+// ValidateSettings refuses any section: the layer has no settings, so
+// any key under layers.node-labels is a typo or a stale knob, not a
+// silently ignored one.
+func (Layer) ValidateSettings(env layers.Env) error {
+	var s struct{}
+	return env.DecodeSettings(Name, &s)
+}
+
 // Apply converges the cluster to the layer's desired state: every
 // control-plane node carries the master role label, and every node
 // with neither the control-plane nor the master role carries the

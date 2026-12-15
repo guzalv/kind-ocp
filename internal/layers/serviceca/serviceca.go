@@ -75,6 +75,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/payload"
 	"github.com/guzalv/kind-ocp/layers"
 )
@@ -190,6 +191,24 @@ type Layer struct{}
 
 // Name returns "service-ca".
 func (Layer) Name() string { return Name }
+
+// ValidateSettings checks the layer's section at plan time through the
+// same decode Apply runs.
+func (Layer) ValidateSettings(env layers.Env) error {
+	_, err := decodeSettings(env)
+	return err
+}
+
+// Prerequisites names the layers Apply assumes: the servicecas and
+// config CRDs its objects are, and the SCC UID injection its operand
+// pods need at admission (a webhook that arrives after the pod was
+// created unmutated cannot help it).
+func (Layer) Prerequisites() []string {
+	// "scc-admission" is sccadmission.Name, spelled literally: importing
+	// that package would be a cycle (scc-admission imports this one for
+	// its operand namespace).
+	return []string{openshiftapicrds.Name, "scc-admission"}
+}
 
 // Apply converges the cluster to the layer's desired state: preflight
 // the platform objects the operator cannot run without, apply the

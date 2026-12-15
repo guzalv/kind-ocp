@@ -118,7 +118,10 @@ because the identifier is also the registry and config key.
   Layers that consume upstream releases never trust a tag: OLM release
   assets are mutable under a tag, so the release's manifests and the
   catalog-operator image are digest-verified or pinned via
-  `configmapRegistryImage`; a user version override is trusted as pinned.
+  `configmapRegistryImage`; a non-default OLM version must carry its
+  own reviewed digests (`crdManifestsDigest`/`olmManifestsDigest`
+  settings) or the settings are refused — no fetch is trusted
+  unverified.
 
   Pinned upstream content is applied verbatim, never edited: the
   openshift/api CRDs are digest-verified bytes, so upstream shapes carry
@@ -293,16 +296,30 @@ deleted and re-created under the same name is a different instance, and
 reuse or verify compares the live ID against the record's so a same-named
 replacement is never trusted. An unbound record (its create run was
 interrupted before the API answered) is never adopted either: the name
-alone proves nothing, so reuse is rejected and recovery is delete and
-re-create. `delete` removes every
+alone proves nothing, so reuse is rejected and recovery is delete
+(`--recover`) and re-create. `delete` removes every
 kind cluster whose name has the exact generated shape
 `<prefix>-<positive integer>` — queried from the provisioner, not from
 state, and independent of the current count, so leftovers from a larger
 count go too while overlapping prefixes (`team` vs `team-dev-1`) and
 foreign names are never touched — **and** deletes the whole per-prefix
-state directory. That closes the PoC's stale-state bug: a
-`create` after `delete` starts from zero. Delete is idempotent; absent
-clusters and absent state are not errors.
+state directory. Deletion is proof-required: a live cluster is removed
+only when its state record exists and is bound to the live instance
+(`record.InstanceID` equals the live kube-system UID, read through the
+state-tree kubeconfig). Every matching cluster is proven before
+anything is deleted — the run is all-or-nothing, so the wrong Docker
+context or a same-named foreign cluster leaves both the cluster and
+the local records intact, and one unproven candidate aborts the run
+(wrapping `kindocp.ErrUnproven`) naming `--recover`, the opt-in flag
+that removes every matching cluster without the proof — the recovery
+path for interrupted creates, since a half-created cluster carries no
+record and a run that died before the API answered leaves an unbound
+one; the CLI prints the exact `--recover` command on the refusal.
+Records whose clusters are already gone (removed outside kind-ocp)
+are cleaned up with the tree — a run with nothing live and nothing
+provable removes the tree alone. That closes the PoC's stale-state
+bug: a `create` after `delete` starts from zero. Delete is
+idempotent; absent clusters and absent state are not errors.
 
 ### 3.5 Provisioning flow
 
@@ -773,6 +790,13 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **Pin drifts: the CO dev-feed repin and the StackRox chart pins.** Done — history: docs/agent-worklog/pin-drifts.md.
 - [x] **StackRox proof: the compliance-profile never reports.** Done — history: docs/agent-worklog/stackrox-compliance-proof.md (the 2026-12-12 diagnosis was refuted 2026-12-14: root cause host-disk-full, not an upstream bug).
 - [x] **Narrow the daemon preflight to this suite's own run.** Done — design: docs/design/daemon-preflight.md; history: docs/agent-worklog/daemon-preflight-narrowing.md.
+- [x] **Delete proves ownership (review must-1, 2026-12-15 production-readiness round).** Done — standing design: §3.4; history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Refuse OpenShift behavior the shim cannot provide (review must-2).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Validate the requested feature set before provisioning (review must-3).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Reproducible explicitly-selected inputs (review should-7).** Done — standing behavior: reference.md's Configuration; history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Atomic record.json writes (review should-8).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
+- [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.
 - [ ] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** The five gated commits on `origin/review-findings-fixes` (tip 566b2a9, based on d1809c1; gates passed there, history in the branch's `docs/agent-worklog/review-findings-hardening.md`) are main's to take: 2fca48f `delete` proves ownership, a9268e3 route-shim refuses `alternateBackends`, b985bf4 plan-time feature-set validation, 27cc801 reproducible explicitly-selected inputs, 566b2a9 atomic record.json writes. Land them as a MERGE of the branch into main — never a rebase: the gated commits stay byte-identical, and the branch tip stays a merge ancestor the parallel portab and recipe rounds (cut from 566b2a9) can merge onto cleanly. Expected conflicts, exactly three files: `docs/PLAN.md` (keep main's checked image-overrides item with its landed increments; add the branch's five checked review items and its two unchecked ones, should-10 and should-6, verbatim; keep this item), `internal/layers/machineconfig/machineconfig.go` and `internal/layers/serviceca/serviceca.go` (main's image-override increment changed nearby code; union both sides — the branch adds `ValidateSettings` and `Prerequisites`). Re-gate the merge result: `go test -count=1 ./...`, `make lint`, `go vet -tags integration ./test/integration/...`, plus one live minimal integration proof (`TestCreateDeleteLifecycleMinimal`) on the local daemon. Acceptance: main contains all five fixes and the branch's worklog; the review's acceptance cases hold through the branch's own tests (a wrong context or same-named foreign cluster leaves cluster and records intact; a weighted Route with `alternateBackends` is refused with a reason; a bad config makes zero provisioner calls; `install.sh --version ''` refused; a record is never partial JSON); gates green; main pushed. Non-goals: no behavior beyond the union of both sides; no full-suite re-gate — the nightly shift-left run covers the merge combination, the minimal proof covers the merge delta.
 
 ## 8. Consumer GitHub Actions — design record

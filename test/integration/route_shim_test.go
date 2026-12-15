@@ -122,7 +122,7 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	// 1. Create with the layer applied: this run pays the docker build
 	// of the controller image and the image load into the node.
@@ -374,8 +374,9 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 
 	// The refusals are live: an edge-terminated Route, a selectorless
 	// backend, a UDP backend, an explicitly disabled backend (weight
-	// 0), and a traversal-shaped backend name are not admitted, and
-	// none leaves an owned Service behind.
+	// 0), a traversal-shaped backend name, and a split Route
+	// (alternateBackends) are not admitted, and none leaves an owned
+	// Service behind.
 	refused := []struct {
 		name       string
 		spec       map[string]any
@@ -453,6 +454,22 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 			},
 			backend:    nil, // never read: the name is refused before any lookup
 			wantReason: "UnsupportedBackend",
+		},
+		{
+			// The review's 50/50 shape, live: the CRD must store
+			// alternateBackends verbatim, and the shim must refuse the
+			// split rather than admit the Route primary-only — the
+			// alternate backend never exists, proving the refusal
+			// needs no read.
+			name: "it-route-shim-split",
+			spec: map[string]any{
+				"host":              "split.it-route-shim.example.com",
+				"to":                map[string]any{"kind": "Service", "name": "it-route-shim", "weight": 50},
+				"alternateBackends": []any{map[string]any{"kind": "Service", "name": "it-route-shim-alt", "weight": 50}},
+				"port":              map[string]any{"targetPort": "http"},
+			},
+			backend:    backendService,
+			wantReason: "UnsupportedAlternateBackends",
 		},
 	}
 	for _, r := range refused {
@@ -685,7 +702,7 @@ func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	records, err := client.Create(ctx)
 	if err != nil {

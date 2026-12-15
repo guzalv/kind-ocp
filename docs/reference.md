@@ -35,7 +35,7 @@ explicit host, so it does not test hostless admission.
 |---|---|---|---|
 | 1 | `config-openshift` | the 13 `config.openshift.io` CRDs as placeholders (superseded by the real schemas in `openshift-api-crds`) and the APIServer, Infrastructure, and ClusterVersion singletons | `Infrastructure/cluster` readable with `status.platformStatus` |
 | 2 | `node-labels` | `node-role.kubernetes.io/master=""` on control-plane nodes (the value OLM's CSV nodeSelectors match) | every control-plane node carries the label |
-| 3 | `olm` | upstream OLM: the default release's manifests, verified against reviewed SHA-256 digests (a version override has no reviewed digest); the catalog-operator's registry image pinned, the release's community CatalogSource dropped | both deployments Available; `operators.coreos.com/v1alpha1` served |
+| 3 | `olm` | upstream OLM: the release's two manifests, verified against reviewed SHA-256 digests — the compiled table for the default release, the `crdManifestsDigest`/`olmManifestsDigest` settings a non-default version must carry; the catalog-operator's registry image pinned, the release's community CatalogSource dropped | both deployments Available; `operators.coreos.com/v1alpha1` served |
 | 4 | `openshift-api-crds` | the real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached under the prefix's state directory | every CRD Established and carrying the real schema's shape — properties defined, no unknown fields preserved — not the placeholder's; the served schema is the check, not the pinned bytes |
 | 5 | `platform-objects` | platform singletons and the standard SCC set, regenerated from pinned upstream commits | the SCC set, the control-plane ConfigMaps, populated singleton status |
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
@@ -124,6 +124,10 @@ profiles:                   # custom profiles
   olm-only:
     layers: [olm, node-labels]
 layers:                     # per-layer settings
+  olm:
+    version: v0.46.0        # default; a non-default version needs the digests below
+    crdManifestsDigest: "0123…"   # only valid with a non-default version
+    olmManifestsDigest: "0123…"   # only valid with a non-default version
   scc-admission:
     watchedNamespaces: [scc-probe]
     runAsUser: 1001
@@ -143,6 +147,18 @@ override that omits the name does not remove it (the override
 replaces only the user part of the list). The effective list is
 deduplicated in order — a name repeated in the override appears
 once.
+
+The `olm` layer's version override is reproducible by construction:
+the release's two manifest files (`crds.yaml`, `olm.yaml`) are applied
+with cluster-admin credentials, and GitHub release assets are mutable
+under a tag, so every fetch is verified against reviewed SHA-256
+digests before anything is decoded or applied. The default release is
+verified against the compiled, reviewed table; a non-default `version`
+must carry both `crdManifestsDigest` and `olmManifestsDigest` — bare
+64-lowercase-hex sha256 values of the two files — or the settings are
+refused with the remedy. Digest settings beside the default version
+are refused too: that release already has the compiled review, and an
+ignored setting is never the answer.
 
 The `machine-config` and `service-ca` layers' `images` maps are the
 escape hatch for consumers with restricted networks or their own
@@ -177,13 +193,27 @@ and a non-pullable override fails the rollout naming it.
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles
 that shadow neither `full` nor `minimal`, layer lists that name only
-registered layers (in every defined profile, selected or not), and
-cluster overrides that reference generated names only. Per-layer
-settings are decoded when the layer applies, so a bad layer setting
-can fail after the cluster is provisioned. `delete`, `list`, `verify`,
-and `kubeconfig` skip create's up-front validation; `verify` also
-decodes the settings of the layers it checks, so a bad layer setting
-can fail verify too.
+registered layers (in every defined profile, selected or not), `layers`
+sections that name only registered layers, and cluster overrides that
+reference generated names only. A selected layer's settings are
+decoded — strictly, with the layer's defaults pre-filled — before
+anything is provisioned, so a bad layer setting fails create with zero
+provisioner calls; unselected layers' settings are decoded when the
+layer applies, and `verify` decodes the settings of the layers it
+checks. The `olm` layer's digest rule is one such setting: a
+non-default version without both manifest digests, digest settings
+beside the default version, or a malformed digest fails create at
+plan time, before any state exists. A composition missing a
+prerequisite is refused naming the
+missing layer: `platform-objects`, `route-shim`, `service-ca`, and
+`machine-config` require `openshift-api-crds` (the real openshift/api
+CRDs), `service-ca` additionally requires `scc-admission` (its operand
+pods need the SCC UID injection at admission), `machine-config`
+additionally requires `node-labels` and `service-ca` (the master node
+label and the serving-cert secrets), and `monitoring` requires `olm`
+(it installs through OLM). kind-ocp never adds a layer the config did
+not select. `delete`, `list`, and
+`kubeconfig` skip create's up-front validation.
 
 The pinned external inputs behind these defaults, and each one's
 bump procedure, are inventoried by `make check-pins` — see
@@ -229,20 +259,30 @@ bump procedure, are inventoried by `make check-pins` — see
   MachineConfig node remediation, OpenShift routing, or integrated
   image registry. The machine-config layer deploys the real operator
   and renders real MachineConfigs, but its daemon never manages a
-  kind node — the substrate limit recorded in PLAN §15 — so no node
-  is ever remediating. The registry's operator and API are not
-  applied at all. `rhcos4-*` node scans cannot work on kind nodes.
+  kind node — the substrate limit recorded in PLAN §15 — so a
+  rendered MachineConfig is never a remediated node. The
+  `scc-admission` layer injects a UID into pod creates, which is an
+  emulation of one SCC behavior, not SCC enforcement: it never
+  evaluates an SCC and never denies a pod (see
+  [The layers](#the-layers)). The registry's operator and API are
+  not applied at all. `rhcos4-*` node scans cannot work on kind
+  nodes.
 - **Route exposure runs through route-shim, not a router.** The
   `Route` CRD is the real one, digest-verified. The shim reconciles
   Routes only in the namespaces `layers.route-shim.watchedNamespaces`
   lists — `default` alone unless overridden. There is no
   router-side TLS termination: `edge` Routes are refused, and a
   `reencrypt` Route is admitted with passthrough semantics, so the
-  client sees the backend's own certificate. The shim does not
-  configure DNS — a client reaches the Route through a node IP and
-  the NodePort of the Service it owns. The verify probe fetches from
-  a pod inside the cluster, so a passing verify does not prove that
-  path reachable from outside the cluster.
+  client sees the backend's own certificate. A Route with
+  `spec.alternateBackends` is refused too (`Admitted=False`, reason
+  `UnsupportedAlternateBackends`): splitting traffic between backends
+  by weight is router behavior a NodePort cannot provide, so the
+  Route is refused rather than admitted primary-only with the split
+  silently dropped. The shim does not configure DNS — a client reaches
+  the Route through a node IP and the NodePort of the Service it
+  owns. The verify probe fetches from a pod inside the cluster, so a
+  passing verify does not prove that path reachable from outside the
+  cluster.
 - No StackRox or Compliance Operator deployment as product
   functionality (examples and verification only).
 - verify proves the service-ca layer's initial signing path, not CA
