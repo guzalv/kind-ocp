@@ -12169,6 +12169,30 @@ CI-build images, no pull secrets, no silent substitution, no partial
 work. If the owner confirms (b) or (c), the re-pin does not run and
 the round ends after the docs record.
 
+Decision (2026-12-15, owner — branch (d), a fourth option the
+original analysis missed). Pin the OKD/SCOS stable stream:
+`updates.okd.io` stable-5.0, newest 5.0.0-okd-scos.10
+(`scos-release@sha256:5832475a…`), components anonymously pullable
+from `quay.io/okd/scos-content` (service-ca `sha256:e830d67b…`, MCO
+`sha256:8726f93d…`, kube-rbac-proxy `sha256:31494a07…`), built from
+the same source commits as the OCP 5.0.4 payload. The 12-11 ruling's
+substance holds — released stream, no CI builds, no mirroring — but
+its recorded reading widens from "OCP payload digests" to "released
+digests from a Cincinnati-served release stream". Rationale: the
+origin-CI pins in place today are ALREADY CentOS Stream 10 bytes
+(same glibc, same Go toolchain, byte-identical crypto/CA NEVRAs —
+impact study), so SCOS trades unstable CI bytes for released bytes
+of the same distro; the RHEL-bytes option was never actually in
+play. Evidence: /tmp/opencode/{stable-digest-options,
+scos-vs-rhel-impact,build-our-own-study}.md and the adversarial sol
+review /tmp/opencode/sol-okd-review.md (PROCEED, conditions: bind
+deployed digests to the verified payload, triage the govulncheck
+regressions in the exact binaries, prove the retained brancz proxy
+on a fresh anonymous cluster — all are the round's normal gates).
+Self-build stays the documented fallback: trial builds from the
+exact payload commits succeeded (two-line base substitutions,
+~70 min total).
+
 The structural correction to the original objective: its suggested
 service-ca-then-MCO order cannot gate green separately, so the re-pin
 is ONE coupled increment covering both layers — payload.Version is
