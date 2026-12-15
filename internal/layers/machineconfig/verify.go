@@ -136,8 +136,8 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Durat
 	add(checkControllerDeployment(readCtx, client, s))
 	add(checkOperandDaemonSets(readCtx, client, s.Images.KubeRbacProxy))
 	add(checkLiveSidecarImages(readCtx, client, s.Images.KubeRbacProxy))
-	add(checkManagedPool(readCtx, client, MasterPool))
-	add(checkManagedPool(readCtx, client, WorkerPool))
+	add(checkManagedPool(readCtx, client, s, MasterPool))
+	add(checkManagedPool(readCtx, client, s, WorkerPool))
 
 	// Recorded, never required: Degraded is the expected verdict on
 	// this substrate (the daemon's degradation), and the conditions
@@ -150,7 +150,7 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Durat
 
 	if len(problems) > 0 {
 		problems = append(problems, "the custom-pool lifecycle probe did not run: the read-only checks above must pass first, and a probe that passes says nothing about a setup whose health was not verified")
-	} else if err := runCustomPoolProbe(ctx, client, probeTimeout); err != nil {
+	} else if err := runCustomPoolProbe(ctx, client, s, probeTimeout); err != nil {
 		problems = append(problems, err.Error())
 	}
 	if len(problems) > 0 {
@@ -380,10 +380,11 @@ func ownedByControllerDeployment(ctx context.Context, client *kube.Client, pod *
 
 // liveSidecarProblem returns "" when one live pod proves the effective
 // sidecar running — the spec at the effective reference, the container
-// Running, and the reported image ID the effective reference — or the
-// deviation named. The spec half catches a pod that predates a repin;
-// the status half proves the bytes actually running, which the spec
-// cannot (image fields are updatable in place).
+// Running, and the reported image ID the effective reference's digest
+// (the runtime strips the tag from the image ID) — or the deviation
+// named. The spec half catches a pod that predates a repin; the status
+// half proves the bytes actually running, which the spec cannot (image
+// fields are updatable in place).
 func liveSidecarProblem(pod *corev1.Pod, workload, wantImage string) string {
 	specImage := ""
 	for i := range pod.Spec.Containers {
@@ -407,12 +408,28 @@ func liveSidecarProblem(pod *corev1.Pod, workload, wantImage string) string {
 		if cs.State.Running == nil {
 			return fmt.Sprintf("the %s pod %s's kube-rbac-proxy container is not running (%s) — the configured sidecar is not proven serving", workload, pod.Name, containerState(cs))
 		}
-		if cs.ImageID != wantImage {
-			return fmt.Sprintf("the %s pod %s's kube-rbac-proxy container runs image ID %q, want exactly %q — the running container is not the configured bytes", workload, pod.Name, cs.ImageID, wantImage)
+		wantDigest, wantOK := referenceDigest(wantImage)
+		gotDigest, gotOK := referenceDigest(cs.ImageID)
+		if !wantOK || !gotOK || gotDigest != wantDigest {
+			return fmt.Sprintf("the %s pod %s's kube-rbac-proxy container runs image ID %q, want the digest of %q — the running container is not the configured bytes", workload, pod.Name, cs.ImageID, wantImage)
 		}
 		return ""
 	}
 	return fmt.Sprintf("the %s pod %s reports no kube-rbac-proxy container status — the container has not started (the pod is mid-creation or mid-replacement), so the configured sidecar is not proven running", workload, pod.Name)
+}
+
+// referenceDigest returns ref's digest portion — "@sha256:" onwards —
+// the identity of the bytes a reference names. A container runtime
+// reports the running container's image ID with the tag stripped
+// (repo@sha256:…), so identity is the digest, never the whole string:
+// a runtime that resolved a tag-carrying reference reports the same
+// bytes it was asked for. ok is false when the value carries no
+// digest, which is not the configured bytes.
+func referenceDigest(ref string) (digest string, ok bool) {
+	if i := strings.Index(ref, "@sha256:"); i >= 0 {
+		return ref[i:], true
+	}
+	return "", false
 }
 
 // containerState names one container status's current state for a
@@ -452,7 +469,7 @@ func sidecarImageProblem(containers []corev1.Container, ref, wantImage string) s
 // status counts and conditions are the node controller's writes over
 // nodes the daemon never reports; they are recorded by Apply, never
 // required.
-func checkManagedPool(ctx context.Context, client *kube.Client, pool string) string {
+func checkManagedPool(ctx context.Context, client *kube.Client, s settings, pool string) string {
 	live, err := client.Dynamic.Resource(machineConfigPoolGVR()).Get(ctx, pool, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Sprintf("reading the MachineConfigPool %s: %v", pool, err)
@@ -465,7 +482,7 @@ func checkManagedPool(ctx context.Context, client *kube.Client, pool string) str
 	if err != nil {
 		return fmt.Sprintf("reading the rendered MachineConfig %s: %v", rendered, err)
 	}
-	if why := provenanceProblem(mc); why != "" {
+	if why := provenanceProblem(mc, s); why != "" {
 		return why
 	}
 	return ""
@@ -530,7 +547,7 @@ func validProbeToken(token string) bool {
 // targets a probe-owned role key no node carries, and a pool at zero
 // matching nodes is rendered all the same — the worker pool's shape
 // on every cluster this layer serves.
-func runCustomPoolProbe(ctx context.Context, client *kube.Client, budget time.Duration) error {
+func runCustomPoolProbe(ctx context.Context, client *kube.Client, s settings, budget time.Duration) error {
 	probeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
@@ -555,7 +572,7 @@ func runCustomPoolProbe(ctx context.Context, client *kube.Client, budget time.Du
 		return deletePoolAndWait(ctx, client, pool, created.GetUID())
 	}
 
-	if err := provePoolLifecycleIn(probeCtx, client, pool, created.GetUID()); err != nil {
+	if err := provePoolLifecycleIn(probeCtx, client, s, pool, created.GetUID()); err != nil {
 		if cleanupErr := cleanup(); cleanupErr != nil {
 			return fmt.Errorf("the custom-pool lifecycle probe: %v; the %s pool also failed to clean up: %v", err, pool, cleanupErr)
 		}
@@ -570,8 +587,8 @@ func runCustomPoolProbe(ctx context.Context, client *kube.Client, budget time.Du
 // provePoolLifecycleIn drives one probe pool through its lifecycle:
 // wait for the render controller to manage it, delete it, and wait
 // for both the pool and its rendered MachineConfig to be gone.
-func provePoolLifecycleIn(ctx context.Context, client *kube.Client, pool string, uid types.UID) error {
-	rendered, err := waitManagedPoolConfig(ctx, client, pool, probeTimeout)
+func provePoolLifecycleIn(ctx context.Context, client *kube.Client, s settings, pool string, uid types.UID) error {
+	rendered, err := waitManagedPoolConfig(ctx, client, s, pool, probeTimeout)
 	if err != nil {
 		return err
 	}

@@ -148,6 +148,17 @@ func decodeSettings(env layers.Env) (settings, error) {
 	return s, nil
 }
 
+// operatorOverrideNote names the configured operator override for a
+// failed wait's error: a wait that fails under an override must say
+// so, or the failure reads as the pinned build's or the substrate's
+// fault. Empty when the configuration keeps the pin.
+func (s settings) operatorOverrideNote() string {
+	if s.Images.Operator == OperatorImage {
+		return ""
+	}
+	return fmt.Sprintf(" — under the configured images.operator override %q", s.Images.Operator)
+}
+
 // The names of everything the layer installs, applies, or reads.
 // Fixed, not options: they are the operator's own names for its
 // objects.
@@ -440,17 +451,17 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	// its ten-minute poll — so these waits carry headroom for the
 	// operator's own blocking, not just the rollout.
 	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, OperatorDeployment, operatorRolloutTimeout); err != nil {
-		return fmt.Errorf("the machine-config-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w", err)
+		return fmt.Errorf("the machine-config-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w%s", err, s.operatorOverrideNote())
 	}
 	env.Log.Info("the machine-config-operator is running", "namespace", OperatorNamespace)
 
 	if err := waitForControllerConfig(ctx, client, env.Log, workers > 0, nodeNames); err != nil {
-		return err
+		return fmt.Errorf("%w%s", err, s.operatorOverrideNote())
 	}
 	env.Log.Info("the operator rendered its ControllerConfig", "name", ControllerConfigName)
 
 	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, ControllerDeployment, controllerRolloutTimeout); err != nil {
-		return fmt.Errorf("the machine-config-controller Deployment did not roll out (the operator applies it on its second sync, after the daemon rollout wait — read the operator pod's log for the apply error): %w", err)
+		return fmt.Errorf("the machine-config-controller Deployment did not roll out (the operator applies it on its second sync, after the daemon rollout wait — read the operator pod's log for the apply error): %w%s", err, s.operatorOverrideNote())
 	}
 	env.Log.Info("the machine-config-controller is running", "namespace", OperatorNamespace)
 
@@ -463,11 +474,11 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	}
 
 	// The pools: the layer's own bar.
-	if err := waitForManagedPool(ctx, client, env.Log, MasterPool); err != nil {
-		return err
+	if err := waitForManagedPool(ctx, client, env.Log, s, MasterPool); err != nil {
+		return fmt.Errorf("%w%s", err, s.operatorOverrideNote())
 	}
-	if err := waitForManagedPool(ctx, client, env.Log, WorkerPool); err != nil {
-		return err
+	if err := waitForManagedPool(ctx, client, env.Log, s, WorkerPool); err != nil {
+		return fmt.Errorf("%w%s", err, s.operatorOverrideNote())
 	}
 
 	// The operator's own verdict on the run, recorded: Degraded is
@@ -1175,8 +1186,8 @@ func machineConfigGVR() schema.GroupVersionResource {
 // status counts and conditions are the node controller's writes over
 // nodes the daemon never reports, recorded for the record, not
 // required here.
-func waitForManagedPool(ctx context.Context, client *kube.Client, log *slog.Logger, pool string) error {
-	rendered, err := waitManagedPoolConfig(ctx, client, pool, poolManagedTimeout)
+func waitForManagedPool(ctx context.Context, client *kube.Client, log *slog.Logger, s settings, pool string) error {
+	rendered, err := waitManagedPoolConfig(ctx, client, s, pool, poolManagedTimeout)
 	if err != nil {
 		return err
 	}
@@ -1191,7 +1202,7 @@ func waitForManagedPool(ctx context.Context, client *kube.Client, log *slog.Logg
 // exactly the pinned controller commit — the layer claims
 // pinned-controller provenance, so a config rendered by any other
 // controller is drift, not evidence.
-func waitManagedPoolConfig(ctx context.Context, client *kube.Client, pool string, budget time.Duration) (string, error) {
+func waitManagedPoolConfig(ctx context.Context, client *kube.Client, s settings, pool string, budget time.Duration) (string, error) {
 	var rendered string
 	err := kube.WaitForCondition(ctx, budget,
 		fmt.Sprintf("the MachineConfigPool %s to be managed", pool),
@@ -1209,7 +1220,7 @@ func waitManagedPoolConfig(ctx context.Context, client *kube.Client, pool string
 			if err != nil {
 				return false, err.Error()
 			}
-			if why := provenanceProblem(mc); why != "" {
+			if why := provenanceProblem(mc, s); why != "" {
 				return false, why
 			}
 			rendered = name
@@ -1520,11 +1531,20 @@ func ReadPoolProvenance(ctx context.Context, kubeconfigPath, pool string) (PoolP
 // MachineConfig wherever it reads one: the controller-version
 // annotation must name exactly the pinned operator commit — the
 // layer claims pinned-controller provenance, so a rendered config
-// generated by any other controller is drift, not evidence.
-func provenanceProblem(mc *unstructured.Unstructured) string {
+// generated by any other controller is drift, not evidence. Under an
+// images.operator override the refusal also names the override and
+// the same-build requirement: the check passes only for a build of
+// the pinned commit (a mirror of the pinned image satisfies it), so
+// a build of any other commit renders a valid pool and is refused
+// forever, by design.
+func provenanceProblem(mc *unstructured.Unstructured, s settings) string {
 	version := mc.GetAnnotations()[controllerVersionAnnotation]
 	if version != OperatorCommit {
-		return fmt.Sprintf("the rendered MachineConfig %s carries generated-by-controller-version %q, want exactly the pinned %q — a controller other than the pin rendered it", mc.GetName(), version, OperatorCommit)
+		problem := fmt.Sprintf("the rendered MachineConfig %s carries generated-by-controller-version %q, want exactly the pinned %q — a controller other than the pin rendered it", mc.GetName(), version, OperatorCommit)
+		if s.Images.Operator != OperatorImage {
+			problem += fmt.Sprintf("; this configuration overrides images.operator with %q: the provenance check passes only for a build of the pinned commit %s (a mirror of the pinned image satisfies it), and a build of any other commit renders a valid pool that is refused forever, by design", s.Images.Operator, OperatorCommit)
+		}
+		return problem
 	}
 	return ""
 }

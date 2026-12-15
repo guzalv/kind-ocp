@@ -99,3 +99,21 @@ func TestClusterVersionStatusPairsTheVersionWithTheImage(t *testing.T) {
 		t.Errorf("the versionHash = %q, want the override %q", hash, override)
 	}
 }
+
+// TestOperatorOverrideNote pins the note the failed waits carry under
+// an operator override: it names the key and the override reference,
+// and stays empty under default settings so the default path's errors
+// are byte-identical.
+func TestOperatorOverrideNote(t *testing.T) {
+	if note := defaultSettings().operatorOverrideNote(); note != "" {
+		t.Errorf("default settings note = %q, want empty", note)
+	}
+	s := defaultSettings()
+	s.Images.Operator = "quay.io/example/sco@sha256:" + strings.Repeat("ab", 32)
+	note := s.operatorOverrideNote()
+	for _, want := range []string{"images.operator", s.Images.Operator} {
+		if !strings.Contains(note, want) {
+			t.Errorf("override note = %q, want it to name %q", note, want)
+		}
+	}
+}

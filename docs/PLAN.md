@@ -780,7 +780,7 @@ existing references resolve).
 Design record moved to docs/design/pins-staleness-job.md (2026-12-15 split; content unchanged — the §9 number is kept so
 existing references resolve).
 
-- [ ] **Per-layer image overrides through layer settings (review
+- [x] **Per-layer image overrides through layer settings (review
   P0-2's escape hatch).** Consumers with restricted networks or their
   own registries cannot redirect the images the machine-config and
   service-ca layers run: until this item both layers took no settings
@@ -834,17 +834,32 @@ existing references resolve).
     the consumer-trust note), the layer notes gain the sidecar
     override consequence, and §6's "overridable by config" claim
     becomes true.
-  - [ ] 2. **Integration proof of a real override.** One cluster
-    created and verified with a config carrying real overrides for
-    both layers — layer settings are global to a create run
-    (ClusterOverride carries only `profile` and `workers`), so the
-    proof is its own create with its own config file, not a
-    per-cluster override: the
-    workloads run the override digests, both layers' Verify passes
-    against them, the fixture digest is anonymously pullable,
-    functionally the same component (a green rollout), and its
-    lifetime documented in the test. The default-path integration
-    suite stays green and `make check-pins` stays untouched.
+  - [x] 2. **Integration proof of a real override.** Layer settings
+    are global to a create run (ClusterOverride carries only `profile`
+    and `workers`), so each proof is its own create with its own
+    config, not a per-cluster override. Green path: a full-profile
+    create under a `kubeRbacProxy` override (a functionally identical
+    sidecar build, digest-pinned, anonymously pullable) rolls out
+    green, both layers' Verify passes against the override
+    configuration, and Verify under the default config fails naming
+    the drift — the same-configuration consequence, live.
+    Machine-config's `operator` key has no green fixture by
+    construction: the layer's pinned-provenance bar refuses every
+    other commit's rendered pool forever, so a 5.2-stream operator
+    digest red-rollouts its own create — that red rollout IS the
+    failure-path wiring proof: the override reaches the live
+    Deployment, the failing error names it, and the test records the
+    observed failure mode and the fixture's lifetime. Service-ca's
+    `operator` key: the tried 5.2-stream digest rolled out green
+    (observed live, 2026-12-15 — version coherence does not bind it
+    on this substrate), so its proof is the green path's shape — the
+    override drives a full create, the operator and operand
+    Deployments carry it, and default-config Verify fails the drift
+    alone naming both images; its failure-path error naming stays
+    hermetic (the override note rides every Apply wait, unit-tested —
+    the machine-config red proves the note mechanism live). The
+    default-path integration suite stays green and `make check-pins`
+    stays untouched.
 
 ## 10. Strimzi operator starter — design record
 

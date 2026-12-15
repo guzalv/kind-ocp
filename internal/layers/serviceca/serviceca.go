@@ -116,6 +116,17 @@ func decodeSettings(env layers.Env) (settings, error) {
 	return s, nil
 }
 
+// operatorOverrideNote names the configured operator override for a
+// failed wait's error: a wait that fails under an override must say
+// so, or the failure reads as the pinned build's or the substrate's
+// fault. Empty when the configuration keeps the pin.
+func (s settings) operatorOverrideNote() string {
+	if s.Images.Operator == OperatorImage {
+		return ""
+	}
+	return fmt.Sprintf(" — under the configured images.operator override %q", s.Images.Operator)
+}
+
 // The names of everything the layer installs or reads. Fixed, not
 // options: they are the operator's own names for its objects.
 const (
@@ -238,12 +249,12 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	}
 
 	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, OperatorDeployment, operatorRolloutTimeout); err != nil {
-		return fmt.Errorf("the service-ca-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w", err)
+		return fmt.Errorf("the service-ca-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w%s", err, s.operatorOverrideNote())
 	}
 	env.Log.Info("the service-ca-operator is running", "namespace", OperatorNamespace)
 
 	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperandNamespace, OperandDeployment, operandRolloutTimeout); err != nil {
-		return fmt.Errorf("the service-ca operand Deployment did not roll out: %w — the operand sets runAsNonRoot without a UID and the image runs as root, so its pod needs a UID injected at admission (the platform's SCC behavior): the scc-admission layer adds %s to its watched namespaces automatically wherever this layer is applied, so a rollout failure here means the scc-admission layer itself is missing or broken (was it in the profile? is its webhook Deployment Available?) — and read the operator pod's log if the webhook does cover the namespace", err, OperandNamespace)
+		return fmt.Errorf("the service-ca operand Deployment did not roll out: %w — the operand sets runAsNonRoot without a UID and the image runs as root, so its pod needs a UID injected at admission (the platform's SCC behavior): the scc-admission layer adds %s to its watched namespaces automatically wherever this layer is applied, so a rollout failure here means the scc-admission layer itself is missing or broken (was it in the profile? is its webhook Deployment Available?) — and read the operator pod's log if the webhook does cover the namespace%s", err, OperandNamespace, s.operatorOverrideNote())
 	}
 	env.Log.Info("the service-ca operand is running", "namespace", OperandNamespace)
 
@@ -252,7 +263,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	// not set.
 	conditions, err := waitForClusterOperator(ctx, client)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w%s", err, s.operatorOverrideNote())
 	}
 	env.Log.Info("the ClusterOperator reports", "name", ClusterOperatorName, "conditions", conditions)
 	return nil
