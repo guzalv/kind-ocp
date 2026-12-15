@@ -80,6 +80,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/kube"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/catalog"
 	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/layers"
 )
 
@@ -138,6 +139,19 @@ func (Layer) Name() string { return Name }
 // BuildsImages marks the layer as image-building: create probes the
 // buildx plugin only for layers that build.
 func (Layer) BuildsImages() {}
+
+// ValidateSettings checks the layer's section at plan time through the
+// same decode Apply runs. The layer has no settings: any key under
+// layers.monitoring is a validation error.
+func (Layer) ValidateSettings(env layers.Env) error {
+	return decodeSettings(env)
+}
+
+// Prerequisites names the layers Apply assumes: the operator installs
+// through OLM (CatalogSource, OperatorGroup, Subscription).
+func (Layer) Prerequisites() []string {
+	return []string{olm.Name}
+}
 
 // Apply assembles the committed catalog, builds and loads the proof
 // exporter image (digest-pinned builder, content-hashed tag), then

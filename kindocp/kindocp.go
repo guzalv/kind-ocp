@@ -296,6 +296,20 @@ func (c *Client) planClusters() ([]clusterPlan, error) {
 	if err := c.cfg.ValidateCreate(); err != nil {
 		return nil, err
 	}
+	// Every layers section must name a registered layer: a typo'd or
+	// stale section name would otherwise be a silently ignored key.
+	// Sorted for a deterministic error when several sections are unknown.
+	sections := make([]string, 0, len(c.cfg.Layers))
+	for name := range c.cfg.Layers {
+		sections = append(sections, name)
+	}
+	sort.Strings(sections)
+	for _, name := range sections {
+		if _, ok := c.reg.Get(name); !ok {
+			return nil, fmt.Errorf("layers section %q matches no registered layer (registered: %s)",
+				name, strings.Join(c.reg.Names(), ", "))
+		}
+	}
 	// Every profile the config defines must resolve, selected or not: a
 	// typo in an unselected profile's layer list would otherwise surface
 	// only on the run that selects it — or never. Sorted for a
@@ -318,9 +332,52 @@ func (c *Client) planClusters() ([]clusterPlan, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cluster %s: resolving profile %q: %w", name, profile, err)
 		}
+		if err := c.validatePlanLayers(clusterPlan{name: name, profile: profile, layerNames: layerNames}); err != nil {
+			return nil, err
+		}
 		plans = append(plans, clusterPlan{name: name, profile: profile, layerNames: layerNames})
 	}
 	return plans, nil
+}
+
+// validatePlanLayers refuses a composition create cannot apply, before
+// anything is provisioned: a selected layer missing a prerequisite,
+// and an invalid or unknown setting of a selected layer. Unselected
+// layers' settings stay apply-time concerns (the round's non-goal).
+func (c *Client) validatePlanLayers(plan clusterPlan) error {
+	selected := make(map[string]bool, len(plan.layerNames))
+	for _, name := range plan.layerNames {
+		selected[name] = true
+	}
+	// The same inputs Apply decodes from: the raw sections and the
+	// resolved composition (scc-admission's decode reads LayerNames).
+	env := layers.Env{Settings: c.cfg.Layers, LayerNames: plan.layerNames}
+	for _, name := range plan.layerNames {
+		l, ok := c.reg.Get(name)
+		if !ok {
+			// LayerNamesForProfile already validated this; guard anyway.
+			return fmt.Errorf("layer %s is not registered", name)
+		}
+		if req, ok := l.(layers.PrerequisiteLayer); ok {
+			for _, pre := range req.Prerequisites() {
+				if !selected[pre] {
+					return fmt.Errorf("cluster %s: profile %q selects layer %q, which requires layer %q — add %q to the profile; kind-ocp never adds a layer you did not select",
+						plan.name, plan.profile, name, pre, pre)
+				}
+			}
+		}
+		if v, ok := l.(layers.SettingsValidatingLayer); ok {
+			if err := v.ValidateSettings(env); err != nil {
+				return fmt.Errorf("cluster %s: %w", plan.name, err)
+			}
+		}
+		// A layer without the capability keeps its section apply-time:
+		// the embedding API's contract is that a layer consumes its
+		// own section through Env.DecodeSettings. Every in-tree
+		// settings-less layer implements the capability to refuse any
+		// section, so only out-of-tree layers stay apply-time.
+	}
+	return nil
 }
 
 func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Record, error) {

@@ -149,6 +149,13 @@ type Layer struct{}
 // Name returns "olm".
 func (Layer) Name() string { return Name }
 
+// ValidateSettings checks the layer's section at plan time through the
+// same decode Apply runs.
+func (Layer) ValidateSettings(env layers.Env) error {
+	_, err := decodeSettings(env)
+	return err
+}
+
 // Apply converges the cluster to the pinned OLM release: fetch both
 // release manifests, close the release's floating image references,
 // server-side apply the CRDs, wait for them to be Established, apply

@@ -177,6 +177,14 @@ type Layer struct{}
 // Name returns "openshift-api-crds".
 func (Layer) Name() string { return Name }
 
+// ValidateSettings refuses any section: the layer has no settings, so
+// any key under layers.openshift-api-crds is a typo or a stale knob,
+// not a silently ignored one.
+func (Layer) ValidateSettings(env layers.Env) error {
+	var s struct{}
+	return env.DecodeSettings(Name, &s)
+}
+
 // Apply converges the cluster to the pinned openshift/api CRDs: load
 // the 33 manifests from the layer's content cache — fetching the
 // missing or corrupt entries from the pinned commit — server-side

@@ -5,6 +5,108 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-15 — validate the requested feature set before provisioning (must-3)
+
+**Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)
+
+### What
+- `planClusters` rejects, before any provisioner call and before any
+  state exists: (1) `layers:` sections naming no registered layer —
+  the error lists every registered layer, so `layers.scc-admisson` is
+  a fixable typo, not a silently ignored key; (2) invalid or unknown
+  settings of *selected* layers, decoded strictly with the layer's
+  defaults pre-filled; (3) compositions missing a prerequisite — the
+  error names the cluster, the profile, the layer, and the missing
+  layer, and states that kind-ocp never adds it.
+- Two optional Layer capabilities in the layers package, mirroring
+  `ImageBuildingLayer`: `SettingsValidatingLayer` (plan-time section
+  validation through each layer's own Apply-time decode — one decode
+  path, no duplication) and `PrerequisiteLayer` (the layers Apply
+  assumes).
+- The four in-tree settings-less layers (config-openshift,
+  node-labels, openshift-api-crds, platform-objects) implement a
+  rejecting `ValidateSettings` — any key under their section is an
+  error, the monitoring precedent generalized.
+- Prerequisites declared, each edge traced to builtin.go's documented
+  rationale: platform-objects, route-shim, service-ca, machine-config
+  → openshift-api-crds; service-ca → scc-admission; machine-config →
+  node-labels and service-ca; monitoring → olm.
+- docs/reference.md's create-validation paragraph updated (plan-time
+  decode, the prerequisite list).
+- PLAN §7 reordered to the resume order (should-7, should-8,
+  should-10, should-6 after this item).
+
+### Why
+Review must-3: unknown sections and invalid settings were silently
+ignored or failed only after the cluster existed; a composition
+missing a prerequisite failed mid-apply with a half-built cluster.
+
+### How
+- `validatePlanLayers` builds the Env Apply decodes from (Settings +
+  LayerNames — scc-admission's decode is composition-dependent) and
+  runs each selected layer's `ValidateSettings`; unselected layers'
+  settings stay apply-time, per the round's non-goal.
+- Each settings-bearing layer's `ValidateSettings` is its existing
+  `decodeSettings` verbatim.
+
+### Decisions & trade-offs
+- **olm→node-labels is NOT a prerequisite** — the review asked to
+  verify it, and the repo refutes it: the olm-only and OLM+monitoring
+  integration profiles prove live that OLM schedules without the
+  master label, and monitoring's proof instance pins kind's own
+  control-plane label. Declaring it would have broken two passing
+  integration tests. builtin.go's ordering note corrected; a unit
+  subtest pins `[olm]` as a valid composition.
+- machine-config's three edges kept: machineconfig_test.go states
+  them as the reason full converges ("the CRD prerequisites ride the
+  openshift-api-crds layer's table, the master label rides
+  node-labels, and the operand pods' serving-cert secrets ride the
+  service-ca layer's signer").
+- "scc-admission" spelled literally in serviceca's Prerequisites
+  (import cycle: scc-admission imports service-ca for its operand
+  namespace).
+- Layers without `SettingsValidatingLayer` keep their sections
+  apply-time — the public embedding API's contract (an out-of-tree
+  layer self-serves through `Env.DecodeSettings`,
+  TestPublicAPILayerSettings). A first cut fail-closed on any
+  settings-less layer's section and broke that contract; replaced
+  with explicit rejecting validators on the four in-tree layers.
+
+### Testing / verification
+- `TestCreateEagerValidation` gains: unknown layers section (names
+  the section and the registered layers); unknown setting key of a
+  selected layer; invalid setting value (machine-config floating
+  tag); settings-less layer with a section; null section of a
+  settings-less layer accepted; missing prerequisite (monitoring
+  without olm); olm plans without node-labels. Every failing subtest
+  asserts zero provisioner calls and no state tree.
+- `TestPlanFullProfileValidates`: the full profile — every builtin
+  layer with prerequisites present — plans with realistic route-shim
+  and scc-admission sections; guards the declared edges against
+  typo'd names and false rejections.
+- Gates (observed, umask 022): `go build ./...` clean; `go test
+  -count=1 ./...` green including test/publicapi; `make lint`
+  0 issues.
+- CLI proof (real binary, umask 022, no Docker — plan refusals
+  precede all daemon work; the parallel round's cluster untouched):
+  bad-section → `layers section "scc-admisson" matches no registered
+  layer (registered: …)`; bad-prereq → `profile "mo" selects layer
+  "monitoring", which requires layer "olm" — add "olm" to the
+  profile; kind-ocp never adds a layer you did not select`;
+  bad-key → `field channel not found in type olm.settings`. No state
+  directory created in any case.
+
+### Follow-ups
+- Remaining unchecked in PLAN §7, in resume order: should-7,
+  should-8, should-10, should-6.
+- Carried over, unchanged: the 0640-seeded "group-writable kubeconfig"
+  subtest name; weight-0 primary reporting before the alternates
+  error; the integration cleanup swallow
+  (test/integration/route_shim_test.go:125,705); security's
+  future-refusal candidates (spec.httpHeaders.actions, spec.path).
+- Integration profiles were hand-audited against the declared edges
+  (all pass plan-time); the tester's live gate exercises provisioning.
+
 ## 2026-12-15 — refuse what the shim cannot provide (must-2)
 
 **Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)

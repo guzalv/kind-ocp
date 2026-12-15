@@ -50,6 +50,34 @@ type ImageBuildingLayer interface {
 	BuildsImages()
 }
 
+// SettingsValidatingLayer is an optional capability of Layer: the
+// layer's config-file section, validated before anything is
+// provisioned. create calls ValidateSettings for every selected layer
+// with an Env carrying the raw sections (Settings) and the resolved
+// composition (LayerNames) — the inputs Apply decodes from — so an
+// unknown key or an invalid value fails create with zero provisioner
+// calls. Implementations reuse their Apply-time decode; they must not
+// touch a cluster, and the Env's cluster fields are unset. A layer
+// that does not implement this capability keeps its section
+// apply-time (an out-of-tree layer may consume one through
+// Env.DecodeSettings); every in-tree settings-less layer implements
+// it to refuse any section, so a typo'd key is an error, never a
+// silently ignored knob.
+type SettingsValidatingLayer interface {
+	// ValidateSettings checks the layer's section from env.Settings.
+	ValidateSettings(env Env) error
+}
+
+// PrerequisiteLayer is an optional capability of Layer: the layers
+// whose presence in the composition this layer's Apply assumes.
+// create refuses a composition that selects the layer without a
+// prerequisite, naming the missing layer — kind-ocp never adds a
+// layer the config did not select.
+type PrerequisiteLayer interface {
+	// Prerequisites lists layer names the composition must also select.
+	Prerequisites() []string
+}
+
 // CacheDirFunc returns the walk-verified directory the layer may cache
 // fetched content in, creating it when absent. The pin ("" when the
 // layer pins otherwise) must be a safe state-tree name

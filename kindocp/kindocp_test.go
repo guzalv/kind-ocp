@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/builtin"
 	"github.com/guzalv/kind-ocp/internal/state"
 	"github.com/guzalv/kind-ocp/layers"
 	"github.com/guzalv/kind-ocp/provider"
@@ -905,6 +907,178 @@ func TestCreateEagerValidation(t *testing.T) {
 			t.Errorf("provisioned = %v, want nothing (validation precedes provisioning)", prov.created)
 		}
 	})
+
+	// A layers section naming no registered layer is a typo or stale
+	// key, never a silently ignored one.
+	t.Run("unknown layers section", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		cfg.Layers["scc-admisson"] = layerSection(t, "watchedNamespaces: [scc-probe]")
+		prov := newFakeProvisioner()
+		reg := layers.NewRegistry()
+		if err := reg.Register(&recordingLayer{name: "one"}); err != nil {
+			t.Fatal(err)
+		}
+		client := newTestClient(t, cfg, reg, prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the unknown section to fail create")
+		}
+		if !strings.Contains(err.Error(), "scc-admisson") || !strings.Contains(err.Error(), "one") {
+			t.Errorf("error %q must name the unknown section and the registered layers", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	// A selected layer's settings are decoded strictly, with defaults
+	// pre-filled, before anything is provisioned — the same decode
+	// Apply runs, so a typo'd key no longer fails after the cluster
+	// exists.
+	t.Run("unknown setting key of a selected layer", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["olm"] = layerSection(t, "channel: stable")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the unknown key to fail create")
+		}
+		if !strings.Contains(err.Error(), "olm") || !strings.Contains(err.Error(), "channel") {
+			t.Errorf("error %q must name the layer and the unknown key", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	t.Run("invalid setting value of a selected layer", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["machine-config"] = layerSection(t, "images:\n  operator: quay.io/repo:v1")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the floating tag to fail create")
+		}
+		if !strings.Contains(err.Error(), "machine-config") || !strings.Contains(err.Error(), "digest") {
+			t.Errorf("error %q must name the layer and the digest rule", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	// A layer that takes no settings refuses any section key at plan
+	// time — a typo'd or stale knob is an error, never silently
+	// ignored; a null section stays the accepted no-op shape.
+	t.Run("settings-less layer with a section", func(t *testing.T) {
+		cfg := testConfig(t, 1, "nl")
+		cfg.Profiles["nl"] = config.Profile{Layers: []string{"node-labels"}}
+		cfg.Layers["node-labels"] = layerSection(t, "anything: 1")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the section to fail create")
+		}
+		if !strings.Contains(err.Error(), "node-labels") || !strings.Contains(err.Error(), "anything") {
+			t.Errorf("error %q must name the layer and the unknown key", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	t.Run("null section of a settings-less layer is accepted", func(t *testing.T) {
+		cfg := testConfig(t, 1, "nl")
+		cfg.Profiles["nl"] = config.Profile{Layers: []string{"node-labels"}}
+		cfg.Layers["node-labels"] = layerSection(t, "null")
+		client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+
+		if _, err := client.planClusters(); err != nil {
+			t.Fatalf("expected the null section to plan fine: %v", err)
+		}
+	})
+
+	// A composition missing a prerequisite is refused naming the
+	// missing layer; kind-ocp never adds it silently.
+	t.Run("missing prerequisite names the missing layer", func(t *testing.T) {
+		cfg := testConfig(t, 1, "mo")
+		cfg.Profiles["mo"] = config.Profile{Layers: []string{"monitoring"}}
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the composition to fail create")
+		}
+		if !strings.Contains(err.Error(), "monitoring") || !strings.Contains(err.Error(), "olm") {
+			t.Errorf("error %q must name the layer and the missing prerequisite", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	// The review asked to verify olm→node-labels: OLM schedules
+	// without the master label (the olm-only integration profile
+	// proves it live), so the composition stays valid and the
+	// dependency is builtin.go's ordering note only.
+	t.Run("olm plans without node-labels", func(t *testing.T) {
+		cfg := testConfig(t, 1, "olmonly")
+		cfg.Profiles["olmonly"] = config.Profile{Layers: []string{"olm"}}
+		client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+
+		if _, err := client.planClusters(); err != nil {
+			t.Fatalf("expected [olm] to plan: %v", err)
+		}
+	})
+}
+
+// TestPlanFullProfileValidates guards the plan-time validation against
+// false rejections: the full profile — every builtin layer with its
+// prerequisites present — plans with realistic settings sections. A
+// typo'd prerequisite name would fail here.
+func TestPlanFullProfileValidates(t *testing.T) {
+	cfg := testConfig(t, 2, "full")
+	cfg.Layers["route-shim"] = layerSection(t, "watchedNamespaces: [stackrox]")
+	cfg.Layers["scc-admission"] = layerSection(t, "watchedNamespaces: [scc-probe, openshift-service-ca]\nrunAsUser: 1001")
+	client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+
+	plans, err := client.planClusters()
+	if err != nil {
+		t.Fatalf("full profile must plan: %v", err)
+	}
+	registered := builtin.NewRegistry().Names()
+	if len(plans) != 2 {
+		t.Fatalf("planned %d clusters, want 2", len(plans))
+	}
+	for _, plan := range plans {
+		if !slices.Equal(plan.layerNames, registered) {
+			t.Errorf("cluster %s planned layers %v, want %v", plan.name, plan.layerNames, registered)
+		}
+	}
+}
+
+// layerSection decodes one YAML section body into the node shape the
+// config file's decoder stores under Config.Layers.
+func layerSection(t *testing.T, body string) yaml.Node {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("decoding layer section %q: %v", body, err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		t.Fatalf("layer section %q must decode to one document", body)
+	}
+	return *doc.Content[0]
+}
+
+// assertNothingStarted asserts create refused before anything ran: no
+// provisioner call, no state tree.
+func assertNothingStarted(t *testing.T, prov *fakeProvisioner, cfg *config.Config) {
+	t.Helper()
+	if len(prov.created) != 0 {
+		t.Errorf("provisioned = %v, want nothing (validation precedes provisioning)", prov.created)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.StateRoot, cfg.Prefix)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("state tree created or unreadable: %v", err)
+	}
 }
 
 func TestCreateReusesMatchingRecord(t *testing.T) {

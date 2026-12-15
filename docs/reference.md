@@ -177,13 +177,23 @@ and a non-pullable override fails the rollout naming it.
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles
 that shadow neither `full` nor `minimal`, layer lists that name only
-registered layers (in every defined profile, selected or not), and
-cluster overrides that reference generated names only. Per-layer
-settings are decoded when the layer applies, so a bad layer setting
-can fail after the cluster is provisioned. `delete`, `list`, `verify`,
-and `kubeconfig` skip create's up-front validation; `verify` also
-decodes the settings of the layers it checks, so a bad layer setting
-can fail verify too.
+registered layers (in every defined profile, selected or not), `layers`
+sections that name only registered layers, and cluster overrides that
+reference generated names only. A selected layer's settings are
+decoded — strictly, with the layer's defaults pre-filled — before
+anything is provisioned, so a bad layer setting fails create with zero
+provisioner calls; unselected layers' settings are decoded when the
+layer applies, and `verify` decodes the settings of the layers it
+checks. A composition missing a prerequisite is refused naming the
+missing layer: `platform-objects`, `route-shim`, `service-ca`, and
+`machine-config` require `openshift-api-crds` (the real openshift/api
+CRDs), `service-ca` additionally requires `scc-admission` (its operand
+pods need the SCC UID injection at admission), `machine-config`
+additionally requires `node-labels` and `service-ca` (the master node
+label and the serving-cert secrets), and `monitoring` requires `olm`
+(it installs through OLM). kind-ocp never adds a layer the config did
+not select. `delete`, `list`, and
+`kubeconfig` skip create's up-front validation.
 
 The pinned external inputs behind these defaults, and each one's
 bump procedure, are inventoried by `make check-pins` — see
