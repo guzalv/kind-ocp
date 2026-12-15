@@ -528,5 +528,3 @@ which this round finished and pinned:
 Suite at the fix: `go vet` clean, `go test -count=1 ./...` all 33
 packages ok, `go test -race -count=1 ./tools/release` ok,
 golangci-lint 0 issues. Residuals unchanged from the security round.
-
-||||||| 2b8b4d1
