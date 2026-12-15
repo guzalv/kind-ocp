@@ -267,6 +267,36 @@ bump procedure, are inventoried by `make check-pins` — see
   [The layers](#the-layers)). The registry's operator and API are
   not applied at all. `rhcos4-*` node scans cannot work on kind
   nodes.
+- **arm64 hosts run the `service-ca` and `machine-config` layers under
+  emulation.** The release ships four binaries: linux and darwin, amd64
+  and arm64. Every image the layers apply is multi-arch except those
+  two layers' defaults. Multi-arch at the pinned digests: the kind
+  node image (`kindest/node@sha256:099e0493…` lists linux/amd64 and
+  linux/arm64), OLM's operators
+  (`quay.io/operator-framework/olm@sha256:4404…`), the monitoring
+  layer's images (the regeneration tool refuses one without both
+  architectures), and the golang builder the locally built images
+  (`scc-admission`, `route-shim`, monitoring's exporter and catalog
+  server) compile through. Single-arch linux/amd64: the OKD payload's
+  service-ca operator (`quay.io/okd/scos-content@sha256:e830d67b…`),
+  its machine-config operator (`sha256:8726f93d…`), and that layer's
+  kube-rbac-proxy sidecar
+  (`quay.io/brancz/kube-rbac-proxy@sha256:bb7c6fbf…`). No arm64 payload
+  of the OKD components exists to pin
+  ([design](design/released-payload-pins.md)). The sidecar's tag
+  carries an arm64 manifest the pin deliberately does not select, so
+  the executed binary stays identical across hosts (PLAN §17). OLM's
+  configmap-registry pin (`sha256:c59709ea…`) is amd64-only too, but
+  it never runs: nothing kind-ocp ships uses ConfigMap-based
+  CatalogSources. On an arm64 host the three single-arch images run
+  under binfmt emulation. Profile `full` — and any custom profile
+  selecting either layer — rolls those layers out slower. The rollout
+  waits are unchanged: a workload reports Ready or the wait fails
+  naming it. Profile `minimal` and every custom profile without those
+  two layers run natively on arm64. The layers' digest-only image
+  overrides ([Configuration](#configuration)) can replace the amd64
+  defaults, but no arm64 build of the OKD operators exists upstream to
+  point them at.
 - **Route exposure runs through route-shim, not a router.** The
   `Route` CRD is the real one, digest-verified. The shim reconciles
   Routes only in the namespaces `layers.route-shim.watchedNamespaces`
