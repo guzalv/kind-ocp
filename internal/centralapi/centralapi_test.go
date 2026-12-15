@@ -99,6 +99,68 @@ func TestDoSurfacesNonOKAnswers(t *testing.T) {
 	}
 }
 
+// Central's compliance profile list measures ~1.5 MiB — the old
+// 1 MiB read cap cut it mid-JSON, so the proof's ten-minute profiles
+// wait died on the misleading "unexpected end of JSON input" while
+// Central was answering, complete, every second. The cap now covers
+// the answer, and a body past it fails as a size error instead of a
+// parse error.
+func TestDoCoversCentralSizedAnswers(t *testing.T) {
+	// profileSetAnswer builds a valid profiles answer of at least
+	// size bytes.
+	profileSetAnswer := func(size int) []byte {
+		var b strings.Builder
+		b.WriteString(`{"profiles":[`)
+		for i := 0; ; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"name":"ocp4-cis-%d","description":%q}`, i, strings.Repeat("control ", 200))
+			if b.Len() >= size {
+				break
+			}
+		}
+		b.WriteString(`],"totalCount":1}`)
+		return []byte(b.String())
+	}
+	serve := func(t *testing.T, body []byte) *API {
+		t.Helper()
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(body)
+		}))
+		t.Cleanup(server.Close)
+		return &API{base: server.URL, password: "pw", client: server.Client()}
+	}
+
+	t.Run("a profile-set-sized answer parses", func(t *testing.T) {
+		api := serve(t, profileSetAnswer(1400<<10))
+		var out struct {
+			Profiles []struct {
+				Name string `json:"name"`
+			} `json:"profiles"`
+		}
+		if err := api.Do(context.Background(), http.MethodGet, "/v2/compliance/profiles/cluster", nil, &out); err != nil {
+			t.Fatalf("Do on the %d-byte answer = %v, want it parsed — the old 1 MiB cap cut this size mid-JSON", 1400<<10, err)
+		}
+		if len(out.Profiles) == 0 {
+			t.Error("the parsed answer carries no profiles")
+		}
+	})
+
+	t.Run("an answer past the cap fails as a size error, not truncated JSON", func(t *testing.T) {
+		api := serve(t, profileSetAnswer(maxResponseBytes+4096))
+		var out struct {
+			Profiles []struct {
+				Name string `json:"name"`
+			} `json:"profiles"`
+		}
+		err := api.Do(context.Background(), http.MethodGet, "/v2/compliance/profiles/cluster", nil, &out)
+		if err == nil || !contains(err.Error(), "exceeds") {
+			t.Fatalf("Do past the cap = %v, want the loud size error — without it json.Unmarshal reports the bare \"unexpected end of JSON input\" that hid this failure for three nightlies", err)
+		}
+	})
+}
+
 // mintCA mints one CA certificate; a peer whose certificate it did
 // not sign is a peer the client must not trust.
 func mintCA(t *testing.T) (caPEM []byte, ca *x509.Certificate, caKey *ecdsa.PrivateKey) {
