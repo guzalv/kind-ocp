@@ -17,7 +17,6 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/kube"
-	kindprov "github.com/guzalv/kind-ocp/internal/provider/kind"
 	"github.com/guzalv/kind-ocp/internal/state"
 	"github.com/guzalv/kind-ocp/kindocp"
 	"github.com/guzalv/kind-ocp/provider"
@@ -145,6 +144,15 @@ func (c *diagnosticsClient) captureFailureDiagnostics() {
 	r.Logf("=== end failure diagnostics ===")
 }
 
+// kindClusterLabel is the Docker label kind puts on every node
+// container — kind's stable public contract, kept in kind's internal
+// packages. internal/provider/kind mirrors the label privately for its
+// own docker calls; this harness carries its own copy because the
+// capture inventory below queries the docker CLI directly (kind's List
+// ignores its context, so a bounded capture cannot use it) and the
+// provider's copy is not for export.
+const kindClusterLabel = "io.x-k8s.kind.cluster"
+
 // liveClusters returns this prefix's live kind clusters through the
 // docker CLI under ctx: the same query kind's own List makes — docker
 // ps -a over the kind cluster label — but run through the preflight's
@@ -154,8 +162,8 @@ func (c *diagnosticsClient) captureFailureDiagnostics() {
 func (c *diagnosticsClient) liveClusters(ctx context.Context) (map[string]bool, error) {
 	out, err := dockerOutput(ctx,
 		"ps", "-a",
-		"--filter", "label="+kindprov.KindClusterLabel,
-		"--format", fmt.Sprintf(`{{.Label %q}}`, kindprov.KindClusterLabel))
+		"--filter", "label="+kindClusterLabel,
+		"--format", fmt.Sprintf(`{{.Label %q}}`, kindClusterLabel))
 	if err != nil {
 		return nil, err
 	}
@@ -178,12 +186,15 @@ func (c *diagnosticsClient) liveClusters(ctx context.Context) (map[string]bool, 
 // exports it before any layer runs), a missing cache degrades to the
 // daemon-side state, and Kubeconfig()'s re-export would run through
 // kind's context-free path — the one bound this capture exists to
-// keep.
-func (c *diagnosticsClient) captureClusterDiagnostics(ctx context.Context, name string, rec state.Record, running bool) {
+// keep. The docker inventory proves presence, not liveness — a
+// stopped container is present, and its API queries then fail with
+// connection errors that degrade to log lines — so the state says
+// present/missing, never running.
+func (c *diagnosticsClient) captureClusterDiagnostics(ctx context.Context, name string, rec state.Record, present bool) {
 	r := c.t
 	stateStr := "missing"
-	if running {
-		stateStr = "running"
+	if present {
+		stateStr = "present"
 	}
 	if rec.Name != "" {
 		r.Logf("failure diagnostics: cluster %s: state=%s managed=true record-status=%s profile=%s layers=%v",
@@ -192,8 +203,8 @@ func (c *diagnosticsClient) captureClusterDiagnostics(ctx context.Context, name 
 		r.Logf("failure diagnostics: cluster %s: state=%s managed=false record-status=none profile=none layers=[] (no state record)",
 			name, stateStr)
 	}
-	if !running {
-		r.Logf("failure diagnostics: cluster %s is not running; no API to capture", name)
+	if !present {
+		r.Logf("failure diagnostics: cluster %s is missing; no API to capture", name)
 		return
 	}
 	kcPath, found, err := c.CachedKubeconfig(name)
@@ -653,8 +664,7 @@ esac`)
 		}
 		if i := events.firstWith("listing the prefix's clusters"); i < 0 {
 			t.Errorf("the inventory error did not degrade to a log line; events: %v", events.events)
-		}
-		if !strings.Contains(events.events[events.firstWith("listing the prefix's clusters")], "boom") {
+		} else if !strings.Contains(events.events[i], "boom") {
 			t.Errorf("the degradation line does not carry the docker error; events: %v", events.events)
 		}
 		for _, want := range []string{"record-status=pending", "host disk", "=== end failure diagnostics ===", "provisioner.List", "provisioner.Delete " + diagPrefix + "-1"} {
@@ -683,9 +693,9 @@ esac`, diagPrefix))
 		if _, err := client.Delete(context.Background()); err != nil {
 			t.Fatalf("delete after a working capture: %v", err)
 		}
-		clusterAt := events.firstWith("cluster " + diagPrefix + "-1: state=running")
+		clusterAt := events.firstWith("cluster " + diagPrefix + "-1: state=present")
 		if clusterAt < 0 {
-			t.Fatalf("the running cluster's line did not render; events: %v", events.events)
+			t.Fatalf("the present cluster's line did not render; events: %v", events.events)
 		}
 		if events.firstWith("someone-else") >= 0 {
 			t.Errorf("the capture read a foreign cluster; events: %v", events.events)

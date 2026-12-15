@@ -138,28 +138,43 @@ copy this round, the placed file after the move — and expands the
 Makefile's four go-test targets through `make -n` (dry run:
 variables and `$$` resolved, nothing executed, `GO` forced so the
 environment cannot change what the guard reads), so the budgets it
-validates are exactly the ones make would run. It refuses: a job
-whose `timeout-minutes` is missing, non-integer, or under its Go
-deadline plus headroom — compared as durations, so 60m59s under 65m
+validates are exactly the ones make would run. The expanded command
+must match the one shape the guard knows: only the flags it knows
+(`-tags`, `-count`, `-v`, `-timeout`, `-skip`, `-run`), each at most
+once, exactly one positive unit-ful `-timeout` (zero disables Go's
+deadline outright, and a hang then reports nothing at all), and a
+package pattern present. The strictness is the point: go's own flag
+parsing runs the last of a repeated flag, so `-timeout 10m -timeout
+0` would run with the deadline disabled while the first token on the
+line looked healthy — the guard refuses the line instead of scanning
+it.
+
+The workflow side is a fixed job-to-command mapping, not target
+discovery: exactly the three jobs of the split design, each running
+exactly its one make invocation (`lint-unit` → `make build test`,
+`integration-core` → `make integration-core`, `integration-proofs` →
+`make integration-proofs`). A job that stops matching — renamed,
+collapsed into another, carrying extra invocations, or a job the
+mapping does not know — is a refusal naming the job, so the split
+cannot silently lose a leg while its target is still mentioned
+somewhere. Job budgets are checked against what their command
+actually runs: integer `timeout-minutes` at least the expanded Go
+deadline plus headroom, compared as durations, so 60m59s under 65m
 has 4m1s of headroom and fails, where minute truncation would pass
-it; a `go test` recipe without an explicit, unit-ful, positive
-`-timeout` (zero disables Go's deadline outright, and a hang then
-reports nothing at all); a run step that is not a make invocation or
-names a target make cannot expand; an artifact-upload step; a
-job-level `if:`; a trigger set other than the standing three; any
-permissions other than `contents: read`; a `-skip`/`-run` partition
-mismatch or a pattern naming no real test; a Makefile shape it does
-not recognize (a target expanding to more than one recipe line);
-and a workflow that runs no `make integration-core` or no `make
-integration-proofs` while the Makefile targets remain — the split
-must be wired into the workflow, or the nightly silently stops
-covering the proofs. Its mutation table proves each refusal bites
-against scratch Makefiles expanded by the same make path, and its
-resolution test pins the staged-wins / placed-fallback /
-neither-present behavior (neither present fails naming both paths —
-the guard never passes vacuously). The guard needs `make` on PATH
-and fails closed without it: a run that skipped it would be a green
-pass that proved nothing.
+it. No job and no step may carry an `if:` — every job inherits the
+workflow's triggers, and the nightly must keep covering the full
+suite; a step skipped on a trigger would drop a leg while still
+naming its target. Also refused: an artifact-upload step; a trigger
+set other than the standing three; any permissions other than
+`contents: read`; a `-skip`/`-run` partition mismatch or a pattern
+naming no real test; and a Makefile shape the guard does not
+recognize (a target expanding to more than one recipe line). Its
+mutation table proves each refusal bites against scratch Makefiles
+expanded by the same make path, and its resolution test pins the
+staged-wins / placed-fallback / neither-present behavior (neither
+present fails naming both paths — the guard never passes vacuously).
+The guard needs `make` on PATH and fails closed without it: a run
+that skipped it would be a green pass that proved nothing.
 
 ## The staged placement
 

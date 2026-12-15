@@ -268,7 +268,7 @@ func (p *Provisioner) PullImage(ctx context.Context, cluster string, imageRef st
 // through kind's labels, in one context-aware docker ps.
 func clusterNodeContainerIDs(ctx context.Context, run dockerRunner, cluster string) ([]string, error) {
 	out, err := run(ctx, "ps",
-		"--filter", "label="+KindClusterLabel+"="+cluster,
+		"--filter", "label="+kindClusterLabel+"="+cluster,
 		"--format", "{{.ID}}")
 	if err != nil {
 		return nil, fmt.Errorf("looking up the node containers of cluster %s: %w", cluster, err)
@@ -438,7 +438,7 @@ func describeNetworkNames(networks map[string]dockerNetworkAttachment) string {
 // container through kind's labels, in one context-aware docker ps.
 func controlPlaneContainerID(ctx context.Context, run dockerRunner, cluster string) (string, error) {
 	out, err := run(ctx, "ps",
-		"--filter", "label="+KindClusterLabel+"="+cluster,
+		"--filter", "label="+kindClusterLabel+"="+cluster,
 		"--filter", "label="+kindNodeRoleLabel+"="+constants.ControlPlaneNodeRoleValue,
 		"--format", "{{.ID}}")
 	if err != nil {
@@ -453,12 +453,9 @@ func controlPlaneContainerID(ctx context.Context, run dockerRunner, cluster stri
 
 // The Docker labels kind's provider puts on every node container,
 // mirrored here because kind keeps them in an internal package. They
-// are kind's stable public contract. KindClusterLabel is exported for
-// the integration harness's failure-diagnostics capture, which
-// enumerates kind clusters through the docker CLI directly (kind's
-// own List ignores its context, so a bounded capture cannot use it).
+// are kind's stable public contract.
 const (
-	KindClusterLabel  = "io.x-k8s.kind.cluster"
+	kindClusterLabel  = "io.x-k8s.kind.cluster"
 	kindNodeRoleLabel = "io.x-k8s.kind.role"
 )
 

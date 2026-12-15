@@ -199,3 +199,80 @@ stays pending exactly as before.
 - Still pending the placement: run URLs, split-job durations, and a
   deliberately-failing run's captured diagnostics — recorded here by
   the orchestrator or a follow-up round.
+
+## 2026-12-16 — second review pass: strict recipe shapes, fixed job mapping, provider untouched (run_00mxpabc6k, branch cidiag-round)
+
+**Status:** Review returned changes_requested on d7211b4 with three
+P1s and a P2; this entry lands the fixes. The `.github` placement
+stays pending exactly as before.
+
+### What
+- `test/integration/ci_contract_test.go`:
+  - The expanded `go test` command is parsed strictly
+    (`parseGoTestCommand`): only the flags the recipes use
+    (`-tags`/`-count`/`-v`/`-timeout`/`-skip`/`-run`), each at most
+    once, exactly one positive unit-ful `-timeout`, a package
+    pattern required. The old token scan read the FIRST `-timeout`;
+    go's flag parsing runs the last, so `-timeout 10m -timeout 0`
+    disabled the deadline while passing the guard (the review's
+    probe, now a committed mutation).
+  - The workflow is checked as a fixed job-to-command mapping
+    (`jobContract`: `lint-unit` → `make build test`,
+    `integration-core` → `make integration-core`, `integration-proofs`
+    → `make integration-proofs`) instead of scanning run steps for
+    target mentions. The mention-scan accepted a proof step skipped
+    on the nightly by a step-level `if:` (steps carried no `if:`
+    field) and accepted collapsing both split targets into one job
+    with a big enough timeout; both are now refusals, as is any job
+    outside the mapping and any step-level `if:` in a mapped job.
+    Only the mapped command's targets are expanded and summed — no
+    arbitrary-invocation discovery.
+  - The mutation table holds 29 cases (was 22): added duplicate
+    `-timeout`, unknown flag, dangling value-taking flag, missing
+    package pattern, step-level `if:`, collapsed split, and a job
+    outside the mapping.
+- `internal/provider/kind/kind.go`: the kind cluster label is
+  private again (`kindClusterLabel`). The item's non-goal — no
+  product-code changes — bars the export the previous entry
+  recorded; the integration harness carries its own copy of the
+  label (kind's stable public contract, kept in kind's internal
+  packages) next to the capture's docker CLI inventory.
+- `test/integration/failure_diagnostics_test.go`: the cluster state
+  renders `present`/`missing`, not `running`/`missing` —
+  `docker ps -a` proves presence, not liveness, and a stopped
+  container's API queries degrade to connection-error lines. The
+  inventory-error regression checks `firstWith`'s result before
+  indexing the event log (a missing degradation line used to panic
+  with index −1 instead of failing the assertion).
+- design §18: the contract-test section rewritten to the strict
+  recipe shape and the fixed job mapping, including the step-`if:`
+  and unknown-job refusals.
+
+### Verification (Dockerless; the parallel recipe round holds the daemon)
+- `go vet` clean tagged and untagged; `gofmt` clean; `make test`
+  45 packages ok / 0 FAIL; `make lint` 0 issues.
+- Contract: TestCIContractHolds green against the real staged
+  workflow and the real Makefile (all four recipes parse strictly;
+  budgets 10m<15, 60m<65, 150m<155 with 5 min headroom); all 29
+  mutation cases bite with the expected violation text.
+- The dual-path fallback re-proven live: with the staged copy moved
+  aside the guard read the placed `.github/workflows/ci.yaml` (the
+  old workflow) and refused it naming both missing split jobs and
+  the old single `integration` job as unknown — the guard bites on
+  the old workflow exactly until the placement replaces it. (The
+  old 90/180 inversion itself is no longer named: an unknown job is
+  refused before its budget is read.) Green again on restore.
+- Diagnostics: TestFailureDiagnosticsBoundsAndOrder green — the
+  stalled-inventory case degrades in 0.75 s against the 750 ms test
+  budget with the record and host-disk lines rendered and
+  capture-before-delete ordering pinned; the erroring case degrades
+  naming the docker error without the −1 index; the working case
+  renders `state=present`, scopes to the prefix, and never
+  re-exports a kubeconfig; a passing run asks the CLI nothing.
+- `.github` carries no working-tree change (git status clean over
+  the whole tree; only the four files above are modified).
+
+### Hosted evidence (unchanged slot)
+- Still pending the placement: run URLs, split-job durations, and a
+  deliberately-failing run's captured diagnostics — recorded here by
+  the orchestrator or a follow-up round.

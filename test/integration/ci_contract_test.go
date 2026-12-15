@@ -17,11 +17,21 @@ package integration
 // The Makefile side is not parsed by hand: the guard expands each
 // known go-test target through `make -n` (dry run — variables and $$
 // resolved, nothing executed) and validates the expanded command, so
-// the budgets it checks are exactly the ones make would run. That is
-// also what makes the headroom check exact: durations are compared as
-// durations, never truncated to whole minutes, and a `-timeout` that
-// is missing, unit-less, or zero (which disables Go's deadline
-// outright) is refused.
+// the budgets it checks are exactly the ones make would run. The
+// command must match the one shape the guard knows: flags parsed
+// strictly, each at most once, exactly one positive unit-ful
+// `-timeout`, a package pattern present. Strictness is the point —
+// go's own flag parsing lets a later flag override an earlier one, so
+// `-timeout 10m -timeout 0` runs with the deadline disabled while the
+// first token on the line looks healthy. That is also what makes the
+// headroom check exact: durations are compared as durations, never
+// truncated to whole minutes.
+//
+// The workflow side is the same discipline: a fixed job-to-command
+// mapping, not target discovery. A job that stops matching — renamed,
+// collapsed into another, reconditioned onto a trigger, or carrying
+// extra invocations — is a refusal naming the job, so the nightly
+// cannot silently stop covering a leg of the split suite.
 
 import (
 	"errors"
@@ -74,9 +84,32 @@ const (
 // never a silent gap.
 var goTestTargets = []string{"test", "integration", coreTarget, proofsTarget}
 
-// ciStepShape is the subset of a workflow step the guard asserts.
+// jobContract is the fixed job-to-command mapping the workflow must
+// hold: the three jobs the split design defines, each running exactly
+// one make invocation. The guard checks this mapping directly instead
+// of discovering targets in run steps: a proof step that merely
+// mentions its target while an `if:` skips it on the nightly, or both
+// split targets collapsed into one job, must be refusals naming the
+// job — a mention would pass while breaking the split the nightly
+// exists to cover. Changing a job or what it runs means changing this
+// table in the same commit.
+var jobContract = []struct {
+	job     string
+	command string
+}{
+	{"lint-unit", "make build test"},
+	{"integration-core", "make " + coreTarget},
+	{"integration-proofs", "make " + proofsTarget},
+}
+
+// ciStepShape is the subset of a workflow step the guard asserts. If
+// is kept as a raw string and refused non-empty on every step of the
+// mapped jobs: a step skipped on a trigger would silently drop a leg
+// of the split suite while still mentioning the target a mention-scan
+// would count.
 type ciStepShape struct {
 	Uses string `yaml:"uses"`
+	If   string `yaml:"if"`
 	Run  string `yaml:"run"`
 }
 
@@ -146,52 +179,102 @@ func expandMakeTarget(mkPath, target string) (*expandedTarget, error) {
 		return et, nil
 	}
 	et.hasGoTest = true
-	timeout, err := findGoTimeout(fields)
+	gt, err := parseGoTestCommand(fields[2:])
 	if err != nil {
 		return nil, fmt.Errorf("target %s: %v", target, err)
 	}
-	et.goTimeout = timeout
-	for i, f := range fields {
-		switch f {
-		case "-skip":
-			if i+1 >= len(fields) {
-				return nil, fmt.Errorf("target %s: -skip with no value", target)
-			}
-			et.skipPattern = strings.Trim(fields[i+1], `'"`)
-		case "-run":
-			if i+1 >= len(fields) {
-				return nil, fmt.Errorf("target %s: -run with no value", target)
-			}
-			et.runPattern = strings.Trim(fields[i+1], `'"`)
-		}
-	}
+	et.goTimeout = gt.timeout
+	et.skipPattern = gt.skipPattern
+	et.runPattern = gt.runPattern
 	return et, nil
 }
 
-// findGoTimeout extracts the -timeout of an expanded go test command.
-// An explicit, unit-ful, positive budget is required: the guard exists
-// to keep every Go deadline visible and under its job's, and Go's
-// implicit default is invisible in the file the guard reads while a
-// zero value disables the deadline outright — the one case where a
-// hang reports nothing at all.
-func findGoTimeout(fields []string) (time.Duration, error) {
-	for i, f := range fields {
-		if f != "-timeout" {
+// goTestCommand is one expanded `go test` recipe in the only shape the
+// guard accepts.
+type goTestCommand struct {
+	timeout     time.Duration
+	skipPattern string
+	runPattern  string
+}
+
+// valueTakingGoFlags are the go test flags the Makefile's recipes
+// carry a value; booleanGoFlags the ones that stand alone. Anything
+// else on a recipe line is refused: the guard validates only the
+// shapes it knows, so a new flag is a loud contract change, never a
+// silently unchecked budget.
+var (
+	valueTakingGoFlags = map[string]bool{
+		"-tags": true, "-count": true, "-timeout": true, "-skip": true, "-run": true,
+	}
+	booleanGoFlags = map[string]bool{"-v": true}
+)
+
+// parseGoTestCommand parses the argument list of an expanded `go test`
+// invocation: each flag at most once, value-taking flags carrying a
+// value (`-timeout 60m` or `-count=1`), one or more package patterns,
+// and exactly one positive, unit-ful -timeout. Every violation of that
+// shape is a refusal, never a guess: go's flag parsing runs the LAST
+// occurrence of a repeated flag, so `-timeout 10m -timeout 0` runs
+// with the deadline disabled while a scan for the first -timeout would
+// read a healthy budget.
+func parseGoTestCommand(args []string) (*goTestCommand, error) {
+	gt := &goTestCommand{}
+	seen := map[string]bool{}
+	packages := 0
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "-") {
+			packages++
 			continue
 		}
-		if i+1 >= len(fields) {
-			return 0, fmt.Errorf("go test carries -timeout with no value")
+		name, value, hasValue := arg, "", false
+		if eq := strings.Index(arg, "="); eq >= 0 {
+			name, value, hasValue = arg[:eq], arg[eq+1:], true
 		}
-		d, err := parseGoDuration(fields[i+1])
-		if err != nil {
-			return 0, fmt.Errorf("parsing the go test -timeout %q: %v", fields[i+1], err)
+		valueTaking, boolean := valueTakingGoFlags[name], booleanGoFlags[name]
+		if !valueTaking && !boolean {
+			return nil, fmt.Errorf("go test carries %s — the guard does not know this flag; teach the guard or drop the flag", name)
 		}
-		if d <= 0 {
-			return 0, fmt.Errorf("the go test -timeout %q is not a positive duration — a zero deadline disables Go's timeout, and the job's backstop would report a hang as a bare red X", fields[i+1])
+		if seen[name] {
+			return nil, fmt.Errorf("go test carries %s more than once — go's flag parsing runs the last one, so the guard refuses to guess which value is real", name)
 		}
-		return d, nil
+		seen[name] = true
+		if boolean {
+			if hasValue {
+				return nil, fmt.Errorf("go test carries %q — %s is a boolean flag and must appear bare", arg, name)
+			}
+			continue
+		}
+		if !hasValue {
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("go test carries %s with no value", name)
+			}
+			i++
+			value = args[i]
+		}
+		switch name {
+		case "-timeout":
+			d, err := parseGoDuration(value)
+			if err != nil {
+				return nil, fmt.Errorf("parsing the go test -timeout %q: %v", value, err)
+			}
+			if d <= 0 {
+				return nil, fmt.Errorf("the go test -timeout %q is not a positive duration — a zero deadline disables Go's timeout, and the job's backstop would report a hang as a bare red X", value)
+			}
+			gt.timeout = d
+		case "-skip":
+			gt.skipPattern = strings.Trim(value, `'"`)
+		case "-run":
+			gt.runPattern = strings.Trim(value, `'"`)
+		}
 	}
-	return 0, fmt.Errorf("go test without an explicit -timeout — every Go deadline must be stated so the guard can keep it under its job's")
+	if !seen["-timeout"] {
+		return nil, fmt.Errorf("go test without an explicit -timeout — every Go deadline must be stated so the guard can keep it under its job's")
+	}
+	if packages == 0 {
+		return nil, fmt.Errorf("go test without a package pattern — it would run the package in the Makefile's own directory and prove nothing")
+	}
+	return gt, nil
 }
 
 // parseGoDuration reads a go test -timeout spelling: time.ParseDuration
@@ -293,51 +376,70 @@ func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []
 		}
 	}
 
-	// runsTarget records which Makefile targets some workflow job runs:
-	// the split targets must be wired into the workflow, or the split
-	// exists only in the Makefile and the nightly silently stops
-	// covering the proofs.
-	runsTarget := map[string]bool{}
+	// The workflow must hold exactly the three jobs of the split
+	// design, each running exactly its mapped make invocation. A job
+	// the mapping does not know is a refusal too: every job must be
+	// one the guard validates (its budget, its steps, its triggers),
+	// so adding or renaming a job means updating this table in the
+	// same commit, in the open.
 	jobNames := make([]string, 0, len(ci.Jobs))
+	for _, jc := range jobContract {
+		if _, ok := ci.Jobs[jc.job]; !ok {
+			addf("ci.yaml: job %s is missing — it must run `%s`; the split must stay wired into the workflow", jc.job, jc.command)
+		}
+	}
 	for name := range ci.Jobs {
-		jobNames = append(jobNames, name)
+		known := false
+		for _, jc := range jobContract {
+			if name == jc.job {
+				known = true
+				break
+			}
+		}
+		if !known {
+			jobNames = append(jobNames, name)
+		}
 	}
 	sort.Strings(jobNames)
-	for _, jobName := range jobNames {
-		job := ci.Jobs[jobName]
+	for _, name := range jobNames {
+		addf("ci.yaml: job %s matches no job the guard knows — the guard validates a fixed job set; change the guard and the workflow together", name)
+	}
+	for _, jc := range jobContract {
+		job, ok := ci.Jobs[jc.job]
+		if !ok {
+			continue // the missing-job violation is reported above
+		}
 		// Every job gets an explicit integer budget, whatever it runs:
 		// the deadline hierarchy has no room for GitHub's 360m default
 		// silently backing a job.
 		timeout, isInt := job.TimeoutMinutes.(int)
 		if !isInt {
-			addf("ci.yaml job %s: timeout-minutes must be an explicit integer, got %T %#v", jobName, job.TimeoutMinutes, job.TimeoutMinutes)
+			addf("ci.yaml job %s: timeout-minutes must be an explicit integer, got %T %#v", jc.job, job.TimeoutMinutes, job.TimeoutMinutes)
 			continue
 		}
 		if job.If != "" {
-			addf("ci.yaml job %s: carries an `if:` — jobs inherit the workflow's triggers so the nightly covers the full suite; condition the triggers instead", jobName)
+			addf("ci.yaml job %s: carries an `if:` — jobs inherit the workflow's triggers so the nightly covers the full suite; condition the triggers instead", jc.job)
 		}
-		goTotal := time.Duration(0)
+		var runSteps []string
 		for _, step := range job.Steps {
 			if strings.Contains(step.Uses, "upload-artifact") {
-				addf("ci.yaml job %s: step uses %s — nothing may upload artifacts: the integration state root holds cluster-admin kubeconfigs", jobName, step.Uses)
+				addf("ci.yaml job %s: step uses %s — nothing may upload artifacts: the integration state root holds cluster-admin kubeconfigs", jc.job, step.Uses)
 			}
-			if step.Run == "" {
-				continue
+			if step.If != "" {
+				addf("ci.yaml job %s: a step carries an `if:` — every job inherits every trigger, so its steps must run on all of them; the nightly must keep covering the full suite", jc.job)
 			}
-			fields := strings.Fields(step.Run)
-			if len(fields) < 2 || fields[0] != "make" {
-				addf("ci.yaml job %s: run step %q is not a make invocation — the guard only knows make targets", jobName, step.Run)
-				continue
+			if step.Run != "" {
+				runSteps = append(runSteps, step.Run)
 			}
-			for _, targetName := range fields[1:] {
-				et := expand(targetName)
-				if et == nil {
-					continue // expansion failure already reported
-				}
-				runsTarget[targetName] = true
-				if et.hasGoTest {
-					goTotal += et.goTimeout
-				}
+		}
+		if len(runSteps) != 1 || runSteps[0] != jc.command {
+			addf("ci.yaml job %s: must run exactly one run step, `%s` — got %d run step(s) %q", jc.job, jc.command, len(runSteps), runSteps)
+			continue
+		}
+		goTotal := time.Duration(0)
+		for _, targetName := range strings.Fields(jc.command)[1:] {
+			if et := expand(targetName); et != nil && et.hasGoTest {
+				goTotal += et.goTimeout
 			}
 		}
 		// The hierarchy itself, compared as durations — never truncated
@@ -347,12 +449,7 @@ func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []
 		// the running test; the job deadline is a backstop.
 		if time.Duration(timeout)*time.Minute < goTotal+time.Duration(jobHeadroomMinutes)*time.Minute {
 			addf("ci.yaml job %s: timeout-minutes %d must be at least the Go deadline it runs (%s) plus %d min of headroom — Go's timeout must fire first and name the running test, never the job's deadline",
-				jobName, timeout, goTotal, jobHeadroomMinutes)
-		}
-	}
-	for _, target := range []string{coreTarget, proofsTarget} {
-		if !runsTarget[target] {
-			addf("ci.yaml: no job runs make %s — the proof split is gone from the workflow while the Makefile target remains", target)
+				jc.job, timeout, goTotal, jobHeadroomMinutes)
 		}
 	}
 	return violations
@@ -593,12 +690,17 @@ func TestCIContractMutations(t *testing.T) {
 		{name: "job timeout fractional", ci: strings.Replace(mutationCI, "timeout-minutes: 65", "timeout-minutes: 65.5", 1), want: "an explicit integer"},
 		{name: "zero go timeout with a unit disables the deadline", mk: strings.Replace(mutationMakefile, "-timeout 10m", "-timeout 0s", 1), want: "not a positive duration"},
 		{name: "zero go timeout without a unit", mk: strings.Replace(mutationMakefile, "-timeout 10m", "-timeout 0", 1), want: "not a positive duration"},
+		{name: "second -timeout overrides the first on the line", mk: strings.Replace(mutationMakefile, "-timeout 10m", "-timeout 10m -timeout 0", 1), want: "more than once"},
+		{name: "unknown go test flag in the recipe", mk: strings.Replace(mutationMakefile, "-timeout 10m", "-timeout 10m -json", 1), want: "the guard does not know this flag"},
+		{name: "value-taking flag left dangling at the end", mk: strings.Replace(mutationMakefile, "-timeout 10m ./...", "-timeout 10m ./... -skip", 1), want: "with no value"},
+		{name: "recipe without a package pattern", mk: strings.Replace(mutationMakefile, "-timeout 10m ./...", "-timeout 10m", 1), want: "without a package pattern"},
 		{name: "go test without an explicit -timeout", mk: strings.Replace(mutationMakefile, " -timeout 10m", "", 1), want: "an explicit -timeout"},
 		{name: "-timeout without a unit on a job's target", mk: strings.Replace(mutationMakefile, "-timeout 60m", "-timeout 60", 1), want: "reads like a typo"},
 		{name: "artifact upload step appears", ci: strings.Replace(mutationCI, "      - run: make integration-core", "      - uses: actions/upload-artifact@ffff # v9\n      - run: make integration-core", 1), mk: mutationMakefile, want: "cluster-admin kubeconfigs"},
-		{name: "run step not a make invocation", ci: strings.Replace(mutationCI, "run: make build test", "run: go test ./...", 1), mk: mutationMakefile, want: "not a make invocation"},
-		{name: "run step names a target make cannot expand", ci: strings.Replace(mutationCI, "run: make integration-core", "run: make nosuchtarget", 1), want: "make -n nosuchtarget failed"},
+		{name: "lint-unit's run step replaced by a bare go test", ci: strings.Replace(mutationCI, "run: make build test", "run: go test ./...", 1), mk: mutationMakefile, want: "must run exactly one run step, `make build test`"},
+		{name: "core's run step runs a target outside the mapping", ci: strings.Replace(mutationCI, "run: make integration-core", "run: make nosuchtarget", 1), want: "must run exactly one run step, `make integration-core`"},
 		{name: "job gains an if:", ci: strings.Replace(mutationCI, "    runs-on: ubuntu-latest\n    timeout-minutes: 65", "    runs-on: ubuntu-latest\n    if: github.event_name != 'schedule'\n    timeout-minutes: 65", 1), mk: mutationMakefile, want: "the nightly covers the full suite"},
+		{name: "proof step skipped on the nightly", ci: strings.Replace(mutationCI, "      - run: make integration-proofs", "      - if: github.event_name != 'schedule'\n        run: make integration-proofs", 1), mk: mutationMakefile, want: "the nightly must keep covering the full suite"},
 		{name: "nightly trigger dropped", ci: strings.Replace(mutationCI, "  schedule:\n    - cron: \"17 4 * * *\"\n", "", 1), mk: mutationMakefile, want: "schedule is missing"},
 		{name: "permissions escalated", ci: strings.Replace(mutationCI, "contents: read", "contents: write", 1), mk: mutationMakefile, want: "exactly contents: read"},
 		{name: "proofs job dropped from the workflow", ci: strings.Replace(mutationCI, `  integration-proofs:
@@ -606,8 +708,19 @@ func TestCIContractMutations(t *testing.T) {
     timeout-minutes: 155
     steps:
       - run: make integration-proofs
-`, "", 1), mk: mutationMakefile, want: "no job runs make integration-proofs"},
-		{name: "core step no longer runs the split target", ci: strings.Replace(mutationCI, "run: make integration-core", "run: make integration", 1), mk: mutationMakefile, want: "no job runs make integration-core"},
+`, "", 1), mk: mutationMakefile, want: "job integration-proofs is missing"},
+		{name: "both split targets collapsed into the core job", ci: strings.Replace(
+			strings.Replace(
+				strings.Replace(mutationCI, `  integration-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    steps:
+      - run: make integration-proofs
+`, "", 1),
+				"run: make integration-core", "run: make integration-core integration-proofs", 1),
+			"timeout-minutes: 65", "timeout-minutes: 215", 1), want: "job integration-proofs is missing"},
+		{name: "an extra job the guard does not know", ci: strings.Replace(mutationCI, "  integration-core:", "  extra-job:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n      - run: make integration\n\n  integration-core:", 1), mk: mutationMakefile, want: "matches no job the guard knows"},
+		{name: "core step no longer runs the split target", ci: strings.Replace(mutationCI, "run: make integration-core", "run: make integration", 1), mk: mutationMakefile, want: "must run exactly one run step, `make integration-core`"},
 		{name: "core -skip diverges from proofs -run", mk: strings.Replace(mutationMakefile, "-skip '$(PROOF_TESTS)'", "-skip '^TestOther$$'", 1), want: "must be the same pattern"},
 		{name: "core -skip emptied", mk: strings.Replace(mutationMakefile, " -skip '$(PROOF_TESTS)'", "", 1), want: "must be the same pattern"},
 		{name: "split target renamed in the Makefile", mk: strings.Replace(mutationMakefile, "integration-core:", "integration-lite:", 1), want: "no integration-core target running go test"},
