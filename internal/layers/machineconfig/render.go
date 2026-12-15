@@ -426,6 +426,129 @@ func objectRef(obj *unstructured.Unstructured) string {
 	return obj.GetKind() + " " + obj.GetName()
 }
 
+// imagesConfigMapName is the ConfigMap carrying the images.json the
+// operator reads — the images it renders into its operand pods.
+const imagesConfigMapName = "machine-config-operator-images"
+
+// applyImageOverrides rewrites the decoded asset's image surfaces onto
+// the effective images from the layer's settings — the override half
+// of the digest-pin discipline. The committed asset is the rendered
+// default; an override lands at exactly the surfaces the render pins,
+// anchored the same way: each surface must carry exactly the compiled
+// default, so an asset whose shape drifted fails the substitution
+// instead of floating an override past a surface it did not reach.
+// The surfaces: the operator Deployment's container image and
+// --operator-image arg, and the images.json's machineConfigOperator
+// and kubeRbacProxy — every operand pod the operator renders carries
+// one of these images. Default settings are the compiled pins, so the
+// default path substitutes equal values and changes nothing.
+func applyImageOverrides(objs []*unstructured.Unstructured, s settings) error {
+	deployment, imagesJSON := false, false
+	for _, obj := range objs {
+		switch {
+		case obj.GetKind() == "Deployment" && obj.GetName() == OperatorDeployment && obj.GetNamespace() == OperatorNamespace:
+			deployment = true
+			if err := overrideOperatorDeploymentImage(obj, s.Images.Operator); err != nil {
+				return err
+			}
+		case obj.GetKind() == "ConfigMap" && obj.GetName() == imagesConfigMapName && obj.GetNamespace() == OperatorNamespace:
+			imagesJSON = true
+			if err := overrideImagesJSON(obj, s); err != nil {
+				return err
+			}
+		}
+	}
+	if !deployment {
+		return fmt.Errorf("the decoded asset carries no %s Deployment — the substitution's anchors and the asset have drifted apart", OperatorDeployment)
+	}
+	if !imagesJSON {
+		return fmt.Errorf("the decoded asset carries no %s ConfigMap — the substitution's anchors and the asset have drifted apart", imagesConfigMapName)
+	}
+	return nil
+}
+
+// overrideOperatorDeploymentImage rewrites the operator Deployment's
+// two image surfaces — the container image and the --operator-image
+// arg — refusing anything but exactly one occurrence of the compiled
+// pin on each.
+func overrideOperatorDeploymentImage(obj *unstructured.Unstructured, image string) error {
+	rawContainers, _, err := unstructured.NestedFieldNoCopy(obj.Object, "spec", "template", "spec", "containers")
+	if err != nil {
+		return fmt.Errorf("reading the %s Deployment's containers: %w", OperatorDeployment, err)
+	}
+	containers, ok := rawContainers.([]any)
+	if !ok {
+		return fmt.Errorf("reading the %s Deployment's containers: not a list", OperatorDeployment)
+	}
+	// NestedFieldNoCopy, not the Nested* accessors: those deep-copy,
+	// and the rewritten values must land in the object that gets
+	// applied.
+	imageSurfaces := 0
+	argSurfaces := 0
+	for _, c := range containers {
+		container, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		if current, _, _ := unstructured.NestedString(container, "image"); current == OperatorImage {
+			imageSurfaces++
+			container["image"] = image
+		}
+		rawArgs, _, err := unstructured.NestedFieldNoCopy(container, "args")
+		if err != nil {
+			return fmt.Errorf("reading the %s container's args: %w", OperatorDeployment, err)
+		}
+		args, ok := rawArgs.([]any)
+		if !ok {
+			continue
+		}
+		for i, a := range args {
+			arg, ok := a.(string)
+			if !ok || !strings.HasPrefix(arg, "--operator-image=") {
+				continue
+			}
+			argSurfaces++
+			if value := strings.TrimPrefix(arg, "--operator-image="); value != OperatorImage {
+				return fmt.Errorf("the %s Deployment's --operator-image arg carries %q, want exactly the compiled pin %q — the substitution's anchor and the asset have drifted apart", OperatorDeployment, value, OperatorImage)
+			}
+			args[i] = "--operator-image=" + image
+		}
+	}
+	if imageSurfaces != 1 {
+		return fmt.Errorf("the %s Deployment carries %d containers with the image %q, want exactly 1 — the substitution's anchor and the asset have drifted apart", OperatorDeployment, imageSurfaces, OperatorImage)
+	}
+	if argSurfaces != 1 {
+		return fmt.Errorf("the %s Deployment carries %d --operator-image args, want exactly 1 — the substitution's anchor and the asset have drifted apart", OperatorDeployment, argSurfaces)
+	}
+	return nil
+}
+
+// overrideImagesJSON rewrites the images.json's two pinned entries —
+// machineConfigOperator and kubeRbacProxy — by anchored string
+// replacement inside the decoded data value, so every other byte of
+// the JSON (upstream's own formatting) is preserved exactly.
+func overrideImagesJSON(obj *unstructured.Unstructured, s settings) error {
+	raw, found, err := unstructured.NestedString(obj.Object, "data", "images.json")
+	if err != nil || !found {
+		return fmt.Errorf("the %s ConfigMap carries no images.json data (has upstream changed its image wiring?)", imagesConfigMapName)
+	}
+	imagesJSON := raw
+	for _, entry := range []struct{ key, oldImage, newImage string }{
+		{"machineConfigOperator", OperatorImage, s.Images.Operator},
+		{"kubeRbacProxy", KubeRbacProxyImage, s.Images.KubeRbacProxy},
+	} {
+		anchor := `"` + entry.key + `": "` + entry.oldImage + `"`
+		if count := strings.Count(imagesJSON, anchor); count != 1 {
+			return fmt.Errorf("the images.json carries %d %s entries at the compiled pin, want exactly 1 — the substitution's anchor and the asset have drifted apart", count, entry.key)
+		}
+		imagesJSON = strings.Replace(imagesJSON, anchor, `"`+entry.key+`": "`+entry.newImage+`"`, 1)
+	}
+	if err := unstructured.SetNestedField(obj.Object, imagesJSON, "data", "images.json"); err != nil {
+		return fmt.Errorf("writing the %s ConfigMap's images.json back: %w", imagesConfigMapName, err)
+	}
+	return nil
+}
+
 // wantRef renders one expected object reference for error messages.
 func wantRef(w objectRefLike) string {
 	if w.namespace != "" {

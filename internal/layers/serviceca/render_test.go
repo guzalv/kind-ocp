@@ -1,12 +1,15 @@
 package serviceca
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/layers"
 )
 
 // The render's contract, pinned hermetically: the committed sources
@@ -15,6 +18,223 @@ import (
 // What these tests cannot check — that the pinned commit's upstream
 // bytes are the committed sources and that the release branch moved —
 // is the pins-staleness job's service-ca entry (tools/check-pins).
+
+// settingsFor decodes one layers-settings mapping for an Env.
+func settingsFor(t *testing.T, settingsYAML string) map[string]yaml.Node {
+	t.Helper()
+	var m map[string]yaml.Node
+	if err := yaml.Unmarshal([]byte(settingsYAML), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// operatorOverride is a shape-valid override digest for the tests: a
+// real 64-hex digest on an example repository, different from the
+// compiled pin.
+var operatorOverride = "quay.io/example/sco@sha256:" + strings.Repeat("0a", 32)
+
+// TestDecodeSettings pins the override surface's value rule: a digest
+// ref is accepted, everything else is refused naming the layer and
+// key, and an absent section keeps the compiled pin.
+func TestDecodeSettings(t *testing.T) {
+	t.Run("defaults with no settings section", func(t *testing.T) {
+		s, err := decodeSettings(layers.Env{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Images.Operator != OperatorImage {
+			t.Errorf("images.operator = %q, want the compiled pin", s.Images.Operator)
+		}
+	})
+
+	t.Run("a digest override is accepted", func(t *testing.T) {
+		env := layers.Env{Settings: settingsFor(t,
+			"service-ca:\n  images:\n    operator: "+operatorOverride+"\n")}
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Images.Operator != operatorOverride {
+			t.Errorf("images.operator = %q, want the override", s.Images.Operator)
+		}
+	})
+
+	// Every non-digest value is refused naming the layer and key:
+	// deliberate policy (PLAN §3.2) — a drifted tag fails silently
+	// while a dead digest fails loudly. A repo:tag@sha256:… ref is
+	// accepted like a bare repo@sha256:… — the digest is the pull
+	// spec; the tag is decoration the pattern tolerates.
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"a floating tag", "quay.io/example/sco:5.2"},
+		{"a bare repository", "quay.io/example/sco"},
+		{"a short digest", "quay.io/example/sco@sha256:0123456789abcdef"},
+		{"an uppercase digest", "quay.io/example/sco@sha256:" + strings.Repeat("0A", 32)},
+		{"a malformed digest", "quay.io/example/sco@sha256:" + strings.Repeat("zz", 32)},
+		{"an empty value", ""},
+	} {
+		t.Run(tc.name+" is refused", func(t *testing.T) {
+			yaml := "service-ca:\n  images:\n    operator: \"" + tc.value + "\"\n"
+			_, err := decodeSettings(layers.Env{Settings: settingsFor(t, yaml)})
+			if err == nil {
+				t.Fatalf("decodeSettings(%s) = nil, want the refusal", tc.value)
+			}
+			if !strings.Contains(err.Error(), Name) || !strings.Contains(err.Error(), "images.operator") {
+				t.Errorf("decodeSettings(%s) = %v, want the error naming the layer %q and the key", tc.value, err, Name)
+			}
+		})
+	}
+
+	t.Run("a digest with a tag is accepted like a bare digest", func(t *testing.T) {
+		env := layers.Env{Settings: settingsFor(t,
+			"service-ca:\n  images:\n    operator: quay.io/example/sco:v1@sha256:"+strings.Repeat("0a", 32)+"\n")}
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Images.Operator == OperatorImage {
+			t.Errorf("images.operator = the compiled pin, want the repo:tag@sha256 override")
+		}
+	})
+
+	t.Run("an unknown key is refused", func(t *testing.T) {
+		_, err := decodeSettings(layers.Env{Settings: settingsFor(t,
+			"service-ca:\n  images:\n    operator: "+operatorOverride+"\n  bogus: true\n")})
+		if err == nil || !strings.Contains(err.Error(), Name) {
+			t.Errorf("decodeSettings(unknown key) = %v, want a refusal naming the layer", err)
+		}
+	})
+}
+
+// TestApplyImageOverrides pins the override substitution: an override
+// lands at exactly the render's anchored surfaces — the operator
+// Deployment's container image and its CONTROLLER_IMAGE env — the
+// compiled pin leaves the Deployment entirely, default settings leave
+// the asset unchanged, and an asset whose occurrence counts drifted
+// is refused rather than half-substituted.
+func TestApplyImageOverrides(t *testing.T) {
+	surfaces := func(objs []*unstructured.Unstructured) (string, string) {
+		t.Helper()
+		for _, obj := range objs {
+			if obj.GetKind() != "Deployment" || obj.GetName() != OperatorDeployment {
+				continue
+			}
+			image, envValue := "", ""
+			containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+			for _, c := range containers {
+				container, ok := c.(map[string]any)
+				if !ok {
+					continue
+				}
+				if v, _, _ := unstructured.NestedString(container, "image"); v != "" {
+					image = v
+				}
+				env, _, _ := unstructured.NestedSlice(container, "env")
+				for _, e := range env {
+					entry, ok := e.(map[string]any)
+					if !ok {
+						continue
+					}
+					if name, _, _ := unstructured.NestedString(entry, "name"); name == "CONTROLLER_IMAGE" {
+						envValue, _ = entry["value"].(string)
+					}
+				}
+			}
+			return image, envValue
+		}
+		t.Fatal("the asset carries no operator Deployment")
+		return "", ""
+	}
+
+	t.Run("an override reaches both anchored surfaces", func(t *testing.T) {
+		objs := decodeAsset(t)
+		if err := applyImageOverrides(objs, operatorOverride); err != nil {
+			t.Fatalf("applyImageOverrides(override) = %v, want nil", err)
+		}
+		image, envValue := surfaces(objs)
+		if image != operatorOverride {
+			t.Errorf("the Deployment's container image = %q, want the override", image)
+		}
+		if envValue != operatorOverride {
+			t.Errorf("the Deployment's CONTROLLER_IMAGE env = %q, want the override", envValue)
+		}
+		for _, obj := range objs {
+			if obj.GetKind() != "Deployment" {
+				continue
+			}
+			b, err := obj.MarshalJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(b), OperatorImage) {
+				t.Error("the operator Deployment still carries the compiled pin — the substitution left a surface behind")
+			}
+		}
+	})
+
+	t.Run("default settings leave the asset unchanged", func(t *testing.T) {
+		want := decodeAsset(t)
+		objs := decodeAsset(t)
+		if err := applyImageOverrides(objs, defaultSettings().Images.Operator); err != nil {
+			t.Fatalf("applyImageOverrides(default) = %v, want nil", err)
+		}
+		if !reflect.DeepEqual(objs, want) {
+			t.Error("the default path changed the decoded asset, want byte-identical substitution of equal values")
+		}
+	})
+
+	t.Run("an asset whose anchors drifted is refused", func(t *testing.T) {
+		// The CONTROLLER_IMAGE env no longer at the compiled pin:
+		// refused.
+		driftedEnv := decodeAsset(t)
+		mutateDeployment(t, driftedEnv, func(deploy *unstructured.Unstructured) {
+			containers, _, _ := unstructured.NestedSlice(deploy.Object, "spec", "template", "spec", "containers")
+			container := containers[0].(map[string]any)
+			env, _, _ := unstructured.NestedSlice(container, "env")
+			for _, e := range env {
+				entry, ok := e.(map[string]any)
+				if !ok {
+					continue
+				}
+				if name, _, _ := unstructured.NestedString(entry, "name"); name == "CONTROLLER_IMAGE" {
+					entry["value"] = operatorOverride
+				}
+			}
+			_ = unstructured.SetNestedSlice(container, env, "env")
+			_ = unstructured.SetNestedSlice(deploy.Object, containers, "spec", "template", "spec", "containers")
+		})
+		if err := applyImageOverrides(driftedEnv, operatorOverride); err == nil {
+			t.Error("the substitution accepted a drifted CONTROLLER_IMAGE env, want refused")
+		}
+
+		// The container image no longer at the compiled pin: refused.
+		driftedImage := decodeAsset(t)
+		mutateDeployment(t, driftedImage, func(deploy *unstructured.Unstructured) {
+			containers, _, _ := unstructured.NestedSlice(deploy.Object, "spec", "template", "spec", "containers")
+			containers[0].(map[string]any)["image"] = operatorOverride
+			_ = unstructured.SetNestedSlice(deploy.Object, containers, "spec", "template", "spec", "containers")
+		})
+		if err := applyImageOverrides(driftedImage, operatorOverride); err == nil {
+			t.Error("the substitution accepted a drifted container image, want refused")
+		}
+
+		// A missing Deployment: the substitution cannot know where the
+		// override belongs, refused.
+		missing := decodeAsset(t)
+		kept := missing[:0]
+		for _, obj := range missing {
+			if obj.GetKind() != "Deployment" {
+				kept = append(kept, obj)
+			}
+		}
+		if err := applyImageOverrides(kept, operatorOverride); err == nil {
+			t.Error("the substitution accepted an asset without the operator Deployment, want refused")
+		}
+	})
+}
 
 // TestSourcesMatchPinnedDigests pins every committed source against
 // its recorded digest: a hand-edit or a bad re-fetch fails the build,

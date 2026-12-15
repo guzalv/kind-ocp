@@ -85,8 +85,9 @@ func TestLeftoverPoolSweepDecision(t *testing.T) {
 
 // TestSidecarImageProblem pins the provenance check the security
 // round asked for: the kube-rbac-proxy container in a workload's pod
-// template must run exactly the pinned sidecar image, and a template
-// without the container is a failure of its own.
+// template must run exactly the effective sidecar image this
+// configuration pins, and a template without the container is a
+// failure of its own.
 func TestSidecarImageProblem(t *testing.T) {
 	container := func(name, image string) corev1.Container {
 		return corev1.Container{Name: name, Image: image}
@@ -94,17 +95,30 @@ func TestSidecarImageProblem(t *testing.T) {
 	if why := sidecarImageProblem([]corev1.Container{
 		container("machine-config-controller", OperatorImage),
 		container("kube-rbac-proxy", KubeRbacProxyImage),
-	}, "ref"); why != "" {
+	}, "ref", KubeRbacProxyImage); why != "" {
 		t.Errorf("the pinned sidecar reported %q, want accepted", why)
 	}
 	if why := sidecarImageProblem([]corev1.Container{
 		container("kube-rbac-proxy", "quay.io/brancz/kube-rbac-proxy:v0.23.0"),
-	}, "ref"); why == "" || !strings.Contains(why, KubeRbacProxyImage) {
+	}, "ref", KubeRbacProxyImage); why == "" || !strings.Contains(why, KubeRbacProxyImage) {
 		t.Errorf("the drifted sidecar reported %q, want a refusal naming the pinned image", why)
+	}
+	// An overridden configuration accepts the override's sidecar and
+	// refuses the compiled pin as a drift.
+	override := "quay.io/example/krbac@sha256:" + strings.Repeat("cd", 32)
+	if why := sidecarImageProblem([]corev1.Container{
+		container("kube-rbac-proxy", override),
+	}, "ref", override); why != "" {
+		t.Errorf("the overridden sidecar reported %q, want accepted", why)
+	}
+	if why := sidecarImageProblem([]corev1.Container{
+		container("kube-rbac-proxy", KubeRbacProxyImage),
+	}, "ref", override); why == "" || !strings.Contains(why, override) {
+		t.Errorf("the compiled pin under an override reported %q, want a refusal naming the effective image", why)
 	}
 	if why := sidecarImageProblem([]corev1.Container{
 		container("machine-config-controller", OperatorImage),
-	}, "ref"); why == "" || !strings.Contains(why, "no kube-rbac-proxy container") {
+	}, "ref", KubeRbacProxyImage); why == "" || !strings.Contains(why, "no kube-rbac-proxy container") {
 		t.Errorf("the sidecar-less template reported %q, want a refusal naming the missing container", why)
 	}
 }
@@ -369,11 +383,12 @@ func (a *fakeAPIServer) renderedMachineConfig(name string) map[string]any {
 // on both operand pods: a started container's image field carries the
 // image's config digest while its imageID field carries the resolved
 // quay.io/…@sha256:… reference — the form the check compares. The
-// sidecar's spec image and imageID are the caller's, so the
-// stale-live-pod regression can drift them off the pin; the daemon
-// container crash-loops beside a running sidecar (the substrate's
-// standing shape).
-func operandPod(name, k8sApp, mainContainer, sidecarImage string) map[string]any {
+// main and sidecar images are the caller's, so an override-seeded
+// cluster carries its effective pair and the stale-live-pod
+// regression can drift the sidecar off the pin; the daemon container
+// crash-loops beside a running sidecar (the substrate's standing
+// shape).
+func operandPod(name, k8sApp, mainContainer, mainImage, sidecarImage string) map[string]any {
 	ownerRef := map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet",
 		"name": controllerReplicaSetName, "uid": controllerReplicaSetUID, "controller": true}
 	if k8sApp != ControllerDeployment {
@@ -385,7 +400,7 @@ func operandPod(name, k8sApp, mainContainer, sidecarImage string) map[string]any
 		mainState = map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}}
 	}
 	mainStatus := map[string]any{"name": mainContainer,
-		"image": operatorConfigDigest, "imageID": OperatorImage,
+		"image": operatorConfigDigest, "imageID": mainImage,
 		"ready": k8sApp == ControllerDeployment, "state": mainState}
 	sidecarStatus := map[string]any{"name": sidecarContainerName,
 		"image": sidecarConfigDigest, "imageID": sidecarImage,
@@ -399,7 +414,7 @@ func operandPod(name, k8sApp, mainContainer, sidecarImage string) map[string]any
 			"ownerReferences": []any{ownerRef},
 		},
 		"spec": map[string]any{"containers": []any{
-			map[string]any{"name": mainContainer, "image": OperatorImage},
+			map[string]any{"name": mainContainer, "image": mainImage},
 			map[string]any{"name": sidecarContainerName, "image": sidecarImage},
 		}},
 		"status": map[string]any{"phase": "Running", "containerStatuses": []any{mainStatus, sidecarStatus}},
@@ -428,18 +443,25 @@ const (
 	sidecarConfigDigest  = "sha256:57fc683c5da025b8aaebb3e7c65aa0ca86696a7a6ccb90603b289114daa65dcf"
 )
 
-// managed seeds every object the read-only checks read: both
-// Deployments Available on the pinned image with the pinned sidecar,
-// both operand DaemonSets deployed with the sidecar in the daemon's
-// template, both live operand pods running the pinned sidecar beside
-// the daemon container's crash loop, both built-in pools managed with
-// rendered MachineConfigs generated by the pinned commit, the
-// ClusterOperator's recorded verdict, and the cluster instance the
-// instance binding reads.
+// managed seeds every object the read-only checks read at the compiled
+// pins — the cluster a default create leaves behind.
 func (a *fakeAPIServer) managed(t *testing.T) {
 	t.Helper()
+	a.managedAtImages(t, OperatorImage, KubeRbacProxyImage)
+}
+
+// managedAtImages seeds every object the read-only checks read with
+// the given effective pair: both Deployments Available on the
+// operator image with the sidecar beside the controller, both operand
+// DaemonSets deployed with the sidecar in the daemon's template, both
+// live operand pods running the sidecar beside the daemon container's
+// crash loop, both built-in pools managed with rendered MachineConfigs
+// generated by the pinned commit, the ClusterOperator's recorded
+// verdict, and the cluster instance the instance binding reads.
+func (a *fakeAPIServer) managedAtImages(t *testing.T, operator, sidecar string) {
+	t.Helper()
 	deployment := func(name, uid, container string, extra ...corev1.Container) map[string]any {
-		containers := []any{map[string]any{"name": container, "image": OperatorImage}}
+		containers := []any{map[string]any{"name": container, "image": operator}}
 		for _, c := range extra {
 			containers = append(containers, map[string]any{"name": c.Name, "image": c.Image})
 		}
@@ -460,7 +482,7 @@ func (a *fakeAPIServer) managed(t *testing.T) {
 		deployment(OperatorDeployment, "operator-deployment-uid", "machine-config-operator"))
 	a.seed("/apis/apps/v1/namespaces/"+OperatorNamespace+"/deployments/"+ControllerDeployment,
 		deployment(ControllerDeployment, controllerDeploymentUID, "machine-config-controller",
-			corev1.Container{Name: "kube-rbac-proxy", Image: KubeRbacProxyImage}))
+			corev1.Container{Name: "kube-rbac-proxy", Image: sidecar}))
 	// The controller pod's ReplicaSet: the middle link of the
 	// Deployment's ownership chain, itself owned by the Deployment.
 	a.seed("/apis/apps/v1/namespaces/"+OperatorNamespace+"/replicasets/"+controllerReplicaSetName, map[string]any{
@@ -472,10 +494,10 @@ func (a *fakeAPIServer) managed(t *testing.T) {
 			"ownerReferences": []any{map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "name": ControllerDeployment, "uid": controllerDeploymentUID, "controller": true}},
 		},
 	})
-	daemonSet := func(name, uid string, sidecar bool) map[string]any {
-		containers := []any{map[string]any{"name": "machine-config-daemon", "image": OperatorImage}}
-		if sidecar {
-			containers = append(containers, map[string]any{"name": "kube-rbac-proxy", "image": KubeRbacProxyImage})
+	daemonSet := func(name, uid string, withSidecar bool) map[string]any {
+		containers := []any{map[string]any{"name": "machine-config-daemon", "image": operator}}
+		if withSidecar {
+			containers = append(containers, map[string]any{"name": "kube-rbac-proxy", "image": sidecar})
 		}
 		return map[string]any{
 			"apiVersion": "apps/v1", "kind": "DaemonSet",
@@ -489,8 +511,8 @@ func (a *fakeAPIServer) managed(t *testing.T) {
 	a.seed("/apis/apps/v1/namespaces/"+OperatorNamespace+"/daemonsets/"+DaemonDaemonSet, daemonSet(DaemonDaemonSet, daemonDaemonSetUID, true))
 	a.seed("/apis/apps/v1/namespaces/"+OperatorNamespace+"/daemonsets/"+ServerDaemonSet, daemonSet(ServerDaemonSet, "server-daemonset-uid", false))
 	podsBase := "/api/v1/namespaces/" + OperatorNamespace + "/pods/"
-	a.seed(podsBase+controllerPodName, operandPod(controllerPodName, ControllerDeployment, "machine-config-controller", KubeRbacProxyImage))
-	a.seed(podsBase+daemonPodName, operandPod(daemonPodName, DaemonDaemonSet, "machine-config-daemon", KubeRbacProxyImage))
+	a.seed(podsBase+controllerPodName, operandPod(controllerPodName, ControllerDeployment, "machine-config-controller", operator, sidecar))
+	a.seed(podsBase+daemonPodName, operandPod(daemonPodName, DaemonDaemonSet, "machine-config-daemon", operator, sidecar))
 	for _, pool := range []string{MasterPool, WorkerPool} {
 		rendered := "rendered-" + pool + "-deadbeef"
 		a.seed(mcpBase+"/"+pool, map[string]any{
@@ -642,6 +664,39 @@ func TestVerifyFailsWhenTheOperatorImageDrifted(t *testing.T) {
 	}
 }
 
+// TestVerifyFollowsImageOverrides proves the two-sided claim: Verify
+// derives the effective images from the Env's settings, so a cluster
+// created with overrides passes Verify under the overriding
+// configuration and fails under the default one, naming the drift —
+// create and verify must run with the same configuration.
+func TestVerifyFollowsImageOverrides(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.managedAtImages(t, operatorOverride, sidecarOverride)
+
+	overrideEnv := api.envFor(t)
+	overrideEnv.Settings = settingsFor(t,
+		"machine-config:\n  images:\n    operator: "+operatorOverride+"\n    kubeRbacProxy: "+sidecarOverride+"\n")
+	if err := (Layer{}).Verify(context.Background(), overrideEnv); err != nil {
+		t.Fatalf("Verify on an overridden cluster with the overriding configuration = %v, want nil", err)
+	}
+	if api.probePoolsLeft() != 0 || api.poolCreates == 0 {
+		t.Errorf("the lifecycle probe did not run cleanly (pools left %d, creates %d)", api.probePoolsLeft(), api.poolCreates)
+	}
+
+	err := (Layer{}).Verify(context.Background(), api.envFor(t))
+	if err == nil {
+		t.Fatal("Verify on an overridden cluster with the default configuration = nil, want the drift named")
+	}
+	for _, want := range []string{OperatorImage, operatorOverride} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Verify = %v, want the drift naming both the compiled default %q and what runs %q", err, OperatorImage, operatorOverride)
+		}
+	}
+	if api.poolCreates != 1 {
+		t.Errorf("pool creates = %d, want only the passing run's one probe (the default-configuration run must not probe)", api.poolCreates)
+	}
+}
+
 // TestVerifyFailsWhenTheSidecarImageDrifted: the repin the security
 // round landed is proven by image comparison in both workload
 // templates — a drifted sidecar reference anywhere is a refusal.
@@ -712,7 +767,7 @@ func TestVerifyFailsWhenALiveSidecarPredatesThePin(t *testing.T) {
 			api := newFakeAPIServer(t)
 			api.managed(t)
 			api.seed("/api/v1/namespaces/"+OperatorNamespace+"/pods/"+tc.podName,
-				operandPod(tc.podName, tc.k8sApp, tc.main, "quay.io/brancz/kube-rbac-proxy:v0.23.0"))
+				operandPod(tc.podName, tc.k8sApp, tc.main, OperatorImage, "quay.io/brancz/kube-rbac-proxy:v0.23.0"))
 			err := (Layer{}).Verify(context.Background(), api.envFor(t))
 			if err == nil || !strings.Contains(err.Error(), KubeRbacProxyImage) {
 				t.Fatalf("Verify with a stale live sidecar = %v, want a refusal naming the pinned sidecar", err)
@@ -733,7 +788,7 @@ func TestVerifyFailsWhenALiveSidecarPredatesThePin(t *testing.T) {
 func TestVerifyFailsWhenALivePodDeclaresNoSidecar(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.managed(t)
-	pod := operandPod(daemonPodName, DaemonDaemonSet, "machine-config-daemon", KubeRbacProxyImage)
+	pod := operandPod(daemonPodName, DaemonDaemonSet, "machine-config-daemon", OperatorImage, KubeRbacProxyImage)
 	pod["spec"].(map[string]any)["containers"] = []any{
 		map[string]any{"name": "machine-config-daemon", "image": OperatorImage},
 	}
@@ -810,7 +865,7 @@ func TestVerifyFailsWhenALiveSidecarHasNoRuntimeStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newFakeAPIServer(t)
 			api.managed(t)
-			pod := operandPod(tc.podName, tc.k8sApp, tc.main, KubeRbacProxyImage)
+			pod := operandPod(tc.podName, tc.k8sApp, tc.main, OperatorImage, KubeRbacProxyImage)
 			dropSidecarStatus(pod)
 			api.seed("/api/v1/namespaces/"+OperatorNamespace+"/pods/"+tc.podName, pod)
 			err := (Layer{}).Verify(context.Background(), api.envFor(t))
@@ -834,7 +889,7 @@ func TestVerifyFailsWhenALiveSidecarHasNoRuntimeStatus(t *testing.T) {
 func TestVerifyFailsWhenALiveSidecarIsNotRunning(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.managed(t)
-	pod := operandPod(daemonPodName, DaemonDaemonSet, "machine-config-daemon", KubeRbacProxyImage)
+	pod := operandPod(daemonPodName, DaemonDaemonSet, "machine-config-daemon", OperatorImage, KubeRbacProxyImage)
 	editSidecarStatus(pod, func(cs map[string]any) {
 		cs["state"] = map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}}
 	})
@@ -855,7 +910,7 @@ func TestVerifyFailsWhenALiveSidecarIsNotRunning(t *testing.T) {
 func TestVerifyFailsWhenALiveSidecarRunsAnotherImage(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.managed(t)
-	pod := operandPod(controllerPodName, ControllerDeployment, "machine-config-controller", KubeRbacProxyImage)
+	pod := operandPod(controllerPodName, ControllerDeployment, "machine-config-controller", OperatorImage, KubeRbacProxyImage)
 	editSidecarStatus(pod, func(cs map[string]any) {
 		cs["imageID"] = "quay.io/brancz/kube-rbac-proxy@sha256:75554a03226e8a52b8e2d63d81b1c1bd5b8d10bf4047f7573d7c82034da4d49a"
 	})
@@ -916,7 +971,7 @@ func TestVerifyFailsWhenPodsMatchingTheLabelsAreNotTheWorkloadsOwn(t *testing.T)
 					"ownerReferences": []any{map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "name": "someone-elses-deployment", "uid": "foreign-deployment-uid", "controller": true}},
 				},
 			})
-			pod := operandPod(tc.podName, tc.k8sApp, tc.main, KubeRbacProxyImage)
+			pod := operandPod(tc.podName, tc.k8sApp, tc.main, OperatorImage, KubeRbacProxyImage)
 			tc.foreign(pod)
 			api.seed("/api/v1/namespaces/"+OperatorNamespace+"/pods/"+tc.podName, pod)
 			err := (Layer{}).Verify(context.Background(), api.envFor(t))

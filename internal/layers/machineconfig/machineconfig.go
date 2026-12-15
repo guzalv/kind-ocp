@@ -63,8 +63,25 @@
 // output but nothing applies them to nodes; the OS-image fields and
 // the images.json's on-prem-only images are empty.
 //
-// The layer has no settings: the pins are its content, and everything
-// it applies is embedded.
+// The layer's settings carry a digest-only images map — the escape
+// hatch for consumers with restricted networks or their own
+// registries: `images.operator` overrides the operator image
+// everywhere it runs (the Deployment, the --operator-image arg, the
+// images.json that drives every operand the operator self-applies,
+// the pre-pull), `images.kubeRbacProxy` the metrics sidecar (the
+// images.json entry the operator renders into its controller and
+// daemon operand pods and every rendered node MachineConfig's
+// on-node kube-rbac-proxy-crio pod — which is why the pools' rendered
+// MachineConfig names move with the sidecar pin). Every value must be
+// an exact digest reference, the same rule the render enforces on its
+// own pins: deliberate policy (PLAN §3.2) — a drifted tag fails
+// silently while a dead digest fails loudly. The override is the
+// consumer's trust decision: nothing scans an overridden executable,
+// and a kubeRbacProxy override bypasses the recorded brancz security
+// decision (PLAN §17 — the brancz pin exists to keep a reachable-CVE
+// x/net set out of the metrics sidecar). Absent/empty settings keep
+// the compiled pins; Verify asserts the effective image, so create
+// and verify must run with the same configuration.
 package machineconfig
 
 import (
@@ -89,6 +106,47 @@ import (
 
 // Name is the layer's stable identifier.
 const Name = "machine-config"
+
+// settings is the layer's resolved configuration; unset keys keep the
+// compiled pins.
+type settings struct {
+	// Images is the digest-only override map. The effective image is
+	// the override where configured, the compiled pin otherwise.
+	Images struct {
+		Operator      string `yaml:"operator"`
+		KubeRbacProxy string `yaml:"kubeRbacProxy"`
+	} `yaml:"images"`
+}
+
+// defaultSettings returns the compiled pins as the overlay target:
+// only keys present in the config file move.
+func defaultSettings() settings {
+	var s settings
+	s.Images.Operator = OperatorImage
+	s.Images.KubeRbacProxy = KubeRbacProxyImage
+	return s
+}
+
+// decodeSettings resolves the layer's configuration. Every value must
+// be an exact digest reference — the same rule the render enforces on
+// its own pins, and deliberate policy (PLAN §3.2): a drifted tag
+// fails silently while a dead digest fails loudly. A key set to an
+// empty value is refused like any other non-digest ref.
+func decodeSettings(env layers.Env) (settings, error) {
+	s := defaultSettings()
+	if err := env.DecodeSettings(Name, &s); err != nil {
+		return settings{}, err
+	}
+	for _, key := range []struct{ name, value string }{
+		{"images.operator", s.Images.Operator},
+		{"images.kubeRbacProxy", s.Images.KubeRbacProxy},
+	} {
+		if !digestRefPattern.MatchString(key.value) {
+			return settings{}, fmt.Errorf("layer %s: %s must be exactly one digest-pinned image reference (repository@sha256:<64 lowercase hex digits>; a floating tag is refused by design — PLAN §3.2), got %q", Name, key.name, key.value)
+		}
+	}
+	return s, nil
+}
 
 // The names of everything the layer installs, applies, or reads.
 // Fixed, not options: they are the operator's own names for its
@@ -307,7 +365,9 @@ func (Layer) Name() string { return Name }
 // Apply converges the cluster to the layer's desired state: preflight
 // the platform objects the operator cannot run without, apply the
 // CVO-less preconditions, apply the rendered operator asset under the
-// layer's field manager, wait for the operator and its controller to
+// layer's field manager — with the settings' effective images
+// substituted into the decoded asset at exactly the render's anchored
+// surfaces — wait for the operator and its controller to
 // roll out, record what the daemon and server operands do on this
 // substrate (their degradation is expected and recorded, never
 // refused), and wait for the master and worker pools to be managed —
@@ -316,6 +376,10 @@ func (Layer) Name() string { return Name }
 // commit. Re-running converges: every apply is a server-side apply,
 // and the waits complete immediately on an already-healthy cluster.
 func (l Layer) Apply(ctx context.Context, env layers.Env) error {
+	s, err := decodeSettings(env)
+	if err != nil {
+		return err
+	}
 	client, err := kube.NewClient(env.KubeconfigPath)
 	if err != nil {
 		return fmt.Errorf("building Kubernetes clients: %w", err)
@@ -340,13 +404,14 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	if err != nil {
 		return err
 	}
-	if err := prePullOperandImages(ctx, env, workers); err != nil {
+	if err := prePullOperandImages(ctx, env, workers, s); err != nil {
 		return err
 	}
 
 	// The rendered operator asset: the pinned commit's own install
 	// manifests, every running image digest-pinned, in the CVO's
-	// order — decoded once for both the validation and the apply.
+	// order — decoded once for the validation, the image-override
+	// substitution, and the apply.
 	asset, err := decodeOperatorAsset()
 	if err != nil {
 		return fmt.Errorf("decoding the committed operator asset (%s): %w", assetPath, err)
@@ -354,8 +419,11 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	if err := ValidateOperatorAsset(asset); err != nil {
 		return fmt.Errorf("the committed operator asset (%s): %w", assetPath, err)
 	}
+	if err := applyImageOverrides(asset, s); err != nil {
+		return fmt.Errorf("substituting the configured images into the operator asset (%s): %w", assetPath, err)
+	}
 	env.Log.Info("applying the machine-config-operator", "objects", len(asset),
-		"image", OperatorImage, "commit", OperatorCommit)
+		"image", s.Images.Operator, "commit", OperatorCommit)
 	if err := client.Apply(ctx, kube.LayerFieldManager(Name), asset); err != nil {
 		return fmt.Errorf("applying the operator asset: %w", err)
 	}
@@ -513,9 +581,9 @@ func listBootstrapNodes(ctx context.Context, client *kube.Client) (workers int, 
 	return workers, names, nil
 }
 
-// prePullOperandImages pulls the layer's two pinned images onto every
-// node of a worker-bearing cluster, before the operator's first sync
-// can create the daemon DaemonSet. The operator's own rollout wait
+// prePullOperandImages pulls the layer's two effective images onto
+// every node of a worker-bearing cluster, before the operator's first
+// sync can create the daemon DaemonSet. The operator's own rollout wait
 // passes only while every daemon pod is simultaneously available, and
 // each daemon pod on this substrate is available only for the window
 // between its container start and its re-exec crash (the recorded
@@ -527,7 +595,7 @@ func listBootstrapNodes(ctx context.Context, client *kube.Client) (workers int, 
 // ControllerConfig wait's re-synchronization (see
 // waitForControllerConfig). On single-node clusters the pre-pull is a
 // no-op.
-func prePullOperandImages(ctx context.Context, env layers.Env, workers int) error {
+func prePullOperandImages(ctx context.Context, env layers.Env, workers int, s settings) error {
 	if workers == 0 {
 		return nil
 	}
@@ -536,13 +604,13 @@ func prePullOperandImages(ctx context.Context, env layers.Env, workers int) erro
 	}
 	pullCtx, cancel := context.WithTimeout(ctx, imagePullTimeout)
 	defer cancel()
-	for _, ref := range []string{OperatorImage, KubeRbacProxyImage} {
+	for _, ref := range []string{s.Images.Operator, s.Images.KubeRbacProxy} {
 		if err := env.PullImage(pullCtx, ref); err != nil {
 			return fmt.Errorf("pre-pulling %s onto the cluster's nodes: %w", ref, err)
 		}
 	}
 	env.Log.Info("pre-pulled the operator and sidecar images onto every node",
-		"operator", OperatorImage, "sidecar", KubeRbacProxyImage, "workerNodes", workers)
+		"operator", s.Images.Operator, "sidecar", s.Images.KubeRbacProxy, "workerNodes", workers)
 	return nil
 }
 

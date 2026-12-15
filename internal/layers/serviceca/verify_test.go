@@ -370,7 +370,17 @@ func (a *fakeAPIServer) fixtureServiceExistsLocked(namespace string) bool {
 // healthy seeds every object the read-only checks read: both
 // Deployments Available on the pinned image, the ClusterOperator's
 // full verdict, and the published CA bundle.
+// healthy seeds the healthy cluster at the compiled pin — the cluster
+// a default create leaves behind.
 func (a *fakeAPIServer) healthy(t *testing.T) {
+	t.Helper()
+	a.healthyAtImage(t, OperatorImage)
+}
+
+// healthyAtImage seeds the healthy cluster with both Deployments
+// running the given image — the cluster a create with an override
+// leaves behind.
+func (a *fakeAPIServer) healthyAtImage(t *testing.T, image string) {
 	t.Helper()
 	deployment := func(namespace, name, container string) map[string]any {
 		return map[string]any{
@@ -379,7 +389,7 @@ func (a *fakeAPIServer) healthy(t *testing.T) {
 			"spec": map[string]any{
 				"replicas": 1,
 				"template": map[string]any{"spec": map[string]any{
-					"containers": []any{map[string]any{"name": container, "image": OperatorImage}},
+					"containers": []any{map[string]any{"name": container, "image": image}},
 				}},
 			},
 			"status": map[string]any{
@@ -490,6 +500,40 @@ func TestVerifyPassesOnAHealthyClusterAndLeavesNoState(t *testing.T) {
 	}
 }
 
+// TestVerifyFollowsTheImageOverride proves the two-sided claim: Verify
+// derives the effective image from the Env's settings, so a cluster
+// created with an override passes Verify under the overriding
+// configuration and fails under the default one, naming the drift —
+// create and verify must run with the same configuration.
+func TestVerifyFollowsTheImageOverride(t *testing.T) {
+	api := newFakeAPIServer(t)
+	api.healthyAtImage(t, operatorOverride)
+
+	overrideEnv := api.envFor(t)
+	overrideEnv.Settings = settingsFor(t,
+		"service-ca:\n  images:\n    operator: "+operatorOverride+"\n")
+	if err := (Layer{}).Verify(context.Background(), overrideEnv); err != nil {
+		t.Fatalf("Verify on an overridden cluster with the overriding configuration = %v, want nil", err)
+	}
+	if left := api.fixtureNamespacesLeft(); left != 0 || api.namespaceDeletes == 0 {
+		t.Errorf("the contract probe did not run cleanly (fixtures left %d, deletes %d)", left, api.namespaceDeletes)
+	}
+
+	deletes := api.namespaceDeletes
+	err := (Layer{}).Verify(context.Background(), api.envFor(t))
+	if err == nil {
+		t.Fatal("Verify on an overridden cluster with the default configuration = nil, want the drift named")
+	}
+	for _, want := range []string{OperatorImage, operatorOverride} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Verify = %v, want the drift naming both the compiled default %q and what runs %q", err, OperatorImage, operatorOverride)
+		}
+	}
+	if api.namespaceDeletes != deletes {
+		t.Error("the default-configuration run probed an unverified setup, want the probe skipped")
+	}
+}
+
 // The review round's P2, as a Verify-level regression: a ClusterOperator
 // whose Degraded condition is absent or Unknown FAILs the check, and
 // the probe never runs against a cluster whose health was not
@@ -556,8 +600,8 @@ func TestVerifyFailsWhenTheOperatorImageDrifted(t *testing.T) {
 	if err == nil {
 		t.Fatal("Verify with a drifted image = nil, want the refusal")
 	}
-	if !strings.Contains(err.Error(), "pinned") || !strings.Contains(err.Error(), "v9.9.9") {
-		t.Errorf("Verify = %v, want the drifted reference and the pin named", err)
+	if !strings.Contains(err.Error(), OperatorImage) || !strings.Contains(err.Error(), "v9.9.9") {
+		t.Errorf("Verify = %v, want the drifted reference and the effective image named", err)
 	}
 }
 

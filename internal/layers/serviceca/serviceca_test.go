@@ -6,9 +6,10 @@ package serviceca
 // featureGate.Enabled panics on an unregistered name, so a gate
 // missing here crashes the operator at its first sync instead of
 // defaulting it — and the ClusterVersion status must pair the same
-// version with the pinned image.
+// version with the effective image.
 
 import (
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -64,8 +65,8 @@ func TestFeatureGateStatusRegistersEveryQueriedGate(t *testing.T) {
 	}
 }
 
-func TestClusterVersionStatusPairsTheVersionWithThePinnedImage(t *testing.T) {
-	obj := clusterVersionStatus(7)
+func TestClusterVersionStatusPairsTheVersionWithTheImage(t *testing.T) {
+	obj := clusterVersionStatus(7, OperatorImage)
 	version, _, _ := unstructured.NestedString(obj.Object, "status", "desired", "version")
 	if version != PayloadVersion {
 		t.Errorf("the desired version = %q, want %q — the FeatureGate entry matches on it", version, PayloadVersion)
@@ -85,5 +86,16 @@ func TestClusterVersionStatusPairsTheVersionWithThePinnedImage(t *testing.T) {
 	generation, _, _ := unstructured.NestedInt64(obj.Object, "status", "observedGeneration")
 	if generation != 7 {
 		t.Errorf("observedGeneration = %d, want the passed-through 7", generation)
+	}
+
+	// An override reaches the same two surfaces: the effective image is
+	// the one true statement of what this cluster's "payload" is.
+	override := "quay.io/example/sco@sha256:" + strings.Repeat("ab", 32)
+	obj = clusterVersionStatus(3, override)
+	if image, _, _ := unstructured.NestedString(obj.Object, "status", "desired", "image"); image != override {
+		t.Errorf("the desired image = %q, want the override %q", image, override)
+	}
+	if hash, _, _ := unstructured.NestedString(obj.Object, "status", "versionHash"); hash != override {
+		t.Errorf("the versionHash = %q, want the override %q", hash, override)
 	}
 }

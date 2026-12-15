@@ -1,6 +1,7 @@
 package machineconfig
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -256,6 +257,184 @@ func mutatedAsset(t *testing.T, mutate func(objs []*unstructured.Unstructured)) 
 	}
 	mutate(objs)
 	return objs
+}
+
+// TestApplyImageOverrides pins the override substitution: an override
+// lands at exactly the render's anchored surfaces — the operator
+// Deployment's container image and --operator-image arg, and the
+// images.json's machineConfigOperator and kubeRbacProxy entries — the
+// compiled pins leave the asset entirely, default settings leave it
+// unchanged, and an asset whose occurrence counts drifted is refused
+// rather than half-substituted.
+func TestApplyImageOverrides(t *testing.T) {
+	// containerOf returns the named Deployment's container maps, the
+	// house pattern for reading a decoded pod template: apimachinery's
+	// Nested* accessors take no array indices, so the slice is read
+	// whole and indexed here.
+	containersOf := func(obj *unstructured.Unstructured) []map[string]any {
+		t.Helper()
+		raw, _, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+		if err != nil {
+			t.Fatalf("reading the %s Deployment's containers: %v", OperatorDeployment, err)
+		}
+		containers := make([]map[string]any, 0, len(raw))
+		for _, c := range raw {
+			container, ok := c.(map[string]any)
+			if !ok {
+				t.Fatalf("the %s Deployment's container is not an object", OperatorDeployment)
+			}
+			containers = append(containers, container)
+		}
+		return containers
+	}
+	deploymentImage := func(objs []*unstructured.Unstructured) (string, string) {
+		t.Helper()
+		for _, obj := range objs {
+			if obj.GetKind() != "Deployment" || obj.GetName() != OperatorDeployment {
+				continue
+			}
+			image, arg := "", ""
+			for _, container := range containersOf(obj) {
+				if name, _, _ := unstructured.NestedString(container, "name"); name != "machine-config-operator" {
+					continue
+				}
+				image, _, _ = unstructured.NestedString(container, "image")
+				args, _, _ := unstructured.NestedStringSlice(container, "args")
+				for _, a := range args {
+					if strings.HasPrefix(a, "--operator-image=") {
+						arg = strings.TrimPrefix(a, "--operator-image=")
+					}
+				}
+			}
+			return image, arg
+		}
+		t.Fatal("the asset carries no operator Deployment")
+		return "", ""
+	}
+	imagesJSON := func(objs []*unstructured.Unstructured) string {
+		t.Helper()
+		for _, obj := range objs {
+			if obj.GetKind() == "ConfigMap" && obj.GetName() == imagesConfigMapName {
+				raw, _, _ := unstructured.NestedString(obj.Object, "data", "images.json")
+				return raw
+			}
+		}
+		t.Fatal("the asset carries no images ConfigMap")
+		return ""
+	}
+
+	t.Run("an override reaches every anchored surface", func(t *testing.T) {
+		s := defaultSettings()
+		s.Images.Operator, s.Images.KubeRbacProxy = operatorOverride, sidecarOverride
+		objs := mutatedAsset(t, func(objs []*unstructured.Unstructured) {
+			if err := applyImageOverrides(objs, s); err != nil {
+				t.Fatalf("applyImageOverrides(override) = %v, want nil", err)
+			}
+		})
+		if image, arg := deploymentImage(objs); image != operatorOverride || arg != operatorOverride {
+			t.Errorf("the Deployment's image/arg = %q/%q, want the override %q on both", image, arg, operatorOverride)
+		}
+		raw := imagesJSON(objs)
+		if !strings.Contains(raw, `"machineConfigOperator": "`+operatorOverride+`"`) {
+			t.Errorf("the images.json's machineConfigOperator entry does not carry the override")
+		}
+		if !strings.Contains(raw, `"kubeRbacProxy": "`+sidecarOverride+`"`) {
+			t.Errorf("the images.json's kubeRbacProxy entry does not carry the override")
+		}
+		if strings.Contains(raw, OperatorImage) || strings.Contains(raw, KubeRbacProxyImage) {
+			t.Errorf("the images.json still carries a compiled pin — the substitution left a surface behind")
+		}
+	})
+
+	t.Run("default settings leave the asset unchanged", func(t *testing.T) {
+		want, err := decodeOperatorAsset()
+		if err != nil {
+			t.Fatalf("decoding the committed asset: %v", err)
+		}
+		objs := mutatedAsset(t, func(objs []*unstructured.Unstructured) {
+			if err := applyImageOverrides(objs, defaultSettings()); err != nil {
+				t.Fatalf("applyImageOverrides(default) = %v, want nil", err)
+			}
+		})
+		if !reflect.DeepEqual(objs, want) {
+			t.Error("the default path changed the decoded asset, want byte-identical substitution of equal values")
+		}
+	})
+
+	t.Run("an asset whose anchors drifted is refused", func(t *testing.T) {
+		s := defaultSettings()
+		s.Images.Operator, s.Images.KubeRbacProxy = operatorOverride, sidecarOverride
+
+		// The images.json's machineConfigOperator entry no longer at
+		// the compiled pin: the anchored count misses, refused.
+		driftedJSON := mutatedAsset(t, func(objs []*unstructured.Unstructured) {
+			for _, obj := range objs {
+				if obj.GetKind() != "ConfigMap" || obj.GetName() != imagesConfigMapName {
+					continue
+				}
+				raw, _, _ := unstructured.NestedString(obj.Object, "data", "images.json")
+				_ = unstructured.SetNestedField(obj.Object, strings.Replace(raw,
+					`"machineConfigOperator": "`+OperatorImage+`"`,
+					`"machineConfigOperator": "`+operatorOverride+`"`, 1), "data", "images.json")
+			}
+		})
+		if err := applyImageOverrides(driftedJSON, s); err == nil {
+			t.Error("the substitution accepted an images.json whose anchor count drifted, want refused")
+		}
+
+		// The --operator-image arg no longer at the compiled pin:
+		// refused.
+		driftedArg := mutatedAsset(t, func(objs []*unstructured.Unstructured) {
+			for _, obj := range objs {
+				if obj.GetKind() != "Deployment" || obj.GetName() != OperatorDeployment {
+					continue
+				}
+				containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+				for _, c := range containers {
+					container := c.(map[string]any)
+					if name, _, _ := unstructured.NestedString(container, "name"); name != "machine-config-operator" {
+						continue
+					}
+					args, _, _ := unstructured.NestedStringSlice(container, "args")
+					for i, a := range args {
+						if strings.HasPrefix(a, "--operator-image=") {
+							args[i] = "--operator-image=" + operatorOverride
+						}
+					}
+					_ = unstructured.SetNestedStringSlice(container, args, "args")
+				}
+				_ = unstructured.SetNestedSlice(obj.Object, containers, "spec", "template", "spec", "containers")
+			}
+		})
+		if err := applyImageOverrides(driftedArg, s); err == nil {
+			t.Error("the substitution accepted a drifted --operator-image arg, want refused")
+		}
+
+		// A missing surface: the substitution cannot know where the
+		// override belongs, refused.
+		decode := func(t *testing.T) []*unstructured.Unstructured {
+			t.Helper()
+			objs, err := decodeOperatorAsset()
+			if err != nil {
+				t.Fatalf("decoding the committed asset: %v", err)
+			}
+			return objs
+		}
+		drop := func(objs []*unstructured.Unstructured, name string) []*unstructured.Unstructured {
+			out := make([]*unstructured.Unstructured, 0, len(objs))
+			for _, obj := range objs {
+				if obj.GetName() != name {
+					out = append(out, obj)
+				}
+			}
+			return out
+		}
+		for _, missing := range []string{OperatorDeployment, imagesConfigMapName} {
+			if err := applyImageOverrides(drop(decode(t), missing), s); err == nil {
+				t.Errorf("the substitution accepted an asset without the %s, want refused", missing)
+			}
+		}
+	})
 }
 
 // TestValidateOperatorAssetRefusesTaggedRefs proves the

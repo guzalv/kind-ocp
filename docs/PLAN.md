@@ -729,7 +729,10 @@ clusters 89 s, suite ~17 min.
 ## 6. Risks and mitigations
 
 - Upstream pin drift breaks create or the CO proof → pins are defaults,
-  overridable by config; bump procedure documented (README).
+  bump procedure documented (README). The machine-config and service-ca
+  operator images (and the MCO's kube-rbac-proxy sidecar) are overridable
+  by config, digest-only; every other pin moves only through its
+  documented bump procedure.
 - kind library API instability → pinned version, thin `provider` boundary.
 - Local-build webhook on create adds a docker build step →
   measured once and documented; if it proves fragile, the documented fallback
@@ -776,6 +779,72 @@ existing references resolve).
 
 Design record moved to docs/design/pins-staleness-job.md (2026-12-15 split; content unchanged — the §9 number is kept so
 existing references resolve).
+
+- [ ] **Per-layer image overrides through layer settings (review
+  P0-2's escape hatch).** Consumers with restricted networks or their
+  own registries cannot redirect the images the machine-config and
+  service-ca layers run: until this item both layers took no settings
+  — a `layers.machine-config:` or `layers.service-ca:` section was
+  silently ignored, and the compiled pins were immovable. Add a
+  digest-only `images:` map under both layers' settings
+  (`machine-config`: `operator` and `kubeRbacProxy`; `service-ca`:
+  `operator`), wired end to end: the applied manifests, the pre-pull,
+  the synthetic ClusterVersion status, and every Verify image
+  assertion derive the effective image — the override where
+  configured, the compiled pin otherwise. Digest-only is deliberate
+  policy (§3.2): a drifted tag fails silently while a dead digest
+  fails loudly; a floating tag or a bare repository is a validation
+  error naming the layer and key. Unknown keys under either section
+  become validation errors (the monitoring empty-struct pattern,
+  strict `DecodeSettings`); no shipped users exist, so no compat
+  work. The default path is byte-identical: the committed assets,
+  SourceDigests, and check-pins fixtures stay untouched, and the
+  existing tests pass unchanged. The override is the consumer's
+  trust decision: nothing scans an overridden executable (the
+  maintenance.md scan discipline covers the compiled defaults), and
+  the machine-config `kubeRbacProxy` override bypasses the recorded
+  brancz security decision (§17) — documented in reference.md, never
+  a silent knob. Non-goals: registry mirrors stay parked
+  (~/ai/future-work/kind-ocp-airgap-mirrors.md); extending the
+  override surface to the monitoring/olm/scc-admission builder images
+  is a PO decision for a later round (those layers already expose
+  their own overrides); no signature verification (P0-2's third
+  "Do").
+
+  Increment checklist (one gated increment per pass; this roadmap item
+  is checked off only when every increment below has landed).
+
+  - [x] 1. **Override mechanism + wiring.** Settings structs with
+    digest-only validation (the scc-admission `builderImage`
+    discipline, `digestRefPattern`, through the strict
+    `DecodeSettings`), apply-time substitution into the decoded
+    assets (anchored-count refusal, the render's own discipline;
+    olm's apply-time arg rewrite is the in-repo precedent), the
+    pre-pull, the ClusterVersion status write, and Verify deriving
+    the effective image from `Env.Settings` — the subtle part: both
+    layers' Verify today compares against the compiled constants.
+    Hermetic tests per the round's AC-1..AC-4: decode refusals
+    (tag/bare/short/uppercase/empty/unknown-key, each naming the
+    layer and key), substitution surfaces and refusal on
+    occurrence-count drift, and the two-sided verify proof (an
+    overridden cluster passes Verify under the overriding
+    configuration and fails under the default one, naming the
+    drift). Docs per AC-5: reference.md's Configuration gains both
+    layers' entries (digest-only rule, effective-image semantics,
+    the consumer-trust note), the layer notes gain the sidecar
+    override consequence, and §6's "overridable by config" claim
+    becomes true.
+  - [ ] 2. **Integration proof of a real override.** One cluster
+    created and verified with a config carrying real overrides for
+    both layers — layer settings are global to a create run
+    (ClusterOverride carries only `profile` and `workers`), so the
+    proof is its own create with its own config file, not a
+    per-cluster override: the
+    workloads run the override digests, both layers' Verify passes
+    against them, the fixture digest is anonymously pullable,
+    functionally the same component (a green rollout), and its
+    lifetime documented in the test. The default-path integration
+    suite stays green and `make check-pins` stays untouched.
 
 ## 10. Strimzi operator starter — design record
 

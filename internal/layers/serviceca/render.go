@@ -267,6 +267,92 @@ func validateDeploymentImages(obj *unstructured.Unstructured) error {
 	return nil
 }
 
+// applyImageOverrides rewrites the decoded asset's image surfaces onto
+// the effective image from the layer's settings — the override half of
+// the digest-pin discipline. The committed asset is the rendered
+// default; an override lands at exactly the surfaces the render pins,
+// anchored the same way: each surface must carry exactly the compiled
+// pin, so an asset whose shape drifted fails the substitution instead
+// of floating an override past a surface it did not reach. The
+// surfaces: the operator Deployment's container image and its
+// CONTROLLER_IMAGE env — the one path the operand takes its image
+// from, so both the operator and its self-applied controller run the
+// effective image. Default settings are the compiled pin, so the
+// default path substitutes equal values and changes nothing.
+func applyImageOverrides(objs []*unstructured.Unstructured, image string) error {
+	deployment := false
+	for _, obj := range objs {
+		if obj.GetKind() != "Deployment" || obj.GetName() != OperatorDeployment || obj.GetNamespace() != OperatorNamespace {
+			continue
+		}
+		deployment = true
+		if err := overrideOperatorDeploymentImages(obj, image); err != nil {
+			return err
+		}
+	}
+	if !deployment {
+		return fmt.Errorf("the decoded asset carries no %s Deployment — the substitution's anchors and the asset have drifted apart", OperatorDeployment)
+	}
+	return nil
+}
+
+// overrideOperatorDeploymentImages rewrites the operator Deployment's
+// two image surfaces — the container image and the CONTROLLER_IMAGE
+// env — refusing anything but exactly one occurrence of the compiled
+// pin on each. NestedFieldNoCopy, not the Nested* accessors: those
+// deep-copy, and the rewritten values must land in the object that
+// gets applied.
+func overrideOperatorDeploymentImages(obj *unstructured.Unstructured, image string) error {
+	rawContainers, _, err := unstructured.NestedFieldNoCopy(obj.Object, "spec", "template", "spec", "containers")
+	if err != nil {
+		return fmt.Errorf("reading the %s Deployment's containers: %w", OperatorDeployment, err)
+	}
+	containers, ok := rawContainers.([]any)
+	if !ok {
+		return fmt.Errorf("reading the %s Deployment's containers: not a list", OperatorDeployment)
+	}
+	imageSurfaces, envSurfaces := 0, 0
+	for _, c := range containers {
+		container, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		if current, _, _ := unstructured.NestedString(container, "image"); current == OperatorImage {
+			imageSurfaces++
+			container["image"] = image
+		}
+		rawEnv, _, err := unstructured.NestedFieldNoCopy(container, "env")
+		if err != nil {
+			return fmt.Errorf("reading the %s Deployment's container env: %w", OperatorDeployment, err)
+		}
+		env, ok := rawEnv.([]any)
+		if !ok {
+			continue
+		}
+		for _, e := range env {
+			entry, ok := e.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, _, _ := unstructured.NestedString(entry, "name"); name != "CONTROLLER_IMAGE" {
+				continue
+			}
+			envSurfaces++
+			if value, _, _ := unstructured.NestedString(entry, "value"); value != OperatorImage {
+				return fmt.Errorf("the %s Deployment's CONTROLLER_IMAGE env carries %q, want exactly the compiled pin %q — the substitution's anchor and the asset have drifted apart", OperatorDeployment, value, OperatorImage)
+			}
+			entry["value"] = image
+		}
+	}
+	if imageSurfaces != 1 {
+		return fmt.Errorf("the %s Deployment carries %d containers with the image %q, want exactly 1 — the substitution's anchor and the asset have drifted apart", OperatorDeployment, imageSurfaces, OperatorImage)
+	}
+	if envSurfaces != 1 {
+		return fmt.Errorf("the %s Deployment carries %d CONTROLLER_IMAGE env entries, want exactly 1 — the substitution's anchor and the asset have drifted apart", OperatorDeployment, envSurfaces)
+	}
+	return nil
+}
+
 // objectRef renders one object reference for error messages:
 // "kind namespace/name" for namespaced objects, "kind name" otherwise.
 func objectRef(obj *unstructured.Unstructured) string {

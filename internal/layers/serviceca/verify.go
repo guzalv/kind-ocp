@@ -58,9 +58,10 @@ const (
 
 // Verify checks the layer's postconditions and mutates nothing that
 // outlives the check: both Deployments Available with their rollout
-// complete and at least one available replica each, on the pinned
-// image, the ClusterOperator reporting Available=True and
-// Degraded=False
+// complete and at least one available replica each, on exactly the
+// effective image — the override where one is configured, the
+// compiled pin otherwise — the ClusterOperator reporting Available=True
+// and Degraded=False
 // (explicitly — an absent or Unknown Degraded is not health), the
 // published CA bundle a parseable CA inside its validity window, and
 // the annotation contract proven live — an annotated Service's minted
@@ -75,6 +76,14 @@ func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 // verify is Verify with an explicit read budget, so the bounded-read
 // regression test can drive it short.
 func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Duration) error {
+	// The effective image comes from the same settings Apply decoded
+	// (both Envs carry the resolved config), so Verify asserts what
+	// the create ran — an overridden cluster verified without its
+	// override fails naming the drift.
+	s, err := decodeSettings(env)
+	if err != nil {
+		return err
+	}
 	client, err := kube.NewClient(env.KubeconfigPath)
 	if err != nil {
 		return fmt.Errorf("building Kubernetes clients: %w", err)
@@ -88,8 +97,8 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Durat
 			problems = append(problems, problem)
 		}
 	}
-	add(checkDeployment(readCtx, client, OperatorNamespace, OperatorDeployment, "service-ca-operator"))
-	add(checkDeployment(readCtx, client, OperandNamespace, OperandDeployment, "service-ca-controller"))
+	add(checkDeployment(readCtx, client, OperatorNamespace, OperatorDeployment, "service-ca-operator", s.Images.Operator))
+	add(checkDeployment(readCtx, client, OperandNamespace, OperandDeployment, "service-ca-controller", s.Images.Operator))
 	add(checkClusterOperator(readCtx, client))
 	caPEM, caProblem := checkPublishedCA(readCtx, client)
 	add(caProblem)
@@ -122,21 +131,21 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Durat
 // checkDeployment reads one of the layer's Deployments and returns ""
 // when it is Available, its current generation's rollout complete, at
 // least one of its replicas available, and its named container running
-// the pinned image, or the failure named. Rollout completion is part
-// of the image check's evidence: mid-rollout the Available condition
-// is carried by the old template's replicas, so a Deployment whose
-// spec carries the pin can report Available while the previous image
-// still serves — only a completed rollout makes the pinned-reference
-// check a statement about what runs. The positive available-replica
-// count is a gate of its own because a Deployment scaled to zero
-// reports both a completed rollout and Available (zero available
-// satisfies zero desired — the deployment controller writes
+// exactly the effective image, or the failure named. Rollout
+// completion is part of the image check's evidence: mid-rollout the
+// Available condition is carried by the old template's replicas, so a
+// Deployment whose spec carries the pin can report Available while the
+// previous image still serves — only a completed rollout makes the
+// image-reference check a statement about what runs. The positive
+// available-replica count is a gate of its own because a Deployment
+// scaled to zero reports both a completed rollout and Available (zero
+// available satisfies zero desired — the deployment controller writes
 // MinimumReplicasAvailable at 0 ≥ 0) — valid Kubernetes, but not a
-// running service-ca, so it is refused, not probed. The image check
-// is the drift gate: the probe and every consumer trust what runs,
-// and a Deployment patched onto another reference is refused, not
-// probed.
-func checkDeployment(ctx context.Context, client *kube.Client, namespace, name, containerName string) string {
+// running service-ca, so it is refused, not probed. The image check is
+// the drift gate: the probe and every consumer trust what runs, and a
+// Deployment running a different reference than this configuration
+// pins is refused, not probed.
+func checkDeployment(ctx context.Context, client *kube.Client, namespace, name, containerName, wantImage string) string {
 	ref := namespace + "/" + name
 	d, err := client.Clientset.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -156,8 +165,8 @@ func checkDeployment(ctx context.Context, client *kube.Client, namespace, name, 
 		if c.Name != containerName {
 			continue
 		}
-		if c.Image != OperatorImage {
-			return fmt.Sprintf("the %s Deployment's %s container image is %q, want exactly the pinned %q — the reference the layer's render pins; a drifted reference is refused, not probed", ref, containerName, c.Image, OperatorImage)
+		if c.Image != wantImage {
+			return fmt.Sprintf("the %s Deployment's %s container image is %q, want exactly %q — the effective image this configuration pins (the compiled default, or its images.operator override); a drifted reference is refused, not probed", ref, containerName, c.Image, wantImage)
 		}
 		return ""
 	}

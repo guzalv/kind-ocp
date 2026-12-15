@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,6 +34,117 @@ import (
 	"github.com/guzalv/kind-ocp/internal/kube"
 	"github.com/guzalv/kind-ocp/layers"
 )
+
+// settingsFor decodes one layers-settings mapping for an Env.
+func settingsFor(t *testing.T, settingsYAML string) map[string]yaml.Node {
+	t.Helper()
+	var m map[string]yaml.Node
+	if err := yaml.Unmarshal([]byte(settingsYAML), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// overrideImages are shape-valid override digests for the tests: real
+// 64-hex digests on an example repository, different from the compiled
+// pins.
+var (
+	operatorOverride = "quay.io/example/mco@sha256:" + strings.Repeat("0a", 32)
+	sidecarOverride  = "quay.io/example/krbac@sha256:" + strings.Repeat("1b", 32)
+)
+
+// TestDecodeSettings pins the override surface's value rule: digest
+// refs accepted, everything else refused naming the layer and key,
+// and an absent section keeping the compiled pins.
+func TestDecodeSettings(t *testing.T) {
+	t.Run("defaults with no settings section", func(t *testing.T) {
+		s, err := decodeSettings(layers.Env{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Images.Operator != OperatorImage {
+			t.Errorf("images.operator = %q, want the compiled pin", s.Images.Operator)
+		}
+		if s.Images.KubeRbacProxy != KubeRbacProxyImage {
+			t.Errorf("images.kubeRbacProxy = %q, want the compiled pin", s.Images.KubeRbacProxy)
+		}
+	})
+
+	t.Run("digest overrides are accepted and reach their keys", func(t *testing.T) {
+		env := layers.Env{Settings: settingsFor(t,
+			"machine-config:\n  images:\n    operator: "+operatorOverride+"\n    kubeRbacProxy: "+sidecarOverride+"\n")}
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Images.Operator != operatorOverride {
+			t.Errorf("images.operator = %q, want the override", s.Images.Operator)
+		}
+		if s.Images.KubeRbacProxy != sidecarOverride {
+			t.Errorf("images.kubeRbacProxy = %q, want the override", s.Images.KubeRbacProxy)
+		}
+	})
+
+	t.Run("an empty section keeps the compiled pins", func(t *testing.T) {
+		env := layers.Env{Settings: settingsFor(t, "machine-config:\n  images: {}\n")}
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Images.Operator != OperatorImage || s.Images.KubeRbacProxy != KubeRbacProxyImage {
+			t.Errorf("effective images = %q/%q, want the compiled pins", s.Images.Operator, s.Images.KubeRbacProxy)
+		}
+	})
+
+	// Every non-digest value is refused naming the layer and key:
+	// deliberate policy (PLAN §3.2) — a drifted tag fails silently
+	// while a dead digest fails loudly. A repo:tag@sha256:… ref is
+	// accepted like a bare repo@sha256:… — the digest is the pull
+	// spec; the tag is decoration the pattern tolerates.
+	for _, tc := range []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"a floating tag", "operator", "quay.io/example/mco:5.2"},
+		{"a bare repository", "kubeRbacProxy", "quay.io/example/krbac"},
+		{"a short digest", "operator", "quay.io/example/mco@sha256:0123456789abcdef"},
+		{"an uppercase digest", "operator", "quay.io/example/mco@sha256:" + strings.Repeat("0A", 32)},
+		{"a malformed digest", "kubeRbacProxy", "quay.io/example/krbac@sha256:" + strings.Repeat("zz", 32)},
+		{"an empty value", "operator", ""},
+	} {
+		t.Run(tc.name+" is refused", func(t *testing.T) {
+			yaml := "machine-config:\n  images:\n    " + tc.key + ": \"" + tc.value + "\"\n"
+			_, err := decodeSettings(layers.Env{Settings: settingsFor(t, yaml)})
+			if err == nil {
+				t.Fatalf("decodeSettings(%s) = nil, want the refusal", tc.value)
+			}
+			if !strings.Contains(err.Error(), Name) || !strings.Contains(err.Error(), "images."+tc.key) {
+				t.Errorf("decodeSettings(%s) = %v, want the error naming the layer %q and the key images.%s", tc.value, err, Name, tc.key)
+			}
+		})
+	}
+
+	t.Run("a digest with a tag is accepted like a bare digest", func(t *testing.T) {
+		env := layers.Env{Settings: settingsFor(t,
+			"machine-config:\n  images:\n    operator: quay.io/example/mco:v1@sha256:"+strings.Repeat("0a", 32)+"\n")}
+		s, err := decodeSettings(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Images.Operator == OperatorImage {
+			t.Errorf("images.operator = the compiled pin, want the repo:tag@sha256 override")
+		}
+	})
+
+	t.Run("an unknown key is refused", func(t *testing.T) {
+		_, err := decodeSettings(layers.Env{Settings: settingsFor(t,
+			"machine-config:\n  images:\n    operator: "+operatorOverride+"\n  bogus: true\n")})
+		if err == nil || !strings.Contains(err.Error(), Name) {
+			t.Errorf("decodeSettings(unknown key) = %v, want a refusal naming the layer", err)
+		}
+	})
+}
 
 // pullSecretClient builds a fake clientset seeded with one optional
 // pull-secret.
@@ -354,7 +466,7 @@ func TestPrePullOperandImages(t *testing.T) {
 			t.Errorf("PullImage(%q) called on a single-node cluster; the pre-pull must be a no-op there", ref)
 			return nil
 		}
-		if err := prePullOperandImages(ctx, env, 0); err != nil {
+		if err := prePullOperandImages(ctx, env, 0, defaultSettings()); err != nil {
 			t.Fatalf("prePullOperandImages(single node) = %v, want nil", err)
 		}
 		if len(pulls) != 0 {
@@ -363,7 +475,7 @@ func TestPrePullOperandImages(t *testing.T) {
 	})
 
 	t.Run("worker-bearing cluster without the capability is refused", func(t *testing.T) {
-		err := prePullOperandImages(ctx, prePullEnv(nil), 1)
+		err := prePullOperandImages(ctx, prePullEnv(nil), 1, defaultSettings())
 		if err == nil || !strings.Contains(err.Error(), "1 worker node") ||
 			!strings.Contains(err.Error(), "no node image pull capability") {
 			t.Fatalf("prePullOperandImages(no capability) = %v, want a refusal naming the worker count and the missing capability", err)
@@ -372,7 +484,7 @@ func TestPrePullOperandImages(t *testing.T) {
 
 	t.Run("worker-bearing cluster pulls both pinned images", func(t *testing.T) {
 		var pulls []string
-		if err := prePullOperandImages(ctx, prePullEnv(&pulls), 2); err != nil {
+		if err := prePullOperandImages(ctx, prePullEnv(&pulls), 2, defaultSettings()); err != nil {
 			t.Fatalf("prePullOperandImages(workers) = %v, want nil", err)
 		}
 		want := []string{OperatorImage, KubeRbacProxyImage}
@@ -381,12 +493,25 @@ func TestPrePullOperandImages(t *testing.T) {
 		}
 	})
 
+	t.Run("an override pulls the effective pair", func(t *testing.T) {
+		var pulls []string
+		s := defaultSettings()
+		s.Images.Operator, s.Images.KubeRbacProxy = operatorOverride, sidecarOverride
+		if err := prePullOperandImages(ctx, prePullEnv(&pulls), 2, s); err != nil {
+			t.Fatalf("prePullOperandImages(override) = %v, want nil", err)
+		}
+		want := []string{operatorOverride, sidecarOverride}
+		if !slices.Equal(pulls, want) {
+			t.Errorf("pulls = %v, want the effective pair %v", pulls, want)
+		}
+	})
+
 	t.Run("a pull failure is named", func(t *testing.T) {
 		env := layers.Env{Log: slog.New(slog.DiscardHandler)}
 		env.PullImage = func(_ context.Context, ref string) error {
 			return errors.New("registry unreachable")
 		}
-		err := prePullOperandImages(ctx, env, 1)
+		err := prePullOperandImages(ctx, env, 1, defaultSettings())
 		if err == nil || !strings.Contains(err.Error(), OperatorImage) || !strings.Contains(err.Error(), "registry unreachable") {
 			t.Fatalf("prePullOperandImages(failing pull) = %v, want the reference and the cause", err)
 		}

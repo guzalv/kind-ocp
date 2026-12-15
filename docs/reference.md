@@ -79,7 +79,16 @@ explicit host, so it does not test hostless admission.
   deliberate exception is the machine-config layer's kube-rbac-proxy
   sidecar: it keeps the brancz v0.23.1 pin, a recorded security
   decision (PLAN §17; the bump procedure and its re-decision rule
-  live in [maintenance.md](maintenance.md#defaults-and-pins)).
+  live in [maintenance.md](maintenance.md#defaults-and-pins)). Both
+  layers' operator images and that sidecar are overridable by config,
+  digest-only — see
+  [Configuration](#configuration). A `kubeRbacProxy` override is the
+  one that bypasses the recorded brancz decision: the consumer
+  chooses it, and nothing re-evaluates the security record against
+  the overridden image. It also moves every rendered MachineConfig's
+  name — the render hashes the sidecar pin — so a cluster re-created
+  with a different sidecar digest carries differently named rendered
+  configurations.
 - **monitoring**'s NetworkPolicy provides default-deny ingress for
   the governing Service's pod set. Verify checks that policy and
   probes from one unrelated workload; another policy can allow
@@ -118,6 +127,13 @@ layers:                     # per-layer settings
   scc-admission:
     watchedNamespaces: [scc-probe]
     runAsUser: 1001
+  machine-config:
+    images:                  # digest-only overrides; defaults are the compiled pins
+      operator: quay.io/your-registry/mco@sha256:<64-hex>
+      kubeRbacProxy: quay.io/your-registry/kube-rbac-proxy@sha256:<64-hex>
+  service-ca:
+    images:
+      operator: quay.io/your-registry/sco@sha256:<64-hex>
 ```
 
 Wherever the `service-ca` layer also applies, `openshift-service-ca`
@@ -127,6 +143,36 @@ override that omits the name does not remove it (the override
 replaces only the user part of the list). The effective list is
 deduplicated in order — a name repeated in the override appears
 once.
+
+The `machine-config` and `service-ca` layers' `images` maps are the
+escape hatch for consumers with restricted networks or their own
+registries. Every value must be an exact digest reference,
+`repository@sha256:<64 lowercase hex>`; a floating tag, a bare
+repository, or a malformed digest is a validation error naming the
+layer and key, and an unknown key under the section is an error
+too. Tags are refused by design — the same policy as every other
+pin: a drifted tag fails silently while a dead digest fails loudly.
+(`repository:tag@sha256:…` is accepted; the digest is the pull
+spec.) `machine-config`'s `operator` key reaches the operator
+Deployment, its `--operator-image` arg, and the images.json entry
+that drives every operand the operator self-applies;
+`kubeRbacProxy` reaches the images.json entry rendered into the
+controller and daemon pods and every rendered node MachineConfig;
+`service-ca`'s `operator` reaches the operator Deployment, its
+`CONTROLLER_IMAGE` env (the operand runs the same image), and the
+synthetic ClusterVersion status.
+
+The effective image — the override where configured, the compiled
+pin otherwise — is what the layer applies everywhere the image runs
+and what `verify` asserts: the applied manifests, the pre-pulled
+images, the ClusterVersion status, and every image check derive
+from it. `create` and `verify` must therefore run with the same
+configuration: an overridden cluster verified with the default
+config fails naming the drift, and the reverse. Nothing scans an
+overridden executable — the scan discipline in
+[maintenance.md](maintenance.md#defaults-and-pins) covers the
+compiled defaults; an override is the consumer's trust decision,
+and a non-pullable override fails the rollout naming it.
 
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles
