@@ -86,7 +86,7 @@ func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	records, err := client.Create(ctx)
 	if err != nil {

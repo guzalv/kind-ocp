@@ -122,7 +122,7 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	// 1. Create with the layer applied: this run pays the docker build
 	// of the controller image and the image load into the node.
@@ -685,7 +685,7 @@ func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	records, err := client.Create(ctx)
 	if err != nil {

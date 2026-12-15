@@ -401,7 +401,7 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 	if previousID != "" && instanceID != previousID {
 		return state.Record{}, errors.New(
 			"the cluster with this name was replaced while this run was converging it " +
-				"(same name, different instance) — delete and re-create")
+				"(same name, different instance) — delete and re-create; " + recoverNote)
 	}
 	rec.InstanceID = instanceID
 	if err := c.store.WriteRecord(rec); err != nil {
@@ -475,7 +475,7 @@ func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, kub
 	if !found {
 		return state.Record{}, errors.New(
 			"cluster exists but is not managed by kind-ocp (no state record); " +
-				"if it is a leftover, delete it first")
+				"if it is a leftover, delete it first — " + recoverNote)
 	}
 	if rec.KindNodeImage != c.cfg.KindNodeImage {
 		return state.Record{}, fmt.Errorf(
@@ -500,7 +500,7 @@ func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, kub
 			"the state record for this cluster is not bound to a cluster instance " +
 				"(its create run was interrupted before the cluster identity was recorded); " +
 				"kind-ocp cannot prove the live cluster is the one it recorded — " +
-				"delete and re-create")
+				"delete and re-create; " + recoverNote)
 	}
 	live, err := c.clusterInstanceID(ctx, kubeconfigPath)
 	if err != nil {
@@ -509,7 +509,7 @@ func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, kub
 	if live != rec.InstanceID {
 		return state.Record{}, fmt.Errorf(
 			"existing cluster has the same name but is a different instance than the one in state " +
-				"(it was probably deleted and re-created outside kind-ocp) — delete and re-create")
+				"(it was probably deleted and re-created outside kind-ocp) — delete and re-create; " + recoverNote)
 	}
 	return rec, nil
 }
@@ -538,11 +538,51 @@ func (c *Client) clusterInstanceID(ctx context.Context, kubeconfigPath string) (
 	return kube.ClusterInstanceID(ctx, cs)
 }
 
+// DeleteOptions overrides Delete's defaults; the zero value is the
+// normal, proof-required run.
+type DeleteOptions struct {
+	// Recover removes every generated-shape cluster without the
+	// ownership proof — the recovery path for interrupted creates: a
+	// half-created cluster carries no record, and a create that died
+	// before the API answered leaves a record with no instance
+	// binding. Only the ownership proof is skipped: the state
+	// boundary, the pinned-tree checks, and the exact generated shape
+	// all still hold.
+	Recover bool
+}
+
+// ErrUnproven marks a delete refusal where kind-ocp cannot prove it
+// owns a cluster matching the prefix's generated shape. DeleteOptions
+// with Recover set removes exactly what these refusals protect.
+var ErrUnproven = errors.New("cannot prove kind-ocp owns every cluster matching this prefix")
+
+// recoverNote names the recovery path in every create refusal whose
+// remedy a plain delete cannot deliver: delete requires proof of
+// ownership, and the cluster these refusals leave behind cannot be
+// proven.
+const recoverNote = "kind-ocp delete --recover removes it without the ownership proof"
+
+// deleteRecovery closes a delete refusal: the run is all-or-nothing,
+// so the note can promise the failure state.
+const deleteRecovery = "nothing was deleted; re-run delete with --recover to remove it without the ownership proof"
+
 // Delete removes every cluster whose name has the exact generated shape
 // <prefix>-<positive integer> — including clusters left over from a run with
 // a larger count — and clears the whole per-prefix state directory. Names of
 // other prefixes are never touched, including overlapping ones. Both halves
 // are idempotent (AC-1.5).
+//
+// Deletion is proof-required: a live cluster is removed only when its state
+// record exists and is bound to the live cluster instance
+// (record.InstanceID equals the live kube-system UID, read through the
+// state-tree kubeconfig). Every matching cluster is proven before anything
+// is deleted, so the run is all-or-nothing: the wrong Docker context or a
+// same-named foreign cluster leaves both the cluster and the local records
+// intact, and one unproven candidate aborts the run wrapping ErrUnproven
+// and naming --recover. Records whose clusters are already gone (removed
+// outside kind-ocp) are cleaned up with the tree. DeleteOptions with
+// Recover set removes every matching cluster without the proof — the
+// recovery path for interrupted creates — returning what it removed.
 //
 // The state boundary is checked before any lifecycle side effect: a state
 // directory that exists but is not verifiably kind-ocp state is never
@@ -554,7 +594,11 @@ func (c *Client) clusterInstanceID(ctx context.Context, kubeconfigPath string) (
 // remove. When no state exists, the first handoff prepares the tree
 // exclusively, so state that appears in between is a refusal rather than an
 // adoption.
-func (c *Client) Delete(ctx context.Context) ([]string, error) {
+func (c *Client) Delete(ctx context.Context, opts ...DeleteOptions) ([]string, error) {
+	recover := false
+	for _, o := range opts {
+		recover = recover || o.Recover
+	}
 	removal, err := c.store.RemovableRoot()
 	if err != nil {
 		return nil, fmt.Errorf("refusing to delete: %w", err)
@@ -564,11 +608,23 @@ func (c *Client) Delete(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var deleted []string
+	var candidates []string
 	for _, name := range clusters {
 		if !config.IsGeneratedClusterName(c.cfg.Prefix, name) {
 			continue
 		}
+		candidates = append(candidates, name)
+	}
+	// Sorted: the run is all-or-nothing, so its refusal names the
+	// first unproven candidate deterministically.
+	sort.Strings(candidates)
+	if !recover {
+		if err := c.proveOwnership(ctx, removal, candidates); err != nil {
+			return nil, err
+		}
+	}
+	var deleted []string
+	for _, name := range candidates {
 		// The kubeconfig path is resolved and preflighted under the tree
 		// this deletion is pinned to, before it reaches the provisioner:
 		// kind's locking creates a missing parent directory 0755 — which
@@ -588,6 +644,46 @@ func (c *Client) Delete(ctx context.Context) ([]string, error) {
 		return deleted, err
 	}
 	return deleted, nil
+}
+
+// proveOwnership refuses the delete run when any candidate cannot be
+// proven kind-ocp's own: its state record must exist, be bound to a
+// cluster instance, and match the live cluster's identity read through
+// the state-tree kubeconfig. It runs before anything is deleted, so
+// the run is all-or-nothing: one unproven candidate leaves every
+// cluster and the whole state tree in place. Every refusal wraps
+// ErrUnproven and names the recovery path.
+func (c *Client) proveOwnership(ctx context.Context, removal *state.Removal, candidates []string) error {
+	for _, name := range candidates {
+		rec, found, err := removal.Record(name)
+		if err != nil {
+			return fmt.Errorf("refusing to delete: %w: reading the state record for %s failed: %w",
+				ErrUnproven, name, err)
+		}
+		if !found {
+			return fmt.Errorf("refusing to delete: %w: cluster %s matches the generated shape for prefix %q but has no kind-ocp state record (another Docker context, a foreign cluster, or an interrupted create); %s",
+				ErrUnproven, name, c.cfg.Prefix, deleteRecovery)
+		}
+		if rec.InstanceID == "" {
+			return fmt.Errorf("refusing to delete: %w: the state record for %s is not bound to a cluster instance (its create run was interrupted before the cluster identity was recorded); %s",
+				ErrUnproven, name, deleteRecovery)
+		}
+		kubeconfigPath, err := removal.CheckKubeconfig(name)
+		if err != nil {
+			return fmt.Errorf("refusing to delete: %w: reading the identity of %s through its state kubeconfig failed: %w; %s",
+				ErrUnproven, name, err, deleteRecovery)
+		}
+		live, err := c.clusterInstanceID(ctx, kubeconfigPath)
+		if err != nil {
+			return fmt.Errorf("refusing to delete: %w: reading the identity of %s failed: %w; %s",
+				ErrUnproven, name, err, deleteRecovery)
+		}
+		if live != rec.InstanceID {
+			return fmt.Errorf("refusing to delete: %w: the live cluster %s is a different instance than the one in state (it was probably deleted and re-created outside kind-ocp, or this is another Docker context's cluster); %s",
+				ErrUnproven, name, deleteRecovery)
+		}
+	}
+	return nil
 }
 
 // ClusterInfo describes one prefix-scoped cluster for list output.

@@ -76,7 +76,7 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	// 1. Create with the layer applied: this run pays the docker
 	// build of the webhook image and the image load into the node.
@@ -478,7 +478,7 @@ func TestCreateWithDuplicatedWatchedNamespaces(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	if _, err := client.Create(ctx); err != nil {
 		t.Fatalf("create with a duplicated watchedNamespaces override: %v", err)

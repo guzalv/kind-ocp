@@ -442,6 +442,28 @@ func clientsetFor(instanceID string, ready corev1.ConditionStatus) *fake.Clients
 	)
 }
 
+// seedManagedRecord plants what a finished create leaves behind for one
+// cluster — a complete record bound to the given instance and a private
+// kubeconfig — without running the provisioner. The kubeconfig's content
+// is irrelevant: the substituted test clientset never reads it.
+func seedManagedRecord(t *testing.T, client *Client, name, instanceID string) {
+	t.Helper()
+	if err := client.store.WriteRecord(state.Record{
+		Name:          name,
+		Context:       "kind-" + name,
+		Profile:       "minimal",
+		KindNodeImage: "kindest/node:test",
+		Status:        state.StatusComplete,
+		InstanceID:    instanceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(client.StateRoot(), "clusters", name)
+	if err := os.WriteFile(filepath.Join(dir, "kubeconfig"), []byte("seeded"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNewValidatesConfig(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	cfg.Prefix = "../escape"
@@ -1060,9 +1082,27 @@ func TestCreateReadinessTimeoutKeepsCluster(t *testing.T) {
 		t.Errorf("record = (%v, %v); the rejection must not rewrite it", rec, found)
 	}
 
-	// Delete recovers, and the next create starts from zero state.
-	if _, err := client.Delete(context.Background()); err != nil {
-		t.Fatalf("delete after the rejection: %v", err)
+	// A plain delete refuses the unbound record's live cluster; the
+	// recovery option is what removes it, and the next create starts
+	// from zero state.
+	_, err = client.Delete(context.Background())
+	if err == nil || !errors.Is(err, ErrUnproven) {
+		t.Fatalf("delete after the unbindable create = %v, want the unproven refusal", err)
+	}
+	if !strings.Contains(err.Error(), "not bound to a cluster instance") {
+		t.Errorf("error %q must name the unbound record", err)
+	}
+	if !strings.Contains(err.Error(), "--recover") {
+		t.Errorf("error %q must name the recovery path", err)
+	}
+	if !prov.clusters["p-1"] {
+		t.Error("the cluster must survive the refused delete")
+	}
+	if rec, found, _ := client.store.Record("p-1"); !found || rec.Status != state.StatusPending || rec.InstanceID != "" {
+		t.Errorf("record = (%v, %v); the refused delete must leave it intact", rec, found)
+	}
+	if _, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil {
+		t.Fatalf("recover delete after the refusal: %v", err)
 	}
 	records, err := client.Create(context.Background())
 	if err != nil {
@@ -1229,11 +1269,14 @@ func TestCreateRejectsReplacementAfterInterruptedCreate(t *testing.T) {
 func TestDeleteExactGeneratedShapeOnly(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	// p-3 and p-10 are leftovers from a run with a larger count; p-01, p-1a,
-	// and p-dev-1 are not generated names for this prefix.
+	// and p-dev-1 are not generated names for this prefix. Every
+	// generated-shape cluster carries a bound record, as any create run
+	// leaves behind.
 	prov := newFakeProvisioner("p-1", "p-2", "p-3", "p-10", "p-01", "p-1a", "p-dev-1", "px-1", "other-1")
 	client := newTestClient(t, cfg, layers.NewRegistry(), prov)
-	if err := client.store.WriteRecord(state.Record{Name: "p-1"}); err != nil {
-		t.Fatal(err)
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+	for _, name := range []string{"p-1", "p-2", "p-3", "p-10"} {
+		seedManagedRecord(t, client, name, testInstanceID)
 	}
 
 	deleted, err := client.Delete(context.Background())
@@ -1257,6 +1300,199 @@ func TestDeleteExactGeneratedShapeOnly(t *testing.T) {
 	if err != nil || len(deleted) != 0 {
 		t.Errorf("second Delete() = (%v, %v), want (empty, nil)", deleted, err)
 	}
+}
+
+// Delete is proof-required: a live cluster is removed only when its
+// record exists, is bound, and matches the live instance — the wrong
+// Docker context or a same-named foreign cluster leaves both the
+// cluster and the local records intact, one unproven candidate aborts
+// the whole run, and DeleteOptions.Recover is the recovery path.
+func TestDeleteProvesOwnership(t *testing.T) {
+	t.Run("proven clusters are deleted, records and all", func(t *testing.T) {
+		cfg := testConfig(t, 2, "minimal")
+		prov := newFakeProvisioner("p-1", "p-2")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+		seedManagedRecord(t, client, "p-2", testInstanceID)
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(deleted, []string{"p-1", "p-2"}) {
+			t.Errorf("deleted = %v, want both proven clusters", deleted)
+		}
+		if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
+			t.Error("state dir must be removed")
+		}
+		// Re-delete is a no-op: absent clusters and absent state are
+		// not errors.
+		if deleted, err := client.Delete(context.Background()); err != nil || len(deleted) != 0 {
+			t.Errorf("second Delete() = (%v, %v), want (none, nil)", deleted, err)
+		}
+	})
+
+	t.Run("no record leaves the cluster and the records intact", func(t *testing.T) {
+		// The wrong-Docker-context shape: a live generated-shape
+		// cluster this state tree says nothing about.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete with no record = %v, want the unproven refusal", err)
+		}
+		if !strings.Contains(err.Error(), "no kind-ocp state record") {
+			t.Errorf("error %q must name the missing record", err)
+		}
+		if !strings.Contains(err.Error(), "--recover") {
+			t.Errorf("error %q must name the recovery path", err)
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the cluster must survive the refusal, nothing deleted")
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("the refusal must leave no state behind (the proof pass creates nothing)")
+		}
+	})
+
+	t.Run("foreign same-named cluster survives with the records intact", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		seedManagedRecord(t, client, "p-1", "uid-original")
+		// The name now fronts a different instance than the recorded
+		// one.
+		client.clientset = func(string) (kubernetes.Interface, error) {
+			return clientsetFor("uid-foreign", corev1.ConditionTrue), nil
+		}
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete against a foreign same-named cluster = %v, want the unproven refusal", err)
+		}
+		if !strings.Contains(err.Error(), "different instance") {
+			t.Errorf("error %q must name the instance mismatch", err)
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the foreign cluster must survive the refusal")
+		}
+		rec, found, err := client.store.Record("p-1")
+		if err != nil || !found || rec.InstanceID != "uid-original" {
+			t.Errorf("record = (%v, %v, %v); the refusal must leave it intact", rec, found, err)
+		}
+	})
+
+	t.Run("unreadable identity refuses", func(t *testing.T) {
+		// A bound record whose kubeconfig is gone: the identity cannot
+		// be read, so nothing is proven.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Status: state.StatusComplete, InstanceID: testInstanceID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete with an unreadable identity = %v, want the unproven refusal", err)
+		}
+		if !strings.Contains(err.Error(), "reading the identity of p-1") {
+			t.Errorf("error %q must name the identity read failure", err)
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the cluster must survive the refusal")
+		}
+	})
+
+	t.Run("one unproven candidate aborts the whole run", func(t *testing.T) {
+		cfg := testConfig(t, 2, "minimal")
+		prov := newFakeProvisioner("p-1", "p-2")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+		// p-2 has no record.
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete with one unproven candidate = %v, want the refusal", err)
+		}
+		if !prov.clusters["p-1"] || !prov.clusters["p-2"] || len(prov.deleted) != 0 {
+			t.Error("nothing may be deleted when one candidate is unproven")
+		}
+		if rec, found, _ := client.store.Record("p-1"); !found || rec.InstanceID != testInstanceID {
+			t.Errorf("record = (%v, %v); the refusal must leave state intact", rec, found)
+		}
+		if _, serr := os.Stat(client.StateRoot()); serr != nil {
+			t.Errorf("state tree must survive the refusal: %v", serr)
+		}
+	})
+
+	t.Run("recover removes what the refusal protected", func(t *testing.T) {
+		// The interrupted-create shape: an unbound pending record and
+		// its live cluster. Plain delete refuses; recover removes both
+		// halves and stays idempotent.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Status: state.StatusPending, // unbound
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) || !strings.Contains(err.Error(), "not bound") {
+			t.Fatalf("plain Delete against the unbound record = %v, want the unbound refusal", err)
+		}
+		deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
+		if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
+			t.Fatalf("recover Delete = (%v, %v), want ([p-1], nil)", deleted, err)
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("state dir must be removed by the recovery")
+		}
+		if deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil || len(deleted) != 0 {
+			t.Errorf("second recover Delete = (%v, %v), want (none, nil)", deleted, err)
+		}
+	})
+
+	t.Run("bound leftovers from a larger count still delete", func(t *testing.T) {
+		// p-2 is beyond this config's count but carries a bound
+		// record, as a create with a larger count left behind.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1", "p-2")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+		seedManagedRecord(t, client, "p-2", testInstanceID)
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil || !slices.Equal(deleted, []string{"p-1", "p-2"}) {
+			t.Fatalf("Delete with a bound leftover = (%v, %v), want both clusters", deleted, err)
+		}
+	})
+
+	t.Run("records whose clusters are gone are cleaned up", func(t *testing.T) {
+		// Nothing live: the tree (absent-cluster records included) is
+		// removed without needing any proof.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil || len(deleted) != 0 {
+			t.Fatalf("Delete with only records = (%v, %v), want (none, nil)", deleted, err)
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("the record tree must be removed with nothing live")
+		}
+	})
 }
 
 func TestListMergesStateAndProvider(t *testing.T) {
@@ -2340,9 +2576,10 @@ func TestClientSnapshotsConfig(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := newFakeProvisioner("p-1", "p-2", "other-1")
 	client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	originalRoot := client.StateRoot()
-	if err := client.store.WriteRecord(state.Record{Name: "p-1"}); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"p-1", "p-2"} {
+		seedManagedRecord(t, client, name, testInstanceID)
 	}
 
 	cfg.Prefix = "other"
@@ -2422,8 +2659,10 @@ func (k *kindLockProvisioner) Delete(ctx context.Context, name string, kubeconfi
 }
 
 // Deleting through a state root that does not exist yet must still
-// succeed: the state dir is ensured 0700 before the kubeconfig path
-// reaches the provisioner, so kind's 0755 parent creation never fires.
+// succeed in recovery mode: the state dir is ensured 0700 before the
+// kubeconfig path reaches the provisioner, so kind's 0755 parent
+// creation never fires. (Normal mode refuses this shape — a live
+// cluster with no record is unproven.)
 func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := &kindLockProvisioner{Provisioner: newFakeProvisioner("p-1")}
@@ -2432,9 +2671,9 @@ func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 		t.Fatalf("precondition: no state may exist, got %v", err)
 	}
 
-	deleted, err := client.Delete(context.Background())
+	deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
 	if err != nil {
-		t.Fatalf("Delete with absent state and a live cluster = %v, want success", err)
+		t.Fatalf("recover Delete with absent state and a live cluster = %v, want success", err)
 	}
 	if !slices.Equal(deleted, []string{"p-1"}) {
 		t.Errorf("deleted = %v, want [p-1]", deleted)
@@ -2444,7 +2683,7 @@ func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 		t.Errorf("state dir must not linger after delete: %v", err)
 	}
 	// Second delete stays a no-op.
-	if deleted, err := client.Delete(context.Background()); err != nil || len(deleted) != 0 {
+	if deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil || len(deleted) != 0 {
 		t.Errorf("second Delete() = (%v, %v), want (none, nil)", deleted, err)
 	}
 }
@@ -2484,15 +2723,16 @@ func TestDeletePreservesUnrecognizedStateDirectory(t *testing.T) {
 	}
 
 	// Once the foreign directory is gone, delete recovers fully and
-	// stays idempotent.
+	// stays idempotent (recovery mode: no records exist to prove the
+	// live cluster with).
 	if err := os.RemoveAll(client.StateRoot()); err != nil {
 		t.Fatal(err)
 	}
-	deleted, err := client.Delete(context.Background())
+	deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
 	if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
 		t.Fatalf("Delete after removing the foreign directory = (%v, %v), want ([p-1], nil)", deleted, err)
 	}
-	if deleted, err := client.Delete(context.Background()); err != nil || len(deleted) != 0 {
+	if deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil || len(deleted) != 0 {
 		t.Errorf("second Delete() = (%v, %v), want (none, nil)", deleted, err)
 	}
 	if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
@@ -2658,6 +2898,15 @@ func TestDeleteRefusesUnsafeKubeconfigBeforeProviderCall(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner("p-1")
 	client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+	// A bound record, so the proof pass reaches the kubeconfig check —
+	// the refusal under test is the unsafe file's, not a missing
+	// record's.
+	if err := client.store.WriteRecord(state.Record{
+		Name: "p-1", Status: state.StatusComplete, InstanceID: testInstanceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	plantKubeconfig(t, client, "p-1", func(path string) {
 		if err := os.WriteFile(path, []byte("cached"), 0o644); err != nil {
 			t.Fatal(err)
@@ -2772,6 +3021,7 @@ func TestDeleteRefusesRootSwitchMidDelete(t *testing.T) {
 		},
 	}
 	deleteClient := newTestClient(t, cfg, layers.NewRegistry(), hooked)
+	deleteClient.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 
 	_, err := deleteClient.Delete(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "will not act on a tree it did not verify") {
@@ -2794,6 +3044,7 @@ func TestDeleteRefusesRootSwitchMidDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	retry := newTestClient(t, cfg, layers.NewRegistry(), newFakeProvisioner("p-1"))
+	retry.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	deleted, err := retry.Delete(context.Background())
 	if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
 		t.Fatalf("Delete after pointing the alias back = (%v, %v), want ([p-1], nil)", deleted, err)
@@ -2835,6 +3086,7 @@ func TestDeleteRefusesReplacedStateRootMidDelete(t *testing.T) {
 		},
 	}
 	deleteClient := newTestClient(t, cfg, layers.NewRegistry(), hooked)
+	deleteClient.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 
 	_, err := deleteClient.Delete(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "it was replaced") {
@@ -2867,6 +3119,7 @@ func TestDeleteJudgesStateAfterARetiredRemovalAnew(t *testing.T) {
 	// The first delete finishes: the tree is gone and the removal is
 	// retired when Delete returns.
 	first := newTestClient(t, cfg, layers.NewRegistry(), newFakeProvisioner("p-1"))
+	first.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	if deleted, err := first.Delete(context.Background()); err != nil || !slices.Equal(deleted, []string{"p-1"}) {
 		t.Fatalf("first Delete = (%v, %v), want ([p-1], nil)", deleted, err)
 	}

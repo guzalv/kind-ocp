@@ -670,6 +670,69 @@ func (r *Removal) KubeconfigPath(name string) (string, error) {
 	return path, nil
 }
 
+// Record returns the cluster's record read through the tree this
+// removal is pinned to. found is false when no record exists; that is
+// not an error. The read is pinned and read-only: a removal that
+// captured no root (no state existed) holds no records, and the tree
+// is checked against the held handle first — a replaced or gone root
+// is a refusal, never a silent switch to whatever now sits at the
+// pinned path. Nothing is created, so a delete that has proven
+// nothing yet leaves no state behind.
+func (r *Removal) Record(name string) (rec Record, found bool, err error) {
+	if r.root == "" {
+		return Record{}, false, nil
+	}
+	if err := r.requirePinnedRoot(); err != nil {
+		return Record{}, false, err
+	}
+	dir, err := r.store.walkResolved(r.root, []string{clustersDir, name}, false)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Record{}, false, nil
+		}
+		return Record{}, false, err
+	}
+	path := filepath.Join(dir, recordName)
+	if err := fscheck.CheckPrivateFile(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Record{}, false, nil
+		}
+		return Record{}, false, err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Record{}, false, err
+	}
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return Record{}, false, fmt.Errorf("parsing record %s: %w", path, err)
+	}
+	return rec, true, nil
+}
+
+// CheckKubeconfig verifies the cluster's kubeconfig through the tree
+// this removal is pinned to and returns its fully-resolved path — the
+// read-only twin of KubeconfigPath: it never creates the cluster
+// directory, so reading a cluster's identity before deleting it
+// leaves no state behind. A missing chain or file is an error
+// wrapping fs.ErrNotExist.
+func (r *Removal) CheckKubeconfig(name string) (string, error) {
+	if r.root == "" {
+		return "", fmt.Errorf("no kind-ocp state tree to read %s's kubeconfig from: %w", name, fs.ErrNotExist)
+	}
+	if err := r.requirePinnedRoot(); err != nil {
+		return "", err
+	}
+	dir, err := r.store.walkResolved(r.root, []string{clustersDir, name}, false)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, kubeconfigName)
+	if err := fscheck.CheckPrivateFile(path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // requirePinnedRoot verifies, immediately before a handoff, that the
 // directory at the pinned root is still the one this removal verified
 // or prepared. A root that is gone is a refusal — the handoff will not

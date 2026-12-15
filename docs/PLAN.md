@@ -293,16 +293,30 @@ deleted and re-created under the same name is a different instance, and
 reuse or verify compares the live ID against the record's so a same-named
 replacement is never trusted. An unbound record (its create run was
 interrupted before the API answered) is never adopted either: the name
-alone proves nothing, so reuse is rejected and recovery is delete and
-re-create. `delete` removes every
+alone proves nothing, so reuse is rejected and recovery is delete
+(`--recover`) and re-create. `delete` removes every
 kind cluster whose name has the exact generated shape
 `<prefix>-<positive integer>` — queried from the provisioner, not from
 state, and independent of the current count, so leftovers from a larger
 count go too while overlapping prefixes (`team` vs `team-dev-1`) and
 foreign names are never touched — **and** deletes the whole per-prefix
-state directory. That closes the PoC's stale-state bug: a
-`create` after `delete` starts from zero. Delete is idempotent; absent
-clusters and absent state are not errors.
+state directory. Deletion is proof-required: a live cluster is removed
+only when its state record exists and is bound to the live instance
+(`record.InstanceID` equals the live kube-system UID, read through the
+state-tree kubeconfig). Every matching cluster is proven before
+anything is deleted — the run is all-or-nothing, so the wrong Docker
+context or a same-named foreign cluster leaves both the cluster and
+the local records intact, and one unproven candidate aborts the run
+(wrapping `kindocp.ErrUnproven`) naming `--recover`, the opt-in flag
+that removes every matching cluster without the proof — the recovery
+path for interrupted creates, since a half-created cluster carries no
+record and a run that died before the API answered leaves an unbound
+one; the CLI prints the exact `--recover` command on the refusal.
+Records whose clusters are already gone (removed outside kind-ocp)
+are cleaned up with the tree — a run with nothing live and nothing
+provable removes the tree alone. That closes the PoC's stale-state
+bug: a `create` after `delete` starts from zero. Delete is
+idempotent; absent clusters and absent state are not errors.
 
 ### 3.5 Provisioning flow
 
@@ -769,6 +783,13 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **Pin drifts: the CO dev-feed repin and the StackRox chart pins.** Done — history: docs/agent-worklog/pin-drifts.md.
 - [x] **StackRox proof: the compliance-profile never reports.** Done — history: docs/agent-worklog/stackrox-compliance-proof.md (the 2026-12-12 diagnosis was refuted 2026-12-14: root cause host-disk-full, not an upstream bug).
 - [x] **Narrow the daemon preflight to this suite's own run.** Done — design: docs/design/daemon-preflight.md; history: docs/agent-worklog/daemon-preflight-narrowing.md.
+- [x] **Delete proves ownership (review must-1, 2026-12-15 production-readiness round).** Done — standing design: §3.4; history: docs/agent-worklog/review-findings-hardening.md.
+- [ ] **Refuse OpenShift behavior the shim cannot provide (review must-2).** The route-shim admits a weighted Route as primary-only today: reject non-empty `alternateBackends` at the decision core with an explicit reason (weighted splitting is router behavior the NodePort shim cannot provide), a negative test at the decision and reconcile level (a 50/50 route must end Admitted=False with the refusal), no weighted routing implemented. State the boundary distinctions where a new reader meets them: UID injection is not SCC enforcement, a NodePort is not an OpenShift router, a rendered MachineConfig is not a remediated node (README quick start, docs/reference.md#scope-and-limitations).
+- [ ] **Validate the requested feature set before provisioning (review must-3).** planClusters rejects, before any provisioner call: unknown `layers:` settings sections, naming them (a `layers.scc-admisson` typo is an error, not a silently ignored key); invalid settings of *selected* layers, decoded strictly with defaults pre-filled (unselected-layer settings stay apply-time, per the round's non-goal); missing composition prerequisites, naming the missing layer rather than silently adding it (monitoring needs olm; verify olm→node-labels while there). Acceptance: each bad config fails create with zero provisioner calls and no state change.
+- [ ] **Atomic record.json writes (review should-8).** WriteRecord switches to the SetExpectedClusters pattern — temp file (0600, same directory) + rename — so a reader sees the previous complete record or the new one, never partial JSON. CheckWriteTarget preflight and the refusal semantics stay; a failed write leaves the previous record intact and no temp file behind.
+- [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
+- [ ] **Reproducible explicitly-selected inputs (review should-7).** install.sh rejects an explicitly empty `--version ''` (absent flag still resolves latest; test in tools/release/install_test.go). The OLM version override requires reviewed hashes for both release manifests: new `crdManifestsDigest`/`olmManifestsDigest` settings, sha256-verified before anything is applied with cluster-admin credentials; missing or unverified digests fail closed with the remedy; the default keeps the compiled, reviewed table. Tests: no digests → error before any apply; correct digests → applies; wrong digest → fails.
+- [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.
 
 ## 8. Consumer GitHub Actions — design record
 

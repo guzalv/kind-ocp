@@ -10,6 +10,7 @@ import (
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/builtin"
 	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
+	"github.com/guzalv/kind-ocp/kindocp"
 )
 
 // TestServiceCALayer is the service-serving-cert roadmap item's
@@ -46,7 +47,7 @@ func TestServiceCALayer(t *testing.T) {
 	// The cleanup is registered before the create, not after it
 	// succeeds: a create that fails mid-run (a pull, a layer apply)
 	// must not leave its cluster standing as the next suite's orphan.
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	records, err := client.Create(ctx)
 	if err != nil {
