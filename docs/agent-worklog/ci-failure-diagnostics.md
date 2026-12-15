@@ -105,11 +105,97 @@ never printed.
 
 ### Follow-ups
 - Placement (orchestrator, normal session):
-  `git mv tools/ci/workflow-staging.yaml .github/workflows/ci.yaml`,
-  push the branch, hosted PR run as the live proof.
+  `git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml`
+  (the `-f` is required — the destination is a tracked file that
+  exists; corrected 2026-12-16, see the next entry), verify the
+  staging path is gone, push the branch, hosted PR run as the live
+  proof.
 - Branch protection on main names the old `integration (Docker)`
   check; the maintainer must add `integration core (Docker)` and
   `integration proofs (Docker)` at merge.
 - Re-check hosted split-job durations after the first nightly on
   main; retune budgets only with a recorded run (the contract test
   enforces the invariant whatever the numbers).
+
+## 2026-12-16 — review fixes: bounded capture, make-expanded contract, executable placement (run_00mxpabc6k, branch cidiag-round)
+
+**Status:** Review returned changes_requested on e757523 with three
+P1s and a P2; this entry lands the fixes. The `.github` placement
+stays pending exactly as before.
+
+### What
+- `test/integration/failure_diagnostics_test.go`: the capture's
+  daemon-reachable queries now run only through paths that honor the
+  2-minute budget. The live inventory goes through the preflight's
+  cancellable docker CLI probe (`docker ps -a` over kind's cluster
+  label — the same query kind's own List makes; the label const is
+  now exported as `provider/kind.KindClusterLabel`), because kind's
+  library List ignores its context and a wedged daemon could hold
+  cleanup past the budget. The kubeconfig comes from the state cache
+  only (`CachedKubeconfig`); the capture never re-exports through
+  kind's context-free path. The state records and host-disk headroom
+  are local reads that render whatever the daemon did — a listing
+  error no longer skips the disk measurement. Pod rendering includes
+  InitContainerStatuses (an init image's pull failure) and bounds
+  the whole rendered line at 1000 bytes. A committed Dockerless
+  regression (TestFailureDiagnosticsBoundsAndOrder) drives the real
+  Delete wrapper with stalling, erroring, and answering PATH shims
+  over the docker CLI plus a recording provisioner, and pins the
+  degradation lines, the budget, and capture-before-delete ordering;
+  a passing run's silence is pinned too. The wrapper keeps the
+  single Delete hook (the review's design note: a helper-registered
+  capture runs too late under LIFO).
+- `test/integration/ci_contract_test.go`: the custom Makefile parser
+  is gone. The guard expands the four go-test targets
+  (`test`, `integration`, `integration-core`, `integration-proofs`)
+  through `make -n` — variables and `$$` resolved, nothing executed,
+  `GO` forced — and validates the expanded command, so the budgets
+  it checks are exactly the ones make would run. It now refuses
+  `-timeout 0`/`0s` (which disables Go's deadline; a positive
+  duration is required), headroom computed by minute truncation
+  (durations are compared exactly: 60m59s under 65m fails with
+  4m1s of headroom), and a workflow that runs no
+  `make integration-core` or no `make integration-proofs` while the
+  Makefile targets remain (the split must be wired into the
+  workflow). The mutation table grew to 22 cases against scratch
+  Makefiles expanded by the same make path, adding zero-timeout,
+  fractional-headroom, missing-job, and missing-step mutations. The
+  guard fails closed without `make` on PATH.
+- `Makefile`: the two split recipes share one `PROOF_TESTS` variable
+  instead of two literal copies of the pattern — the variable is
+  what the make -n expansion reads, so the halves cannot drift.
+- `tools/ci/workflow-staging.yaml`, design §18, and the follow-ups
+  above: the placement command is now `git mv -f` — the destination
+  is a tracked file that exists, and git-mv(1) refuses to overwrite
+  an existing destination without `-f`; the plain `git mv` recorded
+  before was not executable as written. All three places also record
+  the post-move verification: the staging path must be gone, or a
+  leftover copy would silently shadow the live workflow for the
+  contract test.
+- design §18: fixed the inverted budget wording — the Go deadline
+  must sit at most (never above) its job's timeout-minutes minus
+  headroom — and updated the capture and contract-test sections to
+  the mechanism as it now stands.
+
+### Verification (Dockerless; the parallel recipe round holds the daemon)
+- `go vet` clean tagged and untagged; `gofmt` clean.
+- Contract: TestCIContractHolds green reading the staged file against
+  the real Makefile; all 22 mutations bite with the expected
+  violation text. The dual-path fallback was re-proven live: with the
+  staged copy moved aside the guard read `.github/workflows/ci.yaml`
+  and failed naming the 90-minute-job / 180-minute-Go inversion
+  verbatim, then passed again on restore.
+- Diagnostics: TestFailureDiagnosticsBoundsAndOrder green — the
+  stalled-inventory case completes its delete in ~0.8 s against a
+  750 ms test budget, renders the record line and the host-disk line
+  despite the stall, and proves capture-before-delete ordering in a
+  shared event log; the error case degrades naming the docker
+  failure; the working case scopes to the prefix and never
+  re-exports a kubeconfig; the passing case asks the CLI nothing.
+  Renderer unit tests green (init-container pull failure rendered;
+  8-container flood line bounded at the 1000-byte cut plus marker).
+
+### Hosted evidence (unchanged slot)
+- Still pending the placement: run URLs, split-job durations, and a
+  deliberately-failing run's captured diagnostics — recorded here by
+  the orchestrator or a follow-up round.

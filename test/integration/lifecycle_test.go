@@ -154,7 +154,7 @@ func testClientAt(t *testing.T, prefix, stateRoot string, tweak func(*config.Con
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &diagnosticsClient{Client: client, t: t}, cfg
+	return &diagnosticsClient{Client: client, t: t, prefix: prefix}, cfg
 }
 
 // TestCreateDeleteLifecycle exercises the minimal-profile lifecycle end to

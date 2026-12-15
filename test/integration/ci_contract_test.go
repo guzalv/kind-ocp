@@ -13,12 +13,22 @@ package integration
 // in a normal session after this round's gates pass. readCIWorkflow
 // picks the staged copy while it exists and falls back to the placed
 // file once the move lands, so the move needs no test edit.
+//
+// The Makefile side is not parsed by hand: the guard expands each
+// known go-test target through `make -n` (dry run — variables and $$
+// resolved, nothing executed) and validates the expanded command, so
+// the budgets it checks are exactly the ones make would run. That is
+// also what makes the headroom check exact: durations are compared as
+// durations, never truncated to whole minutes, and a `-timeout` that
+// is missing, unit-less, or zero (which disables Go's deadline
+// outright) is refused.
 
 import (
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -57,6 +67,13 @@ const (
 	jobHeadroomMinutes = 5
 )
 
+// goTestTargets are the Makefile targets that run go test. They are
+// enumerated, not discovered: the guard expands each through make -n
+// and validates what comes back, so a target that stops running go
+// test, stops expanding, or takes an unrecognized shape is a refusal,
+// never a silent gap.
+var goTestTargets = []string{"test", "integration", coreTarget, proofsTarget}
+
 // ciStepShape is the subset of a workflow step the guard asserts.
 type ciStepShape struct {
 	Uses string `yaml:"uses"`
@@ -81,93 +98,82 @@ type ciShape struct {
 	Jobs        map[string]ciJobShape `yaml:"jobs"`
 }
 
-// makeTarget is one Makefile target the guard parsed.
-type makeTarget struct {
-	// goTimeout is the target's go test -timeout; zero when the target
-	// runs no go test.
-	goTimeout time.Duration
-	// goTestLines counts recipe lines that run go test: more than one
-	// is a shape this parser does not recognize.
-	goTestLines int
-	// skipPattern and runPattern carry the -skip/-run values verbatim
-	// (with Makefile $$ escaping left in place — both sides of the
-	// partition comparison read the same file).
+// expandedTarget is one Makefile target as make itself expands it:
+// the dry-run recipe lines, and — when the recipe runs go test — the
+// deadline and partition flags the guard validates.
+type expandedTarget struct {
+	lines []string
+	// hasGoTest reports that the recipe runs one `go test` invocation
+	// in the supported shape; goTimeout is its explicit -timeout.
+	hasGoTest   bool
+	goTimeout   time.Duration
 	skipPattern string
 	runPattern  string
 }
 
-// parseMakefile reads the targets that can run from a recipe line. The
-// parse is strict on purpose: a recipe shape it does not recognize is
-// an error, never a guess — the guard's whole value is failing loudly
-// when the shape changes.
-func parseMakefile(body string) (map[string]*makeTarget, error) {
-	targets := map[string]*makeTarget{}
-	var current string
-	for _, raw := range strings.Split(body, "\n") {
-		switch {
-		case strings.HasPrefix(raw, "\t"):
-			// A recipe line of the current target.
-			if current == "" {
-				return nil, fmt.Errorf("Makefile: recipe line before any target: %q", strings.TrimSpace(raw))
-			}
-			t := targets[current]
-			fields := strings.Fields(raw)
-			runsGoTest := false
-			for i, f := range fields {
-				if f != "test" || i == 0 {
-					continue
-				}
-				if prev := fields[i-1]; prev == "$(GO)" || prev == "go" {
-					runsGoTest = true
-					break
-				}
-			}
-			if !runsGoTest {
-				continue
-			}
-			t.goTestLines++
-			if t.goTestLines > 1 {
-				return nil, fmt.Errorf("Makefile: target %s runs go test in more than one recipe line — a shape the ci contract does not recognize", current)
-			}
-			timeout, err := findGoTimeout(fields)
-			if err != nil {
-				return nil, fmt.Errorf("Makefile: target %s: %v", current, err)
-			}
-			t.goTimeout = timeout
-			for i, f := range fields {
-				switch f {
-				case "-skip":
-					if i+1 >= len(fields) {
-						return nil, fmt.Errorf("Makefile: target %s: -skip with no value", current)
-					}
-					t.skipPattern = strings.Trim(fields[i+1], `'"`)
-				case "-run":
-					if i+1 >= len(fields) {
-						return nil, fmt.Errorf("Makefile: target %s: -run with no value", current)
-					}
-					t.runPattern = strings.Trim(fields[i+1], `'"`)
-				}
-			}
-		case raw != "" && !strings.HasPrefix(raw, "\t") && !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "#"):
-			name, _, isTarget := strings.Cut(raw, ":")
-			if !isTarget || name == "" || strings.ContainsAny(name, "=$") {
-				// An assignment, a directive, or not a target line.
-				continue
-			}
-			current = strings.TrimSpace(name)
-			if _, ok := targets[current]; ok {
-				return nil, fmt.Errorf("Makefile: target %s defined twice", current)
-			}
-			targets[current] = &makeTarget{}
+// expandMakeTarget runs `make -n` for one target and validates the
+// expanded recipe. GO is forced on the command line so a stray GO in
+// the environment cannot change what the guard reads. Dry run means
+// nothing executes: make prints the commands it would run, variables
+// and $$ already expanded.
+func expandMakeTarget(mkPath, target string) (*expandedTarget, error) {
+	out, err := exec.Command("make", "-n", "-f", mkPath, "GO=go", target).Output()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			return nil, fmt.Errorf("make -n %s failed: %s", target, firstStderrLine(ee.Stderr))
+		}
+		return nil, fmt.Errorf("make -n %s failed: %v", target, err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(out), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
 		}
 	}
-	return targets, nil
+	if len(lines) == 0 {
+		// No recipe to validate (a target with only prerequisites,
+		// say): it runs no go test and carries no deadline.
+		return &expandedTarget{lines: lines}, nil
+	}
+	if len(lines) > 1 {
+		return nil, fmt.Errorf("target %s expands to %d recipe lines — the ci contract does not recognize that shape", target, len(lines))
+	}
+	et := &expandedTarget{lines: lines}
+	fields := strings.Fields(lines[0])
+	if len(fields) < 2 || fields[0] != "go" || fields[1] != "test" {
+		// A recipe that runs something else: no go test, no deadline.
+		return et, nil
+	}
+	et.hasGoTest = true
+	timeout, err := findGoTimeout(fields)
+	if err != nil {
+		return nil, fmt.Errorf("target %s: %v", target, err)
+	}
+	et.goTimeout = timeout
+	for i, f := range fields {
+		switch f {
+		case "-skip":
+			if i+1 >= len(fields) {
+				return nil, fmt.Errorf("target %s: -skip with no value", target)
+			}
+			et.skipPattern = strings.Trim(fields[i+1], `'"`)
+		case "-run":
+			if i+1 >= len(fields) {
+				return nil, fmt.Errorf("target %s: -run with no value", target)
+			}
+			et.runPattern = strings.Trim(fields[i+1], `'"`)
+		}
+	}
+	return et, nil
 }
 
-// findGoTimeout extracts the -timeout a go test recipe line carries.
-// An explicit budget is required: the guard exists to keep every Go
-// deadline visible and under its job's, and Go's implicit default is
-// invisible in the file the guard reads.
+// findGoTimeout extracts the -timeout of an expanded go test command.
+// An explicit, unit-ful, positive budget is required: the guard exists
+// to keep every Go deadline visible and under its job's, and Go's
+// implicit default is invisible in the file the guard reads while a
+// zero value disables the deadline outright — the one case where a
+// hang reports nothing at all.
 func findGoTimeout(fields []string) (time.Duration, error) {
 	for i, f := range fields {
 		if f != "-timeout" {
@@ -179,6 +185,9 @@ func findGoTimeout(fields []string) (time.Duration, error) {
 		d, err := parseGoDuration(fields[i+1])
 		if err != nil {
 			return 0, fmt.Errorf("parsing the go test -timeout %q: %v", fields[i+1], err)
+		}
+		if d <= 0 {
+			return 0, fmt.Errorf("the go test -timeout %q is not a positive duration — a zero deadline disables Go's timeout, and the job's backstop would report a hang as a bare red X", fields[i+1])
 		}
 		return d, nil
 	}
@@ -196,19 +205,47 @@ func parseGoDuration(s string) (time.Duration, error) {
 	return 0, fmt.Errorf("not a duration with a unit (s/m/h) — a bare integer is seconds and reads like a typo")
 }
 
+// firstStderrLine renders the first line of make's stderr: enough to
+// name the failure without the whole make dump.
+func firstStderrLine(b []byte) string {
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			return l
+		}
+	}
+	return "no diagnostic output"
+}
+
 // checkCIContract asserts the whole contract and returns every
-// violation it finds. It takes the two files' bytes (and the set of
-// test names that exist in this package) so the mutation test can feed
-// deliberate breaks; the real-files test passes the repository's own.
-func checkCIContract(ciBody, makefileBody string, knownTests map[string]bool) []string {
+// violation it finds. It takes the workflow's bytes and the Makefile's
+// path (the mutation test points that at scratch Makefiles) plus the
+// set of test names that exist in this package, so the mutation test
+// can feed deliberate breaks; the real-files test passes the
+// repository's own.
+func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []string {
 	var violations []string
 	addf := func(format string, args ...any) {
 		violations = append(violations, fmt.Sprintf(format, args...))
 	}
 
-	targets, err := parseMakefile(makefileBody)
-	if err != nil {
-		return append(violations, err.Error())
+	// Every target is expanded at most once; a nil cache entry marks an
+	// expansion that already failed and was reported.
+	expanded := map[string]*expandedTarget{}
+	expand := func(target string) *expandedTarget {
+		if et, ok := expanded[target]; ok {
+			return et
+		}
+		et, err := expandMakeTarget(makefilePath, target)
+		if err != nil {
+			addf("Makefile: %v", err)
+			expanded[target] = nil
+			return nil
+		}
+		expanded[target] = et
+		return et
+	}
+	for _, target := range goTestTargets {
+		expand(target)
 	}
 
 	var ci ciShape
@@ -237,15 +274,14 @@ func checkCIContract(ciBody, makefileBody string, knownTests map[string]bool) []
 	// both name real tests in this package. Equality of the patterns
 	// is what makes the partition a partition — the nightly, running
 	// both jobs, covers every test exactly once.
-	core, hasCore := targets[coreTarget]
-	if !hasCore {
-		addf("Makefile: no %s target — the integration split is gone", coreTarget)
+	core, proofs := expand(coreTarget), expand(proofsTarget)
+	if core == nil || !core.hasGoTest {
+		addf("Makefile: no %s target running go test — the integration split is gone", coreTarget)
 	}
-	proofs, hasProofs := targets[proofsTarget]
-	if !hasProofs {
-		addf("Makefile: no %s target — the integration split is gone", proofsTarget)
+	if proofs == nil || !proofs.hasGoTest {
+		addf("Makefile: no %s target running go test — the integration split is gone", proofsTarget)
 	}
-	if hasCore && hasProofs {
+	if core != nil && proofs != nil && core.hasGoTest && proofs.hasGoTest {
 		if core.skipPattern == "" || core.skipPattern != proofs.runPattern {
 			addf("Makefile: %s's -skip and %s's -run must be the same pattern — the partition must cover every proof exactly once (core -skip %q, proofs -run %q)",
 				coreTarget, proofsTarget, core.skipPattern, proofs.runPattern)
@@ -257,6 +293,11 @@ func checkCIContract(ciBody, makefileBody string, knownTests map[string]bool) []
 		}
 	}
 
+	// runsTarget records which Makefile targets some workflow job runs:
+	// the split targets must be wired into the workflow, or the split
+	// exists only in the Makefile and the nightly silently stops
+	// covering the proofs.
+	runsTarget := map[string]bool{}
 	jobNames := make([]string, 0, len(ci.Jobs))
 	for name := range ci.Jobs {
 		jobNames = append(jobNames, name)
@@ -275,7 +316,7 @@ func checkCIContract(ciBody, makefileBody string, knownTests map[string]bool) []
 		if job.If != "" {
 			addf("ci.yaml job %s: carries an `if:` — jobs inherit the workflow's triggers so the nightly covers the full suite; condition the triggers instead", jobName)
 		}
-		goMinutes := 0
+		goTotal := time.Duration(0)
 		for _, step := range job.Steps {
 			if strings.Contains(step.Uses, "upload-artifact") {
 				addf("ci.yaml job %s: step uses %s — nothing may upload artifacts: the integration state root holds cluster-admin kubeconfigs", jobName, step.Uses)
@@ -289,31 +330,38 @@ func checkCIContract(ciBody, makefileBody string, knownTests map[string]bool) []
 				continue
 			}
 			for _, targetName := range fields[1:] {
-				target, ok := targets[targetName]
-				if !ok {
-					addf("ci.yaml job %s: runs make %s, which is no Makefile target", jobName, targetName)
-					continue
+				et := expand(targetName)
+				if et == nil {
+					continue // expansion failure already reported
 				}
-				if target.goTestLines == 1 {
-					goMinutes += int(target.goTimeout.Minutes())
+				runsTarget[targetName] = true
+				if et.hasGoTest {
+					goTotal += et.goTimeout
 				}
 			}
 		}
-		// The hierarchy itself: Go's deadline strictly below the job's,
-		// with headroom. Go's -timeout firing first is what makes a red
-		// run name the running test; the job deadline is a backstop.
-		if timeout < goMinutes+jobHeadroomMinutes {
-			addf("ci.yaml job %s: timeout-minutes %d must be at least the Go deadline it runs (%d min) plus %d min of headroom — Go's timeout must fire first and name the running test, never the job's deadline",
-				jobName, timeout, goMinutes, jobHeadroomMinutes)
+		// The hierarchy itself, compared as durations — never truncated
+		// to whole minutes: 60m59s of Go deadline under 65m of job
+		// budget has 4m1s of headroom and must not pass as if it had
+		// five. Go's -timeout firing first is what makes a red run name
+		// the running test; the job deadline is a backstop.
+		if time.Duration(timeout)*time.Minute < goTotal+time.Duration(jobHeadroomMinutes)*time.Minute {
+			addf("ci.yaml job %s: timeout-minutes %d must be at least the Go deadline it runs (%s) plus %d min of headroom — Go's timeout must fire first and name the running test, never the job's deadline",
+				jobName, timeout, goTotal, jobHeadroomMinutes)
+		}
+	}
+	for _, target := range []string{coreTarget, proofsTarget} {
+		if !runsTarget[target] {
+			addf("ci.yaml: no job runs make %s — the proof split is gone from the workflow while the Makefile target remains", target)
 		}
 	}
 	return violations
 }
 
 // splitTestPattern splits a go test -run/-skip alternation into its
-// test names: "^A$|^B$" → ["A", "B"]. The Makefile's $$ escaping is
-// undone per alternative; anything not in that anchored shape comes
-// back whole, so the known-tests lookup fails loudly on it.
+// test names: "^A$|^B$" → ["A", "B"]. The expansion has already
+// flattened Make's $$; anything not in that anchored shape comes back
+// whole, so the known-tests lookup fails loudly on it.
 func splitTestPattern(pattern string) []string {
 	if pattern == "" {
 		return nil
@@ -321,7 +369,6 @@ func splitTestPattern(pattern string) []string {
 	var names []string
 	for _, alt := range strings.Split(pattern, "|") {
 		alt = strings.TrimPrefix(alt, "^")
-		alt = strings.TrimSuffix(alt, "$$")
 		alt = strings.TrimSuffix(alt, "$")
 		names = append(names, alt)
 	}
@@ -378,20 +425,28 @@ func readCIWorkflow(staged, placed string) ([]byte, error) {
 	return nil, fmt.Errorf("no CI workflow to guard: neither the staged %s nor the placed %s exists — one of them must", staged, placed)
 }
 
+// requireMake fails closed when make is missing: the guard expands the
+// Makefile's recipes through make -n, and a run that skipped it would
+// be a green pass that proved nothing — exactly what this suite
+// refuses everywhere else.
+func requireMake(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Fatalf("make is not on PATH — the ci contract guard expands the Makefile's recipes through `make -n`, and a run without make proves nothing: %v", err)
+	}
+}
+
 // TestCIContractHolds pins the CI configuration — the workflow
 // readCIWorkflow resolves (staged now, placed after the move) and the
-// real Makefile — to the deadline hierarchy, the proof split, and the
-// state-root upload ban.
+// real Makefile, expanded by make itself — to the deadline hierarchy,
+// the proof split, and the state-root upload ban.
 func TestCIContractHolds(t *testing.T) {
+	requireMake(t)
 	ciBody, err := readCIWorkflow(stagedWorkflowPath, placedWorkflowPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	makefileBody, err := os.ReadFile(makefilePath)
-	if err != nil {
-		t.Fatalf("reading %s: %v", makefilePath, err)
-	}
-	if violations := checkCIContract(string(ciBody), string(makefileBody), knownIntegrationTests(t)); len(violations) > 0 {
+	if violations := checkCIContract(string(ciBody), makefilePath, knownIntegrationTests(t)); len(violations) > 0 {
 		t.Errorf("the CI contract is violated:\n  %s", strings.Join(violations, "\n  "))
 	}
 }
@@ -440,10 +495,14 @@ func TestReadCIWorkflowPaths(t *testing.T) {
 	}
 }
 
-// mutationMakefile and mutationCI are a minimal valid pair in the real
-// files' shape: the mutation table below breaks them one invariant at
-// a time and requires the check to refuse each break naming it.
+// mutationMakefile is the smallest Makefile in the real file's shape:
+// the four go-test targets, one shared proof pattern, and the build
+// target a lint job runs. The mutation table below breaks it — or the
+// workflow fixture — one invariant at a time and requires the check to
+// refuse each break naming it.
 const mutationMakefile = `GO ?= go
+
+.PHONY: build test integration integration-core integration-proofs
 
 build:
 	$(GO) build -o bin/x ./cmd/x
@@ -451,11 +510,16 @@ build:
 test:
 	$(GO) test -timeout 10m ./...
 
+integration:
+	$(GO) test -tags integration -count=1 -v -timeout 180m ./test/integration/...
+
+PROOF_TESTS := ^TestProof$$
+
 integration-core:
-	$(GO) test -tags integration -count=1 -v -timeout 60m -skip '^TestProof$$' ./test/integration/...
+	$(GO) test -tags integration -count=1 -v -timeout 60m -skip '$(PROOF_TESTS)' ./test/integration/...
 
 integration-proofs:
-	$(GO) test -tags integration -count=1 -v -timeout 150m -run '^TestProof$$' ./test/integration/...
+	$(GO) test -tags integration -count=1 -v -timeout 150m -run '$(PROOF_TESTS)' ./test/integration/...
 `
 
 const mutationCI = `name: ci
@@ -487,16 +551,34 @@ jobs:
       - run: make integration-proofs
 `
 
+// withMakefile writes body to a scratch Makefile and calls fn with its
+// path: each mutation case gets its own file, so cases cannot leak
+// into each other, and the mutated recipes expand exactly like the
+// real ones do.
+func withMakefile(t *testing.T, body string, fn func(mkPath string)) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "Makefile")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fn(path)
+}
+
 // TestCIContractMutations proves every invariant the contract check
 // asserts actually bites: each case is a deliberate break of the
-// fixture, and the check must refuse it naming the broken invariant.
-// A case whose break leaves the fixture unchanged is caught too, so
-// the table's anchors cannot rot silently.
+// fixture — the Makefile through make -n, the workflow as bytes — and
+// the check must refuse it naming the broken invariant. A case whose
+// break leaves the fixtures unchanged is caught too, so the table's
+// anchors cannot rot silently.
 func TestCIContractMutations(t *testing.T) {
+	requireMake(t)
 	known := map[string]bool{"TestProof": true}
-	if violations := checkCIContract(mutationCI, mutationMakefile, known); len(violations) > 0 {
-		t.Fatalf("the mutation fixture must itself satisfy the contract:\n  %s", strings.Join(violations, "\n  "))
-	}
+
+	withMakefile(t, mutationMakefile, func(mkPath string) {
+		if violations := checkCIContract(mutationCI, mkPath, known); len(violations) > 0 {
+			t.Fatalf("the mutation fixture must itself satisfy the contract:\n  %s", strings.Join(violations, "\n  "))
+		}
+	})
 
 	cases := []struct {
 		name string
@@ -506,20 +588,30 @@ func TestCIContractMutations(t *testing.T) {
 	}{
 		{name: "job timeout equals the Go deadline", ci: strings.Replace(mutationCI, "timeout-minutes: 65", "timeout-minutes: 60", 1), mk: mutationMakefile, want: "plus 5 min of headroom"},
 		{name: "job timeout under the Go deadline", ci: strings.Replace(mutationCI, "timeout-minutes: 155", "timeout-minutes: 100", 1), mk: mutationMakefile, want: "must fire first"},
+		{name: "job headroom fractional and short", mk: strings.Replace(mutationMakefile, "-timeout 60m -skip", "-timeout 60m59s -skip", 1), want: "must be at least the Go deadline"},
 		{name: "job timeout dropped", ci: strings.Replace(mutationCI, "    timeout-minutes: 65\n", "", 1), want: "an explicit integer"},
 		{name: "job timeout fractional", ci: strings.Replace(mutationCI, "timeout-minutes: 65", "timeout-minutes: 65.5", 1), want: "an explicit integer"},
+		{name: "zero go timeout with a unit disables the deadline", mk: strings.Replace(mutationMakefile, "-timeout 10m", "-timeout 0s", 1), want: "not a positive duration"},
+		{name: "zero go timeout without a unit", mk: strings.Replace(mutationMakefile, "-timeout 10m", "-timeout 0", 1), want: "not a positive duration"},
 		{name: "go test without an explicit -timeout", mk: strings.Replace(mutationMakefile, " -timeout 10m", "", 1), want: "an explicit -timeout"},
 		{name: "-timeout without a unit on a job's target", mk: strings.Replace(mutationMakefile, "-timeout 60m", "-timeout 60", 1), want: "reads like a typo"},
 		{name: "artifact upload step appears", ci: strings.Replace(mutationCI, "      - run: make integration-core", "      - uses: actions/upload-artifact@ffff # v9\n      - run: make integration-core", 1), mk: mutationMakefile, want: "cluster-admin kubeconfigs"},
 		{name: "run step not a make invocation", ci: strings.Replace(mutationCI, "run: make build test", "run: go test ./...", 1), mk: mutationMakefile, want: "not a make invocation"},
-		{name: "run step names an unknown target", ci: strings.Replace(mutationCI, "run: make integration-core", "run: make integration", 1), mk: mutationMakefile, want: "no Makefile target"},
+		{name: "run step names a target make cannot expand", ci: strings.Replace(mutationCI, "run: make integration-core", "run: make nosuchtarget", 1), want: "make -n nosuchtarget failed"},
 		{name: "job gains an if:", ci: strings.Replace(mutationCI, "    runs-on: ubuntu-latest\n    timeout-minutes: 65", "    runs-on: ubuntu-latest\n    if: github.event_name != 'schedule'\n    timeout-minutes: 65", 1), mk: mutationMakefile, want: "the nightly covers the full suite"},
 		{name: "nightly trigger dropped", ci: strings.Replace(mutationCI, "  schedule:\n    - cron: \"17 4 * * *\"\n", "", 1), mk: mutationMakefile, want: "schedule is missing"},
 		{name: "permissions escalated", ci: strings.Replace(mutationCI, "contents: read", "contents: write", 1), mk: mutationMakefile, want: "exactly contents: read"},
-		{name: "core -skip diverges from proofs -run", mk: strings.Replace(mutationMakefile, "-skip '^TestProof$$'", "-skip '^TestOther$$'", 1), want: "must be the same pattern"},
-		{name: "core -skip emptied", mk: strings.Replace(mutationMakefile, " -skip '^TestProof$$'", "", 1), want: "must be the same pattern"},
-		{name: "split target renamed", mk: strings.Replace(mutationMakefile, "integration-core:", "integration-lite:", 1), want: "the integration split is gone"},
-		{name: "two go-test lines in one target", mk: strings.Replace(mutationMakefile, "\t$(GO) test -timeout 10m ./...\n", "\t$(GO) test -timeout 10m ./...\n\t$(GO) test -timeout 10m ./test/integration/...\n", 1), want: "does not recognize"},
+		{name: "proofs job dropped from the workflow", ci: strings.Replace(mutationCI, `  integration-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    steps:
+      - run: make integration-proofs
+`, "", 1), mk: mutationMakefile, want: "no job runs make integration-proofs"},
+		{name: "core step no longer runs the split target", ci: strings.Replace(mutationCI, "run: make integration-core", "run: make integration", 1), mk: mutationMakefile, want: "no job runs make integration-core"},
+		{name: "core -skip diverges from proofs -run", mk: strings.Replace(mutationMakefile, "-skip '$(PROOF_TESTS)'", "-skip '^TestOther$$'", 1), want: "must be the same pattern"},
+		{name: "core -skip emptied", mk: strings.Replace(mutationMakefile, " -skip '$(PROOF_TESTS)'", "", 1), want: "must be the same pattern"},
+		{name: "split target renamed in the Makefile", mk: strings.Replace(mutationMakefile, "integration-core:", "integration-lite:", 1), want: "no integration-core target running go test"},
+		{name: "two recipe lines in one go-test target", mk: strings.Replace(mutationMakefile, "\t$(GO) test -timeout 10m ./...\n", "\t$(GO) test -timeout 10m ./...\n\t$(GO) test -timeout 10m ./test/integration/...\n", 1), want: "does not recognize that shape"},
 		{name: "proof name is no real test", mk: strings.Replace(mutationMakefile, "TestProof$$", "TestPrufe$$", 1), want: "no test in this package"},
 	}
 
@@ -528,13 +620,25 @@ func TestCIContractMutations(t *testing.T) {
 			if tc.ci == mutationCI && tc.mk == mutationMakefile {
 				t.Fatal("the mutation did not change either fixture — the table's target text drifted; update the mutation with the contract")
 			}
-			violations := checkCIContract(tc.ci, tc.mk, known)
-			if len(violations) == 0 {
-				t.Fatal("the contract check accepted a deliberately broken CI configuration — the invariant is not asserted")
+			// A case that mutates one side runs the other side's
+			// fixture unmutated: a Makefile-only break still faces the
+			// workflow's jobs, and vice versa.
+			ci, mk := tc.ci, tc.mk
+			if ci == "" {
+				ci = mutationCI
 			}
-			if !strings.Contains(strings.Join(violations, "\n"), tc.want) {
-				t.Fatalf("the check refused the break for the wrong reason:\nwant a violation containing %q\ngot:\n  %s", tc.want, strings.Join(violations, "\n  "))
+			if mk == "" {
+				mk = mutationMakefile
 			}
+			withMakefile(t, mk, func(mkPath string) {
+				violations := checkCIContract(ci, mkPath, known)
+				if len(violations) == 0 {
+					t.Fatal("the contract check accepted a deliberately broken CI configuration — the invariant is not asserted")
+				}
+				if !strings.Contains(strings.Join(violations, "\n"), tc.want) {
+					t.Fatalf("the check refused the break for the wrong reason:\nwant a violation containing %q\ngot:\n  %s", tc.want, strings.Join(violations, "\n  "))
+				}
+			})
 		})
 	}
 }

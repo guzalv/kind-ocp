@@ -8,6 +8,12 @@ BIN := bin/kind-ocp
 DIST ?= dist
 RELEASE_NAMES := kind-ocp-linux-amd64 kind-ocp-linux-arm64 kind-ocp-darwin-amd64 kind-ocp-darwin-arm64
 
+# PROOF_TESTS is the split pattern: integration-core skips exactly what
+# integration-proofs runs, written once so the two recipes cannot drift
+# apart. The ci contract test expands both recipes through `make -n`
+# and refuses a partition whose halves differ.
+PROOF_TESTS := ^TestComplianceOperatorFitness$$|^TestStackRoxSensorRoleDiscovery$$
+
 .PHONY: build test lint integration integration-core integration-proofs generate regenerate pin-compliance-catalog pin-strimzi-catalog pin-monitoring-catalog check-pins release release-linux release-darwin release-checksums all
 all: build test lint
 
@@ -57,20 +63,21 @@ integration:
 ## own timings land with the placement); the budget covers that plus
 ## slow pulls. New tests land here by default.
 integration-core:
-	$(GO) test -tags integration -count=1 -v -timeout 60m -skip '^TestComplianceOperatorFitness$$|^TestStackRoxSensorRoleDiscovery$$' ./test/integration/...
+	$(GO) test -tags integration -count=1 -v -timeout 60m -skip '$(PROOF_TESTS)' ./test/integration/...
 
 ## integration-proofs: the two product proofs in their own binary and
 ## budget, split from the core so the core lifecycle contract reports
 ## first and cheap while the proofs' image pulls proceed in parallel.
-## The -run set is exactly the core's -skip set — the ci contract test
-## pins them equal, so the nightly (which runs both jobs) still covers
-## the full suite. The budget keeps the proofs' local worst case
-## under Go's deadline: the stackrox proof alone is budgeted 120 m
-## locally (its test file documents the standalone run), the CO proof
-## adds its own pulls, and the CI job's timeout-minutes (155) stays
-## strictly above the sum plus headroom.
+## The -run set is exactly the core's -skip set — one shared pattern
+## (PROOF_TESTS), pinned equal by the ci contract test — so the
+## nightly (which runs both jobs) still covers the full suite. The
+## budget keeps the proofs' local worst case under Go's deadline: the
+## stackrox proof alone is budgeted 120 m locally (its test file
+## documents the standalone run), the CO proof adds its own pulls, and
+## the CI job's timeout-minutes (155) stays strictly above the sum
+## plus headroom.
 integration-proofs:
-	$(GO) test -tags integration -count=1 -v -timeout 150m -run '^TestComplianceOperatorFitness$$|^TestStackRoxSensorRoleDiscovery$$' ./test/integration/...
+	$(GO) test -tags integration -count=1 -v -timeout 150m -run '$(PROOF_TESTS)' ./test/integration/...
 
 ## generate: regenerate build-time generated files (the openshift/api pin
 ## the openshift-api-crds layer fetches; needs network for the commit lookup)

@@ -53,7 +53,7 @@ func defaultProfileClient(t *testing.T, prefix string, count int) (*diagnosticsC
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &diagnosticsClient{Client: client, t: t}, cfg
+	return &diagnosticsClient{Client: client, t: t, prefix: prefix}, cfg
 }
 
 // profileLayers resolves the layers the resolved configuration's

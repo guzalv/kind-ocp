@@ -7,10 +7,16 @@
 # orchestrator places it in a normal session once this round's
 # gates pass:
 #
-#     git mv tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
+#     git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
 #
-# The placement is a MOVE, not a copy — this staging copy must not
-# survive it. The untagged contract test
+# The -f is required, not optional: the destination is a tracked
+# file that already exists (the old workflow), and git-mv(1) refuses
+# to overwrite an existing destination without it. The placement is
+# a MOVE, not a copy — this staging copy must not survive it — so
+# after the move the orchestrator verifies the staging path is gone:
+# a copy left behind would silently shadow the live workflow for the
+# untagged contract test, which prefers the staged path while it
+# exists. The untagged contract test
 # (test/integration/ci_contract_test.go) resolves the workflow at
 # either path — the staged copy wins while present, the placed file
 # serves once the staging copy is gone — so the move needs no test

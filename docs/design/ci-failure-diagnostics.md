@@ -43,9 +43,9 @@ locally. `make integration` (the full local suite, one binary) keeps
 its 180 m; CI does not run it. The split jobs' own hosted timings
 land with the placement and retune nothing without a recorded run.
 
-Retune a budget only with a recorded run, and never below its job's
-`timeout-minutes` minus headroom — the contract test refuses that
-shape.
+Retune a budget only with a recorded run, and never above its job's
+`timeout-minutes` minus headroom — the Go deadline must sit at most
+there, and the contract test refuses any other shape.
 
 ### The proof split
 
@@ -54,11 +54,13 @@ The two product proofs — the Compliance Operator fitness proof
 (`TestStackRoxSensorRoleDiscovery`) — run in their own job
 (`integration-proofs`); every other test runs in `integration-core`.
 The partition is by name alone: `integration-core`'s `-skip` pattern
-equals `integration-proofs`'s `-run` pattern, and nothing else
-changes — the same tests, never a weakened set. The contract test
-pins the two patterns equal and pins that they name real tests, so a
-new proof moves only by editing both patterns (and the guard names
-the second edit you forgot). New tests join the core by default.
+equals `integration-proofs`'s `-run` pattern — both written once as
+the Makefile's `PROOF_TESTS` variable, so the two halves cannot
+drift apart — and nothing else changes: the same tests, never a
+weakened set. The contract test expands both recipes through
+`make -n` and pins the expanded patterns equal and real, so a new
+proof moves by editing the variable alone. New tests join the core
+by default.
 
 Both jobs inherit the workflow's triggers (`pull_request`,
 `workflow_dispatch`, `schedule`), so the nightly covers the full
@@ -85,10 +87,36 @@ test's own cleanup delete, too late to see live clusters. The gate is
 failure-only, so passing runs and expected-failure tests stay quiet.
 
 Bounds: the whole capture runs under a 2-minute context; events and
-pod lines are capped at 30 each and messages at 300 bytes; every
-capture error degrades to a log line. Nothing prints kubeconfig
-contents — the state root holds cluster-admin credentials. The
-section is best-effort evidence; the delete is the guarantee.
+pod lines are capped at 30 each, messages at 300 bytes, and a whole
+rendered pod line at 1000 bytes; every capture error degrades to a
+log line. Nothing prints kubeconfig contents — the state root holds
+cluster-admin credentials. The section is best-effort evidence; the
+delete is the guarantee.
+
+Every query that can reach a wedged daemon runs under that context
+through a path that honors it. The live inventory is the subtle one:
+kind's library List ignores its context (the provider checks ctx,
+then calls context-free kind methods), so the capture enumerates the
+prefix's clusters through the preflight's cancellable docker CLI
+probe instead — `docker ps -a` over kind's cluster label, the same
+query kind itself makes, killed at the context's deadline. The
+kubeconfig for a cluster's API queries comes from the state cache
+only (`CachedKubeconfig`): create exports it before any layer runs,
+a missing cache degrades to the daemon-side state, and
+`Kubeconfig()`'s re-export would run through kind's context-free
+path — the one bound this capture exists to keep. The state records
+and the host-disk headroom are local reads that need no bound, and
+both render whatever the daemon did: the record lines name how far
+the create got even while the inventory stalls, and the disk
+headroom is reported unconditionally — a listing error must not
+starve the one measurement that is always available. Init
+containers are rendered beside regular ones: an init image's pull
+failure lives in InitContainerStatuses, and its Warning event may
+have rotated away. The Dockerless regression
+(TestFailureDiagnosticsBoundsAndOrder) drives the real Delete
+wrapper with a stalling, erroring, and answering PATH shim over the
+docker CLI plus a recording provisioner, and pins the degradation
+lines, the budget, and capture-before-delete ordering.
 
 A Go timeout panic skips cleanups by Go's own design, so the capture
 serves test failures, not deadline kills; the deadline hierarchy is
@@ -104,21 +132,34 @@ ephemeral runner.
 ### The contract test
 
 `test/integration/ci_contract_test.go` is untagged: it runs in
-`make test` (lint-unit) with no Docker, and in the tagged suites.
-It parses the workflow the dual-path resolution returns — the
-staged copy this round, the placed file after the move — and the
-real `Makefile`, and refuses:
-a job whose `timeout-minutes` is missing, non-integer, or under its
-Go deadline plus headroom; a `go test` recipe without an explicit
-unit-ful `-timeout`; a run step that is not a make invocation or
-names no Makefile target; an artifact-upload step; a job-level `if:`;
-a trigger set other than the standing three; any permissions other
-than `contents: read`; a `-skip`/`-run` partition mismatch or a
-pattern naming no real test; and Makefile shapes it does not
-recognize. Its mutation table proves each refusal bites, and its
-resolution test pins the staged-wins / placed-fallback / neither-
-present behavior (neither present fails naming both paths — the
-guard never passes vacuously).
+`make test` (lint-unit) with no Docker, and in the tagged suites. It
+parses the workflow the dual-path resolution returns — the staged
+copy this round, the placed file after the move — and expands the
+Makefile's four go-test targets through `make -n` (dry run:
+variables and `$$` resolved, nothing executed, `GO` forced so the
+environment cannot change what the guard reads), so the budgets it
+validates are exactly the ones make would run. It refuses: a job
+whose `timeout-minutes` is missing, non-integer, or under its Go
+deadline plus headroom — compared as durations, so 60m59s under 65m
+has 4m1s of headroom and fails, where minute truncation would pass
+it; a `go test` recipe without an explicit, unit-ful, positive
+`-timeout` (zero disables Go's deadline outright, and a hang then
+reports nothing at all); a run step that is not a make invocation or
+names a target make cannot expand; an artifact-upload step; a
+job-level `if:`; a trigger set other than the standing three; any
+permissions other than `contents: read`; a `-skip`/`-run` partition
+mismatch or a pattern naming no real test; a Makefile shape it does
+not recognize (a target expanding to more than one recipe line);
+and a workflow that runs no `make integration-core` or no `make
+integration-proofs` while the Makefile targets remain — the split
+must be wired into the workflow, or the nightly silently stops
+covering the proofs. Its mutation table proves each refusal bites
+against scratch Makefiles expanded by the same make path, and its
+resolution test pins the staged-wins / placed-fallback /
+neither-present behavior (neither present fails naming both paths —
+the guard never passes vacuously). The guard needs `make` on PATH
+and fails closed without it: a run that skipped it would be a green
+pass that proved nothing.
 
 ## The staged placement
 
@@ -130,13 +171,17 @@ header comment records the intended placement. After this round's
 gates pass, the orchestrator performs the placement in a normal
 session:
 
-    git mv tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
+    git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
 
-The placement is a MOVE, not a copy — the staging copy must not
-survive it — and the branch push that follows makes the hosted PR
-run the live proof. The contract test resolves the workflow at
-either path (the staged copy wins while present; the placed file
-serves once the staging copy is gone), so the move needs no test
-edit. Until the move lands, `.github/workflows/ci.yaml` stays
-byte-identical to the old workflow — the inversion the contract
-test's fallback still names.
+The `-f` is required, not optional: the destination is a tracked
+file that already exists (the old workflow), and git-mv(1) refuses
+to overwrite an existing destination without it. The placement is a
+MOVE, not a copy — the staging copy must not survive it — and the
+orchestrator verifies exactly that after the move: a copy left at
+the staging path would silently shadow the live workflow for the
+contract test, which prefers the staged path while it exists. The
+branch push that follows makes the hosted PR run the live proof,
+and the move itself needs no test edit (the contract test resolves
+the workflow at either path). Until the move lands,
+`.github/workflows/ci.yaml` stays byte-identical to the old
+workflow — the inversion the contract test's fallback still names.

@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,9 +15,23 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/kube"
+	kindprov "github.com/guzalv/kind-ocp/internal/provider/kind"
+	"github.com/guzalv/kind-ocp/internal/state"
 	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/guzalv/kind-ocp/provider"
 )
+
+// testReport is the slice of *testing.T the capture needs: the failure
+// gate and the log. An interface, not the concrete type, so the
+// Dockerless regression below can drive the real Delete wrapper with a
+// recording stand-in and assert exactly what a red run's log shows —
+// without failing the test that reads the log back.
+type testReport interface {
+	Failed() bool
+	Logf(format string, args ...any)
+}
 
 // diagnosticsClient is this suite's kindocp.Client: identical to the
 // real one, except Delete first captures a bounded diagnostics section
@@ -29,14 +45,18 @@ import (
 // suite with no per-test code.
 type diagnosticsClient struct {
 	*kindocp.Client
-	t *testing.T
+	t testReport
+	// prefix scopes the capture to this run's clusters: the docker CLI
+	// lists every kind cluster on the shared daemon, and the capture
+	// must not read another run's.
+	prefix string
 }
 
 // Delete captures the failing run's diagnostics first, then deletes.
-// The gate is t.Failed() at the moment cleanup calls Delete: a test
-// that failed names its clusters before they are reclaimed; a test
-// still running (a pre-clean delete) or passing captures nothing, so
-// green logs stay clean and expected-failure tests stay quiet.
+// The gate is Failed() at the moment cleanup calls Delete: a test that
+// failed names its clusters before they are reclaimed; a test still
+// running (a pre-clean delete) or passing captures nothing, so green
+// logs stay clean and expected-failure tests stay quiet.
 func (c *diagnosticsClient) Delete(ctx context.Context) ([]string, error) {
 	if c.t.Failed() {
 		c.captureFailureDiagnostics()
@@ -50,77 +70,160 @@ func (c *diagnosticsClient) Delete(ctx context.Context) ([]string, error) {
 // that holds many pods. Nothing here prints kubeconfig contents: the
 // state root holds cluster-admin credentials, and the log is uploaded
 // even though the root never is.
+//
+// diagnosticsBudget is a var, like hostDisk, so the Dockerless
+// regression can shorten it; this package's tests never run in
+// parallel, so the swap cannot race another reader.
+var diagnosticsBudget = 2 * time.Minute
+
 const (
-	diagnosticsBudget   = 2 * time.Minute
 	diagnosticsMaxLines = 30
 	diagnosticsMaxText  = 300
+	// diagnosticsMaxPodLine bounds one rendered pod line as a whole:
+	// each waiting entry is already truncated to diagnosticsMaxText,
+	// but a pod with many waiting containers would join them into one
+	// unbounded line.
+	diagnosticsMaxPodLine = 1000
 )
 
 // captureFailureDiagnostics writes the failing run's cluster state
 // into the test log: per cluster, the record status and layer list
 // (which names how far the create got), Warning events, and the pods
 // whose containers are waiting — image pulls included — plus the host
-// disk headroom the preflight also judges. Every query runs under one
-// bounded context and every failure degrades to a log line, never an
-// error: the capture must not turn a failed test into a hung cleanup.
+// disk headroom the preflight also judges.
+//
+// Every query that can reach a wedged daemon runs under the bounded
+// context through a path that honors it: the live inventory goes
+// through the preflight's cancellable docker CLI probe (kind's own
+// List ignores its context, so the capture must not use it), the API
+// queries through the clientset (client-go cancels with the context),
+// and the kubeconfig comes from the state cache only — Kubeconfig()
+// would re-export through kind's context-free path. Records and disk
+// headroom are local reads that need no bound. Every failure degrades
+// to a log line, and the disk headroom is reported whatever else
+// failed: the capture must not turn a failed test into a hung
+// cleanup, and must not lose the one measurement that is always
+// available.
 func (c *diagnosticsClient) captureFailureDiagnostics() {
-	t := c.t
+	r := c.t
 	ctx, cancel := context.WithTimeout(context.Background(), diagnosticsBudget)
 	defer cancel()
-	t.Logf("=== failure diagnostics: the failing run's cluster state, before cleanup deletes it (capture bounded at %s) ===", diagnosticsBudget)
+	r.Logf("=== failure diagnostics: the failing run's cluster state, before cleanup deletes it (capture bounded at %s) ===", diagnosticsBudget)
 
-	infos, err := c.List(ctx)
-	if err != nil {
-		t.Logf("failure diagnostics: listing the prefix's clusters: %v", err)
-		return
+	recs, recErr := state.Open(c.StateRoot()).Records()
+	byName := map[string]state.Record{}
+	if recErr != nil {
+		r.Logf("failure diagnostics: reading the state records: %v — capturing the daemon-side state only", recErr)
+	} else {
+		for _, rec := range recs {
+			byName[rec.Name] = rec
+		}
 	}
-	if len(infos) == 0 {
-		t.Logf("failure diagnostics: no clusters under the prefix remain to capture")
+
+	live, liveErr := c.liveClusters(ctx)
+	if liveErr != nil {
+		r.Logf("failure diagnostics: listing the prefix's clusters through the docker CLI: %v", liveErr)
 	}
-	for _, info := range infos {
-		c.captureClusterDiagnostics(ctx, info)
+
+	names := make([]string, 0, len(byName)+len(live))
+	for name := range byName {
+		names = append(names, name)
+	}
+	for name := range live {
+		if _, ok := byName[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	if len(names) == 0 {
+		r.Logf("failure diagnostics: no clusters under the prefix remain to capture")
+	}
+	for _, name := range names {
+		c.captureClusterDiagnostics(ctx, name, byName[name], live[name])
 	}
 	c.logHostDiskHeadroom()
-	t.Logf("=== end failure diagnostics ===")
+	r.Logf("=== end failure diagnostics ===")
+}
+
+// liveClusters returns this prefix's live kind clusters through the
+// docker CLI under ctx: the same query kind's own List makes — docker
+// ps -a over the kind cluster label — but run through the preflight's
+// cancellable probe, because kind's library List ignores its context
+// and a wedged daemon would hold the capture past its budget. The
+// prefix check keeps other runs' clusters out of the capture.
+func (c *diagnosticsClient) liveClusters(ctx context.Context) (map[string]bool, error) {
+	out, err := dockerOutput(ctx,
+		"ps", "-a",
+		"--filter", "label="+kindprov.KindClusterLabel,
+		"--format", fmt.Sprintf(`{{.Label %q}}`, kindprov.KindClusterLabel))
+	if err != nil {
+		return nil, err
+	}
+	live := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		name := strings.TrimSpace(line)
+		if name != "" && config.IsGeneratedClusterName(c.prefix, name) {
+			live[name] = true
+		}
+	}
+	return live, nil
 }
 
 // captureClusterDiagnostics captures one cluster: its record (status
 // and layers — against the create error in the log, this names the
 // layer the run died on), the Warning events, and the pods that are
-// not running or whose containers are waiting (image-pull failures
-// carry the image in their reason and message).
-func (c *diagnosticsClient) captureClusterDiagnostics(ctx context.Context, info kindocp.ClusterInfo) {
-	t := c.t
-	t.Logf("failure diagnostics: cluster %s: state=%s managed=%v record-status=%s profile=%s layers=%v",
-		info.Name, info.State, info.Managed, info.Status, info.Profile, info.Layers)
-	if info.State != "running" {
-		t.Logf("failure diagnostics: cluster %s is not running; no API to capture", info.Name)
+// not running or whose containers wait (image-pull failures carry the
+// image in their reason and message). The kubeconfig is the state
+// cache only: a cluster this run created always has one (create
+// exports it before any layer runs), a missing cache degrades to the
+// daemon-side state, and Kubeconfig()'s re-export would run through
+// kind's context-free path — the one bound this capture exists to
+// keep.
+func (c *diagnosticsClient) captureClusterDiagnostics(ctx context.Context, name string, rec state.Record, running bool) {
+	r := c.t
+	stateStr := "missing"
+	if running {
+		stateStr = "running"
+	}
+	if rec.Name != "" {
+		r.Logf("failure diagnostics: cluster %s: state=%s managed=true record-status=%s profile=%s layers=%v",
+			name, stateStr, rec.Status, rec.Profile, rec.Layers)
+	} else {
+		r.Logf("failure diagnostics: cluster %s: state=%s managed=false record-status=none profile=none layers=[] (no state record)",
+			name, stateStr)
+	}
+	if !running {
+		r.Logf("failure diagnostics: cluster %s is not running; no API to capture", name)
 		return
 	}
-	kubeconfig, err := c.Kubeconfig(ctx, info.Name)
+	kcPath, found, err := c.CachedKubeconfig(name)
 	if err != nil {
-		t.Logf("failure diagnostics: kubeconfig for %s: %v — capturing the daemon-side state only", info.Name, err)
+		r.Logf("failure diagnostics: cached kubeconfig for %s: %v — capturing the daemon-side state only", name, err)
 		return
 	}
-	cs, err := kube.NewClientset(kubeconfig)
+	if !found {
+		r.Logf("failure diagnostics: no cached kubeconfig for %s — capturing the daemon-side state only", name)
+		return
+	}
+	cs, err := kube.NewClientset(kcPath)
 	if err != nil {
-		t.Logf("failure diagnostics: clientset for %s: %v", info.Name, err)
+		r.Logf("failure diagnostics: clientset for %s: %v", name, err)
 		return
 	}
 	events, err := cs.CoreV1().Events("").List(ctx, metav1.ListOptions{FieldSelector: "type=Warning"})
 	if err != nil {
-		t.Logf("failure diagnostics: listing %s's Warning events: %v", info.Name, err)
+		r.Logf("failure diagnostics: listing %s's Warning events: %v", name, err)
 	} else {
 		for _, line := range summarizeEvents(events.Items) {
-			t.Logf("failure diagnostics: %s event: %s", info.Name, line)
+			r.Logf("failure diagnostics: %s event: %s", name, line)
 		}
 	}
 	pods, err := cs.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
 	if err != nil {
-		t.Logf("failure diagnostics: listing %s's pods: %v", info.Name, err)
+		r.Logf("failure diagnostics: listing %s's pods: %v", name, err)
 	} else {
 		for _, line := range summarizePods(pods.Items) {
-			t.Logf("failure diagnostics: %s pod: %s", info.Name, line)
+			r.Logf("failure diagnostics: %s pod: %s", name, line)
 		}
 	}
 }
@@ -130,7 +233,9 @@ func (c *diagnosticsClient) captureClusterDiagnostics(ctx context.Context, info 
 // preflight's own source (hostDisk) and against its own floor
 // (hostFreeFloor): the 2026-12-14 refuted profile-loss diagnosis
 // traced a green-looking failure to a 100%-full host disk, which is
-// exactly the state a failing run must show.
+// exactly the state a failing run must show. It runs last and
+// unconditionally: it is a local read, so no earlier failure can
+// starve it.
 func (c *diagnosticsClient) logHostDiskHeadroom() {
 	seen := map[string]bool{}
 	for _, path := range []string{"/", os.TempDir()} {
@@ -170,9 +275,11 @@ func summarizeEvents(events []corev1.Event) []string {
 
 // summarizePods renders the pods a failing run needs to see: every pod
 // that is not Running, plus every pod with a container in a Waiting
-// state — where image-pull failures live, named by image. Healthy
-// running pods are noise and are skipped; the bound caps the worst
-// case a broken cluster can produce.
+// state — init containers included, where an init image's pull failure
+// lives even when the pod's Warning event has rotated away — named by
+// image. Healthy running pods are noise and are skipped; the count
+// and the full line are bounded so a broken cluster cannot flood the
+// log.
 func summarizePods(pods []corev1.Pod) []string {
 	var lines []string
 	for _, pod := range pods {
@@ -181,12 +288,20 @@ func summarizePods(pods []corev1.Pod) []string {
 			break
 		}
 		var waiting []string
-		for _, st := range pod.Status.ContainerStatuses {
-			if st.State.Waiting == nil || st.State.Waiting.Reason == "" {
-				continue
+		for _, group := range []struct {
+			label string
+			sts   []corev1.ContainerStatus
+		}{
+			{"init container", pod.Status.InitContainerStatuses},
+			{"container", pod.Status.ContainerStatuses},
+		} {
+			for _, st := range group.sts {
+				if st.State.Waiting == nil || st.State.Waiting.Reason == "" {
+					continue
+				}
+				waiting = append(waiting, truncate(fmt.Sprintf("%s %s image %s waiting %s: %s",
+					group.label, st.Name, st.Image, st.State.Waiting.Reason, st.State.Waiting.Message), diagnosticsMaxText))
 			}
-			waiting = append(waiting, truncate(fmt.Sprintf("container %s image %s waiting %s: %s",
-				st.Name, st.Image, st.State.Waiting.Reason, st.State.Waiting.Message), diagnosticsMaxText))
 		}
 		if pod.Status.Phase == corev1.PodRunning && len(waiting) == 0 {
 			continue
@@ -194,7 +309,7 @@ func summarizePods(pods []corev1.Pod) []string {
 		if len(waiting) == 0 {
 			waiting = []string{fmt.Sprintf("phase=%s", pod.Status.Phase)}
 		}
-		lines = append(lines, fmt.Sprintf("%s/%s %s", pod.Namespace, pod.Name, strings.Join(waiting, "; ")))
+		lines = append(lines, truncate(fmt.Sprintf("%s/%s %s", pod.Namespace, pod.Name, strings.Join(waiting, "; ")), diagnosticsMaxPodLine))
 	}
 	return lines
 }
@@ -249,9 +364,11 @@ func TestSummarizeEventsBoundsAndTruncates(t *testing.T) {
 
 // TestSummarizePodsNamesPullProblems pins the pod renderer's filter
 // without a daemon: a pod with a waiting container is rendered naming
-// the image and the waiting reason (the image-pull status), a healthy
-// running pod is skipped, a not-running pod is rendered even with no
-// waiting container, and a flood is capped.
+// the image and the waiting reason (the image-pull status), a waiting
+// init container is rendered as such, a healthy running pod is
+// skipped, a not-running pod is rendered even with no waiting
+// container, a flood is capped, and no rendered line — not even one
+// from a pod with many waiting containers — exceeds the line bound.
 func TestSummarizePodsNamesPullProblems(t *testing.T) {
 	waitingPod := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "openshift-compliance", Name: "puller"},
@@ -267,6 +384,20 @@ func TestSummarizePodsNamesPullProblems(t *testing.T) {
 			}},
 		},
 	}
+	initWaitingPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "stackrox", Name: "init-puller"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "create-certs",
+				Image: "quay.io/stackrox/collector@sha256:beef",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason:  "ErrImagePull",
+					Message: `manifest unknown`,
+				}},
+			}},
+		},
+	}
 	healthyPod := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "fine"},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
@@ -275,16 +406,41 @@ func TestSummarizePodsNamesPullProblems(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gone"},
 		Status:     corev1.PodStatus{Phase: corev1.PodFailed},
 	}
-	lines := summarizePods([]corev1.Pod{healthyPod, waitingPod, deadPod})
-	if len(lines) != 2 {
-		t.Fatalf("summarizePods = %d lines (%v), want 2: the waiting pod and the failed pod", len(lines), lines)
+	manyWaiting := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "flood", Name: "many"},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	for i := 0; i < 8; i++ {
+		manyWaiting.Status.ContainerStatuses = append(manyWaiting.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name:  fmt.Sprintf("c%d", i),
+			Image: strings.Repeat("i", diagnosticsMaxText),
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+				Reason:  "CrashLoopBackOff",
+				Message: strings.Repeat("m", diagnosticsMaxText),
+			}},
+		})
+	}
+	lines := summarizePods([]corev1.Pod{healthyPod, waitingPod, initWaitingPod, deadPod, manyWaiting})
+	if len(lines) != 4 {
+		t.Fatalf("summarizePods = %d lines (%v), want 4: the two waiting pods, the failed pod, and the flood", len(lines), lines)
 	}
 	if !strings.Contains(lines[0], "puller") || !strings.Contains(lines[0], "quay.io/complianceascode/scanner") ||
 		!strings.Contains(lines[0], "ImagePullBackOff") {
 		t.Errorf("the waiting pod's line does not name the pod, image, and reason: %q", lines[0])
 	}
-	if !strings.Contains(lines[1], "gone") || !strings.Contains(lines[1], "phase=Failed") {
-		t.Errorf("the failed pod's line does not name the pod and phase: %q", lines[1])
+	if !strings.Contains(lines[1], "init-puller") || !strings.Contains(lines[1], "init container") ||
+		!strings.Contains(lines[1], "quay.io/stackrox/collector") || !strings.Contains(lines[1], "ErrImagePull") {
+		t.Errorf("the waiting init container's line does not name the pod, its init-ness, image, and reason: %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "gone") || !strings.Contains(lines[2], "phase=Failed") {
+		t.Errorf("the failed pod's line does not name the pod and phase: %q", lines[2])
+	}
+	if len(lines[3]) > diagnosticsMaxPodLine+len("…") {
+		t.Errorf("a pod with many waiting containers produced a %d-byte line, over the %d-byte bound plus the cut marker: %q",
+			len(lines[3]), diagnosticsMaxPodLine, lines[3])
+	}
+	if !strings.HasSuffix(lines[3], "…") {
+		t.Errorf("the bounded line must mark the cut: %q", lines[3])
 	}
 }
 
@@ -298,4 +454,283 @@ func TestTruncateCutsAndMarks(t *testing.T) {
 	if got := truncate(long, diagnosticsMaxText); len(got) != diagnosticsMaxText+len("…") || !strings.HasSuffix(got, "…") {
 		t.Errorf("truncate of a long line = %d bytes, want the %d-byte cut plus the marker", len(got), diagnosticsMaxText)
 	}
+}
+
+// withDiagnosticsBudget shortens the capture's budget for one test and
+// restores it after: the production budget is minutes, and the
+// regression's stalled probes must cost milliseconds.
+func withDiagnosticsBudget(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := diagnosticsBudget
+	diagnosticsBudget = d
+	t.Cleanup(func() { diagnosticsBudget = old })
+}
+
+// eventLog is the ordered record the Dockerless regression asserts
+// over: the capture's log lines (through recordingReport) and the
+// delete's provisioner calls (through recProvisioner) land in one
+// sequence, so their order proves which ran first. Everything runs on
+// the test's goroutine, so no lock is needed.
+type eventLog struct {
+	events []string
+}
+
+func (l *eventLog) add(e string) {
+	l.events = append(l.events, e)
+}
+
+// firstWith returns the index of the first entry containing needle,
+// -1 when none does.
+func (l *eventLog) firstWith(needle string) int {
+	for i, e := range l.events {
+		if strings.Contains(e, needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+// recordingReport is a testReport the regression controls and reads
+// back: Failed() is whatever the case needs — true to prove the
+// failing-run capture, false to prove the passing-run silence — and
+// Logf records the exact lines a red run's log would carry.
+type recordingReport struct {
+	events *eventLog
+	failed bool
+}
+
+func (r *recordingReport) Failed() bool { return r.failed }
+func (r *recordingReport) Logf(format string, args ...any) {
+	r.events.add(fmt.Sprintf(format, args...))
+}
+
+// recProvisioner is a provider.Provisioner that records its calls and
+// touches nothing: the regression drives the real kindocp.Client
+// Delete path with no daemon at all.
+type recProvisioner struct {
+	events *eventLog
+	list   []string
+}
+
+func (p *recProvisioner) Create(ctx context.Context, opts provider.CreateOptions) (bool, error) {
+	p.events.add("provisioner.Create")
+	return false, nil
+}
+
+func (p *recProvisioner) Delete(ctx context.Context, name string, kubeconfigPath string) error {
+	p.events.add("provisioner.Delete " + name)
+	return nil
+}
+
+func (p *recProvisioner) List(ctx context.Context) ([]string, error) {
+	p.events.add("provisioner.List")
+	return p.list, nil
+}
+
+func (p *recProvisioner) ExportKubeconfig(ctx context.Context, name string, path string) error {
+	p.events.add("provisioner.ExportKubeconfig")
+	return nil
+}
+
+// diagPrefix is the regression's prefix: a generated cluster under it
+// is diagPrefix-1, a foreign name the capture must ignore.
+const diagPrefix = "kindocp-it-diag"
+
+// newDiagnosticsHarness builds a real kindocp.Client over the
+// recording provisioner, writes one pending record for diagPrefix-1
+// (the shape a create interrupted mid-layer leaves), and returns the
+// wrapped client whose Delete the regression drives, logging into
+// report. The state root is ensured and marked so the client's own
+// delete path can remove it.
+func newDiagnosticsHarness(t *testing.T, prov *recProvisioner, report testReport) *diagnosticsClient {
+	t.Helper()
+	prefixCopy := diagPrefix
+	count := 1
+	profile := "minimal"
+	cfg, err := config.Resolve(config.Flags{
+		Prefix:  &prefixCopy,
+		Count:   &count,
+		Profile: &profile,
+	}, config.Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StateRoot = filepath.Join(t.TempDir(), "state")
+	client, err := kindocp.New(kindocp.Options{Config: cfg, Provisioner: prov, Log: testLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := state.Open(client.StateRoot())
+	if _, err := store.EnsureRoot(); err != nil {
+		t.Fatal(err)
+	}
+	rec := state.Record{
+		Name:    diagPrefix + "-1",
+		Context: "kind-" + diagPrefix + "-1",
+		Profile: "minimal",
+		Layers:  []string{"config-openshift", "olm"},
+		Status:  "pending",
+	}
+	if err := store.WriteRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	prov.list = []string{diagPrefix + "-1"}
+	return &diagnosticsClient{Client: client, t: report, prefix: diagPrefix}
+}
+
+// TestFailureDiagnosticsBoundsAndOrder proves the capture's bounds and
+// ordering Dockerless: the docker CLI is a PATH shim (stalling,
+// erroring, or answering), the client's provisioner a recorder, and
+// the test report a recorder the assertions read back. No requireDocker
+// gate — nothing here needs a daemon.
+func TestFailureDiagnosticsBoundsAndOrder(t *testing.T) {
+	// The production budget is minutes; the regression's stalled probe
+	// must cost milliseconds.
+	withDiagnosticsBudget(t, 750*time.Millisecond)
+
+	t.Run("stalled inventory degrades within the budget and the delete still runs", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ps-asked")
+		fakeDocker(t, fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  ps)
+    printf asked >> %q
+    while :; do :; done
+    ;;
+  *)
+    exit 0
+    ;;
+esac`, marker))
+		events := &eventLog{}
+		prov := &recProvisioner{events: events}
+		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
+
+		start := time.Now()
+		if _, err := client.Delete(context.Background()); err != nil {
+			t.Fatalf("delete after a stalled capture: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("the cleanup took %s — a stalled docker query must not hold the delete past the capture's bounded budget", elapsed)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("the capture never asked the docker CLI (the stall was not exercised): %v", err)
+		}
+		// The record and the disk headroom are local reads: a wedged
+		// daemon must not starve them.
+		if i := events.firstWith("record-status=pending"); i < 0 {
+			t.Errorf("the pending record did not render while the daemon stalled; events: %v", events.events)
+		}
+		if i := events.firstWith("host disk"); i < 0 {
+			t.Errorf("the host-disk headroom did not render while the daemon stalled; events: %v", events.events)
+		}
+		end := events.firstWith("=== end failure diagnostics ===")
+		listAt := events.firstWith("provisioner.List")
+		delAt := events.firstWith("provisioner.Delete " + diagPrefix + "-1")
+		if end < 0 || listAt < 0 || delAt < 0 {
+			t.Fatalf("capture or delete incomplete: end=%d list=%d delete=%d; events: %v", end, listAt, delAt, events.events)
+		}
+		if !(end < listAt && listAt < delAt) {
+			t.Fatalf("the capture must complete before the delete; end=%d list=%d delete=%d", end, listAt, delAt)
+		}
+	})
+
+	t.Run("inventory error degrades to a log line and the delete still runs", func(t *testing.T) {
+		fakeDocker(t, `#!/bin/sh
+case "$1" in
+  ps)
+    echo "docker: boom" >&2
+    exit 1
+    ;;
+  *)
+    exit 0
+    ;;
+esac`)
+		events := &eventLog{}
+		prov := &recProvisioner{events: events}
+		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
+
+		if _, err := client.Delete(context.Background()); err != nil {
+			t.Fatalf("delete after a failed capture: %v", err)
+		}
+		if i := events.firstWith("listing the prefix's clusters"); i < 0 {
+			t.Errorf("the inventory error did not degrade to a log line; events: %v", events.events)
+		}
+		if !strings.Contains(events.events[events.firstWith("listing the prefix's clusters")], "boom") {
+			t.Errorf("the degradation line does not carry the docker error; events: %v", events.events)
+		}
+		for _, want := range []string{"record-status=pending", "host disk", "=== end failure diagnostics ===", "provisioner.List", "provisioner.Delete " + diagPrefix + "-1"} {
+			if events.firstWith(want) < 0 {
+				t.Errorf("missing %q after an inventory error; events: %v", want, events.events)
+			}
+		}
+	})
+
+	t.Run("working inventory captures the prefix's clusters before deleting them", func(t *testing.T) {
+		// The shim answers with this run's cluster AND a foreign one:
+		// the capture must scope itself to the prefix.
+		fakeDocker(t, fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  ps)
+    printf '%%s\n%%s\n' '%s-1' 'someone-else-1'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`, diagPrefix))
+		events := &eventLog{}
+		prov := &recProvisioner{events: events}
+		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
+
+		if _, err := client.Delete(context.Background()); err != nil {
+			t.Fatalf("delete after a working capture: %v", err)
+		}
+		clusterAt := events.firstWith("cluster " + diagPrefix + "-1: state=running")
+		if clusterAt < 0 {
+			t.Fatalf("the running cluster's line did not render; events: %v", events.events)
+		}
+		if events.firstWith("someone-else") >= 0 {
+			t.Errorf("the capture read a foreign cluster; events: %v", events.events)
+		}
+		if i := events.firstWith("no cached kubeconfig"); i < 0 || i < clusterAt {
+			t.Errorf("the missing kubeconfig cache did not degrade in place after the cluster line; events: %v", events.events)
+		}
+		if events.firstWith("provisioner.ExportKubeconfig") >= 0 {
+			t.Errorf("the capture re-exported a kubeconfig through the unbounded provider path; events: %v", events.events)
+		}
+		end := events.firstWith("=== end failure diagnostics ===")
+		listAt := events.firstWith("provisioner.List")
+		if end < 0 || listAt < 0 || end >= listAt {
+			t.Fatalf("the capture must complete before the delete; end=%d list=%d; events: %v", end, listAt, events.events)
+		}
+	})
+
+	t.Run("a passing test captures nothing", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ps-asked")
+		fakeDocker(t, fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  ps)
+    printf asked >> %q
+    ;;
+  *)
+    exit 0
+    ;;
+esac`, marker))
+		events := &eventLog{}
+		prov := &recProvisioner{events: events}
+		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: false})
+
+		if _, err := client.Delete(context.Background()); err != nil {
+			t.Fatalf("delete with no capture: %v", err)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Error("a passing run asked the docker CLI — the capture gate does not hold")
+		}
+		for _, e := range events.events {
+			if strings.Contains(e, "failure diagnostics") {
+				t.Errorf("a passing run rendered diagnostics: %q", e)
+			}
+		}
+		if events.firstWith("provisioner.List") < 0 || events.firstWith("provisioner.Delete "+diagPrefix+"-1") < 0 {
+			t.Errorf("the delete did not run; events: %v", events.events)
+		}
+	})
 }
