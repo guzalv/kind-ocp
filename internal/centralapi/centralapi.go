@@ -286,6 +286,14 @@ func (a *API) Ping(ctx context.Context) error {
 	return nil
 }
 
+// maxResponseBytes caps one answer's read. Central's compliance
+// profile list measures ~1.5 MiB in practice, so the cap bounds it
+// with room to grow, and a body still past it fails loudly in Do
+// instead of parsing as truncated JSON — the old 1 MiB cap cut the
+// list mid-object and json.Unmarshal reported only "unexpected end of
+// JSON input", which read as Central never answering.
+const maxResponseBytes = 16 << 20
+
 // Do performs one authenticated JSON request. body may be nil. A
 // non-200 answer is returned as an *APIError so callers can branch on
 // the status.
@@ -311,7 +319,7 @@ func (a *API) Do(ctx context.Context, method, path string, body any, out any) er
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return err
 	}
@@ -322,6 +330,9 @@ func (a *API) Do(ctx context.Context, method, path string, body any, out any) er
 			status: resp.StatusCode,
 			body:   truncateForError(string(b)),
 		}
+	}
+	if len(b) > maxResponseBytes {
+		return fmt.Errorf("%s %s: the answer exceeds %d bytes", method, path, maxResponseBytes)
 	}
 	if out == nil {
 		return nil
