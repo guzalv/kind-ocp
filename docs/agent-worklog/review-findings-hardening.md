@@ -5,6 +5,91 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-15 — refuse what the shim cannot provide (must-2)
+
+**Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)
+
+### What
+- A Route with non-empty `spec.alternateBackends` is refused at the
+  decision core, as a face refusal: `Admitted=False`, reason
+  `UnsupportedAlternateBackends`, message naming the field, the
+  behavior the NodePort cannot provide (splitting traffic between
+  backends by weight is router behavior), and the way out (remove the
+  field). No weighted routing implemented.
+- Because the refusal is on the Route's face, the loop resolves it
+  before any read: a standing exposure is revoked without the backend
+  or domain reads, the same invariant every face refusal holds.
+- The same commit pins the five must-1 P3 scenarios as
+  `TestDeleteProvesOwnership` subtests (recorded under must-1's
+  Testing section below).
+- Boundary notes where a new reader meets them: README (before the
+  quick start) and docs/reference.md#scope-and-limitations now state
+  that UID injection is not SCC enforcement, a NodePort is not an
+  OpenShift router (alternateBackends refused), and a rendered
+  MachineConfig is never a remediated node.
+
+### Why
+Review must-2: the shim admitted a weighted Route as primary-only,
+so `verify` could pass while the Route's canary split silently
+dropped the alternate backends' traffic. Refusing names the
+distinction instead.
+
+### How
+- `route.Spec` gains `AlternateBackends []routeBackendRef`; `To` and
+  the new field share the `routeBackendRef` type (same kind/name/
+  weight shape, same pointer-weight semantics). The entries are
+  decoded only to count them — nothing else is ever resolved or
+  fetched.
+- `routeOnlyRefusal` refuses a non-empty list; an explicitly empty
+  list is admitted (the API's "no alternates").
+
+### Decisions & trade-offs
+- Presence-based refusal, not weight-based: an unweighted alternate
+  still splits (the CRD defaults every weight to 100), so any entry
+  refuses; reading the weights would suggest a weighted split the
+  shim will never implement.
+- A face refusal (`routeOnlyRefusal`) over a backend-level check: no
+  cluster input can change the verdict, so revocation never waits on
+  a read that could fail.
+
+### Testing / verification
+- Decision level: `TestDecide` gains the 50/50 refusal, the
+  unweighted-alternate refusal, and the explicitly-empty admission;
+  `TestRouteOnlyRefusal` pins the face-refusal boundary both ways;
+  `TestAlternateBackendsRefusalNamesTheCause` pins the message.
+- Reconcile level: `TestLoopAlternateBackendsRouteIsNeverAdmitted`
+  (50/50 Route: no Service created, no POST on the wire,
+  Admitted=False naming the field) and
+  `TestLoopAlternateBackendsRefusalRemovesTheOwnedNodePort` (an
+  admitted Route edited to split loses its exposure).
+- `TestDeleteProvesOwnership` grows the five pinned must-1 subtests
+  (13 total).
+- Unit (`go test -count=1 ./...`, umask 022) green; `make lint`
+  clean; `go test ./tools/release/` green after the README edit (the
+  install block's fail-closed pins are untouched).
+- Live daemon exercise (`go test -tags integration -count=1 -run
+  TestCreateWithRouteShimLayer`, umask 022, Docker 29.1.3): PASS
+  (117 s). The rebuilt controller admits the primary-only probe
+  Route (no regression) and refuses the live 50/50 Route — an
+  `alternateBackends` entry pointing at a Service that never exists,
+  proving the refusal needs no read — with `Admitted=False`, reason
+  `UnsupportedAlternateBackends`, and no owned Service left behind.
+  Observation for the test-hygiene backlog: the test's cleanup
+  delete (`_, _ = client.Delete(...Recover)`) failed silently after
+  the pass and left the cluster on the daemon; reclaimed by hand
+  (`docker rm -f` + `docker network rm kind`) — the swallow pattern
+  predates this round and the delete path is untouched by it.
+
+### Follow-ups
+- The remaining five roadmap items (must-3, should-8, should-10,
+  should-7, should-6) are unchecked in PLAN §7 with their acceptance
+  criteria.
+- Test hygiene: the integration suite's post-test cleanup deletes
+  swallow their errors (`_, _ =`), so a passing run can leave its
+  cluster on the daemon (observed with this round's live run);
+  failing loudly — or asserting a clean daemon after cleanup — is a
+  small follow-up outside this round's scope.
+
 ## 2026-12-15 — delete proves ownership before removing anything (must-1)
 
 **Status:** Landed  **Commits:** this change (round run_00mxoo3ykg_f4a6bd556014, branch review-findings-fixes)
@@ -78,6 +163,17 @@ to adopt foreign clusters; delete held no such proof.
   TestDeleteExactGeneratedShapeOnly, the mid-delete refusal series,
   the CLI cleanup-command test now pasting through the refusal to the
   printed --recover command).
+- The 2026-12-15 review's five non-blocking P3 scenarios, verified by
+  the tester only with throwaway repros, are pinned as five more
+  `TestDeleteProvesOwnership` subtests (added with the must-2
+  commit): recover keeps the exact-shape filter with foreign names
+  present (p-01/p-1a/p-dev-1/px-1 survive in recover mode too); proof
+  is identity, not node-readiness (a NotReady node with the matching
+  UID still deletes); recover still refuses a group-writable
+  kubeconfig with the 0600 remedy; a bound PENDING record with a
+  matching live instance deletes via plain delete (only the unbound
+  shape needs --recover); the no-record refusal leaves no state
+  created.
 - The umask 0002 stackrox failures (should-10) reproduce exactly as
   the review described, with and without this change — that package
   is untouched; its fix is the should-10 increment.
@@ -96,4 +192,4 @@ to adopt foreign clusters; delete held no such proof.
 ### Follow-ups
 - The remaining six roadmap items (must-2, must-3, should-8, should-10,
   should-7, should-6) are unchecked in PLAN §7 with their acceptance
-  criteria.
+  criteria. must-2 has since landed (above).

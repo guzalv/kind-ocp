@@ -1358,6 +1358,28 @@ func TestDeleteProvesOwnership(t *testing.T) {
 		}
 	})
 
+	t.Run("the no-record refusal leaves no state created", func(t *testing.T) {
+		// The proof pass is read-only end to end: with no state tree
+		// at all, its refusal must not create one — not even an
+		// empty root for the cluster it refused.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Fatalf("precondition: state root %s already exists", client.StateRoot())
+		}
+
+		if _, err := client.Delete(context.Background()); err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete with no state = %v, want the unproven refusal", err)
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("the refusal must create no state tree")
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the cluster must survive the refusal, nothing deleted")
+		}
+	})
+
 	t.Run("foreign same-named cluster survives with the records intact", func(t *testing.T) {
 		cfg := testConfig(t, 1, "minimal")
 		prov := newFakeProvisioner("p-1")
@@ -1409,6 +1431,24 @@ func TestDeleteProvesOwnership(t *testing.T) {
 		}
 	})
 
+	t.Run("proof is identity, not node readiness", func(t *testing.T) {
+		// A NotReady node over the recorded kube-system UID is still
+		// this cluster: the proof compares instance identity, never
+		// node health, so a half-down cluster remains deletable.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) {
+			return clientsetFor(testInstanceID, corev1.ConditionFalse), nil
+		}
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
+			t.Fatalf("Delete over a NotReady node with the matching UID = (%v, %v), want ([p-1], nil)", deleted, err)
+		}
+	})
+
 	t.Run("one unproven candidate aborts the whole run", func(t *testing.T) {
 		cfg := testConfig(t, 2, "minimal")
 		prov := newFakeProvisioner("p-1", "p-2")
@@ -1429,6 +1469,32 @@ func TestDeleteProvesOwnership(t *testing.T) {
 		}
 		if _, serr := os.Stat(client.StateRoot()); serr != nil {
 			t.Errorf("state tree must survive the refusal: %v", serr)
+		}
+	})
+
+	t.Run("a bound pending record deletes via plain delete", func(t *testing.T) {
+		// Pending status alone is not the --recover shape: a record
+		// bound to the live instance proves ownership, so the plain
+		// run deletes it — only the unbound record needs --recover.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Status: state.StatusPending, InstanceID: testInstanceID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(client.StateRoot(), "clusters", "p-1", "kubeconfig"), []byte("seeded"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
+			t.Fatalf("plain Delete of a bound pending record = (%v, %v), want ([p-1], nil)", deleted, err)
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("state dir must be removed by the plain delete")
 		}
 	})
 
@@ -1458,6 +1524,49 @@ func TestDeleteProvesOwnership(t *testing.T) {
 		}
 		if deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil || len(deleted) != 0 {
 			t.Errorf("second recover Delete = (%v, %v), want (none, nil)", deleted, err)
+		}
+	})
+
+	t.Run("recover keeps the exact-shape filter with foreign names present", func(t *testing.T) {
+		// Recover skips the ownership proof, never the name filter:
+		// only <prefix>-<positive integer> clusters are removed, and
+		// overlapping foreign names survive the recovery run too.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1", "p-01", "p-1a", "p-dev-1", "px-1", "other-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+
+		deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
+		if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
+			t.Fatalf("recover Delete = (%v, %v), want ([p-1], nil)", deleted, err)
+		}
+		for _, kept := range []string{"p-01", "p-1a", "p-dev-1", "px-1", "other-1"} {
+			if !prov.clusters[kept] {
+				t.Errorf("cluster %s must not be touched in recover mode (not a generated name for prefix p)", kept)
+			}
+		}
+	})
+
+	t.Run("recover still refuses a group-writable kubeconfig", func(t *testing.T) {
+		// Recover skips the ownership proof, never the kubeconfig
+		// preflight: a shared kubeconfig is refused with its 0600
+		// remedy, and nothing is deleted.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+		if err := os.Chmod(filepath.Join(client.StateRoot(), "clusters", "p-1", "kubeconfig"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
+		if err == nil {
+			t.Fatal("recover Delete over a group-writable kubeconfig succeeded; the write preflight must refuse")
+		}
+		if !strings.Contains(err.Error(), "0600") {
+			t.Errorf("error %q must carry the 0600 remedy", err)
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the cluster must survive the refusal, nothing deleted")
 		}
 	})
 

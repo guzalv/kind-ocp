@@ -658,6 +658,85 @@ func TestLoopZeroWeightRefusalRemovesTheOwnedNodePort(t *testing.T) {
 	}
 }
 
+// A 50/50 Route never gets an exposure in the first place: splitting
+// traffic by weight is router behavior the NodePort shim cannot
+// provide, and admitting the Route primary-only would silently drop
+// the split its spec promises.
+func TestLoopAlternateBackendsRouteIsNeverAdmitted(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.To.Weight = int64Ptr(50)
+		r.Spec.AlternateBackends = []routeBackendRef{{Kind: "Service", Name: "web2", Weight: int64Ptr(50)}}
+	}))
+	s := newTestShim(client)
+
+	if err := runPass(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() != nil {
+		t.Fatal("a Route with alternateBackends owns a NodePort Service")
+	}
+	for _, call := range api.callsSince(0) {
+		if strings.HasPrefix(call, "POST ") {
+			t.Errorf("the alternate-backends Route produced the create %q; nothing may be created for it", call)
+		}
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonAlternateBackends {
+		t.Fatalf("condition = %+v, want Admitted/False with the alternate-backends refusal", cond)
+	}
+	if !strings.Contains(cond.Message, "spec.alternateBackends") {
+		t.Errorf("message %q does not name the field", cond.Message)
+	}
+}
+
+// An enabled-to-split transition loses its exposure: the Route gains
+// alternateBackends, and the refusal path removes the owned NodePort
+// the next pass — never admitted with a split the NodePort cannot
+// serve standing.
+func TestLoopAlternateBackendsRefusalRemovesTheOwnedNodePort(t *testing.T) {
+	api, client := newFakeAPI(t)
+	api.seedIngressController("apps.example.com")
+	api.seedService(targetServiceJSON())
+	api.seedRoute(testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+	}))
+	s := newTestShim(client)
+	ctx := context.Background()
+
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() == nil {
+		t.Fatal("setup: the owned Service was not created while the Route was primary-only")
+	}
+
+	// The Route is edited to split its traffic: refused, exposure gone.
+	split := testRoute("central", func(r *route) {
+		r.Spec.Host = "central.example.com"
+		r.Spec.To.Weight = int64Ptr(50)
+		r.Spec.AlternateBackends = []routeBackendRef{{Kind: "Service", Name: "web2", Weight: int64Ptr(50)}}
+	})
+	split.Status = api.routeStatus().Status
+	api.seedRoute(split)
+	if err := runPass(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if api.service() != nil {
+		t.Fatal("the alternate-backends refusal left the owned NodePort Service in place")
+	}
+	cond := api.routeStatus().Status.Ingress[0].Conditions[0]
+	if cond.Status != "False" || cond.Reason != reasonAlternateBackends {
+		t.Fatalf("condition = %+v, want Admitted/False with the alternate-backends refusal", cond)
+	}
+	if !strings.Contains(cond.Message, "spec.alternateBackends") {
+		t.Errorf("message %q does not name the field", cond.Message)
+	}
+}
+
 // A disabled hostless Route is revoked without consulting the domain
 // read: the verdict names spec.to.weight alone, so a domain read that
 // fails for its own reasons (the Role deleted, a 403 — the Service and

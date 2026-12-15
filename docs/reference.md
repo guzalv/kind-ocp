@@ -229,20 +229,30 @@ bump procedure, are inventoried by `make check-pins` — see
   MachineConfig node remediation, OpenShift routing, or integrated
   image registry. The machine-config layer deploys the real operator
   and renders real MachineConfigs, but its daemon never manages a
-  kind node — the substrate limit recorded in PLAN §15 — so no node
-  is ever remediating. The registry's operator and API are not
-  applied at all. `rhcos4-*` node scans cannot work on kind nodes.
+  kind node — the substrate limit recorded in PLAN §15 — so a
+  rendered MachineConfig is never a remediated node. The
+  `scc-admission` layer injects a UID into pod creates, which is an
+  emulation of one SCC behavior, not SCC enforcement: it never
+  evaluates an SCC and never denies a pod (see
+  [The layers](#the-layers)). The registry's operator and API are
+  not applied at all. `rhcos4-*` node scans cannot work on kind
+  nodes.
 - **Route exposure runs through route-shim, not a router.** The
   `Route` CRD is the real one, digest-verified. The shim reconciles
   Routes only in the namespaces `layers.route-shim.watchedNamespaces`
   lists — `default` alone unless overridden. There is no
   router-side TLS termination: `edge` Routes are refused, and a
   `reencrypt` Route is admitted with passthrough semantics, so the
-  client sees the backend's own certificate. The shim does not
-  configure DNS — a client reaches the Route through a node IP and
-  the NodePort of the Service it owns. The verify probe fetches from
-  a pod inside the cluster, so a passing verify does not prove that
-  path reachable from outside the cluster.
+  client sees the backend's own certificate. A Route with
+  `spec.alternateBackends` is refused too (`Admitted=False`, reason
+  `UnsupportedAlternateBackends`): splitting traffic between backends
+  by weight is router behavior a NodePort cannot provide, so the
+  Route is refused rather than admitted primary-only with the split
+  silently dropped. The shim does not configure DNS — a client reaches
+  the Route through a node IP and the NodePort of the Service it
+  owns. The verify probe fetches from a pod inside the cluster, so a
+  passing verify does not prove that path reachable from outside the
+  cluster.
 - No StackRox or Compliance Operator deployment as product
   functionality (examples and verification only).
 - verify proves the service-ca layer's initial signing path, not CA
