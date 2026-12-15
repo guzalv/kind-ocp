@@ -15,71 +15,72 @@ node is ever remediating.
 
 ## Quick start
 
-The quick start needs:
+The recipe below builds one cluster that answers a real OpenShift
+API. It needs:
 
 - a running Docker daemon and the `docker` CLI on PATH;
-- the buildx CLI plugin, for the layers that build images
-  (scc-admission, route-shim, monitoring) — nothing, under profile
-  `minimal`;
-- `kubectl`, for the inspection commands below.
+- `kubectl`, for the assertion below.
 
-A command that needs a missing prerequisite aborts with what to
-fix: every command checks the Docker CLI and daemon, and `create`
-requires the buildx plugin only when a selected layer builds
-images.
+No layer in this recipe builds an image, so the buildx CLI plugin is
+not needed; the full profile needs it (see
+[More clusters, more layers](#more-clusters-more-layers)). A command
+that needs a missing prerequisite aborts with what to fix: every
+command checks the Docker CLI and daemon, and `create` requires the
+buildx plugin only when a selected layer builds images.
+
+Paste the whole block into one shell. It installs kind-ocp, writes
+the recipe config, creates one cluster, asserts, verifies, and
+deletes.
 
 ```sh
-$ curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
-kind-ocp installed to /Users/myuser/.local/bin/kind-ocp
+curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
+ko="$HOME/.local/bin/kind-ocp"
 
-$ ko="$HOME/.local/bin/kind-ocp"
-$ ${ko} create
-... # Some logs removed for clarity
-time=2026-12-09T11:43:21.239+01:00 level=INFO msg="created kind cluster" cluster=kind-ocp-1
-time=2026-12-09T11:43:37.408+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=config-openshift
-time=2026-12-09T11:43:37.417+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=node-labels
-time=2026-12-09T11:43:46.779+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=olm
-time=2026-12-09T11:43:55.833+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=openshift-api-crds
-time=2026-12-09T11:43:57.989+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=platform-objects
-time=2026-12-09T11:44:04.332+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=scc-admission
-time=2026-12-09T11:44:14.590+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=service-ca
-time=2026-12-09T11:44:57.375+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=machine-config
-time=2026-12-09T11:46:56.665+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=monitoring
-created kind-ocp-1 (context kind-kind-ocp-1, profile full, 10 layer(s))
-kubeconfig: kind-ocp kubeconfig <name> --config '' --prefix kind-ocp --state-root /Users/myuser/.local/state/kind-ocp
+# One cluster with the OpenShift API data surface: the
+# config.openshift.io singletons plus the real OpenShift platform
+# CRDs that supersede their placeholders. No layer builds an image;
+# no operator payload is pulled.
+cat > kind-ocp.yaml <<'EOF'
+count: 1
+profile: api-surface
+profiles:
+  api-surface:
+    layers: [config-openshift, openshift-api-crds]
+EOF
 
-# Cluster is ready. Example commands
-$ export KUBECONFIG="$("${ko}" kubeconfig kind-ocp-1)"
-$ kubectl get nodes
-NAME                       STATUS   ROLES                         AGE   VERSION
-kind-ocp-1-control-plane   Ready    control-plane,master,worker   10m   v1.36.4
+"${ko}" create --config kind-ocp.yaml
+export KUBECONFIG="$("${ko}" kubeconfig kind-ocp-1)"
 
-$ kubectl -n openshift-marketplace get packagemanifests
-NAME         CATALOG                                           AGE
-prometheus   Prometheus Operator (kind-ocp monitoring layer)   13m
+# One assertion plain kind cannot answer: the real config.openshift.io
+# API group serving the Infrastructure singleton with
+# status.platformStatus — the field OpenShift-detecting components
+# (StackRox Sensor among them) read.
+kubectl get infrastructure cluster -o jsonpath='{.status.platformStatus.type}{"\n"}'
 
-$ "${ko}" verify
-CLUSTER      CHECK                      STATUS   DETAIL
-kind-ocp     cluster-count              PASS     all 1 cluster(s) the last create expected are in the inventory
-kind-ocp-1   nodes-ready                PASS     1 node(s) Ready
-kind-ocp-1   layer:config-openshift     PASS
-kind-ocp-1   layer:node-labels          PASS
-kind-ocp-1   layer:olm                  PASS
-kind-ocp-1   layer:openshift-api-crds   PASS
-kind-ocp-1   layer:platform-objects     PASS
-kind-ocp-1   layer:scc-admission        PASS
-kind-ocp-1   layer:service-ca           PASS
-kind-ocp-1   layer:machine-config       PASS
-kind-ocp-1   layer:route-shim           PASS
-kind-ocp-1   layer:monitoring           PASS
-kind-ocp-1   cross-cluster-nodeport     SKIP     no other verified cluster in this prefix; the check needs at least two clusters
-all checks passed
-
-$ "${ko}" delete
-time=2026-12-09T12:01:22.843+01:00 level=INFO msg="Deleted nodes: [\"kind-ocp-1-control-plane\"]"
-time=2026-12-09T12:01:22.843+01:00 level=INFO msg="deleted kind cluster" cluster=kind-ocp-1
-deleted kind-ocp-1
+"${ko}" verify --config kind-ocp.yaml
+"${ko}" delete --config kind-ocp.yaml
+unset KUBECONFIG
 ```
+
+The assertion prints `None`. `verify` reports every check PASS
+(one SKIP: the cross-cluster check needs a second cluster), and
+`delete` removes the cluster and the state tree under it.
+
+### More clusters, more layers
+
+The recipe's profile is one point in the config's range. Profile
+`full` (the default) applies every layer — including the three that
+build images (`scc-admission`, `route-shim`, `monitoring`), which
+need the buildx CLI plugin — and a custom profile selects any
+subset ([the layers](docs/reference.md#the-layers)). `--count` and
+per-cluster profile overrides drive multi-cluster creates in one
+run. Complete recipes for real multi-cluster use:
+[Strimzi](examples/strimzi) (Kafka operators with cross-cluster
+replication) and [StackRox](examples/stackrox) (Central on one
+cluster, Sensors on the others). In CI, see
+[GitHub Actions](docs/github-actions.md).
+
+## Install
 
 In CI, do not pipe the fetch. A pipeline without `pipefail`
 reports only the last process's status, so a failed download can

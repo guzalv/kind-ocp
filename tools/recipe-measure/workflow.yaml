@@ -1,0 +1,88 @@
+# Temporary measurement workflow for the review should-6 roadmap item
+# (docs/PLAN.md §7): the README's Quick start recipe, run cold on
+# GitHub-hosted runners — one fresh runner per matrix job, no caches,
+# binary built from the dispatched ref. Mirrors ci.yaml's posture:
+# SHA-pinned actions, contents: read only, no secrets, ephemeral
+# runners, and nothing is ever uploaded (the state root holds
+# cluster-admin kubeconfigs).
+#
+# STAGED — a flowgraph node session cannot write .github (plugin
+# protection); a normal session moves this file to
+# .github/workflows/recipe-measure.yaml on the recipe-round branch,
+# unchanged, for the hosted measurement runs. It is removed from the
+# branch once the measurements are recorded (the same normal-session
+# path); docs/agent-worklog/review-findings-hardening.md documents
+# the runs and how to reproduce them.
+name: recipe-measure
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cold-run:
+    name: cold run ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      # Failure rate is a published number: one failed leg must not
+      # cancel the remaining runs.
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # Every run is fully cold: no module or build cache carried
+          # between runs.
+          cache: false
+      - name: Report the runner as it reports itself
+        run: |
+          echo "RECIPE_MEASURE runner-name=${RUNNER_NAME:-unset}"
+          echo "RECIPE_MEASURE image-os=${ImageOS:-unset}"
+          echo "RECIPE_MEASURE image-version=${ImageVersion:-unset}"
+          echo "RECIPE_MEASURE runner-arch=$(uname -m)"
+          echo "RECIPE_MEASURE measured-sha=${GITHUB_SHA}"
+      - name: Build the branch binary
+        run: go build -o ./kind-ocp ./cmd/kind-ocp
+      - name: Write the recipe config
+        run: |
+          cat > kind-ocp.yaml <<'EOF'
+          count: 1
+          profile: api-surface
+          profiles:
+            api-surface:
+              layers: [config-openshift, openshift-api-crds]
+          EOF
+      - name: Run the recipe and measure it
+        run: |
+          set -euo pipefail
+          samples=/tmp/disk-samples.txt
+          : > "$samples"
+          (while true; do df -k / | awk 'NR>1 {print $3}' >> "$samples"; sleep 5; done) &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          baseline_kb=$(df -k / | awk 'NR>1 {print $3}')
+          start=$(date +%s)
+          ./kind-ocp create --config kind-ocp.yaml
+          end=$(date +%s)
+          echo "RECIPE_MEASURE cold-create-seconds=$((end - start))"
+          export KUBECONFIG="$(./kind-ocp kubeconfig kind-ocp-1)"
+          got="$(kubectl get infrastructure cluster -o jsonpath='{.status.platformStatus.type}')"
+          echo "RECIPE_MEASURE assertion-output=$got"
+          test "$got" = "None"
+          ./kind-ocp verify --config kind-ocp.yaml
+          unset KUBECONFIG
+          kill "$sampler" 2>/dev/null || true
+          peak_kb=$(sort -n "$samples" | tail -1)
+          echo "RECIPE_MEASURE peak-disk-kb=$((peak_kb - baseline_kb))"
+      - name: Delete the cluster
+        run: ./kind-ocp delete --config kind-ocp.yaml
