@@ -12487,15 +12487,24 @@ of the 5.0 source, triaged per-binary against the deployed shape:
 - The otel set (6975/6974/6505/5158): the standing triage holds — no
   propagator, no TracerProvider, no exporter configured; otel
   reaches the binaries only through vendored component-base.
-- The grpc advisories: 6441 is daemon-only (its CRI client — a
-  unix-socket client to the node's own trusted runtime, never a
-  served gRPC endpoint, no xDS); 6348/6443/6061 reach the MCO
-  binaries AND the service-ca operator, through vendored
-  k8s.io/apiserver paths (the etcd3 storage and cacher code its
-  library-go apiserver vendors) — the no-served-endpoint conclusion
-  holds for both, because the sco's apiserver serves through
-  Serve(tls.NewListener) and the MCO's own servers set empty
-  TLSNextProto maps; the Moby set (7067/4883/4887/5617/5668/5746)
+- The grpc advisories: 6441's vulnerable symbols are grpc's xDS
+  RBAC filter builders (rbac.builder.ParseFilterConfig/
+  ParseFilterConfigOverride) — present-but-unused in the operator,
+  the controller, AND the daemon scans alike (grpc v1.82.1; the
+  server, sco, and kbrp scans carry none of it); nothing configures
+  an xDS server or client in any of them, and the daemon's CRI
+  client — a unix-socket client to the node's own trusted runtime —
+  never invokes xDS filter code, so the finding is dead code in all
+  three, not a daemon-only CRI-client path; 6348/6443 reach the
+  MCO binaries AND the service-ca operator, through vendored k8s.io/apiserver
+  paths (the etcd3 storage and cacher code its library-go apiserver
+  vendors) — the no-served-endpoint conclusion holds for both,
+  because the sco's apiserver serves through Serve(tls.NewListener)
+  and the MCO's own servers set empty TLSNextProto maps; 6061 is
+  sco-ONLY (xDS RBAC engine and h2 transport server, grpc v1.79.3)
+  — the MCO binaries already carry its fixed version (v1.82.1),
+  and the sco's copy falls under the same no-served-endpoint
+  triage; the Moby set (7067/4883/4887/5617/5668/5746)
   targets daemon-side features of a Moby the MCO does not run (the
   module reaches the binary through imagebuilder's parser);
   GO-2026-6778 targets the distribution registry client's pull
@@ -12648,10 +12657,16 @@ probed or run the day of landing.
   items)**: 6629 and 5970 triage lines, the 5932 openpgp split from
   the ssh set, the grpc set's sco reach through vendored
   k8s.io/apiserver paths, the 6860/6866 MCO importer named — all
-  folded into the increment-2 record above, every fact re-verified
-  against the scan outputs and the pinned commits' vendor trees
-  before writing. The readOnlyRootFilesystem drop is recorded as an
-  accepted posture change, not just a byte delta.
+  folded into the increment-2 record above, re-verified against the
+  scan outputs and the pinned commits' vendor trees before writing.
+  The verify gate afterwards caught two placement errors the grpc
+  rewrite had introduced — 6441 listed daemon-only (its xDS RBAC
+  filter builders sit present-but-unused in the operator,
+  controller, and daemon alike) and 6061 listed as reaching the MCO
+  binaries (it is sco-only; the MCO binaries carry its fixed grpc)
+  — and a follow-up commit corrected the increment-2 record to
+  match the scans. The readOnlyRootFilesystem drop is recorded as
+  an accepted posture change, not just a byte delta.
 - **Live gates**: `make check-pins` exits 0 — 28 entries, 17
   current, 2 drifted (the pre-existing advisory pair: the CO-proof
   dev feed, a newer Strimzi release), 0 missing, 0
