@@ -121,6 +121,10 @@ jobs:
                       echo "--- probe $1: $code"
                       grep -iE '^HTTP/|content-length|content-encoding|transfer-encoding' "$RT/repro-h.txt" 2>/dev/null | tr -d '\r'
                       echo "body[:300]: $(head -c 300 "$RT/repro-b.json" 2>/dev/null)"
+                      echo "totalCount: $(grep -o '"totalCount":[0-9]*' "$RT/repro-b.json" 2>/dev/null | head -1)"
+                      echo "cis-node byte offsets: $(grep -bo 'ocp4-cis-node' "$RT/repro-b.json" 2>/dev/null | head -5 | cut -d: -f1 | tr '\n' ' ')"
+                      echo "cis byte offsets: $(grep -bo '"name":"ocp4-cis"' "$RT/repro-b.json" 2>/dev/null | head -3 | cut -d: -f1 | tr '\n' ' ')"
+                      echo "simulated client read at 1MiB: $(head -c 1048576 "$RT/repro-b.json" 2>/dev/null | tail -c 80)"
                     }
                     probe ping /v1/ping
                     cl=$(curl -sS --http1.1 --max-time 15 --cacert "$RT/repro-ca.pem" \
@@ -213,4 +217,5 @@ jobs:
             ${{ runner.temp }}/repro-pf.log
             ${{ runner.temp }}/charts.log
             ${{ runner.temp }}/chartserver.log
+            ${{ runner.temp }}/repro-b.json
           if-no-files-found: warn
