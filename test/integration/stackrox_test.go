@@ -38,12 +38,12 @@ import (
 // clusters, the Central and Sensor deployments with cold image pulls,
 // the Compliance Operator's own proof (catalog, operator, scanner,
 // and content image pulls, then one ocp4-cis scan to results), and
-// the lifecycle's bounded waits. The Makefile's integration target
-// carries the matching headroom (180 m). CI's integration job allows
-// 90 m — less than the suite's budget — so validating the full suite
-// in CI requires raising that job's timeout-minutes above the suite
-// budget first (the job must outlive the suite's own timeout, which
-// is what produces the failure output); alone:
+// the lifecycle's bounded waits. CI runs this proof in the
+// integration-proofs job (`make integration-proofs`): the proofs'
+// 150 m Go deadline fires before the job's 155 m timeout-minutes and
+// names the running proof, so a red run says what broke — the
+// deadline hierarchy the untagged ci contract test in this package
+// pins. Alone:
 //
 //	go test -tags integration -count=1 -run TestStackRoxSensorRoleDiscovery -v -timeout 120m ./test/integration/
 func TestStackRoxSensorRoleDiscovery(t *testing.T) {

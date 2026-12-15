@@ -29,7 +29,7 @@ clusters; it deploys nothing.
 | Regeneration tool | ported to Go (`tools/regenerate`), fetches SHA-pinned upstream files over HTTPS, splices between `BEGIN/END UPSTREAM` markers | repo stays single-language; no python/PyYAML dependency |
 | Module path | `github.com/guzalv/kind-ocp` | final |
 | License | Apache-2.0 | org standard |
-| CI cadence | lint + unit + integration (create + verify + CO proof, ~10–20 min, one runner) on every PR, plus `workflow_dispatch` and a nightly schedule on the default branch | shift-left: full test signal on every PR; nightly determinism signal for the pinned external inputs |
+| CI cadence | lint + unit + the integration core suite, plus the two product proofs as their own parallel job, on every PR (hosted shares derived from a green single-job run's per-test durations, 2026-12-15: core ~36 m, proofs ~14 m, lint-unit <1 m); `workflow_dispatch` and a nightly schedule on the default branch run every job, so the nightly still covers the full suite | shift-left: full test signal on every PR; every job's timeout-minutes sits strictly above its Go deadline (headroom pinned by an untagged contract test), so a hang reports the running test, never a deadline-killed red X; nightly determinism signal for the pinned external inputs |
 | Binary distribution | `go install` initially; goreleaser deferred | |
 
 ## 3. Architecture
@@ -668,10 +668,16 @@ exit-code fidelity in Make recipes.
   from is committed in the repo; `make pin-compliance-catalog`
   re-derives it from the pinned bundle and image digests through a
   pinned, externally-run crane. Measured cold, the full uncached
-  suite (including the proof's per-cluster image pulls) runs in
-  ~26–27 minutes against the Makefile's 60m go test budget
-  (re-measured 2026-12-02 with the route-shim and monitoring
-  tests in the suite; the six-layer-era number was ~17–18 minutes).
+  local suite (including the proof's per-cluster image pulls) runs in
+  ~26–27 minutes (re-measured 2026-12-02 with the route-shim and
+  monitoring tests in the suite; the six-layer-era number was
+  ~17–18 minutes) against the `integration` target's 180m Go budget.
+  CI runs the suite split in two (§7, review must-4): the split
+  jobs' shares derive from a green single-job hosted run's per-test
+  durations (2026-12-15, run 49568429343 — the split jobs' own
+  timings land with the placement): core ~36 m, proofs ~14 m,
+  against 60m and 150m Go budgets whose job timeout-minutes stay
+  strictly above.
 - Manual evidence: real `create`/`verify`/`delete` runs with command
   output recorded.
 
@@ -742,7 +748,7 @@ clusters 89 s, suite ~17 min.
   measured once and documented; if it proves fragile, the documented fallback
   is a digest-pinned third-party image with the patch logic tested by
   integration only (weaker webhook coverage than the fake-apiserver unit tests — avoid).
-- CI cost of the CO proof → single job, label-gated on PRs, nightly (§2).
+- CI cost of the CO proof → the proof split: the core reports first and cheap per-PR, the proofs carry their own job and budget (§2, §18); the nightly covers the full suite.
 - macOS quirks (inotify, sysctl) → warnings, never failures.
 
 ## 7. Roadmap
@@ -773,7 +779,7 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **Pin drifts: the CO dev-feed repin and the StackRox chart pins.** Done — history: docs/agent-worklog/pin-drifts.md.
 - [x] **StackRox proof: the compliance-profile never reports.** Done — history: docs/agent-worklog/stackrox-compliance-proof.md (the 2026-12-12 diagnosis was refuted 2026-12-14: root cause host-disk-full, not an upstream bug).
 - [x] **Narrow the daemon preflight to this suite's own run.** Done — design: docs/design/daemon-preflight.md; history: docs/agent-worklog/daemon-preflight-narrowing.md.
-- [ ] **CI result identifies what broke (review must-4).** The integration job gives GitHub 90 minutes for a Go suite whose own deadline is 180 minutes, so GitHub can kill the job before Go reports the failing test — a red X with no failing test name, and nothing naming the broken layer. Main already runs the suite on every PR (shift-left, 8afec16); this item completes review must-4. Three changes: (1) every Go deadline strictly shorter than its job's `timeout-minutes`, with headroom for image pulls — the job deadline kills first, never Go's; (2) the expensive product proofs — the Compliance Operator fitness proof and the stackrox consumer proof — split out of the every-PR core into their own job(s) with their own budget, so the core `create → exercise one OpenShift contract → verify → delete` check reports first and cheap; (3) before any cleanup deletes a failing run's clusters, capture the failed layer, pod events, image-pull status, and host disk headroom into the job log. The state root is never uploaded — it holds cluster-admin kubeconfigs (standing constraint, already true; keep it true, and assert it stays true). This round is authorized to edit `.github/workflows/ci.yaml`, the Makefile, and the test harness. Non-goals: no changes to what the suite asserts; no secrets, no write tokens, plain `pull_request` only; no product-code changes. Acceptance: a hosted deliberately-failing run reports the failing test name and its captured diagnostics before cleanup, and dies by its own deadline rather than the job's; the split jobs green on a hosted run; the nightly keeps covering the full suite.
+- [x] **CI result identifies what broke (review must-4).** Done — design: docs/design/ci-failure-diagnostics.md; history: docs/agent-worklog/ci-failure-diagnostics.md.
 
 ## 8. Consumer GitHub Actions — design record
 

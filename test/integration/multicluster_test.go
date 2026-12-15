@@ -36,7 +36,7 @@ func testLogger() *slog.Logger {
 // defaultProfileClient resolves the configuration with no overrides —
 // the same defaults the bare `kind-ocp create` uses (profile full) —
 // repointed at an isolated prefix, state root, and count.
-func defaultProfileClient(t *testing.T, prefix string, count int) (*kindocp.Client, *config.Config) {
+func defaultProfileClient(t *testing.T, prefix string, count int) (*diagnosticsClient, *config.Config) {
 	t.Helper()
 	cfg, err := config.Resolve(config.Flags{}, config.Env{})
 	if err != nil {
@@ -53,7 +53,7 @@ func defaultProfileClient(t *testing.T, prefix string, count int) (*kindocp.Clie
 	if err != nil {
 		t.Fatal(err)
 	}
-	return client, cfg
+	return &diagnosticsClient{Client: client, t: t}, cfg
 }
 
 // profileLayers resolves the layers the resolved configuration's

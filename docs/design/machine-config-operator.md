@@ -499,9 +499,9 @@ carries the family as its own entry.
 
 ## Open items
 
-- The CI reconciliation: the Makefile's integration budget (180m)
-  exceeds the ci.yaml integration job's 90-minute timeout, because
-  the suite now includes the StackRox proof (two full-profile
-  clusters). A normal session must raise the job timeout before the
-  full suite is validated in CI — the `.github` path is protected
-  against agent sessions.
+None. The CI-reconciliation item once listed here — the Makefile's
+180 m integration budget over the ci.yaml job's 90-minute timeout,
+with `.github` protected against agent sessions — is resolved by
+§18, docs/design/ci-failure-diagnostics.md: the deadline hierarchy,
+the proof split, and the staged placement the orchestrator performs
+in a normal session.

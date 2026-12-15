@@ -8,36 +8,69 @@ BIN := bin/kind-ocp
 DIST ?= dist
 RELEASE_NAMES := kind-ocp-linux-amd64 kind-ocp-linux-arm64 kind-ocp-darwin-amd64 kind-ocp-darwin-arm64
 
-.PHONY: build test lint integration generate regenerate pin-compliance-catalog pin-strimzi-catalog pin-monitoring-catalog check-pins release release-linux release-darwin release-checksums all
+.PHONY: build test lint integration integration-core integration-proofs generate regenerate pin-compliance-catalog pin-strimzi-catalog pin-monitoring-catalog check-pins release release-linux release-darwin release-checksums all
 all: build test lint
 
 ## build: compile the kind-ocp binary to $(BIN)
 build:
 	$(GO) build -o $(BIN) ./cmd/kind-ocp
 
-## test: unit tests (no Docker required)
+## test: unit tests (no Docker required). The explicit -timeout is
+## Go's default made visible, so every go-test budget in this file is
+## stated: a hung package dies by Go's own deadline naming the running
+## test, never by the CI job's larger budget (test/integration's
+## untagged ci contract test pins job timeout > Go timeout per job).
 test:
-	$(GO) test ./...
+	$(GO) test -timeout 10m ./...
 
 ## lint: golangci-lint with the committed config
 lint:
 	$(GOLANGCI_LINT) run
 
-## integration: Docker-gated integration tests (build tag "integration").
-## -count=1 keeps the run real: the suite's outcome depends on Docker and
-## cluster state outside the go test cache's key, so a cached "ok" is not
-## evidence of a passing environment. -v keeps per-test progress visible:
-## the suite runs for hours and includes the Compliance Operator fitness
-## proof and the StackRox consumer proof, whose value is in what they
-## printed along the way. The timeout covers both proofs' image pulls on
-## top of the cluster lifecycle the rest of the suite pays for: the
-## consumer proof alone runs two full-profile clusters through the
-## stackrox example (Central, Sensor, the master-build image family),
-## installs the Compliance Operator with its catalog, operator, scanner,
-## and content images, and drives one ocp4-cis scan to results before
-## the custom-pool lifecycle's bounded waits.
+## integration: the full Docker-gated local suite (build tag
+## "integration") — every test, one binary, one budget. CI runs the
+## split targets below, not this one. -count=1 keeps the run real: the
+## suite's outcome depends on Docker and cluster state outside the go
+## test cache's key, so a cached "ok" is not evidence of a passing
+## environment. -v keeps per-test progress visible: the suite runs for
+## hours and includes the Compliance Operator fitness proof and the
+## StackRox consumer proof, whose value is in what they printed along
+## the way. The timeout covers both proofs' image pulls on top of the
+## cluster lifecycle the rest of the suite pays for: the consumer
+## proof alone runs two full-profile clusters through the stackrox
+## example (Central, Sensor, the master-build image family), installs
+## the Compliance Operator with its catalog, operator, scanner, and
+## content images, and drives one ocp4-cis scan to results before the
+## custom-pool lifecycle's bounded waits.
 integration:
 	$(GO) test -tags integration -count=1 -v -timeout 180m ./test/integration/...
+
+## integration-core: the every-PR share of the integration suite:
+## every Docker-gated test except the two product proofs (the
+## Compliance Operator fitness proof and the StackRox consumer proof),
+## partitioned by -skip alone — the same tests, never a weakened set.
+## The Go budget is the deadline that reports: it fires before the CI
+## job's timeout-minutes (65, with headroom) and names the running
+## test, so a red core run says what broke instead of dying to a
+## GitHub job kill. Hosted, a green single-job run's per-test
+## durations put this share at ~36 min (2026-12-15; the split jobs'
+## own timings land with the placement); the budget covers that plus
+## slow pulls. New tests land here by default.
+integration-core:
+	$(GO) test -tags integration -count=1 -v -timeout 60m -skip '^TestComplianceOperatorFitness$$|^TestStackRoxSensorRoleDiscovery$$' ./test/integration/...
+
+## integration-proofs: the two product proofs in their own binary and
+## budget, split from the core so the core lifecycle contract reports
+## first and cheap while the proofs' image pulls proceed in parallel.
+## The -run set is exactly the core's -skip set — the ci contract test
+## pins them equal, so the nightly (which runs both jobs) still covers
+## the full suite. The budget keeps the proofs' local worst case
+## under Go's deadline: the stackrox proof alone is budgeted 120 m
+## locally (its test file documents the standalone run), the CO proof
+## adds its own pulls, and the CI job's timeout-minutes (155) stays
+## strictly above the sum plus headroom.
+integration-proofs:
+	$(GO) test -tags integration -count=1 -v -timeout 150m -run '^TestComplianceOperatorFitness$$|^TestStackRoxSensorRoleDiscovery$$' ./test/integration/...
 
 ## generate: regenerate build-time generated files (the openshift/api pin
 ## the openshift-api-crds layer fetches; needs network for the commit lookup)

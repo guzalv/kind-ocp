@@ -120,7 +120,7 @@ func layerSettings(t *testing.T, section string) map[string]yaml.Node {
 // carries the given layers section, with the cleanup delete
 // registered before the create (a create that fails mid-run must not
 // leave its cluster standing as the next suite's orphan).
-func overrideClient(t *testing.T, stateRoot, section string) (*kindocp.Client, *layers.Registry, string, time.Time) {
+func overrideClient(t *testing.T, stateRoot, section string) (*diagnosticsClient, *layers.Registry, string, time.Time) {
 	t.Helper()
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -474,7 +474,7 @@ func TestImageOverridesGreenServiceCAOperatorCreate(t *testing.T) {
 // whose create failed and requires its named container to carry the
 // override reference — the direct read that proves the substitution
 // reached the workload even though the create did not converge.
-func assertDeploymentCarries(t *testing.T, client *kindocp.Client, name, namespace, deployment, container, override string) {
+func assertDeploymentCarries(t *testing.T, client *diagnosticsClient, name, namespace, deployment, container, override string) {
 	t.Helper()
 	ctx := context.Background()
 	kubeconfig, err := client.Kubeconfig(ctx, name)
