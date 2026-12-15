@@ -66,6 +66,12 @@ const (
 	// registry image untied from the OLM release's go.mod) — which
 	// pin moved is not implied, so it is not a newer release.
 	driftVersionMismatch driftKind = "version mismatch"
+	// driftUnboundImage: a deployed operator image is not the tracked
+	// payload's component — the re-pin-pending state (docs/PLAN.md
+	// §17): the coupled re-pin moves the layer onto the payload's
+	// component, and until it lands every create deploys the other
+	// image.
+	driftUnboundImage driftKind = "unbound deployed image"
 	// The existence gate's detail kinds label resolution failures, not
 	// staleness: the pinned bytes are gone or unreadable, so every
 	// create using the pin fails at rollout.
@@ -169,9 +175,24 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 				fmt.Sprintf("channel %s", payload.TrackedChannel),
 				fmt.Sprintf("payload %s %s", payload.TrackedVersion, payload.TrackedPayload),
 			},
-			enforcing: "internal/payload/payload.go (TrackedChannel, TrackedVersion, TrackedPayload), tools/check-pins/cincinnati.go (trackedPayloadSourceLocations — the components the imageReferences lookup maps: service-ca-operator, machine-config-operator, kube-rbac-proxy)",
-			bump:      "a newer payload is the bump signal, not a bump: re-derive the component commits and digests from the new payload's image-references (the drift detail names them), then re-pin both operator layers together per docs/maintenance.md — the re-pin is STOP-gated on the owner's deployed-image source decision, whose branches docs/PLAN.md §17 records; move TrackedChannel, TrackedVersion, and TrackedPayload together, and only with the re-pin that deploys them",
+			enforcing: "internal/payload/payload.go (TrackedChannel, TrackedVersion, TrackedPayload), tools/check-pins/cincinnati.go (okdGraphURL, okdPayloadRegistry, trackedPayloadSourceLocations — the components the imageReferences lookup maps: service-ca-operator, machine-config-operator, kube-rbac-proxy)",
+			bump:      "a newer payload is the bump signal, not a bump: re-derive the component commits and digests from the new payload's image-references (the drift detail names them), then re-pin both operator layers together per the §17 branch (d) procedure (docs/PLAN.md) — the owner-approved coupled re-pin; move TrackedChannel, TrackedVersion, and TrackedPayload together, and only with the re-pin that deploys them",
 			check:     &sourceCheck{check: checkTrackedPayload, hosts: payloadHosts},
+			outcome: result{
+				state:  stateUnknown,
+				reason: "the source check has not run",
+			},
+		},
+		{
+			name: "deployed operator images bound to the tracked payload",
+			pins: []string{
+				fmt.Sprintf("tracked payload %s %s", payload.TrackedVersion, payload.TrackedPayload),
+				"service-ca operator image " + serviceca.OperatorImage,
+				"machine-config operator image " + machineconfig.OperatorImage,
+			},
+			enforcing: "internal/payload/payload.go (TrackedChannel, TrackedVersion), internal/layers/serviceca/pins.go (OperatorImage), internal/layers/machineconfig/pins.go (OperatorImage), tools/check-pins/binding.go (the binding walk: the OKD graph names the tracked version's node, its payload's image-references name the component digests, the deployed pins are compared by digest)",
+			bump:      "no bump procedure of its own: the entry reports the coupled re-pin's state. It drifts (advisory) while the layers deploy images that are not the tracked payload's components — the re-pin-pending state — and goes current when both layers' OperatorImage digests equal the payload's service-ca-operator and machine-config-operator components (the §17 branch (d) procedure, docs/PLAN.md). kube-rbac-proxy is read as the sidecar re-decision's evidence and deliberately not bound to the deployed brancz pin",
+			check:     &sourceCheck{check: checkDeployedPayloadBinding, hosts: bindingHosts},
 			outcome: result{
 				state:  stateUnknown,
 				reason: "the source check has not run",

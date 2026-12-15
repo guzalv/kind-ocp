@@ -25,6 +25,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
+	"github.com/guzalv/kind-ocp/internal/payload"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 	stackroxFamily "github.com/guzalv/kind-ocp/internal/verify/stackrox"
 )
@@ -129,10 +130,19 @@ func strimziTestClient(tr *fakeTransport) *boundedClient {
 }
 
 // trackedPayloadTestClient builds the tracked-payload checker's
-// client the same way, over the payload hosts its graph and registry
-// reads run under.
+// client the same way, over the OKD-stream hosts its graph and
+// registry reads run under.
 func trackedPayloadTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, payloadHosts...)
+	c.sleep = (&recordedSleeper{}).sleep
+	return c
+}
+
+// bindingTestClient builds the binding checker's client the same
+// way, over the OKD-stream hosts its graph and registry reads run
+// under.
+func bindingTestClient(tr *fakeTransport) *boundedClient {
+	c := newBoundedClient(tr, bindingHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
 }
@@ -156,8 +166,8 @@ func strimziOPMTestClient(tr *fakeTransport) *boundedClient {
 }
 
 // doubled repeats every queue's responses once, so two checks can
-// consult the same fixture flow: both Cincinnati entries — the
-// openshift/api comparison and the tracked-payload provenance walk —
+// consult the same fixture flow: the two OKD-stream entries — the
+// tracked-payload provenance walk and the deployed-image binding —
 // fetch the same graph, payload manifest, and layer.
 func doubled(queues map[string][]fakeResponse) map[string][]fakeResponse {
 	out := make(map[string][]fakeResponse, len(queues))
@@ -308,9 +318,11 @@ var (
 
 // operatorComponentTag renders one image-references tag built from
 // one of the tracked operator source locations, with its commit
-// annotation and digest-addressed from reference.
+// annotation and digest-addressed from reference. The from-refs carry
+// the OKD stream's scos-content repository, the shape the tracked
+// payload's image-references serves (probed live 2026-12-15).
 func operatorComponentTag(name, sourceLocation, commit, digest string) string {
-	return fmt.Sprintf(`{"name":%q,"from":{"kind":"DockerImage","name":"quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:%s"},"annotations":{"io.openshift.build.source-location":%q,"io.openshift.build.commit.id":%q}}`,
+	return fmt.Sprintf(`{"name":%q,"from":{"kind":"DockerImage","name":"quay.io/okd/scos-content@sha256:%s"},"annotations":{"io.openshift.build.source-location":%q,"io.openshift.build.commit.id":%q}}`,
 		name, digest, sourceLocation, commit)
 }
 
@@ -325,12 +337,13 @@ func trackedPayloadComponents() []struct{ name, commit, digest string } {
 }
 
 // trackedPayloadLayer renders the gzipped release-manifests layer both
-// Cincinnati checks read: the openshift/api component at apiCommit
-// plus the three tracked operator components. The fixture mirrors the
-// trackedPayloadSourceLocations table by index, so a location added
-// without a fixture component fails loudly as a missing component.
-func trackedPayloadLayer(apiCommit string) string {
-	tags := []string{apiComponentTag(apiCommit), otherComponentTag()}
+// Cincinnati streams' fixtures read: the openshift/api component at
+// the pinned module's commit plus the three tracked operator
+// components. The fixture mirrors the trackedPayloadSourceLocations
+// table by index, so a location added without a fixture component
+// fails loudly as a missing component.
+func trackedPayloadLayer() string {
+	tags := []string{apiComponentTag(openshiftapicrds.ModuleCommit), otherComponentTag()}
 	comps := trackedPayloadComponents()
 	for i, comp := range comps {
 		tags = append(tags, operatorComponentTag(comp.name, trackedPayloadSourceLocations[i], comp.commit, comp.digest))
@@ -389,6 +402,101 @@ func (f cincinnatiFixture) queues() map[string][]fakeResponse {
 // newest payload ships the given openshift/api commit.
 func cincinnatiQueues(apiCommit string) map[string][]fakeResponse {
 	return newCincinnatiFixture(imageReferencesLayer(apiCommit)).queues()
+}
+
+// recordedOKDGraph reads the recorded live stable-5.0 graph from
+// testdata (fetched from updates.okd.io 2026-12-15 — the real version
+// set, node payloads, and metadata, not a hand-invented graph) and
+// re-addresses the tracked version's node to the given fixture
+// payload digest: the one substitution a digest-self-consistent
+// fixture needs, since no fixture body can hash to a real payload
+// digest. Every other node keeps its recorded payload; none of them
+// is ever fetched. The endpoint randomizes the edge list's order and
+// direction per response (verified by re-fetching), and the checker
+// reads only nodes — so a re-recording after a bump will show
+// different edges than this file without anything being wrong. A
+// recorded graph that does not carry exactly one node for the
+// tracked version fails the fixture build — the signal to re-record
+// the testdata after a bump moves the tracked identity.
+func recordedOKDGraph(t *testing.T, payloadDigest string) []byte {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join("testdata", "okd-stable-5.0-graph.json"))
+	if err != nil {
+		t.Fatalf("reading the recorded OKD stable-5.0 graph: %v", err)
+	}
+	var graph map[string]any
+	if err := json.Unmarshal(body, &graph); err != nil {
+		t.Fatalf("the recorded OKD graph does not parse: %v", err)
+	}
+	nodes, ok := graph["nodes"].([]any)
+	if !ok {
+		t.Fatal("the recorded OKD graph carries no node list")
+	}
+	replaced := 0
+	for _, n := range nodes {
+		node, ok := n.(map[string]any)
+		if !ok {
+			t.Fatal("the recorded OKD graph carries a non-object node")
+		}
+		if node["version"] != payload.TrackedVersion {
+			continue
+		}
+		node["payload"] = okdPayloadRefPrefix + "sha256:" + payloadDigest
+		replaced++
+	}
+	if replaced != 1 {
+		t.Fatalf("the recorded OKD graph carries %d nodes for version %s, want exactly 1", replaced, payload.TrackedVersion)
+	}
+	out, err := json.Marshal(graph)
+	if err != nil {
+		t.Fatalf("re-rendering the recorded OKD graph: %v", err)
+	}
+	return out
+}
+
+// okdManifestURL and okdLayerBlobURL build the registry URLs the OKD
+// payload read requests.
+func okdManifestURL(digest string) string { return okdPayloadRegistry + "/manifests/sha256:" + digest }
+func okdLayerBlobURL(digest string) string {
+	return okdPayloadRegistry + "/blobs/sha256:" + digest
+}
+
+// okdFixture is one complete canned graph→payload→layer flow over
+// the OKD stream: the recorded stable-5.0 graph with the tracked
+// version's node re-addressed to the fixture's self-consistent
+// payload digest.
+type okdFixture struct {
+	payloadDigest string // sha256 of manifestBody
+	layerDigest   string // sha256 of refsLayer
+	manifestBody  string
+	refsLayer     string
+	graphBody     []byte
+}
+
+// newOKDFixture builds the OKD walk's flow whose payload image's last
+// layer carries the given release-manifests layer, with the tracked
+// version's node in the recorded graph addressing the fixture
+// payload.
+func newOKDFixture(t *testing.T, refsLayer string) okdFixture {
+	t.Helper()
+	f := okdFixture{
+		refsLayer:   refsLayer,
+		layerDigest: sha256Hex(refsLayer),
+	}
+	f.manifestBody = manifestWithLayers(baseLayerBody, refsLayer)
+	f.payloadDigest = sha256Hex(f.manifestBody)
+	f.graphBody = recordedOKDGraph(t, f.payloadDigest)
+	return f
+}
+
+// queues serves the whole flow under the tracked channel's OKD graph
+// URL and the fixture's registry paths.
+func (f okdFixture) queues() map[string][]fakeResponse {
+	return map[string][]fakeResponse{
+		okdGraphURL + "?channel=" + payload.TrackedChannel: {{status: 200, body: string(f.graphBody)}},
+		okdManifestURL(f.payloadDigest):                    {{status: 200, body: f.manifestBody}},
+		okdLayerBlobURL(f.layerDigest):                     {{status: 200, body: f.refsLayer}},
+	}
 }
 
 // moduleCRDFiles serves every consumed CRD manifest's real pinned
@@ -726,19 +834,27 @@ func olmCurrentFiles(t *testing.T, mutate func(url string, resp fakeResponse) fa
 // nine checkers classify current; OLM, the Quay :master pins, the
 // tracked payload (the canned graph's newest payload is the fixture,
 // not the real tracked digest — the bytes the real one addresses
-// cannot be embedded), the Strimzi catalog server image, and the
-// monitoring catalog server and Prometheus operand images classify
-// drifted (synthetic bodies cannot hash to the production reviewed
-// digests), pinning the contract that a drifted entry still completes
-// the report, exit 0 — as long as every pinned digest resolves, which
-// the existence gate's canned responses are all served to do. The
-// monitoring opm pin holds the same value as the Strimzi example's,
-// so its manifest URL is already served; the monitoring crane pin
-// holds the same module and version as the CO proof's, so the one
-// crane listing serves all three entries.
+// cannot be embedded), the deployed-image binding (the deployed
+// origin-CI pins cannot equal the fixture payload's components), the
+// Strimzi catalog server image, and the monitoring catalog server
+// and Prometheus operand images classify drifted (synthetic bodies
+// cannot hash to the production reviewed digests), pinning the
+// contract that a drifted entry still completes the report, exit 0 —
+// as long as every pinned digest resolves, which the existence
+// gate's canned responses are all served to do. The monitoring opm
+// pin holds the same value as the Strimzi example's, so its manifest
+// URL is already served; the monitoring crane pin holds the same
+// module and version as the CO proof's, so the one crane listing
+// serves all three entries.
 func cannedSourcesTransport(t *testing.T) *fakeTransport {
 	t.Helper()
-	queues := doubled(newCincinnatiFixture(trackedPayloadLayer(openshiftapicrds.ModuleCommit)).queues())
+	queues := newCincinnatiFixture(trackedPayloadLayer()).queues()
+	for u, responses := range doubled(newOKDFixture(t, trackedPayloadLayer()).queues()) {
+		if _, clash := queues[u]; clash {
+			panic("canned fixture serves two queues for " + u)
+		}
+		queues[u] = responses
+	}
 	existenceQueues, existenceFiles := existenceCannedFiles(t)
 	for u, responses := range existenceQueues {
 		if _, clash := queues[u]; clash {

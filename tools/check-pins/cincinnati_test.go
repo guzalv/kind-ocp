@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -27,7 +29,7 @@ func TestStableChannelDiscipline(t *testing.T) {
 		"release-4.22",
 		"",
 	} {
-		url, err := stableChannelGraphURL(channel)
+		url, err := stableChannelGraphURL(cincinnatiGraphURL, channel)
 		if err == nil {
 			t.Errorf("stableChannelGraphURL(%q) = %q, want a refusal", channel, url)
 			continue
@@ -36,12 +38,19 @@ func TestStableChannelDiscipline(t *testing.T) {
 			t.Errorf("the refusal for %q does not name the policy: %v", channel, err)
 		}
 	}
-	url, err := stableChannelGraphURL(trackedStableChannel)
+	url, err := stableChannelGraphURL(cincinnatiGraphURL, trackedStableChannel)
 	if err != nil {
 		t.Fatalf("the tracked channel %q is refused: %v", trackedStableChannel, err)
 	}
 	if url != cincinnatiGraphURL+"?channel="+trackedStableChannel {
 		t.Errorf("the graph URL is %q, want the endpoint with the channel parameter", url)
+	}
+	okdURL, err := stableChannelGraphURL(okdGraphURL, payload.TrackedChannel)
+	if err != nil {
+		t.Fatalf("the tracked channel %q is refused on the OKD endpoint: %v", payload.TrackedChannel, err)
+	}
+	if okdURL != okdGraphURL+"?channel="+payload.TrackedChannel {
+		t.Errorf("the OKD graph URL is %q, want the OKD endpoint with the channel parameter", okdURL)
 	}
 }
 
@@ -326,7 +335,7 @@ func TestNewestStablePayload(t *testing.T) {
 	t.Run("mixed minors and skipped shapes", func(t *testing.T) {
 		graph := fmt.Sprintf(`{"nodes":[{"version":"4.21.9","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.0-rc.1","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.18.44","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.10","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"},{"version":"4.22.9","payload":"quay.io/openshift-release-dev/ocp-release@sha256:%s"}]}`,
 			older, newest, older, newest, older)
-		version, payload, err := newestStablePayload([]byte(graph), trackedStableChannel)
+		version, payload, err := newestStablePayload([]byte(graph))
 		if err != nil {
 			t.Fatalf("newestStablePayload: %v", err)
 		}
@@ -338,13 +347,13 @@ func TestNewestStablePayload(t *testing.T) {
 		}
 	})
 	t.Run("empty graph", func(t *testing.T) {
-		if _, _, err := newestStablePayload([]byte(`{"nodes":[]}`), trackedStableChannel); err == nil {
+		if _, _, err := newestStablePayload([]byte(`{"nodes":[]}`)); err == nil {
 			t.Error("an empty graph produced a payload, want an error")
 		}
 	})
 	t.Run("non-release payload", func(t *testing.T) {
 		graph := `{"nodes":[{"version":"4.22.10","payload":"registry.example/other@sha256:` + newest + `"}]}`
-		if _, _, err := newestStablePayload([]byte(graph), trackedStableChannel); err == nil {
+		if _, _, err := newestStablePayload([]byte(graph)); err == nil {
 			t.Error("a foreign payload produced a result, want an error")
 		}
 	})
@@ -566,31 +575,36 @@ func TestImageReferencesScanIsBounded(t *testing.T) {
 	})
 }
 
-// The tracked-payload provenance walk, current path: the channel's
-// newest payload is the tracked identity, and its image-references map
-// all three tracked components to full commits and digest-addressed
-// images — current, naming the channel, the version, the payload
-// digest, and every component's commit and digest.
+// The tracked-payload provenance walk, current path: the OKD
+// channel's newest payload in the tracked minor is the tracked
+// identity, and its image-references map all three tracked
+// components to full commits and digest-addressed images — current,
+// naming the channel, the endpoint, the version, the payload digest,
+// and every component's commit and digest.
 func TestCheckTrackedPayloadCurrent(t *testing.T) {
-	fixture := newCincinnatiFixture(trackedPayloadLayer(openshiftapicrds.ModuleCommit))
-	tracked := "quay.io/openshift-release-dev/ocp-release@sha256:" + fixture.payloadDigest
+	fixture := newOKDFixture(t, trackedPayloadLayer())
+	tracked := okdPayloadRefPrefix + "sha256:" + fixture.payloadDigest
 	tr := &fakeTransport{queues: fixture.queues()}
 	c := trackedPayloadTestClient(tr)
-	res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, tracked)
+	res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, tracked)
 	if err != nil {
 		t.Fatalf("checkTrackedPayloadAgainst: %v", err)
 	}
 	if res.state != stateCurrent {
 		t.Fatalf("state = %v, want current; reason %q, details %+v", res.state, res.reason, res.details)
 	}
-	// Exactly the three protocol requests ran: graph, payload
-	// manifest, image-references layer.
+	// Exactly the three protocol requests ran: the OKD graph, the
+	// scos-release payload manifest, and the image-references layer.
 	if got := tr.requestCount(); got != 3 {
 		t.Errorf("the check made %d requests, want 3 (graph, manifest, layer)", got)
 	}
+	if !tr.requested(okdGraphURL + "?channel=" + payload.TrackedChannel) {
+		t.Error("the OKD stream's graph was never consulted")
+	}
 	for _, want := range []string{
-		payload.TrackedChannel,
-		testFixturePayloadVersion,
+		payload.TrackedChannel + " on updates.okd.io",
+		payload.TrackedVersion,
+		"scos-release@sha256:" + abbrev(fixture.payloadDigest),
 		"service-ca-operator to commit " + abbrev(fixtureServiceCACommit) + " (image sha256:" + abbrev(fixtureServiceCADigest) + ")",
 		"machine-config-operator to commit " + abbrev(fixtureMCOCommit) + " (image sha256:" + abbrev(fixtureMCODigest) + ")",
 		"kube-rbac-proxy to commit " + abbrev(fixtureKRPCommit) + " (image sha256:" + abbrev(fixtureKRPDigest) + ")",
@@ -601,16 +615,17 @@ func TestCheckTrackedPayloadCurrent(t *testing.T) {
 	}
 }
 
-// The newer-payload detector: the channel's newest payload differs
-// from the tracked identity, so the entry drifts (advisory) naming the
-// new version, digest, and the three components' commits and digests —
-// the bump signal the payload-source procedure starts from.
+// The newer-payload detector: the OKD channel's newest payload
+// differs from the tracked identity, so the entry drifts (advisory)
+// naming the new version, digest, and the three components' commits
+// and digests — the bump signal the payload-source procedure starts
+// from.
 func TestCheckTrackedPayloadDriftedNamesTheNewerPayload(t *testing.T) {
-	fixture := newCincinnatiFixture(trackedPayloadLayer(openshiftapicrds.ModuleCommit))
-	tracked := "quay.io/openshift-release-dev/ocp-release@sha256:" + strings.Repeat("9", 64)
+	fixture := newOKDFixture(t, trackedPayloadLayer())
+	tracked := okdPayloadRefPrefix + "sha256:" + strings.Repeat("9", 64)
 	tr := &fakeTransport{queues: fixture.queues()}
 	c := trackedPayloadTestClient(tr)
-	res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, tracked)
+	res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, tracked)
 	if err != nil {
 		t.Fatalf("checkTrackedPayloadAgainst: %v", err)
 	}
@@ -619,12 +634,13 @@ func TestCheckTrackedPayloadDriftedNamesTheNewerPayload(t *testing.T) {
 	}
 	detail := res.details[0].text
 	for _, want := range []string{
-		"the newest payload in " + payload.TrackedChannel + " is " + testFixturePayloadVersion,
-		"ocp-release@sha256:" + abbrev(fixture.payloadDigest),
+		"the newest payload in " + payload.TrackedChannel + " on updates.okd.io is " + payload.TrackedVersion,
+		"scos-release@sha256:" + abbrev(fixture.payloadDigest),
 		payloadDigestTail(tracked),
 		"service-ca-operator to commit " + abbrev(fixtureServiceCACommit),
 		"machine-config-operator to commit " + abbrev(fixtureMCOCommit),
 		"kube-rbac-proxy to commit " + abbrev(fixtureKRPCommit),
+		"never an automatic promotion",
 	} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("the drift detail does not name %q: %s", want, detail)
@@ -633,10 +649,12 @@ func TestCheckTrackedPayloadDriftedNamesTheNewerPayload(t *testing.T) {
 }
 
 // TestCheckTrackedPayloadUnknownShapes pins the ambiguity discipline
-// on every unclassifiable shape: an outage, a graph with no GA node, a
-// payload whose image-references is missing a tracked component, a
-// duplicated component, a short commit, and a component whose image
-// is not digest-addressed are all unknown results naming the broken
+// on every unclassifiable shape: an outage, a graph with no node in
+// the tracked minor, a newest node with a foreign payload reference,
+// one version string carrying two payloads, a payload whose
+// image-references is missing a tracked component, a duplicated
+// component, a short commit, and a component whose image is not
+// digest-addressed are all unknown results naming the broken
 // invariant — never a guess, never drift.
 func TestCheckTrackedPayloadUnknownShapes(t *testing.T) {
 	duplicatedSCA := layerWithTags(
@@ -651,11 +669,15 @@ func TestCheckTrackedPayloadUnknownShapes(t *testing.T) {
 		operatorComponentTag("kube-rbac-proxy", trackedPayloadSourceLocations[2], fixtureKRPCommit, fixtureKRPDigest),
 	)
 	floatingFrom := layerWithTags(
-		`{"name":"service-ca-operator","from":{"kind":"DockerImage","name":"quay.io/openshift-release-dev/ocp-v5.0-art-dev:latest"},"annotations":{"io.openshift.build.source-location":`+quote(trackedPayloadSourceLocations[0])+`,"io.openshift.build.commit.id":`+quote(fixtureServiceCACommit)+`}}`,
+		`{"name":"service-ca-operator","from":{"kind":"DockerImage","name":"quay.io/okd/scos-content:latest"},"annotations":{"io.openshift.build.source-location":`+quote(trackedPayloadSourceLocations[0])+`,"io.openshift.build.commit.id":`+quote(fixtureServiceCACommit)+`}}`,
 		operatorComponentTag("machine-config-operator", trackedPayloadSourceLocations[1], fixtureMCOCommit, fixtureMCODigest),
 		operatorComponentTag("kube-rbac-proxy", trackedPayloadSourceLocations[2], fixtureKRPCommit, fixtureKRPDigest),
 	)
-	missingComponent := imageReferencesLayer(openshiftapicrds.ModuleCommit)
+	missingComponent := layerWithTags(
+		operatorComponentTag("machine-config-operator", trackedPayloadSourceLocations[1], fixtureMCOCommit, fixtureMCODigest),
+		operatorComponentTag("kube-rbac-proxy", trackedPayloadSourceLocations[2], fixtureKRPCommit, fixtureKRPDigest),
+	)
+	fabricatedHex := strings.Repeat("a", 64)
 	cases := []struct {
 		name   string
 		queues func() map[string][]fakeResponse
@@ -664,7 +686,7 @@ func TestCheckTrackedPayloadUnknownShapes(t *testing.T) {
 		{
 			name: "the graph fetch fails",
 			queues: func() map[string][]fakeResponse {
-				url, err := stableChannelGraphURL(payload.TrackedChannel)
+				url, err := stableChannelGraphURL(okdGraphURL, payload.TrackedChannel)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -673,41 +695,74 @@ func TestCheckTrackedPayloadUnknownShapes(t *testing.T) {
 			reason: "graph fetch failed",
 		},
 		{
-			name: "the graph carries no GA release",
+			name: "the graph does not parse",
 			queues: func() map[string][]fakeResponse {
-				url, err := stableChannelGraphURL(payload.TrackedChannel)
+				url, err := stableChannelGraphURL(okdGraphURL, payload.TrackedChannel)
 				if err != nil {
 					t.Fatal(err)
 				}
-				return map[string][]fakeResponse{url: {{status: 200, body: `{"nodes":[{"version":"5.0.0-rc.1","payload":"quay.io/openshift-release-dev/ocp-release@sha256:` + strings.Repeat("c", 64) + `"}]}`}}}
+				return map[string][]fakeResponse{url: {{status: 200, body: "<html>maintenance</html>"}}}
 			},
-			reason: "carries no plain X.Y.Z release node",
+			reason: "does not parse",
+		},
+		{
+			name: "the graph carries no node in the tracked minor",
+			queues: func() map[string][]fakeResponse {
+				url, err := stableChannelGraphURL(okdGraphURL, payload.TrackedChannel)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return map[string][]fakeResponse{url: {{status: 200, body: `{"nodes":[{"version":"4.22.0-okd-scos.10","payload":"quay.io/okd/scos-release@sha256:` + fabricatedHex + `"},{"version":"4.21.0-okd-scos.2","payload":"quay.io/okd/scos-release@sha256:` + strings.Repeat("b", 64) + `"}]}`}}}
+			},
+			reason: "carries no 5.0.x-okd-scos release node",
+		},
+		{
+			name: "the newest node carries a foreign payload reference",
+			queues: func() map[string][]fakeResponse {
+				url, err := stableChannelGraphURL(okdGraphURL, payload.TrackedChannel)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return map[string][]fakeResponse{url: {{status: 200, body: `{"nodes":[{"version":"5.0.0-okd-scos.10","payload":"registry.example/other@sha256:` + fabricatedHex + `"}]}`}}}
+			},
+			reason: "not the reviewed payload source",
+		},
+		{
+			name: "one version string carries two payloads",
+			queues: func() map[string][]fakeResponse {
+				url, err := stableChannelGraphURL(okdGraphURL, payload.TrackedChannel)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return map[string][]fakeResponse{url: {{status: 200, body: `{"nodes":[{"version":"5.0.0-okd-scos.10","payload":"quay.io/okd/scos-release@sha256:` + fabricatedHex + `"},{"version":"5.0.0-okd-scos.10","payload":"quay.io/okd/scos-release@sha256:` + strings.Repeat("b", 64) + `"}]}`}}}
+			},
+			reason: "the release is ambiguous",
 		},
 		{
 			name: "a tracked component is missing",
 			queues: func() map[string][]fakeResponse {
-				return newCincinnatiFixture(missingComponent).queues()
+				return newOKDFixture(t, missingComponent).queues()
 			},
 			reason: "carries no component built from " + trackedPayloadSourceLocations[0],
 		},
 		{
 			name: "a tracked component is duplicated",
 			queues: func() map[string][]fakeResponse {
-				return newCincinnatiFixture(duplicatedSCA).queues()
+				return newOKDFixture(t, duplicatedSCA).queues()
 			},
 			reason: "2 components built from " + trackedPayloadSourceLocations[0],
 		},
 		{
 			name: "a tracked component carries a short commit",
 			queues: func() map[string][]fakeResponse {
-				return newCincinnatiFixture(shortCommit).queues()
+				return newOKDFixture(t, shortCommit).queues()
 			},
 			reason: "not a full 40-hex SHA",
 		},
 		{
 			name: "a tracked component's image is not digest-addressed",
 			queues: func() map[string][]fakeResponse {
-				return newCincinnatiFixture(floatingFrom).queues()
+				return newOKDFixture(t, floatingFrom).queues()
 			},
 			reason: "not a sha256-digest-addressed reference",
 		},
@@ -716,7 +771,7 @@ func TestCheckTrackedPayloadUnknownShapes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := &fakeTransport{queues: tc.queues()}
 			c := trackedPayloadTestClient(tr)
-			res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, "quay.io/openshift-release-dev/ocp-release@sha256:"+strings.Repeat("9", 64))
+			res, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, payload.TrackedVersion, okdPayloadRefPrefix+"sha256:"+strings.Repeat("9", 64))
 			if err != nil {
 				t.Fatalf("an unexpected shape failed the run: %v", err)
 			}
@@ -730,28 +785,172 @@ func TestCheckTrackedPayloadUnknownShapes(t *testing.T) {
 	}
 }
 
-// TestCheckTrackedPayloadRefusesANonStableChannel pins the structural
-// failure: a tracked channel constant that is not a stable-<minor>
-// name fails the run before any request exists to issue.
-func TestCheckTrackedPayloadRefusesANonStableChannel(t *testing.T) {
+// TestNewestOKDStablePayloadAgainstTheRecordedGraph drives the OKD
+// graph reduction over the recorded live stable-5.0 graph — the real
+// version set and edge list as updates.okd.io served it 2026-12-15,
+// not a hand-invented graph. The recording carries the live traps
+// the selector exists for: a 4.22.0-okd-scos.10 node mixed into the
+// 5.0 channel, and both .9 and .10 suffixes. Mutations of the
+// recording pin the ordering and refusal rules.
+func TestNewestOKDStablePayloadAgainstTheRecordedGraph(t *testing.T) {
+	// The recorded values, probed live 2026-12-15 and frozen with the
+	// recording: the tracked minor's newest node.
+	const (
+		recordedNewestVersion = "5.0.0-okd-scos.10"
+		recordedNewestPayload = "quay.io/okd/scos-release@sha256:5832475ad52f70942c95a0cca021b9d86847fd9a6c95f3aa75a47bee7ae50aaf"
+	)
+	tracked, ok := parseOKDStableVersion(payload.TrackedVersion)
+	if !ok {
+		t.Fatalf("the tracked version %q does not parse", payload.TrackedVersion)
+	}
+	read := func() []byte {
+		t.Helper()
+		body, err := os.ReadFile(filepath.Join("testdata", "okd-stable-5.0-graph.json"))
+		if err != nil {
+			t.Fatalf("reading the recorded graph: %v", err)
+		}
+		return body
+	}
+	// mutate re-renders the recording after one JSON-level mutation.
+	mutate := func(fn func(graph map[string]any)) []byte {
+		t.Helper()
+		var graph map[string]any
+		if err := json.Unmarshal(read(), &graph); err != nil {
+			t.Fatalf("the recorded graph does not parse: %v", err)
+		}
+		fn(graph)
+		out, err := json.Marshal(graph)
+		if err != nil {
+			t.Fatalf("re-rendering the recorded graph: %v", err)
+		}
+		return out
+	}
+	nodes := func(graph map[string]any) []any {
+		t.Helper()
+		list, ok := graph["nodes"].([]any)
+		if !ok {
+			t.Fatal("the recorded graph carries no node list")
+		}
+		return list
+	}
+	t.Run("the recording selects the tracked minor's newest, not the mixed-in 4.22 node", func(t *testing.T) {
+		version, payloadRef, err := newestOKDStablePayload(read(), payload.TrackedChannel, tracked)
+		if err != nil {
+			t.Fatalf("newestOKDStablePayload: %v", err)
+		}
+		if version != recordedNewestVersion {
+			t.Errorf("newest version = %q, want %q (the mixed-in 4.22.0-okd-scos.10 node must never win)", version, recordedNewestVersion)
+		}
+		if payloadRef != recordedNewestPayload {
+			t.Errorf("newest payload = %q, want the recorded %q", payloadRef, recordedNewestPayload)
+		}
+	})
+	t.Run("an early-candidate node is skipped", func(t *testing.T) {
+		body := mutate(func(graph map[string]any) {
+			nodes(graph) // shape check
+			graph["nodes"] = append(graph["nodes"].([]any), map[string]any{
+				"version": "5.0.0-okd-scos.ec.1",
+				"payload": okdPayloadRefPrefix + "sha256:" + strings.Repeat("e", 64),
+			})
+		})
+		version, _, err := newestOKDStablePayload(body, payload.TrackedChannel, tracked)
+		if err != nil {
+			t.Fatalf("newestOKDStablePayload: %v", err)
+		}
+		if version != recordedNewestVersion {
+			t.Errorf("newest version = %q, want the .ec node skipped and %q kept", version, recordedNewestVersion)
+		}
+	})
+	t.Run("a newer suffix wins by numeric order, not string order", func(t *testing.T) {
+		body := mutate(func(graph map[string]any) {
+			graph["nodes"] = append(graph["nodes"].([]any), map[string]any{
+				"version": "5.0.0-okd-scos.11",
+				"payload": okdPayloadRefPrefix + "sha256:" + strings.Repeat("f", 64),
+			})
+		})
+		version, payloadRef, err := newestOKDStablePayload(body, payload.TrackedChannel, tracked)
+		if err != nil {
+			t.Fatalf("newestOKDStablePayload: %v", err)
+		}
+		if version != "5.0.0-okd-scos.11" || !strings.HasSuffix(payloadRef, strings.Repeat("f", 64)) {
+			t.Errorf("newest = %q/%q, want the appended .11 node (numeric .10 < .11; string order would rank .9 newest)", version, payloadRef)
+		}
+	})
+	t.Run("a graph without the tracked minor is refused", func(t *testing.T) {
+		body := mutate(func(graph map[string]any) {
+			var kept []any
+			for _, n := range nodes(graph) {
+				node := n.(map[string]any)
+				if v, _ := node["version"].(string); strings.HasPrefix(v, "5.0.0-okd-scos.") {
+					continue
+				}
+				kept = append(kept, node)
+			}
+			graph["nodes"] = kept
+		})
+		_, _, err := newestOKDStablePayload(body, payload.TrackedChannel, tracked)
+		if err == nil || !strings.Contains(err.Error(), "carries no 5.0.x-okd-scos release node") {
+			t.Fatalf("a 4.22-only graph returned %v, want the tracked-minor refusal", err)
+		}
+	})
+	t.Run("one version string with two payloads is refused", func(t *testing.T) {
+		body := mutate(func(graph map[string]any) {
+			graph["nodes"] = append(graph["nodes"].([]any), map[string]any{
+				"version": recordedNewestVersion,
+				"payload": okdPayloadRefPrefix + "sha256:" + strings.Repeat("d", 64),
+			})
+		})
+		_, _, err := newestOKDStablePayload(body, payload.TrackedChannel, tracked)
+		if err == nil || !strings.Contains(err.Error(), "the release is ambiguous") {
+			t.Fatalf("a duplicated version returned %v, want the ambiguity refusal", err)
+		}
+	})
+	t.Run("a benign duplicate is tolerated", func(t *testing.T) {
+		body := mutate(func(graph map[string]any) {
+			graph["nodes"] = append(graph["nodes"].([]any), map[string]any{
+				"version": recordedNewestVersion,
+				"payload": recordedNewestPayload,
+			})
+		})
+		version, payloadRef, err := newestOKDStablePayload(body, payload.TrackedChannel, tracked)
+		if err != nil {
+			t.Fatalf("newestOKDStablePayload: %v", err)
+		}
+		if version != recordedNewestVersion || payloadRef != recordedNewestPayload {
+			t.Errorf("newest = %q/%q, want the recorded pair despite the repeat", version, payloadRef)
+		}
+	})
+}
+
+// TestCheckTrackedPayloadRefusesBrokenConstants pins the structural
+// failures: a tracked channel constant that is not a stable-<minor>
+// name, or a tracked version outside the OKD stable grammar, fails
+// the run before any request exists to issue.
+func TestCheckTrackedPayloadRefusesBrokenConstants(t *testing.T) {
 	c := trackedPayloadTestClient(&fakeTransport{})
-	_, err := checkTrackedPayloadAgainst(context.Background(), c, "fast-5.0", payload.TrackedPayload)
-	if err == nil || !strings.Contains(err.Error(), "stable channels only") {
+	if _, err := checkTrackedPayloadAgainst(context.Background(), c, "fast-5.0", payload.TrackedVersion, payload.TrackedPayload); err == nil || !strings.Contains(err.Error(), "stable channels only") {
 		t.Fatalf("a non-stable tracked channel returned %v, want the channel-discipline refusal", err)
+	}
+	if _, err := checkTrackedPayloadAgainst(context.Background(), c, payload.TrackedChannel, "5.0.4", payload.TrackedPayload); err == nil || !strings.Contains(err.Error(), "not a stable OKD release version") {
+		t.Fatalf("a plain OCP tracked version returned %v, want the OKD-grammar refusal", err)
 	}
 }
 
 // TestTrackedPayloadConstantsParse holds the production tracked
-// identity to its own URL builders: the channel is a stable-<minor>
-// name and the payload is the public ocp-release image by digest, so
-// the production check can issue its requests.
+// identity to its own URL builders and grammar: the channel is a
+// stable-<minor> name resolvable on the OKD endpoint, the version
+// parses in the OKD stable form, and the payload is the OKD release
+// image by digest, so the production check can issue its requests.
 func TestTrackedPayloadConstantsParse(t *testing.T) {
-	if _, err := stableChannelGraphURL(payload.TrackedChannel); err != nil {
-		t.Errorf("the tracked channel %q is refused: %v", payload.TrackedChannel, err)
+	if _, err := stableChannelGraphURL(okdGraphURL, payload.TrackedChannel); err != nil {
+		t.Errorf("the tracked channel %q is refused on the OKD endpoint: %v", payload.TrackedChannel, err)
 	}
-	digest, ok := strings.CutPrefix(payload.TrackedPayload, payloadRefPrefix+"sha256:")
+	if _, ok := parseOKDStableVersion(payload.TrackedVersion); !ok {
+		t.Errorf("the tracked version %q is not a stable OKD X.Y.Z-okd-scos.N version", payload.TrackedVersion)
+	}
+	digest, ok := strings.CutPrefix(payload.TrackedPayload, okdPayloadRefPrefix+"sha256:")
 	if !ok || !digestHex.MatchString(digest) {
-		t.Errorf("the tracked payload %q is not %ssha256:<digest>", payload.TrackedPayload, payloadRefPrefix)
+		t.Errorf("the tracked payload %q is not %ssha256:<digest>", payload.TrackedPayload, okdPayloadRefPrefix)
 	}
 }
 

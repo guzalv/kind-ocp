@@ -17,6 +17,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
 	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
 	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/internal/payload"
 	"github.com/guzalv/kind-ocp/internal/verify/compliance"
 )
@@ -37,6 +38,7 @@ func TestInventoryEntrySet(t *testing.T) {
 	want := []string{
 		"openshift/api CRDs (33 consumed manifests)",
 		"tracked release payload (the operator layers' provenance source)",
+		"deployed operator images bound to the tracked payload",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
@@ -233,7 +235,9 @@ func TestInventoryRecordsTheBuilderExclusions(t *testing.T) {
 // host allowlists, and only those. Each wired checker runs through
 // the driver's own construction against the canned sources, and
 // classifies: ten current against the real pinned bytes, and OLM,
-// the Quay :master pins, the stackrox master-build family, the
+// the Quay :master pins, the tracked payload, the deployed-image
+// binding (the deployed origin-CI pins cannot equal the fixture
+// payload's components), the stackrox master-build family, the
 // Strimzi catalog server image, and the monitoring catalog server
 // and Prometheus operand images drifted — their synthetic canned
 // bodies cannot hash to the production reviewed digests.
@@ -243,6 +247,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	wantState := map[string]state{
 		"openshift/api CRDs (33 consumed manifests)":                       stateCurrent,
 		"tracked release payload (the operator layers' provenance source)": stateDrifted,
+		"deployed operator images bound to the tracked payload":            stateDrifted,
 		"kind node image and kind library":                                 stateCurrent,
 		"OLM release and its configmap registry image":                     stateDrifted,
 		"platform-objects managed content":                                 stateCurrent,
@@ -281,6 +286,7 @@ func TestInventoryWiresTheLandedCheckers(t *testing.T) {
 	want := []string{
 		"openshift/api CRDs (33 consumed manifests)",
 		"tracked release payload (the operator layers' provenance source)",
+		"deployed operator images bound to the tracked payload",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
@@ -312,6 +318,10 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 		{"openshift/api CRDs (33 consumed manifests)", "internal/layers/openshiftapicrds/openshiftapicrds.go"},
 		{"tracked release payload (the operator layers' provenance source)", "internal/payload/payload.go"},
 		{"tracked release payload (the operator layers' provenance source)", "tools/check-pins/cincinnati.go"},
+		{"deployed operator images bound to the tracked payload", "internal/payload/payload.go"},
+		{"deployed operator images bound to the tracked payload", "internal/layers/serviceca/pins.go"},
+		{"deployed operator images bound to the tracked payload", "internal/layers/machineconfig/pins.go"},
+		{"deployed operator images bound to the tracked payload", "tools/check-pins/binding.go"},
 		{"OLM release and its configmap registry image", "internal/layers/olm/olm.go"},
 		{"platform-objects managed content", "internal/layers/platformobjects/pins.go"},
 		{"service-ca operator (layer)", "internal/layers/serviceca/pins.go"},
@@ -454,6 +464,10 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 	assertContains("tracked release payload (the operator layers' provenance source)", payload.TrackedChannel)
 	assertContains("tracked release payload (the operator layers' provenance source)",
 		payload.TrackedVersion+" "+payload.TrackedPayload)
+	assertContains("deployed operator images bound to the tracked payload",
+		payload.TrackedVersion+" "+payload.TrackedPayload)
+	assertContains("deployed operator images bound to the tracked payload", serviceca.OperatorImage)
+	assertContains("deployed operator images bound to the tracked payload", machineconfig.OperatorImage)
 	for _, target := range existenceTargets() {
 		assertContains("pinned image digest existence (internal/)", target.ref)
 	}

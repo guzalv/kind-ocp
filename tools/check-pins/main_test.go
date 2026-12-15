@@ -57,6 +57,7 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	for _, name := range []string{
 		"openshift/api CRDs (33 consumed manifests)",
 		"tracked release payload (the operator layers' provenance source)",
+		"deployed operator images bound to the tracked payload",
 		"kind node image and kind library",
 		"OLM release and its configmap registry image",
 		"platform-objects managed content",
@@ -89,12 +90,12 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	}
 	// The landed checks ran and classified against the canned
 	// sources, the excluded entries carry their recorded exclusions,
-	// and the summary counts match: 11 current, 7 drifted, 0 unknown,
+	// and the summary counts match: 11 current, 8 drifted, 0 unknown,
 	// 9 excluded — a complete report classifies everything, and every
 	// pinned digest resolved (the existence gate's fail-loud pass did
 	// not fire).
 	for _, want := range []string{
-		"27 entries: 11 current, 7 drifted, 0 missing, 0 not-anonymously-pullable, 0 unknown, 9 excluded",
+		"28 entries: 11 current, 8 drifted, 0 missing, 0 not-anonymously-pullable, 0 unknown, 9 excluded",
 		"status:    current — the kind ",
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",
@@ -106,8 +107,18 @@ func TestRunProducesACompleteReport(t *testing.T) {
 			t.Errorf("the report is missing %q", want)
 		}
 	}
-	if got := strings.Count(got, "status:    drifted\n"); got != 7 {
-		t.Errorf("the report carries %d plain drifted statuses, want 7 (OLM, the Quay pins, the tracked payload, the stackrox master-build family, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
+	if got := strings.Count(got, "status:    drifted\n"); got != 8 {
+		t.Errorf("the report carries %d plain drifted statuses, want 8 (OLM, the Quay pins, the tracked payload, the deployed-image binding, the stackrox master-build family, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)
+	}
+	// The binding entry's drift is the re-pin-pending state, named
+	// per layer with both digests.
+	for _, want := range []string{
+		"- unbound deployed image: the service-ca layer deploys ",
+		"the re-pin-pending state",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the report is missing the binding drift line %q", want)
+		}
 	}
 }
 

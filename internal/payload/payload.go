@@ -14,14 +14,16 @@
 // the entry under their own field managers and cannot drift apart.
 //
 // The tracked payload below is a different fact from Version: the
-// tracked payload is the released OCP payload the operator layers'
-// provenance derives from (the source the re-pin reads its component
-// commits and digests from), while Version is the emulated release
-// the layers still deploy. They disagree today by design: the layers
-// pin origin CI builds of the unreleased 5.2 stream, and the tracked
-// payload is the newest stable release — 5.0.4 — whose components the
-// layers re-pin from once the deployed-image source is decided
-// (docs/PLAN.md §17 records the decision tree).
+// tracked payload is the released OKD/SCOS payload the operator
+// layers' provenance derives from (the source the re-pin reads its
+// component commits and digests from), while Version is the emulated
+// release the layers still deploy. They disagree today by design: the
+// layers pin origin CI builds of the unreleased 5.2 stream, and the
+// tracked payload is the OKD stable stream's newest release —
+// 5.0.0-okd-scos.10, branch (d) of the 2026-12-15 decision
+// (docs/PLAN.md §17) — whose scos-content components the layers
+// re-pin onto in one coupled increment, moving Version to the
+// tracked version with them.
 package payload
 
 import "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -36,37 +38,47 @@ const FeatureGateName = "cluster"
 // entry lives under and the version the layers' own version-matched
 // surfaces carry (the service-ca layer's ClusterVersion status, the
 // machine-config layer's --payload-version render): one constant, so
-// a release bump moves them together. It moves only with a layer
-// re-pin, never with the tracked payload: the version-keyed surfaces
-// must match the operators the layers actually deploy.
+// a release bump moves them together. It moves only with the coupled
+// layer re-pin onto the tracked payload, never ahead of it: the
+// version-keyed surfaces must match the operators the layers
+// actually deploy.
 const Version = "5.2.0"
 
 // TrackedChannel is the Cincinnati stable-<minor> channel whose
 // newest payload is the provenance source: the channel the
 // payload-provenance check resolves (tools/check-pins), and the
-// channel a bump's newer-payload detector watches. When the re-pin
-// moves the layers to a newer release cycle, move this constant with
-// them; the check-pins report names the channel it consulted, so a
-// stale constant is visible in every run.
+// channel a bump's newer-payload detector watches. Both Cincinnati
+// endpoints carry this name — api.openshift.com for the OCP stream
+// the openshift/api CRD check consults, updates.okd.io for the OKD
+// stream the tracked payload lives on. When a bump moves the layers
+// to a newer release cycle, move this constant with them; the
+// check-pins report names the channel it consulted, so a stale
+// constant is visible in every run.
 const TrackedChannel = "stable-5.0"
 
-// TrackedVersion is the version of the tracked payload — the release
-// name the provenance check reports and the version the re-pin moves
-// the layers' emulated release to.
-const TrackedVersion = "5.0.4"
+// TrackedVersion is the version of the tracked payload — the OKD
+// stable stream's release name the provenance check reports, selects
+// out of the channel graph, and keys the deployed-pin binding's node
+// lookup with. The coupled re-pin moves the layers' emulated release
+// (Version) onto this exact string: the deployed SCOS operators carry
+// it, and their version-matched surfaces (the MCO's images.json and
+// os-image ConfigMap, the service-ca FeatureGate entry) compare by
+// string equality.
+const TrackedVersion = "5.0.0-okd-scos.10"
 
-// TrackedPayload is the digest-pinned release payload the provenance
-// check compares the channel's newest payload against: a released
-// ocp-release image, immutable by digest, whose imageReferences map
-// every component to its public source commit and its built image
-// digest. Verified live 2026-12-14: it maps service-ca-operator
-// ed872ba1 to sha256:0d52a930…, machine-config-operator aa5d2b3b to
-// sha256:c77801f7…, and kube-rbac-proxy 14b6905a to
-// sha256:c3a8b314… (all in quay.io/openshift-release-dev/
-// ocp-v5.0-art-dev, which denies anonymous pulls — the
-// deployed-image source decision in docs/PLAN.md §17 gates the
-// re-pin that would consume them).
-const TrackedPayload = "quay.io/openshift-release-dev/ocp-release@sha256:561d781f46564499ac25e397d11c61f77ccbc67639ac61123adb3cfb4db9d851"
+// TrackedPayload is the digest-pinned OKD release payload the
+// provenance check compares the channel's newest payload against: a
+// released scos-release image, immutable by digest, whose
+// imageReferences map every component to its public source commit and
+// its built image digest. Verified live 2026-12-15: it maps
+// service-ca-operator ed872ba1 to quay.io/okd/scos-content@
+// sha256:e830d67b…, machine-config-operator aa5d2b3b to
+// sha256:8726f93d…, and kube-rbac-proxy 14b6905a to
+// sha256:31494a07… — the same source commits as the OCP 5.0.4
+// payload, on images that serve anonymous pulls (the property the
+// OCP payload's ocp-v5.0-art-dev components lack, and the reason
+// branch (d) exists; docs/PLAN.md §17).
+const TrackedPayload = "quay.io/okd/scos-release@sha256:5832475ad52f70942c95a0cca021b9d86847fd9a6c95f3aa75a47bee7ae50aaf"
 
 // FeatureGate builds the FeatureGate singleton's main-resource
 // apply: the Default feature set (""), what a real cluster carries

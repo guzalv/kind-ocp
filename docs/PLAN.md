@@ -792,30 +792,89 @@ clusters 89 s, suite ~17 min.
   two former FAIL the run naming the pin, its layer, and the failure
   mode, where drift stays advisory. Design record: §17.
 
-- [ ] **Released-payload re-pin of both operator layers (STOP-gated).**
-  One increment, both layers: payload.Version is shared, the 5.2 MCO
-  refuses a mismatched images.json version, and the 5.0.4 service-ca
-  operator blocks on a version-matched FeatureGate entry, so a
-  staggered move cannot gate green between increments. The FIRST
-  action is the STOP: confirm the deployed-image source decision
-  (§17's branches) — under the mirror branch, the confirmation must
-  name a public repository anonymously serving the three payload
-  digests; unconfirmed, or the mirror not serving all three, the
-  round reports blocked with the decision request. Then: sources
-  re-fetched at the payload's component commits, images re-pinned to
-  the payload digests through the mirror, payload.Version → 5.0.4
-  with the FeatureGate table re-derived, the kube-rbac-proxy sidecar
-  re-decided against what the 5.0.4 MCO renders, check-pins repointed
-  from the release-5.2 branch head to the payload machinery, and
-  executable scans on every re-pinned image. Never a CI-build
-  fallback, never a pull secret, never a silent substitution.
+- [x] **OKD/SCOS stream as tracked provenance (check-pins).** The
+  §17 branch (d) groundwork, landed while the deployed pins are still
+  origin-CI: the advisory drift state is true and named, so the
+  machinery's live proof stays separate from the re-pin's review.
+  check-pins' tracked-payload walk moves to the OKD stream: the graph
+  resolves at `https://updates.okd.io/api/updates/graph` (a different
+  path from OCP's, beside api.openshift.com in the allowlist, which
+  the openshift/api CRD check keeps), the tracked payload validates
+  as `quay.io/okd/scos-release@sha256:<digest>` and reads through
+  `quay.io/v2/okd/scos-release`, and the report names the endpoint
+  and channel it consulted. The OKD version grammar X.Y.Z-okd-scos.N:
+  nodes outside the grammar (`.ec.` and everything else) are skipped,
+  selection filters to the tracked minor (the live stable-5.0 graph
+  mixes a 4.22.0-okd-scos.10 node in, probed 2026-12-15), the suffix
+  orders numerically (.9 < .10), and one version string carrying two
+  payloads is unknown, never a guess. internal/payload's tracked
+  identity moves to the OKD stream (TrackedVersion
+  5.0.0-okd-scos.10, TrackedPayload scos-release@sha256:5832475a…;
+  Version stays 5.2.0 — it moves only with the coupled re-pin), and
+  the newer-payload detector watches the OKD stream. A new
+  deployed-image binding entry (the sol review's condition 1) carries
+  the whole chain in one walk — graph → the tracked version's node →
+  payload digest → image-references → component digests, all
+  anonymous — comparing the payload's service-ca-operator and
+  machine-config-operator components against the layers' deployed
+  OperatorImage pins: drifted (advisory) with both digests named per
+  layer while the origin-CI pins stand (the re-pin-pending state),
+  current only when both layers deploy the payload's components;
+  kube-rbac-proxy stays in the read as the sidecar re-decision's
+  evidence, deliberately unbound. The moved TrackedPayload rides the
+  digest-existence gate (missing or not-anonymously-pullable fails
+  the run). Parser and binding unit tests run against the recorded
+  live graph (testdata/okd-stable-5.0-graph.json), not a hand-invented
+  one. Gates: `make check-pins` exits 0 — provenance current, binding
+  drifted advisively naming both layers, zero missing, zero
+  unpullable.
 
-- [ ] **Released-payload docs.** maintenance.md's service-ca and
-  machine-config bump procedures rewritten for the payload source (a
-  bump starts from the newer-payload detector's report; the mirror
-  update is an owner action), the PLAN §17 record finalized with the
-  landed evidence, and reference.md's two layers' entries gain the
-  image source, version, and digest chain. README untouched.
+- [ ] **The coupled service-ca + machine-config re-pin (§17 branch
+  (d)).** ONE increment, both layers: payload.Version is shared, the
+  5.2 MCO refuses a mismatched images.json version, and the SCOS
+  service-ca operator blocks on a version-matched FeatureGate entry,
+  so a staggered move leaves one layer's live gate red between
+  increments. payload.Version → "5.0.0-okd-scos.10" (string equality
+  with the deployed SCOS operators; ParseGeneric verified in the
+  MCO's vendored apimachinery), moving --payload-version, images.json,
+  the os-image ConfigMap's releaseVersion, the FeatureGate status
+  entry (re-derived as exactly the union of gates the two deployed
+  operators query at the Default feature set), and the service-ca
+  ClusterVersion status together. Service-ca first (OperatorCommit →
+  ed872ba1…, 13 manifests re-fetched, OperatorImage →
+  scos-content@sha256:e830d67b…), then the MCO's eight manifests
+  (OperatorCommit → aa5d2b3b…, OperatorImage →
+  scos-content@sha256:8726f93d…). kube-rbac-proxy decided on
+  evidence: the SCOS kbrp vendors the reachable x/net set
+  (GO-2026-6603/6610/6611/6612/6617), so the default keeps the brancz
+  v0.23.1 pin and records why in the provenance; moving to SCOS needs
+  a per-advisory triage plus a documented owner exception. The
+  sol review's three conditions are the gates: executable scans
+  (govulncheck -mode binary, per-advisory reachability) of the exact
+  deployed binaries per docs/maintenance.md, a FRESH kind cluster
+  with anonymous pulls only where both layers roll out green
+  (sidecar Ready, live pods verified at the intended digests, MCO
+  pool convergence, service-ca cert injection), and check-pins
+  coherence (the binding entry current; the origin-CI same-tag and
+  branch-head comparisons retire with the CI pins — no entry may
+  describe a stream a deployed pin no longer comes from; fixtures
+  re-recorded per maintenance.md; the scos-content deployed digests
+  ride the existence gate). Never a mirror, never a pull secret,
+  never a silent substitution.
+
+- [ ] **OKD-stream docs record.** maintenance.md: the self-build
+  fallback recorded as the emergency path if the SCOS stream ever GCs
+  a pinned digest or stalls (trial-proven mechanics, /tmp/opencode/
+  build-our-own-study.md; named owner decision required before use),
+  and both layers' bump procedures rewritten for the OKD stream (a
+  bump starts from the newer-payload detector's report, re-derives
+  component commits and digests from the new payload's
+  image-references, re-fetches, re-renders, re-scans, re-records; the
+  origin-CI interim-pin procedure retires). PLAN §17 execution
+  record: what landed, the kbrp decision and its reason, the scan
+  record, the amd64-only limit stated (status quo), the trust basis
+  named. reference.md: the two layers' entries gain the OKD source,
+  version 5.0.0-okd-scos.10, and the digest chain. README untouched.
 
 ## 8. Consumer GitHub Actions — design record
 
@@ -12246,6 +12305,73 @@ eight manifests).
   (the provenance source) are both stable-5.0 today, each reported
   with the channel it consulted; when the re-pin moves the layers,
   TrackedChannel moves with them.
+
+### What the OKD round's increment 1 landed (2026-12-15)
+
+The §7 checklist item "OKD/SCOS stream as tracked provenance". All
+facts below probed live from this machine the day of landing.
+
+- The tracked-payload provenance walk moved to the OKD stream. Its
+  graph resolves at `https://updates.okd.io/api/updates/graph?channel=stable-5.0`
+  (the OCP-style path 404s on that host — a second endpoint constant,
+  not a host swap); `updates.okd.io` entered the host allowlist
+  beside api.openshift.com, which the openshift/api CRD check keeps
+  (that check and its OCP graph are unchanged — settled decision). The
+  payload validates as `quay.io/okd/scos-release@sha256:<64 hex>` and
+  reads through `quay.io/v2/okd/scos-release` (blob reads redirect to
+  CDN hosts the existing `*.quay.io` entry covers). The report names
+  the endpoint and channel it consulted.
+- The OKD version grammar: `X.Y.Z-okd-scos.N` only. Nodes outside the
+  grammar are skipped; selection filters to the tracked minor derived
+  from TrackedVersion; the suffix orders numerically (.9 < .10 — both
+  exist in the live graph); one version string carrying two different
+  payloads is unknown. The live traps are real: today's stable-5.0
+  graph carries 11 nodes including a 4.22.0-okd-scos.10 mixed into the
+  channel, and the plain-X.Y.Z regex the OCP walk uses matches zero
+  OKD nodes — the parser work was mandatory, not optional. The
+  recorded live graph is committed as
+  tools/check-pins/testdata/okd-stable-5.0-graph.json and the parser
+  and binding tests run against it (mutations of the recording pin
+  the ordering, minor-filter, and duplicate-refusal rules); the walk
+  fixtures re-render the recording with the tracked node's payload
+  re-addressed to digest-self-consistent fixture bytes, since no
+  fixture body can hash to a real payload digest.
+- internal/payload's tracked identity moved: TrackedVersion
+  "5.0.0-okd-scos.10", TrackedPayload
+  `quay.io/okd/scos-release@sha256:5832475ad52f…0aaf`, TrackedChannel
+  stays "stable-5.0". Version stays 5.2.0 — it moves only with the
+  coupled re-pin. The newer-payload detector now watches the OKD
+  stream: a newer node (a future .11) drifts advisively naming the
+  new payload and its components — the bump signal; nothing
+  auto-promotes. The tracked payload's image-references, verified
+  live: service-ca-operator ed872ba1 → scos-content@sha256:e830d67b…,
+  machine-config-operator aa5d2b3b → sha256:8726f93d…, kube-rbac-proxy
+  14b6905a → sha256:31494a07… — the same source commits as the OCP
+  5.0.4 payload, and the scos-content digests are single-arch docker
+  manifests that serve anonymous pulls (so a future re-pin deploys
+  exactly the payload component digests — no platform-manifest split).
+- The deployed-image binding entry (sol condition 1) carries the
+  whole chain in one anonymous walk: the OKD graph names the tracked
+  version's node, the node's payload digest resolves at the registry,
+  that payload's image-references name the component digests, and
+  those are compared against the layers' deployed OperatorImage pins
+  by digest. While the origin-CI pins stand it drifts advisively with
+  both digests named per layer — the re-pin-pending state — and it
+  reads only the tracked version's own node (not the channel's
+  newest), so a newer release cannot flip it: provenance drift stays
+  the bump signal, binding drift stays re-pin-pending. kube-rbac-proxy
+  stays in the image-references read as the sidecar re-decision's
+  evidence and is deliberately unbound to the deployed brancz pin.
+- The moved TrackedPayload rides the digest-existence gate unchanged:
+  missing or not-anonymously-pullable fails the run.
+- Live gate (2026-12-15): `make check-pins` exits 0 — 28 entries, the
+  provenance entry current naming stable-5.0 on updates.okd.io,
+  5.0.0-okd-scos.10, the tracked digest, and all three components;
+  the binding entry drifted advisively naming both layers (deployed
+  af43e397…/fadba34d… vs payload e830d67b…/8726f93d…); zero missing,
+  zero unpullable. The two other drifted entries are pre-existing
+  advisory drift (the CO-proof dev feed, a newer Strimzi release).
+  Gates: full unit suite green, vet clean, lint 0 issues.
 
 ### Pending authorized-session edit
 

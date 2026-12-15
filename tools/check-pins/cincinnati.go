@@ -19,16 +19,20 @@ import (
 	"github.com/guzalv/kind-ocp/internal/payload"
 )
 
-// The Cincinnati update graph is the source of two checks. The
-// openshift/api check resolves the stable-<minor> channel's newest
-// payload to the openshift/api commit it ships, then compares the
-// consumed CRD manifests' content between the pinned module and that
-// commit. Bare commit movement is noise: only a manifest whose bytes
-// differ is drift. The tracked-payload check resolves the same kind
-// of channel to the payload itself: the channel's newest payload
-// against the identity internal/payload records — the provenance
-// source the operator layers' re-pins derive from, and the
-// newer-payload signal a bump starts from.
+// The Cincinnati update graph is the source of several checks, over
+// two release streams. The openshift/api check resolves the OCP
+// stream's stable-<minor> channel (api.openshift.com) to the newest
+// payload, then to the openshift/api commit it ships, and compares
+// the consumed CRD manifests' content between the pinned module and
+// that commit. Bare commit movement is noise: only a manifest whose
+// bytes differ is drift. The tracked-payload checks resolve the OKD
+// stream's channel (updates.okd.io) against the identity
+// internal/payload records: the provenance entry proves the tracked
+// payload is the channel's newest (the bump signal a newer node
+// carries), and the binding entry proves the operator layers'
+// deployed image digests are the tracked payload's components
+// (binding.go) — the source the operator layers' re-pins derive
+// from.
 //
 // Channel discipline: only a stable-<minor> channel is ever consulted —
 // candidate and fast channels preview unreleased content, EUS channels
@@ -37,8 +41,14 @@ import (
 // stable-<minor>, so the discipline holds even if a constant is
 // edited carelessly.
 const (
-	// cincinnatiGraphURL is the Cincinnati update graph endpoint.
+	// cincinnatiGraphURL is the OCP stream's Cincinnati update graph
+	// endpoint.
 	cincinnatiGraphURL = "https://api.openshift.com/api/upgrades_info/v1/graph"
+
+	// okdGraphURL is the OKD stream's graph endpoint: a different
+	// path, not just a host swap (the OCP-style path 404s there,
+	// probed live 2026-12-15).
+	okdGraphURL = "https://updates.okd.io/api/updates/graph"
 
 	// trackedStableChannel is the stable channel the openshift/api pin
 	// is compared against. When a bump moves the module to a newer
@@ -46,14 +56,23 @@ const (
 	// it consulted, so a stale constant is visible in every weekly run.
 	trackedStableChannel = "stable-5.0"
 
-	// payloadRefPrefix validates what the graph hands back: the payload
-	// must be the public OCP release image by digest.
+	// payloadRefPrefix validates what the OCP graph hands back: the
+	// payload must be the public OCP release image by digest.
 	payloadRefPrefix = "quay.io/openshift-release-dev/ocp-release@"
 
-	// payloadRegistry is the public registry API the payload image is
-	// read through (blob requests redirect to CDN hosts under
+	// payloadRegistry is the public registry API the OCP payload image
+	// is read through (blob requests redirect to CDN hosts under
 	// *.quay.io, which the allowlist below covers).
 	payloadRegistry = "https://quay.io/v2/openshift-release-dev/ocp-release"
+
+	// okdPayloadRefPrefix validates what the OKD graph hands back: the
+	// payload must be the OKD release image by digest.
+	okdPayloadRefPrefix = "quay.io/okd/scos-release@"
+
+	// okdPayloadRegistry is the public registry API the OKD payload
+	// image is read through (blob requests redirect to CDN hosts under
+	// *.quay.io, which the allowlist below covers).
+	okdPayloadRegistry = "https://quay.io/v2/okd/scos-release"
 
 	// manifestAccept names the manifest schemas the checker parses, so
 	// the registry cannot pick a schema on the caller's behalf.
@@ -99,6 +118,14 @@ var stableChannel = regexp.MustCompile(`^stable-[0-9]+\.[0-9]+$`)
 // channels).
 var releaseVersion = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)$`)
 
+// okdStableVersion matches a stable OKD release version:
+// X.Y.Z-okd-scos.N, the only shape the OKD stream's stable-<minor>
+// channels carry (early-candidate `.ec.` shapes and everything else
+// are skipped). The suffix N orders numerically: both .9 and .10
+// exist in the live stable-5.0 graph, and string order would rank
+// .9 newer.
+var okdStableVersion = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)-okd-scos\.([0-9]+)$`)
+
 // openshiftAPIHosts lists exactly the hosts the openshift/api check
 // consults: the Cincinnati graph, the payload registry (whose blob
 // requests redirect to CDN hosts under *.quay.io), and GitHub's
@@ -115,7 +142,7 @@ var openshiftAPIHosts = []string{
 // a reason naming the channel and version consulted, so a stale
 // trackedStableChannel is visible in every weekly run.
 func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
-	graphURL, err := stableChannelGraphURL(trackedStableChannel)
+	graphURL, err := stableChannelGraphURL(cincinnatiGraphURL, trackedStableChannel)
 	if err != nil {
 		return result{}, err
 	}
@@ -123,7 +150,7 @@ func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 	if err != nil {
 		return unknownResult("the Cincinnati graph fetch failed: %v", err), nil
 	}
-	version, payloadRef, err := newestStablePayload(graphBody, trackedStableChannel)
+	version, payloadRef, err := newestStablePayload(graphBody)
 	if err != nil {
 		return unknownResult("%v", err), nil
 	}
@@ -160,11 +187,12 @@ func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 	}, nil
 }
 
-// payloadHosts lists exactly the hosts the tracked-payload check
-// consults: the Cincinnati graph and the payload registry (whose blob
-// requests redirect to CDN hosts under *.quay.io).
+// payloadHosts lists exactly the hosts the tracked-payload checks
+// consult: the OKD stream's Cincinnati graph and the scos-release
+// registry read (whose blob requests redirect to CDN hosts under
+// *.quay.io).
 var payloadHosts = []string{
-	"api.openshift.com",
+	"updates.okd.io",
 	"quay.io", "*.quay.io",
 }
 
@@ -193,18 +221,22 @@ type payloadComponent struct {
 // checkTrackedPayload runs the tracked-payload provenance check
 // (production: internal/payload's tracked identity). It returns an
 // error only for a broken tool constant — a tracked channel that is
-// not a stable-<minor> name; every upstream problem is an unknown
-// result.
+// not a stable-<minor> name, or a tracked version outside the OKD
+// stable grammar; every upstream problem is an unknown result.
 func checkTrackedPayload(ctx context.Context, c *boundedClient) (result, error) {
-	return checkTrackedPayloadAgainst(ctx, c, payload.TrackedChannel, payload.TrackedPayload)
+	return checkTrackedPayloadAgainst(ctx, c, payload.TrackedChannel, payload.TrackedVersion, payload.TrackedPayload)
 }
 
 // checkTrackedPayloadAgainst is checkTrackedPayload with the tracked
 // identity as parameters, so the tests run the walk against
 // fixture identities — the production digest addresses bytes the
 // unit suite cannot embed.
-func checkTrackedPayloadAgainst(ctx context.Context, c *boundedClient, channel, trackedPayload string) (result, error) {
-	graphURL, err := stableChannelGraphURL(channel)
+func checkTrackedPayloadAgainst(ctx context.Context, c *boundedClient, channel, trackedVersion, trackedPayload string) (result, error) {
+	tracked, err := parseTrackedOKDVersion(trackedVersion)
+	if err != nil {
+		return result{}, err
+	}
+	graphURL, err := stableChannelGraphURL(okdGraphURL, channel)
 	if err != nil {
 		return result{}, err
 	}
@@ -212,11 +244,11 @@ func checkTrackedPayloadAgainst(ctx context.Context, c *boundedClient, channel, 
 	if err != nil {
 		return unknownResult("the %s graph fetch failed: %v", channel, err), nil
 	}
-	version, payloadRef, err := newestStablePayload(graphBody, channel)
+	version, payloadRef, err := newestOKDStablePayload(graphBody, channel, tracked)
 	if err != nil {
 		return unknownResult("%v", err), nil
 	}
-	comps, err := payloadComponents(ctx, c, payloadRef, trackedPayloadSourceLocations)
+	comps, err := payloadComponents(ctx, c, payloadRef, okdPayloadRefPrefix, okdPayloadRegistry, trackedPayloadSourceLocations)
 	if err != nil {
 		return unknownResult("%v", err), nil
 	}
@@ -231,25 +263,84 @@ func checkTrackedPayloadAgainst(ctx context.Context, c *boundedClient, channel, 
 	if payloadRef == trackedPayload {
 		return result{
 			state:  stateCurrent,
-			reason: fmt.Sprintf("the newest payload in %s is %s, the tracked payload %s, and its image-references map %s", channel, version, payloadDigestTail(trackedPayload), describe()),
+			reason: fmt.Sprintf("the newest payload in %s on updates.okd.io is %s, the tracked payload %s, and its image-references map %s", channel, version, payloadDigestTail(trackedPayload), describe()),
 		}, nil
 	}
 	return result{
 		state: stateDrifted,
 		details: []driftDetail{{
 			kind: driftNewerRelease,
-			text: fmt.Sprintf("the newest payload in %s is %s (%s), not the tracked %s: its image-references map %s — the bump signal; a re-pin follows the payload-source procedure and the deployed-image source decision recorded in docs/PLAN.md §17",
+			text: fmt.Sprintf("the newest payload in %s on updates.okd.io is %s (%s), not the tracked %s: its image-references map %s — the bump signal; a bump is the owner-approved procedure that moves both operator layers and the tracked identity onto the new payload together (docs/PLAN.md §17), never an automatic promotion",
 				channel, version, payloadDigestTail(payloadRef), payloadDigestTail(trackedPayload), describe()),
 		}},
 	}, nil
 }
 
+// okdVersion is one parsed X.Y.Z-okd-scos.N release version. The
+// release triple orders across releases; the suffix orders inside
+// one release, numerically.
+type okdVersion struct {
+	release [3]int
+	suffix  int
+}
+
+// parseTrackedOKDVersion parses the tracked version constant and
+// returns the broken-tool-constant error outside the check's
+// unknown-result discipline: a tracked version the selector cannot
+// filter or order by fails the run before any request exists to
+// issue.
+func parseTrackedOKDVersion(v string) (okdVersion, error) {
+	parsed, ok := parseOKDStableVersion(v)
+	if !ok {
+		return okdVersion{}, fmt.Errorf("the tracked version %q is not a stable OKD release version X.Y.Z-okd-scos.N: the selector cannot derive the tracked minor or the ordering from it", v)
+	}
+	return parsed, nil
+}
+
+// parseOKDStableVersion parses one X.Y.Z-okd-scos.N version into a
+// comparable form.
+func parseOKDStableVersion(v string) (okdVersion, bool) {
+	m := okdStableVersion.FindStringSubmatch(v)
+	if m == nil {
+		return okdVersion{}, false
+	}
+	var out okdVersion
+	for i := 1; i <= 4; i++ {
+		n, err := strconv.Atoi(m[i])
+		if err != nil {
+			return okdVersion{}, false
+		}
+		if i < 4 {
+			out.release[i-1] = n
+		} else {
+			out.suffix = n
+		}
+	}
+	return out, true
+}
+
+// newerOKDVersion reports whether a is strictly newer than b: the
+// release triple first, then the numeric suffix (.10 is newer than
+// .9; string order would say otherwise).
+func newerOKDVersion(a, b okdVersion) bool {
+	for i := 0; i < 3; i++ {
+		if a.release[i] != b.release[i] {
+			return a.release[i] > b.release[i]
+		}
+	}
+	return a.suffix > b.suffix
+}
+
 // payloadDigestTail abbreviates one payload reference's digest for a
-// report line: abbrev alone would truncate the whole reference at its
-// eighth byte ("quay.io/…"), which names nothing.
+// report line: the repository's last path segment plus the digest's
+// first bytes — abbrev alone would truncate the whole reference at
+// its eighth byte ("quay.io/…"), which names nothing.
 func payloadDigestTail(ref string) string {
-	_, digest, _ := strings.Cut(ref, "@sha256:")
-	return "ocp-release@sha256:" + abbrev(digest)
+	name, digest, _ := strings.Cut(ref, "@sha256:")
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	return name + "@sha256:" + abbrev(digest)
 }
 
 // payloadComponents resolves one payload reference to the components
@@ -260,8 +351,8 @@ func payloadDigestTail(ref string) string {
 // digest-addressed, is an unknown result — the same ambiguity
 // discipline the openshift/api lookup holds: the checker never
 // guesses which tag is the component.
-func payloadComponents(ctx context.Context, c *boundedClient, payloadRef string, locations []string) (map[string]payloadComponent, error) {
-	refsBody, err := payloadImageReferences(ctx, c, payloadRef)
+func payloadComponents(ctx context.Context, c *boundedClient, payloadRef, refPrefix, registryAPI string, locations []string) (map[string]payloadComponent, error) {
+	refsBody, err := payloadImageReferences(ctx, c, payloadRef, refPrefix, registryAPI)
 	if err != nil {
 		return nil, err
 	}
@@ -299,14 +390,15 @@ func payloadComponents(ctx context.Context, c *boundedClient, payloadRef string,
 	return out, nil
 }
 
-// stableChannelGraphURL builds the graph URL for one channel,
-// enforcing the channel discipline before any request exists to
-// issue.
-func stableChannelGraphURL(channel string) (string, error) {
+// stableChannelGraphURL builds one stream's graph URL for one
+// channel, enforcing the channel discipline before any request
+// exists to issue. Both streams' endpoints take the same
+// ?channel=<name> parameter.
+func stableChannelGraphURL(graphEndpoint, channel string) (string, error) {
 	if !stableChannel.MatchString(channel) {
 		return "", fmt.Errorf("channel %q is not a stable-<minor> Cincinnati channel: the source policy consults stable channels only (never candidate or fast channels, never release-X.Y branch heads)", channel)
 	}
-	return cincinnatiGraphURL + "?channel=" + channel, nil
+	return graphEndpoint + "?channel=" + channel, nil
 }
 
 // cincinnatiGraph is the subset of a channel graph the checker reads:
@@ -318,15 +410,15 @@ type cincinnatiGraph struct {
 	} `json:"nodes"`
 }
 
-// newestStablePayload reduces one channel's graph to its newest
-// release: the node with the highest X.Y.Z version. Nodes with other
-// version shapes are skipped; a graph with no GA node, or a newest
-// node whose payload is not the public OCP release image by digest,
-// is an unknown result.
-func newestStablePayload(graphBody []byte, channel string) (version, payloadRef string, err error) {
+// newestStablePayload reduces the OCP stream's channel graph to its
+// newest release: the node with the highest X.Y.Z version. Nodes with
+// other version shapes are skipped; a graph with no GA node, or a
+// newest node whose payload is not the public OCP release image by
+// digest, is an unknown result.
+func newestStablePayload(graphBody []byte) (version, payloadRef string, err error) {
 	var graph cincinnatiGraph
 	if err := json.Unmarshal(graphBody, &graph); err != nil {
-		return "", "", fmt.Errorf("the %s graph does not parse as JSON: %v", channel, err)
+		return "", "", fmt.Errorf("the %s graph does not parse as JSON: %v", trackedStableChannel, err)
 	}
 	var newest [3]int
 	found := false
@@ -342,12 +434,12 @@ func newestStablePayload(graphBody []byte, channel string) (version, payloadRef 
 		version, payloadRef = node.Version, node.Payload
 	}
 	if !found {
-		return "", "", fmt.Errorf("the %s graph carries no plain X.Y.Z release node", channel)
+		return "", "", fmt.Errorf("the %s graph carries no plain X.Y.Z release node", trackedStableChannel)
 	}
 	digest := strings.TrimPrefix(payloadRef, payloadRefPrefix+"sha256:")
 	if !strings.HasPrefix(payloadRef, payloadRefPrefix+"sha256:") || !digestHex.MatchString(digest) {
 		return "", "", fmt.Errorf("the %s graph's newest release %s carries payload %q, want %ssha256:<digest>: not the reviewed payload source",
-			channel, version, payloadRef, payloadRefPrefix)
+			trackedStableChannel, version, payloadRef, payloadRefPrefix)
 	}
 	return version, payloadRef, nil
 }
@@ -378,6 +470,58 @@ func newerRelease(a, b [3]int) bool {
 		}
 	}
 	return false
+}
+
+// newestOKDStablePayload reduces one OKD channel's graph to its newest
+// release inside the tracked minor: only X.Y.Z-okd-scos.N nodes whose
+// major.minor equals the tracked version's are admitted — the live
+// stable-5.0 graph mixes a 4.22.0-okd-scos.10 node into the channel
+// (probed 2026-12-15), and a newest-across-all-minors rule would
+// select it. Early-candidate (`.ec.`) and every other shape are
+// skipped. The suffix orders numerically. One version string carrying
+// two different payloads is an error, not a choice: the checker never
+// guesses which node is the release. A newest node whose payload is
+// not the OKD release image by digest is an error for the same
+// reason.
+func newestOKDStablePayload(graphBody []byte, channel string, tracked okdVersion) (version, payloadRef string, err error) {
+	var graph cincinnatiGraph
+	if err := json.Unmarshal(graphBody, &graph); err != nil {
+		return "", "", fmt.Errorf("the %s graph does not parse as JSON: %v", channel, err)
+	}
+	seen := make(map[string]string, len(graph.Nodes))
+	var newest okdVersion
+	found := false
+	for _, node := range graph.Nodes {
+		parsed, ok := parseOKDStableVersion(node.Version)
+		if !ok {
+			continue
+		}
+		if parsed.release[0] != tracked.release[0] || parsed.release[1] != tracked.release[1] {
+			continue
+		}
+		if prev, dup := seen[node.Version]; dup {
+			if prev != node.Payload {
+				return "", "", fmt.Errorf("the %s graph carries two payloads for version %s (%s and %s); the release is ambiguous",
+					channel, node.Version, payloadDigestTail(prev), payloadDigestTail(node.Payload))
+			}
+			continue
+		}
+		seen[node.Version] = node.Payload
+		if found && !newerOKDVersion(parsed, newest) {
+			continue
+		}
+		newest, found = parsed, true
+		version, payloadRef = node.Version, node.Payload
+	}
+	if !found {
+		return "", "", fmt.Errorf("the %s graph carries no %d.%d.x-okd-scos release node", channel, tracked.release[0], tracked.release[1])
+	}
+	digest := strings.TrimPrefix(payloadRef, okdPayloadRefPrefix+"sha256:")
+	if !strings.HasPrefix(payloadRef, okdPayloadRefPrefix+"sha256:") || !digestHex.MatchString(digest) {
+		return "", "", fmt.Errorf("the %s graph's newest release %s carries payload %q, want %ssha256:<digest>: not the reviewed payload source",
+			channel, version, payloadRef, okdPayloadRefPrefix)
+	}
+	return version, payloadRef, nil
 }
 
 // registryManifest is the subset of an OCI or docker image manifest
@@ -415,13 +559,20 @@ type imageReferences struct {
 // release-manifests/image-references body: fetch the payload manifest
 // and its last layer (both verified against the digests that
 // addressed them), and extract the image-references file out of the
-// layer. The layer is exactly the one the current upstream build
-// produces — oversized, not last, not hash-consistent, or missing the
-// file are all unknown results: the checker reads the one layout
-// there is, never a guess at a restructured one.
-func payloadImageReferences(ctx context.Context, c *boundedClient, payloadRef string) ([]byte, error) {
-	digest := strings.TrimPrefix(payloadRef, payloadRefPrefix)
-	manifestBody, err := c.getWith(ctx, payloadRegistry+"/manifests/"+digest, manifestAccept)
+// layer. refPrefix and registryAPI are the stream's pair: the prefix
+// the graph's payload references carry, and the registry API that
+// serves the payload image (blob requests redirect to CDN hosts the
+// allowlist covers). The layer is exactly the one the current
+// upstream build produces — oversized, not last, not
+// hash-consistent, or missing the file are all unknown results: the
+// checker reads the one layout there is, never a guess at a
+// restructured one.
+func payloadImageReferences(ctx context.Context, c *boundedClient, payloadRef, refPrefix, registryAPI string) ([]byte, error) {
+	digest, ok := strings.CutPrefix(payloadRef, refPrefix)
+	if !ok {
+		return nil, fmt.Errorf("the payload reference %q does not carry the %s prefix the checker reads it under", payloadRef, refPrefix)
+	}
+	manifestBody, err := c.getWith(ctx, registryAPI+"/manifests/"+digest, manifestAccept)
 	if err != nil {
 		return nil, fmt.Errorf("reading the payload image's manifest: %v", err)
 	}
@@ -446,7 +597,7 @@ func payloadImageReferences(ctx context.Context, c *boundedClient, payloadRef st
 		return nil, fmt.Errorf("the payload image's last layer is %d bytes, past the %d-byte body cap: not the ~2 MB release-manifests layer the current upstream build appends",
 			layer.Size, c.maxBody)
 	}
-	blob, err := c.get(ctx, payloadRegistry+"/blobs/"+layer.Digest)
+	blob, err := c.get(ctx, registryAPI+"/blobs/"+layer.Digest)
 	if err != nil {
 		return nil, fmt.Errorf("reading the payload image's layer %s: %v", abbrev(layer.Digest), err)
 	}
@@ -467,7 +618,7 @@ func payloadImageReferences(ctx context.Context, c *boundedClient, payloadRef st
 // openshift/api commit it ships: the shared image-references read,
 // plus the openshift/api component's exactly-one-match lookup.
 func payloadOpenShiftAPICommit(ctx context.Context, c *boundedClient, payloadRef string) (string, error) {
-	refsBody, err := payloadImageReferences(ctx, c, payloadRef)
+	refsBody, err := payloadImageReferences(ctx, c, payloadRef, payloadRefPrefix, payloadRegistry)
 	if err != nil {
 		return "", err
 	}
