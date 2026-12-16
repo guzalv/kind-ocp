@@ -5,6 +5,110 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-16 — the unconditional paste made safe (should-6 review fixes)
+
+**Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+### What
+- The Quick start block now survives an unconditional paste into a
+  shell that already holds kind-ocp state. It runs in a subshell
+  with `set -euo pipefail` (the fence is now `bash`; the prose says
+  bash or zsh), unsets the four KIND_OCP_* scope variables, writes
+  its config to a `mktemp` path an EXIT trap removes, and runs
+  under its own prefix `kind-ocp-recipe`. A failed step stops the
+  paste — a `create` that never succeeded cannot reach `delete` —
+  and pipefail makes a failed install fetch fail the paste with
+  curl's own status instead of running a stale binary at the
+  install path.
+- Two tests pin the properties
+  (tools/release/readme_quickstart_test.go), executing the
+  extracted block under bash with the real install.sh serving a
+  stub kind-ocp through the fixture release:
+  - the happy paste spares the pre-existing kind-ocp.yaml
+    byte-for-byte, leaves the working directory otherwise empty,
+    runs create → kubeconfig → kubectl → verify → delete in order,
+    every kind-ocp command resolves the isolated scope from the
+    config the paste wrote (prefix kind-ocp-recipe, count 1,
+    profile api-surface) and sees no KIND_OCP_* scope at all, the
+    trap removes the throwaway config, the assertion runs with the
+    paste's exported KUBECONFIG, and the outer shell's variables,
+    KUBECONFIG, and errexit state are unchanged;
+  - both failure legs (refused install fetch, failed create) stop
+    the paste with the failing command's own status, run nothing
+    after it, and still spare the sentinel and trap-clean the
+    config.
+- The Measured cost block now states the hosted runs built the
+  binary instead of fetching a release through the install pipe,
+  labels the `df -k` samples KiB (about 2.3 GiB, not 2.4 GB), and
+  no longer claims docs/comparisons.md covers runner pricing: it
+  links Comparisons for the pilot's full-profile aggregate and
+  GitHub's billing docs for the public-free / private-metered
+  rule. The previous entry's summary claimed the same coverage;
+  its bullet is corrected in place.
+- The CI install block is byte-identical; PLAN §7 is untouched.
+
+### Why
+The round's review returned two P1s on the landed recipe: the
+pasted block truncated an existing kind-ocp.yaml and reached the
+prefix-wide delete even after create, kubeconfig, and verify
+failed — with the install pipe fetching the latest release
+(v0.4.3), whose delete matches every exact-prefix cluster without
+an ownership proof, and even HEAD deleting proven same-prefix
+clusters. And both the README and this worklog claimed
+docs/comparisons.md discusses public-vs-private runner pricing,
+which the page never does.
+
+### How
+- Scope pinning rides the config file's `prefix` key — present in
+  v0.4.3's File, verified against the tag before relying on it —
+  plus the unset of KIND_OCP_CONFIG/PREFIX/COUNT/PROFILE inside
+  the subshell. One unset line covers every command, including a
+  later edit that drops a --config; per-command --prefix flags
+  could be forgotten on one of four invocations.
+- The subshell is what keeps every shell change local: options,
+  variables, KUBECONFIG, and the unset itself, plus a leaked
+  errexit cannot kill the user's interactive shell.
+- The live run below exercised the real install pipe, so the
+  released v0.4.3 is the binary the hardened recipe was proven
+  on — the hosted runs and 3273efe both used branch builds.
+
+### Testing / verification
+- Live (Docker 28.1.1, darwin/arm64): the block extracted
+  verbatim from the README, run in a directory holding a
+  pre-existing kind-ocp.yaml, with the hostile environment
+  exported (KIND_OCP_CONFIG=<sentinel>, KIND_OCP_PREFIX=kind-ocp,
+  KIND_OCP_COUNT=8, KIND_OCP_PROFILE=full,
+  KUBECONFIG=/pre-existing). The pipe installed v0.4.3; create
+  built exactly one cluster, kind-ocp-recipe-1 (the inherited
+  count and prefix did not apply); the assertion printed None;
+  verify reported 4 PASS plus the cross-cluster SKIP, "all checks
+  passed"; delete removed the cluster and cleared
+  ~/.local/state/kind-ocp/kind-ocp-recipe; exit 0; zero
+  containers before and after; the sentinel byte-identical; the
+  outer shell's KUBECONFIG and variables unchanged.
+- Test-the-test: both new tests were also run against the
+  pre-hardening block (HEAD's block re-fenced as bash) — all three
+  legs fail there: the happy paste exits 91 (ko leaked into the
+  outer shell), the refused fetch exits 0 (no pipefail), the
+  failed create exits 0 (no errexit; delete ran). The same tests
+  pass on the hardened block.
+- Gates (observed): `go test -count=1 ./...` green; `make lint`
+  0 issues; `go test -count=1 ./tools/release/` green, including
+  the new tests and the unchanged CI-example pins
+  (TestReadmeCIInstallExampleFailsClosed, RunsThePin).
+
+### Follow-ups
+- Unchanged and still orchestrator-owned: the branch-removal of
+  .github/workflows/recipe-measure.yaml and the staged copy
+  tools/recipe-measure/workflow.yaml (byte-identical, a clean
+  two-file deletion) before the round's final gates.
+- The live paste replaced the dev-built kind-ocp at
+  ~/.local/bin/kind-ocp with the released v0.4.3 (the old binary
+  was backed up first) — the recipe's documented behavior; noted
+  in case a later round expected the dev build there.
+- Carried over, unchanged: the rest of the previous entry's
+  follow-up list.
+
 ## 2026-12-16 — one copyable, low-cost recipe first, measured cold (should-6)
 
 **Status:** Landed  **Commits:** recipe half 3273efe, measurements half this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
@@ -19,8 +123,11 @@ one gated increment per roadmap item (docs/PLAN.md §7).
   five cold hosted runs with every value published, what the timer
   and the disk number cover, the 0-of-5 failure rate, the runner
   class, provenance, and links to docs/comparisons.md for the
-  pilot's full-profile numbers and the public-vs-private runner
-  pricing — linked, not duplicated.
+  pilot's full-profile aggregate plus GitHub's billing docs for
+  runner pricing — linked, not duplicated. (Pricing-link wording
+  corrected by the review-fix entry above: the first draft claimed
+  comparisons.md covers public-vs-private pricing, which it never
+  does.)
 - The recipe's profile is the smallest whose assertion reads the
   real pinned infrastructure CRD, and it passes must-3's plan-time
   validation: the create ran on every hosted leg, and 3273efe's
@@ -51,8 +158,9 @@ one gated increment per roadmap item (docs/PLAN.md §7).
     any other value.
   - peak-disk-kb — root-filesystem use above the runner's
     pre-create baseline (read after the build step, so build
-    artifacts are excluded), sampled every 5 s from `create`
-    through `verify`. `delete` is outside the window.
+    artifacts are excluded), sampled every 5 s (`df -k`, so the
+    unit is 1-KiB blocks) from `create` through `verify`.
+    `delete` is outside the window.
   - job wall clock — checkout and build included.
 - Failure rate: 0 of 5 legs. Create, assertion, `verify`, and
   `delete` exited 0 on every leg; a failed leg would have published

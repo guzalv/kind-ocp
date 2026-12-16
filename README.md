@@ -28,28 +28,42 @@ that needs a missing prerequisite aborts with what to fix: every
 command checks the Docker CLI and daemon, and `create` requires the
 buildx plugin only when a selected layer builds images.
 
-Paste the whole block into one shell. It installs kind-ocp, writes
-the recipe config, creates one cluster, asserts, verifies, and
-deletes.
+Paste the whole block into one shell (bash or zsh). It installs
+kind-ocp, writes the recipe config to a throwaway path, creates
+one cluster, asserts, verifies, and deletes. The paste runs in a
+subshell with its own scope, so it cannot touch an existing
+kind-ocp setup or the shell it runs in, and any failed step stops
+it before `delete`.
 
-```sh
+```bash
+(
+set -euo pipefail
+# Run with the recipe's own scope: a stray KIND_OCP_* export left in
+# the shell must not redirect any command below.
+unset KIND_OCP_CONFIG KIND_OCP_PREFIX KIND_OCP_COUNT KIND_OCP_PROFILE
 curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
 ko="$HOME/.local/bin/kind-ocp"
 
 # One cluster with the OpenShift API data surface: the
 # config.openshift.io singletons plus the real OpenShift platform
 # CRDs that supersede their placeholders. No layer builds an image;
-# no operator payload is pulled.
-cat > kind-ocp.yaml <<'EOF'
+# no operator payload is pulled. The recipe's own prefix and a
+# throwaway config file keep it off any existing kind-ocp setup:
+# delete is prefix-wide, so it only matches the cluster this paste
+# created.
+cfg="$(mktemp)"
+trap 'rm -f "$cfg"' EXIT
+cat > "$cfg" <<'EOF'
 count: 1
+prefix: kind-ocp-recipe
 profile: api-surface
 profiles:
   api-surface:
     layers: [config-openshift, openshift-api-crds]
 EOF
 
-"${ko}" create --config kind-ocp.yaml
-export KUBECONFIG="$("${ko}" kubeconfig kind-ocp-1)"
+"${ko}" create --config "$cfg"
+export KUBECONFIG="$("${ko}" kubeconfig --config "$cfg" kind-ocp-recipe-1)"
 
 # One assertion plain kind cannot answer: the real config.openshift.io
 # API group serving the Infrastructure singleton with
@@ -57,20 +71,24 @@ export KUBECONFIG="$("${ko}" kubeconfig kind-ocp-1)"
 # (StackRox Sensor among them) read.
 kubectl get infrastructure cluster -o jsonpath='{.status.platformStatus.type}{"\n"}'
 
-"${ko}" verify --config kind-ocp.yaml
-"${ko}" delete --config kind-ocp.yaml
-unset KUBECONFIG
+"${ko}" verify --config "$cfg"
+"${ko}" delete --config "$cfg"
+)
 ```
 
 The assertion prints `None`. `verify` reports every check PASS
 (one SKIP: the cross-cluster check needs a second cluster), and
-`delete` removes the cluster and the state tree under it.
+`delete` removes the cluster and the state tree under it. A failed
+step stops the paste: a `create` that never succeeded never
+reaches `delete`, and what a failed `create` left behind is kept
+for the cleanup command the failure prints.
 
 ### Measured cost
 
-Measured cold on GitHub-hosted runners: five runs of the block
-above, one fresh `ubuntu-latest` runner per run (Ubuntu 26.04,
-image `20261129.15.1`, x86_64), binary built at commit `4502f41`
+Measured cold on GitHub-hosted runners: five runs of the recipe,
+one fresh `ubuntu-latest` runner per run (Ubuntu 26.04, image
+`20261129.15.1`, x86_64). Each run built the binary from commit
+`4502f41` rather than fetching a release through the install pipe
 ([the public run](https://github.com/guzalv/kind-ocp/actions/runs/49695191698)).
 
 - Cold `create`: 41, 46, 49, 45, and 49 s. The timer covers the
@@ -78,14 +96,19 @@ image `20261129.15.1`, x86_64), binary built at commit `4502f41`
   cached node image, no prior kind-ocp state.
 - Failure rate: 0 of 5 runs. Every run created the cluster, printed
   the assertion's `None`, passed `verify`, and deleted cleanly.
-- Peak disk: 2445340, 2445936, 2447536, 2447404, and 2447648 KB
-  (all about 2.4 GB) — root-filesystem use above the runner's
-  pre-create baseline, sampled every 5 s from `create` through
-  `verify`.
+- Peak disk: 2445340, 2445936, 2447536, 2447404, and 2447648 KiB
+  (about 2.3 GiB) — root-filesystem use above the runner's
+  pre-create baseline (`df -k`, 1-KiB blocks), sampled every 5 s
+  from `create` through `verify`.
 
 The full profile is a different measurement:
 [Comparisons](docs/comparisons.md) holds the pilot's full-profile
-numbers and the public-vs-private runner pricing distinction.
+numbers. Runner pricing is GitHub's rule, not a measurement here:
+[GitHub Actions
+billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+— standard hosted runners are free in public repositories; in
+private ones they draw down the plan's included compute usage and
+then bill per minute.
 
 ### More clusters, more layers
 
