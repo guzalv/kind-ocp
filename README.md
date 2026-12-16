@@ -30,33 +30,35 @@ buildx plugin only when a selected layer builds images.
 
 Paste the whole block into one shell (bash or zsh). It installs
 kind-ocp, writes the recipe config to a throwaway path, creates
-one cluster, asserts, verifies, and deletes. The paste runs in a
-subshell with its own scope and a prefix fresh to this paste, so
-existing kind-ocp clusters, their state, and the shell it runs in
-stay untouched, and any failed step stops it before `delete`. The
-one thing it replaces: the install pipe puts the newest released
-kind-ocp at `~/.local/bin/kind-ocp` — skip the pipe line if you
-already run kind-ocp there.
+one cluster, asserts, verifies, and deletes. The block carries no
+comments: a stock interactive zsh parses `#` as a word, not a
+comment. Its notes live in this prose. The profile,
+`api-surface`, is the OpenShift API data surface: the
+config.openshift.io singletons plus the real OpenShift platform
+CRDs that supersede their placeholders. No layer in it builds an
+image, and no operator payload is pulled.
+
+The paste runs in a subshell with its own scope: it unsets any
+`KIND_OCP_*` exports the shell carries, so a stray export cannot
+redirect a command below. Its prefix is fresh to that paste and
+its config is a throwaway file, so the recipe stays off existing
+kind-ocp state: `delete` is prefix-wide, so it matches only the
+cluster this paste created, never a leftover from an earlier
+paste. The prefix's suffix is OS entropy, not shell state: zsh
+hands sibling subshells the same `$RANDOM`, so a `$RANDOM`-bearing
+prefix would repeat across two pastes into one shell. Any failed
+step stops the paste before `delete`. The one thing it replaces:
+the install pipe puts the newest released kind-ocp at
+`~/.local/bin/kind-ocp` — skip the pipe line if you already run
+kind-ocp there.
 
 ```bash
 (
 set -euo pipefail
-# Run with the recipe's own scope: a stray KIND_OCP_* export left in
-# the shell must not redirect any command below.
 unset KIND_OCP_CONFIG KIND_OCP_PREFIX KIND_OCP_COUNT KIND_OCP_PROFILE
 curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
 ko="$HOME/.local/bin/kind-ocp"
 
-# One cluster with the OpenShift API data surface: the
-# config.openshift.io singletons plus the real OpenShift platform
-# CRDs that supersede their placeholders. No layer builds an image;
-# no operator payload is pulled. A prefix fresh to this paste and a
-# throwaway config file keep the recipe off any existing kind-ocp
-# state: delete is prefix-wide, so it matches only the cluster this
-# paste created, never a leftover from an earlier paste. The
-# suffix is OS entropy, not shell state: zsh hands sibling
-# subshells the same $RANDOM, so a $RANDOM-bearing prefix would
-# repeat across two pastes into one shell.
 prefix="kind-ocp-recipe-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 cfg="$(mktemp)"
 trap 'rm -f "$cfg"' EXIT
@@ -72,11 +74,6 @@ EOF
 "${ko}" create --config "$cfg"
 kubeconfig="$("${ko}" kubeconfig --config "$cfg" "${prefix}-1")"
 
-# One assertion plain kind cannot answer: the real config.openshift.io
-# API group serving the Infrastructure singleton with
-# status.platformStatus — the field OpenShift-detecting components
-# (StackRox Sensor among them) read. The paste stops unless the API
-# answers None.
 platform="$(kubectl --kubeconfig "$kubeconfig" get infrastructure cluster -o jsonpath='{.status.platformStatus.type}')"
 printf 'platformStatus.type: %s\n' "$platform"
 [ "$platform" = None ] || {
@@ -90,6 +87,10 @@ printf 'platformStatus.type: %s\n' "$platform"
 )
 ```
 
+The assertion asks one question plain kind cannot answer: the
+real config.openshift.io API group serving the Infrastructure
+singleton with `status.platformStatus` — the field
+OpenShift-detecting components (StackRox Sensor among them) read.
 The paste prints `platformStatus.type: None` and stops on any
 other value. `verify` reports every check PASS (one SKIP: the
 cross-cluster check needs a second cluster), and `delete` removes

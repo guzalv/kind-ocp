@@ -5,9 +5,123 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-16 — the paste parses in a stock interactive zsh (should-6 review fixes, round 4)
+
+**Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+### What
+- The Quick start block carries no comment lines. A stock
+  interactive zsh leaves INTERACTIVE_COMMENTS off, so it parsed
+  `#` as a word and stopped at the first apostrophe — reproduced
+  exactly as the review described (`zsh -f -i` on the round-3
+  block: `zsh: unmatched '`, the paste never reached its first
+  command). Every note the comments carried moved into the prose
+  around the block: the no-comments constraint itself, the
+  api-surface profile, the unset/prefix/entropy rationale, and
+  the assertion's meaning.
+- The zsh legs run the script on a clean interactive zsh's stdin
+  (`zsh -f -i`: no rc files, INTERACTIVE_COMMENTS off) — the
+  strictest documented paste environment — and both pastes of
+  the second-paste leg share that one session. bash keeps `-c`;
+  the block has no comments, so bash parses it identically
+  either way.
+- Simplicity gate: the child shell's TMPDIR is the sandbox
+  working directory, so the sentinel assertion catches a leaked
+  throwaway config in every leg, even one where no kind-ocp
+  command ran; the Go-side config bookkeeping (`traceConfig` and
+  the per-step stat loop) is gone. The shims trace step names —
+  the stub records `<step> prefix=<prefix>`, the kubectl shim
+  records `kubectl` — and hold their argv contracts themselves
+  (the kubectl shim fails a paste whose assertion is not the
+  recipe's own). The separate wrong-answer leg is gone: the
+  two-paste leg already checks the wrong answer's exit, output,
+  hint, stopped trace, and kept cluster. 626 lines vs 632.
+- A structural check fails the test if the extracted block grows
+  a comment line again, so the regression is caught even where
+  zsh is not installed (the legs skip zsh there).
+
+### Why
+Round-4 review: P1 (the README promises a paste into zsh, but a
+stock interactive zsh cannot parse the block's comments; the
+reviewer's `zsh -f -i` probe never reached a curl stub) and the
+simplicity gate on the harness's argv bookkeeping and the
+duplicated wrong-answer leg.
+
+### How
+- The interactive run is not just a different flag. A stdin-fed
+  `zsh -f -i` honors errexit (observed: a top-level `set -e;
+  false` ends the shell), so the probe's bare `false` still
+  proves no leaked errexit in the zsh legs, and the probe's exit
+  codes propagate as the process status (observed: exit 91), so
+  the cmd.Run check keeps its meaning.
+- The $RANDOM canary holds in the interactive mode: sibling
+  subshells in one stdin-fed `zsh -f -i` process read the same
+  `$RANDOM` (observed twice), so with the pinned clock the
+  `$RANDOM` mutation stays deterministic.
+- TMPDIR redirection is portable: macOS and GNU mktemp create
+  the throwaway config under TMPDIR (observed on macOS; GNU
+  mktemp documents it).
+
+### Testing / verification
+- 10 subtests green (5 legs × bash + zsh), `go test -count=1
+  ./...` exit 0 (44 packages), `make lint` 0 issues, gofmt
+  clean; install_test.go and the CI install block untouched.
+- Test-the-test, each mutation failing for the named reason: a
+  comment line restored (with the structural check disabled)
+  fails the zsh legs on `zsh: unmatched '` and missing paste
+  exits while the bash legs still pass, isolating the catch; the
+  `$RANDOM` revert fails the zsh second-paste leg 3/3 naming the
+  exact shared prefix (`kind-ocp-recipe-1700000000-…`); the bare
+  `kind-ocp` hint fails exactly the two-paste legs in both
+  shells on the installed-path assertion; dropping the unset
+  fails every kind-ocp-reaching leg on the stub's `saw inherited
+  KIND_OCP_CONFIG`; a fixed `kind-ocp-recipe` prefix fails with
+  the leftover `kind-ocp-recipe-1` deleted; dropping the trap
+  fails the sentinel with the leaked `tmp.*` named in the working
+  directory; a kubectl argv mutation fails the paste on the
+  shim's `the assertion is not the recipe's own`.
+- Live (Docker 28.1.1, real install pipe fetching v0.4.3 — the
+  installed binary's sha256 identical before and after — real
+  kubectl behind a once-AWS shim): both pastes fed to ONE
+  `zsh -f -i` session via stdin, in a working directory holding
+  a hostile kind-ocp.yaml, with `KIND_OCP_*` and `KUBECONFIG`
+  exports set in the session. Paste 1 created
+  `kind-ocp-recipe-1f5d4a23…-1`, printed AWS, exited 1, kept its
+  cluster, and printed the hint naming
+  `/Users/gualvare/.local/bin/kind-ocp`; paste 2 in the same
+  session created `kind-ocp-recipe-dc605b8b…-1` (distinct
+  prefix), printed None, verified all-PASS plus the
+  cross-cluster SKIP, and deleted only its own cluster and state
+  tree. The session survived (`OUTER-SURVIVED`, exit 0) with its
+  exports intact; the sentinel stayed byte-identical and the
+  working directory held nothing else; the leftovers
+  `kind-ocp-1` and `kind-ocp-recipe-1` (both re-verified "all
+  checks passed" before the pastes) survived everything; the
+  printed hint, pasted verbatim, removed exactly the kept
+  cluster. The leftovers were then deleted by hand; daemon and
+  state root are empty.
+- Environment note: a mutation run's restore `cp` landed in
+  `tools/` by mistake and created an untracked `tools/README.md`
+  (a pristine copy, sha-verified); one `git clean` was denied by
+  the node guardrail and the stray was moved out to the session
+  temp dir instead. The tree now carries exactly the two intended
+  files.
+
+### Follow-ups
+- Unchanged and still orchestrator-owned: the branch-removal of
+  .github/workflows/recipe-measure.yaml and the staged copy
+  tools/recipe-measure/workflow.yaml before the round's final
+  gates.
+- Carried over, unchanged: the round-3 entry's follow-up list.
+
 ## 2026-12-16 — OS entropy, the installed path in every hint, one trace (should-6 review fixes, round 3)
 
 **Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+(Superseded in part by the round-4 entry above, as landed: the
+block carries no comments now — a stock interactive zsh cannot
+parse them, so every note lives in the prose around it — and the
+separate wrong-answer leg folded into the two-paste leg.)
 
 ### What
 - The fresh prefix ends in OS entropy, not shell state:
