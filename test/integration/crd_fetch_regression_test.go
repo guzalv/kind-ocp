@@ -61,7 +61,7 @@ func TestSecondCreateWithoutCacheAndNetwork(t *testing.T) {
 	if _, err := client.Delete(ctx); err != nil {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
-	t.Cleanup(func() { _, _ = client.Delete(ctx) })
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
 
 	// 1. A successful create; the CRDs are fetched into a cold cache.
 	records, err := client.Create(ctx)

@@ -424,19 +424,69 @@ func TestCreateFailureCleanupCommandIgnoresLosingConfigEnv(t *testing.T) {
 	}
 
 	// The shell-delivered words, run through the real command tree in
-	// the same losing environment: the delete must stay scoped.
+	// the same losing environment: the pasted delete must stay scoped.
+	// It refuses — create never provisioned, so no record proves
+	// t-1/t-2 — and prints the --recover command, which is the paste
+	// that completes the cleanup.
 	scoped := &cliFakeProvisioner{clusters: map[string]bool{"t-1": true, "t-2": true, "other-1": true}}
-	out, _, err := runCommandEnv(t, scoped, map[string]string{"KIND_OCP_CONFIG": losingEnv}, args...)
+	_, errOut, err = runCommandEnv(t, scoped, map[string]string{"KIND_OCP_CONFIG": losingEnv}, args...)
+	if err == nil {
+		t.Fatal("the pasted delete must refuse: no state record proves these clusters (create never provisioned)")
+	}
+	if !strings.Contains(errOut, "--recover") {
+		t.Errorf("stderr = %q, want the recovery path named", errOut)
+	}
+	var recoverLine string
+	for _, l := range strings.Split(errOut, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "kind-ocp delete --recover ") {
+			recoverLine = strings.TrimSpace(l)
+		}
+	}
+	if recoverLine == "" {
+		t.Fatalf("stderr = %q, want a kind-ocp delete --recover line", errOut)
+	}
+	if len(scoped.clusters) != 3 {
+		t.Errorf("the refused delete left clusters behind: %v", scoped.clusters)
+	}
+
+	// The recovery command runs verbatim in the same losing
+	// environment and delivers exactly its own words.
+	recoverDir := t.TempDir()
+	recoverArgsFile := filepath.Join(recoverDir, "argv")
+	recoverStub := filepath.Join(recoverDir, "kind-ocp")
+	recoverScript := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + shell.Quote(recoverArgsFile) + "\n"
+	if err := os.WriteFile(recoverStub, []byte(recoverScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	recoverRun := exec.Command("sh", "-c", recoverLine)
+	recoverRun.Env = pasteEnv(recoverDir, losingEnv)
+	if recOut, err := recoverRun.CombinedOutput(); err != nil {
+		t.Fatalf("the recovery command does not run verbatim: %v (%s)", err, recOut)
+	}
+	recoverBytes, err := os.ReadFile(recoverArgsFile)
 	if err != nil {
-		t.Fatalf("the pasted delete failed under the original environment: %v", err)
+		t.Fatal(err)
+	}
+	recoverArgs := strings.Split(strings.TrimSuffix(string(recoverBytes), "\n"), "\n")
+	wantRecover := []string{"delete", "--recover", "--config", "", "--prefix", "t", "--state-root", stateRoot}
+	if !slices.Equal(recoverArgs, wantRecover) {
+		t.Fatalf("the recovery command delivered %q, want %q", recoverArgs, wantRecover)
+	}
+
+	// The recovery delete still deletes only the printed prefix's
+	// clusters.
+	scopedAfter := &cliFakeProvisioner{clusters: map[string]bool{"t-1": true, "t-2": true, "other-1": true}}
+	out, _, err := runCommandEnv(t, scopedAfter, map[string]string{"KIND_OCP_CONFIG": losingEnv}, recoverArgs...)
+	if err != nil {
+		t.Fatalf("the pasted recovery delete failed under the original environment: %v", err)
 	}
 	for _, want := range []string{"deleted t-1", "deleted t-2"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout = %q, want %q", out, want)
 		}
 	}
-	if strings.Contains(out, "other-1") || !scoped.clusters["other-1"] {
-		t.Error("the pasted delete must not touch clusters of other prefixes")
+	if strings.Contains(out, "other-1") || !scopedAfter.clusters["other-1"] {
+		t.Error("the pasted recovery delete must not touch clusters of other prefixes")
 	}
 }
 

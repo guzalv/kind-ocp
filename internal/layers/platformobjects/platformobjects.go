@@ -43,6 +43,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/assets"
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/layers"
 )
 
@@ -113,6 +114,20 @@ type Layer struct{}
 
 // Name returns "platform-objects".
 func (Layer) Name() string { return Name }
+
+// ValidateSettings refuses any section: the layer has no settings, so
+// any key under layers.platform-objects is a typo or a stale knob,
+// not a silently ignored one.
+func (Layer) ValidateSettings(env layers.Env) error {
+	var s struct{}
+	return env.DecodeSettings(Name, &s)
+}
+
+// Prerequisites names the layer Apply assumes: the SCCs it applies
+// validate only against the real SCC CRD, openshift-api-crds'.
+func (Layer) Prerequisites() []string {
+	return []string{openshiftapicrds.Name}
+}
 
 // Apply converges the cluster to the layer's desired state: server-side
 // apply the objects asset in document order (namespaces first), write

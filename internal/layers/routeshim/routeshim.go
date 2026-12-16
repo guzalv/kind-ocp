@@ -61,6 +61,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/guzalv/kind-ocp/internal/shell"
 	"github.com/guzalv/kind-ocp/layers"
 )
@@ -103,6 +104,19 @@ type Layer struct{}
 
 // Name returns "route-shim".
 func (Layer) Name() string { return Name }
+
+// ValidateSettings checks the layer's section at plan time through the
+// same decode Apply runs.
+func (Layer) ValidateSettings(env layers.Env) error {
+	_, err := decodeSettings(env)
+	return err
+}
+
+// Prerequisites names the layer Apply assumes: the Route CRD the
+// controller watches is openshift-api-crds'.
+func (Layer) Prerequisites() []string {
+	return []string{openshiftapicrds.Name}
+}
 
 // BuildsImages marks the layer as image-building: create probes the
 // buildx plugin only for layers that build.

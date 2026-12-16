@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -24,6 +25,8 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/guzalv/kind-ocp/config"
+	"github.com/guzalv/kind-ocp/internal/builtin"
+	"github.com/guzalv/kind-ocp/internal/layers/olm"
 	"github.com/guzalv/kind-ocp/internal/state"
 	"github.com/guzalv/kind-ocp/layers"
 	"github.com/guzalv/kind-ocp/provider"
@@ -440,6 +443,28 @@ func clientsetFor(instanceID string, ready corev1.ConditionStatus) *fake.Clients
 			Name: "kube-system", UID: types.UID(instanceID),
 		}},
 	)
+}
+
+// seedManagedRecord plants what a finished create leaves behind for one
+// cluster — a complete record bound to the given instance and a private
+// kubeconfig — without running the provisioner. The kubeconfig's content
+// is irrelevant: the substituted test clientset never reads it.
+func seedManagedRecord(t *testing.T, client *Client, name, instanceID string) {
+	t.Helper()
+	if err := client.store.WriteRecord(state.Record{
+		Name:          name,
+		Context:       "kind-" + name,
+		Profile:       "minimal",
+		KindNodeImage: "kindest/node:test",
+		Status:        state.StatusComplete,
+		InstanceID:    instanceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(client.StateRoot(), "clusters", name)
+	if err := os.WriteFile(filepath.Join(dir, "kubeconfig"), []byte("seeded"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestNewValidatesConfig(t *testing.T) {
@@ -883,6 +908,227 @@ func TestCreateEagerValidation(t *testing.T) {
 			t.Errorf("provisioned = %v, want nothing (validation precedes provisioning)", prov.created)
 		}
 	})
+
+	// A layers section naming no registered layer is a typo or stale
+	// key, never a silently ignored one.
+	t.Run("unknown layers section", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		cfg.Layers["scc-admisson"] = layerSection(t, "watchedNamespaces: [scc-probe]")
+		prov := newFakeProvisioner()
+		reg := layers.NewRegistry()
+		if err := reg.Register(&recordingLayer{name: "one"}); err != nil {
+			t.Fatal(err)
+		}
+		client := newTestClient(t, cfg, reg, prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the unknown section to fail create")
+		}
+		if !strings.Contains(err.Error(), "scc-admisson") || !strings.Contains(err.Error(), "one") {
+			t.Errorf("error %q must name the unknown section and the registered layers", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	// A selected layer's settings are decoded strictly, with defaults
+	// pre-filled, before anything is provisioned — the same decode
+	// Apply runs, so a typo'd key no longer fails after the cluster
+	// exists.
+	t.Run("unknown setting key of a selected layer", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["olm"] = layerSection(t, "channel: stable")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the unknown key to fail create")
+		}
+		if !strings.Contains(err.Error(), "olm") || !strings.Contains(err.Error(), "channel") {
+			t.Errorf("error %q must name the layer and the unknown key", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	t.Run("invalid setting value of a selected layer", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["machine-config"] = layerSection(t, "images:\n  operator: quay.io/repo:v1")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the floating tag to fail create")
+		}
+		if !strings.Contains(err.Error(), "machine-config") || !strings.Contains(err.Error(), "digest") {
+			t.Errorf("error %q must name the layer and the digest rule", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	// A layer that takes no settings refuses any section key at plan
+	// time — a typo'd or stale knob is an error, never silently
+	// ignored; a null section stays the accepted no-op shape.
+	t.Run("settings-less layer with a section", func(t *testing.T) {
+		cfg := testConfig(t, 1, "nl")
+		cfg.Profiles["nl"] = config.Profile{Layers: []string{"node-labels"}}
+		cfg.Layers["node-labels"] = layerSection(t, "anything: 1")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the section to fail create")
+		}
+		if !strings.Contains(err.Error(), "node-labels") || !strings.Contains(err.Error(), "anything") {
+			t.Errorf("error %q must name the layer and the unknown key", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	t.Run("null section of a settings-less layer is accepted", func(t *testing.T) {
+		cfg := testConfig(t, 1, "nl")
+		cfg.Profiles["nl"] = config.Profile{Layers: []string{"node-labels"}}
+		cfg.Layers["node-labels"] = layerSection(t, "null")
+		client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+
+		if _, err := client.planClusters(); err != nil {
+			t.Fatalf("expected the null section to plan fine: %v", err)
+		}
+	})
+
+	// A composition missing a prerequisite is refused naming the
+	// missing layer; kind-ocp never adds it silently.
+	t.Run("missing prerequisite names the missing layer", func(t *testing.T) {
+		cfg := testConfig(t, 1, "mo")
+		cfg.Profiles["mo"] = config.Profile{Layers: []string{"monitoring"}}
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the composition to fail create")
+		}
+		if !strings.Contains(err.Error(), "monitoring") || !strings.Contains(err.Error(), "olm") {
+			t.Errorf("error %q must name the layer and the missing prerequisite", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	// The review asked to verify olm→node-labels: OLM schedules
+	// without the master label (the olm-only integration profile
+	// proves it live), so the composition stays valid and the
+	// dependency is builtin.go's ordering note only.
+	t.Run("olm plans without node-labels", func(t *testing.T) {
+		cfg := testConfig(t, 1, "olmonly")
+		cfg.Profiles["olmonly"] = config.Profile{Layers: []string{"olm"}}
+		client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+
+		if _, err := client.planClusters(); err != nil {
+			t.Fatalf("expected [olm] to plan: %v", err)
+		}
+	})
+
+	// An explicitly selected OLM version is reproducible or refused:
+	// the override must carry reviewed digests for both release
+	// manifests, and digest settings beside the default version are a
+	// mistake. Both fail create at plan time, before anything is
+	// provisioned.
+	t.Run("olm version override without digests", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["olm"] = layerSection(t, "version: v0.47.0")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the missing digests to fail create")
+		}
+		if !strings.Contains(err.Error(), "crdManifestsDigest") || !strings.Contains(err.Error(), "olmManifestsDigest") {
+			t.Errorf("error %q must name both digest settings", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	t.Run("olm digest settings beside the default version", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["olm"] = layerSection(t, "version: "+olm.DefaultVersion+"\ncrdManifestsDigest: "+strings.Repeat("a", 64)+"\nolmManifestsDigest: "+strings.Repeat("b", 64))
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, builtin.NewRegistry(), prov)
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("expected the digest settings to fail create")
+		}
+		if !strings.Contains(err.Error(), "only valid with a non-default version") {
+			t.Errorf("error %q must name the only-valid-with-override rule", err)
+		}
+		assertNothingStarted(t, prov, cfg)
+	})
+
+	// The valid override plans: a reviewed override is supported, not
+	// merely refused — this guards against false rejections.
+	t.Run("olm override with both digests plans", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		cfg.Layers["olm"] = layerSection(t, "version: v0.47.0\ncrdManifestsDigest: "+strings.Repeat("a", 64)+"\nolmManifestsDigest: "+strings.Repeat("b", 64))
+		client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+
+		if _, err := client.planClusters(); err != nil {
+			t.Fatalf("expected the override to plan: %v", err)
+		}
+	})
+}
+
+// TestPlanFullProfileValidates guards the plan-time validation against
+// false rejections: the full profile — every builtin layer with its
+// prerequisites present — plans with realistic settings sections. A
+// typo'd prerequisite name would fail here.
+func TestPlanFullProfileValidates(t *testing.T) {
+	cfg := testConfig(t, 2, "full")
+	cfg.Layers["route-shim"] = layerSection(t, "watchedNamespaces: [stackrox]")
+	cfg.Layers["scc-admission"] = layerSection(t, "watchedNamespaces: [scc-probe, openshift-service-ca]\nrunAsUser: 1001")
+	client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+
+	plans, err := client.planClusters()
+	if err != nil {
+		t.Fatalf("full profile must plan: %v", err)
+	}
+	registered := builtin.NewRegistry().Names()
+	if len(plans) != 2 {
+		t.Fatalf("planned %d clusters, want 2", len(plans))
+	}
+	for _, plan := range plans {
+		if !slices.Equal(plan.layerNames, registered) {
+			t.Errorf("cluster %s planned layers %v, want %v", plan.name, plan.layerNames, registered)
+		}
+	}
+}
+
+// layerSection decodes one YAML section body into the node shape the
+// config file's decoder stores under Config.Layers.
+func layerSection(t *testing.T, body string) yaml.Node {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("decoding layer section %q: %v", body, err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		t.Fatalf("layer section %q must decode to one document", body)
+	}
+	return *doc.Content[0]
+}
+
+// assertNothingStarted asserts create refused before anything ran: no
+// provisioner call, no state tree.
+func assertNothingStarted(t *testing.T, prov *fakeProvisioner, cfg *config.Config) {
+	t.Helper()
+	if len(prov.created) != 0 {
+		t.Errorf("provisioned = %v, want nothing (validation precedes provisioning)", prov.created)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.StateRoot, cfg.Prefix)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("state tree created or unreadable: %v", err)
+	}
 }
 
 func TestCreateReusesMatchingRecord(t *testing.T) {
@@ -1060,9 +1306,27 @@ func TestCreateReadinessTimeoutKeepsCluster(t *testing.T) {
 		t.Errorf("record = (%v, %v); the rejection must not rewrite it", rec, found)
 	}
 
-	// Delete recovers, and the next create starts from zero state.
-	if _, err := client.Delete(context.Background()); err != nil {
-		t.Fatalf("delete after the rejection: %v", err)
+	// A plain delete refuses the unbound record's live cluster; the
+	// recovery option is what removes it, and the next create starts
+	// from zero state.
+	_, err = client.Delete(context.Background())
+	if err == nil || !errors.Is(err, ErrUnproven) {
+		t.Fatalf("delete after the unbindable create = %v, want the unproven refusal", err)
+	}
+	if !strings.Contains(err.Error(), "not bound to a cluster instance") {
+		t.Errorf("error %q must name the unbound record", err)
+	}
+	if !strings.Contains(err.Error(), "--recover") {
+		t.Errorf("error %q must name the recovery path", err)
+	}
+	if !prov.clusters["p-1"] {
+		t.Error("the cluster must survive the refused delete")
+	}
+	if rec, found, _ := client.store.Record("p-1"); !found || rec.Status != state.StatusPending || rec.InstanceID != "" {
+		t.Errorf("record = (%v, %v); the refused delete must leave it intact", rec, found)
+	}
+	if _, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil {
+		t.Fatalf("recover delete after the refusal: %v", err)
 	}
 	records, err := client.Create(context.Background())
 	if err != nil {
@@ -1229,11 +1493,14 @@ func TestCreateRejectsReplacementAfterInterruptedCreate(t *testing.T) {
 func TestDeleteExactGeneratedShapeOnly(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	// p-3 and p-10 are leftovers from a run with a larger count; p-01, p-1a,
-	// and p-dev-1 are not generated names for this prefix.
+	// and p-dev-1 are not generated names for this prefix. Every
+	// generated-shape cluster carries a bound record, as any create run
+	// leaves behind.
 	prov := newFakeProvisioner("p-1", "p-2", "p-3", "p-10", "p-01", "p-1a", "p-dev-1", "px-1", "other-1")
 	client := newTestClient(t, cfg, layers.NewRegistry(), prov)
-	if err := client.store.WriteRecord(state.Record{Name: "p-1"}); err != nil {
-		t.Fatal(err)
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+	for _, name := range []string{"p-1", "p-2", "p-3", "p-10"} {
+		seedManagedRecord(t, client, name, testInstanceID)
 	}
 
 	deleted, err := client.Delete(context.Background())
@@ -1257,6 +1524,308 @@ func TestDeleteExactGeneratedShapeOnly(t *testing.T) {
 	if err != nil || len(deleted) != 0 {
 		t.Errorf("second Delete() = (%v, %v), want (empty, nil)", deleted, err)
 	}
+}
+
+// Delete is proof-required: a live cluster is removed only when its
+// record exists, is bound, and matches the live instance — the wrong
+// Docker context or a same-named foreign cluster leaves both the
+// cluster and the local records intact, one unproven candidate aborts
+// the whole run, and DeleteOptions.Recover is the recovery path.
+func TestDeleteProvesOwnership(t *testing.T) {
+	t.Run("proven clusters are deleted, records and all", func(t *testing.T) {
+		cfg := testConfig(t, 2, "minimal")
+		prov := newFakeProvisioner("p-1", "p-2")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+		seedManagedRecord(t, client, "p-2", testInstanceID)
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(deleted, []string{"p-1", "p-2"}) {
+			t.Errorf("deleted = %v, want both proven clusters", deleted)
+		}
+		if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
+			t.Error("state dir must be removed")
+		}
+		// Re-delete is a no-op: absent clusters and absent state are
+		// not errors.
+		if deleted, err := client.Delete(context.Background()); err != nil || len(deleted) != 0 {
+			t.Errorf("second Delete() = (%v, %v), want (none, nil)", deleted, err)
+		}
+	})
+
+	t.Run("no record leaves the cluster and the records intact", func(t *testing.T) {
+		// The wrong-Docker-context shape: a live generated-shape
+		// cluster this state tree says nothing about.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete with no record = %v, want the unproven refusal", err)
+		}
+		if !strings.Contains(err.Error(), "no kind-ocp state record") {
+			t.Errorf("error %q must name the missing record", err)
+		}
+		if !strings.Contains(err.Error(), "--recover") {
+			t.Errorf("error %q must name the recovery path", err)
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the cluster must survive the refusal, nothing deleted")
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("the refusal must leave no state behind (the proof pass creates nothing)")
+		}
+	})
+
+	t.Run("the no-record refusal leaves no state created", func(t *testing.T) {
+		// The proof pass is read-only end to end: with no state tree
+		// at all, its refusal must not create one — not even an
+		// empty root for the cluster it refused.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Fatalf("precondition: state root %s already exists", client.StateRoot())
+		}
+
+		if _, err := client.Delete(context.Background()); err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete with no state = %v, want the unproven refusal", err)
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("the refusal must create no state tree")
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the cluster must survive the refusal, nothing deleted")
+		}
+	})
+
+	t.Run("foreign same-named cluster survives with the records intact", func(t *testing.T) {
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		seedManagedRecord(t, client, "p-1", "uid-original")
+		// The name now fronts a different instance than the recorded
+		// one.
+		client.clientset = func(string) (kubernetes.Interface, error) {
+			return clientsetFor("uid-foreign", corev1.ConditionTrue), nil
+		}
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete against a foreign same-named cluster = %v, want the unproven refusal", err)
+		}
+		if !strings.Contains(err.Error(), "different instance") {
+			t.Errorf("error %q must name the instance mismatch", err)
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the foreign cluster must survive the refusal")
+		}
+		rec, found, err := client.store.Record("p-1")
+		if err != nil || !found || rec.InstanceID != "uid-original" {
+			t.Errorf("record = (%v, %v, %v); the refusal must leave it intact", rec, found, err)
+		}
+	})
+
+	t.Run("unreadable identity refuses", func(t *testing.T) {
+		// A bound record whose kubeconfig is gone: the identity cannot
+		// be read, so nothing is proven.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Status: state.StatusComplete, InstanceID: testInstanceID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete with an unreadable identity = %v, want the unproven refusal", err)
+		}
+		if !strings.Contains(err.Error(), "reading the identity of p-1") {
+			t.Errorf("error %q must name the identity read failure", err)
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the cluster must survive the refusal")
+		}
+	})
+
+	t.Run("proof is identity, not node readiness", func(t *testing.T) {
+		// A NotReady node over the recorded kube-system UID is still
+		// this cluster: the proof compares instance identity, never
+		// node health, so a half-down cluster remains deletable.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) {
+			return clientsetFor(testInstanceID, corev1.ConditionFalse), nil
+		}
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
+			t.Fatalf("Delete over a NotReady node with the matching UID = (%v, %v), want ([p-1], nil)", deleted, err)
+		}
+	})
+
+	t.Run("one unproven candidate aborts the whole run", func(t *testing.T) {
+		cfg := testConfig(t, 2, "minimal")
+		prov := newFakeProvisioner("p-1", "p-2")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+		// p-2 has no record.
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) {
+			t.Fatalf("Delete with one unproven candidate = %v, want the refusal", err)
+		}
+		if !prov.clusters["p-1"] || !prov.clusters["p-2"] || len(prov.deleted) != 0 {
+			t.Error("nothing may be deleted when one candidate is unproven")
+		}
+		if rec, found, _ := client.store.Record("p-1"); !found || rec.InstanceID != testInstanceID {
+			t.Errorf("record = (%v, %v); the refusal must leave state intact", rec, found)
+		}
+		if _, serr := os.Stat(client.StateRoot()); serr != nil {
+			t.Errorf("state tree must survive the refusal: %v", serr)
+		}
+	})
+
+	t.Run("a bound pending record deletes via plain delete", func(t *testing.T) {
+		// Pending status alone is not the --recover shape: a record
+		// bound to the live instance proves ownership, so the plain
+		// run deletes it — only the unbound record needs --recover.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Status: state.StatusPending, InstanceID: testInstanceID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(client.StateRoot(), "clusters", "p-1", "kubeconfig"), []byte("seeded"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
+			t.Fatalf("plain Delete of a bound pending record = (%v, %v), want ([p-1], nil)", deleted, err)
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("state dir must be removed by the plain delete")
+		}
+	})
+
+	t.Run("recover removes what the refusal protected", func(t *testing.T) {
+		// The interrupted-create shape: an unbound pending record and
+		// its live cluster. Plain delete refuses; recover removes both
+		// halves and stays idempotent.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Status: state.StatusPending, // unbound
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := client.Delete(context.Background())
+		if err == nil || !errors.Is(err, ErrUnproven) || !strings.Contains(err.Error(), "not bound") {
+			t.Fatalf("plain Delete against the unbound record = %v, want the unbound refusal", err)
+		}
+		deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
+		if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
+			t.Fatalf("recover Delete = (%v, %v), want ([p-1], nil)", deleted, err)
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("state dir must be removed by the recovery")
+		}
+		if deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil || len(deleted) != 0 {
+			t.Errorf("second recover Delete = (%v, %v), want (none, nil)", deleted, err)
+		}
+	})
+
+	t.Run("recover keeps the exact-shape filter with foreign names present", func(t *testing.T) {
+		// Recover skips the ownership proof, never the name filter:
+		// only <prefix>-<positive integer> clusters are removed, and
+		// overlapping foreign names survive the recovery run too.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1", "p-01", "p-1a", "p-dev-1", "px-1", "other-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+
+		deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
+		if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
+			t.Fatalf("recover Delete = (%v, %v), want ([p-1], nil)", deleted, err)
+		}
+		for _, kept := range []string{"p-01", "p-1a", "p-dev-1", "px-1", "other-1"} {
+			if !prov.clusters[kept] {
+				t.Errorf("cluster %s must not be touched in recover mode (not a generated name for prefix p)", kept)
+			}
+		}
+	})
+
+	t.Run("recover still refuses a group-writable kubeconfig", func(t *testing.T) {
+		// Recover skips the ownership proof, never the kubeconfig
+		// preflight: a shared kubeconfig is refused with its 0600
+		// remedy, and nothing is deleted.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+		if err := os.Chmod(filepath.Join(client.StateRoot(), "clusters", "p-1", "kubeconfig"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
+		if err == nil {
+			t.Fatal("recover Delete over a group-writable kubeconfig succeeded; the write preflight must refuse")
+		}
+		if !strings.Contains(err.Error(), "0600") {
+			t.Errorf("error %q must carry the 0600 remedy", err)
+		}
+		if !prov.clusters["p-1"] || len(prov.deleted) != 0 {
+			t.Error("the cluster must survive the refusal, nothing deleted")
+		}
+	})
+
+	t.Run("bound leftovers from a larger count still delete", func(t *testing.T) {
+		// p-2 is beyond this config's count but carries a bound
+		// record, as a create with a larger count left behind.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1", "p-2")
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+		seedManagedRecord(t, client, "p-2", testInstanceID)
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil || !slices.Equal(deleted, []string{"p-1", "p-2"}) {
+			t.Fatalf("Delete with a bound leftover = (%v, %v), want both clusters", deleted, err)
+		}
+	})
+
+	t.Run("records whose clusters are gone are cleaned up", func(t *testing.T) {
+		// Nothing live: the tree (absent-cluster records included) is
+		// removed without needing any proof.
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+		seedManagedRecord(t, client, "p-1", testInstanceID)
+
+		deleted, err := client.Delete(context.Background())
+		if err != nil || len(deleted) != 0 {
+			t.Fatalf("Delete with only records = (%v, %v), want (none, nil)", deleted, err)
+		}
+		if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+			t.Error("the record tree must be removed with nothing live")
+		}
+	})
 }
 
 func TestListMergesStateAndProvider(t *testing.T) {
@@ -2340,9 +2909,10 @@ func TestClientSnapshotsConfig(t *testing.T) {
 	cfg := testConfig(t, 2, "minimal")
 	prov := newFakeProvisioner("p-1", "p-2", "other-1")
 	client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	originalRoot := client.StateRoot()
-	if err := client.store.WriteRecord(state.Record{Name: "p-1"}); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"p-1", "p-2"} {
+		seedManagedRecord(t, client, name, testInstanceID)
 	}
 
 	cfg.Prefix = "other"
@@ -2422,8 +2992,10 @@ func (k *kindLockProvisioner) Delete(ctx context.Context, name string, kubeconfi
 }
 
 // Deleting through a state root that does not exist yet must still
-// succeed: the state dir is ensured 0700 before the kubeconfig path
-// reaches the provisioner, so kind's 0755 parent creation never fires.
+// succeed in recovery mode: the state dir is ensured 0700 before the
+// kubeconfig path reaches the provisioner, so kind's 0755 parent
+// creation never fires. (Normal mode refuses this shape — a live
+// cluster with no record is unproven.)
 func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := &kindLockProvisioner{Provisioner: newFakeProvisioner("p-1")}
@@ -2432,9 +3004,9 @@ func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 		t.Fatalf("precondition: no state may exist, got %v", err)
 	}
 
-	deleted, err := client.Delete(context.Background())
+	deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
 	if err != nil {
-		t.Fatalf("Delete with absent state and a live cluster = %v, want success", err)
+		t.Fatalf("recover Delete with absent state and a live cluster = %v, want success", err)
 	}
 	if !slices.Equal(deleted, []string{"p-1"}) {
 		t.Errorf("deleted = %v, want [p-1]", deleted)
@@ -2444,7 +3016,7 @@ func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 		t.Errorf("state dir must not linger after delete: %v", err)
 	}
 	// Second delete stays a no-op.
-	if deleted, err := client.Delete(context.Background()); err != nil || len(deleted) != 0 {
+	if deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil || len(deleted) != 0 {
 		t.Errorf("second Delete() = (%v, %v), want (none, nil)", deleted, err)
 	}
 }
@@ -2484,15 +3056,16 @@ func TestDeletePreservesUnrecognizedStateDirectory(t *testing.T) {
 	}
 
 	// Once the foreign directory is gone, delete recovers fully and
-	// stays idempotent.
+	// stays idempotent (recovery mode: no records exist to prove the
+	// live cluster with).
 	if err := os.RemoveAll(client.StateRoot()); err != nil {
 		t.Fatal(err)
 	}
-	deleted, err := client.Delete(context.Background())
+	deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true})
 	if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
 		t.Fatalf("Delete after removing the foreign directory = (%v, %v), want ([p-1], nil)", deleted, err)
 	}
-	if deleted, err := client.Delete(context.Background()); err != nil || len(deleted) != 0 {
+	if deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil || len(deleted) != 0 {
 		t.Errorf("second Delete() = (%v, %v), want (none, nil)", deleted, err)
 	}
 	if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
@@ -2658,6 +3231,15 @@ func TestDeleteRefusesUnsafeKubeconfigBeforeProviderCall(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	prov := newFakeProvisioner("p-1")
 	client := newTestClient(t, cfg, layers.NewRegistry(), prov)
+	// A bound record, so the proof pass reaches the kubeconfig check —
+	// the refusal under test is the unsafe file's, not a missing
+	// record's.
+	if err := client.store.WriteRecord(state.Record{
+		Name: "p-1", Status: state.StatusComplete, InstanceID: testInstanceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	plantKubeconfig(t, client, "p-1", func(path string) {
 		if err := os.WriteFile(path, []byte("cached"), 0o644); err != nil {
 			t.Fatal(err)
@@ -2772,6 +3354,7 @@ func TestDeleteRefusesRootSwitchMidDelete(t *testing.T) {
 		},
 	}
 	deleteClient := newTestClient(t, cfg, layers.NewRegistry(), hooked)
+	deleteClient.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 
 	_, err := deleteClient.Delete(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "will not act on a tree it did not verify") {
@@ -2794,6 +3377,7 @@ func TestDeleteRefusesRootSwitchMidDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	retry := newTestClient(t, cfg, layers.NewRegistry(), newFakeProvisioner("p-1"))
+	retry.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	deleted, err := retry.Delete(context.Background())
 	if err != nil || !slices.Equal(deleted, []string{"p-1"}) {
 		t.Fatalf("Delete after pointing the alias back = (%v, %v), want ([p-1], nil)", deleted, err)
@@ -2835,6 +3419,7 @@ func TestDeleteRefusesReplacedStateRootMidDelete(t *testing.T) {
 		},
 	}
 	deleteClient := newTestClient(t, cfg, layers.NewRegistry(), hooked)
+	deleteClient.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 
 	_, err := deleteClient.Delete(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "it was replaced") {
@@ -2867,6 +3452,7 @@ func TestDeleteJudgesStateAfterARetiredRemovalAnew(t *testing.T) {
 	// The first delete finishes: the tree is gone and the removal is
 	// retired when Delete returns.
 	first := newTestClient(t, cfg, layers.NewRegistry(), newFakeProvisioner("p-1"))
+	first.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 	if deleted, err := first.Delete(context.Background()); err != nil || !slices.Equal(deleted, []string{"p-1"}) {
 		t.Fatalf("first Delete = (%v, %v), want ([p-1], nil)", deleted, err)
 	}

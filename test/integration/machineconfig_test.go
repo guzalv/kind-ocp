@@ -18,6 +18,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/builtin"
 	"github.com/guzalv/kind-ocp/internal/kube"
 	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
+	"github.com/guzalv/kind-ocp/kindocp"
 )
 
 // TestMachineConfigLayer is the Machine Config Operator roadmap item's
@@ -66,7 +67,7 @@ func TestMachineConfigLayer(t *testing.T) {
 	// succeeds: a create that fails mid-run (a pull, a layer apply)
 	// must not leave its cluster standing as the next suite's orphan.
 	t.Cleanup(func() {
-		if _, err := client.Delete(ctx); err != nil {
+		if _, err := client.Delete(ctx, kindocp.DeleteOptions{Recover: true}); err != nil {
 			t.Logf("cleanup delete: %v", err)
 		}
 	})
@@ -173,7 +174,7 @@ func TestMachineConfigLayerWithWorkerNode(t *testing.T) {
 	// succeeds: a create that fails mid-run (a pull, a layer apply)
 	// must not leave its cluster standing as the next suite's orphan.
 	t.Cleanup(func() {
-		if _, err := client.Delete(ctx); err != nil {
+		if _, err := client.Delete(ctx, kindocp.DeleteOptions{Recover: true}); err != nil {
 			t.Logf("cleanup delete: %v", err)
 		}
 	})

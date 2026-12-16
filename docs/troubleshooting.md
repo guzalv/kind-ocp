@@ -2,12 +2,20 @@
 
 ## Recovery paths
 
-`delete` removes every cluster named `<prefix>-<i>` — including
-clusters kind-ocp did not create — and the prefix's state directory,
-even when no matching container remains. Where a path below says to
-run it, first confirm every matching cluster on the daemon and the
-prefix's state directory are yours to remove; if one is not, leave it
-in place and create under a different `--prefix`.
+`delete` removes every cluster named `<prefix>-<i>` **that kind-ocp can
+prove it owns**, and the prefix's state directory. A live cluster is
+deleted only when its state record exists, is bound to the live
+cluster instance, and matches it; every matching cluster is proven
+before anything is deleted, so one unproven cluster aborts the run
+with nothing deleted. `delete --recover` removes every `<prefix>-<i>`
+cluster without the ownership proof — the path for a cluster the
+refusal named: kind-ocp's own leftover from an interrupted create (a
+half-created cluster carries no record; a create that died before the
+API answered leaves an unbound one), or a same-named foreign cluster
+whose owner has been checked with. Where a path below says to run it,
+first confirm every matching cluster on the daemon and the prefix's
+state directory are yours to remove; if one is not, leave it in place
+and create under a different `--prefix`.
 
 `delete` resolves its own prefix and state root, so a cleanup must
 carry the failed run's scope. Run the `kind-ocp delete` command the
@@ -35,13 +43,19 @@ with the same scoped command.
    image/profile mismatch) — kind-ocp never removes or upgrades
    applied layers, so it refuses to adopt a cluster it cannot prove
    is the one it recorded. If the blocking cluster is this prefix's
-   own leftover, run the scoped delete, then `create` again. If it is
-   someone else's same-named cluster, leave it and create under a
-   different `--prefix`.
+   own leftover, run the scoped delete with `--recover`, then
+   `create` again. If it is someone else's same-named cluster, leave
+   it and create under a different `--prefix`.
 3. **`delete` stopped on the first error** — it is idempotent:
    already-deleted clusters and absent state are not errors, so a
    re-run continues where the stopped one left off.
-4. **An unsafe state root blocks cleanup** — delete refuses to run at
+4. **`delete` refused to prove ownership** — a matching cluster has
+   no record, an unbound record, or an identity that does not match
+   its record (a different Docker context, a foreign cluster, or an
+   interrupted create). Nothing was deleted. Check the named cluster
+   is yours to remove, then re-run the delete it printed with
+   `--recover`.
+5. **An unsafe state root blocks cleanup** — delete refuses to run at
    all when the per-prefix state directory exists but does not verify
    as kind-ocp's (wrong owner or permissions, symlinks, no state
    marker). The refusal names the exact problem and path; resolve what

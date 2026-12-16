@@ -10,6 +10,7 @@ import (
 
 	"github.com/guzalv/kind-ocp/config"
 	"github.com/guzalv/kind-ocp/internal/verify/stackrox"
+	"github.com/guzalv/kind-ocp/kindocp"
 )
 
 // TestStackRoxSensorRoleDiscovery is the MCO roadmap item's increment
@@ -96,7 +97,7 @@ func TestStackRoxSensorRoleDiscovery(t *testing.T) {
 		cfg.Profile = config.DefaultProfile
 	}, nil)
 	t.Cleanup(func() {
-		if _, err := client.Delete(ctx); err != nil {
+		if _, err := client.Delete(ctx, kindocp.DeleteOptions{Recover: true}); err != nil {
 			t.Logf("cleanup delete: %v", err)
 		}
 	})

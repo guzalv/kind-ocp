@@ -100,6 +100,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/guzalv/kind-ocp/internal/layers/nodelabels"
+	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
+	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
 	"github.com/guzalv/kind-ocp/internal/payload"
 	"github.com/guzalv/kind-ocp/layers"
 )
@@ -372,6 +375,21 @@ type Layer struct{}
 
 // Name returns "machine-config".
 func (Layer) Name() string { return Name }
+
+// ValidateSettings checks the layer's section at plan time through the
+// same decode Apply runs.
+func (Layer) ValidateSettings(env layers.Env) error {
+	_, err := decodeSettings(env)
+	return err
+}
+
+// Prerequisites names the layers Apply assumes: the config and
+// machineconfiguration CRDs, the master node label the operand's node
+// controller needs, and the service-ca signer that mints the
+// serving-cert secrets the operand pods mount.
+func (Layer) Prerequisites() []string {
+	return []string{openshiftapicrds.Name, nodelabels.Name, serviceca.Name}
+}
 
 // Apply converges the cluster to the layer's desired state: preflight
 // the platform objects the operator cannot run without, apply the

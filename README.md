@@ -7,19 +7,6 @@ each. It is not OpenShift — see
 
 ## Quick start
 
-The quick start needs:
-
-- a running Docker daemon and the `docker` CLI on PATH;
-- the buildx CLI plugin, for the layers that build images
-  (scc-admission, route-shim, monitoring) — nothing, under profile
-  `minimal`;
-- `kubectl`, for the inspection commands below.
-
-A command that needs a missing prerequisite aborts with what to
-fix: every command checks the Docker CLI and daemon, and `create`
-requires the buildx plugin only when a selected layer builds
-images.
-
 ```sh
 $ curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
 kind-ocp installed to /Users/myuser/.local/bin/kind-ocp
