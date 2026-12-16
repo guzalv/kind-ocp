@@ -1,8 +1,11 @@
 //go:build integration
 
-// Package integration holds kind-ocp's Docker-gated integration tests:
-// excluded from `make test` (which must run without Docker), run via
-// `make integration`.
+// Package integration holds kind-ocp's Docker-gated integration tests
+// (build tag "integration"), run via `make integration` — or the split
+// targets `make integration-core` / `make integration-proofs` that CI
+// runs — plus one untagged contract test (ci_contract_test.go) that
+// guards the CI configuration itself and runs in `make test` with no
+// Docker.
 package integration
 
 import (
@@ -99,7 +102,7 @@ func kindOcpEnv() []string {
 
 // testClient builds a kindocp.Client against a real kind provisioner with an
 // isolated prefix and state root.
-func testClient(t *testing.T, prefix string) (*kindocp.Client, *config.Config) {
+func testClient(t *testing.T, prefix string) (*diagnosticsClient, *config.Config) {
 	t.Helper()
 	return testClientAt(t, prefix, filepath.Join(t.TempDir(), "state"), nil, nil)
 }
@@ -107,8 +110,10 @@ func testClient(t *testing.T, prefix string) (*kindocp.Client, *config.Config) {
 // testClientAt is testClient with a caller-chosen state root (for tests
 // that need two clients over the same root), an optional config tweak
 // applied before the client snapshots the config, and an optional layer
-// registry (nil: the builtin one).
-func testClientAt(t *testing.T, prefix, stateRoot string, tweak func(*config.Config), reg *layers.Registry) (*kindocp.Client, *config.Config) {
+// registry (nil: the builtin one). The client is the suite's
+// diagnosticsClient: a failing test's cleanup captures the live
+// cluster state into the log before Delete removes it.
+func testClientAt(t *testing.T, prefix, stateRoot string, tweak func(*config.Config), reg *layers.Registry) (*diagnosticsClient, *config.Config) {
 	t.Helper()
 
 	count := 1
@@ -144,7 +149,7 @@ func testClientAt(t *testing.T, prefix, stateRoot string, tweak func(*config.Con
 	if err != nil {
 		t.Fatal(err)
 	}
-	return client, cfg
+	return &diagnosticsClient{Client: client, t: t, prefix: prefix}, cfg
 }
 
 // TestCreateDeleteLifecycle exercises the minimal-profile lifecycle end to
