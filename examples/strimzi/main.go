@@ -2,7 +2,7 @@
 // of a kind-ocp prefix, through OLM, from the example's own pinned
 // community catalog — a recipe for a workload unrelated to StackRox
 // and the Compliance Operator, proving the substrate serves the
-// general OCP-reliant audience. It is deliberately not product
+// general OCP-reliant audience. Deliberately not product
 // functionality: kind-ocp creates clusters, this deploys third-party
 // software on top, driving kind-ocp through its public surface
 // exactly as an outside consumer would (a package main, so nothing
@@ -36,10 +36,10 @@
 // the readiness gate: a run-unique topic and a bounded set of
 // run-unique messages produced on cluster 1's source Kafka, and a
 // consumer on every target cluster reading exactly this run's messages
-// from that cluster's own Kafka within a bounded wait, the end-to-end
-// cross-cluster proof, re-proven with fresh messages by every re-run —
-// and prints what it proved and
-// the exact cleanup command.
+// from that cluster's own Kafka within a bounded wait — the
+// end-to-end cross-cluster proof, re-proven with fresh messages by
+// every re-run. It prints what it proved and the exact cleanup
+// command.
 //
 // Beyond Docker it needs network access to the image registries the
 // pins name. The example creates no credentials at all — the transport

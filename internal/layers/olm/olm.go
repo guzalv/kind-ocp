@@ -313,9 +313,9 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Dura
 // CRD manifest first. Each manifest's GET goes through
 // fetchManifestWithRetry — a transient failure of one delivery no
 // longer deletes a half-built cluster. The retry budgets are
-// parameters the unit tests shorten, the verify split's pattern. The
-// transport is a parameter so the fetch and verification are
-// unit-testable against a replaying transport.
+// parameters the unit tests shorten. The transport is a parameter so
+// the fetch and verification are unit-testable against a replaying
+// transport.
 func fetchRelease(ctx context.Context, transport http.RoundTripper, s settings, retryWindow, retryInterval time.Duration) ([]*unstructured.Unstructured, error) {
 	digests := s.manifestDigests()
 	var objs []*unstructured.Unstructured
@@ -353,11 +353,10 @@ const fetchRetryInterval = 5 * time.Second
 // fetchManifestWithRetry performs one release-manifest GET with the
 // bounded retry the route-shim fetch mode established, widened by one
 // recorded difference: the fetch mode retries dial failures only,
-// because there an HTTP answer is a verdict, while this fetch's
-// observed create failures were delivered statuses — a GitHub CDN
-// `618 jwt:expired`, twice within one week, each failing a create
-// run ~28 s in with the half-built cluster deleted — so a
-// dial-only rule would not cover them. Retrying a delivered GET is
+// because there an HTTP answer is a verdict, while this fetch has
+// observed delivered failure statuses — a GitHub CDN `618
+// jwt:expired` among them — so a dial-only rule would not cover
+// them. Retrying a delivered GET is
 // safe here because the GET is idempotent and every 200 answer is
 // verified against the reviewed digest before anything is applied:
 // a corrupted or re-served body cannot pass as the reviewed bytes.

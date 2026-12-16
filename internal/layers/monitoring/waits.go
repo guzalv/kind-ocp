@@ -169,9 +169,9 @@ func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string,
 // value and valueFrom together; the committed CSV declares none, so
 // the expected side below is the append alone, and a future bundle
 // that declares one fails the wait closed until that merge is
-// modeled. Every other runtime input on the live operator Deployment
-// must be the committed CSV's declaration: OLM renders the deployment
-// from the CSV, and the other writers that can change a container's
+// modeled. Every other runtime input on the live Deployment must be
+// the committed CSV's declaration: OLM renders the deployment from
+// the CSV, and the other writers that can change a container's
 // image, args, env, envFrom, or volumeMounts, or the pod spec's
 // volumes — a Subscription config, whose fields OLM injects
 // independently of one another (read from the pinned OLM's
@@ -180,18 +180,17 @@ func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string,
 const operatorConditionEnv = "OPERATOR_CONDITION_NAME"
 
 // injectedInputRemedy is the rollout proof's remedy, appended to
-// every runtime-input difference the wait fails on. An injection that
-// arrived through a Subscription config since removed is re-rendered
-// away by OLM's next CSV reconcile, and the wait holds through that
-// window on its own. A field injected directly onto the Deployment
-// can outlive that reconcile: OLM's ordinary loop compares the
-// spec-hash label it wrote with the spec it would render, never with
-// the live object, and only its reinstall path — taken when it
+// every runtime-input difference the wait fails on. An injection
+// that arrived through a Subscription config since removed is
+// re-rendered away by OLM's next CSV reconcile, and the wait holds
+// through that window on its own. A field injected directly onto the
+// Deployment can outlive that reconcile: OLM's ordinary loop compares
+// the spec-hash label it wrote with the spec it would render, never
+// with the live object, and only its reinstall path — taken when it
 // observes the Deployment without minimum availability — re-renders
-// the Deployment and the injection with it (observed live, inside a
-// minute). When the field persists, whoever manages it must remove it
-// in place and the run re-runs, or the cluster is deleted and
-// re-created.
+// the Deployment and the injection with it. When the field persists,
+// whoever manages it must remove it in place and the run re-runs, or
+// the cluster is deleted and re-created.
 const injectedInputRemedy = "; an injection that arrived through a Subscription config since removed is re-rendered away by OLM's next CSV reconcile, and this wait holds through that window; a field injected directly onto the Deployment can survive that reconcile — OLM's ordinary loop never compares the live object with the spec it would render — though OLM's reinstall path (taken when it observes the Deployment without minimum availability) re-renders the Deployment and the injection with it; when the field persists, have whoever manages it remove it in place and re-run create, or delete and re-create the cluster (kind-ocp delete removes the whole cluster)"
 
 // waitForOperatorDeployment waits until one CSV-declared Deployment is
@@ -202,11 +201,8 @@ const injectedInputRemedy = "; an injection that arrived through a Subscription 
 // process — the args included, because this CSV carries the
 // config-reloader image inside them — and the fields a Subscription
 // config or a direct patch can change while every name-keyed wait
-// stays satisfied: the pinned OLM v0.46.0 injects a config's env,
-// envFrom, volumes, and volumeMounts independently of one another,
-// and an image, command, or arg patch swaps the code the operator
-// runs or the reloader every Prometheus pod gets. Rollout completion
-// alone proves the name and the replica count, not any of that. Folding the comparison into the
+// stays satisfied. Rollout completion alone proves the name and the
+// replica count, not any of that. Folding the comparison into the
 // wait covers OLM's re-render window: the wait holds until a
 // re-render rolls the difference away, and fails at its own bound
 // naming the field and the entry's name, never the contents — a value

@@ -30,17 +30,15 @@ import (
 	"github.com/guzalv/kind-ocp/kindocp"
 )
 
-// routeShimProfileLayers is everything the route-shim layer builds on,
-// in registration order: the Route CRD (openshift-api-crds) and the
-// IngressController default the hostless-Route domain comes from
-// (platform-objects). The profile is not "full" — this test is only
-// about the route-shim slice.
+// routeShimProfileLayers is everything the route-shim layer builds on:
+// the Route CRD (openshift-api-crds) and the IngressController default
+// the hostless-Route domain comes from (platform-objects). The profile
+// is not "full".
 var routeShimProfileLayers = []string{"openshift-api-crds", "platform-objects", routeshim.Name}
 
-// stackroxScopeSettings is the layer-settings node scoping the
-// controller to stackrox, where both route-shim tests create their
-// Routes. The layer's default watched namespace is consumer-neutral,
-// so the tests set the scope the way a consumer does.
+// stackroxScopeSettings scopes the controller to stackrox, where both
+// tests create their Routes — the default watched namespace is
+// consumer-neutral, so the tests set the scope the way a consumer does.
 func stackroxScopeSettings(t *testing.T) yaml.Node {
 	t.Helper()
 	var s struct {
@@ -59,12 +57,11 @@ var (
 	itICGVR    = schema.GroupVersionResource{Group: "operator.openshift.io", Version: "v1", Resource: "ingresscontrollers"}
 )
 
-// routeStatusIngress reads one live Route's status.ingress[0] and its
+// routeStatusIngress reads a live Route's status.ingress[0] and its
 // Admitted condition through checked reads, so a malformed status
 // fails the wait with a diagnostic instead of panicking. A nil
-// condition means none is written yet (or the shape is unreadable);
-// why says which. The entry is returned for the fields beside the
-// conditions.
+// condition means none written yet; the entry is returned for the
+// fields beside the conditions.
 func routeStatusIngress(live *unstructured.Unstructured) (entry, cond map[string]any, why string) {
 	ingress, _, err := unstructured.NestedSlice(live.Object, "status", "ingress")
 	if err != nil {
@@ -94,17 +91,15 @@ func routeStatusIngress(live *unstructured.Unstructured) (entry, cond map[string
 }
 
 // TestCreateWithRouteShimLayer exercises the route-shim layer end to
-// end on a real Docker daemon: create with the three-layer profile
-// (the controller image built and loaded at create), verify passes,
-// and the exposure path holds independently of the layer's own
-// probe — a Route over a serving pod is admitted with a
+// end on a real Docker daemon: create with the three-layer profile,
+// verify passes, and the exposure path holds independently of the
+// layer's probe — a Route over a serving pod is admitted with a
 // domain-derived host, its owned NodePort Service carries the copied
-// selector and the resolved port, and a client pod fetches the
-// workload's response through the NodePort. The refusals are live too:
-// an edge-terminated Route, a selectorless backend, and a UDP backend
-// are not admitted, and none leaves an owned Service behind. Deleting
-// the Route removes the owned Service through the apiserver's garbage
-// collector.
+// selector and resolved port, and a client pod fetches the response
+// through the NodePort. The refusals are live too: edge-terminated,
+// selectorless, and UDP backends are not admitted and leave no owned
+// Service; deleting the Route collects the owned Service through the
+// apiserver's garbage collector.
 func TestCreateWithRouteShimLayer(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -410,9 +405,8 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 			wantReason: "UnsupportedBackend",
 		},
 		{
-			// The reviewer's live finding: a UDP-only backend was
-			// admitted behind a TCP NodePort. The transport is part
-			// of the contract now.
+			// A UDP-only backend was once admitted behind a TCP
+			// NodePort. The transport is part of the contract now.
 			name: "it-route-shim-udp",
 			spec: map[string]any{
 				"host": "udp.it-route-shim.example.com",
@@ -429,10 +423,9 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 			wantReason: "UnsupportedProtocol",
 		},
 		{
-			// The served CRD must store an explicit weight 0 verbatim
-			// (its default 100 applies only when the field is absent):
-			// only a live run proves the apiserver does not normalize
-			// the disabled backend back on.
+			// The CRD must store an explicit weight 0 verbatim (the
+			// default 100 applies only when absent): only a live run
+			// proves the apiserver does not normalize it back on.
 			name: "it-route-shim-zeroweight",
 			spec: map[string]any{
 				"host": "zeroweight.it-route-shim.example.com",
@@ -456,11 +449,9 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 			wantReason: "UnsupportedBackend",
 		},
 		{
-			// The review's 50/50 shape, live: the CRD must store
-			// alternateBackends verbatim, and the shim must refuse the
-			// split rather than admit the Route primary-only — the
-			// alternate backend never exists, proving the refusal
-			// needs no read.
+			// The 50/50 shape, live: the shim must refuse the split
+			// rather than admit primary-only — the alternate backend
+			// never exists, proving the refusal needs no read.
 			name: "it-route-shim-split",
 			spec: map[string]any{
 				"host":              "split.it-route-shim.example.com",
@@ -538,16 +529,13 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 		t.Errorf("the owned Service did not go with its deleted Route: %v", err)
 	}
 
-	// The revocation-ordering proof, live and in the security round's
-	// own shape: an admitted hostless Route whose backend Service is
-	// deleted while the domain read fails — the domain-read
-	// RoleBinding the layer applies ("route-shim-controller-domain" in
-	// openshift-ingress-operator) removed, a 403 with the Route and
-	// Service permissions still working — loses its owned NodePort and
-	// is marked refused, not left exposed until the read recovers. The
-	// owned NodePort carries a copy of the backend's old selector and
-	// is owned by the Route, not the backend, so nothing but the
-	// shim's refusal path would remove it.
+	// The revocation-ordering proof, live: an admitted hostless Route
+	// whose backend Service is deleted while the domain read fails
+	// (the layer's "route-shim-controller-domain" RoleBinding removed,
+	// a 403 with Route and Service permissions still working) loses its
+	// owned NodePort and is marked refused, not left exposed until the
+	// read recovers. The NodePort is owned by the Route, not the
+	// backend, so only the shim's refusal path would remove it.
 	lost := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "route.openshift.io/v1",
 		"kind":       "Route",
@@ -596,11 +584,9 @@ func TestCreateWithRouteShimLayer(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("the lost-backend Route was not admitted first: %v", err)
 	}
-	// The domain read goes forbidden, and the controller's own log
-	// line proves the failure is live before the backend goes: the
-	// line must name this Route's reconcile dying on the 403 read —
-	// only then does the deletion test the ordering rather than the
-	// outcome.
+	// The controller's log must name this Route's reconcile dying on
+	// the 403 read before the backend goes — only then does the
+	// deletion test the ordering rather than the outcome.
 	if err := cs.RbacV1().RoleBindings("openshift-ingress-operator").Delete(ctx, "route-shim-controller-domain", metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("deleting the domain-read RoleBinding: %v", err)
 	}
@@ -671,19 +657,16 @@ func oneNodeIP(ctx context.Context, cs kubernetes.Interface) (string, error) {
 	return "", errors.New("no node carries an InternalIP")
 }
 
-// TestRouteShimWithoutPlatformObjects proves the custom-profile
-// no-domain contract live: route-shim over openshift-api-crds alone,
-// with no platform-objects and therefore no IngressController domain
-// source. The layer's own probe passes (its Route carries an explicit
-// host), a hostless Route gets the defined refusal — Admitted=False
-// with the reason naming the missing domain source, and no owned
-// NodePort left behind — while an explicit-host Route is admitted and
-// served. The fetch through the freshly programmed NodePort is the
-// programming-window regression: the first connections through a fresh
-// NodePort can be refused for seconds while the cluster programs it,
-// and the fetch mode retries that window instead of failing the probe
-// (the flake the acceptance round caught on Verify, right after
-// Apply's probe had released its nodePort).
+// TestRouteShimWithoutPlatformObjects proves the no-domain contract
+// live: route-shim over openshift-api-crds alone, so no
+// IngressController domain source. The layer's own probe passes (its
+// Route carries an explicit host), a hostless Route gets the defined
+// refusal — Admitted=False naming the missing domain source, no owned
+// NodePort left — and an explicit-host Route is admitted and served.
+// The fetch through the freshly programmed NodePort is the
+// programming-window regression: first connections through a fresh
+// NodePort can be refused for seconds, and the fetch mode retries that
+// window instead of failing the probe.
 func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -719,9 +702,8 @@ func TestRouteShimWithoutPlatformObjects(t *testing.T) {
 	}
 
 	// Verify passes in the no-domain profile: the probe Route carries
-	// its own host, so nothing needs the IngressController — and this
-	// is the flake's timing, Verify's probe running right after
-	// Apply's probe released its nodePort.
+	// its own host, and this is the flake's timing — Verify's probe
+	// right after Apply's released its nodePort.
 	results, err := client.Verify(ctx, nil)
 	if err != nil {
 		t.Fatalf("verify: %v", err)

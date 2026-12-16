@@ -18,11 +18,9 @@
 // cluster's pools select; and a probe-owned custom pool driven
 // through add, role-key change, and remove on the dual-labeled worker
 // node moves those roles with it. The expected role set is always
-// computed from the live pools — the union over pools the MCO counted
-// (machineCount ≥ 1) of nodeSelector role keys and machineConfig
-// selector role values — so the assertion binds the third-party
-// consumer to the real operator's real state, never to a hand-written
-// expectation.
+// computed from the live pools (see expectedNodeRoles), so the
+// assertion binds the third-party consumer to the real operator's
+// real state, never to a hand-written expectation.
 package stackrox
 
 import (
@@ -107,17 +105,12 @@ type Options struct {
 }
 
 // Prove proves the consumer contract on a deployment the example has
-// already brought up: the Sensor pod's pinned image and discovery
-// gate, the Compliance Operator installed through the compliance
-// proof, the integration active, the scan configuration's
-// sensor-written ScanSetting reporting exactly the cluster's standing
-// roles, and the custom-pool lifecycle moving those roles through
-// add, role-key change, and remove. The proof mutates the Sensor
-// cluster (the operator install, the scan configuration, the probe
-// pool, the worker node's probe-owned labels) and cleans up the probe
-// pool and labels on every path; the operator, its objects, and the
-// scan configuration stay — the caller owns the clusters' lifecycle
-// around it.
+// already brought up (the steps are the package doc's, above). It
+// mutates the Sensor cluster — the operator install, the scan
+// configuration, the probe pool, the worker node's probe-owned labels
+// — and cleans up the probe pool and labels on every path; the
+// operator, its objects, and the scan configuration stay. The caller
+// owns the clusters' lifecycle around it.
 func Prove(ctx context.Context, opts Options) error {
 	if opts.CentralKubeconfig == "" || opts.SensorKubeconfig == "" || opts.SensorClusterName == "" ||
 		opts.StateRoot == "" || opts.Prefix == "" {
@@ -273,11 +266,10 @@ func Prove(ctx context.Context, opts Options) error {
 	return lifecycle.run(ctx, log)
 }
 
-// checkSensorPod proves the two preconditions the whole proof depends
-// on, read from the pod the chart's sensor Deployment owns: the
-// sensor container's spec and running status carry exactly the pinned
-// master-build reference, and its environment carries the discovery
-// gate turned on.
+// checkSensorPod proves the proof's two preconditions, read from the
+// pod the chart's sensor Deployment owns: spec and running status
+// carry exactly the pinned master-build reference, and the
+// environment carries the discovery gate on.
 func checkSensorPod(ctx context.Context, client *kube.Client) error {
 	deployment, err := client.Clientset.AppsV1().Deployments(centralapi.Namespace).Get(ctx, sensorDeployment, metav1.GetOptions{})
 	if err != nil {
@@ -357,11 +349,10 @@ const (
 	centralPodSensorLabel = "app=sensor"
 )
 
-// findWorkerNode returns the cluster's worker node: the one node
-// carrying the worker role label and neither the control-plane nor
-// the master role — the node the node-labels layer labeled and the
-// worker MachineConfigPool counts. Exactly one is expected on the
-// proof's shape (the example's --sensor-workers 1).
+// findWorkerNode returns the cluster's worker node: worker role label,
+// neither control-plane nor master — the node the node-labels layer
+// labeled and the worker pool counts. Exactly one exists on the
+// proof's --sensor-workers 1 shape.
 func findWorkerNode(ctx context.Context, client *kube.Client) (string, error) {
 	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {

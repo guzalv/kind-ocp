@@ -51,18 +51,15 @@ var (
 	controlPlaneLabel = "node-role.kubernetes.io/control-plane"
 )
 
-// TestCreateWithConfigOpenshiftAndNodeLabels exercises the
-// config-openshift and node-labels layers end to end on a real Docker
-// daemon: create with a profile of exactly those two layers (full
-// grows as more layers register), verify passes both layer checks,
-// the layers' postconditions hold independently of their own Verify —
-// the 13 CRDs established, the three singletons present,
-// Infrastructure/cluster carrying the platformStatus status, every
-// control-plane node master-labeled with the empty-string value — and
-// a re-run of create reconciles: the server-side applies (labels and
-// the status subresource included) are no-ops against a live cluster.
-// A corrupted non-empty master label FAILs verify naming the node and
-// converges back to "" on the next create.
+// TestCreateWithConfigOpenshiftAndNodeLabels exercises both layers end
+// to end on a real Docker daemon: create with exactly those two
+// layers, verify passes, and the postconditions hold independently of
+// their own Verify — the 13 CRDs established, the three singletons
+// present, Infrastructure/cluster carrying platformStatus, every
+// control-plane node master-labeled with the empty-string value. A
+// re-run reconciles (server-side applies are no-ops), and a corrupted
+// non-empty master label FAILs verify naming the node and converges
+// back to "".
 func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -174,12 +171,11 @@ func TestCreateWithConfigOpenshiftAndNodeLabels(t *testing.T) {
 	}
 	requireAllPassAndLayerChecks(t, results, configOpenshiftProfileLayers, "after reconcile")
 
-	// 6. The label-tamper regression: a master label with a non-empty
-	// value — which a stray `kubectl label node` produces — schedules
-	// master-selected Deployments nowhere while a presence-only check
-	// would report PASS. Verify must FAIL naming the node and its
-	// value, and a re-run of create must converge the value back to
-	// the empty string.
+	// 6. The label-tamper regression: a non-empty master label (what a
+	// stray `kubectl label node` produces) schedules master-selected
+	// Deployments nowhere while a presence-only check reports PASS.
+	// Verify must FAIL naming the node, and a re-run must converge it
+	// back to "".
 	corrupted := nodes.Items[0].Name
 	patch := []byte(fmt.Sprintf(`{"metadata":{"labels":{%q:"weird"}}}`, masterLabel))
 	if _, err := kubeClient.Clientset.CoreV1().Nodes().Patch(ctx, corrupted,

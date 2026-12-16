@@ -56,7 +56,7 @@ func refusedPort(t *testing.T) string {
 	return addr
 }
 
-// The regression the acceptance round pinned: the first connections
+// The regression this test pins: the first connections
 // through a fresh NodePort are refused while the cluster programs it,
 // and the fetch retries through that window instead of failing the
 // probe — then delivers the served body.

@@ -1,8 +1,8 @@
-// Package assets embeds the manifest assets the builtin layers apply.
-// Each layer's manifests live under a directory named for the layer;
-// the owning layer decodes and validates them. Everything here is
-// either hand-authored placeholder content or upstream-derived content
-// guarded by regeneration markers and SHA pins (tools/regenerate).
+// Package assets embeds the manifests the builtin layers apply: each
+// layer's directory, decoded and validated by the owning layer.
+// Everything here is hand-authored placeholder content or
+// upstream-derived content guarded by regeneration markers and SHA
+// pins (tools/regenerate).
 package assets
 
 import _ "embed"
@@ -39,9 +39,9 @@ var PlatformObjectsObjects string
 //go:embed platform-objects/sccs.yaml
 var PlatformObjectsSCCs string
 
-// SCCAdmissionWebhookMain is the scc-admission layer's webhook server,
-// one of the two source files of the image the layer builds at create
-// time. In place a normal, tested package of this repo; copied into
+// SCCAdmissionWebhookMain is the scc-admission layer's webhook
+// server, one of the two source files of the image the layer builds
+// at create time. In place a normal, tested package of this repo; in
 // the build context, a standalone stdlib-only module, so the image
 // carries exactly the reviewed source.
 //
@@ -56,9 +56,7 @@ var SCCAdmissionWebhookPatch string
 
 // RouteShimControllerMain is the route-shim layer's controller, one of
 // the four source files of the image the layer builds at create time.
-// In place a normal, tested package of this repo; copied into the
-// build context, a standalone stdlib-only module, so the image carries
-// exactly the reviewed source.
+// See SCCAdmissionWebhookMain for the build-context policy.
 //
 //go:embed route-shim/main.go
 var RouteShimControllerMain string
@@ -83,9 +81,7 @@ var RouteShimControllerLoop string
 
 // MonitoringProofExporterMain is the monitoring layer's proof
 // exporter, the source file of the image the layer builds at create
-// time. In place a normal, tested package of this repo; copied into
-// the build context, a standalone stdlib-only module, so the image
-// carries exactly the reviewed source.
+// time. See SCCAdmissionWebhookMain for the build-context policy.
 //
 //go:embed monitoring-exporter/main.go
 var MonitoringProofExporterMain string

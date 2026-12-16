@@ -72,10 +72,9 @@ func (p *smokeProvisioner) LoadImage(_ context.Context, cluster string, imageRef
 	return nil
 }
 
-// labeledLayer is a caller-supplied layer: it counts Apply and Verify
-// calls, records the services the framework hands it — the cache
-// directory bound to the layer, the image loader bound to the cluster —
-// the same services the builtin layers get.
+// labeledLayer counts Apply and Verify calls and records the services
+// the framework hands it — the layer-bound cache directory, the
+// cluster-bound image loader.
 type labeledLayer struct {
 	name          string
 	applied       []string
@@ -208,8 +207,8 @@ func TestPublicAPILifecycleOnlyProvisioner(t *testing.T) {
 			t.Errorf("check %s/%s = %s (%s), want PASS", r.Cluster, r.Check, r.Status, r.Detail)
 		}
 	}
-	// The cross-cluster check skips on a single-cluster prefix: there
-	// is no second cluster to reach, which is a reason, not a failure.
+	// The cross-cluster check skips on a single-cluster prefix — a
+	// reason, not a failure.
 	skip := findCheck(results, "kind-ocp-1", "cross-cluster-nodeport")
 	if skip == nil || skip.Status != kindocp.StatusSkipped ||
 		!strings.Contains(skip.Detail, "needs at least two clusters") {
@@ -330,19 +329,17 @@ func TestPublicAPILifecycle(t *testing.T) {
 	if !slices.Equal(labeler.applied, []string{"kind-ocp-1"}) {
 		t.Errorf("layer applied to %v, want [kind-ocp-1]", labeler.applied)
 	}
-	// The framework supplied the custom layer's cache directory — bound
-	// to the layer, not named by it — inside the state root's verified
-	// tree (the resolved path may differ from the configured state root
-	// on platforms with symlinked temp dirs).
+	// The cache directory is framework-bound to the layer (the resolved
+	// path may differ from the configured state root on symlinked-tmp
+	// platforms).
 	if !strings.HasSuffix(labeler.cacheDir, filepath.Join("cache", "acme-labels")) {
 		t.Errorf("layer cache dir = %q, want it under cache/acme-labels (framework-bound)", labeler.cacheDir)
 	}
 	if info, err := os.Stat(labeler.cacheDir); err != nil || !info.IsDir() {
 		t.Errorf("layer cache dir %s: %v", labeler.cacheDir, err)
 	}
-	// The framework supplied the image-loading service too, bound to the
-	// cluster being applied to: the layer's load reached the
-	// provisioner for that cluster and that reference.
+	// The image-loading service is bound to the cluster being applied
+	// to: the layer's load reached that cluster's provisioner.
 	if labeler.loadedImage == "" {
 		t.Error("the layer could not load its image; Apply gets an image-loading service")
 	}
@@ -370,18 +367,16 @@ func TestPublicAPILifecycle(t *testing.T) {
 			t.Errorf("check %s/%s = %s (%s), want PASS", r.Cluster, r.Check, r.Status, r.Detail)
 		}
 	}
-	// The cross-cluster check skips on a single-cluster prefix: there
-	// is no second cluster to reach, which is a reason, not a failure.
+	// The cross-cluster check skips on a single-cluster prefix — a
+	// reason, not a failure.
 	skip := findCheck(results, "kind-ocp-1", "cross-cluster-nodeport")
 	if skip == nil || skip.Status != kindocp.StatusSkipped ||
 		!strings.Contains(skip.Detail, "needs at least two clusters") {
 		t.Errorf("cross-cluster-nodeport = %+v, want SKIP with the single-cluster reason", skip)
 	}
-	// The custom layer's Verify ran — the framework runs every
-	// enabled layer's check, caller-supplied ones included — and its
-	// environment carried no cache-directory service: only Apply gets
-	// one, because calling it creates a directory and Verify leaves no
-	// state behind.
+	// The custom layer's Verify ran, and its environment carried no
+	// cache-directory service: only Apply gets one, because calling it
+	// creates a directory and Verify leaves no state behind.
 	if !slices.Equal(labeler.verified, []string{"kind-ocp-1"}) {
 		t.Errorf("layer verified %v, want [kind-ocp-1]", labeler.verified)
 	}

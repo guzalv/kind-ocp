@@ -496,20 +496,18 @@ func TestUpdatePoolSelectorRetriesOnConflict(t *testing.T) {
 // can prove which selector produced a machineCount — the pinned
 // controller selects the nodes from the pool its sync read at its
 // start but stamps the generation from a fresh read at write time —
-// so the reviewer's dangerous pairing (the old selector's count of
-// one, the new generation stamped over it) passes the counting gate
-// in isolation, exactly as the refreshed pairing the previous round's
-// generation gate demanded would. The role-key change's soundness is
-// the observed zero in front of that gate
-// (TestRoleKeyChangePinsOnTheOldSelectorsZero), never a field check
-// on the object.
+// so the dangerous pairing (the old selector's count of one, the new
+// generation stamped over it) passes the counting gate in isolation.
+// The role-key change's soundness is the observed zero in front of
+// that gate (TestRoleKeyChangePinsOnTheOldSelectorsZero), never a
+// field check on the object.
 func TestPoolCountStateGatesOnTheCountAlone(t *testing.T) {
 	l, _, _ := fakeLifecycleWorld(t)
 	ctx := context.Background()
 	if err := l.add(ctx); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	// The reviewer's pairing: the new selector at generation 2, the
+	// The dangerous pairing: the new selector at generation 2, the
 	// count the old selector produced, the observed generation
 	// covering the spec.
 	if err := stagePoolState(ctx, l, l.roleKeyB, map[string]any{
@@ -537,11 +535,10 @@ func TestPoolCountStateGatesOnTheCountAlone(t *testing.T) {
 	}
 }
 
-// The regression for the second review round's false acceptance: a
-// controller that never recounts to zero — whose status writes keep
-// the count the old selector produced, and stamp that count with the
-// new generation once the selector has moved (the read-order race the
-// reviewer demonstrated on the pinned source) — must not carry the
+// The regression: a controller that never recounts to zero — whose
+// status writes keep the count the old selector produced, and stamp
+// that count with the new generation once the selector has moved
+// (the read-order race in the pinned source) — must not carry the
 // role-key change to the Sensor's judgment. The ScanSetting is staged
 // to agree with the racy object, so a flow that judged the Sensor on
 // the stale count would converge and pass; the fixed flow stops at

@@ -1,6 +1,7 @@
 # 9. Pins-staleness CI job — design record (§9)
 
-Condensed from the PLAN.md §9 design record (2026-12-15); § numbering preserved for cross-references. History: docs/agent-worklog/pins-staleness-job.md.
+History: docs/agent-worklog/pins-staleness-job.md. §9 numbering
+kept for cross-references.
 
 ## Design
 
@@ -16,9 +17,8 @@ Classification per entry: **current**, **drifted** (the pin no
 longer matches its source — an upstream moved, not that anything
 was updated), **unknown** (upstream trouble: an outage or an
 unparseable answer is never classified as drift), **excluded**
-(with reason), and — since the digest-existence gate —
-**missing** / **not-anonymously-pullable** for a pinned image
-digest that no longer resolves at its registry.
+(with reason), and **missing** / **not-anonymously-pullable** for
+a pinned image digest that no longer resolves at its registry.
 
 Exit status (docs/maintenance.md, "Defaults and pins", holds the
 full semantics): 0 whenever the tool produced a complete report
@@ -31,18 +31,16 @@ against both runner workflow-command parsers.
 
 ## Workflow contract
 
-The workflow lives at `.github/workflows/pins-stale.yaml` (moved
-into place by the authorized session as a pure `git mv`).
+The workflow lives at `.github/workflows/pins-stale.yaml`.
 `tools/check-pins/workflow_test.go` holds the contract against
 the repository's real ci.yaml plus a mutation table over a fixed
 fixture:
 
 - One job on ubuntu-latest; `workflow_dispatch` plus one daily
   cron (`23 4 * * *`, 04:23 UTC — a literal minute that never
-  shares ci.yaml's nightly 04:17 slot). Daily since 2026-12-10:
-  pinned digests were garbage-collected twice within four days
-  that week, and a weekly cadence learned of it only when a
-  create failed. No push or pull_request trigger.
+  shares ci.yaml's nightly 04:17 slot). Daily because a weekly
+  cadence learns of a garbage-collected digest only when a create
+  fails. No push or pull_request trigger.
 - `permissions: contents: read` at the workflow level, no
   job-level grant, no secret anywhere.
 - Checkout and setup-go at ci.yaml's exact SHA pins, byte-equal
@@ -54,7 +52,7 @@ fixture:
   unknown results instead of being killed mid-report.
 - Nothing in the file names its own location; the test resolves
   it at either known path (staged or operative) and fails when
-  both or neither exist, so the move was a pure `git mv`.
+  both or neither exist.
 
 ## Per-source choices
 
@@ -72,7 +70,7 @@ fixture:
   digest table (assets are mutable; a body that does not decode as
   the release's manifests is an unknown). The registry image's
   version signal is the release's go.mod at the tag, never quay.io
-  tag listings. A release/image version mismatch is its own drift
+  tag listings; a release/image version mismatch is its own drift
   kind.
 - **StackRox charts** — charts.stackrox.io/index.yaml (the same
   document the bump procedure names): same-version digest change
@@ -85,8 +83,7 @@ fixture:
   entry unknown: an incomplete comparison never classifies.
 - **CO-proof crane** — the newest stable go-containerregistry
   release, with the listing base derived from the pinned module's
-  own repository so a moved pin refuses structurally. Newer
-  release only; a module version has no same-tag concept.
+  own repository so a moved pin refuses structurally.
 
 ## Decisions
 
@@ -104,7 +101,7 @@ fixture:
 
 - No self-update: the tool edits nothing; bumps are human-merged.
 - No auto-PR; not part of PR CI, which stays network-free.
-- No issue writes yet. The recorded future policy: "issue writes
-  only once the signal proves useful, one fixed serialized issue,
+- No issue writes. The recorded future policy: "issue writes only
+  once the signal proves useful, one fixed serialized issue,
   edited only on material change, never closed on partial
   results."

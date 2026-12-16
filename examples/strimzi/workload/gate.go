@@ -122,22 +122,20 @@ const entityOperatorEnabling = "the pinned CSV carries " + topicOperatorImageEnv
 // survives the apply untouched, so every wait would then report Ready
 // beside an image, operand, or pod-template volume the committed
 // catalog never vouched for. The gate reads the live object before
-// the apply and refuses every path in the table it finds — the
-// stanza's owner removing it in place, or a clean demo cluster, is
-// the remedy; a refusal changes nothing on the cluster. Reading the
-// live object is exactly reading the effective object here: the
-// render carries none of the refused paths and no revision of this
-// example ever rendered them, so no live occurrence is a field this
-// run's apply would remove — a merged dry-run read could not forgive
-// one. The node pool is read for its pod template alone: its benign
-// foreign fields are preserved, never read. Beside the rendered
-// objects' own reads, the gate lists the node pools the operator
-// would reconcile into the run's Kafka — the reconciler selects by
-// the cluster label, not by the pool this example renders, so a
-// foreign pool carrying the label is refused — and that list runs
-// whether or not the live Kafka exists: a KafkaNodePool labeled for
-// this run's Kafka is selected the moment the Kafka CR appears, so a
-// Kafka the run is about to create must refuse one too.
+// the apply and refuses every path in the table it finds; a refusal
+// changes nothing on the cluster. Reading the live object is exactly
+// reading the effective object: the render carries none of the
+// refused paths and no revision of this example ever rendered them,
+// so no live occurrence is a field this run's apply would remove. The
+// node pool is read for its pod template alone: its benign foreign
+// fields are preserved, never read. Beside the rendered objects' own
+// reads, the gate lists the node pools the operator would reconcile
+// into the run's Kafka — the reconciler selects by the cluster label,
+// not by the pool this example renders, so a foreign pool carrying
+// the label is refused — and the list runs whether or not the live
+// Kafka exists: a pool labeled for this run's Kafka is selected the
+// moment the Kafka CR appears, so a Kafka the run is about to create
+// must refuse one too.
 func refuseRetainedSpecFields(ctx context.Context, client *kube.Client, objs []*unstructured.Unstructured) error {
 	gateCtx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
@@ -199,13 +197,12 @@ func findRefusedPath(obj *unstructured.Unstructured, policies []pathPolicy) (str
 // every pool in the namespace carrying strimzi.io/cluster=<Kafka
 // name>, not only the one this example renders — so a foreign pool
 // with the label would add its brokers, and any pod-template images
-// they carry, beside the workloads this run applies, and it is
-// selected the same way whether the Kafka CR already exists or this
-// run is about to create it. The comparison is against the single
+// they carry, beside the workloads this run applies, whether the
+// Kafka CR exists yet or not. The comparison is against the single
 // rendered pool the Kafka wait already requires: one Kafka, one pool,
-// the shape every render of this example carries. Pools labeled for
-// another Kafka, or living in another namespace, never match the
-// selector and are not this run's to judge.
+// the shape every render carries. Pools labeled for another Kafka, or
+// in another namespace, never match the selector and are not this
+// run's to judge.
 func refuseForeignNodePools(ctx context.Context, client *kube.Client, kafka *unstructured.Unstructured, objs []*unstructured.Unstructured) error {
 	pool, err := renderedPool(objs)
 	if err != nil {
@@ -252,22 +249,20 @@ func poolRefusal(pool, kafka *unstructured.Unstructured) string {
 // start from a clean cluster, whose ephemeral broker data goes with
 // it. Deleting the workload object alone is deliberately not offered:
 // this example's node pools run KRaft's combined controller and
-// broker roles, and QA has watched a controller-role pool hard-deleted
-// beside its living Kafka strand the demo's quorum — the failure the
-// foreign-pool remedy records (PLAN §10). A whole-Kafka deletion did
+// broker roles, and a controller-role pool hard-deleted beside its
+// living Kafka has stranded the demo's quorum — the failure the
+// foreign-pool remedy records (PLAN §10). A whole-Kafka deletion does
 // recover that wedge, but the in-place removal clears the stanza
-// without tearing the cluster down at all.
+// without tearing the cluster down.
 const retainedRemedy = " — have whoever manages the stanza remove it in place and re-run this example, or start from a clean disposable demo cluster (kind-ocp delete removes the whole demo and its ephemeral broker data); do not delete the node pool to clear the stanza: the pool runs KRaft's combined controller and broker roles, and a bare deletion beside its living Kafka has stranded this demo's quorum before (PLAN §10)"
 
 // foreignPoolRemedy is the foreign-pool refusal's remedy, and it is
-// deliberately not a delete: this example's pools run KRaft's
-// combined controller and broker roles, Strimzi documents node-pool
-// scale-down for broker-only nodes, and QA has watched a
-// controller-role pool hard-deleted beside its living Kafka wedge
-// the demo's quorum — the dynamic voter set kept the departed voter,
-// the remaining voter alone could not reach majority, and the
-// operator's broker roller could not recover (recovery was deleting
-// the whole Kafka and re-running; PLAN §10). The safe paths are a
-// clean demo cluster, or a removal whose controller voter leaves the
-// quorum before the pool goes.
+// deliberately not a delete: Strimzi documents node-pool scale-down
+// for broker-only nodes, and a controller-role pool hard-deleted
+// beside its living Kafka wedges the demo's quorum — the dynamic
+// voter set kept the departed voter, the remaining voter alone could
+// not reach majority, and the operator's broker roller could not
+// recover (recovery was deleting the whole Kafka and re-running;
+// PLAN §10). The safe paths are a clean demo cluster, or a removal
+// whose controller voter leaves the quorum before the pool goes.
 const foreignPoolRemedy = " — this pool is not this example's to delete: a controller-role pool hard-deleted beside its living Kafka has left this demo's KRaft quorum without majority (the voter set kept the departed voter; recovery was deleting the whole Kafka and re-running — Strimzi documents node-pool scale-down for broker-only nodes, PLAN §10); re-run this example on a clean cluster (kind-ocp delete removes the whole demo), or have whoever manages the pool remove it with its controller's voter retired from the quorum first"

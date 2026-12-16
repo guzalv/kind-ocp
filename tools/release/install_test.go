@@ -461,8 +461,7 @@ func readmeShBlocks(t *testing.T) []string {
 
 // TestReadmeCIInstallExampleFailsClosed runs the README's pinned CI
 // install example against a fixture that refuses the script fetch —
-// the failure the round observed live: the script URL 404s until the
-// branch serving it lands on main. The example must fail closed both
+// the script URL 404s until the branch serving it lands on main. The example must fail closed both
 // as a standalone script and composed into a CI step with commands
 // after it. A POSIX pipeline reports only the last process's status,
 // so piping the fetch can exit 0 with nothing installed, and a CI job

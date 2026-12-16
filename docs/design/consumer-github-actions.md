@@ -1,6 +1,7 @@
 # 8. Consumer GitHub Actions — design record (§8)
 
-Condensed from the PLAN.md §8 design record (2026-12-15); § numbering preserved for cross-references. History: docs/agent-worklog/consumer-github-actions.md.
+History: docs/agent-worklog/consumer-github-actions.md. §8
+numbering kept for cross-references.
 
 ## Design
 
@@ -9,18 +10,17 @@ runners, plus the shared library, the remote self-test, and the
 local gate:
 
 - `.github/actions/create/action.yml` — validate the inputs →
-  resolve the scope → set up Go → `go install` the pinned release →
-  `kind-ocp create` → emit the clusters output →
+  resolve the scope → set up Go → `go install` the pinned release
+  → `kind-ocp create` → emit the clusters output →
   `kind-ocp verify`.
 - `.github/actions/delete/action.yml` — self-sufficient (its own
   setup and install steps), idempotent `kind-ocp delete --config
   '' --prefix <p> --state-root <r>`. The `prefix` input is
   required: delete never derives a scope, so it cleans exactly the
   scope create published.
-- `.github/actions/lib.sh` — the shared helpers (the log
-  neutralizer, the two tool wrappers, the two input validators)
-  that every run step sources through its `ACTION_LIB` env
-  mapping.
+- `.github/actions/lib.sh` — the shared helpers (log neutralizer,
+  two tool wrappers, two input validators) that every run step
+  sources through its `ACTION_LIB` env mapping.
 - `.github/workflows/action-self-test.yaml` — the Linux-runner
   proof: it consumes the pair end to end on ubuntu-latest (create
   count 2 full profile, assert the output contract, delete under
@@ -32,12 +32,12 @@ local gate:
   own `run:` scripts with test values supplied explicitly; it
   never resolves a `${{ }}` expression (not a runner emulator).
   It asserts every run step's exact wiring (id, shell, the whole
-  env mapping) before anything runs, refuses steps carrying
-  `if:`, `continue-on-error:`, or `working-directory:`, resolves
-  every remote `uses:` pin against api.github.com (one SHA per
-  repo across the actions and the self-test), and holds lib.sh to
-  the same no-`${{ }}` invariant under `bash -n`. Its step arrays
-  are the single source of the call sequence, so a declared step
+  env mapping) before anything runs, refuses steps carrying `if:`,
+  `continue-on-error:`, or `working-directory:`, resolves every
+  remote `uses:` pin against api.github.com (one SHA per repo
+  across the actions and the self-test), and holds lib.sh to the
+  same no-`${{ }}` invariant under `bash -n`. Its step arrays are
+  the single source of the call sequence, so a declared step
   cannot silently never run. Scenarios: `yaml`, `smoke`, `e2e`,
   `failure`, `spaced`. Not used by CI.
 
@@ -47,20 +47,17 @@ local gate:
   mappings publish them as `INPUT_<NAME>`, and
   `INPUT_STATE-ROOT` would be unreferenceable in bash.
 - No `${{ }}` inside any `run:` script. Composite run steps get no
-  automatic INPUT_* variables, so every input and every
-  step-resolved value crosses through a step `env:` mapping.
-  Input bytes are environment values, never script language, and
-  the scripts quote every expansion. `ACTION_LIB` follows the same
-  rule.
-- The default prefix is `ko-<run id>-<16 hex>` and it is RESERVED,
-  not just drawn: one `mktemp -d` call in a job-local reservation
-  root both draws the name and reserves it atomically. The eight
-  template characters are hex-encoded to keep the published shape
-  fixed-width and injective. Two default creates in one job must
-  never share a scope — a shared prefix would let one delete
-  target both sets. A failed mktemp fails with a fixed message and
-  publishes nothing. An explicit prefix is preserved verbatim and
-  is not reserved; the caller manages that scope.
+  automatic INPUT_* variables, so every input and step-resolved
+  value crosses through a step `env:` mapping. Input bytes are
+  environment values, never script language, and the scripts quote
+  every expansion. `ACTION_LIB` follows the same rule.
+- The default prefix `ko-<run id>-<16 hex>` is RESERVED, not just
+  drawn: one `mktemp -d` call in a job-local reservation root
+  draws and reserves the name atomically. Two default creates in
+  one job must never share a scope — a shared prefix would let one
+  delete target both sets. A failed mktemp fails with a fixed
+  message and publishes nothing. An explicit prefix is preserved
+  verbatim and not reserved; the caller manages that scope.
 - The prefix is validated with shell globs mirroring
   `config.ValidatePrefix`, never a line-oriented regex: a value
   containing a newline could pass one clean line and inject
@@ -71,31 +68,29 @@ local gate:
   half-created prefix even when create dies during setup. Outputs
   are single-line `key=value` directives: a CR/LF `state_root` is
   refused, and the `clusters` JSON is asserted single-line before
-  it is written. The state-root default is
-  `<RUNNER_TEMP>/kind-ocp`: runner-private and wiped between jobs.
+  it is written. The state-root default `<RUNNER_TEMP>/kind-ocp`
+  is runner-private and wiped between jobs.
 - Each action validates its inputs once, in its first run step,
   before any tool or third-party action runs. The config path and
   the delete-side prefix and state root are refused unless
   single-line. `go_version` and `kind_ocp_version` are refused
-  unless they are one token of `[A-Za-z0-9._~^+<>/=-]`: setup-go
-  logs the version spec verbatim in its own step and go renders
-  the module@version operand unquoted — output the action cannot
-  sanitize, so the charset that cannot form a workflow-command
-  introducer is the defense. Refusals use fixed messages and never
-  echo the value.
+  unless one token of `[A-Za-z0-9._~^+<>/=-]`: setup-go logs the
+  version spec verbatim and go renders the module@version operand
+  unquoted — output the action cannot sanitize, so the charset
+  that cannot form a workflow-command introducer is the defense.
+  Refusals use fixed messages and never echo the value.
 - Every tool byte bound for the runner log passes lib.sh's
-  `ko_neutralize_log`. The runner parses workflow commands in two
-  formats (actions/runner v2.338.2): `::name::` at the start of a
-  trimmed line, and `##[name]` anywhere on a line. Neither
+  `ko_neutralize_log`. The runner parses workflow commands
+  (actions/runner v2.338.2) as `::name::` at the start of a
+  trimmed line and `##[name]` anywhere on a line, and neither
   comparison is byte-wise (.NET TrimStart strips the full Unicode
   whitespace set; the culture-sensitive searches skip ignorable
-  characters such as the soft hyphen). The defenses are therefore
-  classification-independent: every `#` becomes `\#`, and every
-  CR/LF-delimited line is prefixed `kind-ocp| `. This also covers
-  config-file CONTENT that kind-ocp's parse errors can embed.
-  Tool exit statuses are preserved through the wrappers:
-  `ko_run_tool` returns `PIPESTATUS[0]`; `ko_capture_tool` keeps
-  stdout raw and replays stderr sanitized.
+  characters). The defenses are classification-independent: every
+  `#` becomes `\#`, and every CR/LF-delimited line is prefixed
+  `kind-ocp| ` — covering config-file CONTENT that kind-ocp's
+  parse errors can embed. Tool exit statuses are preserved through
+  the wrappers: `ko_run_tool` returns `PIPESTATUS[0]`;
+  `ko_capture_tool` keeps stdout raw and replays stderr sanitized.
 - The install steps pin `GOBIN` to
   `<RUNNER_TEMP>/kind-ocp-bin` and publish that directory through
   GITHUB_PATH: an ambient GOBIN must not decide where the binary
@@ -110,13 +105,12 @@ local gate:
 - Ambient `KIND_OCP_*` is unset in every script that invokes
   kind-ocp: the action's contract is its inputs, not the runner's
   environment. `--config ''` is passed whenever no config input is
-  given. `prefix` and `state_root` are always explicit flags;
+  given; `prefix` and `state_root` are always explicit flags;
   `count` and `profile` are added only when non-empty, so the
   config file or built-in defaults govern them.
-- No buildx setup step. GitHub-hosted ubuntu runners ship the
+- No buildx setup step: GitHub-hosted ubuntu runners ship the
   buildx CLI plugin, and plain `docker build` uses the default
-  builder — the same environment this repo's own CI builds the
-  webhook image in.
+  builder.
 - Third-party actions are SHA-pinned with version comments
   (setup-go v7.1.0 in both actions, checkout v7.0.1 in the
   self-test — ci.yaml's commits). The gate resolves every pin
@@ -130,8 +124,8 @@ local gate:
   delete. Failure mode: a release's own embedded image pins can be
   garbage-collected upstream, and every fresh create through the
   actions then fails at the layer that pins them. The action pair
-  itself is healthy in that failure; the remedy is a new
-  kind-ocp release plus a default bump, never an action change.
+  itself is healthy in that failure; the remedy is a new kind-ocp
+  release plus a default bump, never an action change.
 
 ## Constraints
 
@@ -139,20 +133,18 @@ local gate:
   that develop this repo. A file staged outside `.github/` for
   those sessions must be location-independent by construction —
   nothing in it names its own location — so the authorized move is
-  a pure `git mv` with no content edit. Both actions and the
-  self-test were moved under this rule; their `uses:` paths are
-  the final operative ones.
+  a pure `git mv` with no content edit.
 
 ## Procedures
 
 - Bumping the pair: edit both `action.yml` files (defaults
   aligned), run `tools/local-gate.sh all`, then dispatch the
-  self-test remotely and require green — local gating cannot
-  prove Linux-runner behavior. Details in docs/maintenance.md
+  self-test remotely and require green — local gating cannot prove
+  Linux-runner behavior. Details in docs/maintenance.md
   ("consumer actions").
 
 ## Open items
 
-- The v0.4.2 default's machine-config pin died upstream
-  (2026-12-15). The fix — a new kind-ocp release plus a default
-  bump — has not been cut; an owner decision. See the worklog.
+- The v0.4.2 default's machine-config pin died upstream. The fix
+  — a new kind-ocp release plus a default bump — has not been cut;
+  an owner decision. See the worklog.

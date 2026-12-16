@@ -3,11 +3,10 @@
 // verified against the CA the chart's install hook wrote into the
 // central-tls secret, and basic-authenticated JSON requests over it.
 // The stackrox example and the consumer proof share this one
-// credential-bearing implementation; everything either of them asks
-// Central stays with its consumer. The example loads its kubeconfig
-// the way an outside consumer does, the proof through kind-ocp's own
-// loader — both hand the loaded pieces in, so the loading policy
-// stays with the caller.
+// credential-bearing implementation; what either asks Central stays
+// with its consumer. Both load their kubeconfig their own way and
+// hand the loaded pieces in, so the loading policy stays with the
+// caller.
 package centralapi
 
 import (
@@ -289,9 +288,9 @@ func (a *API) Ping(ctx context.Context) error {
 // maxResponseBytes caps one answer's read. Central's compliance
 // profile list measures ~1.5 MiB in practice, so the cap bounds it
 // with room to grow, and a body still past it fails loudly in Do
-// instead of parsing as truncated JSON — the old 1 MiB cap cut the
-// list mid-object and json.Unmarshal reported only "unexpected end of
-// JSON input", which read as Central never answering.
+// instead of parsing as truncated JSON — a cut body reports only
+// "unexpected end of JSON input", which reads as Central never
+// answering.
 const maxResponseBytes = 16 << 20
 
 // Do performs one authenticated JSON request. body may be nil. A

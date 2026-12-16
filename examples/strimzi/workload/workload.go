@@ -23,14 +23,14 @@
 // The Kafka CRs deploy no entity operator: the example shapes no
 // KafkaUser or KafkaTopic the operators would own, and one more pod
 // stays off the kind-scale budget. The pinned CSV pins
-// STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a literal digest today, but
-// that env is not a contract this example controls — a future bundle
-// could drop it, and the topic operator would then run Strimzi's
-// floating quay.io/strimzi/operator:latest fallback — so the
-// adoption gate refuses a retained entity-operator stanza (the
-// rendering tests pin that no render carries one), and a future
-// enabling must first re-verify that env's literal digest pin in the
-// CSV (§10). Every workload runs
+// STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a literal digest, but that
+// env is not a contract this example controls — a future bundle
+// could drop it and the topic operator would run Strimzi's floating
+// quay.io/strimzi/operator:latest fallback — so the adoption gate
+// refuses a retained entity-operator stanza (the rendering tests pin
+// that no render carries one), and a future enabling must first
+// re-verify the env's digest pin in the CSV (§10). Every workload
+// runs
 // kind-scale: single-broker KRaft clusters (KafkaNodePool, combined
 // controller and broker role, ephemeral storage, shrunken requests
 // and JVM heaps) and single-replica MirrorMaker 2 with
@@ -40,20 +40,19 @@
 // a server-side apply owns exactly the fields its render carries, so
 // a live Kafka, MirrorMaker 2, or node pool carrying an image
 // override, an operand stanza, or a pod template this run does not
-// render — fields another manager owns — would keep them through the
-// apply, and every wait would report Ready beside an image or pod the
-// committed catalog never vouched for; the operator reconciles every
-// node pool carrying the Kafka's cluster label into the Kafka, so a
-// foreign pool with the label is refused the same way, whether or not
-// the Kafka CR exists yet. Every refusal offers the two safe remedies
-// — whoever manages the stanza removes it in place, or the demo
-// starts from a clean cluster — and never a bare object deletion:
-// this example's pools run KRaft's combined controller and broker
-// roles, and hard-deleting a controller-role pool beside its living
-// Kafka has left the demo's quorum without majority (§10). The node
-// pool's benign foreign fields (an independently managed resource
-// limit) are preserved — the pool's refused set is its pod template
-// alone.
+// render would keep them through the apply, and every wait would
+// report Ready beside an image or pod the committed catalog never
+// vouched for; the operator reconciles every node pool carrying the
+// Kafka's cluster label into the Kafka, so a foreign pool with the
+// label is refused the same way, whether or not the Kafka CR exists
+// yet. Every refusal offers the two safe remedies — whoever manages
+// the stanza removes it in place, or the demo starts from a clean
+// cluster — and never a bare object deletion: this example's pools
+// run KRaft's combined controller and broker roles, and hard-deleting
+// a controller-role pool beside its living Kafka has left the demo's
+// quorum without majority (§10). The pool's benign foreign fields (an
+// independently managed resource limit) are preserved — the refused
+// set is the pod template alone.
 //
 // Re-running converges: the applies are server-side applies of the
 // same content under the same field manager, and the bounded Ready

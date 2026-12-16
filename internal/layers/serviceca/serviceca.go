@@ -47,20 +47,20 @@
 // manifests stay unapplied (they serve the real cluster-monitoring
 // stack's label-based selection, which this substrate does not run).
 //
-// The layer's settings carry a digest-only images map — the escape
-// hatch for consumers with restricted networks or their own
-// registries: `images.operator` overrides the operator image
-// everywhere it runs — the operator Deployment the asset applies and
-// its operand (the same image's `controller` subcommand, reached
-// through the CONTROLLER_IMAGE env), the synthetic ClusterVersion
-// status's desired image and versionHash, and the preconditions the
-// operator blocks on. Every value must be an exact digest reference,
-// the same rule the render enforces on its own pins: deliberate
-// policy (PLAN §3.2) — a drifted tag fails silently while a dead
-// digest fails loudly. The override is the consumer's trust decision:
-// nothing scans an overridden executable. Absent/empty settings keep
-// the compiled pin; Verify asserts the effective image, so create and
-// verify must run with the same configuration.
+// The settings carry a digest-only images map for consumers with
+// restricted networks or their own registries: `images.operator`
+// overrides the operator image everywhere it runs — the operator
+// Deployment the asset applies and its operand (the same image's
+// `controller` subcommand, reached through the CONTROLLER_IMAGE env),
+// the synthetic ClusterVersion status's desired image and versionHash,
+// and the preconditions the operator blocks on. Every value must be
+// an exact digest reference, the same rule the render enforces on its
+// own pins — deliberate policy (PLAN §3.2): a drifted tag fails
+// silently while a dead digest fails loudly. The override is the
+// consumer's trust decision: nothing scans an overridden executable.
+// Absent/empty settings keep the compiled pin; Verify asserts the
+// effective image, so create and verify must run with the same
+// configuration.
 package serviceca
 
 import (

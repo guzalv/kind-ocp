@@ -6,10 +6,9 @@
 // status.featureGates list is all-or-nothing — the last writer takes
 // the whole list — so every layer pinned to the same release must
 // write the identical entry or whichever applies last crashes the
-// other's operator on its next gate query (observed live before the
-// entry became shared: the service-ca operator exit 1, "graceful
-// termination failed, controllers terminated prematurely", after the
-// machine-config layer's 14-gate entry replaced its 3-gate entry).
+// other's operator on its next gate query (observed live: the
+// service-ca operator exit 1 after the machine-config layer's 14-gate
+// entry replaced its 3-gate one).
 // One builder, one version constant, one gate table: the layers apply
 // the entry under their own field managers and cannot drift apart.
 //
