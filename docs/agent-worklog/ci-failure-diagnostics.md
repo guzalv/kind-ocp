@@ -446,3 +446,66 @@ placement stays pending exactly as before.
   naming the test) plus the split-job durations — recorded here by
   the orchestrator or a follow-up round, per design §18's placement
   section.
+
+## 2026-12-16 — fifth review pass: the reason leads inside the entry (run_00mxpabc6k, branch cidiag-round)
+
+**Status:** Review returned changes_requested on 934ef5b with one P1
+(the per-entry cut could erase the only image-pull reason when the
+image reference is long); this entry lands it. The `.github`
+placement stays pending exactly as before.
+
+### What
+- `test/integration/failure_diagnostics_test.go`: a waiting entry
+  now renders the reason before the variable-length image and
+  message (`container app waiting ImagePullBackOff image …: …`). The
+  review's probe: a valid-length 287-byte digest reference put the
+  entry's only waiting reason past the 300-byte entry cut — the
+  rendered line named a clipped digest and no reason at all. Labels,
+  bounds, and the truncation marker are unchanged; the same-pod
+  regression's pinned substring and the answering-API regression's
+  two pinned lines move to the new order. New subtest in
+  TestSummarizePodsCannotHidePullFailures ("a pull failure's reason
+  survives a long image reference") pins the probe: the reason,
+  recognizable image text, the cut marker, and the line bound.
+- design §18: the capture section records the entry-internal
+  reason-first order, and the bounds paragraph now names the 300-byte
+  cap as covering whole waiting entries (not only event messages).
+
+### Verification (Dockerless; the parallel recipe round holds the daemon)
+- The new subtest was run red first against the unfixed renderer and
+  reproduced the review's probe verbatim: the only rendered line
+  began `stackrox/admission container app image registry.example.test/stackrox/abcd…`
+  and continued into a clipped digest with no waiting reason anywhere
+  in it. Green after the reorder, with the reason leading and the
+  image's registry prefix recognizable under the marker. All other
+  tagged
+  diagnostics regressions green uncached
+  (TestSummarizePodsNamesPullProblems, the three prior
+  TestSummarizePodsCannotHidePullFailures subtests,
+  TestSummarizeEventsBoundsAndTruncates, TestTruncateCutsAndMarks,
+  TestFailureDiagnosticsBoundsAndOrder — the answering-API case pins
+  both waiting pods in the new order with zero degradation lines).
+- `make test` 45 packages ok / 0 FAIL; `make lint` 0 issues; `go
+  vet` clean tagged and untagged; `gofmt` clean; `actionlint` clean
+  on the untouched staged workflow.
+- Contract: TestCIContractHolds green uncached against the real
+  staged workflow and real Makefile (10m<15, 60m<65, 150m<155); all
+  33 mutation cases green. Neither the Makefile nor the staged
+  workflow changed this pass.
+- `.github` carries no working-tree change (git status names only
+  the test file and the two docs).
+
+### Deferred (review P2, non-blocking, unchanged)
+- The capture's 2-minute budget is shared across the run's clusters:
+  a stalled first cluster's API consumes it and later clusters'
+  queries degrade at the deadline. Recorded in design §18's bounds
+  paragraph. Hardening later means a per-cluster budget split plus a
+  stalled-first/answering-second regression under the same total
+  bound (the review's suggested shape).
+
+### Hosted evidence (unchanged slot)
+- Still pending the placement: the two hosted probes (a normal test
+  failure's captured diagnostics; a hung test's Go-timeout panic
+  naming the test) plus the split-job durations — recorded here by
+  the orchestrator or a follow-up round, per design §18's placement
+  section.

@@ -84,8 +84,11 @@ them will fill the pod cap before the pending pod that can — and a
 pod waiting on an image pull renders ahead of every other pod line,
 before the cap is applied, with the pull wait leading its own pod's
 line as well (a line is bounded as a whole, and ordinary waits
-joined ahead of it could push it past the cut), so benign volume
-cannot hide the one pull status that explains the failure.
+joined ahead of it could push it past the cut), and with the reason
+leading the image and message inside the entry (the entry has its
+own cut, and a long image reference could bury the reason past it),
+so benign volume cannot hide the one pull status that explains the
+failure.
 
 Mechanism: the client helpers (`testClientAt`,
 `defaultProfileClient`) return a `diagnosticsClient` — a
@@ -101,8 +104,9 @@ API can consume it and leave later clusters' API queries degrading
 at the deadline (a recorded limitation, review P2 deferred: the
 capture is best-effort evidence, and a later cluster may show only
 its record line and the degradations); events and pod lines are
-capped at 30 each, messages at 300 bytes, and a whole rendered pod
-line at 1000 bytes; every capture error degrades to a log line.
+capped at 30 each, event messages and whole waiting entries at 300
+bytes, and a whole rendered pod line at 1000 bytes; every capture
+error degrades to a log line.
 Nothing prints kubeconfig contents — the state root holds
 cluster-admin credentials. The section is best-effort evidence; the
 delete is the guarantee.

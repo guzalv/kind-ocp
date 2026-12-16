@@ -308,9 +308,11 @@ var pullWaitReasons = map[string]bool{
 // render FIRST, ahead of every other pod line and before the cap is
 // applied, and the pull wait leads within its own pod's line too: the
 // line is bounded as a whole, so ordinary waits joined ahead of it
-// could push it past the cut. Benign volume cannot hide the pull
-// status at either level. The overflow line counts the pods actually
-// held back, not the skipped ones.
+// could push it past the cut. Within an entry the reason leads the
+// image and message: the entry has its own cut, and a long image
+// reference could bury the reason past it. Benign volume cannot hide
+// the pull status at any level. The overflow line counts the pods
+// actually held back, not the skipped ones.
 func summarizePods(pods []corev1.Pod) []string {
 	var pullFailures, rest []string
 	for _, pod := range pods {
@@ -329,8 +331,11 @@ func summarizePods(pods []corev1.Pod) []string {
 				if st.State.Waiting == nil || st.State.Waiting.Reason == "" {
 					continue
 				}
-				entry := truncate(fmt.Sprintf("%s %s image %s waiting %s: %s",
-					group.label, st.Name, st.Image, st.State.Waiting.Reason, st.State.Waiting.Message), diagnosticsMaxText)
+				// The reason leads: the entry's own cut must
+				// not fall inside a long image reference and
+				// erase the one word that names the failure.
+				entry := truncate(fmt.Sprintf("%s %s waiting %s image %s: %s",
+					group.label, st.Name, st.State.Waiting.Reason, st.Image, st.State.Waiting.Message), diagnosticsMaxText)
 				if pullWaitReasons[st.State.Waiting.Reason] {
 					pullWaits = append(pullWaits, entry)
 				} else {
@@ -500,7 +505,10 @@ func TestSummarizePodsNamesPullProblems(t *testing.T) {
 // wherever it sits in the list. The review's second probe found the
 // same flaw one level down: within one pod, ordinary waits joined
 // ahead of the pull entry could push it past the line bound — the
-// pull wait leads its own pod's line too.
+// pull wait leads its own pod's line too. The review's third probe
+// found it inside the entry itself: a long image reference pushed the
+// waiting reason past the entry's own 300-byte cut — the reason now
+// leads the image and message inside the entry.
 func TestSummarizePodsCannotHidePullFailures(t *testing.T) {
 	pullFail := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "openshift-compliance", Name: "puller"},
@@ -592,7 +600,7 @@ func TestSummarizePodsCannotHidePullFailures(t *testing.T) {
 			t.Fatalf("summarizePods = %d lines (%v), want exactly the one pod's line", len(lines), lines)
 		}
 		line := lines[0]
-		pullAt := strings.Index(line, "example.test/app:v1 waiting ImagePullBackOff")
+		pullAt := strings.Index(line, "waiting ImagePullBackOff image example.test/app:v1")
 		if pullAt < 0 {
 			t.Fatalf("the line omits the pull failure's image and reason: %q", line)
 		}
@@ -601,6 +609,47 @@ func TestSummarizePodsCannotHidePullFailures(t *testing.T) {
 		}
 		if !strings.HasSuffix(line, "…") {
 			t.Errorf("the bound was never exercised — the probe needs entries past the cut: %q", line)
+		}
+		if len(line) > diagnosticsMaxPodLine+len("…") {
+			t.Errorf("the line is %d bytes, over the %d-byte bound plus the cut marker", len(line), diagnosticsMaxPodLine)
+		}
+	})
+
+	t.Run("a pull failure's reason survives a long image reference", func(t *testing.T) {
+		// The review's probe: a valid-length 287-byte digest
+		// reference put the entry's only waiting reason past the
+		// 300-byte entry cut — the rendered line named a clipped
+		// digest and no reason at all, erasing the one word that
+		// explained the failure.
+		longImage := "registry.example.test/stackrox/" +
+			strings.Repeat("abcd", 46) + "@sha256:" + strings.Repeat("f", 64)
+		pod := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "stackrox", Name: "admission"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  "app",
+					Image: longImage,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "ImagePullBackOff",
+						Message: "Back-off pulling image " + longImage,
+					}},
+				}},
+			},
+		}
+		lines := summarizePods([]corev1.Pod{pod})
+		if len(lines) != 1 {
+			t.Fatalf("summarizePods = %d lines (%v), want exactly the one pod's line", len(lines), lines)
+		}
+		line := lines[0]
+		if !strings.Contains(line, "waiting ImagePullBackOff") {
+			t.Errorf("the line omits the waiting reason — the one signal that names the failure: %q", line)
+		}
+		if !strings.Contains(line, "registry.example.test/stackrox/") {
+			t.Errorf("the line omits recognizable image text: %q", line)
+		}
+		if !strings.HasSuffix(line, "…") {
+			t.Errorf("the entry bound was never exercised — the probe needs the entry past its cut: %q", line)
 		}
 		if len(line) > diagnosticsMaxPodLine+len("…") {
 			t.Errorf("the line is %d bytes, over the %d-byte bound plus the cut marker", len(line), diagnosticsMaxPodLine)
@@ -1057,8 +1106,8 @@ esac`, diagPrefix))
 		for _, want := range []string{
 			"cluster " + diagPrefix + "-1: state=present managed=true record-status=pending",
 			"event: ns-a/ev-1 FailedScheduling: 0/1 nodes are available: 1 Insufficient memory. (x3)",
-			"pod: openshift-compliance/scanner container scanner image quay.io/probe/scanner@sha256:ffff waiting ImagePullBackOff",
-			"pod: stackrox/admission init container create-certs image quay.io/probe/collector@sha256:eeee waiting ErrImagePull",
+			"pod: openshift-compliance/scanner container scanner waiting ImagePullBackOff image quay.io/probe/scanner@sha256:ffff",
+			"pod: stackrox/admission init container create-certs waiting ErrImagePull image quay.io/probe/collector@sha256:eeee",
 			"host disk",
 			"=== end failure diagnostics ===",
 		} {
