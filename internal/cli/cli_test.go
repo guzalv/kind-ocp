@@ -3,8 +3,17 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,11 +33,13 @@ import (
 // cliFakeProvisioner is the in-memory provisioner behind CLI tests; with
 // api set, the full create path runs without Docker.
 type cliFakeProvisioner struct {
-	clusters  map[string]bool
-	createErr string // non-empty: every Create fails with this message
-	api       *fakeAPIServer
-	lists     int // List calls, to pin what a command run touched
-	exports   int // ExportKubeconfig calls
+	clusters      map[string]bool
+	createErr     string // non-empty: every Create fails with this message
+	api           *fakeAPIServer
+	lists         int // List calls, to pin what a command run touched
+	exports       int // ExportKubeconfig calls
+	containerIDs  map[string]string
+	containerHits int
 }
 
 func (f *cliFakeProvisioner) Create(_ context.Context, opts provider.CreateOptions) (bool, error) {
@@ -39,6 +50,10 @@ func (f *cliFakeProvisioner) Create(_ context.Context, opts provider.CreateOptio
 		return false, nil
 	}
 	f.clusters[opts.Name] = true
+	if f.containerIDs == nil {
+		f.containerIDs = map[string]string{}
+	}
+	f.containerIDs[opts.Name] = "container-" + opts.Name
 	if f.api != nil {
 		if err := os.MkdirAll(filepath.Dir(opts.KubeconfigPath), 0o700); err != nil {
 			return false, err
@@ -50,7 +65,21 @@ func (f *cliFakeProvisioner) Create(_ context.Context, opts provider.CreateOptio
 	return true, nil
 }
 
-func (f *cliFakeProvisioner) Delete(_ context.Context, name string, _ string) error {
+func (f *cliFakeProvisioner) ControlPlaneContainerID(_ context.Context, cluster string) (string, error) {
+	f.containerHits++
+	id, ok := f.containerIDs[cluster]
+	if !ok {
+		return "", fmt.Errorf("no control-plane container found for cluster %q", cluster)
+	}
+	return id, nil
+}
+
+func (f *cliFakeProvisioner) Delete(_ context.Context, name string, _ string, expectedContainerID string) error {
+	// The provider's verified removal contract: a non-empty expected
+	// container must be what the daemon reports for the cluster.
+	if expectedContainerID != "" && f.containerIDs[name] != expectedContainerID {
+		return fmt.Errorf("the control-plane container of %s is not the verified one: %w", name, provider.ErrTargetReplaced)
+	}
 	delete(f.clusters, name)
 	return nil
 }
@@ -64,9 +93,18 @@ func (f *cliFakeProvisioner) List(_ context.Context) ([]string, error) {
 	return out, nil
 }
 
-func (f *cliFakeProvisioner) ExportKubeconfig(_ context.Context, _ string, _ string) error {
+func (f *cliFakeProvisioner) ExportKubeconfig(_ context.Context, name string, path string) error {
 	f.exports++
-	return nil
+	if !f.clusters[name] {
+		return errors.New("cluster does not exist")
+	}
+	if f.api == nil {
+		return errors.New("no fake API server to export a kubeconfig from")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(f.api.kubeconfig()), 0o600)
 }
 
 func (f *cliFakeProvisioner) LoadImage(_ context.Context, _ string, _ string) error {
@@ -78,9 +116,15 @@ type errString string
 func (e errString) Error() string { return string(e) }
 
 // fakeAPIServer serves the two endpoints the create path needs (node
-// readiness and cluster identity) over plain HTTP.
+// readiness and cluster identity) over TLS, and hands out the kubeconfig
+// shape kind's export writes — an https server, the embedded CA, and
+// the embedded client pair — so the delete proof's restricted reader
+// accepts its export the way it accepts a real kind cluster's.
 type fakeAPIServer struct {
-	server *httptest.Server
+	server  *httptest.Server
+	caPEM   []byte
+	certPEM []byte
+	keyPEM  []byte
 }
 
 func newFakeAPIServer(t *testing.T, nodesReady bool) *fakeAPIServer {
@@ -90,7 +134,7 @@ func newFakeAPIServer(t *testing.T, nodesReady bool) *fakeAPIServer {
 		nodeStatus = "True"
 	}
 	api := &fakeAPIServer{}
-	api.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/nodes":
@@ -103,16 +147,34 @@ func newFakeAPIServer(t *testing.T, nodesReady bool) *fakeAPIServer {
 		}
 	}))
 	t.Cleanup(api.server.Close)
+	api.caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.server.Certificate().Raw})
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "kind-ocp-cli-test"}}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	api.keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	return api
 }
 
 func (a *fakeAPIServer) kubeconfig() string {
+	b64 := func(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 	return fmt.Sprintf(`apiVersion: v1
 kind: Config
 clusters:
 - name: cli-test
   cluster:
     server: %s
+    certificate-authority-data: %s
 contexts:
 - name: cli-test
   context:
@@ -121,8 +183,10 @@ contexts:
 current-context: cli-test
 users:
 - name: cli-test
-  user: {}
-`, a.server.URL)
+  user:
+    client-certificate-data: %s
+    client-key-data: %s
+`, a.server.URL, b64(a.caPEM), b64(a.certPEM), b64(a.keyPEM))
 }
 
 // fakeClientBuilder builds clients on the in-memory provisioner, for
@@ -295,6 +359,43 @@ profiles:
 	}
 	if _, _, err := runCommand(t, prov, "delete", "--config", cfgFile); err != nil {
 		t.Fatalf("delete with the typo'd config failed: %v", err)
+	}
+}
+
+// A malformed cached kubeconfig must not block the delete: kind is
+// handed a scratch kubeconfig path and never touches the package-owned
+// cache, so its content cannot gate the run — the delete completes,
+// the cluster goes, and the whole state tree is removed with it.
+func TestDeleteOverAMalformedCacheCompletes(t *testing.T) {
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	prov := &cliFakeProvisioner{clusters: map[string]bool{}, api: newFakeAPIServer(t, true)}
+	if _, _, err := runCommand(t, prov, "create", "--prefix", "t", "--count", "1",
+		"--profile", "minimal", "--state-root", stateRoot); err != nil {
+		t.Fatalf("clean create failed: %v", err)
+	}
+	cache := filepath.Join(stateRoot, "t", "clusters", "t-1", "kubeconfig")
+	if err := os.WriteFile(cache, []byte("not: [a kubeconfig"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, errOut, err := runCommand(t, prov, "delete", "--prefix", "t", "--state-root", stateRoot)
+	if err != nil {
+		t.Fatalf("delete over a malformed cached kubeconfig failed: %v (%s)", err, errOut)
+	}
+	if !strings.Contains(out, "deleted t-1") {
+		t.Errorf("stdout = %q, want the cluster reported deleted", out)
+	}
+	if !strings.Contains(out, "state cleared") {
+		t.Errorf("stdout = %q, want the state-cleared line", out)
+	}
+	if strings.Contains(errOut, "--recover") {
+		t.Errorf("stderr = %q, want no --recover hint on a successful run", errOut)
+	}
+	if prov.clusters["t-1"] {
+		t.Error("the cluster must be deleted")
+	}
+	if _, serr := os.Stat(filepath.Join(stateRoot, "t")); !os.IsNotExist(serr) {
+		t.Error("the state tree must be removed")
 	}
 }
 

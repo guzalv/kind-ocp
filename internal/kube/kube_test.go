@@ -2,11 +2,16 @@ package kube
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -171,6 +176,294 @@ func TestClusterInstanceID(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		if _, err := ClusterInstanceID(context.Background(), cs); err == nil {
 			t.Error("expected an error when kube-system is missing")
+		}
+	})
+}
+
+// EndpointAnswered is pinned against the real client transport — the
+// exact client-go HTTP stack a kubeconfig produces — because the
+// delete probe reads liveness off its verdict: receipt of response
+// headers is an answer whatever the status or the body carries, and
+// only an endpoint that never returns headers is not.
+func TestEndpointAnsweredPinsTheRealTransport(t *testing.T) {
+	writeKubeconfig := func(server string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "kubeconfig")
+		body := strings.Replace(kubeconfigYAML, "http://kubeconfig.test", server, 1)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("a decoded Status answer is an answer", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","reason":"Forbidden","code":403}`))
+		}))
+		defer srv.Close()
+		answered, err := EndpointAnswered(context.Background(), writeKubeconfig(srv.URL))
+		if err != nil || !answered {
+			t.Fatalf("EndpointAnswered against a 403 endpoint = (%v, %v); a forbidden answer is an answer", answered, err)
+		}
+	})
+
+	t.Run("an answer whose body dies mid-transmission is an answer", func(t *testing.T) {
+		// TLS with a kubeconfig that trusts the server's CA, the shape
+		// a real apiserver endpoint has: the server sends 403 headers,
+		// the start of a Status body, then kills the connection. The
+		// typed client cannot turn that into a read; the probe never
+		// needed to — the headers already arrived.
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status"`))
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler) // slam the connection mid-body
+		}))
+		t.Cleanup(srv.Close)
+		path := filepath.Join(t.TempDir(), "kubeconfig")
+		ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		content := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: k
+  cluster:
+    server: %s
+    certificate-authority-data: %s
+contexts:
+- name: k
+  context:
+    cluster: k
+    user: k
+current-context: k
+users:
+- name: k
+  user: {}
+`, srv.URL, base64.StdEncoding.EncodeToString(ca))
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		answered, err := EndpointAnswered(context.Background(), path)
+		if err != nil || !answered {
+			t.Fatalf("EndpointAnswered against a truncated 403 = (%v, %v); the headers arrived, so it answered", answered, err)
+		}
+	})
+
+	t.Run("a 200 nothing could decode is an answer", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>not a kubernetes response</html>"))
+		}))
+		defer srv.Close()
+		answered, err := EndpointAnswered(context.Background(), writeKubeconfig(srv.URL))
+		if err != nil || !answered {
+			t.Fatalf("EndpointAnswered against a 200-with-garbage endpoint = (%v, %v); any HTTP response proves the endpoint live", answered, err)
+		}
+	})
+
+	t.Run("a redirect is an answer and is not followed", func(t *testing.T) {
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(target.Close)
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(api.Close)
+		answered, err := EndpointAnswered(context.Background(), writeKubeconfig(api.URL))
+		if err != nil || !answered {
+			t.Fatalf("EndpointAnswered against a redirecting endpoint = (%v, %v); the recorded endpoint answered with the 3xx itself", answered, err)
+		}
+		if n := targetHits.Load(); n != 0 {
+			t.Errorf("requests to the redirect target = %d, want 0 (the probe must not follow a redirect)", n)
+		}
+	})
+
+	t.Run("a redirect whose Location cannot be parsed is an answer", func(t *testing.T) {
+		// http.Client parses a redirect's Location before any
+		// CheckRedirect hook runs, and an unparseable Location made it
+		// close the response it held and return an error — a live
+		// endpoint reading dead. The probe uses no Client: nothing ever
+		// looks at the Location, so the 3xx's headers are the answer.
+		var hits atomic.Int32
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Location", "://[unparseable")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(api.Close)
+		answered, err := EndpointAnswered(context.Background(), writeKubeconfig(api.URL))
+		if err != nil || !answered {
+			t.Fatalf("EndpointAnswered against a 307 with an unparseable Location = (%v, %v); the headers arrived, so it answered", answered, err)
+		}
+		if n := hits.Load(); n != 1 {
+			t.Errorf("requests to the endpoint = %d, want exactly one", n)
+		}
+	})
+
+	t.Run("a refused connection is not an answer", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		answered, err := EndpointAnswered(context.Background(), writeKubeconfig("http://"+addr))
+		if err != nil || answered {
+			t.Fatalf("EndpointAnswered against a closed port = (%v, %v); an unreachable endpoint is not an answer", answered, err)
+		}
+	})
+
+	t.Run("a TLS handshake failure is not an answer", func(t *testing.T) {
+		// The endpoint speaks TLS but the kubeconfig does not trust
+		// it: no HTTP response ever exists, so the probe reads dead
+		// even though something listens — the endpoint the record
+		// named is not there.
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+		answered, err := EndpointAnswered(context.Background(), writeKubeconfig(srv.URL))
+		if err != nil || answered {
+			t.Fatalf("EndpointAnswered against an untrusted TLS endpoint = (%v, %v); a handshake that never completes is not an answer", answered, err)
+		}
+	})
+
+	t.Run("a hung endpoint reads dead within the probe's bound", func(t *testing.T) {
+		old := probeTimeout
+		probeTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { probeTimeout = old })
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done() // hold the response; no headers ever
+		}))
+		t.Cleanup(srv.Close)
+		start := time.Now()
+		answered, err := EndpointAnswered(context.Background(), writeKubeconfig(srv.URL))
+		if err != nil || answered {
+			t.Fatalf("EndpointAnswered against a hung endpoint = (%v, %v); silence past the bound reads dead", answered, err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("the probe took %s; it must be bounded by its own timeout, not the TCP stack's", elapsed)
+		}
+	})
+
+	t.Run("a canceled caller is an interruption, not a death", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cancel() // the caller gives up with the probe in flight
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+		answered, err := EndpointAnswered(ctx, writeKubeconfig(srv.URL))
+		if answered || err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("EndpointAnswered with the caller leaving mid-probe = (%v, %v), want (false, context.Canceled)", answered, err)
+		}
+	})
+
+	t.Run("an empty kubeconfig names no endpoint, whatever the ambient environment offers", func(t *testing.T) {
+		// client-go's deferred loader — the shape a general load
+		// uses — falls back to in-cluster configuration when the file
+		// carries nothing (client-go v0.37.4), and that fallback
+		// dials an https URL that the ambient service-account CA must
+		// verify. No self-contained fixture can make it answer: the
+		// token and CA files it reads sit where a test cannot write
+		// them, and a fixture's certificate is signed by none of
+		// them, so a live server behind the ambient variables
+		// discriminates nothing — even in an in-cluster environment
+		// the fallback's handshake reads dead. The invariant is
+		// pinned where it lives instead: probeConfig parses the file
+		// as raw data and refuses an empty one for its own shape —
+		// no config resolution runs that could consult the
+		// environment — and EndpointAnswered turns that refusal into
+		// the dead verdict. The discriminating regression probe for
+		// a reintroduced loader is the credential-helper subtest: the
+		// general loader reads the user entry for a TLS endpoint and
+		// would run the plugin during the request (pre-fix failure
+		// observed).
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+		u, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("KUBERNETES_SERVICE_HOST", u.Hostname())
+		t.Setenv("KUBERNETES_SERVICE_PORT", u.Port())
+		path := filepath.Join(t.TempDir(), "kubeconfig")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probeConfig(path); err == nil || !strings.Contains(err.Error(), "names no current context") {
+			t.Fatalf("probeConfig against an empty kubeconfig = %v; the raw parse must refuse the file's own shape, and the ambient environment must not supply an endpoint", err)
+		}
+		answered, err := EndpointAnswered(context.Background(), path)
+		if err != nil || answered {
+			t.Fatalf("EndpointAnswered against an empty kubeconfig = (%v, %v); the file names no endpoint, and the ambient environment must not supply one", answered, err)
+		}
+	})
+
+	t.Run("a credential helper in the kubeconfig never runs", func(t *testing.T) {
+		// The probe sends no credential at all: receipt of the
+		// response headers is the verdict, so the user entry is never
+		// consulted. A kubeconfig whose user entry names an exec
+		// credential plugin must not run it — the general loader only
+		// reads the auth information for a TLS endpoint (the shape a
+		// real cache always has), and its transport would have
+		// executed the command during the request, before any verdict
+		// and outside the request's deadline.
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "helper-ran")
+		helper := filepath.Join(dir, "credential-helper")
+		script := "#!/bin/sh\nprintf x > " + marker + "\nexit 0\n"
+		if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+		ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		path := filepath.Join(dir, "kubeconfig")
+		content := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: k
+  cluster:
+    server: %s
+    certificate-authority-data: %s
+contexts:
+- name: k
+  context:
+    cluster: k
+    user: k
+current-context: k
+users:
+- name: k
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: %s
+      interactiveMode: Never
+`, srv.URL, base64.StdEncoding.EncodeToString(ca), helper)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		answered, err := EndpointAnswered(context.Background(), path)
+		if err != nil || !answered {
+			t.Fatalf("EndpointAnswered without sending the credential = (%v, %v); the endpoint answered, and no credential was needed", answered, err)
+		}
+		if _, serr := os.Stat(marker); serr == nil {
+			t.Error("the credential helper ran during the probe; the probe must never consult the user entry")
 		}
 	})
 }

@@ -46,14 +46,15 @@ func TestOpenIsLazyAndEnsureCreatesPerms(t *testing.T) {
 func TestRecordRoundtrip(t *testing.T) {
 	store := Open(filepath.Join(t.TempDir(), "state"))
 	rec := Record{
-		Name:          "kind-ocp-1",
-		Context:       "kind-kind-ocp-1",
-		Profile:       "full",
-		Layers:        []string{"olm"},
-		KindNodeImage: "kindest/node:v1.36.4@sha256:abc",
-		Status:        StatusComplete,
-		CreatedAt:     time.Now().UTC().Truncate(time.Second),
-		InstanceID:    "instance-42",
+		Name:                    "kind-ocp-1",
+		Context:                 "kind-kind-ocp-1",
+		Profile:                 "full",
+		Layers:                  []string{"olm"},
+		KindNodeImage:           "kindest/node:v1.36.4@sha256:abc",
+		Status:                  StatusComplete,
+		CreatedAt:               time.Now().UTC().Truncate(time.Second),
+		InstanceID:              "instance-42",
+		ControlPlaneContainerID: "container-42",
 	}
 	if err := store.WriteRecord(rec); err != nil {
 		t.Fatal(err)
@@ -73,7 +74,8 @@ func TestRecordRoundtrip(t *testing.T) {
 	}
 	if got.Name != rec.Name || got.Context != rec.Context || got.Profile != rec.Profile ||
 		len(got.Layers) != 1 || got.Layers[0] != "olm" || got.Status != StatusComplete ||
-		got.CreatedAt != rec.CreatedAt || got.InstanceID != "instance-42" {
+		got.CreatedAt != rec.CreatedAt || got.InstanceID != "instance-42" ||
+		got.ControlPlaneContainerID != "container-42" {
 		t.Errorf("round-trip mismatch: %+v", got)
 	}
 
@@ -786,6 +788,154 @@ func TestCheckKubeconfig(t *testing.T) {
 	})
 }
 
+// KubeconfigNames is the tree-pinned enumeration behind the delete
+// proof's empty-candidates probe: it lists exactly the cluster
+// directories that hold a kubeconfig, sorted — recorded or not, the
+// interrupted first create's leftover included — and refuses a
+// replaced root instead of silently reading whatever now sits at the
+// pinned path.
+func TestRemovalKubeconfigNames(t *testing.T) {
+	t.Run("no state holds no kubeconfigs", func(t *testing.T) {
+		removal, err := Open(filepath.Join(t.TempDir(), "state")).RemovableRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = removal.Close() }()
+		names, err := removal.KubeconfigNames()
+		if err != nil || len(names) != 0 {
+			t.Errorf("KubeconfigNames with no state = (%v, %v), want (empty, nil)", names, err)
+		}
+	})
+
+	t.Run("sorted, caches only", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "state")
+		store := Open(root)
+		// p-1 and p-10 carry a record and a kubeconfig; p-2 carries
+		// only the kubeconfig — the interrupted first create's
+		// leftover (the publish landed, the record write did not) or
+		// the kubeconfig command's export; the probe must see it, or
+		// the cleanup would erase an answering cache nothing names.
+		// p-3 carries only a record: its kubeconfig is absent, so it
+		// is dead by absence and the probe skips it. A plain file
+		// beside the cluster directories is not a cluster either.
+		for _, name := range []string{"p-1", "p-10"} {
+			if err := store.WriteRecord(Record{Name: name}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, clustersDir, name, kubeconfigName), []byte("cfg"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(root, clustersDir, "p-2"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, clustersDir, "p-2", kubeconfigName), []byte("cfg"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteRecord(Record{Name: "p-3"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, clustersDir, "notes"), []byte("not a cluster"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		removal, err := store.RemovableRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = removal.Close() }()
+		names, err := removal.KubeconfigNames()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"p-1", "p-10", "p-2"}; !slices.Equal(names, want) {
+			t.Errorf("KubeconfigNames = %v, want %v", names, want)
+		}
+	})
+
+	t.Run("replaced root is a refusal", func(t *testing.T) {
+		dir := t.TempDir()
+		root := filepath.Join(dir, "state")
+		store := Open(root)
+		if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
+			t.Fatal(err)
+		}
+		removal, err := store.RemovableRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = removal.Close() }()
+		moved := filepath.Join(dir, "moved")
+		if err := os.Rename(removal.Root(), moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := Open(removal.Root()).WriteRecord(Record{Name: "decoy", Status: StatusComplete}); err != nil {
+			t.Fatal(err)
+		}
+		_, err = removal.KubeconfigNames()
+		if err == nil || !strings.Contains(err.Error(), "it was replaced") {
+			t.Fatalf("KubeconfigNames after replacement = %v, want the replacement refusal", err)
+		}
+	})
+
+	t.Run("a damaged record still enumerates while Record refuses it", func(t *testing.T) {
+		// The enumeration never decodes the record: a truncated
+		// record still names a cluster whose kubeconfig the probe
+		// must try — parsing it here would strand a genuinely-gone
+		// tree behind a JSON error. Candidate ownership keeps the
+		// strict read.
+		root := filepath.Join(t.TempDir(), "state")
+		store := Open(root)
+		if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, clustersDir, "p-1", kubeconfigName), []byte("cfg"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		path := store.recordPath("p-1")
+		if err := os.WriteFile(path, []byte(`{"name": "p-1", `), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		removal, err := store.RemovableRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = removal.Close() }()
+
+		names, err := removal.KubeconfigNames()
+		if err != nil || !slices.Equal(names, []string{"p-1"}) {
+			t.Fatalf("KubeconfigNames with a damaged record = (%v, %v), want ([p-1], nil)", names, err)
+		}
+		if _, _, rerr := removal.Record("p-1"); rerr == nil {
+			t.Error("Record over the damaged record succeeded; candidate ownership must keep the strict parse")
+		}
+	})
+
+	t.Run("an unsafe record file is a refusal", func(t *testing.T) {
+		// The enumeration does not decode the record, but the file
+		// must still pass the private-file policy: a shared or
+		// symlinked record under the tree is a tamper signal, and
+		// acting past it could erase records behind a live cluster.
+		root := filepath.Join(t.TempDir(), "state")
+		store := Open(root)
+		if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(store.recordPath("p-1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		removal, err := store.RemovableRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = removal.Close() }()
+
+		_, err = removal.KubeconfigNames()
+		if err == nil || !strings.Contains(err.Error(), "0600") {
+			t.Fatalf("KubeconfigNames with a shared record = %v, want the refusal carrying the 0600 remedy", err)
+		}
+	})
+}
+
 // A symlinked ancestor is only as safe as the entire chain below its
 // target: a safe leaf below a permissive directory must be rejected
 // through a symlink too.
@@ -1172,120 +1322,152 @@ func TestRemoveRefusesWhenResolutionChanges(t *testing.T) {
 	})
 }
 
-// A removal's handoffs are pinned like its cleanup: after the state root
-// moved, a handoff is a refusal before any write.
-func TestRemovalHandoffsRefuseMovedRoot(t *testing.T) {
-	dir := t.TempDir()
-	real := filepath.Join(dir, "real")
-	if err := os.Mkdir(real, 0o700); err != nil {
-		t.Fatal(err)
+// A create-or-verify operation (Tree) keeps reading and writing the tree
+// it verified when the operation started: a state root re-pointed
+// mid-operation never swaps the record under its checks, never carries
+// its approved bytes into another tree's cache, and never redirects its
+// record writes.
+func TestTreeRefusesStateRootMovedMidOperation(t *testing.T) {
+	// setup builds a store behind an alias with one recorded cluster and
+	// a cached kubeconfig, plus a decoy tree the alias can be re-pointed
+	// at mid-operation.
+	setup := func(t *testing.T) (tree *Tree, real, alias, decoyRoot, originalCache string) {
+		t.Helper()
+		dir := t.TempDir()
+		real = filepath.Join(dir, "real")
+		if err := os.Mkdir(real, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		alias = filepath.Join(dir, "alias")
+		if err := os.Symlink(real, alias); err != nil {
+			t.Fatal(err)
+		}
+		store := Open(filepath.Join(alias, "p"))
+		if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete, InstanceID: "uid-x", ControlPlaneContainerID: "container-x"}); err != nil {
+			t.Fatal(err)
+		}
+		cachePath := filepath.Join(real, "p", "clusters", "p-1", "kubeconfig")
+		originalCache = "the original cache"
+		if err := os.WriteFile(cachePath, []byte(originalCache), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tr, err := store.OpenTree()
+		if err != nil {
+			t.Fatalf("OpenTree() = %v, want the pinned tree", err)
+		}
+		decoyRoot = filepath.Join(dir, "decoy", "p")
+		decoy := Open(filepath.Join(dir, "decoy", "p"))
+		if err := decoy.WriteRecord(Record{Name: "p-1", Status: StatusComplete, InstanceID: "uid-decoy", ControlPlaneContainerID: "container-decoy"}); err != nil {
+			t.Fatal(err)
+		}
+		decoyCache := "the decoy cache"
+		if err := os.WriteFile(filepath.Join(decoyRoot, "clusters", "p-1", "kubeconfig"), []byte(decoyCache), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return tr, real, alias, decoyRoot, originalCache
 	}
-	alias := filepath.Join(dir, "alias")
-	if err := os.Symlink(real, alias); err != nil {
-		t.Fatal(err)
-	}
-	store := Open(filepath.Join(alias, "p"))
-	if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
-		t.Fatal(err)
-	}
-	removal, err := store.RemovableRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = removal.Close() }()
-
-	decoyRoot := filepath.Join(dir, "decoy", "p")
-	decoy := Open(filepath.Join(dir, "decoy", "p"))
-	if err := decoy.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(alias); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(dir, "decoy"), alias); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := removal.KubeconfigPath("p-2"); err == nil || !strings.Contains(err.Error(), "will not act on a tree it did not verify") {
-		t.Fatalf("KubeconfigPath after the alias moved = %v, want the root-switch refusal", err)
-	}
-	for _, root := range []string{filepath.Join(real, "p"), decoyRoot} {
-		if _, serr := os.Stat(filepath.Join(root, "clusters", "p-2")); !os.IsNotExist(serr) {
-			t.Errorf("no cluster dir for p-2 may be created behind the refusal (root %s): %v", root, serr)
+	// repoint moves the alias onto the decoy tree, mid-operation.
+	repoint := func(t *testing.T, alias, decoyRoot string) {
+		t.Helper()
+		if err := os.Remove(alias); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Dir(decoyRoot), alias); err != nil {
+			t.Fatal(err)
 		}
 	}
+	// mustHold fails unless path holds want.
+	mustHold := func(t *testing.T, path, want string) {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("reading %s: %v", path, err)
+		}
+		if string(b) != want {
+			t.Errorf("%s = %q, want %q", path, b, want)
+		}
+	}
+
+	t.Run("a re-pointed root refuses the publish and touches neither tree", func(t *testing.T) {
+		tree, real, alias, decoyRoot, original := setup(t)
+		staged := filepath.Join(t.TempDir(), "kubeconfig")
+		if err := os.WriteFile(staged, []byte("the staged export"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repoint(t, alias, decoyRoot)
+
+		if err := tree.PublishKubeconfig("p-1", staged); err == nil || !strings.Contains(err.Error(), "will not act on a tree it did not verify") {
+			t.Fatalf("PublishKubeconfig after the alias moved = %v, want the root-switch refusal", err)
+		}
+		mustHold(t, filepath.Join(real, "p", "clusters", "p-1", "kubeconfig"), original)
+		mustHold(t, filepath.Join(decoyRoot, "clusters", "p-1", "kubeconfig"), "the decoy cache")
+		if _, serr := os.Stat(filepath.Join(decoyRoot, "clusters", "p-1", "kubeconfig.tmp-*")); !os.IsNotExist(serr) {
+			t.Errorf("the refused publish left staging files behind: %v", serr)
+		}
+	})
+
+	t.Run("a re-pointed root refuses the record write", func(t *testing.T) {
+		tree, real, alias, decoyRoot, _ := setup(t)
+		repoint(t, alias, decoyRoot)
+
+		if err := tree.WriteRecord(Record{Name: "p-1", Status: StatusPending}); err == nil || !strings.Contains(err.Error(), "will not act on a tree it did not verify") {
+			t.Fatalf("WriteRecord after the alias moved = %v, want the root-switch refusal", err)
+		}
+		// Neither tree's record changed: the decoy's — the one the
+		// configured root now names — is byte-identical, and so is the
+		// verified tree's.
+		want, err := json.MarshalIndent(Record{Name: "p-1", Status: StatusComplete, InstanceID: "uid-x", ControlPlaneContainerID: "container-x"}, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustHold(t, filepath.Join(real, "p", "clusters", "p-1", "record.json"), string(want))
+		mustHold(t, filepath.Join(decoyRoot, "clusters", "p-1", "record.json"),
+			func() string {
+				b, err := json.MarshalIndent(Record{Name: "p-1", Status: StatusComplete, InstanceID: "uid-decoy", ControlPlaneContainerID: "container-decoy"}, "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}())
+	})
+
+	t.Run("a re-pointed root keeps the record read on the verified tree", func(t *testing.T) {
+		tree, _, alias, decoyRoot, _ := setup(t)
+		repoint(t, alias, decoyRoot)
+
+		rec, found, err := tree.Record("p-1")
+		if err != nil || !found {
+			t.Fatalf("Record after the alias moved = (%v, %v, %v), want the verified tree's record", rec, found, err)
+		}
+		if rec.InstanceID != "uid-x" || rec.ControlPlaneContainerID != "container-x" {
+			t.Errorf("record = %+v, want the verified tree's bindings — a re-pointed root must not swap the record under a check", rec)
+		}
+	})
+
+	t.Run("an unmoved root publishes and writes through the pinned tree", func(t *testing.T) {
+		tree, _, _, _, _ := setup(t)
+		staged := filepath.Join(t.TempDir(), "kubeconfig")
+		if err := os.WriteFile(staged, []byte("the fresh export"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := tree.PublishKubeconfig("p-1", staged); err != nil {
+			t.Fatalf("PublishKubeconfig = %v, want nil", err)
+		}
+		mustHold(t, filepath.Join(tree.Root(), "clusters", "p-1", "kubeconfig"), "the fresh export")
+		if err := tree.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
+			t.Fatalf("WriteRecord = %v, want nil", err)
+		}
+		rec, found, err := tree.Record("p-1")
+		if err != nil || !found || rec.Status != StatusComplete {
+			t.Fatalf("Record after the pinned write = (%v, %v, %v), want the written record", rec, found, err)
+		}
+	})
 }
 
-// A removal that starts with no state captures the tree its first
-// handoff prepares: later steps act on the capture, not the state root.
-func TestRemovalCapturesTheTreeItPrepares(t *testing.T) {
-	dir := t.TempDir()
-	real := filepath.Join(dir, "real")
-	if err := os.Mkdir(real, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	alias := filepath.Join(dir, "alias")
-	if err := os.Symlink(real, alias); err != nil {
-		t.Fatal(err)
-	}
-	store := Open(filepath.Join(alias, "p"))
-	removal, err := store.RemovableRoot()
-	if err != nil || removal.Root() != "" {
-		t.Fatalf("RemovableRoot on absent state = (%q, %v), want (\"\", nil)", removal.Root(), err)
-	}
-	defer func() { _ = removal.Close() }()
-
-	// The first handoff prepares the tree through the alias.
-	first, err := removal.KubeconfigPath("p-1")
-	if err != nil {
-		t.Fatalf("first KubeconfigPath = %v, want the tree prepared", err)
-	}
-	resolvedReal, err := filepath.EvalSymlinks(real)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(resolvedReal, "p", "clusters", "p-1", "kubeconfig"); first != want {
-		t.Fatalf("first kubeconfig path = %s, want %s", first, want)
-	}
-
-	// A second tree the alias is re-pointed at mid-removal.
-	decoyRoot := filepath.Join(dir, "decoy", "p")
-	decoy := Open(filepath.Join(dir, "decoy", "p"))
-	if err := decoy.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(alias); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(dir, "decoy"), alias); err != nil {
-		t.Fatal(err)
-	}
-
-	// Later handoffs act on the capture.
-	second, err := removal.KubeconfigPath("p-2")
-	if err != nil {
-		t.Fatalf("second KubeconfigPath after the alias moved = %v, want success under the captured tree", err)
-	}
-	if want := filepath.Join(resolvedReal, "p", "clusters", "p-2", "kubeconfig"); second != want {
-		t.Fatalf("second kubeconfig path = %s, want %s (the captured tree)", second, want)
-	}
-	if _, serr := os.Stat(filepath.Join(decoyRoot, "clusters", "p-2")); !os.IsNotExist(serr) {
-		t.Errorf("the decoy tree must not be written into: %v", serr)
-	}
-
-	if err := removal.Remove(); err != nil {
-		t.Fatalf("Remove = %v, want the captured tree removed", err)
-	}
-	if _, serr := os.Stat(filepath.Join(resolvedReal, "p")); !os.IsNotExist(serr) {
-		t.Errorf("the captured tree must be gone: %v", serr)
-	}
-	if _, serr := os.Stat(decoyRoot); serr != nil {
-		t.Errorf("the decoy tree must survive: %v", serr)
-	}
-}
-
-// A removal that prepared nothing removes nothing.
-func TestRemovalRemovesNothingItDidNotPrepare(t *testing.T) {
+// A removal that holds no root removes nothing: state that appears
+// after the removal started is never adopted.
+func TestRemovalRemovesNothingWithoutARoot(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "state", "p")
 	removal, err := Open(root).RemovableRoot()
@@ -1301,57 +1483,126 @@ func TestRemovalRemovesNothingItDidNotPrepare(t *testing.T) {
 	}
 
 	if err := removal.Remove(); err != nil {
-		t.Fatalf("Remove = %v, want nil (this removal prepared nothing)", err)
+		t.Fatalf("Remove = %v, want nil (this removal holds no root)", err)
 	}
 	if _, serr := os.Stat(root); serr != nil {
 		t.Errorf("the tree that appeared mid-removal must survive: %v", serr)
 	}
 }
 
-// The absent-root handoff prepares its tree exclusively: marked state
-// that appears before the first handoff must fail it.
-func TestRemovalHandoffRefusesLateState(t *testing.T) {
-	dir := t.TempDir()
-	root := filepath.Join(dir, "state", "p")
-	removal, err := Open(root).RemovableRoot()
-	if err != nil || removal.Root() != "" {
-		t.Fatalf("RemovableRoot on absent state = (%q, %v), want (\"\", nil)", removal.Root(), err)
+// CheckPinned is the read-only check before a destructive handoff: it
+// passes while the pinned tree still sits at the configured state
+// root, and refuses a replacement, a re-pointed alias, or a gone root
+// without reading or creating anything. A removal without a root pins
+// nothing.
+func TestRemovalCheckPinned(t *testing.T) {
+	// setup builds a store behind an alias, with a decoy tree the
+	// alias could be re-pointed at.
+	setup := func(t *testing.T) (removal *Removal, real, alias, decoyRoot string) {
+		t.Helper()
+		dir := t.TempDir()
+		real = filepath.Join(dir, "real")
+		if err := os.Mkdir(real, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		alias = filepath.Join(dir, "alias")
+		if err := os.Symlink(real, alias); err != nil {
+			t.Fatal(err)
+		}
+		store := Open(filepath.Join(alias, "p"))
+		if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := store.RemovableRoot()
+		if err != nil {
+			t.Fatalf("RemovableRoot() = %v, want the verified root", err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		decoyRoot = filepath.Join(dir, "decoy", "p")
+		decoy := Open(filepath.Join(dir, "decoy", "p"))
+		if err := decoy.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
+			t.Fatal(err)
+		}
+		return r, real, alias, decoyRoot
 	}
-	defer func() { _ = removal.Close() }()
 
-	late := Open(root)
-	if err := late.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("the intact tree passes", func(t *testing.T) {
+		removal, _, _, _ := setup(t)
+		if err := removal.CheckPinned(); err != nil {
+			t.Fatalf("CheckPinned on the intact tree = %v, want nil", err)
+		}
+	})
 
-	_, err = removal.KubeconfigPath("p-2")
-	if err == nil || !strings.Contains(err.Error(), "state it did not prepare") {
-		t.Fatalf("first handoff after state appeared = %v, want the did-not-prepare refusal", err)
-	}
-	if removal.Root() != "" {
-		t.Errorf("a refused handoff must not capture a root; captured %q", removal.Root())
-	}
-	if _, serr := os.Stat(filepath.Join(root, clustersDir, "p-2")); !os.IsNotExist(serr) {
-		t.Errorf("no cluster directory may be created behind the refusal: %v", serr)
-	}
+	t.Run("replaced at the same path is a refusal", func(t *testing.T) {
+		removal, real, _, _ := setup(t)
+		pinnedRoot := removal.Root()
+		moved := filepath.Join(filepath.Dir(real), "moved")
+		if err := os.Rename(pinnedRoot, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := Open(pinnedRoot).WriteRecord(Record{Name: "decoy", Status: StatusComplete}); err != nil {
+			t.Fatal(err)
+		}
 
-	if err := removal.Remove(); err != nil {
-		t.Fatalf("Remove after the refused handoff = %v, want nil (nothing was captured)", err)
-	}
-	if _, serr := os.Stat(root); serr != nil {
-		t.Errorf("the tree that appeared mid-removal must survive: %v", serr)
-	}
-	if _, serr := os.Stat(filepath.Join(root, clustersDir, "p-1", recordName)); serr != nil {
-		t.Errorf("the late state's record must survive: %v", serr)
-	}
+		err := removal.CheckPinned()
+		if err == nil || !strings.Contains(err.Error(), "it was replaced") {
+			t.Fatalf("CheckPinned after a replacement = %v, want the replacement refusal", err)
+		}
+	})
+
+	t.Run("re-pointed alias is a refusal", func(t *testing.T) {
+		removal, real, alias, decoyRoot := setup(t)
+		if err := os.Remove(alias); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Dir(decoyRoot), alias); err != nil {
+			t.Fatal(err)
+		}
+
+		err := removal.CheckPinned()
+		if err == nil || !strings.Contains(err.Error(), "will not act on a tree it did not verify") {
+			t.Fatalf("CheckPinned after the alias moved = %v, want the root-switch refusal", err)
+		}
+		if _, serr := os.Stat(filepath.Join(real, "p")); serr != nil {
+			t.Errorf("the verified tree must survive the refusal: %v", serr)
+		}
+	})
+
+	t.Run("gone root is a refusal", func(t *testing.T) {
+		removal, real, _, _ := setup(t)
+		if err := os.RemoveAll(filepath.Join(real, "p")); err != nil {
+			t.Fatal(err)
+		}
+
+		err := removal.CheckPinned()
+		if err == nil || !strings.Contains(err.Error(), "is gone") {
+			t.Fatalf("CheckPinned with the pinned tree gone = %v, want the gone-root refusal", err)
+		}
+		if _, serr := os.Stat(filepath.Join(real, "p")); !os.IsNotExist(serr) {
+			t.Errorf("CheckPinned must not recreate the tree it is pinned to: %v", serr)
+		}
+	})
+
+	t.Run("no root pins nothing", func(t *testing.T) {
+		dir := t.TempDir()
+		root := filepath.Join(dir, "state", "p")
+		removal, err := Open(root).RemovableRoot()
+		if err != nil || removal.Root() != "" {
+			t.Fatalf("RemovableRoot on absent state = (%q, %v), want (\"\", nil)", removal.Root(), err)
+		}
+		defer func() { _ = removal.Close() }()
+
+		if err := removal.CheckPinned(); err != nil {
+			t.Fatalf("CheckPinned without a root = %v, want nil", err)
+		}
+	})
 }
 
-// A removal pins the directory it verified or prepared, not the
-// pathname: a tree renamed away and replaced by equally marked state
-// at the same path is indistinguishable by path, marker, and
-// policies. Handoffs and cleanup must both refuse the replacement,
-// on both halves of delete: a preverified root and one the first
-// handoff prepared.
+// A removal pins the directory it verified, not the pathname: a tree
+// renamed away and replaced by new, equally marked state at the same
+// path is indistinguishable by path, marker, and policies while the
+// directory is not the pinned one. Tree reads and cleanup must both
+// refuse the replacement.
 func TestRemovalRefusesReplacedRoot(t *testing.T) {
 	// replace renames the pinned root away and puts new marked state at
 	// the same path.
@@ -1379,19 +1630,11 @@ func TestRemovalRefusesReplacedRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = removal.Close() }()
-		if _, err := removal.KubeconfigPath("p-1"); err != nil {
-			t.Fatalf("first handoff = %v, want the pinned tree written", err)
-		}
 		moved := replace(t, removal.Root())
 
-		_, err = removal.KubeconfigPath("p-2")
-		if err == nil || !strings.Contains(err.Error(), "it was replaced") {
-			t.Fatalf("handoff after replacement = %v, want the replacement refusal", err)
+		if _, err := removal.KubeconfigNames(); err == nil || !strings.Contains(err.Error(), "it was replaced") {
+			t.Fatalf("KubeconfigNames after replacement = %v, want the replacement refusal", err)
 		}
-		if _, serr := os.Stat(filepath.Join(removal.Root(), clustersDir, "p-2")); !os.IsNotExist(serr) {
-			t.Errorf("no cluster dir may be created in the replacement: %v", serr)
-		}
-
 		if err := removal.Remove(); err == nil || !strings.Contains(err.Error(), "it was replaced") {
 			t.Fatalf("Remove after replacement = %v, want the replacement refusal", err)
 		}
@@ -1403,65 +1646,31 @@ func TestRemovalRefusesReplacedRoot(t *testing.T) {
 		}
 	})
 
-	t.Run("prepared root", func(t *testing.T) {
-		dir := t.TempDir()
-		root := filepath.Join(dir, "state", "p")
-		removal, err := Open(root).RemovableRoot()
-		if err != nil || removal.Root() != "" {
-			t.Fatalf("RemovableRoot on absent state = (%q, %v), want (\"\", nil)", removal.Root(), err)
-		}
-		defer func() { _ = removal.Close() }()
-		if _, err := removal.KubeconfigPath("p-1"); err != nil {
-			t.Fatalf("first handoff = %v, want the tree prepared", err)
-		}
-		moved := replace(t, removal.Root())
-
-		_, err = removal.KubeconfigPath("p-2")
-		if err == nil || !strings.Contains(err.Error(), "it was replaced") {
-			t.Fatalf("handoff after replacement = %v, want the replacement refusal", err)
-		}
-		if _, serr := os.Stat(filepath.Join(removal.Root(), clustersDir, "p-2")); !os.IsNotExist(serr) {
-			t.Errorf("no cluster dir may be created in the replacement: %v", serr)
-		}
-
-		if err := removal.Remove(); err == nil || !strings.Contains(err.Error(), "it was replaced") {
-			t.Fatalf("Remove after replacement = %v, want the replacement refusal", err)
-		}
-		if _, serr := os.Stat(filepath.Join(removal.Root(), clustersDir, "decoy", recordName)); serr != nil {
-			t.Errorf("the replacement must survive the refusal: %v", serr)
-		}
-		// The prepared tree carries the cluster dir the handoff created;
-		// the record is a create-side write.
-		if _, serr := os.Stat(filepath.Join(moved, clustersDir, "p-1")); serr != nil {
-			t.Errorf("the renamed original must survive the refusal: %v", serr)
-		}
-	})
-
 	// A pinned root renamed away with nothing put in its place is not
 	// rebuilt: a fresh tree would strand the original, credentials
 	// included, wherever it was moved to.
 	t.Run("missing pinned root is not recreated", func(t *testing.T) {
 		dir := t.TempDir()
 		root := filepath.Join(dir, "state", "p")
-		removal, err := Open(root).RemovableRoot()
-		if err != nil || removal.Root() != "" {
-			t.Fatalf("RemovableRoot on absent state = (%q, %v), want (\"\", nil)", removal.Root(), err)
+		store := Open(root)
+		if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
+			t.Fatal(err)
+		}
+		removal, err := store.RemovableRoot()
+		if err != nil {
+			t.Fatal(err)
 		}
 		defer func() { _ = removal.Close() }()
-		if _, err := removal.KubeconfigPath("p-1"); err != nil {
-			t.Fatalf("first handoff = %v, want the tree prepared", err)
-		}
 		moved := filepath.Join(dir, "moved")
 		if err := os.Rename(removal.Root(), moved); err != nil {
 			t.Fatal(err)
 		}
 
-		_, err = removal.KubeconfigPath("p-2")
-		if err == nil || !strings.Contains(err.Error(), "will not recreate") {
-			t.Fatalf("handoff after the pinned root vanished = %v, want the will-not-recreate refusal", err)
+		if _, err := removal.KubeconfigNames(); err == nil || !strings.Contains(err.Error(), "will not recreate") {
+			t.Fatalf("KubeconfigNames after the pinned root vanished = %v, want the will-not-recreate refusal", err)
 		}
 		if _, serr := os.Stat(removal.Root()); !os.IsNotExist(serr) {
-			t.Errorf("the pinned root must not be recreated by a handoff: %v", serr)
+			t.Errorf("the pinned root must not be recreated by a read: %v", serr)
 		}
 		if err := removal.Remove(); err != nil {
 			t.Fatalf("Remove with the pinned tree gone = %v, want nil (nothing to remove)", err)
@@ -1484,9 +1693,7 @@ func TestRemovalRefusesReplacedRoot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := removal.KubeconfigPath("p-1"); err != nil {
-			t.Fatalf("first handoff = %v, want the pinned tree written", err)
-		}
+		defer func() { _ = removal.Close() }()
 		moved := filepath.Join(dir, "moved")
 		if err := os.Rename(removal.Root(), moved); err != nil {
 			t.Fatal(err)
@@ -1495,8 +1702,8 @@ func TestRemovalRefusesReplacedRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if _, err := removal.KubeconfigPath("p-2"); err != nil {
-			t.Fatalf("handoff after the tree was restored = %v, want nil (identity survives renames)", err)
+		if _, err := removal.KubeconfigNames(); err != nil {
+			t.Fatalf("KubeconfigNames after the tree was restored = %v, want nil (identity survives renames)", err)
 		}
 		if err := removal.Remove(); err != nil {
 			t.Fatalf("Remove after the tree was restored = %v, want nil", err)
@@ -1539,19 +1746,11 @@ func TestRemovalRefusesRecreatedRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = removal.Close() }()
-		if _, err := removal.KubeconfigPath("p-1"); err != nil {
-			t.Fatalf("first handoff = %v, want the pinned tree written", err)
-		}
 		recreate(t, removal.Root())
 
-		_, err = removal.KubeconfigPath("p-2")
-		if err == nil || !strings.Contains(err.Error(), "it was replaced") {
-			t.Fatalf("handoff after recreation = %v, want the replacement refusal", err)
+		if _, err := removal.KubeconfigNames(); err == nil || !strings.Contains(err.Error(), "it was replaced") {
+			t.Fatalf("KubeconfigNames after recreation = %v, want the replacement refusal", err)
 		}
-		if _, serr := os.Stat(filepath.Join(removal.Root(), clustersDir, "p-2")); !os.IsNotExist(serr) {
-			t.Errorf("no cluster dir may be created in the recreated tree: %v", serr)
-		}
-
 		if err := removal.Remove(); err == nil || !strings.Contains(err.Error(), "it was replaced") {
 			t.Fatalf("Remove after recreation = %v, want the replacement refusal", err)
 		}
@@ -1560,34 +1759,6 @@ func TestRemovalRefusesRecreatedRoot(t *testing.T) {
 		}
 	})
 
-	t.Run("prepared root", func(t *testing.T) {
-		dir := t.TempDir()
-		root := filepath.Join(dir, "state", "p")
-		removal, err := Open(root).RemovableRoot()
-		if err != nil || removal.Root() != "" {
-			t.Fatalf("RemovableRoot on absent state = (%q, %v), want (\"\", nil)", removal.Root(), err)
-		}
-		defer func() { _ = removal.Close() }()
-		if _, err := removal.KubeconfigPath("p-1"); err != nil {
-			t.Fatalf("first handoff = %v, want the tree prepared", err)
-		}
-		recreate(t, removal.Root())
-
-		_, err = removal.KubeconfigPath("p-2")
-		if err == nil || !strings.Contains(err.Error(), "it was replaced") {
-			t.Fatalf("handoff after recreation = %v, want the replacement refusal", err)
-		}
-		if _, serr := os.Stat(filepath.Join(removal.Root(), clustersDir, "p-2")); !os.IsNotExist(serr) {
-			t.Errorf("no cluster dir may be created in the recreated tree: %v", serr)
-		}
-
-		if err := removal.Remove(); err == nil || !strings.Contains(err.Error(), "it was replaced") {
-			t.Fatalf("Remove after recreation = %v, want the replacement refusal", err)
-		}
-		if _, serr := os.Stat(filepath.Join(removal.Root(), clustersDir, "fresh", recordName)); serr != nil {
-			t.Errorf("the recreated tree must survive the refusal: %v", serr)
-		}
-	})
 }
 
 // Close is a no-op on a removal that never pinned a directory, safe to
@@ -1610,7 +1781,7 @@ func TestRemovalCloseReleasesThePin(t *testing.T) {
 		}
 	})
 
-	t.Run("closed removal refuses handoffs instead of dropping the pin", func(t *testing.T) {
+	t.Run("closed removal refuses further steps instead of dropping the pin", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "state", "p")
 		store := Open(root)
 		if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
@@ -1623,12 +1794,11 @@ func TestRemovalCloseReleasesThePin(t *testing.T) {
 		if err := removal.Close(); err != nil {
 			t.Fatal(err)
 		}
-		_, err = removal.KubeconfigPath("p-2")
-		if err == nil || !strings.Contains(err.Error(), "handle on the state directory") {
-			t.Fatalf("handoff after Close = %v, want the closed-handle refusal", err)
+		if _, err := removal.CheckKubeconfig("p-1"); err == nil || !strings.Contains(err.Error(), "handle on the state directory") {
+			t.Fatalf("tree read after Close = %v, want the closed-handle refusal", err)
 		}
-		if _, serr := os.Stat(filepath.Join(root, clustersDir, "p-2")); !os.IsNotExist(serr) {
-			t.Errorf("no cluster dir may be created behind the refusal: %v", serr)
+		if _, serr := os.Stat(filepath.Join(root, clustersDir, "p-1", recordName)); serr != nil {
+			t.Errorf("the pinned tree must survive the refusal: %v", serr)
 		}
 	})
 
@@ -1650,14 +1820,14 @@ func TestRemovalCloseReleasesThePin(t *testing.T) {
 		if _, serr := os.Stat(root); !os.IsNotExist(serr) {
 			t.Fatalf("the pinned tree must be gone: %v", serr)
 		}
-		// A handoff still refuses rather than recreating the tree.
-		_, err = removal.KubeconfigPath("p-2")
+		// A tree read still refuses rather than recreating the tree.
+		_, err = removal.KubeconfigNames()
 		if err == nil {
-			t.Fatal("handoff after a successful Remove succeeded, want a refusal that does not recreate the tree")
+			t.Fatal("tree read after a successful Remove succeeded, want a refusal that does not recreate the tree")
 		}
 		refused := strings.Contains(err.Error(), "will not recreate") || strings.Contains(err.Error(), "no longer resolves")
 		if !refused {
-			t.Fatalf("handoff after a successful Remove = %v, want a refusal that does not recreate the tree", err)
+			t.Fatalf("tree read after a successful Remove = %v, want a refusal that does not recreate the tree", err)
 		}
 		if _, serr := os.Stat(root); !os.IsNotExist(serr) {
 			t.Errorf("the pinned tree must not be recreated behind the refusal: %v", serr)
@@ -1696,7 +1866,7 @@ func TestWalkResolvedRefusesSubstitutedComponents(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = store.walkResolved(pinned, []string{clustersDir, "p-2"}, true)
+	_, err = store.walkResolved(pinned, []string{clustersDir, "p-2"}, false)
 	if err == nil || !strings.Contains(err.Error(), "an entry was substituted") {
 		t.Fatalf("walkResolved through a substituted component = %v, want the substitution refusal", err)
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -429,9 +430,12 @@ type stubProvisioner struct{}
 func (stubProvisioner) Create(context.Context, provider.CreateOptions) (bool, error) {
 	return false, nil
 }
-func (stubProvisioner) Delete(context.Context, string, string) error           { return nil }
+func (stubProvisioner) Delete(context.Context, string, string, string) error   { return nil }
 func (stubProvisioner) List(context.Context) ([]string, error)                 { return nil, nil }
 func (stubProvisioner) ExportKubeconfig(context.Context, string, string) error { return nil }
+func (stubProvisioner) ControlPlaneContainerID(context.Context, string) (string, error) {
+	return "", errors.New("no control-plane container")
+}
 
 // The state-tree candidate must name the directory kind-ocp itself
 // opens for this prefix (kindocp.New derives its store from

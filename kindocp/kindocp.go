@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -50,7 +51,20 @@ type Client struct {
 	// clientset is a field so tests can substitute a fake; production
 	// callers get kube.NewClientset, whose transport refuses redirects,
 	// so requests can never be re-sent to an endpoint a redirect chose.
+	// It loads caller-owned kubeconfigs only — the delete proof's
+	// exported kubeconfig goes through proofClientset instead.
 	clientset func(kubeconfigPath string) (kubernetes.Interface, error)
+
+	// proofClientset builds the delete proof's clientset from the
+	// kubeconfig the provider exported for the candidate — foreign data
+	// from a cluster this run has not identified as its own yet. A
+	// field so tests can substitute a fake; production callers get
+	// kube.NewRestrictedClientset, which refuses every field kind's
+	// export does not write before any credential resolution or
+	// transport exists, so a candidate cannot execute an exec plugin,
+	// read a host file, or route through its own proxy before the
+	// ownership comparison refuses the delete.
+	proofClientset func(kubeconfigPath string) (kubernetes.Interface, error)
 }
 
 // New builds a Client and opens the per-prefix state store. The prefix is
@@ -82,12 +96,13 @@ func New(opts Options) (*Client, error) {
 		opts.Provisioner = prov
 	}
 	return &Client{
-		cfg:       cfg,
-		reg:       opts.Registry,
-		prov:      opts.Provisioner,
-		log:       opts.Log,
-		store:     state.Open(filepath.Join(cfg.StateRoot, cfg.Prefix)),
-		clientset: kube.NewClientset,
+		cfg:            cfg,
+		reg:            opts.Registry,
+		prov:           opts.Provisioner,
+		log:            opts.Log,
+		store:          state.Open(filepath.Join(cfg.StateRoot, cfg.Prefix)),
+		clientset:      kube.NewClientset,
+		proofClientset: kube.NewRestrictedClientset,
 	}, nil
 }
 
@@ -368,16 +383,56 @@ func (c *Client) validatePlanLayers(plan clusterPlan) error {
 func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Record, error) {
 	log := c.log.With("cluster", plan.name)
 
-	kubeconfigPath, err := c.store.KubeconfigPath(plan.name)
+	// The operation's tree binding: the record the reuse check reads,
+	// every record write, and the cache publish below resolve through
+	// this one verified root — never through the configured state root
+	// again — and every write re-checks that the configured root still
+	// resolves to it, so an ancestor alias re-pointed mid-create can
+	// neither move a write into another tree nor approve one tree's
+	// record against another tree's cache.
+	tree, err := c.store.OpenTree()
 	if err != nil {
 		return state.Record{}, err
 	}
+	kubeconfigPath, err := tree.KubeconfigPath(plan.name)
+	if err != nil {
+		return state.Record{}, err
+	}
+
+	// The fresh path's guard, before anything is provisioned: the
+	// cache at this name — the recorded cluster's or a record-less
+	// leftover's — is probed first so a cluster that still answers
+	// elsewhere refuses the create, and the guard's dead verdict
+	// (staleCache) authorizes the pre-readiness publish below to
+	// displace that cache. See refuseWhenCachedClusterLive.
+	staleCache, err := c.refuseWhenCachedClusterLive(ctx, plan, tree, kubeconfigPath)
+	if err != nil {
+		return state.Record{}, err
+	}
+
+	// The provider writes the cluster's kubeconfig to a staging path
+	// outside the state tree, never straight into the cache: a
+	// same-named foreign cluster on the selected daemon would then
+	// rewrite the recorded cluster's cache before any identity check
+	// runs, and once that foreign cluster disappears, the empty-daemon
+	// cleanup would read its dead endpoint as "genuinely gone" and
+	// erase the records of the cluster that still answers elsewhere.
+	// The staged bytes are published into the cache only after this
+	// run has bound them to the cluster the record names; a refusal
+	// anywhere below leaves the cache untouched.
+	staged, discardStaged, err := stageKubeconfig(plan.name)
+	if err != nil {
+		return state.Record{}, err
+	}
+	// Always run, refusal or success: the staged file is a
+	// cluster-admin credential.
+	defer discardStaged()
 
 	workers := c.cfg.WorkersFor(plan.name)
 	created, err := c.prov.Create(ctx, provider.CreateOptions{
 		Name:           plan.name,
 		NodeImage:      c.cfg.KindNodeImage,
-		KubeconfigPath: kubeconfigPath,
+		KubeconfigPath: staged,
 		Workers:        workers,
 	})
 	if err != nil {
@@ -388,12 +443,15 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 	// previousID is the instance ID the existing record is bound to;
 	// non-empty on every reuse (the reuse check rejects unbound records),
 	// so a retry rewrites its pending record without losing the binding.
-	var previousID string
+	// previousContainerID rides along for the same reason: the pending
+	// record keeps the bindings the previous run proved until this run
+	// re-checks them below.
+	var previousID, previousContainerID string
 	if created {
 		log.Info("created kind cluster")
 	} else {
 		log.Info("reusing existing kind cluster")
-		previous, err := c.checkReuseCompatible(ctx, plan, kubeconfigPath)
+		previous, err := c.checkReuseCompatible(ctx, plan, tree, staged)
 		if err != nil {
 			return state.Record{}, err
 		}
@@ -401,37 +459,83 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 			createdAt = previous.CreatedAt
 		}
 		previousID = previous.InstanceID
+		previousContainerID = previous.ControlPlaneContainerID
 	}
 
 	rec := state.Record{
-		Name:          plan.name,
-		Context:       "kind-" + plan.name,
-		Profile:       plan.profile,
-		Layers:        plan.layerNames,
-		KindNodeImage: c.cfg.KindNodeImage,
-		Status:        state.StatusPending,
-		CreatedAt:     createdAt,
-		Workers:       workers,
-		InstanceID:    previousID,
+		Name:                    plan.name,
+		Context:                 "kind-" + plan.name,
+		Profile:                 plan.profile,
+		Layers:                  plan.layerNames,
+		KindNodeImage:           c.cfg.KindNodeImage,
+		Status:                  state.StatusPending,
+		CreatedAt:               createdAt,
+		Workers:                 workers,
+		InstanceID:              previousID,
+		ControlPlaneContainerID: previousContainerID,
 	}
-	// The pending record marks the cluster as managed before anything slow
-	// runs: a create that dies mid-layer leaves an honest marker a retry
-	// reconciles from. On the fresh path it is unbound until the API
-	// answers below, and an unbound record is never re-adopted.
-	if err := c.store.WriteRecord(rec); err != nil {
-		return state.Record{}, fmt.Errorf("writing state record: %w", err)
+	// On the fresh path this run's own export is installed before the
+	// pending record replaces the previous one, and both land before
+	// anything slow runs: a create that dies mid-layer leaves an honest
+	// marker a retry reconciles from. The record is unbound until the
+	// API answers below, and an unbound record is never re-adopted. On
+	// the reuse path nothing is written here: the existing record
+	// already describes the cluster, no mutation has run yet, and a
+	// refusal in the checks below must leave it exactly as it was.
+	if created {
+		if !staleCache {
+			// The daemon listed this name when the guard read it, so
+			// the guard kept the reuse path's checks and probed
+			// nothing — but the provider provisioned a fresh cluster
+			// anyway: between those two reads the cluster the list saw
+			// disappeared. The fresh path is about to write its state
+			// with no verdict at all, so the verdict is required here,
+			// after provisioning and before any state write. See
+			// requireCacheDead.
+			if err := c.requireCacheDead(ctx, plan, tree, kubeconfigPath, true); err != nil {
+				return state.Record{}, err
+			}
+		}
+		// The publish runs on every fresh path, and it runs first.
+		// Every path here holds the same dead-cache verdict — the
+		// guard's, or the required one above — and an answering cache
+		// would have refused the create at one of those probes, so the
+		// staged bytes (this run's own export of the cluster it just
+		// created) displace only a dead or absent cache, never one that
+		// still answers. The order is the other half of that invariant:
+		// a failed publish leaves the record and the cache exactly as
+		// they were — the genuinely-gone shape a later plain delete
+		// keeps cleaning up — and a failed record write leaves this
+		// run's own live export beside the previous record, or beside
+		// nothing on a first create; delete's empty-daemon probe reads
+		// the cache itself, recorded or not, so that shape refuses the
+		// cleanup on any daemon instead of arming it. Publishing
+		// before the record write is also what keeps a readiness
+		// failure below from pairing the pending record with the
+		// leftover endpoint the publish just displaced.
+		if err := tree.PublishKubeconfig(plan.name, staged); err != nil {
+			return state.Record{}, err
+		}
+		if err := tree.WriteRecord(rec); err != nil {
+			return state.Record{}, fmt.Errorf("writing state record: %w", err)
+		}
 	}
 
 	// One bounded readiness check before any layer runs. kind's internal
 	// wait reports a timeout as success, so it is deliberately not used.
-	if err := c.waitNodesReady(ctx, kubeconfigPath, workers); err != nil {
+	// The gate requires the node count this create asked for (control
+	// plane plus workers): a worker registers after the control plane,
+	// and a one-node answer must not open a worker-bearing cluster's
+	// layers — the one-pass node-labels layer would miss the worker and
+	// its pool would never count it.
+	if err := c.waitNodesReady(ctx, staged, workers); err != nil {
 		return state.Record{}, fmt.Errorf("waiting for nodes Ready: %w", err)
 	}
 
 	// The API just proved responsive; bind the record to this instance
 	// before any layer runs, so a same-named replacement can never be
 	// mistaken for the recorded one.
-	instanceID, err := c.clusterInstanceID(ctx, kubeconfigPath)
+	instanceID, err := c.clusterInstanceID(ctx, staged)
 	if err != nil {
 		return state.Record{}, fmt.Errorf("identifying cluster instance: %w", err)
 	}
@@ -440,9 +544,64 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 			"the cluster with this name was replaced while this run was converging it " +
 				"(same name, different instance) — delete and re-create; " + recoverNote)
 	}
+	// The control-plane container's identity is bound with the instance:
+	// delete's proof compares it, because the candidate's exported
+	// kubeconfig names an endpoint and a CA that came from the
+	// candidate, so a matching API answer alone does not bind the
+	// cluster a delete would remove to the one create recorded. On
+	// reuse the binding is checked, never replaced: every identity the
+	// reuse check read came through the kubeconfig the live cluster
+	// exported (the provider's reconcile staged it from the candidate),
+	// so a matching UID is data the candidate served — the recorded
+	// container is the only independent binding to the Docker objects,
+	// and a live container that is not the recorded one refuses the
+	// reuse instead of authorizing it. A record with no container
+	// binding predates it; it is never silently established here, for
+	// the same reason: only candidate-served data could vouch for the
+	// container, and the refusal names the recovery instead.
+	containerID, err := c.prov.ControlPlaneContainerID(ctx, plan.name)
+	if err != nil {
+		return state.Record{}, fmt.Errorf("identifying the control-plane container: %w", err)
+	}
+	if previousID != "" && previousContainerID == "" {
+		return state.Record{}, fmt.Errorf(
+			"the state record for %s is not bound to the cluster's control-plane container (it predates the binding); "+
+				"kind-ocp does not establish the binding on reuse — the matching instance ID is data the live cluster served, "+
+				"not proof of the container behind the name; "+
+				"select the DOCKER_HOST or docker context it was created in and re-run if this is the wrong one, "+
+				"otherwise delete and re-create; "+recoverNote,
+			plan.name)
+	}
+	if previousID != "" && containerID != previousContainerID {
+		return state.Record{}, fmt.Errorf(
+			"the control-plane container of %s is not the one its record is bound to "+
+				"(the cluster was probably deleted and re-created outside kind-ocp, or this is another Docker context's cluster); "+
+				"select the DOCKER_HOST or docker context it was created in and re-run if this is the wrong one, "+
+				"otherwise delete and re-create; "+recoverNote,
+			plan.name)
+	}
 	rec.InstanceID = instanceID
-	if err := c.store.WriteRecord(rec); err != nil {
+	rec.ControlPlaneContainerID = containerID
+	// The first write on the reuse path, and the binding write on the
+	// fresh path: pending and bound, the honest state for the layers
+	// this run is about to (re-)apply — a run that dies mid-layer
+	// leaves a bound pending record whose retry converges.
+	if err := tree.WriteRecord(rec); err != nil {
 		return state.Record{}, fmt.Errorf("writing state record: %w", err)
+	}
+	// The staged kubeconfig reaches the tree only on the reuse path,
+	// and only now: every identity check above passed against the
+	// record, so the bytes being published describe the cluster the
+	// record is bound to, and any refusal earlier in this function
+	// leaves the previous cache — the one delete's empty-daemon probe
+	// reads — exactly as it was. The fresh path already published the
+	// same staged bytes at its state write, and the checks in between
+	// only read the staged file, so publishing again would install the
+	// same content twice.
+	if !created {
+		if err := tree.PublishKubeconfig(plan.name, staged); err != nil {
+			return state.Record{}, err
+		}
 	}
 
 	env := layers.Env{
@@ -490,20 +649,168 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 	}
 
 	rec.Status = state.StatusComplete
-	if err := c.store.WriteRecord(rec); err != nil {
+	if err := tree.WriteRecord(rec); err != nil {
 		return state.Record{}, fmt.Errorf("writing state record: %w", err)
 	}
 	return rec, nil
 }
 
+// refuseWhenCachedClusterLive guards create's fresh path before
+// anything is provisioned: a fresh create is what the provider reports
+// when the selected daemon lists no cluster with this name, and that
+// path replaces the existing record and — once its identity checks
+// bind the new cluster — the cache, without comparing either against
+// what was there before. What is there is not always a record: the
+// kubeconfig command can export a cache for a cluster kind-ocp does
+// not manage, and a lost record leaves its cache behind, so a cache
+// can sit at this name with nothing recorded beside it — and a fresh
+// create would displace that cache too. Both shapes get the same
+// guard: when the daemon lists no such name, the cache at this name
+// is probed with the same header-receipt liveness check delete uses.
+// On a wrong daemon the create would lose the record of a cluster
+// that still answers elsewhere, or the operator's exported
+// kubeconfig for one, so an answer refuses the create — nothing
+// provisioned, whatever exists exactly as it was — because an answer
+// proves the endpoint live without proving which daemon owns it, and
+// the refusal names the wrong-context remedy. The returned staleCache
+// is true exactly when that probe ran and read the cache dead (an
+// absent or unusable cache reads dead too, keeping the genuinely-gone
+// create working): it is what authorizes the caller's pre-readiness
+// publish to displace the dead cache with this run's own export, so a
+// readiness failure never leaves the new pending record paired with a
+// dead leftover kubeconfig — the previous cluster's or a record-less
+// export's — a pair the empty-daemon delete would read as genuinely
+// gone. A daemon that lists the name takes the reuse path's identity
+// checks and returns no verdict (staleCache false), so a live
+// candidate's cache is never displaced before the
+// identity-checked publish. The two daemon reads — this list and the
+// provider's own existence check inside Create — can still disagree
+// where the daemon's cluster set changes between them: a create the
+// provider then reports as fresh runs on with no verdict at all, and
+// the caller requires one before its first state write
+// (requireCacheDead), so every outcome of that window is a
+// shape the paths below handle with a verdict in hand. A probe
+// abandoned because the caller left is a refusal, never a verdict of
+// death.
+func (c *Client) refuseWhenCachedClusterLive(ctx context.Context, plan clusterPlan, tree *state.Tree, kubeconfigPath string) (staleCache bool, err error) {
+	clusters, err := c.prov.List(ctx)
+	if err != nil {
+		return false, err
+	}
+	if slices.Contains(clusters, plan.name) {
+		return false, nil
+	}
+	if err := c.requireCacheDead(ctx, plan, tree, kubeconfigPath, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// requireCacheDead is the one probe behind both fresh-path refusals:
+// it reads the record for the refusal's wording, probes the cache at
+// this name with the same header-receipt liveness check delete uses,
+// and refuses while that cache still answers — an answer proves the
+// endpoint live without proving which daemon owns it, so a fresh
+// create here would displace the records of a cluster that still
+// answers elsewhere. It serves two call sites that differ only in
+// when they run. Before anything is provisioned
+// (refuseWhenCachedClusterLive, provisionedFresh false), the refusal
+// says nothing was created and whatever exists is intact. After the
+// provider provisioned a fresh cluster the guard never probed
+// (provisionedFresh true — the two-read window: the guard's list
+// carried the name, so it probed nothing, and between the reads the
+// cluster that list saw disappeared), the refusal says nothing was
+// written, names the unrecorded cluster the provider provisioned, and
+// gives its remedy: kind's own CLI under the same context (the
+// delete --recover path cannot be the remedy here — it would erase
+// the very records the refusal just preserved). A dead or absent
+// cache returns nil — the verdict that approves displacing it with
+// this run's own export. A probe abandoned because the caller left is
+// a refusal, never a verdict of death.
+func (c *Client) requireCacheDead(ctx context.Context, plan clusterPlan, tree *state.Tree, kubeconfigPath string, provisionedFresh bool) error {
+	_, found, err := tree.Record(plan.name)
+	if err != nil {
+		return fmt.Errorf("refusing to create %s: reading the state record for %s: %w", plan.name, plan.name, err)
+	}
+	answered, probeErr := kube.EndpointAnswered(ctx, kubeconfigPath)
+	if probeErr != nil {
+		return fmt.Errorf("refusing to create %s: checking whether the cluster its cached kubeconfig names still answers was interrupted: %w",
+			plan.name, probeErr)
+	}
+	if !answered {
+		return nil
+	}
+	if provisionedFresh {
+		if found {
+			return fmt.Errorf(
+				"refusing to create %s: the selected daemon listed a cluster with this name when the create started, but the provider found none and provisioned a fresh one, and the recorded cluster still answers through its state kubeconfig — "+
+					"the endpoint that kubeconfig names is live, so the selected Docker daemon or context may be the wrong one "+
+					"(an answer does not prove which daemon owns the cluster); "+
+					"select the DOCKER_HOST or docker context it was created in and re-run; "+
+					"nothing was written and the record and its cache are intact, but the cluster this run provisioned is not recorded — "+
+					"with the same DOCKER_HOST or docker context selected, remove it with kind (kind delete cluster --name %s)",
+				plan.name, plan.name)
+		}
+		return fmt.Errorf(
+			"refusing to create %s: the selected daemon listed a cluster with this name when the create started, but the provider found none and provisioned a fresh one, and a cached kubeconfig in state still answers — "+
+				"it reaches a cluster kind-ocp does not record (an unmanaged export, or a lost record's leftover), and the endpoint it names is live, "+
+				"so the selected Docker daemon or context may be the wrong one (an answer does not prove which daemon owns the cluster); "+
+				"select the DOCKER_HOST or docker context it was created in and re-run; "+
+				"nothing was written and the cached kubeconfig is intact, but the cluster this run provisioned is not recorded — "+
+				"with the same DOCKER_HOST or docker context selected, remove it with kind (kind delete cluster --name %s)",
+			plan.name, plan.name)
+	}
+	if found {
+		return fmt.Errorf(
+			"refusing to create %s: the selected daemon lists no cluster with this name, but the recorded cluster still answers through its state kubeconfig — "+
+				"the endpoint that kubeconfig names is live, so the selected Docker daemon or context may be the wrong one "+
+				"(an answer does not prove which daemon owns the cluster); "+
+				"select the DOCKER_HOST or docker context it was created in and re-run; "+
+				"nothing was created and the record and its cache are intact",
+			plan.name)
+	}
+	return fmt.Errorf(
+		"refusing to create %s: the selected daemon lists no cluster with this name and no state record exists, but a cached kubeconfig in state still answers — "+
+			"it reaches a cluster kind-ocp does not record (an unmanaged export, or a lost record's leftover), and the endpoint it names is live, "+
+			"so the selected Docker daemon or context may be the wrong one (an answer does not prove which daemon owns the cluster); "+
+			"select the DOCKER_HOST or docker context it was created in and re-run; "+
+			"nothing was created and the cached kubeconfig is intact",
+		plan.name)
+}
+
 // checkReuseCompatible rejects reusing an existing cluster that does not
 // match what this run requests: kind-ocp never removes or upgrades applied
 // layers, so a mismatched reuse would leave layers verify no longer checks.
-// The record must also be bound to the live cluster — an unbound record
-// cannot prove the cluster that now carries the name is the recorded one.
-// Both are rejected; the cluster is kept, never deleted here.
-func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, kubeconfigPath string) (state.Record, error) {
-	rec, found, err := c.store.Record(plan.name)
+// The record must also be bound to the live cluster — a cluster re-created
+// under the same name is a different instance, and an unbound record cannot
+// prove anything about the cluster that now carries the name. Both are
+// rejected; the cluster is kept, never deleted here.
+// stageKubeconfig prepares a private staging path for one cluster's
+// kubeconfig outside the state tree: the provider writes the cluster's
+// export there before any identity check runs, so a refusal can discard
+// the bytes without touching the tree. The path sits in the cluster's
+// own subdirectory of a fresh temp directory — kind would create a
+// missing parent 0755, which the provider's post-write check refuses,
+// so it is made private here instead, keeping the staged path
+// attributable to one cluster. The caller must run the returned cleanup
+// exactly once, on every path: the staged file is a cluster-admin
+// credential.
+func stageKubeconfig(cluster string) (staged string, cleanup func(), err error) {
+	dir, err := os.MkdirTemp("", "kind-ocp-staging-*")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup = func() { _ = os.RemoveAll(dir) }
+	clusterDir := filepath.Join(dir, cluster)
+	if err := os.Mkdir(clusterDir, 0o700); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return filepath.Join(clusterDir, "kubeconfig"), cleanup, nil
+}
+
+func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, tree *state.Tree, staged string) (state.Record, error) {
+	rec, found, err := tree.Record(plan.name)
 	if err != nil {
 		return state.Record{}, err
 	}
@@ -537,7 +844,7 @@ func (c *Client) checkReuseCompatible(ctx context.Context, plan clusterPlan, kub
 				"kind-ocp cannot prove the live cluster is the one it recorded — " +
 				"delete and re-create; " + recoverNote)
 	}
-	live, err := c.clusterInstanceID(ctx, kubeconfigPath)
+	live, err := c.clusterInstanceID(ctx, staged)
 	if err != nil {
 		return state.Record{}, fmt.Errorf("checking cluster identity: %w", err)
 	}
@@ -588,8 +895,14 @@ type DeleteOptions struct {
 }
 
 // ErrUnproven marks a delete refusal where kind-ocp cannot prove it
-// owns a cluster matching the prefix's generated shape. DeleteOptions
-// with Recover set removes exactly what these refusals protect.
+// owns a cluster matching the prefix's generated shape: a candidate
+// without a record, an unbound record, or an identity mismatch.
+// DeleteOptions with Recover set removes exactly the candidates these
+// refusals protected. The empty-daemon refusal — recorded clusters
+// that still answer while the selected daemon lists no candidate — is
+// a plain error instead: --recover would erase the records without
+// removing any cluster there, so its remedy is the wrong-context fix
+// the refusal itself names.
 var ErrUnproven = errors.New("cannot prove kind-ocp owns every cluster matching this prefix")
 
 // recoverNote names the recovery path in every create refusal whose
@@ -608,17 +921,82 @@ const deleteRecovery = "nothing was deleted; re-run delete with --recover to rem
 // touched. Both halves are idempotent (AC-1.5).
 //
 // Deletion is proof-required: a live cluster is removed only when its state
-// record exists and is bound to the live instance, and every matching
-// cluster is proven before anything is deleted, so one unproven candidate
-// aborts the all-or-nothing run wrapping ErrUnproven and naming --recover.
-// Records whose clusters are already gone are cleaned up with the tree.
-// DeleteOptions with Recover set removes every matching cluster without
-// the proof — the recovery path for interrupted creates.
+// record exists and is bound to the live cluster through both identities —
+// the control-plane container the runtime reports for the candidate on the
+// selected daemon, and the kube-system UID read through the kubeconfig the
+// provider exports for that candidate. The container comparison binds the
+// proof to the Docker objects this run would delete: kind derives the
+// export's endpoint and CA from the candidate's own container, so a
+// matching UID alone is data the candidate can serve, while the container
+// ID was assigned by the runtime at create and recorded then — a candidate
+// whose control-plane container is not the recorded one refuses before its
+// export is even requested. The state-tree kubeconfig is not the identity
+// channel for candidates, because it can still reach a cluster on another
+// daemon. That export is foreign data — kind preserves
+// the user fields of the admin.conf inside the candidate's control-plane
+// node — so the proof loads it through a restricted reader that accepts only
+// the fields kind's export writes and refuses everything else (an exec
+// credential plugin, a host file reference, a proxy or TLS override) before
+// any credential resolution or request: a candidate cannot execute or read
+// on this machine before the ownership comparison refuses the delete. The
+// verified container rides through the destructive call itself: the
+// provider's deletion selects the cluster's node containers as immutable
+// runtime IDs, refuses unless the verified container is among them, and
+// removes exactly those IDs without resolving names — a candidate
+// replaced mid-run, after its proof or between one deletion and the next,
+// stops the run instead of being deleted by name behind the proof.
+// Every matching cluster is proven before
+// anything is deleted, so the run is all-or-nothing: a same-named foreign
+// cluster leaves both the cluster and the local records intact, and so does
+// a wrong Docker context — a candidate it lists fails the container or
+// instance proof,
+// and an empty candidate list falls to the recorded-cluster probe, which
+// runs only then (a daemon that lists a proven candidate while another
+// record's cluster lives elsewhere still cleans the whole tree). Each
+// candidate's cached kubeconfig is preflighted as tree content too — a
+// missing cache is fine, an existing one must be a private, caller-owned
+// regular file — and the provider's removal is never handed the
+// package-owned cache: the verified path never touches any kubeconfig at
+// all (it removes containers by ID), and the name-only recovery path is
+// handed a scratch path outside the state tree whose file never exists —
+// kind's own delete attempts its kubeconfig work first, removes the nodes
+// even when that work fails, and returns the saved error only afterwards,
+// so a cache kind can read but not rewrite (an unknown mapping with a
+// null key, a read-only mode, a stale lock) would delete the nodes and
+// then fail the run — and reading the cache could not foretell the
+// rewrite. The cache's content therefore never gates the deletion, and
+// the whole tree is removed on success anyway. One unproven candidate aborts the run
+// wrapping ErrUnproven and naming its remedy: the wrong-context one
+// (DOCKER_HOST / docker context) for a container or instance mismatch,
+// --recover for intentional removal. When the selected daemon lists no matching candidate
+// but a cached kubeconfig still answers — recorded or not — the run
+// refuses the same way instead of erasing the tree — an answer means the
+// endpoint it names is live, so the selected Docker daemon or
+// context may be the wrong one; it does not prove which daemon owns the
+// cluster, or that its identity matches the record.
+// A plain run whose context was canceled or expired keeps the
+// records: a probe read that fails because of that reads as interrupted,
+// not dead, and the run checks its context before the cleanup and
+// refuses to remove the state tree once it is done — a check before
+// the cleanup, not a guard against a cancel landing inside it.
+// Records whose clusters are already gone (removed outside
+// kind-ocp) are cleaned up with the tree. DeleteOptions with Recover set
+// removes every matching cluster without the proof — the recovery path for
+// interrupted creates — returning what it removed.
 //
-// The state boundary is checked before any lifecycle side effect, and the
-// deletion stays pinned to the verified tree (held open and compared before
-// every handoff and cleanup), so a tree replaced mid-deletion — or state
-// appearing where none existed — is a refusal, never a tree to touch.
+// The state boundary is checked before any lifecycle side effect: a state
+// directory that exists but is not verifiably kind-ocp state is never
+// removed, so delete refuses to run rather than strand unrecognized state
+// behind the clusters. The deletion stays pinned to the verified tree — the
+// directory is held open and compared before every tree read, before every
+// cluster deletion, and before cleanup — so a tree that replaces it at the
+// same path mid-deletion (or an ancestor alias re-pointed) is a refusal,
+// never a tree to write into or remove; the pre-deletion check re-verifies
+// the configured resolution too, so a tree swapped while the proof was
+// reading identities stops the run before the destructive handoff instead
+// of surfacing from the cleanup after the clusters are gone. Delete writes
+// nothing into the state tree; a run whose state root never existed holds
+// no tree and removes nothing.
 func (c *Client) Delete(ctx context.Context, opts ...DeleteOptions) ([]string, error) {
 	recover := false
 	for _, o := range opts {
@@ -643,27 +1021,100 @@ func (c *Client) Delete(ctx context.Context, opts ...DeleteOptions) ([]string, e
 	// Sorted: the run is all-or-nothing, so its refusal names the
 	// first unproven candidate deterministically.
 	sort.Strings(candidates)
+	// The cached-kubeconfig preflight, both for the proof-required run
+	// and for --recover: an existing cache must be a private,
+	// caller-owned regular file. The refusal is a plain error —
+	// --recover meets the same wall, because the refusal protects the
+	// tree's integrity, not the ownership proof. The cache's content is
+	// deliberately not read: nothing in this run decodes it, so only
+	// its fitness as tree content is checked.
+	for _, name := range candidates {
+		if _, err := removal.CheckKubeconfig(name); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // no cache: nothing to preflight
+			}
+			return nil, fmt.Errorf("refusing to delete: the kubeconfig cached for %s is not a private, caller-owned file: %w; nothing was deleted",
+				name, err)
+		}
+	}
+	// The proof's verified targets: each proven candidate's
+	// control-plane container ID, handed into that candidate's
+	// deletion, where the node selection that supplies the removed
+	// containers' immutable IDs validates it. Recover leaves it empty —
+	// it waives the proof, so its removal stays name-only.
+	var verifiedTargets map[string]string
 	if !recover {
-		if err := c.proveOwnership(ctx, removal, candidates); err != nil {
+		verifiedTargets, err = c.proveOwnership(ctx, removal, candidates)
+		if err != nil {
 			return nil, err
 		}
 	}
 	var deleted []string
-	for _, name := range candidates {
-		// The kubeconfig path is resolved and preflighted under the tree
-		// this deletion is pinned to, before it reaches the provisioner:
-		// kind's locking creates a missing parent directory 0755 — which
-		// the boundary checks would (rightly) refuse. Remove clears
-		// whatever this had to create.
-		kubeconfigPath, err := removal.KubeconfigPath(name)
+	// The handoff target exists only on the recovery path: kind's own
+	// name-only delete attempts its kubeconfig work (lock, read, strip,
+	// write back) against the path it is handed, so --recover gets a
+	// scratch path in a fresh private directory outside the state tree
+	// whose file never exists — kind reads an empty config there, writes
+	// nothing back, and never falls back to $KUBECONFIG or
+	// ~/.kube/config. The verified path removes containers by ID and
+	// never reads a kubeconfig, so it is handed no path at all.
+	handoff := ""
+	if recover && len(candidates) > 0 {
+		dir, err := os.MkdirTemp("", "kind-ocp-delete-handoff-*")
 		if err != nil {
-			return deleted, err
+			return nil, err
 		}
-		if err := c.prov.Delete(ctx, name, kubeconfigPath); err != nil {
+		defer func() { _ = os.RemoveAll(dir) }()
+		handoff = filepath.Join(dir, "kubeconfig")
+	}
+	for _, name := range candidates {
+		// The proof above read the tree this removal verified; a state
+		// root replaced or re-pointed since (mid-proof, or between one
+		// handoff and the next) must stop the run before the handoff —
+		// the cleanup's own refusal would come after the clusters are
+		// already gone. Plain runs and --recover both pass here.
+		if err := removal.CheckPinned(); err != nil {
+			return deleted, fmt.Errorf("refusing to delete: %w", err)
+		}
+		// The verified target rides through the destructive call itself:
+		// the provider's node selection validates it in the same step
+		// that supplies the immutable container IDs it removes, so a
+		// candidate replaced since its proof — mid-proof, or between one
+		// deletion and the next — refuses inside the handoff instead of
+		// being deleted by name behind the proof, and a selection that
+		// reports nothing at all is that same refusal: the proof and
+		// the handoff each resolve the active context on their own, so
+		// an empty answer after the proof is a moved context or a
+		// moved target, never evidence the verified cluster is gone —
+		// the tree stays for a re-run. Recover passes no target: it
+		// waived
+		// the proof, so its removal stays name-only.
+		expected := ""
+		if !recover {
+			expected = verifiedTargets[name]
+		}
+		if err := c.prov.Delete(ctx, name, handoff, expected); err != nil {
+			if errors.Is(err, provider.ErrTargetReplaced) {
+				return deleted, fmt.Errorf("refusing to delete: the verified control-plane container of %s is not among the containers the removal selected "+
+					"(the cluster was replaced or removed after the proof verified it, or the active Docker context changed between the proof and the removal); "+
+					"if the selected Docker context is wrong, select the DOCKER_HOST or docker context it was created in and re-run; "+
+					"otherwise re-run delete to re-prove what remains, or --recover to remove it without the proof", name)
+			}
 			return deleted, err
 		}
 		deleted = append(deleted, name)
 		c.log.Info("deleted kind cluster", "cluster", name)
+	}
+	// A plain run whose caller left keeps the records at this check:
+	// whatever the proof could not finish checking may still back a
+	// live cluster, so the refusal keeps the tree and a re-run
+	// completes the cleanup. Recover keeps its contract — the proof
+	// was waived up front, so nothing is left unvouched-for by
+	// stopping here.
+	if !recover {
+		if err := ctx.Err(); err != nil {
+			return deleted, fmt.Errorf("refusing to delete: the run was canceled before its cleanup: %w", err)
+		}
 	}
 	if err := removal.Remove(); err != nil {
 		return deleted, err
@@ -673,40 +1124,184 @@ func (c *Client) Delete(ctx context.Context, opts ...DeleteOptions) ([]string, e
 
 // proveOwnership refuses the delete run when any candidate cannot be
 // proven kind-ocp's own: its state record must exist, be bound to a
-// cluster instance, and match the live cluster's identity read through
-// the state-tree kubeconfig. It runs before anything is deleted, so
-// the run is all-or-nothing: one unproven candidate leaves every
-// cluster and the whole state tree in place. Every refusal wraps
-// ErrUnproven and names the recovery path.
-func (c *Client) proveOwnership(ctx context.Context, removal *state.Removal, candidates []string) error {
+// cluster instance, and match both of the live cluster's identities —
+// the control-plane container the runtime reports for the candidate on
+// the selected daemon, and the instance UID read through the kubeconfig
+// the provider exports for it. The container comparison is the binding
+// to the Docker objects this run would delete: kind's export derives
+// its endpoint and CA from the candidate's own container (kind v0.33.0
+// even takes the endpoint from a container label when one is present),
+// so the UID a matching endpoint serves is data the candidate chose —
+// a foreign candidate can authenticate and serve the recorded UID, and
+// without the container comparison the delete would remove the foreign
+// cluster and erase the records behind that answer. The container ID is
+// assigned by the runtime at create and immutable, so a candidate whose
+// control-plane container is not the recorded one refuses, whatever its
+// kubeconfig says; the container check runs before the export is even
+// requested. The export remains foreign data (kind preserves the user
+// fields of the admin.conf inside the candidate's control-plane node),
+// so it is loaded through the restricted reader, never as trusted
+// client-go configuration: an exec credential plugin, a host file
+// reference, or a candidate-controlled proxy or TLS override in it
+// refuses the run before anything resolves or runs on this machine.
+// The state-tree kubeconfig is not the identity channel for candidates:
+// it can still reach the recorded cluster on another daemon, so a match
+// through it proves nothing about what this run would remove. With no
+// candidate at all, a cached kubeconfig that still answers — recorded
+// or not — means the tree may hold the only local export of a live
+// cluster under another daemon or context, and the run refuses rather
+// than erase it, while a dead kubeconfig beside an empty candidate
+// list is the genuinely-gone case whose cleanup must keep working. The proof runs
+// before anything is deleted, so the run is all-or-nothing: one
+// unproven candidate leaves every cluster and the whole state tree in
+// place. The candidate refusals wrap ErrUnproven and name the
+// wrong-context remedy for an identity mismatch and --recover for
+// intentional removal; the preflight and cancellation refusals are
+// plain errors — --recover delivers neither, and a canceled run's
+// remedy is a re-run. The returned map carries each proven candidate's
+// verified container ID to the deletion loop, which passes it into the
+// provider's removal: the node selection there validates it and
+// removes the selected immutable IDs, never names.
+func (c *Client) proveOwnership(ctx context.Context, removal *state.Removal, candidates []string) (map[string]string, error) {
+	verified := make(map[string]string, len(candidates))
 	for _, name := range candidates {
 		rec, found, err := removal.Record(name)
 		if err != nil {
-			return fmt.Errorf("refusing to delete: %w: reading the state record for %s failed: %w",
+			return nil, fmt.Errorf("refusing to delete: %w: reading the state record for %s failed: %w",
 				ErrUnproven, name, err)
 		}
 		if !found {
-			return fmt.Errorf("refusing to delete: %w: cluster %s matches the generated shape for prefix %q but has no kind-ocp state record (another Docker context, a foreign cluster, or an interrupted create); %s",
+			return nil, fmt.Errorf("refusing to delete: %w: cluster %s matches the generated shape for prefix %q but has no kind-ocp state record (another Docker context, a foreign cluster, or an interrupted create); %s",
 				ErrUnproven, name, c.cfg.Prefix, deleteRecovery)
 		}
 		if rec.InstanceID == "" {
-			return fmt.Errorf("refusing to delete: %w: the state record for %s is not bound to a cluster instance (its create run was interrupted before the cluster identity was recorded); %s",
+			return nil, fmt.Errorf("refusing to delete: %w: the state record for %s is not bound to a cluster instance (its create run was interrupted before the cluster identity was recorded); %s",
 				ErrUnproven, name, deleteRecovery)
 		}
-		kubeconfigPath, err := removal.CheckKubeconfig(name)
+		if rec.ControlPlaneContainerID == "" {
+			return nil, fmt.Errorf("refusing to delete: %w: the state record for %s is not bound to the cluster's control-plane container (it predates the binding; create does not establish it on reuse, so select the DOCKER_HOST or docker context it was created in if the selected one is wrong); %s",
+				ErrUnproven, name, deleteRecovery)
+		}
+		liveContainer, err := c.prov.ControlPlaneContainerID(ctx, name)
 		if err != nil {
-			return fmt.Errorf("refusing to delete: %w: reading the identity of %s through its state kubeconfig failed: %w; %s",
+			return nil, fmt.Errorf("refusing to delete: %w: resolving the control-plane container of %s failed: %w; %s",
 				ErrUnproven, name, err, deleteRecovery)
 		}
-		live, err := c.clusterInstanceID(ctx, kubeconfigPath)
+		if liveContainer != rec.ControlPlaneContainerID {
+			return nil, fmt.Errorf("refusing to delete: %w: the live cluster %s is not the instance create recorded (its control-plane container does not match the record; it was probably deleted and re-created outside kind-ocp, or this is another Docker context's cluster); if the selected Docker context is wrong, select the DOCKER_HOST or docker context it was created in and re-run; if removing this cluster is intended, %s",
+				ErrUnproven, name, deleteRecovery)
+		}
+		verified[name] = liveContainer
+		live, err := c.candidateInstanceID(ctx, name)
 		if err != nil {
-			return fmt.Errorf("refusing to delete: %w: reading the identity of %s failed: %w; %s",
+			return nil, fmt.Errorf("refusing to delete: %w: reading the identity of %s through the kubeconfig the provider exported for it failed: %w; %s",
 				ErrUnproven, name, err, deleteRecovery)
 		}
 		if live != rec.InstanceID {
-			return fmt.Errorf("refusing to delete: %w: the live cluster %s is a different instance than the one in state (it was probably deleted and re-created outside kind-ocp, or this is another Docker context's cluster); %s",
+			return nil, fmt.Errorf("refusing to delete: %w: the live cluster %s is a different instance than the one in state (it was probably deleted and re-created outside kind-ocp, or this is another Docker context's cluster); if the selected Docker context is wrong, select the DOCKER_HOST or docker context it was created in and re-run; if removing this cluster is intended, %s",
 				ErrUnproven, name, deleteRecovery)
 		}
+	}
+	if len(candidates) > 0 {
+		return verified, nil
+	}
+	return nil, c.refuseWhenCachedClustersLive(ctx, removal)
+}
+
+// candidateInstanceID reads the candidate's instance identifier through
+// the provider's own view of it: the kubeconfig the provider exports
+// for the candidate on the selected daemon, written to a private temp
+// directory outside the state tree and removed after the read. What
+// the provider exports is the cluster the provider would delete; the
+// state-tree kubeconfig can still reach a cluster on another daemon
+// and proves nothing about that. The export is foreign data — kind
+// preserves the user fields of the admin.conf inside the candidate's
+// control-plane node — so it is loaded through the restricted reader,
+// which refuses every field kind's export does not write (an exec
+// credential plugin, a host file reference, a proxy or TLS override)
+// before any credential resolution or request, and builds the client
+// from the https endpoint and the embedded CA and client cert/key
+// alone.
+func (c *Client) candidateInstanceID(ctx context.Context, name string) (string, error) {
+	dir, err := os.MkdirTemp("", "kind-ocp-delete-proof-*")
+	if err != nil {
+		return "", err
+	}
+	// Always removed, refusal or success: the exported file is a
+	// cluster-admin credential.
+	defer func() { _ = os.RemoveAll(dir) }()
+	path := filepath.Join(dir, "kubeconfig")
+	if err := c.prov.ExportKubeconfig(ctx, name, path); err != nil {
+		return "", err
+	}
+	cs, err := c.proofClientset(path)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeouts.NodeReady)
+	defer cancel()
+	return kube.ClusterInstanceID(ctx, cs)
+}
+
+// refuseWhenCachedClustersLive guards the empty-candidate case: the
+// selected daemon lists no cluster matching the prefix's generated
+// shape, so the tree is about to be erased as "genuinely gone" — unless
+// one of its cached kubeconfigs still answers, recorded or not, which
+// means the endpoint that kubeconfig names is live, so the selected
+// daemon or context may be the wrong one — an answer does not
+// establish which daemon owns the cluster, or that its identity
+// matches the record — and the run refuses rather than erase the tree.
+// The probe enumerates caches, not records: a cache with no record
+// beside it is the interrupted first create's shape (create publishes
+// its export before the record write, so a run that dies or fails
+// between the two leaves an answering cache nothing names), and the
+// `kubeconfig` command's export and a lost record's leftover are the
+// same shape — erasing an answering cache removes the only local
+// export of a live cluster. The probe is header-based: liveness is
+// the receipt of an HTTP response, whatever its status or body,
+// because an answer this credential cannot turn into a read (a 401,
+// a 403, a body that dies mid-transmission, a 200 nothing could
+// decode) still proves the endpoint live — and no UID is read through
+// the state kubeconfig at all, so nothing about the answer's content
+// can flip the verdict. A cache that is absent, unverifiable, or that
+// does not answer counts as dead, so the genuinely-gone cleanup keeps
+// working even when the original daemon is down; an endpoint that
+// never returns headers — connection refused, no route, a failed TLS
+// handshake, silence past the probe's own bound — reads as dead too.
+// Caches are probed in sorted order and the first refusal
+// short-circuits, so it names one deterministic offender. The refusal
+// is a plain error, not ErrUnproven: --recover would erase the tree —
+// an answering cache included — without removing any cluster from the
+// selected daemon, so the remedy the refusal names — the
+// wrong-context fix — is the only real one. A run whose caller
+// canceled or timed out is a refusal, not a verdict: a probe
+// abandoned because the caller's context ended is not evidence the
+// cache is dead, so the check stops and fails closed with the
+// context error.
+func (c *Client) refuseWhenCachedClustersLive(ctx context.Context, removal *state.Removal) error {
+	names, err := removal.KubeconfigNames()
+	if err != nil {
+		return fmt.Errorf("refusing to delete: reading the cached kubeconfigs through the state tree failed: %w", err)
+	}
+	for _, name := range names {
+		kubeconfigPath, err := removal.CheckKubeconfig(name)
+		if err != nil {
+			continue // absent or unverifiable: dead
+		}
+		answered, probeErr := kube.EndpointAnswered(ctx, kubeconfigPath)
+		if probeErr != nil {
+			// The probe reached no verdict because the caller left:
+			// reading "no answer" into "genuinely gone" would erase a
+			// kubeconfig a live cluster still needs.
+			return fmt.Errorf("refusing to delete: checking whether the kubeconfig cached for %s still answers was interrupted: %w",
+				name, probeErr)
+		}
+		if answered {
+			return fmt.Errorf(
+				"refusing to delete: no cluster matching the generated shape for prefix %q exists on the selected daemon, but the kubeconfig cached for %s still answers — the endpoint it names is live (any answer counts: a forbidden or unauthorized one, or one whose body cannot be read, proves the endpoint live), so the selected Docker daemon or context may be the wrong one (an answer does not prove which daemon owns the cluster); select the DOCKER_HOST or docker context it was created in and re-run; nothing was deleted and the state tree is intact",
+				c.cfg.Prefix, name)
+		}
+		// No answer: dead. Keep probing the remaining caches.
 	}
 	return nil
 }
@@ -789,18 +1384,29 @@ type CheckResult struct {
 // failing check is a FAIL with detail; only structural problems (unknown
 // cluster name, no clusters at all) return an error.
 //
-// The whole-prefix form is the audit form: it opens with the cluster-count
-// assertion — every cluster the last create set out to build, per the
-// expectation create persisted, must be in the inventory — so a cluster
-// whose container and record both vanished FAILs instead of dropping out
-// of the checks, and it runs before the empty-inventory refusal so that
-// FAIL is not hidden behind a structural error. The named form runs no
-// count assertion. Management state is explicit: unmanaged FAILs
-// "managed-state", an unfinished create FAILs "create-status", a record
-// not bound to the live instance FAILs "instance-id". Every record-derived
-// check reads one current record snapshot after selection, so a record
-// replaced mid-verify fails against current state, never passes checks
-// written for stale data.
+// The whole-prefix form (no names) is the audit form: it opens with the
+// cluster-count assertion — every cluster the last create set out to build,
+// per the expectation create persisted, must be in the inventory — so a
+// cluster whose container and state record both vanished FAILs instead of
+// dropping out of the checks. The assertion runs before the empty-inventory
+// refusal, so with every cluster vanished the FAIL is not hidden behind a
+// structural error. The named form keeps targeted semantics and runs no
+// count assertion.
+//
+// Verify reports management state explicitly: an unmanaged cluster FAILs
+// "managed-state", an unfinished create FAILs "create-status", and a record
+// not bound to the live cluster instance FAILs "instance-id". A bound
+// record whose live control-plane container is not the recorded one FAILs
+// "control-plane-container": the UID the instance check compared is data
+// the candidate served through its own export, so the container binding
+// is what ties the verified cluster to the Docker objects — the same
+// binding create's reuse and delete's proof require — and both identity
+// FAILs stop the cluster's remaining checks (meaningless against a
+// cluster the record does not describe) before the staged kubeconfig is
+// published into the cache. Every
+// record-derived check reads one current record snapshot after selection,
+// so a record removed or replaced mid-verify fails against current state
+// instead of passing checks written for stale data.
 func (c *Client) Verify(ctx context.Context, names []string) ([]CheckResult, error) {
 	infos, err := c.List(ctx)
 	if err != nil {
@@ -869,9 +1475,22 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		return results, vc
 	}
 
-	// Make sure the kubeconfig exists in state even for clusters kind-ocp
-	// did not create this run.
-	kubeconfigPath, err := c.store.KubeconfigPath(info.Name)
+	// The cache path is resolved (and preflighted) first — an unsafe
+	// existing cache refuses before any provider call — and the whole
+	// per-cluster operation is bound to that one verified tree: the
+	// record read and the publish below resolve through it and never
+	// through the configured state root again, and the publish refuses
+	// outright when the configured root no longer resolves to it, so an
+	// ancestor alias re-pointed mid-verify can neither swap the record
+	// under the identity checks nor carry their approved bytes into
+	// another tree. The candidate's kubeconfig is exported to a staging
+	// path outside the state tree and read from there: publishing it
+	// into the cache before the record's identity checks pass would let
+	// a same-named foreign cluster overwrite the kubeconfig that
+	// protects the recorded cluster from the empty-daemon cleanup. It is
+	// published only after the checks bind it to the cluster the record
+	// names.
+	tree, err := c.store.OpenTree()
 	if err != nil {
 		results = append(results, CheckResult{
 			Cluster: info.Name,
@@ -881,8 +1500,30 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		})
 		return results, vc
 	}
-	vc.kubeconfigPath = kubeconfigPath
-	if err := c.prov.ExportKubeconfig(ctx, info.Name, kubeconfigPath); err != nil {
+	kubeconfigPath, err := tree.KubeconfigPath(info.Name)
+	if err != nil {
+		results = append(results, CheckResult{
+			Cluster: info.Name,
+			Check:   "kubeconfig",
+			Status:  StatusFail,
+			Detail:  err.Error(),
+		})
+		return results, vc
+	}
+	staged, discardStaged, err := stageKubeconfig(info.Name)
+	if err != nil {
+		results = append(results, CheckResult{
+			Cluster: info.Name,
+			Check:   "kubeconfig",
+			Status:  StatusFail,
+			Detail:  err.Error(),
+		})
+		return results, vc
+	}
+	// Always run, refusal or success: the staged file is a
+	// cluster-admin credential.
+	defer discardStaged()
+	if err := c.prov.ExportKubeconfig(ctx, info.Name, staged); err != nil {
 		results = append(results, CheckResult{
 			Cluster: info.Name,
 			Check:   "kubeconfig",
@@ -892,13 +1533,16 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		return results, vc
 	}
 
-	// The readiness LIST runs before the record is read, and the record's
-	// worker expectation is applied to its collected result after the
-	// read: one LIST, one record read, so a record that vanishes or
-	// changes during the LIST fails against current state, never passes
-	// checks written for a stale snapshot.
-	readyResult, readyCount := c.checkNodesReady(ctx, info, kubeconfigPath)
-	rec, found, err := c.store.Record(info.Name)
+	// The readiness LIST runs before the record is read, and the
+	// record's worker expectation is applied to its collected result
+	// after the read: a record that vanishes or changes during the
+	// LIST must FAIL managed-state against current state, never pass
+	// checks written for a stale snapshot. One LIST, one record read.
+	// The readiness check still runs on every running cluster: a
+	// record that cannot be read leaves its own one-node minimum and
+	// fails managed-state just below.
+	readyResult, readyCount := c.checkNodesReady(ctx, info, staged)
+	rec, found, err := tree.Record(info.Name)
 	if err == nil && found && readyResult.Status == StatusPass && readyCount < rec.Workers+1 {
 		readyResult.Status = StatusFail
 		readyResult.Detail = fmt.Sprintf("%d node(s) Ready, want at least %d — the state record says this cluster was created with %d worker node(s) and a recorded node no longer answers; delete and re-create", readyCount, rec.Workers+1, rec.Workers)
@@ -925,11 +1569,79 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		return results, vc
 	}
 
-	recordResults, stop := c.checkRecordIdentity(ctx, info.Name, rec, kubeconfigPath)
+	recordResults, stop := c.checkRecordIdentity(ctx, info.Name, rec, staged)
 	results = append(results, recordResults...)
 	if stop {
 		return results, vc
 	}
+	// The publish's other gate: the recorded control-plane container.
+	// The instance UID the checks above compared is data the candidate
+	// served through its own export, and a same-named cluster restored
+	// from the same Kubernetes data can report the recorded UID under a
+	// different control-plane container — so a bound record must also
+	// carry the live container before the staged kubeconfig may replace
+	// the cache, the same binding create's reuse and delete's proof
+	// require. A record without the binding predates it and keeps the
+	// UID-only check — verify can no more establish the container than
+	// create can on reuse (§3.4).
+	if rec.ControlPlaneContainerID != "" {
+		container, cerr := c.prov.ControlPlaneContainerID(ctx, info.Name)
+		if cerr != nil {
+			results = append(results, CheckResult{
+				Cluster: info.Name,
+				Check:   "control-plane-container",
+				Status:  StatusFail,
+				Detail:  fmt.Sprintf("resolving the control-plane container: %v", cerr),
+			})
+			return results, vc
+		}
+		if container != rec.ControlPlaneContainerID {
+			results = append(results, CheckResult{
+				Cluster: info.Name,
+				Check:   "control-plane-container",
+				Status:  StatusFail,
+				Detail: "the live cluster's control-plane container is not the one its record is bound to " +
+					"(it was probably deleted and re-created outside kind-ocp, or this is another Docker context's cluster); " +
+					"select the DOCKER_HOST or docker context it was created in and re-run, " +
+					"otherwise delete and re-create; the cached kubeconfig was left untouched",
+			})
+			return results, vc
+		}
+	}
+	// The legacy check is a check, not authorization to publish: its
+	// match is candidate-served data a same-named restore can pass, so
+	// a record without the container binding publishes the staged
+	// kubeconfig only where no cache exists. An existing cache stays:
+	// it names the endpoint the empty-daemon delete probe reads, and
+	// replacing it with a restore's endpoint would let that later
+	// delete read the original cluster's live endpoint as dead and
+	// erase the records behind it.
+	publish := true
+	if rec.ControlPlaneContainerID == "" {
+		_, statErr := os.Stat(kubeconfigPath)
+		publish = os.IsNotExist(statErr)
+	}
+	// The staged kubeconfig described the cluster the record is bound
+	// to: publish it so the cache exists for later runs, and bind this
+	// verified cluster to the cache path the cross-cluster check and
+	// the layers read. A cluster whose record did not verify keeps
+	// whatever cache was there before — including none. A legacy record
+	// that kept an existing cache publishes nothing: the layers and the
+	// cross-cluster check read the cache that stayed, which still names
+	// the endpoint the record described when that cache was published —
+	// the endpoint the empty-daemon delete probe protects.
+	if publish {
+		if err := tree.PublishKubeconfig(info.Name, staged); err != nil {
+			results = append(results, CheckResult{
+				Cluster: info.Name,
+				Check:   "kubeconfig",
+				Status:  StatusFail,
+				Detail:  err.Error(),
+			})
+			return results, vc
+		}
+	}
+	vc.kubeconfigPath = kubeconfigPath
 	// The record is bound to the live cluster: this cluster may take
 	// part in the cross-cluster check, and the check's mutations stay
 	// bound to exactly this instance.
@@ -1132,11 +1844,17 @@ func (c *Client) checkNodesReady(ctx context.Context, info ClusterInfo, kubeconf
 // reach a state path.
 //
 // The cached copy is returned only after it verifies as a private,
-// caller-owned regular file (store.CheckKubeconfig), and the re-exported
-// copy must verify to exactly the path the export wrote: a state root that
-// moved during the export means the verified file is some other tree's
-// cache, so the answer is a refusal naming both trees, never a path into a
-// tree the call did not export into.
+// caller-owned regular file (store.CheckKubeconfig); the returned path is
+// the symlink-resolved path that was verified. The re-exported copy is
+// verified the same way, and the verification must return exactly the path
+// the export wrote: a state root that moved during the export means the
+// verified file is some other tree's pre-existing cache, so the answer is a
+// refusal naming both trees, never a path into a tree the call did not
+// export into. The re-export also refuses when the record is bound to a
+// control-plane container the live cluster does not carry: that live
+// cluster is a foreign same-named one, and caching its kubeconfig would
+// overwrite the cache that protects the recorded cluster from the
+// empty-daemon cleanup.
 func (c *Client) Kubeconfig(ctx context.Context, name string) (string, error) {
 	if !config.IsGeneratedClusterName(c.cfg.Prefix, name) {
 		return "", fmt.Errorf("unknown cluster %q (clusters for prefix %q are named %s-<i>)", name, c.cfg.Prefix, c.cfg.Prefix)
@@ -1159,6 +1877,27 @@ func (c *Client) Kubeconfig(ctx context.Context, name string) (string, error) {
 		_, recFound, _ := c.store.Record(name)
 		if !recFound {
 			return "", fmt.Errorf("unknown cluster %q (no state record and no live cluster; prefix %q)", name, c.cfg.Prefix)
+		}
+	}
+	// The re-export would overwrite the cache — the cache delete's
+	// empty-daemon probe reads — so a bound record whose live container
+	// does not match refuses instead: the live cluster is a foreign
+	// same-named one, and its kubeconfig must not become the recorded
+	// cluster's cache. A record without the binding cannot prove either
+	// way and keeps the export.
+	if found {
+		if rec, recFound, _ := c.store.Record(name); recFound && rec.ControlPlaneContainerID != "" {
+			container, cerr := c.prov.ControlPlaneContainerID(ctx, name)
+			if cerr != nil {
+				return "", cerr
+			}
+			if container != rec.ControlPlaneContainerID {
+				return "", fmt.Errorf(
+					"refusing to re-export the kubeconfig for %s: the live cluster's control-plane container is not the one its record is bound to "+
+						"(this is another Docker context's cluster, or the cluster was deleted and re-created outside kind-ocp); "+
+						"select the DOCKER_HOST or docker context it was created in and re-run; the cached kubeconfig was left untouched",
+					name)
+			}
 		}
 	}
 	path, err = c.store.KubeconfigPath(name)

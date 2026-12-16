@@ -51,8 +51,18 @@ lint:
 ## the Compliance Operator with its catalog, operator, scanner, and
 ## content images, and drives one ocp4-cis scan to results before the
 ## custom-pool lifecycle's bounded waits.
+
+## integration-tls: the tagged Docker-CLI TLS regression in
+## internal/provider/kind — the real CLI against a loopback TLS
+## listener in an isolated DOCKER_CONFIG. No daemon, no cluster,
+## seconds not hours; skipped where the docker CLI is missing. It
+## stays a separate target because the ci contract pins the
+## integration recipe to ./test/integration/... exactly, and the
+## regression lives in the provider package.
 integration:
 	$(GO) test -tags integration -count=1 -v -timeout 180m ./test/integration/...
+integration-tls:
+	$(GO) test -tags integration -count=1 -v -timeout 10m ./internal/provider/kind
 
 ## integration-core-1 … integration-core-4: the every-PR share of the
 ## integration suite, sharded across four CI runners — every
@@ -84,7 +94,7 @@ integration:
 SHARD_1_TESTS := ^TestImageOverridesRedMachineConfigOperatorCreate$$|^TestCIContractMutations$$|^TestCIContractHolds$$|^TestReadCIWorkflowPaths$$
 SHARD_2_TESTS := ^TestCreateCountThreeConcurrent$$|^TestCreateDefaultCountFullProfileAndVerify$$|^TestCreateWithRouteShimLayer$$|^TestSameNameReplacementRejected$$|^TestRouteShimWithoutPlatformObjects$$|^TestCreateWithSCCAdmissionLayer$$|^TestInterruptedCreateReplacementRejected$$|^TestLayerFailureRetryConvergesSameInstance$$|^TestAssertRuleGroupLoadedRetriesTransientFailure$$|^TestAssertRuleGroupLoadedDeadlineNamesReadError$$|^TestAssertRuleGroupLoadedBoundsStalledRead$$
 SHARD_3_TESTS := ^TestImageOverridesGreenSidecarCreate$$|^TestMachineConfigLayer$$|^TestMachineConfigLayerWithWorkerNode$$|^TestCreateWithPlatformObjectsLayer$$|^TestCreateWithOpenshiftAPICRDsLayer$$|^TestCreateWithDuplicatedWatchedNamespaces$$|^TestSecondCreateWithoutCacheAndNetwork$$|^TestDaemonPreflightBoundedQueryFailsClosed$$|^TestFailureDiagnosticsBoundsAndOrder$$|^TestTruncateCutsAndMarks$$|^TestSummarizePodsNamesPullProblems$$|^TestSummarizePodsCannotHidePullFailures$$|^TestSummarizeEventsBoundsAndTruncates$$|^TestParseDockerSize$$|^TestHostDiskHeadroomAdvisory$$|^TestDaemonPreflightWarnsOnLowHostDisk$$|^TestDaemonPreflightWarnsOnForeignSuiteToken$$|^TestDaemonPreflightShortCircuitsOnOrphan$$|^TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete$$|^TestDaemonPreflightIgnoresForeignPrefixes$$|^TestDaemonPreflightFailedVerdictNeverMutates$$|^TestDaemonHeadroomNamesVolumeRemedy$$
-SHARD_4_TESTS := ^TestCreateWithMonitoringLayer$$|^TestImageOverridesGreenServiceCAOperatorCreate$$|^TestServiceCALayer$$|^TestCreateDeleteLifecycleMinimal$$|^TestCreateWithConfigOpenshiftAndNodeLabels$$|^TestCreateWithOLMLayer$$|^TestFailedCreateCleanupLeavesNothing$$|^TestDaemonPreflightWedgedStoreQueryWarnsOnly$$|^TestAssertRuleGroupLoadedDeadlineNamesLoadedGroups$$
+SHARD_4_TESTS := ^TestCreateWithMonitoringLayer$$|^TestImageOverridesGreenServiceCAOperatorCreate$$|^TestServiceCALayer$$|^TestCreateDeleteLifecycleMinimal$$|^TestCreateWithConfigOpenshiftAndNodeLabels$$|^TestCreateWithOLMLayer$$|^TestFailedCreateCleanupLeavesNothing$$|^TestDaemonPreflightWedgedStoreQueryWarnsOnly$$|^TestAssertRuleGroupLoadedDeadlineNamesLoadedGroups$$|^TestDeleteOutOfBandRemovalCleansRecords$$|^TestDeleteOverACorruptCacheHandsKindAScratchPath$$
 integration-core-1:
 	$(GO) test -tags integration -count=1 -v -timeout 30m -run '$(SHARD_1_TESTS)' ./test/integration/...
 integration-core-2:

@@ -3,6 +3,7 @@ package kind
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 	"github.com/guzalv/kind-ocp/internal/fscheck"
 	"github.com/guzalv/kind-ocp/provider"
 	"sigs.k8s.io/kind/pkg/apis/config/v1alpha4"
+	"sigs.k8s.io/kind/pkg/cluster"
 	kindlog "sigs.k8s.io/kind/pkg/log"
 )
 
@@ -192,6 +194,38 @@ func (r *dockerRecorder) recorded() [][]string {
 	return append([][]string(nil), r.calls...)
 }
 
+// testContextName is the context name the verified-delete subtests'
+// recorders resolve for the pin, standing in for the CLI's own
+// resolution of the active context.
+const testContextName = "kindocp-test-ctx"
+
+// pinnedSubcommand returns the docker subcommand of an invocation
+// pinned to the test context, or "" when the call is not pinned to
+// it — an unpinned call, or one pinned any other way, then lands in
+// the responder's unexpected-call error, argv and all, so the pin is
+// asserted on every call by construction.
+func pinnedSubcommand(args []string) string {
+	if len(args) < 3 || args[0] != "--context" || args[1] != testContextName {
+		return ""
+	}
+	return args[2]
+}
+
+// resolvingRecorder answers the pin resolution (docker context
+// inspect) with the test context and hands every other call to
+// respond, so a subtest scripts only the pinned selection, removal,
+// and confirmation. A resolution that never runs, or a call the pin
+// did not reach, lands in respond's unexpected-call error, argv and
+// all — the pin is asserted on every call by construction.
+func resolvingRecorder(respond func(ctx context.Context, args []string) ([]byte, error)) *dockerRecorder {
+	return &dockerRecorder{respond: func(ctx context.Context, args []string) ([]byte, error) {
+		if reflect.DeepEqual(args, []string{"context", "inspect", "--format", "{{.Name}}"}) {
+			return []byte(testContextName + "\n"), nil
+		}
+		return respond(ctx, args)
+	}}
+}
+
 // TestProbeTCPFromNodePassesEndpointAsArgv: the endpoint is the one
 // thing here an untrusted cluster controls, so no byte of it may be
 // parsed as shell language — the script is a constant and the address
@@ -200,7 +234,7 @@ func TestProbeTCPFromNodePassesEndpointAsArgv(t *testing.T) {
 	rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
 		switch args[0] {
 		case "ps":
-			return []byte("container-id-123\n"), nil
+			return []byte(verifiedControlPlaneID + "\n"), nil
 		case "exec":
 			return []byte("connected\n"), nil
 		}
@@ -219,6 +253,7 @@ func TestProbeTCPFromNodePassesEndpointAsArgv(t *testing.T) {
 	// The lookup: one docker ps, by kind's cluster and role labels.
 	wantPS := []string{
 		"ps",
+		"--no-trunc",
 		"--filter", "label=io.x-k8s.kind.cluster=c1",
 		"--filter", "label=io.x-k8s.kind.role=control-plane",
 		"--format", "{{.ID}}",
@@ -229,7 +264,7 @@ func TestProbeTCPFromNodePassesEndpointAsArgv(t *testing.T) {
 
 	// Non-privileged, against the looked-up container.
 	exec := calls[1]
-	if exec[0] != "exec" || exec[1] != "container-id-123" {
+	if exec[0] != "exec" || exec[1] != verifiedControlPlaneID {
 		t.Errorf("exec argv = %v, want it against the looked-up container ID", exec)
 	}
 	for _, arg := range exec {
@@ -339,6 +374,601 @@ func TestProbeTCPFromNodeCancelledLookupStartsNoExec(t *testing.T) {
 	})
 }
 
+// fullContainerID builds a realistic Docker container ID from a
+// 16-character hex block: 64 lowercase hex characters, exactly what
+// docker ps --no-trunc reports and what the verified boundary accepts.
+func fullContainerID(block string) string {
+	return strings.Repeat(block, 4)
+}
+
+// The full IDs the argv tests use: one control plane, one worker, and
+// a prefix-shaped truncated form of the control plane's.
+var (
+	verifiedControlPlaneID = fullContainerID("0123456789abcdef")
+	verifiedWorkerID       = fullContainerID("fedcba9876543210")
+	truncatedControlPlane  = verifiedControlPlaneID[:12]
+)
+
+// TestControlPlaneContainerID pins the delete proof's identity lookup:
+// one docker ps by kind's labels — stopped containers included, because
+// kind lists stopped clusters as candidates and a stopped cluster is
+// still deletable — and nothing else. The probe paths keep the
+// stricter running-only lookup.
+func TestControlPlaneContainerID(t *testing.T) {
+	t.Run("the lookup includes stopped containers and reports the full ID", func(t *testing.T) {
+		rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
+			if args[0] != "ps" {
+				return nil, fmt.Errorf("unexpected docker call %v", args)
+			}
+			return []byte(verifiedControlPlaneID + "\n"), nil
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		id, err := p.ControlPlaneContainerID(context.Background(), "c1")
+		if err != nil {
+			t.Fatalf("ControlPlaneContainerID = %v, want success", err)
+		}
+		if id != verifiedControlPlaneID {
+			t.Errorf("id = %q, want the full container ID docker reported", id)
+		}
+		wantPS := []string{
+			"ps",
+			"-a",
+			"--no-trunc",
+			"--filter", "label=io.x-k8s.kind.cluster=c1",
+			"--filter", "label=io.x-k8s.kind.role=control-plane",
+			"--format", "{{.ID}}",
+		}
+		calls := rec.recorded()
+		if len(calls) != 1 || !reflect.DeepEqual(calls[0], wantPS) {
+			t.Fatalf("docker calls = %v, want exactly %v", calls, wantPS)
+		}
+	})
+	t.Run("a cluster with no control-plane container fails naming it", func(t *testing.T) {
+		rec := &dockerRecorder{respond: func(_ context.Context, _ []string) ([]byte, error) {
+			return []byte("\n"), nil
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		_, err := p.ControlPlaneContainerID(context.Background(), "c1")
+		if err == nil || !strings.Contains(err.Error(), `kind cluster "c1"`) {
+			t.Fatalf("ControlPlaneContainerID over an empty answer = %v, want the cluster named", err)
+		}
+	})
+	t.Run("a cancelled context starts no lookup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := &dockerRecorder{}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		if _, err := p.ControlPlaneContainerID(ctx, "c1"); err == nil {
+			t.Fatal("ControlPlaneContainerID with a cancelled context = nil, want the context error")
+		}
+		if calls := rec.recorded(); len(calls) != 0 {
+			t.Errorf("docker calls = %v, want none under a cancelled context", calls)
+		}
+	})
+}
+
+// TestDeleteWithAVerifiedTarget: the verified deletion removes exactly
+// the immutable full container IDs one selection reports, validates the
+// verified control-plane container in that same selection, and never
+// resolves a name — kind's own delete enumerates and removes nodes by
+// their mutable container name, so a same-name replacement after the
+// caller's verification could otherwise be removed behind the verified
+// identity. The removal is then confirmed twice, never trusted on its
+// exit status: the rm's stdout must acknowledge every removed ID (the
+// CLI prints each container it removes), and one fresh selection must
+// report none of them before the deletion reports success.
+func TestDeleteWithAVerifiedTarget(t *testing.T) {
+	t.Run("removes the selected IDs, confirms them gone, never names", func(t *testing.T) {
+		// The rm acknowledges both IDs on its stdout like the real
+		// CLI does — it prints each argument only after the daemon
+		// removes it — and the confirmation read runs once after it;
+		// the daemon that completed the removal reports nothing back.
+		psCalls := 0
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			switch pinnedSubcommand(args) {
+			case "ps":
+				psCalls++
+				if psCalls == 1 {
+					return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+				}
+				return []byte("\n"), nil
+			case "rm":
+				return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		if err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID); err != nil {
+			t.Fatalf("verified Delete = %v, want success", err)
+		}
+		calls := rec.recorded()
+		wantResolve := []string{"context", "inspect", "--format", "{{.Name}}"}
+		wantPS := []string{
+			"--context", testContextName,
+			"ps",
+			"-a",
+			"--no-trunc",
+			"--filter", "label=io.x-k8s.kind.cluster=c1",
+			"--format", "{{.ID}}",
+		}
+		wantRM := []string{"--context", testContextName, "rm", "-f", "-v", verifiedControlPlaneID, verifiedWorkerID}
+		if len(calls) != 4 || !reflect.DeepEqual(calls[0], wantResolve) ||
+			!reflect.DeepEqual(calls[1], wantPS) || !reflect.DeepEqual(calls[2], wantRM) || !reflect.DeepEqual(calls[3], wantPS) {
+			t.Fatalf("docker calls = %v, want the connection resolution %v, then the selection %v, the ID removal %v, then the confirmation selection %v — every call pinned to %s",
+				calls, wantResolve, wantPS, wantRM, wantPS, testContextName)
+		}
+		for _, arg := range calls[2] {
+			// The node container names kind's own delete removes: the
+			// verified path must never carry them.
+			if arg == "c1-control-plane" || arg == "c1-worker" {
+				t.Errorf("removal argv %v carries a container name; only the selected IDs are removed", calls[2])
+			}
+		}
+	})
+
+	t.Run("a truncated verified ID refuses and removes nothing", func(t *testing.T) {
+		// The docker CLI's default truncated form: the record of an
+		// older kind-ocp carries it, and a prefix resolves to whichever
+		// container matches — so the removal refuses before it runs
+		// rather than remove by prefix, even though the truncated form
+		// matches what the (broken, truncating) selection reports.
+		rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
+			switch args[0] {
+			case "ps":
+				return []byte(truncatedControlPlane + "\n"), nil
+			case "rm":
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", truncatedControlPlane)
+		if err == nil || errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("verified Delete over a truncated binding = %v, want the not-a-full-ID refusal", err)
+		}
+		for _, want := range []string{"not a full container ID", "recovery"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must name %q", err, want)
+			}
+		}
+		if calls := rec.recorded(); len(calls) != 0 {
+			t.Errorf("docker calls = %v; a malformed verified ID must run no docker call at all", calls)
+		}
+	})
+
+	t.Run("a truncated ID in the selection refuses and removes nothing", func(t *testing.T) {
+		// The selection runs with --no-trunc, so a truncated line means
+		// the runtime is not reporting full identities; removing would
+		// hand the CLI a prefix, which resolves to whichever container
+		// matches. Fail closed instead.
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			switch pinnedSubcommand(args) {
+			case "ps":
+				return []byte(verifiedControlPlaneID + "\n" + truncatedControlPlane + "\n"), nil
+			case "rm":
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil || errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("verified Delete over a truncating selection = %v, want the not-a-full-ID refusal", err)
+		}
+		if !strings.Contains(err.Error(), "not a full container ID") {
+			t.Errorf("error %q must name the truncated selection line", err)
+		}
+		for _, call := range rec.recorded() {
+			if pinnedSubcommand(call) == "rm" {
+				t.Errorf("docker calls = %v, want no removal behind the refusal", rec.recorded())
+			}
+		}
+	})
+
+	t.Run("a replacement after the verification refuses and removes nothing", func(t *testing.T) {
+		// The selection reports the replacement's containers: the
+		// verified control-plane container is not among them, so the
+		// removal refuses inside the destructive call — no rm runs,
+		// and the replacement survives to be re-proven or recovered.
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			if pinnedSubcommand(args) != "ps" {
+				return nil, fmt.Errorf("unexpected docker call %v", args)
+			}
+			return []byte(fullContainerID("1111111111111111") + "\n" + fullContainerID("2222222222222222") + "\n"), nil
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil || !errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("verified Delete over a replacement = %v, want the ErrTargetReplaced refusal", err)
+		}
+		for _, call := range rec.recorded() {
+			if pinnedSubcommand(call) == "rm" {
+				t.Errorf("docker calls = %v, want no removal behind the refusal", rec.recorded())
+			}
+		}
+	})
+
+	t.Run("an empty selection after verification refuses and removes nothing", func(t *testing.T) {
+		// The verification found the target on the connection it
+		// resolved; the handoff resolves its own connection once, so a
+		// selection that then reports nothing means the target was
+		// removed mid-run or the handoff bound to a different
+		// connection than the verification did — reporting success
+		// would let the caller treat a verified cluster as gone
+		// while it still answers elsewhere, so the removal refuses
+		// and the caller's state survives for a re-run.
+		rec := resolvingRecorder(func(_ context.Context, _ []string) ([]byte, error) {
+			return []byte("\n"), nil
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil || !errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("verified Delete over an empty selection = %v, want the ErrTargetReplaced refusal", err)
+		}
+		for _, want := range []string{
+			"not among the node containers the removal selected",
+			"an empty selection is this same refusal",
+			"select the DOCKER_HOST or docker context the cluster was created in and re-run",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must name %q", err, want)
+			}
+		}
+		calls := rec.recorded()
+		if len(calls) != 2 || pinnedSubcommand(calls[1]) != "ps" {
+			t.Errorf("docker calls = %v, want only the connection resolution and the pinned selection behind the refusal", calls)
+		}
+	})
+
+	t.Run("an unconfirmed removal refuses instead of reporting the cluster deleted", func(t *testing.T) {
+		// The finding's exact shape: docker rm exits zero — the daemon
+		// accepted the removal — and acknowledges both IDs, and the
+		// confirmation selection still reports them (a removal in
+		// progress, or one that stalled). Trusting the zero exit
+		// would let the caller count the cluster deleted and erase
+		// its records while the containers live on the daemon, so
+		// the refusal keeps the records for a re-run. It is a plain
+		// error, never ErrTargetReplaced: the target was proven and
+		// the removal accepted, not replaced.
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			switch pinnedSubcommand(args) {
+			case "ps":
+				return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+			case "rm":
+				return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil {
+			t.Fatal("verified Delete over an unconfirmed removal = nil, want the refusal")
+		}
+		if errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("the unconfirmed-removal refusal must not wrap ErrTargetReplaced (the target was proven and the removal accepted): %v", err)
+		}
+		for _, want := range []string{
+			"refusing to report cluster c1 deleted",
+			"still lists its node containers",
+			verifiedControlPlaneID,
+			verifiedWorkerID,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must name %q", err, want)
+			}
+		}
+		if !strings.Contains(err.Error(), "re-run delete") || strings.Index(err.Error(), "re-run delete") > strings.Index(err.Error(), "docker ps -a") {
+			t.Errorf("error %q must prescribe the delete re-run before the daemon inspection", err)
+		}
+		calls := rec.recorded()
+		wantPS := []string{
+			"--context", testContextName,
+			"ps",
+			"-a",
+			"--no-trunc",
+			"--filter", "label=io.x-k8s.kind.cluster=c1",
+			"--format", "{{.ID}}",
+		}
+		wantRM := []string{"--context", testContextName, "rm", "-f", "-v", verifiedControlPlaneID, verifiedWorkerID}
+		if len(calls) != 4 || !reflect.DeepEqual(calls[1], wantPS) || !reflect.DeepEqual(calls[2], wantRM) || !reflect.DeepEqual(calls[3], wantPS) {
+			t.Fatalf("docker calls = %v, want the resolution, the selection %v, the removal %v, then the confirmation selection %v — no second removal",
+				calls, wantPS, wantRM, wantPS)
+		}
+	})
+
+	t.Run("a zero exit that acknowledges no removal refuses, never reports success", func(t *testing.T) {
+		// Observed live on Docker 28.1.1: a forced removal of
+		// containers the daemon does not know exits zero and prints
+		// nothing to stdout (the "No such container" error rides
+		// stderr, which a zero exit discards) — the shape of a
+		// container removed out of band between the selection and
+		// the rm. The empty confirmation list would stand in for
+		// positive confirmation and let the caller erase its records
+		// while the removal was never the daemon's doing — so the
+		// rm's own stdout must acknowledge every requested ID before
+		// the deletion reports success.
+		psCalls := 0
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			switch pinnedSubcommand(args) {
+			case "ps":
+				psCalls++
+				if psCalls == 1 {
+					return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+				}
+				return []byte("\n"), nil
+			case "rm":
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil {
+			t.Fatal("verified Delete over an unacknowledged removal = nil, want the refusal")
+		}
+		if errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("the unacknowledged-removal refusal must not wrap ErrTargetReplaced (the target was proven and the removal command accepted): %v", err)
+		}
+		for _, want := range []string{
+			"refusing to report cluster c1 deleted",
+			"did not acknowledge removing its node containers",
+			verifiedControlPlaneID,
+			verifiedWorkerID,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must name %q", err, want)
+			}
+		}
+		if !strings.Contains(err.Error(), "re-run delete") || strings.Index(err.Error(), "re-run delete") > strings.Index(err.Error(), "docker ps -a") {
+			t.Errorf("error %q must prescribe the delete re-run before the daemon inspection", err)
+		}
+		calls := rec.recorded()
+		wantPS := []string{
+			"--context", testContextName,
+			"ps",
+			"-a",
+			"--no-trunc",
+			"--filter", "label=io.x-k8s.kind.cluster=c1",
+			"--format", "{{.ID}}",
+		}
+		wantRM := []string{"--context", testContextName, "rm", "-f", "-v", verifiedControlPlaneID, verifiedWorkerID}
+		if len(calls) != 4 || !reflect.DeepEqual(calls[1], wantPS) || !reflect.DeepEqual(calls[2], wantRM) || !reflect.DeepEqual(calls[3], wantPS) {
+			t.Fatalf("docker calls = %v, want the resolution, the selection %v, the removal %v, then the confirmation selection %v — no second removal",
+				calls, wantPS, wantRM, wantPS)
+		}
+	})
+
+	t.Run("a partial acknowledgment refuses naming the unacknowledged ID", func(t *testing.T) {
+		// The acknowledgment is per ID: docker rm prints only the
+		// containers it removed, so a stdout that names the worker
+		// but not the control plane removed only the worker — one
+		// acknowledgment is not every acknowledgment, and the
+		// refusal must name the ID the daemon never claimed.
+		psCalls := 0
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			switch pinnedSubcommand(args) {
+			case "ps":
+				psCalls++
+				if psCalls == 1 {
+					return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+				}
+				return []byte("\n"), nil
+			case "rm":
+				return []byte(verifiedWorkerID + "\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil || errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("verified Delete over a partially acknowledged removal = %v, want the plain refusal", err)
+		}
+		for _, want := range []string{
+			"refusing to report cluster c1 deleted",
+			"did not acknowledge removing its node containers",
+			verifiedControlPlaneID,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must name %q", err, want)
+			}
+		}
+	})
+
+	t.Run("a truncated line in the confirmation selection refuses", func(t *testing.T) {
+		// The confirmation runs with --no-trunc like the pre-rm
+		// selection, so a truncated line means the runtime is not
+		// reporting full identities — and a prefix can be one of the
+		// removed containers, so absence cannot be proven. The
+		// removal was acknowledged and accepted; reporting the
+		// cluster deleted on that answer would be the zero-exit
+		// trust again.
+		psCalls := 0
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			switch pinnedSubcommand(args) {
+			case "ps":
+				psCalls++
+				if psCalls == 1 {
+					return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+				}
+				return []byte(truncatedControlPlane + "\n"), nil
+			case "rm":
+				return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil || errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("verified Delete over a truncated confirmation line = %v, want the not-a-full-ID refusal", err)
+		}
+		for _, want := range []string{
+			"refusing to report cluster c1 deleted",
+			"not a full container ID",
+			"cannot be confirmed",
+			truncatedControlPlane,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must name %q", err, want)
+			}
+		}
+		calls := rec.recorded()
+		if len(calls) != 4 {
+			t.Fatalf("docker calls = %v, want the resolution, the selection, the removal, then the confirmation selection — no second removal", calls)
+		}
+	})
+
+	t.Run("a failing confirmation read refuses, never reports success", func(t *testing.T) {
+		// Fail-closed: the confirmation selection erroring after an
+		// accepted rm surfaces that error, never nil — the removal is
+		// unconfirmed, and the caller's records must survive it for a
+		// re-run.
+		readErr := fmt.Errorf("daemon read failed")
+		psCalls := 0
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			switch pinnedSubcommand(args) {
+			case "ps":
+				psCalls++
+				if psCalls == 1 {
+					return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+				}
+				return nil, readErr
+			case "rm":
+				return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil || !errors.Is(err, readErr) {
+			t.Fatalf("verified Delete over a failing confirmation read = %v, want the read error itself, never nil", err)
+		}
+		if calls := rec.recorded(); len(calls) != 4 {
+			t.Fatalf("docker calls = %v, want the resolution, the selection, the removal, then the confirmation selection", calls)
+		}
+	})
+
+	t.Run("the removal resolves one connection and pins the selection, the rm, and the confirmation to it", func(t *testing.T) {
+		// The review gate's finding: the CLI echoes the rm's
+		// argument after a successful remove response, and Moby
+		// resolves an argument that matches no container ID by
+		// name — so an rm that lands on another daemon after a
+		// mid-run context change can remove a different object
+		// there, echo the requested IDs, and let that daemon's
+		// empty confirmation list stand in for the removal while
+		// the verified cluster lives on the original one. The
+		// verified path therefore resolves the active context's
+		// name once and pins every call to it with --context,
+		// which overrides the CLI's own resolution (verified
+		// live: --context beats a set DOCKER_HOST, DOCKER_CONTEXT,
+		// and the store's current context): a context change
+		// mid-run can no longer move any of the three calls to
+		// another daemon.
+		psCalls := 0
+		rec := resolvingRecorder(func(_ context.Context, args []string) ([]byte, error) {
+			switch pinnedSubcommand(args) {
+			case "ps":
+				psCalls++
+				if psCalls == 1 {
+					return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+				}
+				return []byte("\n"), nil
+			case "rm":
+				return []byte(verifiedControlPlaneID + "\n" + verifiedWorkerID + "\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		})
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		if err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID); err != nil {
+			t.Fatalf("verified Delete = %v, want success", err)
+		}
+		calls := rec.recorded()
+		wantResolve := []string{"context", "inspect", "--format", "{{.Name}}"}
+		wantPS := []string{
+			"--context", testContextName,
+			"ps",
+			"-a",
+			"--no-trunc",
+			"--filter", "label=io.x-k8s.kind.cluster=c1",
+			"--format", "{{.ID}}",
+		}
+		wantRM := []string{"--context", testContextName, "rm", "-f", "-v", verifiedControlPlaneID, verifiedWorkerID}
+		if len(calls) != 4 || !reflect.DeepEqual(calls[0], wantResolve) ||
+			!reflect.DeepEqual(calls[1], wantPS) || !reflect.DeepEqual(calls[2], wantRM) || !reflect.DeepEqual(calls[3], wantPS) {
+			t.Fatalf("docker calls = %v, want the connection resolution %v, then the selection, the removal, and the confirmation all pinned to %s",
+				calls, wantResolve, testContextName)
+		}
+	})
+
+	t.Run("a failing connection resolution refuses and removes nothing", func(t *testing.T) {
+		// Fail-closed before any selection: a removal that cannot
+		// bind itself to a daemon refuses as a plain error — the
+		// target was never disproven — and no ps or rm runs.
+		resolveErr := fmt.Errorf("context store unreadable")
+		rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
+			if args[0] == "context" {
+				return nil, resolveErr
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil || errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("verified Delete over an unresolved connection = %v, want the plain refusal", err)
+		}
+		if !errors.Is(err, resolveErr) {
+			t.Errorf("error %q must carry the resolution failure", err)
+		}
+		for _, want := range []string{"refusing to delete cluster c1", "cannot resolve the Docker connection"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must name %q", err, want)
+			}
+		}
+		if calls := rec.recorded(); len(calls) != 1 {
+			t.Errorf("docker calls = %v, want only the connection resolution behind the refusal", calls)
+		}
+	})
+
+	t.Run("a context that resolves to no name refuses and removes nothing", func(t *testing.T) {
+		// --context "" is silently ignored by the CLI (verified
+		// live: exit 0 against the daemon the empty pin would
+		// leave resolving), so an empty name would un-bind the
+		// calls it was meant to bind: the removal refuses
+		// instead of pinning nothing.
+		rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
+			if args[0] == "context" {
+				return []byte("\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected docker call %v", args)
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		err := p.Delete(context.Background(), "c1", "", verifiedControlPlaneID)
+		if err == nil || errors.Is(err, provider.ErrTargetReplaced) {
+			t.Fatalf("verified Delete over a nameless context = %v, want the plain refusal", err)
+		}
+		for _, want := range []string{"refusing to delete cluster c1", "reports no name"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must name %q", err, want)
+			}
+		}
+		if calls := rec.recorded(); len(calls) != 1 {
+			t.Errorf("docker calls = %v, want only the connection resolution behind the refusal", calls)
+		}
+	})
+
+	t.Run("a cancelled context runs no docker call", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := &dockerRecorder{}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		if err := p.Delete(ctx, "c1", "", verifiedControlPlaneID); err == nil {
+			t.Fatal("verified Delete with a cancelled context = nil, want the context error")
+		}
+		if calls := rec.recorded(); len(calls) != 0 {
+			t.Errorf("docker calls = %v, want none under a cancelled context", calls)
+		}
+	})
+}
+
 // TestControlPlaneAPIEndpointsReadsTheNodesEndpoints: the
 // corroboration's Docker boundary is the probe's own node lookup plus
 // one inspect emitting the create network and the per-network
@@ -349,7 +979,7 @@ func TestControlPlaneAPIEndpointsReadsTheNodesEndpoints(t *testing.T) {
 	rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
 		switch args[0] {
 		case "ps":
-			return []byte("container-id-123\n"), nil
+			return []byte(verifiedControlPlaneID + "\n"), nil
 		case "inspect":
 			return []byte(`{"mode":"kind","networks":{"kind":{"IPAddress":"172.18.0.2","GlobalIPv6Address":""}}}` + "\n"), nil
 		}
@@ -370,6 +1000,7 @@ func TestControlPlaneAPIEndpointsReadsTheNodesEndpoints(t *testing.T) {
 	// Same labels as the probe, so one node serves both.
 	wantPS := []string{
 		"ps",
+		"--no-trunc",
 		"--filter", "label=io.x-k8s.kind.cluster=c1",
 		"--filter", "label=io.x-k8s.kind.role=control-plane",
 		"--format", "{{.ID}}",
@@ -377,7 +1008,7 @@ func TestControlPlaneAPIEndpointsReadsTheNodesEndpoints(t *testing.T) {
 	if !reflect.DeepEqual(calls[0], wantPS) {
 		t.Errorf("lookup argv = %v, want %v (the probe's own lookup, so one node serves both)", calls[0], wantPS)
 	}
-	wantInspect := []string{"inspect", "--format", nodeNetworksFormat, "container-id-123"}
+	wantInspect := []string{"inspect", "--format", nodeNetworksFormat, verifiedControlPlaneID}
 	if !reflect.DeepEqual(calls[1], wantInspect) {
 		t.Errorf("inspect argv = %v, want %v", calls[1], wantInspect)
 	}
@@ -995,4 +1626,57 @@ func TestCheckBuildPrereqRunsOneProbe(t *testing.T) {
 			t.Fatalf("CheckBuildPrereq(failing) = %v, want the probe name and the cause", err)
 		}
 	})
+}
+
+// TestExportKubeconfigFailureIsAFixedDiagnostic pins the export
+// boundary's error shape: kind's exporter parses the node's admin.conf
+// with a YAML parser whose diagnostics quote the input — credential
+// material the delete proof's restricted reader would refuse once
+// loaded, but a forwarded error would surface before any reader runs.
+// The returned error is therefore a fixed message carrying the cluster
+// name and the operator's next step. The upstream detail is dropped at
+// the boundary entirely: nothing is logged on this path (the CLI
+// renders the provider's log on the same stderr as its refusals, so a
+// logged detail would surface there verbatim), and nothing is written
+// to the export path.
+func TestExportKubeconfigFailureIsAFixedDiagnostic(t *testing.T) {
+	var logs bytes.Buffer
+	// The CLI's logger shape: text handler at Info level on the
+	// command's error writer.
+	p := &Provisioner{
+		log:  slog.New(slog.NewTextHandler(&logs, nil)),
+		prov: cluster.NewProvider(cluster.ProviderWithDocker()),
+	}
+	name := "kindocp-export-diagnostic-probe"
+	// The real upstream detail, captured through the same seam the
+	// wrapper calls — a harmless error for a cluster that does not
+	// exist, standing in for the credential-bearing text the boundary
+	// must keep out of every channel.
+	upstreamErr := p.prov.ExportKubeConfig(name, filepath.Join(t.TempDir(), "upstream"), false)
+	if upstreamErr == nil {
+		t.Fatal("export of a cluster that does not exist succeeded; want the upstream failure to capture")
+	}
+	if upstreamErr.Error() == "" {
+		t.Fatal("the captured upstream error is empty; the sentinel assertions would be vacuous")
+	}
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	err := p.ExportKubeconfig(context.Background(), name, path)
+	if err == nil {
+		t.Fatal("export of a cluster that does not exist succeeded; want the fixed failure")
+	}
+	want := "exporting kubeconfig for kindocp-export-diagnostic-probe: kind's exporter failed " +
+		"(its error text is not forwarded because it can quote the cluster's node configuration) — " +
+		"the export was not written; inspect the control-plane container with kind or docker to recover the cause"
+	if err.Error() != want {
+		t.Errorf("export error = %q,\nwant exactly the fixed diagnostic with no upstream text:\n%q", err.Error(), want)
+	}
+	if strings.Contains(err.Error(), upstreamErr.Error()) {
+		t.Errorf("the returned error carries the upstream detail %q", upstreamErr.Error())
+	}
+	if got := logs.String(); got != "" {
+		t.Errorf("the failure path must log nothing (the CLI renders the provider log on its stderr);\nlog = %q", got)
+	}
+	if _, serr := os.Stat(path); !os.IsNotExist(serr) {
+		t.Errorf("the export path must stay unwritten; stat = %v", serr)
+	}
 }

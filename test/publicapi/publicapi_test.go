@@ -6,9 +6,17 @@ package publicapi
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,9 +35,10 @@ import (
 // provider whose kubeconfig points at a fake API server (a real HTTP server
 // speaking enough of the nodes API for client-go).
 type smokeProvisioner struct {
-	clusters map[string]bool
-	api      *fakeAPIServer
-	loaded   []string // "cluster ref" per LoadImage call, in order
+	clusters     map[string]bool
+	api          *fakeAPIServer
+	loaded       []string // "cluster ref" per LoadImage call, in order
+	containerIDs map[string]string
 }
 
 func (p *smokeProvisioner) Create(_ context.Context, opts provider.CreateOptions) (bool, error) {
@@ -37,13 +46,22 @@ func (p *smokeProvisioner) Create(_ context.Context, opts provider.CreateOptions
 		return false, nil
 	}
 	p.clusters[opts.Name] = true
+	if p.containerIDs == nil {
+		p.containerIDs = map[string]string{}
+	}
+	p.containerIDs[opts.Name] = "container-" + opts.Name
 	if err := os.MkdirAll(filepath.Dir(opts.KubeconfigPath), 0o700); err != nil {
 		return false, err
 	}
 	return true, os.WriteFile(opts.KubeconfigPath, []byte(p.api.kubeconfig()), 0o600)
 }
 
-func (p *smokeProvisioner) Delete(_ context.Context, name string, _ string) error {
+func (p *smokeProvisioner) Delete(_ context.Context, name string, _ string, expectedContainerID string) error {
+	// The provider's verified removal contract: a non-empty expected
+	// container must be what the daemon reports for the cluster.
+	if expectedContainerID != "" && p.containerIDs[name] != expectedContainerID {
+		return fmt.Errorf("the control-plane container of %s is not the verified one: %w", name, provider.ErrTargetReplaced)
+	}
 	delete(p.clusters, name)
 	return nil
 }
@@ -62,6 +80,14 @@ func (p *smokeProvisioner) ExportKubeconfig(_ context.Context, name string, path
 		return errors.New("cluster does not exist")
 	}
 	return os.WriteFile(path, []byte(p.api.kubeconfig()), 0o600)
+}
+
+func (p *smokeProvisioner) ControlPlaneContainerID(_ context.Context, cluster string) (string, error) {
+	id, ok := p.containerIDs[cluster]
+	if !ok {
+		return "", fmt.Errorf("no control-plane container found for cluster %q", cluster)
+	}
+	return id, nil
 }
 
 func (p *smokeProvisioner) LoadImage(_ context.Context, cluster string, imageRef string) error {
@@ -124,8 +150,8 @@ func (l *lifecycleOnlySmoke) Create(ctx context.Context, opts provider.CreateOpt
 	return l.inner.Create(ctx, opts)
 }
 
-func (l *lifecycleOnlySmoke) Delete(ctx context.Context, name string, kubeconfigPath string) error {
-	return l.inner.Delete(ctx, name, kubeconfigPath)
+func (l *lifecycleOnlySmoke) Delete(ctx context.Context, name string, kubeconfigPath string, expectedContainerID string) error {
+	return l.inner.Delete(ctx, name, kubeconfigPath, expectedContainerID)
 }
 
 func (l *lifecycleOnlySmoke) List(ctx context.Context) ([]string, error) {
@@ -134,6 +160,10 @@ func (l *lifecycleOnlySmoke) List(ctx context.Context) ([]string, error) {
 
 func (l *lifecycleOnlySmoke) ExportKubeconfig(ctx context.Context, name string, path string) error {
 	return l.inner.ExportKubeconfig(ctx, name, path)
+}
+
+func (l *lifecycleOnlySmoke) ControlPlaneContainerID(ctx context.Context, cluster string) (string, error) {
+	return l.inner.ControlPlaneContainerID(ctx, cluster)
 }
 
 // imageObserverLayer records whether the framework handed it an
@@ -242,17 +272,22 @@ func smokeConfig(t *testing.T) *config.Config {
 	return cfg
 }
 
-// fakeAPIServer serves the endpoints the create path needs. The kubeconfig
-// it hands out points client-go at it over plain HTTP, so the smoke test
-// exercises the real client wiring without Docker.
+// fakeAPIServer serves the endpoints the create path needs, over TLS,
+// and hands out the kubeconfig shape kind's export writes — an https
+// server, the embedded CA, and the embedded client pair — so the delete
+// proof's restricted reader accepts its export the way it accepts a
+// real kind cluster's.
 type fakeAPIServer struct {
-	server *httptest.Server
+	server  *httptest.Server
+	caPEM   []byte
+	certPEM []byte
+	keyPEM  []byte
 }
 
 func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	t.Helper()
 	api := &fakeAPIServer{}
-	api.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/nodes":
@@ -271,16 +306,34 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 		}
 	}))
 	t.Cleanup(api.server.Close)
+	api.caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.server.Certificate().Raw})
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "kind-ocp-smoke-test"}}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	api.keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	return api
 }
 
 func (a *fakeAPIServer) kubeconfig() string {
+	b64 := func(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 	return fmt.Sprintf(`apiVersion: v1
 kind: Config
 clusters:
 - name: smoke
   cluster:
     server: %s
+    certificate-authority-data: %s
 contexts:
 - name: smoke
   context:
@@ -289,8 +342,10 @@ contexts:
 current-context: smoke
 users:
 - name: smoke
-  user: {}
-`, a.server.URL)
+  user:
+    client-certificate-data: %s
+    client-key-data: %s
+`, a.server.URL, b64(a.caPEM), b64(a.certPEM), b64(a.keyPEM))
 }
 
 // TestPublicAPILifecycle drives create, list, verify, and delete through the

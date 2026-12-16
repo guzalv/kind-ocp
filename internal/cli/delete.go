@@ -19,7 +19,9 @@ larger count — and remove the whole per-prefix state directory (kubeconfigs
 and records). Clusters belonging to other prefixes are never touched.
 
 A cluster is deleted only when kind-ocp can prove it owns it: its state
-record exists and is bound to the live cluster instance. When any matching
+record exists, its control-plane container is the one create recorded,
+and the instance its exported kubeconfig serves matches the record.
+When any matching
 cluster cannot be proven, nothing is deleted and the run prints the
 --recover command, which removes every matching cluster without the
 ownership proof — the recovery path for interrupted creates (a half-created
