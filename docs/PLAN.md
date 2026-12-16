@@ -775,7 +775,8 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **Atomic record.json writes (review should-8).** History: docs/agent-worklog/review-findings-hardening.md.
 - [x] **CI result identifies what broke (review must-4).** Design: docs/design/ci-failure-diagnostics.md; history: docs/agent-worklog/ci-failure-diagnostics.md.
 - [x] **stackrox test portability + developer-machine limits (review should-10).** Done — standing statement: reference.md's Scope and limitations; history: docs/agent-worklog/review-findings-hardening.md.
-- [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.
+- [x] **README: one copyable, low-cost recipe first (review should-6).** Done — the recipe lives in examples/readme.md, linked from the README; history: docs/agent-worklog/review-findings-hardening.md.
+
 - [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** History: docs/agent-worklog/review-findings-hardening.md.
 
 ## 8. Consumer GitHub Actions — design record
