@@ -104,12 +104,11 @@ func checkValuesOverrides(central, sensor, stateRoot, prefix string) (valuesOver
 // writable ancestor: whoever can write the parent can swap the entry
 // between the check and the moment helm opens it.
 //
-// The leaf is then checked private and that it is one independent
-// file. Only the absolute path crosses into argv: a relative operand
-// — or a bare "-", which helm v4.3.1 reads as stdin — would make helm
-// open whatever its own resolution picks, not the file that was
-// checked. Last, the path must be one helm loads as exactly that file
-// (see checkHelmValuesPath).
+// The leaf is then checked private and independent. Only the absolute
+// path crosses into argv: a relative operand — or a bare "-", which
+// helm v4.3.1 reads as stdin — would make helm open whatever its own
+// resolution picks, not the checked file. Last, the path must be one
+// helm loads as exactly that file (see checkHelmValuesPath).
 func resolveValuesPath(path string) (string, error) {
 	parent, err := fscheck.ResolveDir(filepath.Dir(path))
 	if err != nil {
@@ -168,10 +167,10 @@ func checkHelmValuesPath(path string) error {
 // helm's stdout and stderr are discarded, never forwarded: its
 // diagnostics quote values-file content verbatim, and the values files
 // carry the admin password and the cluster registration secret. A
-// failure reports the exit status and the full command line — every
-// argument and the helm binary itself shell-quoted, so a pasted re-run
-// reproduces the run even across paths containing spaces or shell
-// metacharacters (and prints that content to your terminal only).
+// failure reports the exit status and the full shell-quoted command
+// line, so a pasted re-run reproduces the run across paths containing
+// spaces or shell metacharacters (and prints that content to your
+// terminal only).
 func (h helmRunner) upgradeInstall(ctx context.Context, chartDir, kubeconfigPath, generatedValues, overrideValues string, timeout time.Duration) error {
 	args := []string{
 		"upgrade", "--install", releaseName(chartDir), chartDir,
@@ -344,12 +343,12 @@ func writeValuesFile(work, name string, values map[string]any) (string, error) {
 
 // writeSecretFile writes bytes to a 0600 file, refusing an existing
 // file that is not a private, caller-owned regular file. What passes
-// the preflight is then replaced, never written through: the bytes go
-// to a private staging file in the same directory, and a rename
-// publishes them over the target. A rename replaces the directory
-// entry itself, so a symlink parked at the target is replaced, not
-// followed, and a hard link to the target keeps its bytes when the
-// run regenerates the file.
+// the preflight is replaced, never written through: the bytes go to a
+// private staging file in the same directory and a rename publishes
+// them over the target. The rename replaces the directory entry
+// itself, so a symlink parked at the target is replaced, not
+// followed, and a hard link keeps its bytes when the run regenerates
+// the file.
 func writeSecretFile(path string, b []byte) error {
 	if err := fscheck.CheckWriteTarget(path); err != nil {
 		return err

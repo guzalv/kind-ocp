@@ -6,7 +6,7 @@
 // third-party software on top, driving kind-ocp through its public
 // surface exactly as an outside consumer would (a package main, so
 // nothing can import it; only internal/fscheck and the shared Central
-// connection in internal/centralapi come from inside the module).
+// connection in internal/centralapi come from inside).
 //
 // Beyond Docker it needs the helm CLI (v3+) and network access to the
 // StackRox chart repository and registry. Charts are verified against
@@ -70,10 +70,10 @@ func main() {
 	if cfg.Count < 2 {
 		fail(fmt.Errorf("--count must be at least 2: the example puts Central on cluster 1 and Sensor on clusters 2..N (got %d)", cfg.Count))
 	}
-	// The values overrides are validated before the clusters are touched
-	// (a bad path is a startup error, not a mid-deploy one), including a
-	// path inside either tree the run rewrites and a multiply-linked
-	// (hard-linked) file: all refused before anything runs.
+	// The values overrides are validated before the clusters are
+	// touched (a bad path is a startup error, not a mid-deploy one):
+	// a path inside either tree the run rewrites, or a multiply-linked
+	// file, is refused before anything runs.
 	overrides, err := checkValuesOverrides(*centralValues, *sensorValues, cfg.StateRoot, cfg.Prefix)
 	if err != nil {
 		fail(err)
@@ -93,11 +93,11 @@ func fail(err error) {
 	os.Exit(1)
 }
 
-// deploy runs the whole recipe. Each phase's errors name the phase; the
-// clusters are kind-ocp clusters and stay in place on failure (kind-ocp
-// delete cleans up every failure path). overrides are passed to helm
-// after the generated values files, so the user's keys win where the
-// two disagree.
+// deploy runs the whole recipe. Each phase's errors name the phase;
+// the clusters stay in place on failure (kind-ocp delete cleans up
+// every failure path). overrides are passed to helm after the
+// generated values files, so the user's keys win where the two
+// disagree.
 func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides valuesOverrides) error {
 	records, kubeconfigs, err := ensureClusters(ctx, cfg, log)
 	if err != nil {
@@ -118,11 +118,11 @@ func deploy(ctx context.Context, cfg *config.Config, log *slog.Logger, overrides
 		return err
 	}
 
-	centralChart, securedChart, err := fetchCharts(ctx, work)
+	centralChart, securedChart, err := fetchCharts(ctx, log, work)
 	if err != nil {
 		return err
 	}
-	log.Info("charts fetched and verified", "central", centralChart.version, "secured", securedChart.version)
+	log.Info("charts fetched", "central", centralChart.version, "secured", securedChart.version)
 
 	centralCluster := records[0].Name
 	sensorClusters := make([]string, 0, len(records)-1)

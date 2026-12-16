@@ -4,12 +4,12 @@
 // a UID assigned to pods that run non-root without one (kind has no
 // SCCs, so the kubelet rejects such pods instead).
 //
-// The source lives under assets/ because the container image is built
-// at create time from these exact bytes: in place a normal, tested
-// package of this repo; copied into the build context, a standalone
-// stdlib-only module, keeping the image free of third-party code.
-// Started with an argument, the binary idles: the verify probe runs it
-// as its container image.
+// The source lives under assets/ because the image is built at
+// create time from these exact bytes: in place a normal, tested
+// package of this repo; in the build context, a standalone
+// stdlib-only module, free of third-party code. Started with an
+// argument, the binary idles: the verify probe runs it as its
+// container image.
 package main
 
 import (

@@ -512,9 +512,9 @@ func TestRefuseRetainedFieldsAcceptsConvergedAndBenignForeignFields(t *testing.T
 // cluster is left exactly as it was. One case per gated kind — the
 // source Kafka, the target's MirrorMaker 2, and the demo's own node
 // pool — plus the foreign pool beside a live Kafka and with no live
-// Kafka at all (the regression the review round caught: the old gate
-// skipped the pool list when the Kafka GET returned 404). The
-// node-pool case is the round this suite's unsafe-advice guard comes
+// Kafka at all (a pinned regression: the old gate skipped the pool
+// list when the Kafka GET returned 404). The
+// node-pool case is where this suite's unsafe-advice guard comes
 // from: deleting the demo's own controller pool beside its living
 // Kafka is the wedge the refusal must warn against, never recommend.
 func TestDeployRefusesBeforeAnythingIsApplied(t *testing.T) {

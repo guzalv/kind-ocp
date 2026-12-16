@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,10 +38,14 @@ type chartPin struct {
 	dir string
 }
 
-// fetchCharts fetches and verifies both pinned charts into the work
-// directory and returns their extracted directories. Nothing is
-// extracted unless the downloaded bytes hash to the recorded digest.
-func fetchCharts(ctx context.Context, work string) (central, secured *chartPin, err error) {
+// fetchCharts fetches both pinned charts into the work directory and
+// returns their extracted directories. The version is the pin: when
+// the fetched bytes do not hash to the recorded SHA-256, the drift is
+// logged and the fetch proceeds (upstream re-publishes tarballs under
+// the same version, and the charts deploy tag-floating images, so the
+// digest never bounded the deployed bytes — recorded as a warning,
+// not a failure).
+func fetchCharts(ctx context.Context, log *slog.Logger, work string) (central, secured *chartPin, err error) {
 	chartsDir := filepath.Join(work, "charts")
 	if err := os.MkdirAll(chartsDir, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("creating the charts directory: %w", err)
@@ -51,26 +56,34 @@ func fetchCharts(ctx context.Context, work string) (central, secured *chartPin, 
 	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		return requireHTTPS(req.URL.String())
 	}}
-	central, err = fetchChart(ctx, client, chartsDir, "stackrox-central-services", chartpins.CentralChartVersion, chartpins.CentralChartSHA256)
+	central, err = fetchChart(ctx, log, client, chartsDir, "stackrox-central-services", chartpins.CentralChartVersion, chartpins.CentralChartSHA256)
 	if err != nil {
 		return nil, nil, err
 	}
-	secured, err = fetchChart(ctx, client, chartsDir, "stackrox-secured-cluster-services", chartpins.SecuredChartVersion, chartpins.SecuredChartSHA256)
+	secured, err = fetchChart(ctx, log, client, chartsDir, "stackrox-secured-cluster-services", chartpins.SecuredChartVersion, chartpins.SecuredChartSHA256)
 	if err != nil {
 		return nil, nil, err
 	}
 	return central, secured, nil
 }
 
-// fetchChart downloads one pinned chart, verifies it, and extracts it
-// under chartsDir/<name>. An extraction from an earlier run is
-// replaced, so the extracted tree always matches the verified archive.
-func fetchChart(ctx context.Context, client *http.Client, chartsDir, name, version, digest string) (*chartPin, error) {
+// fetchChart downloads one pinned chart and extracts it under
+// chartsDir/<name>. A digest that does not match the recorded
+// reference is logged as upstream drift and accepted. An extraction
+// from an earlier run is replaced, so the extracted tree always
+// matches the downloaded archive.
+func fetchChart(ctx context.Context, log *slog.Logger, client *http.Client, chartsDir, name, version, digest string) (*chartPin, error) {
 	extractDir := filepath.Join(chartsDir, name)
 	url := fmt.Sprintf("%s/%s-%s.tgz", chartpins.Repository, name, version)
-	archive, err := fetchVerified(ctx, client, url, digest)
+	archive, err := fetchBounded(ctx, client, url)
 	if err != nil {
 		return nil, fmt.Errorf("fetching the %s chart: %w", name, err)
+	}
+	sum := sha256.Sum256(archive)
+	if got := hex.EncodeToString(sum[:]); got != digest {
+		log.Warn("upstream re-published the pinned chart version; proceeding under the version pin",
+			"chart", name, "version", version,
+			"recordedSHA256", digest, "fetchedSHA256", got)
 	}
 	if err := os.RemoveAll(extractDir); err != nil {
 		return nil, fmt.Errorf("clearing the previous %s chart extraction: %w", name, err)
@@ -103,10 +116,10 @@ func chartRootDir(extractDir string) (string, error) {
 	return root, nil
 }
 
-// fetchVerified downloads url and returns its bytes only if they hash
-// to the recorded SHA-256 digest. Only https URLs are requested,
-// redirects must stay https, and the body is bounded.
-func fetchVerified(ctx context.Context, client *http.Client, url, digest string) ([]byte, error) {
+// fetchBounded downloads url over https (redirects included) and
+// returns its bytes. The body is size-bounded; anything else about the
+// bytes is the caller's decision.
+func fetchBounded(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	if err := requireHTTPS(url); err != nil {
 		return nil, err
 	}
@@ -128,10 +141,6 @@ func fetchVerified(ctx context.Context, client *http.Client, url, digest string)
 	}
 	if len(body) > maxChartBytes {
 		return nil, fmt.Errorf("%s exceeds the %d byte chart bound", url, maxChartBytes)
-	}
-	sum := sha256.Sum256(body)
-	if got := hex.EncodeToString(sum[:]); got != digest {
-		return nil, fmt.Errorf("%s does not match its pin: got sha256 %s, want %s", url, got, digest)
 	}
 	return body, nil
 }

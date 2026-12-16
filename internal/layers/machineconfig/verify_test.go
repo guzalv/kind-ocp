@@ -924,6 +924,59 @@ func TestVerifyFailsWhenALiveSidecarRunsAnotherImage(t *testing.T) {
 	}
 }
 
+// TestLiveSidecarProblemComparesTheDigestOnly pins the runtime-identity
+// half of the live sidecar check on the two shapes the substrate
+// reports: a runtime strips the tag from the running container's image
+// ID (repo@sha256:…), so the digest is the identity — a tag-carrying
+// effective reference and the runtime's stripped report are the same
+// bytes and pass, while a different digest fails naming both. The
+// digest-only default pin's exact report keeps passing unchanged.
+func TestLiveSidecarProblemComparesTheDigestOnly(t *testing.T) {
+	pod := func(specImage, imageID string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: OperatorNamespace},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: sidecarContainerName, Image: specImage},
+			}},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+				{Name: sidecarContainerName, Image: specImage, ImageID: imageID,
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			}},
+		}
+	}
+	tagCarrying := "quay.io/example/krbac:v0.23.0@sha256:" + strings.Repeat("2c", 32)
+	stripped := "quay.io/example/krbac@sha256:" + strings.Repeat("2c", 32)
+	if why := liveSidecarProblem(pod(tagCarrying, stripped), "workload", tagCarrying); why != "" {
+		t.Errorf("the runtime's tag-stripped image ID for the requested bytes reported %q, want accepted", why)
+	}
+	if why := liveSidecarProblem(pod(KubeRbacProxyImage, KubeRbacProxyImage), "workload", KubeRbacProxyImage); why != "" {
+		t.Errorf("the digest-only pin's exact image ID reported %q, want accepted", why)
+	}
+	foreignDigest := "quay.io/example/krbac@sha256:" + strings.Repeat("3d", 32)
+	why := liveSidecarProblem(pod(tagCarrying, foreignDigest), "workload", tagCarrying)
+	if why == "" || !strings.Contains(why, "runs image ID") || !strings.Contains(why, foreignDigest) || !strings.Contains(why, tagCarrying) {
+		t.Errorf("a foreign running image = %q, want the refusal naming both the running digest %q and the wanted reference %q", why, foreignDigest, tagCarrying)
+	}
+}
+
+// TestOperatorOverrideNote pins the note the failed waits carry under
+// an operator override: it names the key and the override reference,
+// and stays empty under default settings so the default path's errors
+// are byte-identical.
+func TestOperatorOverrideNote(t *testing.T) {
+	if note := defaultSettings().operatorOverrideNote(); note != "" {
+		t.Errorf("default settings note = %q, want empty", note)
+	}
+	s := defaultSettings()
+	s.Images.Operator = operatorOverride
+	note := s.operatorOverrideNote()
+	for _, want := range []string{"images.operator", operatorOverride} {
+		if !strings.Contains(note, want) {
+			t.Errorf("override note = %q, want it to name %q", note, want)
+		}
+	}
+}
+
 // TestVerifyFailsWhenPodsMatchingTheLabelsAreNotTheWorkloadsOwn: a
 // label is a list filter, not ownership — a pod carrying the
 // workload's k8s-app label but owned by nothing does not satisfy the
@@ -1053,7 +1106,7 @@ func TestRunCustomPoolProbeFailsAndCleansUpWhenTheRenderNeverManagesThePool(t *t
 	if err != nil {
 		t.Fatalf("building the client: %v", err)
 	}
-	if err := runCustomPoolProbe(context.Background(), client, 250*time.Millisecond); err == nil {
+	if err := runCustomPoolProbe(context.Background(), client, defaultSettings(), 250*time.Millisecond); err == nil {
 		t.Fatal("the probe with an unrendered pool succeeded, want the render wait's failure")
 	}
 	if left := api.probePoolsLeft(); left != 0 {

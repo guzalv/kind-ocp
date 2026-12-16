@@ -36,29 +36,25 @@ const (
 
 // sccDefaultWatchedNamespaces pins the layer's default watched list
 // under this test's service-ca-free composition: the neutral probe
-// namespace alone. The service-ca layer's operand namespace is
-// appended only when the composition includes that layer, so this
-// SCC-only profile must not gain it. The layer keeps its default
-// unexported, so a change there must be mirrored here.
+// namespace alone — the service-ca operand namespace is appended only
+// when that layer is composed in. The default is unexported, so a
+// change there must be mirrored here.
 var sccDefaultWatchedNamespaces = []string{sccWatchedNamespace}
 
 // TestCreateWithSCCAdmissionLayer exercises the scc-admission layer
 // end to end on a real Docker daemon: create with the scc-admission
-// profile (the layer has no hard dependencies, so it runs alone),
-// verify passes, and the layer's postconditions hold independently of
-// its own Verify — the MutatingWebhookConfiguration scoped by
-// namespaceSelector with a caBundle matching the secret's CA, the
-// deployment's pod template carrying the secret's TLS fingerprint,
-// and the probe live: a pod in a watched namespace comes back mutated
-// and reaches Running, while the same pod in an unwatched namespace
-// is admitted untouched. A re-run of create reconciles with the TLS
-// secret kept, and switching watchedNamespaces re-scopes the webhook:
-// only the new namespace is mutated, the retired configuration's
-// verify FAILs naming the unmutated probe, and the next create with
-// it converges the scope back. A matchCondition planted by a separate
-// field manager survives the layer's server-side apply, and the next
-// create fails on the stored registration's shape, naming the drift
-// and the recovery, which converges.
+// profile (no hard dependencies, so it runs alone), verify passes,
+// and the postconditions hold independently of the layer's own
+// Verify — the MutatingWebhookConfiguration scoped by
+// namespaceSelector with a caBundle matching the secret's CA, the pod
+// template carrying the secret's TLS fingerprint, and the probe live:
+// a pod in a watched namespace comes back mutated and runs, the same
+// pod in an unwatched namespace is admitted untouched. A re-run
+// reconciles with the TLS secret kept; switching watchedNamespaces
+// re-scopes the webhook (the retired configuration's verify FAILs and
+// converges back); and a foreign-manager matchCondition survives the
+// server-side apply, making the next create fail on the stored
+// registration's shape and converge after recovery.
 func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -358,14 +354,11 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 	}
 	requireAllPassAndLayerChecks(t, results, sccAdmissionLayers, "after the switch back")
 
-	// 6. The foreign-manager regression: a matchCondition another
-	// field manager owns survives the layer's server-side apply, so a
-	// create over it must fail on the stored registration's shape
-	// instead of trusting the probe. The condition is harmless on
-	// purpose (an expression of true narrows no admission): the probe
-	// would still pass, which is exactly why the create cannot be
-	// allowed to trust it. The failure names the drift and the
-	// recovery, removes nothing itself, and the recovery converges.
+	// 6. The foreign-manager regression: a matchCondition another field
+	// manager owns survives the layer's server-side apply, so create
+	// must fail on the stored shape instead of trusting the probe. The
+	// condition is harmless on purpose — the probe would still pass,
+	// which is exactly why the create cannot trust it.
 	current, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, sccadmission.Name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("reading the MutatingWebhookConfiguration: %v", err)
@@ -407,11 +400,9 @@ func TestCreateWithSCCAdmissionLayer(t *testing.T) {
 			t.Errorf("create = %v, want %q in the error", err, want)
 		}
 	}
-	// A residue check, not the zero-probe proof: a probe that ran and
-	// completed deletes its own pod, so an empty list is consistent
-	// with a probe having run — the direct proof that no probe POST
-	// was issued is the unit regression's call trace. What this
-	// establishes is that the failure left nothing behind.
+	// A residue check, not the zero-probe proof: the direct proof that
+	// no probe POST was issued is the unit regression's call trace;
+	// this establishes only that the failure left nothing behind.
 	probePods, err := cs.CoreV1().Pods(sccWatchedNamespace).List(ctx, metav1.ListOptions{LabelSelector: "app=kind-ocp-scc-admission-probe"})
 	if err != nil {
 		t.Fatalf("listing probe pods: %v", err)

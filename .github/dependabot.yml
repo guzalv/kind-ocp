@@ -1,0 +1,14 @@
+# Weekly version updates for the two registry-backed ecosystems the
+# repo consumes; operator image digest pins live in Go source
+# (internal/layers/*/pins.go) and stay on the manual re-pin procedure
+# in docs/maintenance.md — no docker/ecosystem entries, by policy.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"

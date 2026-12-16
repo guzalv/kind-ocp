@@ -47,20 +47,20 @@
 // manifests stay unapplied (they serve the real cluster-monitoring
 // stack's label-based selection, which this substrate does not run).
 //
-// The layer's settings carry a digest-only images map — the escape
-// hatch for consumers with restricted networks or their own
-// registries: `images.operator` overrides the operator image
-// everywhere it runs — the operator Deployment the asset applies and
-// its operand (the same image's `controller` subcommand, reached
-// through the CONTROLLER_IMAGE env), the synthetic ClusterVersion
-// status's desired image and versionHash, and the preconditions the
-// operator blocks on. Every value must be an exact digest reference,
-// the same rule the render enforces on its own pins: deliberate
-// policy (PLAN §3.2) — a drifted tag fails silently while a dead
-// digest fails loudly. The override is the consumer's trust decision:
-// nothing scans an overridden executable. Absent/empty settings keep
-// the compiled pin; Verify asserts the effective image, so create and
-// verify must run with the same configuration.
+// The settings carry a digest-only images map for consumers with
+// restricted networks or their own registries: `images.operator`
+// overrides the operator image everywhere it runs — the operator
+// Deployment the asset applies and its operand (the same image's
+// `controller` subcommand, reached through the CONTROLLER_IMAGE env),
+// the synthetic ClusterVersion status's desired image and versionHash,
+// and the preconditions the operator blocks on. Every value must be
+// an exact digest reference, the same rule the render enforces on its
+// own pins — deliberate policy (PLAN §3.2): a drifted tag fails
+// silently while a dead digest fails loudly. The override is the
+// consumer's trust decision: nothing scans an overridden executable.
+// Absent/empty settings keep the compiled pin; Verify asserts the
+// effective image, so create and verify must run with the same
+// configuration.
 package serviceca
 
 import (
@@ -115,6 +115,17 @@ func decodeSettings(env layers.Env) (settings, error) {
 		return settings{}, fmt.Errorf("layer %s: images.operator must be exactly one digest-pinned image reference (repository@sha256:<64 lowercase hex digits>; a floating tag is refused by design — PLAN §3.2), got %q", Name, s.Images.Operator)
 	}
 	return s, nil
+}
+
+// operatorOverrideNote names the configured operator override for a
+// failed wait's error: a wait that fails under an override must say
+// so, or the failure reads as the pinned build's or the substrate's
+// fault. Empty when the configuration keeps the pin.
+func (s settings) operatorOverrideNote() string {
+	if s.Images.Operator == OperatorImage {
+		return ""
+	}
+	return fmt.Sprintf(" — under the configured images.operator override %q", s.Images.Operator)
 }
 
 // The names of everything the layer installs or reads. Fixed, not
@@ -257,12 +268,12 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	}
 
 	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, OperatorDeployment, operatorRolloutTimeout); err != nil {
-		return fmt.Errorf("the service-ca-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w", err)
+		return fmt.Errorf("the service-ca-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w%s", err, s.operatorOverrideNote())
 	}
 	env.Log.Info("the service-ca-operator is running", "namespace", OperatorNamespace)
 
 	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperandNamespace, OperandDeployment, operandRolloutTimeout); err != nil {
-		return fmt.Errorf("the service-ca operand Deployment did not roll out: %w — the operand sets runAsNonRoot without a UID and the image runs as root, so its pod needs a UID injected at admission (the platform's SCC behavior): the scc-admission layer adds %s to its watched namespaces automatically wherever this layer is applied, so a rollout failure here means the scc-admission layer itself is missing or broken (was it in the profile? is its webhook Deployment Available?) — and read the operator pod's log if the webhook does cover the namespace", err, OperandNamespace)
+		return fmt.Errorf("the service-ca operand Deployment did not roll out: %w — the operand sets runAsNonRoot without a UID and the image runs as root, so its pod needs a UID injected at admission (the platform's SCC behavior): the scc-admission layer adds %s to its watched namespaces automatically wherever this layer is applied, so a rollout failure here means the scc-admission layer itself is missing or broken (was it in the profile? is its webhook Deployment Available?) — and read the operator pod's log if the webhook does cover the namespace%s", err, OperandNamespace, s.operatorOverrideNote())
 	}
 	env.Log.Info("the service-ca operand is running", "namespace", OperandNamespace)
 
@@ -271,7 +282,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	// not set.
 	conditions, err := waitForClusterOperator(ctx, client)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w%s", err, s.operatorOverrideNote())
 	}
 	env.Log.Info("the ClusterOperator reports", "name", ClusterOperatorName, "conditions", conditions)
 	return nil

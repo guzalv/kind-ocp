@@ -648,12 +648,11 @@ func runProve(t *testing.T, api *fakeAPIServer, b budgets) error {
 
 func slogDiscard() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
-// TestProveInstallsTheOperatorAndScans is the proof's happy path —
-// with the CSV fallback exercised — asserting the objects the proof
-// applied (the gotchas: CatalogSource in olm, no config.env on the
-// Subscription, raw result storage off) and the ordering the gotchas
-// need: the secret before the Subscription, the catalog server before
-// the CatalogSource.
+// TestProveInstallsTheOperatorAndScans is the proof's happy path with
+// the CSV fallback exercised: the applied objects carry the gotchas
+// (CatalogSource in olm, no config.env on the Subscription, raw
+// result storage off) in the order they need — secret before
+// Subscription, catalog server before CatalogSource.
 func TestProveInstallsTheOperatorAndScans(t *testing.T) {
 	api := newFakeAPIServer(t)
 	if err := runProve(t, api, testBudgets()); err != nil {
@@ -1279,11 +1278,9 @@ func TestProveFailsAMissingBundleUnderTheServiceCAOperand(t *testing.T) {
 }
 
 // TestProveFailsAMissingBundleUnderTheServiceCAOperator pins the other
-// direction: the layer applies the operator Deployment itself (the
-// operand is the operator's own creation), so an operator without the
-// signing bundle is the same broken or half-removed service-ca — an
-// operator-only cluster is a partial install, not a fully removed
-// service-ca, and the local mint must stay off it.
+// direction: the layer applies the operator Deployment itself, so an
+// operator without the signing bundle is the same broken or
+// half-removed service-ca — the local mint must stay off it.
 func TestProveFailsAMissingBundleUnderTheServiceCAOperator(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.seedServiceCADeployment(serviceCAOperatorDeploymentKey(), serviceca.OperatorNamespace, serviceca.OperatorDeployment)

@@ -1,9 +1,9 @@
-# kind-ocp CI (BRIEF §10.3): lint + unit on every PR for fast
-# feedback; the Docker-gated integration suite (multi-cluster create,
-# verify, and the Compliance Operator fitness proof, ~30-60 min) only
-# where its cost is justified — PRs carrying the `integration` label,
-# manual dispatch, and a nightly run on the default branch whose
-# result is the determinism signal for the pinned external inputs
+# kind-ocp CI (BRIEF §10.3): lint + unit + the Docker-gated
+# integration suite (multi-cluster create, verify, and the Compliance
+# Operator fitness proof, ~30-60 min) on every PR — all tests always,
+# shift-left; revisit the cadence only under real constraints. Manual
+# dispatch and a nightly run on the default branch whose result is
+# the determinism signal for the pinned external inputs
 # (node image, OLM release, CO catalog).
 #
 # Security posture, fixed by review:
@@ -14,9 +14,7 @@
 #     never hold a write token or a secret.
 #   - PR builds use plain `pull_request` — never `pull_request_target`,
 #     which would run the untrusted PR's code against the default
-#     branch's trusted context. The `labeled` activity type is
-#     included so adding the `integration` label re-evaluates the
-#     gate on an open PR.
+#     branch's trusted context.
 #   - Runners are GitHub-hosted and therefore ephemeral; the
 #     integration job needs nothing from this repository beyond its
 #     code.
@@ -24,7 +22,7 @@ name: ci
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
   schedule:
     # Nightly at 04:17 UTC: a quiet, arbitrary minute.
@@ -61,14 +59,10 @@ jobs:
 
   integration:
     name: integration (Docker)
-    # Label-gated on PRs (the label's addition re-runs this gate via
-    # the `labeled` activity type); always on dispatch and nightly.
-    # This job executes the PR's own code against a real Docker
-    # daemon: no secrets, no write token, ephemeral runner.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'schedule' ||
-      contains(github.event.pull_request.labels.*.name, 'integration')
+    # Runs on every PR, dispatch, and nightly — all tests always
+    # (shift-left). This job executes the PR's own code against a
+    # real Docker daemon: no secrets, no write token, ephemeral
+    # runner.
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

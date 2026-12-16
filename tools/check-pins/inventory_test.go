@@ -371,8 +371,8 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 // The split the openshift/api enforcing line must keep: the generated
 // pin file carries ModuleVersion, ModuleCommit, and ModuleDigests,
 // while CRDSources is hand-maintained in openshiftapicrds.go — a
-// review round found the line attributing CRDSources to pin_gen.go,
-// sending the maintainer to the wrong file.
+// line attributing CRDSources to pin_gen.go sends the maintainer to
+// the wrong file.
 func TestInventoryAttributesCRDSourcesToItsFile(t *testing.T) {
 	var enforcing string
 	for _, e := range fixtureInventory(t) {
@@ -429,7 +429,7 @@ func TestInventoryOLMBumpNamesTheDigestTable(t *testing.T) {
 	// The accessor is this tool's read path, not the maintainer's
 	// edit path: pointing the bump at ReviewedReleaseDigests sends the
 	// maintainer to a read-only function while the digests stay stale
-	// in the table (the review round's finding).
+	// in the table.
 	if strings.Contains(olmEntry.enforcing+olmEntry.bump, "ReviewedReleaseDigests") {
 		t.Errorf("the OLM row names the read-only accessor ReviewedReleaseDigests; the digests live in the reviewedReleaseDigests table: enforcing %q, bump %q", olmEntry.enforcing, olmEntry.bump)
 	}
