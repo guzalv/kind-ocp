@@ -55,14 +55,14 @@ The two product proofs — the Compliance Operator fitness proof
 (`integration-proofs`); every other test runs in `integration-core`.
 The partition is by name alone: `integration-core`'s `-skip` pattern
 equals `integration-proofs`'s `-run` pattern — both written once as
-the Makefile's `PROOF_TESTS` variable, so the two halves cannot
-drift apart — and nothing else changes: the same tests, never a
-weakened set. The contract test expands both recipes through
-`make -n` and pins the expanded patterns equal to each other and to
-the two proofs its own table carries, and those names against the
-package's real tests — so a new proof or a rename moves the guard's
-table and `PROOF_TESTS` in the same commit, never silently. New
-tests join the core by default.
+the Makefile's `PROOF_TESTS` variable, and pinned by the contract
+test as the same literal quoted token in both targets' expanded
+shapes, so the two halves cannot drift apart — and nothing else
+changes: the same tests, never a weakened set. The contract test
+expands both recipes through `make -n` and checks the pattern's two
+names against the package's real tests — so a new proof or a rename
+moves the guard's table and `PROOF_TESTS` in the same commit, never
+silently. New tests join the core by default.
 
 Both jobs inherit the workflow's triggers (`pull_request`,
 `workflow_dispatch`, `schedule`), so the nightly covers the full
@@ -82,8 +82,10 @@ its floor (`hostFreeFloor`). Succeeded pods are skipped — a
 completed Job is noise that cannot explain a red run, and thirty of
 them will fill the pod cap before the pending pod that can — and a
 pod waiting on an image pull renders ahead of every other pod line,
-before the cap is applied, so benign volume cannot hide the one pull
-status that explains the failure.
+before the cap is applied, with the pull wait leading its own pod's
+line as well (a line is bounded as a whole, and ordinary waits
+joined ahead of it could push it past the cut), so benign volume
+cannot hide the one pull status that explains the failure.
 
 Mechanism: the client helpers (`testClientAt`,
 `defaultProfileClient`) return a `diagnosticsClient` — a
@@ -93,10 +95,15 @@ is LIFO, so a capture registered by the helpers would run after each
 test's own cleanup delete, too late to see live clusters. The gate is
 failure-only, so passing runs and expected-failure tests stay quiet.
 
-Bounds: the whole capture runs under a 2-minute context; events and
-pod lines are capped at 30 each, messages at 300 bytes, and a whole
-rendered pod line at 1000 bytes; every capture error degrades to a
-log line. Nothing prints kubeconfig contents — the state root holds
+Bounds: the whole capture runs under a 2-minute context — one
+budget shared across the run's clusters, so a wedged first cluster's
+API can consume it and leave later clusters' API queries degrading
+at the deadline (a recorded limitation, review P2 deferred: the
+capture is best-effort evidence, and a later cluster may show only
+its record line and the degradations); events and pod lines are
+capped at 30 each, messages at 300 bytes, and a whole rendered pod
+line at 1000 bytes; every capture error degrades to a log line.
+Nothing prints kubeconfig contents — the state root holds
 cluster-admin credentials. The section is best-effort evidence; the
 delete is the guarantee.
 
@@ -154,14 +161,15 @@ variables and `$$` resolved, nothing executed, `GO` forced so the
 environment cannot change what the guard reads), so the budgets it
 validates are exactly the ones make would run. The expanded command
 must match the exact token sequence the guard pins for that target —
-the integration tag, `-count=1`, `-v`, the package pattern, and which
-filter the target carries — with only the `-timeout` value free
-(parsed as a positive unit-ful duration; zero disables Go's deadline
-outright, and a hang then reports nothing at all) and the split
-targets' filter pinned to the two proofs the guard names, quoted
-(an unquoted alternation would make the shell read `|` as a pipe and
-run different commands than the guard validated). The anchoring is
-the point, and each escape it closes was a green probe against the
+the integration tag, `-count=1`, `-v`, the package pattern, which
+filter flag the target carries, and the split targets' quoted filter
+itself — with only the `-timeout` value free (parsed as a positive
+unit-ful duration; zero disables Go's deadline outright, and a hang
+then reports nothing at all). The filter token is a literal: the
+guard's own pattern, single quotes included — an unquoted
+alternation would make the shell read `|` as a pipe and run
+different commands than the guard validated. The anchoring is the
+point, and each escape it closes was a green probe against the
 earlier flag-scanning guard: a recipe without `-tags integration`
 runs zero tagged tests and exits 0 on `[no tests to run]`; a `-skip`
 beside the proofs' `-run` matches nothing and exits 0 the same way; a
@@ -187,10 +195,10 @@ workflow's triggers, and the nightly must keep covering the full
 suite; a step skipped on a trigger would drop a leg while still
 naming its target. Also refused: an artifact-upload step; a trigger
 set other than the standing three; any permissions other than
-`contents: read`; a split filter that is not the guard's pinned
-pattern, or a pinned proof name that is no real test; and any
-deviation from a target's pinned shape — including a target
-expanding to more than one recipe line. Its mutation table proves
+`contents: read`; a pinned proof name that is no real test; and any
+deviation from a target's pinned shape — a split filter that is not
+the guard's pattern, an unquoted one, or a target expanding to more
+than one recipe line. Its mutation table proves
 each refusal bites against scratch Makefiles expanded by the same
 make path, and its resolution test pins the
 staged-wins / placed-fallback / neither-present behavior (neither

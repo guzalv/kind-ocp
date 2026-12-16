@@ -306,16 +306,18 @@ var pullWaitReasons = map[string]bool{
 // cannot explain a red run, and thirty of them will fill the cap
 // before the pending pod that can. Pods waiting on an image pull
 // render FIRST, ahead of every other pod line and before the cap is
-// applied, so benign volume cannot hide the pull status. The overflow
-// line counts the pods actually held back, not the skipped ones.
+// applied, and the pull wait leads within its own pod's line too: the
+// line is bounded as a whole, so ordinary waits joined ahead of it
+// could push it past the cut. Benign volume cannot hide the pull
+// status at either level. The overflow line counts the pods actually
+// held back, not the skipped ones.
 func summarizePods(pods []corev1.Pod) []string {
 	var pullFailures, rest []string
 	for _, pod := range pods {
 		if pod.Status.Phase == corev1.PodSucceeded {
 			continue
 		}
-		var waiting []string
-		pullFailed := false
+		var pullWaits, otherWaits []string
 		for _, group := range []struct {
 			label string
 			sts   []corev1.ContainerStatus
@@ -327,13 +329,16 @@ func summarizePods(pods []corev1.Pod) []string {
 				if st.State.Waiting == nil || st.State.Waiting.Reason == "" {
 					continue
 				}
+				entry := truncate(fmt.Sprintf("%s %s image %s waiting %s: %s",
+					group.label, st.Name, st.Image, st.State.Waiting.Reason, st.State.Waiting.Message), diagnosticsMaxText)
 				if pullWaitReasons[st.State.Waiting.Reason] {
-					pullFailed = true
+					pullWaits = append(pullWaits, entry)
+				} else {
+					otherWaits = append(otherWaits, entry)
 				}
-				waiting = append(waiting, truncate(fmt.Sprintf("%s %s image %s waiting %s: %s",
-					group.label, st.Name, st.Image, st.State.Waiting.Reason, st.State.Waiting.Message), diagnosticsMaxText))
 			}
 		}
+		waiting := append(pullWaits, otherWaits...)
 		if pod.Status.Phase == corev1.PodRunning && len(waiting) == 0 {
 			continue
 		}
@@ -341,7 +346,7 @@ func summarizePods(pods []corev1.Pod) []string {
 			waiting = []string{fmt.Sprintf("phase=%s", pod.Status.Phase)}
 		}
 		line := truncate(fmt.Sprintf("%s/%s %s", pod.Namespace, pod.Name, strings.Join(waiting, "; ")), diagnosticsMaxPodLine)
-		if pullFailed {
+		if len(pullWaits) > 0 {
 			pullFailures = append(pullFailures, line)
 		} else {
 			rest = append(rest, line)
@@ -492,7 +497,10 @@ func TestSummarizePodsNamesPullProblems(t *testing.T) {
 // the 30 phase=Succeeded lines plus the overflow line — erasing the
 // one pull status that explained the failure. Succeeded pods are
 // skipped outright now, and a pull failure renders ahead of the cap
-// wherever it sits in the list.
+// wherever it sits in the list. The review's second probe found the
+// same flaw one level down: within one pod, ordinary waits joined
+// ahead of the pull entry could push it past the line bound — the
+// pull wait leads its own pod's line too.
 func TestSummarizePodsCannotHidePullFailures(t *testing.T) {
 	pullFail := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "openshift-compliance", Name: "puller"},
@@ -547,6 +555,55 @@ func TestSummarizePodsCannotHidePullFailures(t *testing.T) {
 		last := lines[len(lines)-1]
 		if !strings.Contains(last, fmt.Sprintf("… %d more pods not shown", held)) {
 			t.Errorf("the overflow line does not count the pods actually held back (%d): %q", held, last)
+		}
+	})
+
+	t.Run("a pull failure leads its own pod line even under the line bound", func(t *testing.T) {
+		// The review's same-pod probe: four sidecars waiting in
+		// CreateContainerConfigError followed by one app in
+		// ImagePullBackOff joined their entries in scan order, and
+		// the 1000-byte line bound cut the pull entry — the only
+		// wait that explained the failure — while the sidecar noise
+		// survived.
+		pod := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "stackrox", Name: "admission"},
+			Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		for i := 0; i < 4; i++ {
+			pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+				Name:  fmt.Sprintf("sidecar-%d", i),
+				Image: strings.Repeat("i", diagnosticsMaxText),
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason:  "CreateContainerConfigError",
+					Message: strings.Repeat("m", diagnosticsMaxText),
+				}},
+			})
+		}
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name:  "app",
+			Image: "example.test/app:v1",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+				Reason:  "ImagePullBackOff",
+				Message: `Back-off pulling image "example.test/app:v1"`,
+			}},
+		})
+		lines := summarizePods([]corev1.Pod{pod})
+		if len(lines) != 1 {
+			t.Fatalf("summarizePods = %d lines (%v), want exactly the one pod's line", len(lines), lines)
+		}
+		line := lines[0]
+		pullAt := strings.Index(line, "example.test/app:v1 waiting ImagePullBackOff")
+		if pullAt < 0 {
+			t.Fatalf("the line omits the pull failure's image and reason: %q", line)
+		}
+		if otherAt := strings.Index(line, "CreateContainerConfigError"); otherAt >= 0 && otherAt < pullAt {
+			t.Errorf("an ordinary wait renders ahead of the pod's pull wait: %q", line)
+		}
+		if !strings.HasSuffix(line, "…") {
+			t.Errorf("the bound was never exercised — the probe needs entries past the cut: %q", line)
+		}
+		if len(line) > diagnosticsMaxPodLine+len("…") {
+			t.Errorf("the line is %d bytes, over the %d-byte bound plus the cut marker", len(line), diagnosticsMaxPodLine)
 		}
 	})
 }

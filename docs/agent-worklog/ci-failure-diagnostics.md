@@ -373,3 +373,76 @@ stays pending exactly as before.
   naming the test) plus the split-job durations — recorded here by
   the orchestrator or a follow-up round, per design §18's placement
   section.
+
+## 2026-12-16 — fourth review pass: within-pod pull priority, filter as a pinned token (run_00mxpabc6k, branch cidiag-round)
+
+**Status:** Review returned changes_requested on 831ce87 with one P1
+and a simplicity gate, plus a non-blocking P2 (deferred, recorded
+below); this entry lands the two required fixes. The `.github`
+placement stays pending exactly as before.
+
+### What
+- `test/integration/failure_diagnostics_test.go`: `summarizePods`
+  renders a pod's pull waits first within the pod's own line, not
+  only pod-first across pods. The review's same-pod probe: a pod
+  with four sidecars waiting in CreateContainerConfigError followed
+  by one app in ImagePullBackOff joined the entries in scan order,
+  and the 1000-byte line bound cut the pull entry — the only signal
+  that explained the failure — while the sidecar noise survived.
+  The pull wait now leads its line; the entry format (reason ahead
+  of the variable-length message) and every bound are unchanged.
+  New regression subtest in TestSummarizePodsCannotHidePullFailures
+  pins the probe: the pull image and reason render, ahead of every
+  ordinary wait, under the cut.
+- `test/integration/ci_contract_test.go` (simplicity gate): the
+  split targets' filter is a fixed token in each target's pinned
+  spec — the guard's own `proofPattern`, single quotes included —
+  instead of a second parsed slot. The exact token comparison now
+  checks the quotes and the complete filter and displays the
+  literal expected token on deviation; `specPattern`,
+  `unquoteFilter`, `expandedTarget.pattern`, and the separate
+  pattern-equality check are gone. The unquoted-filter and
+  partition-drift mutations now expect the shape refusal, which
+  carries the expected token verbatim; case count unchanged (33),
+  and `make -n`, the duration check, and the missing-tag /
+  extra-filter / shell-tail mutations are untouched.
+- design §18: the proof-split and contract-test sections record the
+  literal-token pin; the capture section records the within-line
+  pull priority; the bounds paragraph now states the shared-budget
+  limitation honestly (see Deferred).
+
+### Verification (Dockerless; the parallel recipe round holds the daemon)
+- The new regression was run red first against the unfixed renderer
+  and reproduced the review's probe verbatim: the only rendered line
+  named the four sidecars and omitted both `example.test/app:v1`
+  and `ImagePullBackOff`. Green after the fix; the two prior
+  subtests and TestSummarizePodsNamesPullProblems,
+  TestFailureDiagnosticsBoundsAndOrder, TestTruncateCutsAndMarks
+  stay green under the tag without a daemon.
+- `make test` 45 packages ok / 0 FAIL; the changed package re-run
+  untagged and uncached, ok; `make lint` 0 issues; `go vet` clean
+  tagged and untagged; `gofmt` clean; `actionlint` clean on the
+  untouched staged workflow.
+- Contract: TestCIContractHolds green against the real staged
+  workflow and real Makefile (10m<15, 60m<65, 150m<155 with 5 min
+  headroom); all 33 mutation cases bite with the expected violation
+  text. Live probe against the real Makefile (mutate → refuse →
+  restore clean): with the core recipe's filter unquoted, the guard
+  refused naming the target and both shapes, the expected one
+  carrying the literal quoted token
+  `-skip '^TestComplianceOperatorFitness$|^TestStackRoxSensorRoleDiscovery$'`.
+
+### Deferred (review P2, non-blocking)
+- The capture's 2-minute budget is shared across the run's clusters:
+  a stalled first cluster's API consumes it and later clusters'
+  queries degrade at the deadline. Recorded in design §18's bounds
+  paragraph. Hardening later means a per-cluster budget split plus a
+  stalled-first/answering-second regression under the same total
+  bound (the review's suggested shape).
+
+### Hosted evidence (unchanged slot)
+- Still pending the placement: the two hosted probes (a normal test
+  failure's captured diagnostics; a hung test's Go-timeout panic
+  naming the test) plus the split-job durations — recorded here by
+  the orchestrator or a follow-up round, per design §18's placement
+  section.

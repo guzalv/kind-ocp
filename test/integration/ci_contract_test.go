@@ -25,10 +25,10 @@ package integration
 // `-skip` beside the proofs' `-run` matches nothing and exits 0 the
 // same way; a `&& go test` tail adds a second, unbudgeted command
 // under the same job. The anchor closes all three structurally: only
-// the -timeout value is free, and the split targets' filter must be
-// the guard's own pinned pattern. That is also what makes the
-// headroom check exact: durations are compared as durations, never
-// truncated to whole minutes.
+// the -timeout value is free — the split targets' quoted filter is a
+// fixed token, the guard's own pinned pattern, quotes included. That
+// is also what makes the headroom check exact: durations are compared
+// as durations, never truncated to whole minutes.
 //
 // The workflow side is the same discipline: a fixed job-to-command
 // mapping, not target discovery. A job that stops matching — renamed,
@@ -80,14 +80,12 @@ const (
 	jobHeadroomMinutes = 5
 )
 
-// The two free slots in a pinned recipe: the -timeout value (budgets
-// retune with recorded runs, so it is parsed as a duration and
-// compared as one) and the split targets' quoted filter (validated
-// against the pinned proof set below).
-const (
-	specTimeout = "<duration>"
-	specPattern = "<proof-pattern>"
-)
+// specTimeout marks the one free slot in a pinned recipe: the
+// -timeout value, parsed as a duration and compared as one (budgets
+// retune with recorded runs). The split targets' quoted filter is not
+// a second free slot — it is a fixed token carrying the guard's own
+// pinned pattern, quotes included.
+const specTimeout = "<duration>"
 
 // proofNames are the two product proofs the split design names — the
 // Compliance Operator fitness proof and the StackRox consumer proof.
@@ -112,21 +110,23 @@ func anchoredAlternation(names []string) string {
 
 // goTestTargets pins every Makefile target that runs go test: not
 // just that it expands, but the exact command it must expand to.
-// Everything but the -timeout value (and the split targets' filter,
-// which must equal proofPattern) is a literal token — the tag that
+// Everything but the -timeout value is a literal token — the tag that
 // makes the integration tests exist, `-count=1` (a cached "ok" is not
-// evidence of a passing environment), `-v`, the package pattern, and
-// which filter flag the target carries. Any deviation — a dropped
-// tag, an extra filter, a shell tail, a reordered flag — is a refusal
-// naming the target and both shapes.
+// evidence of a passing environment), `-v`, the package pattern,
+// which filter flag the target carries, and the split targets' filter
+// value itself, single-quoted (unquoted, the shell reads the
+// alternation's | as a pipe and runs different commands than the
+// guard validated). Any deviation — a dropped tag, an extra filter, a
+// shell tail, a reordered flag, a filter that is not the guard's own
+// pattern — is a refusal naming the target and both shapes.
 var goTestTargets = []struct {
 	target string
 	spec   []string
 }{
 	{"test", []string{"go", "test", "-timeout", specTimeout, "./..."}},
 	{"integration", []string{"go", "test", "-tags", "integration", "-count=1", "-v", "-timeout", specTimeout, "./test/integration/..."}},
-	{coreTarget, []string{"go", "test", "-tags", "integration", "-count=1", "-v", "-timeout", specTimeout, "-skip", specPattern, "./test/integration/..."}},
-	{proofsTarget, []string{"go", "test", "-tags", "integration", "-count=1", "-v", "-timeout", specTimeout, "-run", specPattern, "./test/integration/..."}},
+	{coreTarget, []string{"go", "test", "-tags", "integration", "-count=1", "-v", "-timeout", specTimeout, "-skip", "'" + proofPattern + "'", "./test/integration/..."}},
+	{proofsTarget, []string{"go", "test", "-tags", "integration", "-count=1", "-v", "-timeout", specTimeout, "-run", "'" + proofPattern + "'", "./test/integration/..."}},
 }
 
 // jobContract is the fixed job-to-command mapping the workflow must
@@ -177,14 +177,12 @@ type ciShape struct {
 }
 
 // expandedTarget is one pinned Makefile target as make itself expands
-// it: the deadline and filter the anchor extracted. A target the
-// guard does not pin as a go-test target expands to the zero value.
+// it: the deadline the anchor extracted. A target the guard does not
+// pin as a go-test target expands to the zero value.
 type expandedTarget struct {
 	hasGoTest bool
-	// goTimeout is the pinned target's explicit -timeout; pattern is
-	// its extracted filter value, quotes stripped.
+	// goTimeout is the pinned target's explicit -timeout.
 	goTimeout time.Duration
-	pattern   string
 }
 
 // expandMakeTarget runs `make -n` for one target and validates the
@@ -235,9 +233,8 @@ func goTestSpec(target string) ([]string, bool) {
 
 // validateExpandedRecipe checks one pinned target's expansion against
 // its exact token sequence: same length, same tokens, the -timeout
-// slot a positive unit-ful duration, the filter slot a single-quoted
-// pattern. Anything else — the three probe shapes included — is a
-// refusal naming the target and both shapes.
+// slot a positive unit-ful duration. Anything else — the three probe
+// shapes included — is a refusal naming the target and both shapes.
 func validateExpandedRecipe(target string, lines []string, spec []string) (*expandedTarget, error) {
 	if len(lines) != 1 {
 		return nil, fmt.Errorf("target %s must expand to exactly one recipe line, got %d — the guard pins one command per go-test target", target, len(lines))
@@ -249,8 +246,7 @@ func validateExpandedRecipe(target string, lines []string, spec []string) (*expa
 	et := &expandedTarget{hasGoTest: true}
 	for i, want := range spec {
 		got := words[i]
-		switch want {
-		case specTimeout:
+		if want == specTimeout {
 			d, err := parseGoDuration(got)
 			if err != nil {
 				return nil, fmt.Errorf("target %s: parsing the go test -timeout %q: %v", target, got, err)
@@ -259,16 +255,10 @@ func validateExpandedRecipe(target string, lines []string, spec []string) (*expa
 				return nil, fmt.Errorf("target %s: the go test -timeout %q is not a positive duration — a zero deadline disables Go's timeout, and the job's backstop would report a hang as a bare red X", target, got)
 			}
 			et.goTimeout = d
-		case specPattern:
-			p, err := unquoteFilter(got)
-			if err != nil {
-				return nil, fmt.Errorf("target %s: %v", target, err)
-			}
-			et.pattern = p
-		default:
-			if got != want {
-				return nil, recipeShapeError(target, spec, lines[0])
-			}
+			continue
+		}
+		if got != want {
+			return nil, recipeShapeError(target, spec, lines[0])
 		}
 	}
 	return et, nil
@@ -291,17 +281,6 @@ func runsGoTest(line string) bool {
 		}
 	}
 	return false
-}
-
-// unquoteFilter extracts the filter value from its single-quoted
-// token: the recipes quote the pattern because the shell would
-// otherwise read the alternation's | as a pipe and run a different
-// command than the one the guard validated.
-func unquoteFilter(tok string) (string, error) {
-	if len(tok) < 2 || !strings.HasPrefix(tok, "'") || !strings.HasSuffix(tok, "'") {
-		return "", fmt.Errorf("the filter %s must be single-quoted — unquoted, the shell reads the alternation's | as a pipe and runs different commands than the guard validated", tok)
-	}
-	return tok[1 : len(tok)-1], nil
 }
 
 // parseGoDuration reads a go test -timeout spelling: time.ParseDuration
@@ -380,23 +359,18 @@ func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []
 		addf("ci.yaml permissions: the workflow-level grant must be exactly contents: read, got %v", ci.Permissions)
 	}
 
-	// The proof split: the core skips exactly what the proofs run, and
-	// both filters must be the guard's own pinned pattern — the two
-	// named proofs, anchored. That pin, plus the known-tests check
-	// below, is what makes the partition a partition the nightly
-	// covers exactly once, whatever else changes around it.
-	core, proofs := expand(coreTarget), expand(proofsTarget)
-	if core == nil {
+	// The proof split: the core skips exactly what the proofs run.
+	// Both halves' pinned specs carry the guard's own quoted pattern
+	// as a literal token, so a drifted, dropped, or unquoted filter is
+	// already a shape refusal above. What remains here is that both
+	// halves exist at all; the known-tests check below is what makes
+	// the partition one the nightly covers exactly once, whatever else
+	// changes around it.
+	if expand(coreTarget) == nil {
 		addf("Makefile: no %s target running go test — the integration split is gone", coreTarget)
 	}
-	if proofs == nil {
+	if expand(proofsTarget) == nil {
 		addf("Makefile: no %s target running go test — the integration split is gone", proofsTarget)
-	}
-	if core != nil && proofs != nil {
-		if core.pattern != proofPattern || proofs.pattern != proofPattern {
-			addf("Makefile: the split targets' filter must be exactly %q — the two proofs the guard carries; core -skip %q, proofs -run %q (a new proof or a rename moves the guard's proofNames and the Makefile's PROOF_TESTS together)",
-				proofPattern, core.pattern, proofs.pattern)
-		}
 	}
 	// The pin is against this package's real tests, not just the
 	// Makefile's text: a proof renamed in the test files strands the
@@ -728,9 +702,9 @@ func TestCIContractMutations(t *testing.T) {
 		{name: "go test without an explicit -timeout", mk: strings.Replace(mutationMakefile, " -timeout 10m", "", 1), want: "target test: the recipe must expand to exactly"},
 		{name: "two recipe lines in one go-test target", mk: strings.Replace(mutationMakefile, "\t$(GO) test -timeout 10m ./...\n", "\t$(GO) test -timeout 10m ./...\n\t$(GO) test -timeout 10m ./test/integration/...\n", 1), want: "must expand to exactly one recipe line"},
 		{name: "build target quietly runs go test", mk: strings.Replace(mutationMakefile, "$(GO) build -o bin/x ./cmd/x", "$(GO) test ./cmd/x", 1), want: "sits outside the deadline hierarchy"},
-		{name: "filter unquoted", mk: strings.Replace(mutationMakefile, "-skip '$(PROOF_TESTS)'", "-skip $(PROOF_TESTS)", 1), want: "must be single-quoted"},
+		{name: "filter unquoted", mk: strings.Replace(mutationMakefile, "-skip '$(PROOF_TESTS)'", "-skip $(PROOF_TESTS)", 1), want: "target integration-core: the recipe must expand to exactly"},
 		{name: "core -skip emptied", mk: strings.Replace(mutationMakefile, " -skip '$(PROOF_TESTS)'", "", 1), want: "target integration-core: the recipe must expand to exactly"},
-		{name: "core -skip diverges from the pinned pattern", mk: strings.Replace(mutationMakefile, "-skip '$(PROOF_TESTS)'", "-skip '^TestOther$$'", 1), want: "the split targets' filter must be exactly"},
+		{name: "core -skip diverges from the pinned pattern", mk: strings.Replace(mutationMakefile, "-skip '$(PROOF_TESTS)'", "-skip '^TestOther$$'", 1), want: "target integration-core: the recipe must expand to exactly"},
 		{name: "a proof the guard pins is no real test", known: map[string]bool{"TestComplianceOperatorFitness": true}, want: "no test in this package"},
 		{name: "split target renamed in the Makefile", mk: strings.Replace(mutationMakefile, "integration-core:", "integration-lite:", 1), want: "no integration-core target running go test"},
 		{name: "artifact upload step appears", ci: strings.Replace(mutationCI, "      - run: make integration-core", "      - uses: actions/upload-artifact@ffff # v9\n      - run: make integration-core", 1), mk: mutationMakefile, want: "cluster-admin kubeconfigs"},
