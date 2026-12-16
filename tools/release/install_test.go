@@ -953,6 +953,39 @@ func TestInstallScriptResolvesLatestOnce(t *testing.T) {
 	}
 }
 
+func TestInstallScriptLatestAfterOwnerTransfer(t *testing.T) {
+	const oldOwner = "/guzalv/kind-ocp"
+	const newOwner = "/stackrox/kind-ocp"
+	const latestPath = "/releases/latest/download/SHA256SUMS"
+	f := newFixtureRelease()
+	moved := http.StripPrefix(newOwner, f.handler())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == oldOwner+latestPath {
+			http.Redirect(w, r, newOwner+latestPath, http.StatusMovedPermanently)
+			return
+		}
+		if r.URL.Path == newOwner+latestPath {
+			http.Redirect(w, r, newOwner+"/releases/download/"+f.latest+"/SHA256SUMS", http.StatusFound)
+			return
+		}
+		moved.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	binDir := t.TempDir()
+	res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}}.run(t, srv.URL+oldOwner+"/releases")
+	if res.err != nil {
+		t.Fatalf("install failed after the owner transfer: %v\nstderr:\n%s", res.err, res.stderr)
+	}
+	b, err := os.ReadFile(filepath.Join(binDir, "kind-ocp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := f.trees[f.latest]["kind-ocp-linux-amd64"]; !bytes.Equal(b, want) {
+		t.Fatal("the install did not use the new owner's tagged release")
+	}
+}
+
 // TestInstallScriptLatestProbeIgnoresCurlrcRedirects reproduces the
 // user environment the resolution probe must survive: a ~/.curlrc
 // with `location` (curl's config file, applied to every invocation).

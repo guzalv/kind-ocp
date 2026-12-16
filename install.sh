@@ -20,6 +20,11 @@ fail() {
     exit 1
 }
 
+latest_redirect() {
+    # --no-location keeps ~/.curlrc from hiding the tag in the next hop.
+    curl --no-location -fsS -o /dev/null -w '%{redirect_url}' "$1/latest/download/SHA256SUMS"
+}
+
 os=$(uname -s)
 case "$os" in
     Darwin) os=darwin ;;
@@ -65,14 +70,18 @@ base=${KIND_OCP_INSTALL_BASE:-https://github.com/guzalv/kind-ocp/releases}
 if [ -n "$version" ]; then
     base=$base/download/$version
 else
-    # Resolve the newest published release's tag once, through the same
-    # releases/latest/download redirect GitHub serves for "latest", so
-    # the binary and its SHA256SUMS come from one release even if a new
-    # release is published mid-install. --no-location overrides a
-    # caller's ~/.curlrc with `location`, which would follow the
-    # redirect itself and report an empty redirect_url.
-    redirect=$(curl --no-location -fsS -o /dev/null -w '%{redirect_url}' "$base/latest/download/SHA256SUMS") ||
-        fail "resolving the newest release failed"
+    # Resolve the tag once so both assets come from the same release.
+    redirect=$(latest_redirect "$base") || fail "resolving the newest release failed"
+    case "$base" in
+        */guzalv/kind-ocp/releases)
+            # Accept only the known repository move on the same origin.
+            moved_base=${base%/guzalv/kind-ocp/releases}/stackrox/kind-ocp/releases
+            if [ "$redirect" = "$moved_base/latest/download/SHA256SUMS" ]; then
+                base=$moved_base
+                redirect=$(latest_redirect "$base") || fail "resolving the newest release failed"
+            fi
+            ;;
+    esac
     case "$redirect" in
         "$base"/download/*/SHA256SUMS) base=${redirect%/SHA256SUMS} ;;
         *) fail "cannot find the newest release tag in: $redirect" ;;
