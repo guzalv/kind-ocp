@@ -59,14 +59,14 @@ integration:
 ## Compliance Operator fitness proof and the StackRox consumer proof),
 ## partitioned by -skip alone — the same tests, never a weakened set.
 ## The Go budget is the deadline that reports: it fires before the CI
-## job's timeout-minutes (65, with headroom) and names the running
+## job's timeout-minutes (95, with headroom) and names the running
 ## test, so a red core run says what broke instead of dying to a
-## GitHub job kill. Hosted, a green single-job run's per-test
-## durations put this share at ~36 min (2026-12-15; the split jobs'
-## own timings land with the placement); the budget covers that plus
-## slow pulls. New tests land here by default.
+## GitHub job kill. Hosted, this share measured ~62 min wall clock
+## (2026-12-16, run 49688400819: the suite ran out of a 60m budget
+## one test short, with the slowest pull-dominated test at 16 min);
+## 90m covers that plus pull variance. New tests land here by default.
 integration-core:
-	$(GO) test -tags integration -count=1 -v -timeout 60m -skip '$(PROOF_TESTS)' ./test/integration/...
+	$(GO) test -tags integration -count=1 -v -timeout 90m -skip '$(PROOF_TESTS)' ./test/integration/...
 
 ## integration-proofs: the two product proofs in their own binary and
 ## budget, split from the core so the core lifecycle contract reports

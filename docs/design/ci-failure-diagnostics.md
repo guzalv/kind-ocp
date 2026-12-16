@@ -27,7 +27,7 @@ backstop.
 | job | runs | Go deadline | job timeout-minutes |
 |---|---|---|---|
 | lint-unit | `make build test` | 10m (explicit default, per package) | 15 |
-| integration-core | `make integration-core` | 60m | 65 |
+| integration-core | `make integration-core` | 90m | 95 |
 | integration-proofs | `make integration-proofs` | 150m | 155 |
 
 Budgets against observed durations. The split jobs have never run
