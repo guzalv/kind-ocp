@@ -216,9 +216,12 @@ than one recipe line. Its mutation table proves
 each refusal bites against scratch Makefiles expanded by the same
 make path, and its resolution test pins the placed-file-only
 behavior: a staging copy — alone or beside the placed file — is a
-refusal naming both paths, the staged body is never returned, and
-neither file present fails the same way (the guard never passes
-vacuously).
+refusal naming both paths, and so is any other entry at the staging
+path — a directory, even a dangling symlink, which a read would
+report as absence (the probe is lstat; only a missing entry falls
+through, and a failed lookup refuses too). The staged body is never
+returned, and neither file present fails the same way (the guard
+never passes vacuously).
 The guard needs `make` on PATH and fails closed without it: a run
 that skipped it would be a green pass that proved nothing.
 

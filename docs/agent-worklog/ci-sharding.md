@@ -3,6 +3,34 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — staging-probe review fix: any entry at the staging path refuses (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
+
+**Status:** Committed on the round branch. Review P1 on the flip:
+the staging probe read the file, so a dangling symlink at the
+staging path read as `ErrNotExist` — treated as absence — and a
+directory there failed naming only the staged path.
+
+- `readCIWorkflow`'s staging probe is `os.Lstat`: any entry at the
+  staging path is the refusal naming both paths; only a clean
+  `ErrNotExist` falls through; any other lookup error is the same
+  refusal, also naming both paths. The placed-file side is
+  unchanged.
+- `TestReadCIWorkflowPaths` pins the two shapes the read-based
+  probe mishandled: a dangling staging symlink beside the placed
+  workflow, and a directory at the staging path. Both reuse
+  refusalMustNameBoth. The 54 mutation cases are untouched.
+- Red-green proof (throwaway detached worktree at 116d9a8, test
+  edits only): the symlink probe reddened the old code by serving
+  the placed body; the directory probe reddened it by omitting the
+  placed path from the error.
+- Design §18's contract-test paragraph now states the any-entry
+  rule (lstat probe, only a missing entry falls through).
+
+Verified under umask 0022: TestCIContractHolds,
+TestReadCIWorkflowPaths, TestCIContractMutations 54/54 green —
+tagged and untagged; `make build test`, `go vet` untagged and
+`-tags integration`, `make lint` (0 issues), gofmt clean.
+
 ## 2026-12-16 — flip repair: TestCIContractHolds call order restored (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
 
 **Status:** Committed on the round branch; a4bc7e4 as pushed failed
