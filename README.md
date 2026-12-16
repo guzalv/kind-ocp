@@ -31,9 +31,12 @@ buildx plugin only when a selected layer builds images.
 Paste the whole block into one shell (bash or zsh). It installs
 kind-ocp, writes the recipe config to a throwaway path, creates
 one cluster, asserts, verifies, and deletes. The paste runs in a
-subshell with its own scope, so it cannot touch an existing
-kind-ocp setup or the shell it runs in, and any failed step stops
-it before `delete`.
+subshell with its own scope and a prefix fresh to this paste, so
+existing kind-ocp clusters, their state, and the shell it runs in
+stay untouched, and any failed step stops it before `delete`. The
+one thing it replaces: the install pipe puts the newest released
+kind-ocp at `~/.local/bin/kind-ocp` — skip the pipe line if you
+already run kind-ocp there.
 
 ```bash
 (
@@ -47,15 +50,16 @@ ko="$HOME/.local/bin/kind-ocp"
 # One cluster with the OpenShift API data surface: the
 # config.openshift.io singletons plus the real OpenShift platform
 # CRDs that supersede their placeholders. No layer builds an image;
-# no operator payload is pulled. The recipe's own prefix and a
-# throwaway config file keep it off any existing kind-ocp setup:
-# delete is prefix-wide, so it only matches the cluster this paste
-# created.
+# no operator payload is pulled. A prefix fresh to this paste and a
+# throwaway config file keep the recipe off any existing kind-ocp
+# state: delete is prefix-wide, so it matches only the cluster this
+# paste created, never a leftover from an earlier paste.
+prefix="kind-ocp-recipe-$(date +%s)-$RANDOM"
 cfg="$(mktemp)"
 trap 'rm -f "$cfg"' EXIT
-cat > "$cfg" <<'EOF'
+cat > "$cfg" <<EOF
 count: 1
-prefix: kind-ocp-recipe
+prefix: $prefix
 profile: api-surface
 profiles:
   api-surface:
@@ -63,32 +67,43 @@ profiles:
 EOF
 
 "${ko}" create --config "$cfg"
-export KUBECONFIG="$("${ko}" kubeconfig --config "$cfg" kind-ocp-recipe-1)"
+kubeconfig="$("${ko}" kubeconfig --config "$cfg" "${prefix}-1")"
 
 # One assertion plain kind cannot answer: the real config.openshift.io
 # API group serving the Infrastructure singleton with
 # status.platformStatus — the field OpenShift-detecting components
-# (StackRox Sensor among them) read.
-kubectl get infrastructure cluster -o jsonpath='{.status.platformStatus.type}{"\n"}'
+# (StackRox Sensor among them) read. The paste stops unless the API
+# answers None.
+platform="$(kubectl --kubeconfig "$kubeconfig" get infrastructure cluster -o jsonpath='{.status.platformStatus.type}')"
+printf 'platformStatus.type: %s\n' "$platform"
+[ "$platform" = None ] || {
+  echo "want platformStatus.type None, got \"$platform\"; cluster kept" >&2
+  echo "clean up: kind-ocp delete --config '' --prefix '$prefix'" >&2
+  exit 1
+}
 
 "${ko}" verify --config "$cfg"
 "${ko}" delete --config "$cfg"
 )
 ```
 
-The assertion prints `None`. `verify` reports every check PASS
-(one SKIP: the cross-cluster check needs a second cluster), and
-`delete` removes the cluster and the state tree under it. A failed
-step stops the paste: a `create` that never succeeded never
-reaches `delete`, and what a failed `create` left behind is kept
-for the cleanup command the failure prints.
+The paste prints `platformStatus.type: None` and stops on any
+other value. `verify` reports every check PASS (one SKIP: the
+cross-cluster check needs a second cluster), and `delete` removes
+the cluster and the state tree under it. Any failed step stops the
+paste before `delete`, and what it created is kept: a failed
+`create` prints its own cleanup command, and a wrong assertion
+answer names the `delete` command carrying this paste's prefix.
 
 ### Measured cost
 
 Measured cold on GitHub-hosted runners: five runs of the recipe,
 one fresh `ubuntu-latest` runner per run (Ubuntu 26.04, image
 `20261129.15.1`, x86_64). Each run built the binary from commit
-`4502f41` rather than fetching a release through the install pipe
+`4502f41` rather than fetching a release through the install
+pipe, and named its cluster at the default prefix (`kind-ocp-1`)
+— the paste's fresh prefix changes the cluster's name, not the
+steps the numbers cover
 ([the public run](https://github.com/guzalv/kind-ocp/actions/runs/49695191698)).
 
 - Cold `create`: 41, 46, 49, 45, and 49 s. The timer covers the

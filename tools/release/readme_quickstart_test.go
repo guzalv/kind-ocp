@@ -5,23 +5,33 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
-// The Quick start recipe is pasted unconditionally, so the block
-// must be safe to paste into a shell that already holds kind-ocp
-// state: an existing kind-ocp.yaml in the working directory, a
-// stale kind-ocp at the install path, inherited KIND_OCP_* scope
-// exports, and a KUBECONFIG of the user's own. The two tests below
-// run the block as extracted from the README, under bash, with the
-// real install.sh serving a stub kind-ocp through the fixture
-// release — the same harness shape as the CI install example tests.
+// The Quick start recipe is pasted unconditionally, so one
+// table-driven test runs the block exactly as extracted from the
+// README, under bash and under zsh (the two shells the README
+// documents), in a shell that already holds kind-ocp state: a
+// kind-ocp.yaml in the working directory, inherited KIND_OCP_*
+// scope exports, a KUBECONFIG of the user's own, a stale kind-ocp
+// at the install path, and leftover clusters — one at the default
+// prefix, one under the recipe's own name shape. curl and kubectl
+// are shims: the curl shim serves a three-line installer that
+// copies the stub kind-ocp to the install path, so what is under
+// test is the block's own shell mechanics — scope isolation, step
+// order, fail-closed prerequisites, cleanup — while install.sh
+// keeps its own contract tests in install_test.go. The stub
+// kind-ocp models clusters as marker files named <prefix>-N:
+// create writes one, delete removes every <prefix>-* file, so a
+// paste whose prefix is not fresh to that paste deletes a
+// pre-existing marker and fails the leg.
 
 // readmeFencedBlocks returns the contents of every fenced block in
 // the README tagged with the given language, in document order.
@@ -67,158 +77,202 @@ func recipeBlock(t *testing.T) string {
 // lookup (KIND_OCP_CONFIG). The paste must neutralize all four.
 var recipeScopeKeys = []string{"KIND_OCP_CONFIG", "KIND_OCP_PREFIX", "KIND_OCP_COUNT", "KIND_OCP_PROFILE"}
 
-// recipePreExistingConfig is the working directory's kind-ocp.yaml
-// before the paste. The block must leave it byte-identical — the
-// pre-hardening recipe truncated it with `cat > kind-ocp.yaml`.
-const recipePreExistingConfig = "count: 9\nprefix: precious\n# a config the paste must not touch\n"
+const (
+	// recipePreExistingConfig is the working directory's
+	// kind-ocp.yaml before the paste; the block must leave it
+	// byte-identical.
+	recipePreExistingConfig = "count: 9\nprefix: precious\n# a config the paste must not touch\n"
+	// recipePreExistingKubeconfig is the KUBECONFIG the shell
+	// carries into the paste and must still hold after it.
+	recipePreExistingKubeconfig = "/pre-existing/kubeconfig"
+)
 
-// recipePreExistingKubeconfig is the KUBECONFIG the shell carries
-// into the paste; it must still hold that value after it.
-const recipePreExistingKubeconfig = "/pre-existing/kubeconfig"
+// recipeLeftovers are clusters earlier runs left on the daemon: one
+// at the default prefix (where an inherited KIND_OCP_PREFIX=kind-ocp
+// would steer commands) and one under the recipe's name shape (what
+// an earlier paste left behind after a failed verify). The paste
+// must spare both.
+var recipeLeftovers = []string{"kind-ocp-1", "kind-ocp-recipe-1"}
 
-// recipeSubcommands are the kind-ocp commands the paste runs, in order.
-var recipeSubcommands = []string{"create", "kubeconfig", "verify", "delete"}
+// recipeCurlShim serves the fake installer for the README's
+// documented install.sh URL (any other URL fails with curl's own
+// 22), and fails the same way when the leg's refuse-fetch marker
+// exists — the failure pipefail must catch.
+const recipeCurlShim = `#!/bin/sh
+url=
+for a in "$@"; do url=$a; done
+if [ "$url" != "$RECIPE_INSTALL_URL" ] || [ -f "$RECIPE_STUB_DIR/refuse-fetch" ]; then
+  printf 'curl shim: refusing %s\n' "$url" >&2
+  exit 22
+fi
+cat "$RECIPE_FAKE_INSTALLER"
+`
 
-// recipeStubKindOcp is the kind-ocp the fixture release serves as
-// the linux-amd64 artifact, so the paste's install pipe installs a
-// script the test can observe. Every invocation is recorded with its
-// arguments, the KIND_OCP_* values it actually saw, and a copy of
-// the --config file it was passed; `kubeconfig` prints a fixed path;
-// `create` exits 1 when a fail-create marker exists — the failure
-// the paste must stop at.
+// recipeFakeInstaller is what the curl shim serves as install.sh:
+// the one installer behavior the paste depends on. Checksums,
+// platform mapping, and latest-release resolution stay in
+// install_test.go.
+const recipeFakeInstaller = `mkdir -p "$HOME/.local/bin"
+cp "$RECIPE_STUB_KIND_OCP" "$HOME/.local/bin/kind-ocp"
+chmod 0755 "$HOME/.local/bin/kind-ocp"
+`
+
+// recipeStubKindOcp is the kind-ocp the fake installer installs.
+// Every invocation is recorded with its arguments, the KIND_OCP_*
+// values it actually saw, and a copy of the --config file it was
+// passed. The fail-create and fail-kubeconfig markers turn their
+// commands into the failures the paste must stop at; clusters are
+// modeled as marker files, so a non-fresh prefix deletes a
+// pre-existing marker and fails the leg.
 const recipeStubKindOcp = `#!/bin/sh
 printf '%s\n' "invocation:$*" >> "$RECIPE_STUB_DIR/invocations"
 printf '%s\n' "$1 KIND_OCP_CONFIG=${KIND_OCP_CONFIG-unset} KIND_OCP_PREFIX=${KIND_OCP_PREFIX-unset} KIND_OCP_COUNT=${KIND_OCP_COUNT-unset} KIND_OCP_PROFILE=${KIND_OCP_PROFILE-unset}" >> "$RECIPE_STUB_DIR/env"
+cfg=
 prev=
 for a in "$@"; do
-  if [ "$prev" = "--config" ]; then cp "$a" "$RECIPE_STUB_DIR/config-$1"; fi
+  if [ "$prev" = "--config" ]; then cfg=$a; fi
   prev=$a
 done
-if [ "$1" = create ] && [ -f "$RECIPE_STUB_DIR/fail-create" ]; then
-  echo "simulated create failure" >&2
-  exit 1
-fi
-if [ "$1" = kubeconfig ]; then
+[ -n "$cfg" ] && cp "$cfg" "$RECIPE_STUB_DIR/config-$1"
+prefix=$(sed -n 's/^prefix: //p' "$cfg")
+case $1 in
+create)
+  if [ -f "$RECIPE_STUB_DIR/fail-create" ]; then
+    echo "simulated create failure" >&2
+    exit 1
+  fi
+  mkdir -p "$RECIPE_STUB_DIR/clusters"
+  printf x > "$RECIPE_STUB_DIR/clusters/$prefix-1"
+  ;;
+kubeconfig)
+  if [ -f "$RECIPE_STUB_DIR/fail-kubeconfig" ]; then
+    echo "simulated kubeconfig failure" >&2
+    exit 17
+  fi
   echo stub-kubeconfig-path
-fi
+  ;;
+delete)
+  rm -f "$RECIPE_STUB_DIR"/clusters/"$prefix"-*
+  ;;
+esac
 exit 0
 `
 
-// recipeStubKubectl stands in for kubectl: it records the
-// KUBECONFIG the paste exported and answers the assertion. printf,
-// not echo: the assertion's jsonpath argument carries a literal \n
-// that some sh echo implementations (macOS among them) would turn
-// into a real newline.
-const recipeStubKubectl = `#!/bin/sh
-printf '%s\n' "kubectl KUBECONFIG=${KUBECONFIG-unset} args: $*" >> "$RECIPE_STUB_DIR/invocations"
-printf '%s\n' None
+// recipeStaleKindOcp sits at the install path before the paste; a
+// paste that runs past a failed fetch executes it and fails the leg
+// on the record it leaves.
+const recipeStaleKindOcp = `#!/bin/sh
+printf 'stale kind-ocp ran\n' >> "$RECIPE_STUB_DIR/stale-ran"
 `
 
-// recipeRun is one execution of the extracted Quick start block
-// under bash: the fixture serves the real install.sh and installs
-// the stub kind-ocp as the linux-amd64 artifact of the latest
-// release; kubectl is a shim on PATH; the paste runs in a working
-// directory that already holds kind-ocp.yaml; a stale kind-ocp sits
-// at the exact install path; and the environment carries every
-// inherited value the paste must neutralize. refuseInstall fails the
-// install.sh fetch; failCreate makes the stub's create exit 1.
-type recipeRun struct {
-	refuseInstall bool
-	failCreate    bool
+// recipeKubectlShim records the KUBECONFIG it saw and its arguments
+// — the paste must pass --kubeconfig explicitly — and answers the
+// assertion with the leg's answer file, or None.
+const recipeKubectlShim = `#!/bin/sh
+printf '%s\n' "kubectl KUBECONFIG=${KUBECONFIG-unset} args:$*" >> "$RECIPE_STUB_DIR/invocations"
+if [ -f "$RECIPE_STUB_DIR/answer" ]; then
+  cat "$RECIPE_STUB_DIR/answer"
+else
+  printf 'None\n'
+fi
+`
+
+// recipeKubectlInvocation is the assertion as the kubectl shim
+// records it: the paste's own kubeconfig passed explicitly, over
+// the shell's inherited one.
+const recipeKubectlInvocation = "kubectl KUBECONFIG=" + recipePreExistingKubeconfig +
+	" args:--kubeconfig stub-kubeconfig-path get infrastructure cluster -o jsonpath={.status.platformStatus.type}"
+
+// recipeHappySequence is one successful paste's recorded steps, in
+// order; the temp config path varies per run, so each entry is a
+// prefix of the recorded line.
+var recipeHappySequence = []string{
+	"invocation:create --config ",
+	"invocation:kubeconfig --config ",
+	recipeKubectlInvocation,
+	"invocation:verify --config ",
+	"invocation:delete --config ",
 }
 
-// recipeResult is one completed paste: the sandbox's directories and
-// streams, and the run error.
-type recipeResult struct {
+// recipeOuterProbe runs after the paste in the same outer shell,
+// proving it survived with its own state — no leaked variables, no
+// leaked errexit (the bare false would end the script if it had),
+// KUBECONFIG and the inherited KIND_OCP_* exports intact — and
+// reporting the paste's own exit status.
+func recipeOuterProbe() string {
+	return fmt.Sprintf(`
+paste_status=$?
+test "${ko+set}" != set || exit 91
+test "${prefix+set}" != set || exit 92
+test "${cfg+set}" != set || exit 95
+test "${kubeconfig+set}" != set || exit 96
+test "${platform+set}" != set || exit 97
+test "$KUBECONFIG" = %s || exit 93
+test "${KIND_OCP_PREFIX-}" = kind-ocp || exit 94
+false
+echo "PASTE-EXIT=$paste_status"
+`, recipePreExistingKubeconfig)
+}
+
+// recipeBox is one leg's sandbox: a HOME holding the stale binary,
+// a working directory holding the pre-existing kind-ocp.yaml, a
+// stub directory the shims record into (pre-seeded with the leftover
+// cluster markers), and a PATH directory holding the shims.
+type recipeBox struct {
 	home    string
 	workdir string
 	stubDir string
-	stdout  string
-	stderr  string
-	err     error
+	shimDir string
 }
 
-// run executes block (plus an optional probe script appended after
-// it) and returns what the paste did. The probe runs in the same
-// outer shell, so it observes what the paste left behind there.
-func (r recipeRun) run(t *testing.T, block, probe string) recipeResult {
+func recipeMust(t *testing.T, err error) {
 	t.Helper()
-	bash, err := exec.LookPath("bash")
 	if err != nil {
-		t.Skip("bash not installed; the Quick start block is documented for bash")
+		t.Fatal(err)
 	}
-	f := newFixtureRelease()
-	f.setArtifact(f.latest, "kind-ocp-linux-amd64", []byte(recipeStubKindOcp))
-	installer, err := os.ReadFile(installScript)
-	if err != nil {
-		t.Fatalf("reading install.sh: %v", err)
-	}
-	inner := f.handler()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == "/main/install.sh" {
-			if r.refuseInstall {
-				http.NotFound(w, req)
-				return
-			}
-			_, _ = w.Write(installer)
-			return
-		}
-		inner.ServeHTTP(w, req)
-	}))
-	defer srv.Close()
+}
 
-	// The uname shim fixes the platform the installer maps, so the
-	// stub is the artifact it installs.
-	shimDir := t.TempDir()
-	uname := "#!/bin/sh\n" +
-		"if [ \"$1\" = -s ]; then printf '%s\\n' 'Linux'; exit 0; fi\n" +
-		"if [ \"$1\" = -m ]; then printf '%s\\n' 'x86_64'; exit 0; fi\n" +
-		"exit 1\n"
-	if err := os.WriteFile(filepath.Join(shimDir, "uname"), []byte(uname), 0o755); err != nil {
-		t.Fatal(err)
+func newRecipeBox(t *testing.T) recipeBox {
+	t.Helper()
+	b := recipeBox{
+		home:    t.TempDir(),
+		workdir: t.TempDir(),
+		stubDir: t.TempDir(),
+		shimDir: t.TempDir(),
 	}
-	if err := os.WriteFile(filepath.Join(shimDir, "kubectl"), []byte(recipeStubKubectl), 0o755); err != nil {
-		t.Fatal(err)
+	recipeMust(t, os.WriteFile(filepath.Join(b.shimDir, "curl"), []byte(recipeCurlShim), 0o755))
+	recipeMust(t, os.WriteFile(filepath.Join(b.shimDir, "kubectl"), []byte(recipeKubectlShim), 0o755))
+	recipeMust(t, os.WriteFile(filepath.Join(b.stubDir, "kind-ocp-stub"), []byte(recipeStubKindOcp), 0o755))
+	recipeMust(t, os.WriteFile(filepath.Join(b.stubDir, "fake-installer"), []byte(recipeFakeInstaller), 0o644))
+	recipeMust(t, os.MkdirAll(filepath.Join(b.stubDir, "clusters"), 0o755))
+	for _, name := range recipeLeftovers {
+		recipeMust(t, os.WriteFile(filepath.Join(b.stubDir, "clusters", name), []byte("x"), 0o644))
 	}
+	recipeMust(t, os.WriteFile(filepath.Join(b.workdir, "kind-ocp.yaml"), []byte(recipePreExistingConfig), 0o644))
+	recipeMust(t, os.MkdirAll(filepath.Join(b.home, ".local", "bin"), 0o755))
+	recipeMust(t, os.WriteFile(filepath.Join(b.home, ".local", "bin", "kind-ocp"), []byte(recipeStaleKindOcp), 0o755))
+	return b
+}
 
-	home := t.TempDir()
-	stubDir := t.TempDir()
-	workdir := t.TempDir()
-	sentinel := filepath.Join(workdir, "kind-ocp.yaml")
-	if err := os.WriteFile(sentinel, []byte(recipePreExistingConfig), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if r.failCreate {
-		if err := os.WriteFile(filepath.Join(stubDir, "fail-create"), []byte(""), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// The stale kind-ocp already sitting at the install path: a paste
-	// that runs past a failed step runs it instead of nothing.
-	if err := os.MkdirAll(filepath.Join(home, ".local", "bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, ".local", "bin", "kind-ocp"), []byte(recipeStubKindOcp), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	if !strings.Contains(block, readmeScriptURL) {
-		t.Fatalf("the Quick start block does not fetch %s; update the test constant to the documented URL", readmeScriptURL)
-	}
-	block = strings.ReplaceAll(block, readmeScriptURL, srv.URL+"/main/install.sh")
-
+// paste runs the Quick start block once under the given shell in
+// the box's hostile environment, with the outer-shell probe
+// appended after it, and returns the streams plus the paste's own
+// exit status as the probe captured it. Any failure of the outer
+// shell itself fails the test here.
+func (b recipeBox) paste(t *testing.T, shell, block string) (stdout, stderr string, pasteExit int) {
+	t.Helper()
 	var out, errOut strings.Builder
-	cmd := exec.Command(bash, "-c", block+probe)
-	cmd.Dir = workdir
+	cmd := exec.Command(shell, "-c", block+recipeOuterProbe())
+	cmd.Dir = b.workdir
 	cmd.Env = append(cmd.Environ(),
-		"HOME="+home,
-		"CURL_HOME="+home,
-		"XDG_CONFIG_HOME="+home,
-		"KIND_OCP_INSTALL_BASE="+srv.URL+"/releases",
-		"RECIPE_STUB_DIR="+stubDir,
-		"PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"HOME="+b.home,
+		"RECIPE_STUB_DIR="+b.stubDir,
+		"RECIPE_FAKE_INSTALLER="+filepath.Join(b.stubDir, "fake-installer"),
+		"RECIPE_STUB_KIND_OCP="+filepath.Join(b.stubDir, "kind-ocp-stub"),
+		"RECIPE_INSTALL_URL="+readmeScriptURL,
+		"PATH="+b.shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		// The inherited scope the paste must run without.
-		"KIND_OCP_CONFIG="+sentinel,
+		"KIND_OCP_CONFIG="+filepath.Join(b.workdir, "kind-ocp.yaml"),
 		"KIND_OCP_PREFIX=kind-ocp",
 		"KIND_OCP_COUNT=8",
 		"KIND_OCP_PROFILE=full",
@@ -226,62 +280,113 @@ func (r recipeRun) run(t *testing.T, block, probe string) recipeResult {
 	)
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
-	err = cmd.Run()
-	return recipeResult{
-		home:    home,
-		workdir: workdir,
-		stubDir: stubDir,
-		stdout:  out.String(),
-		stderr:  errOut.String(),
-		err:     err,
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the outer %s did not survive the paste with its own state: %v\nstdout:\n%s\nstderr:\n%s", shell, err, out.String(), errOut.String())
 	}
-}
-
-// outerShellProbe runs after the paste in the same outer shell and
-// fails unless the paste left the shell as it found it: the block's
-// variables stay subshell-local, KUBECONFIG keeps the value the
-// shell had, and errexit did not leak (the bare `false` would end
-// the script if it had, so the marker would never appear).
-func outerShellProbe() string {
-	return fmt.Sprintf(`
-test "${ko+set}" != set || exit 91
-test "${cfg+set}" != set || exit 92
-test "$KUBECONFIG" = %s || exit 93
-false
-printf 'ok' > "$RECIPE_STUB_DIR/outer-shell-clean"
-`, recipePreExistingKubeconfig)
-}
-
-// recipeRecorded reads one recorded file, failing when it does not
-// exist.
-func recipeRecorded(t *testing.T, res recipeResult, name string) string {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join(res.stubDir, name))
+	stdout, stderr = out.String(), errOut.String()
+	var status string
+	for _, line := range strings.Split(stdout, "\n") {
+		if v, ok := strings.CutPrefix(line, "PASTE-EXIT="); ok {
+			status = v
+		}
+	}
+	if status == "" {
+		t.Fatalf("the probe did not report the paste's exit status; stdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+	pasteExit, err := strconv.Atoi(status)
 	if err != nil {
-		t.Fatalf("the paste never produced %s (%v); stdout:\n%s\nstderr:\n%s", name, err, res.stdout, res.stderr)
+		t.Fatalf("the probe reported a non-numeric paste exit status %q: %v", status, err)
 	}
-	return string(b)
+	return stdout, stderr, pasteExit
 }
 
-// recipeLines reads one recorded file as lines.
-func recipeLines(t *testing.T, res recipeResult, name string) []string {
+// read returns one recorded file, failing when it does not exist.
+func (b recipeBox) read(t *testing.T, name string) string {
 	t.Helper()
-	return strings.Split(strings.TrimRight(recipeRecorded(t, res, name), "\n"), "\n")
+	body, err := os.ReadFile(filepath.Join(b.stubDir, name))
+	if err != nil {
+		t.Fatalf("the paste never produced %s (%v)", name, err)
+	}
+	return string(body)
 }
 
-// recipeAssertSentinelIntact requires the working directory's
-// kind-ocp.yaml to be byte-identical to what it held before the
-// paste, and the directory to hold nothing else.
-func recipeAssertSentinelIntact(t *testing.T, res recipeResult) {
+// lines returns one recorded file as lines; a file that was never
+// written — nothing ran to write it — reads as empty.
+func (b recipeBox) lines(t *testing.T, name string) []string {
 	t.Helper()
-	got, err := os.ReadFile(filepath.Join(res.workdir, "kind-ocp.yaml"))
+	if _, err := os.Stat(filepath.Join(b.stubDir, name)); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	trimmed := strings.TrimRight(b.read(t, name), "\n")
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
+
+// kubeconfigNames returns the cluster-name argument of every
+// recorded kubeconfig lookup, in order: one per paste, each
+// carrying that paste's prefix.
+func (b recipeBox) kubeconfigNames(t *testing.T) []string {
+	t.Helper()
+	var names []string
+	for _, line := range b.lines(t, "invocations") {
+		if !strings.HasPrefix(line, "invocation:kubeconfig --config ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		names = append(names, fields[len(fields)-1])
+	}
+	return names
+}
+
+// configPrefix returns the prefix carried by the config copy the
+// named subcommand resolved.
+func (b recipeBox) configPrefix(t *testing.T, sub string) string {
+	t.Helper()
+	for _, line := range strings.Split(b.read(t, "config-"+sub), "\n") {
+		if v, ok := strings.CutPrefix(line, "prefix: "); ok {
+			return v
+		}
+	}
+	t.Fatalf("the %s command's config carries no prefix; it saw:\n%s", sub, b.read(t, "config-"+sub))
+	return ""
+}
+
+// assertClusters requires the stub's cluster set to be exactly the
+// named markers: the leftovers survive, and everything the paste
+// created but did not delete is still there.
+func (b recipeBox) assertClusters(t *testing.T, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(b.stubDir, "clusters"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	sorted := slices.Clone(want)
+	slices.Sort(got)
+	slices.Sort(sorted)
+	if !slices.Equal(got, sorted) {
+		t.Fatalf("the clusters the paste left behind are %v, want exactly %v", got, sorted)
+	}
+}
+
+// assertSentinelIntact requires the working directory to hold only
+// the pre-existing kind-ocp.yaml, byte-identical to what it held
+// before the paste.
+func (b recipeBox) assertSentinelIntact(t *testing.T) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(b.workdir, "kind-ocp.yaml"))
 	if err != nil {
 		t.Fatalf("kind-ocp.yaml is gone from the working directory: %v", err)
 	}
 	if !bytes.Equal(got, []byte(recipePreExistingConfig)) {
 		t.Fatalf("the paste rewrote the pre-existing kind-ocp.yaml; it now holds %q", got)
 	}
-	entries, err := os.ReadDir(res.workdir)
+	entries, err := os.ReadDir(b.workdir)
 	if err != nil {
 		t.Fatalf("reading the working directory: %v", err)
 	}
@@ -294,135 +399,224 @@ func recipeAssertSentinelIntact(t *testing.T, res recipeResult) {
 	}
 }
 
-// TestReadmeQuickstartRecipeSparesExistingSetup runs the extracted
-// Quick start block end to end in the hostile shell it must survive:
-// a pre-existing kind-ocp.yaml in the working directory, inherited
-// KIND_OCP_* scope exports for every setting, a KUBECONFIG of the
-// user's own, and a stale kind-ocp at the install path. The block
-// must install and run the stub through its own pipe, execute
-// create → kubeconfig → kubectl → verify → delete in that order with
-// the recipe's own scope (prefix kind-ocp-recipe, count 1, profile
-// api-surface — every command resolves it from the config the paste
-// wrote, not from the environment), see no KIND_OCP_* scope at all,
-// trap-clean its throwaway config, leave the working directory and
-// the outer shell untouched, and answer the assertion.
-func TestReadmeQuickstartRecipeSparesExistingSetup(t *testing.T) {
-	res := recipeRun{}.run(t, recipeBlock(t), outerShellProbe())
-	if res.err != nil {
-		t.Fatalf("the paste failed: %v\nstdout:\n%s\nstderr:\n%s", res.err, res.stdout, res.stderr)
-	}
-	recipeAssertSentinelIntact(t, res)
+// recipeLeg is one paste scenario. wantSequence is the exact list
+// of recorded invocation prefixes the run must match; wantStdout
+// and wantStderr are substrings the last paste's streams must
+// carry; keepCluster expects the paste's own cluster to survive
+// (create ran, delete did not).
+type recipeLeg struct {
+	name          string
+	runs          int
+	files         map[string]string
+	wantPasteExit int
+	wantSequence  []string
+	wantStdout    []string
+	wantStderr    []string
+	keepCluster   bool
+	check         func(t *testing.T, b recipeBox, stdout, stderr string)
+}
 
-	invocations := recipeLines(t, res, "invocations")
-	wantSequence := []string{
-		"invocation:create --config ",
-		"invocation:kubeconfig --config ",
-		"kubectl KUBECONFIG=stub-kubeconfig-path args: ",
-		"invocation:verify --config ",
-		"invocation:delete --config ",
-	}
-	if len(invocations) != len(wantSequence) {
-		t.Fatalf("the paste recorded %d invocations, want the %d of the recipe; recorded:\n%s",
-			len(invocations), len(wantSequence), strings.Join(invocations, "\n"))
-	}
-	for i, want := range wantSequence {
-		if !strings.HasPrefix(invocations[i], want) {
-			t.Fatalf("invocation %d is %q, want it to start with %q", i, invocations[i], want)
-		}
-	}
-	if !strings.Contains(invocations[1], "kind-ocp-recipe-1") {
-		t.Fatalf("the kubeconfig invocation did not name the recipe's cluster: %q", invocations[1])
-	}
-
-	// Every kind-ocp invocation ran without any inherited scope, and
-	// with the recipe's own config content — that is what confines
-	// the prefix-wide delete to the cluster this paste created.
-	envLines := recipeLines(t, res, "env")
-	if len(envLines) != len(recipeSubcommands) {
-		t.Fatalf("the stub recorded %d invocations, want %d", len(envLines), len(recipeSubcommands))
-	}
-	for i, line := range envLines {
-		for _, key := range recipeScopeKeys {
-			if !strings.Contains(line, key+"=unset") {
-				t.Fatalf("invocation %d still saw an inherited %s: %q", i, key, line)
+var recipeLegs = []recipeLeg{
+	{
+		name:          "happy",
+		wantPasteExit: 0,
+		wantSequence:  recipeHappySequence,
+		wantStdout:    []string{"platformStatus.type: None\n"},
+		check: func(t *testing.T, b recipeBox, _, _ string) {
+			// The lookup names the cluster this paste's config built:
+			// one prefix for the config and the cluster name.
+			prefix := b.configPrefix(t, "create")
+			if names := b.kubeconfigNames(t); len(names) != 1 || names[0] != prefix+"-1" {
+				t.Fatalf("the kubeconfig lookup did not name the config's own cluster: got %v, want [%s]", names, prefix+"-1")
 			}
-		}
-	}
-	for _, sub := range recipeSubcommands {
-		cfg := recipeRecorded(t, res, "config-"+sub)
-		for _, want := range []string{
-			"count: 1",
-			"prefix: kind-ocp-recipe",
-			"profile: api-surface",
-			"layers: [config-openshift, openshift-api-crds]",
-		} {
-			if !strings.Contains(cfg, want) {
-				t.Fatalf("the %s command resolved a config without %q; it saw:\n%s", sub, want, cfg)
+			// Every kind-ocp command resolved the isolated scope from
+			// the config the paste wrote — that is what confines the
+			// prefix-wide delete to the cluster this paste created.
+			for _, sub := range []string{"create", "kubeconfig", "verify", "delete"} {
+				cfg := b.read(t, "config-"+sub)
+				for _, want := range []string{
+					"count: 1",
+					"prefix: " + prefix,
+					"profile: api-surface",
+					"layers: [config-openshift, openshift-api-crds]",
+				} {
+					if !strings.Contains(cfg, want) {
+						t.Fatalf("the %s command resolved a config without %q; it saw:\n%s", sub, want, cfg)
+					}
+				}
 			}
+		},
+	},
+	{
+		// A re-paste must not reuse the first paste's prefix: delete
+		// is prefix-wide, so a shared prefix would let the second
+		// paste delete a cluster it did not create.
+		name:          "second paste gets a fresh prefix",
+		runs:          2,
+		wantPasteExit: 0,
+		wantSequence:  append(append([]string(nil), recipeHappySequence...), recipeHappySequence...),
+		check: func(t *testing.T, b recipeBox, _, _ string) {
+			names := b.kubeconfigNames(t)
+			if len(names) != 2 {
+				t.Fatalf("two pastes recorded %d kubeconfig lookups, want 2", len(names))
+			}
+			if names[0] == names[1] {
+				t.Fatalf("the second paste reused the first paste's prefix: %q", names[0])
+			}
+		},
+	},
+	{
+		// pipefail makes the failed fetch fail the paste with curl's
+		// own status; nothing later runs — in particular not the
+		// stale kind-ocp already at the install path.
+		name:          "refused install fetch",
+		files:         map[string]string{"refuse-fetch": ""},
+		wantPasteExit: 22,
+		check: func(t *testing.T, b recipeBox, _, _ string) {
+			if _, err := os.Stat(filepath.Join(b.stubDir, "stale-ran")); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal("the paste ran the stale kind-ocp despite the refused fetch")
+			}
+		},
+	},
+	{
+		name:          "failed create stops before delete",
+		files:         map[string]string{"fail-create": ""},
+		wantPasteExit: 1,
+		wantSequence:  []string{"invocation:create --config "},
+		wantStderr:    []string{"simulated create failure"},
+	},
+	{
+		// The kubeconfig path is assigned, not exported, so the
+		// lookup's own failure status must stop the paste before the
+		// assertion runs against an empty path.
+		name:          "failed kubeconfig stops before the assertion",
+		files:         map[string]string{"fail-kubeconfig": ""},
+		wantPasteExit: 17,
+		wantSequence: []string{
+			"invocation:create --config ",
+			"invocation:kubeconfig --config ",
+		},
+		wantStderr:  []string{"simulated kubeconfig failure"},
+		keepCluster: true,
+	},
+	{
+		// The assertion is compared, not just printed: a wrong answer
+		// stops the paste before verify and delete, keeping the
+		// cluster and naming the cleanup command.
+		name:          "wrong assertion answer stops before delete",
+		files:         map[string]string{"answer": "AWS\n"},
+		wantPasteExit: 1,
+		wantSequence: []string{
+			"invocation:create --config ",
+			"invocation:kubeconfig --config ",
+			recipeKubectlInvocation,
+		},
+		wantStdout:  []string{"platformStatus.type: AWS"},
+		wantStderr:  []string{`want platformStatus.type None, got "AWS"; cluster kept`},
+		keepCluster: true,
+		check: func(t *testing.T, b recipeBox, _, stderr string) {
+			if want := "kind-ocp delete --config '' --prefix '" + b.configPrefix(t, "create") + "'"; !strings.Contains(stderr, want) {
+				t.Fatalf("the failure did not name the cleanup command with this paste's prefix; want %q; stderr:\n%s", want, stderr)
+			}
+		},
+	},
+}
+
+// TestReadmeQuickstartRecipePaste runs the extracted Quick start
+// block through every leg under every documented shell. Each leg
+// checks the paste's own exit status, the exact sequence of steps
+// it ran, that every kind-ocp command ran without any inherited
+// KIND_OCP_* scope, that the trap removed the throwaway config,
+// that the working directory's kind-ocp.yaml stayed byte-identical,
+// and that the leftover clusters survived; the leg's declarative
+// expectations and check hold the rest.
+func TestReadmeQuickstartRecipePaste(t *testing.T) {
+	block := recipeBlock(t)
+	if !strings.Contains(block, readmeScriptURL) {
+		t.Fatalf("the Quick start block does not fetch %s; update the test constant to the documented URL", readmeScriptURL)
+	}
+	for _, shell := range recipeShells(t) {
+		for _, leg := range recipeLegs {
+			t.Run(shell+" paste: "+leg.name, func(t *testing.T) {
+				b := newRecipeBox(t)
+				for name, body := range leg.files {
+					recipeMust(t, os.WriteFile(filepath.Join(b.stubDir, name), []byte(body), 0o644))
+				}
+				var stdout, stderr string
+				for run := 0; run < max(leg.runs, 1); run++ {
+					if run > 0 {
+						// A second between pastes keeps their date +%s
+						// distinct, so the freshness check cannot flake
+						// on $RANDOM repeating.
+						time.Sleep(time.Second)
+					}
+					var exit int
+					stdout, stderr, exit = b.paste(t, shell, block)
+					if exit != leg.wantPasteExit {
+						t.Fatalf("paste %d exited %d, want %d\nstdout:\n%s\nstderr:\n%s", run+1, exit, leg.wantPasteExit, stdout, stderr)
+					}
+					b.assertSentinelIntact(t)
+				}
+				got := b.lines(t, "invocations")
+				if len(got) != len(leg.wantSequence) {
+					t.Fatalf("the paste recorded %d invocations, want %d:\n%s", len(got), len(leg.wantSequence), strings.Join(got, "\n"))
+				}
+				for i, want := range leg.wantSequence {
+					if !strings.HasPrefix(got[i], want) {
+						t.Fatalf("invocation %d is %q, want it to start with %q", i, got[i], want)
+					}
+				}
+				for _, line := range b.lines(t, "env") {
+					for _, key := range recipeScopeKeys {
+						if !strings.Contains(line, key+"=unset") {
+							t.Fatalf("a kind-ocp invocation still saw an inherited %s: %q", key, line)
+						}
+					}
+				}
+				for _, line := range got {
+					if !strings.HasPrefix(line, "invocation:create --config ") {
+						continue
+					}
+					cfg := strings.TrimPrefix(line, "invocation:create --config ")
+					if _, err := os.Stat(cfg); !errors.Is(err, fs.ErrNotExist) {
+						t.Fatalf("the throwaway config %s survived the paste (stat error: %v)", cfg, err)
+					}
+				}
+				wantClusters := append([]string(nil), recipeLeftovers...)
+				if leg.keepCluster {
+					wantClusters = append(wantClusters, b.configPrefix(t, "create")+"-1")
+				}
+				b.assertClusters(t, wantClusters...)
+				for _, want := range leg.wantStdout {
+					if !strings.Contains(stdout, want) {
+						t.Fatalf("the paste's stdout does not carry %q; stdout:\n%s", want, stdout)
+					}
+				}
+				for _, want := range leg.wantStderr {
+					if !strings.Contains(stderr, want) {
+						t.Fatalf("the paste's stderr does not carry %q; stderr:\n%s", want, stderr)
+					}
+				}
+				if leg.check != nil {
+					leg.check(t, b, stdout, stderr)
+				}
+			})
 		}
-	}
-
-	// The throwaway config is gone: the trap removed it on the way
-	// out of the paste's subshell.
-	cfgPath := strings.TrimPrefix(invocations[0], wantSequence[0])
-	if _, err := os.Stat(cfgPath); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the paste's throwaway config %s survived (stat error: %v)", cfgPath, err)
-	}
-
-	// The outer shell the paste ran in keeps its own state.
-	if _, err := os.Stat(filepath.Join(res.stubDir, "outer-shell-clean")); err != nil {
-		t.Fatalf("the outer shell did not continue past the paste with its own state: %v", err)
-	}
-	if !strings.Contains(res.stdout, "None") {
-		t.Fatalf("the assertion did not print None; stdout:\n%s", res.stdout)
 	}
 }
 
-// TestReadmeQuickstartRecipeFailsClosed holds the failure halves of
-// the paste's contract: a refused install fetch fails the whole
-// paste with curl's own status (pipefail — the empty-reading bash
-// would otherwise exit 0 and the paste would run the stale kind-ocp
-// at the install path), and a failed create stops the paste before
-// kubeconfig, the assertion, verify, and delete — nothing later
-// runs, so a create that never succeeded can never reach the
-// prefix-wide delete. Both legs must leave the pre-existing
-// kind-ocp.yaml byte-identical and trap-clean the throwaway config.
-func TestReadmeQuickstartRecipeFailsClosed(t *testing.T) {
-	t.Run("refused install fetch", func(t *testing.T) {
-		res := recipeRun{refuseInstall: true}.run(t, recipeBlock(t), "")
-		var ee *exec.ExitError
-		if !errors.As(res.err, &ee) || ee.ExitCode() != 22 {
-			t.Fatalf("a refused install fetch must fail the paste with curl's own status (22); got %v\nstdout:\n%s\nstderr:\n%s", res.err, res.stdout, res.stderr)
+// recipeShells returns the shells the README documents that this
+// machine carries. The legs run under each; a missing shell skips
+// (zsh is not preinstalled on every CI image).
+func recipeShells(t *testing.T) []string {
+	t.Helper()
+	var shells []string
+	for _, name := range []string{"bash", "zsh"} {
+		if _, err := exec.LookPath(name); err == nil {
+			shells = append(shells, name)
+		} else {
+			t.Logf("%s is not installed; the Quick start legs skip it (the README documents bash or zsh)", name)
 		}
-		if _, err := os.Stat(filepath.Join(res.stubDir, "invocations")); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatal("kind-ocp ran despite the refused fetch — the paste did not stop at the pipe")
-		}
-		recipeAssertSentinelIntact(t, res)
-	})
-	t.Run("failed create stops before delete", func(t *testing.T) {
-		res := recipeRun{failCreate: true}.run(t, recipeBlock(t), "")
-		var ee *exec.ExitError
-		if !errors.As(res.err, &ee) || ee.ExitCode() != 1 {
-			t.Fatalf("a failed create must fail the paste with create's own status; got %v\nstdout:\n%s\nstderr:\n%s", res.err, res.stdout, res.stderr)
-		}
-		if !strings.Contains(res.stderr, "simulated create failure") {
-			t.Fatalf("the stub's create never ran; stderr:\n%s", res.stderr)
-		}
-		invocations := recipeLines(t, res, "invocations")
-		if len(invocations) != 1 || !strings.HasPrefix(invocations[0], "invocation:create --config ") {
-			t.Fatalf("the paste ran past the failed create; recorded:\n%s", strings.Join(invocations, "\n"))
-		}
-		if _, err := os.Stat(filepath.Join(res.stubDir, "config-delete")); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatal("delete ran despite the failed create")
-		}
-		if strings.Contains(res.stdout, "None") {
-			t.Fatal("the assertion ran despite the failed create")
-		}
-		// The trap cleaned the throwaway config on the failure path too.
-		cfgPath := strings.TrimPrefix(invocations[0], "invocation:create --config ")
-		if _, err := os.Stat(cfgPath); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("the throwaway config %s survived the failed paste (stat error: %v)", cfgPath, err)
-		}
-		recipeAssertSentinelIntact(t, res)
-	})
+	}
+	return shells
 }

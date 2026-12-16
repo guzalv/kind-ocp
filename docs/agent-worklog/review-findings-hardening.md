@@ -5,9 +5,132 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-16 — the paste owns only what it created (should-6 review fixes, round 2)
+
+**Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+### What
+- Every paste gets a prefix fresh to that paste —
+  `kind-ocp-recipe-$(date +%s)-$RANDOM` — used for both the config
+  and the cluster name (`"${prefix}-1"`). The fixed
+  `kind-ocp-recipe` let a second paste, or a leftover kept from an
+  earlier failed verify, collide with `kind-ocp-recipe-1` and
+  delete it: on v0.4.3 delete selects any pre-existing
+  exact-prefix sibling regardless of count, and even HEAD deletes
+  proven same-prefix leftovers (TestDeleteProvesOwnership). A fresh
+  prefix confines the prefix-wide delete to the cluster this paste
+  created.
+- The kubeconfig lookup is assigned, not exported:
+  `kubeconfig="$("${ko}" kubeconfig …)"` fails the paste with the
+  lookup's own status, and kubectl receives `--kubeconfig
+  "$kubeconfig"` explicitly. `export KUBECONFIG="$(…)"` reports
+  export's own status and masked the failure — the round's review
+  ran those exact lines with create up and kubeconfig failing, and
+  both bash and zsh continued to kubectl with an empty KUBECONFIG.
+- The assertion is compared, not just printed —
+  `[ "$platform" = None ] || { …; exit 1; }` before verify and
+  delete, the shape the hosted workflow already used
+  (`test "$got" = "None"`). A wrong answer keeps the cluster, and
+  the failure names the pasteable
+  `kind-ocp delete --config '' --prefix '<fresh prefix>'`.
+- The prose claim is narrowed to what the paste spares — existing
+  clusters, their state, the shell it runs in — and discloses the
+  one replacement it makes: the install pipe puts the newest
+  released kind-ocp at ~/.local/bin/kind-ocp.
+- The Measured cost block now also states the hosted runs named
+  their cluster at the default prefix (`kind-ocp-1`): the paste's
+  fresh prefix changes the name, not the measured steps.
+- readme_quickstart_test.go is one table-driven test
+  (TestReadmeQuickstartRecipePaste) against small curl and kubectl
+  shims, per the simplicity gate: the curl shim serves a
+  three-line installer that places the stub kind-ocp, so the
+  release fixture, HTTP server, and platform shim are gone — the
+  installer's own contract stays pinned in the untouched
+  install_test.go. Six legs × two shells (bash and zsh, the two
+  the README documents; the zsh legs close the coverage gap the
+  verify node flagged) run the block verbatim in a hostile shell.
+  The stub models clusters as marker files named `<prefix>-N`, so
+  the legs prove pre-existing default-prefix and recipe-prefix
+  clusters survive, a second paste gets a different prefix, a
+  refused fetch never runs the stale binary (exit 22), a failed
+  create stops before delete (exit 1), a failed kubeconfig stops
+  before the assertion (exit 17), and a wrong assertion answer
+  stops before verify and delete (exit 1) keeping the cluster.
+  The old export-KUBECONFIG harness was 428 lines serving the real
+  install.sh through a fixture release; the new file is longer by
+  lines but carries none of that machinery — what grew is the
+  coverage this round demanded (four more properties, the second
+  shell, the outer-shell probe on failure legs).
+
+### Why
+Round-2 review: two P1s — the fixed recipe prefix could delete a
+cluster the paste did not create, and the exported KUBECONFIG
+masked a failed lookup — plus the simplicity gate on the harness.
+
+### How
+- Disclosure over a private `--bin-dir` install (the review offered
+  either): a failed create's printed cleanup command must stay
+  runnable after the paste ends, and a scratch-dir binary would be
+  trap-removed with the config, orphaning that command. The
+  replacement of ~/.local/bin/kind-ocp is disclosed in the prose
+  instead.
+- Plain assignment propagates the command substitution's status
+  under `set -e` in both bash and zsh (probed before writing the
+  block); export does not.
+- The prefix fits config.ValidatePrefix (lowercase, digits, '-',
+  ≤40 chars): 16 + 11 + 1 + up to 5 = ≤33.
+
+### Testing / verification
+- 12 subtests green under `go test -count=1 ./tools/release/`
+  (6 legs × bash + zsh), about 7 s.
+- Test-the-test: against the reviewed block (6c43a5d) the four legs
+  this round is about FAIL in both shells — happy and second-paste
+  (the fixed prefix deletes the leftover recipe-prefix cluster; a
+  re-paste reuses it), failed-kubeconfig (exit 0, want 17 — the
+  export masked the failure), wrong-answer (exit 0, want 1 —
+  nothing compared the value). The two legs whose properties
+  6c43a5d already had (pipefail on the refused fetch, errexit on
+  the failed create) still pass against it.
+- Live (Docker 28.1.1, darwin/arm64): a leftover cluster created
+  the way an earlier paste would leave it (count 1, prefix
+  kind-ocp-recipe, profile api-surface; "all checks passed" before
+  the paste). The new block, extracted verbatim from the README
+  and byte-identical to the shipping text, run under bash with the
+  hostile exports (KIND_OCP_CONFIG=<sentinel>, PREFIX=kind-ocp,
+  COUNT=8, PROFILE=full, KUBECONFIG=/pre-existing) and the real
+  install pipe: created exactly one fresh-prefix cluster, printed
+  `platformStatus.type: None`, verified 4 PASS + the cross-cluster
+  SKIP, deleted its own cluster and state tree, exited 0 — the
+  leftover survived untouched (still "all checks passed"), the
+  sentinel stayed byte-identical, the outer shell's KUBECONFIG and
+  variables unchanged. A second paste with a kubectl shim
+  answering AWS exited 1 before verify, kept its own cluster,
+  spared the leftover, and printed the cleanup command; pasted
+  verbatim, that command removed exactly the kept cluster. The
+  daemon and state root were empty afterwards.
+- Gates (observed): `go test -count=1 ./...` exit 0; `make lint`
+  0 issues; the CI install block and its pins are untouched
+  (byte-identical sha256 against HEAD).
+
+### Follow-ups
+- Unchanged and still orchestrator-owned: the branch-removal of
+  .github/workflows/recipe-measure.yaml and the staged copy
+  tools/recipe-measure/workflow.yaml before the round's final
+  gates.
+- The round-1 entry below describes the block as it landed in
+  6c43a5d; a pointer note marks what this entry superseded.
+- Carried over, unchanged: the rest of the round-1 entry's
+  follow-up list.
+
 ## 2026-12-16 — the unconditional paste made safe (should-6 review fixes)
 
 **Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+(Superseded in part by the round-2 entry above, as landed: the
+fixed `kind-ocp-recipe` prefix is now fresh per paste, the
+kubeconfig is assigned and passed to kubectl explicitly instead of
+exported, the assertion's answer is compared, and the two-test
+release-install harness is one table-driven test with shims.)
 
 ### What
 - The Quick start block now survives an unconditional paste into a
