@@ -5,6 +5,11 @@ Docker daemon and applies a configurable set of OpenShift layers to
 each. It is not OpenShift — see
 [Scope and limitations](docs/reference.md#scope-and-limitations).
 
+For a copyable, low-cost recipe, see
+[Examples](examples/readme.md): one paste that creates a cluster
+answering a real OpenShift API, verifies it, and deletes it, with
+its measured cost.
+
 ## Quick start
 
 ```sh

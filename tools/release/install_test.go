@@ -438,25 +438,7 @@ func TestInstallScriptStaticContract(t *testing.T) {
 // the README, in document order.
 func readmeShBlocks(t *testing.T) []string {
 	t.Helper()
-	body, err := os.ReadFile(readmeFile)
-	if err != nil {
-		t.Fatalf("reading README.md: %v", err)
-	}
-	var blocks []string
-	var cur []string
-	inBlock := false
-	for _, line := range strings.Split(string(body), "\n") {
-		switch {
-		case strings.HasPrefix(line, "```sh"):
-			inBlock, cur = true, nil
-		case inBlock && strings.HasPrefix(line, "```"):
-			inBlock = false
-			blocks = append(blocks, strings.Join(cur, "\n")+"\n")
-		case inBlock:
-			cur = append(cur, line)
-		}
-	}
-	return blocks
+	return readmeFencedBlocks(t, readmeFile, "sh")
 }
 
 // TestReadmeCIInstallExampleFailsClosed runs the README's pinned CI
