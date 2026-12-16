@@ -27,27 +27,35 @@ backstop.
 | job | runs | Go deadline | job timeout-minutes |
 |---|---|---|---|
 | lint-unit | `make build test` | 10m (explicit default, per package) | 15 |
-| integration-core | `make integration-core` | 90m | 95 |
+| core-shard (×4) | `make integration-core-N` | 30m | 35 |
 | integration-proofs | `make integration-proofs` | 150m | 155 |
+| lint-verdict, core-verdict, proofs-verdict | the battery verdict, no go test | — | 5 |
 
-Budgets against observed durations. The split jobs have never run
-hostedly — the placement (below) is still pending — so their shares
-derive from a green single-job hosted run (2026-12-15, run
-49568429343: integration job 50 m 36 s, lint-unit 34 s): the
-per-test durations it logged put the two proofs at 14.2 m together
-(CO proof 323.8 s, stackrox proof 529.7 s) and everything else —
-the core — at ~36 m. The core's 60 m budget covers that with room
-for slow pulls; the proofs' 150 m is sized by the local worst case,
-not the hosted number: the stackrox proof alone is budgeted 120 m
-locally. `make integration` (the full local suite, one binary) keeps
-its 180 m; CI does not run it. The split jobs' own hosted timings
-land with the placement and retune nothing without a recorded run.
+Budgets against observed durations; §19 re-derived them from the
+2026-12-16 hosted runs and shards the core row: the core share
+measured 63.7 m serial now runs as four ~16 m shards, each on a 30 m
+Go deadline under a 35 m job budget, with three wrapper jobs (5 m
+each, no go test) reporting the battery verdict. The shard legs have
+never run hostedly, so their cold-start costs are allowances until
+the first sharded run records them. The proofs' 150 m is sized by
+the local worst case, not the hosted number: the stackrox proof
+alone is budgeted 120 m locally. `make integration` (the full local
+suite, one binary) keeps its 180 m; CI does not run it. The sharded
+jobs' own hosted timings land with the placement and retune nothing
+without a recorded run.
 
 Retune a budget only with a recorded run, and never above its job's
 `timeout-minutes` minus headroom — the Go deadline must sit at most
 there, and the contract test refuses any other shape.
 
 ### The proof split
+
+(§19 supersedes the core half of this split: the core now runs as
+four shard targets with parsed `-run` filters, and the wrappers
+§19 adds are the one sanctioned `if:` carriers — a pinned
+`always()`, since a wrapper must run its verdict even when a worker
+fails. Everything below still describes the proofs' half and the
+partition property.)
 
 The two product proofs — the Compliance Operator fitness proof
 (`TestComplianceOperatorFitness`) and the StackRox consumer proof
@@ -158,9 +166,9 @@ ephemeral runner.
 
 `test/integration/ci_contract_test.go` is untagged: it runs in
 `make test` (lint-unit) with no Docker, and in the tagged suites. It
-parses the workflow the dual-path resolution returns — the staged
-copy this round, the placed file after the move — and expands the
-Makefile's four go-test targets through `make -n` (dry run:
+parses the placed workflow — a staging copy beside it is a refusal
+naming both paths, never a shadow — and expands the Makefile's
+seven go-test targets through `make -n` (dry run:
 variables and `$$` resolved, nothing executed, `GO` forced so the
 environment cannot change what the guard reads), so the budgets it
 validates are exactly the ones make would run. The expanded command
@@ -183,10 +191,12 @@ may not run `go test` at all. All three probes are committed
 mutations.
 
 The workflow side is a fixed job-to-command mapping, not target
-discovery: exactly the three jobs of the split design, each running
-exactly its one make invocation (`lint-unit` → `make build test`,
+discovery: exactly the jobs of the split design, each running exactly
+its one make invocation (`lint-unit` → `make build test`,
 `integration-core` → `make integration-core`, `integration-proofs` →
-`make integration-proofs`). A job that stops matching — renamed,
+`make integration-proofs`). §19 grows the job set to six — the core
+job becomes the four-leg `core-shard` matrix, and three wrapper jobs
+own the required contexts — with the guard pinning the whole shape. A job that stops matching — renamed,
 collapsed into another, carrying extra invocations, or a job the
 mapping does not know — is a refusal naming the job, so the split
 cannot silently lose a leg while its target is still mentioned
@@ -204,9 +214,14 @@ deviation from a target's pinned shape — a split filter that is not
 the guard's pattern, an unquoted one, or a target expanding to more
 than one recipe line. Its mutation table proves
 each refusal bites against scratch Makefiles expanded by the same
-make path, and its resolution test pins the
-staged-wins / placed-fallback / neither-present behavior (neither
-present fails naming both paths — the guard never passes vacuously).
+make path, and its resolution test pins the placed-file-only
+behavior: a staging copy — alone or beside the placed file — is a
+refusal naming both paths, and so is any other entry at the staging
+path — a directory, even a dangling symlink, which a read would
+report as absence (the probe is lstat; only a missing entry falls
+through, and a failed lookup refuses too). The staged body is never
+returned, and neither file present fails the same way (the guard
+never passes vacuously).
 The guard needs `make` on PATH and fails closed without it: a run
 that skipped it would be a green pass that proved nothing.
 
@@ -214,28 +229,20 @@ that skipped it would be a green pass that proved nothing.
 
 Workflow nodes cannot edit `.github` — the session protection
 refuses it (the first attempt at this item stopped at exactly that
-refusal, as it must) — so the new ci.yaml content authors at an
-unprotected staging path: `tools/ci/workflow-staging.yaml`, whose
-header comment records the intended placement. After this round's
-gates pass, the orchestrator performs the placement in a normal
-session:
+refusal, as it must) — so the new ci.yaml content was authored at an
+unprotected staging path, `tools/ci/workflow-staging.yaml`, until
+this round's gates passed; a normal session then performed the
+placement:
 
     git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
 
 The `-f` is required, not optional: the destination is a tracked
 file that already exists (the old workflow), and git-mv(1) refuses
-to overwrite an existing destination without it. The placement is a
-MOVE, not a copy — the staging copy must not survive it — and the
-orchestrator verifies exactly that after the move: a copy left at
-the staging path would silently shadow the live workflow for the
-contract test, which prefers the staged path while it exists. The
-branch push that follows makes the hosted PR run the live proof,
-and the move itself needs no test edit (the contract test resolves
-the workflow at either path). Until the move lands,
-`.github/workflows/ci.yaml` stays byte-identical to the old
-workflow — which the contract test's fallback refuses for its job
-set: both split jobs missing, the old single `integration` job
-unknown to the guard.
+to overwrite an existing destination without it. The placement was a
+MOVE, not a copy — the staging copy did not survive it. The contract
+test reads the placed file alone and refuses a staging copy beside
+it: a copy left at the staging path would otherwise silently shadow
+the live workflow for the guard — a file GitHub never runs.
 
 The hosted evidence is two deliberate probes, and both belong in the
 worklog's evidence slot:

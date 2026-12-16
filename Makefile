@@ -8,16 +8,16 @@ BIN := bin/kind-ocp
 DIST ?= dist
 RELEASE_NAMES := kind-ocp-linux-amd64 kind-ocp-linux-arm64 kind-ocp-darwin-amd64 kind-ocp-darwin-arm64
 
-# PROOF_TESTS is the split pattern: integration-core skips exactly what
-# integration-proofs runs, written once so the two recipes cannot drift
-# apart. The ci contract test expands both recipes through `make -n`
-# and refuses a partition whose halves differ or whose pattern is not
-# the two proofs the guard itself carries — a new proof or a rename
-# moves test/integration/ci_contract_test.go's proofNames in the same
-# commit.
+# PROOF_TESTS is the proofs' half of the suite split. The ci contract
+# test expands the recipes through `make -n` and enforces the partition
+# against the package's real test functions: union over the four
+# SHARD_*_TESTS below plus this pattern is every test, each exactly
+# once. It also refuses a pattern that is not the two proofs the guard
+# itself carries — a new proof or a rename moves
+# test/integration/ci_contract_test.go's proofNames in the same commit.
 PROOF_TESTS := ^TestComplianceOperatorFitness$$|^TestStackRoxSensorRoleDiscovery$$
 
-.PHONY: build test lint integration integration-core integration-proofs generate regenerate pin-compliance-catalog pin-strimzi-catalog pin-monitoring-catalog check-pins release release-linux release-darwin release-checksums all
+.PHONY: build test lint integration integration-core-1 integration-core-2 integration-core-3 integration-core-4 integration-proofs generate regenerate pin-compliance-catalog pin-strimzi-catalog pin-monitoring-catalog check-pins release release-linux release-darwin release-checksums all
 all: build test lint
 
 ## build: compile the kind-ocp binary to $(BIN)
@@ -54,27 +54,54 @@ lint:
 integration:
 	$(GO) test -tags integration -count=1 -v -timeout 180m ./test/integration/...
 
-## integration-core: the every-PR share of the integration suite:
-## every Docker-gated test except the two product proofs (the
-## Compliance Operator fitness proof and the StackRox consumer proof),
-## partitioned by -skip alone — the same tests, never a weakened set.
+## integration-core-1 … integration-core-4: the every-PR share of the
+## integration suite, sharded across four CI runners — every
+## Docker-gated test except the two product proofs (the Compliance
+## Operator fitness proof and the StackRox consumer proof), each in
+## exactly one shard: the same tests, never a weakened set. The
+## balance is longest-processing-time over the measured per-test
+## durations (2026-12-16, run 49757584125: 63.67 m of serial content,
+## every shard at the ~16 m floor set by the slowest single test,
+## TestImageOverridesRedMachineConfigOperatorCreate, 961 s). Hosted,
+## the serial share once died two tests short of a 60m budget
+## (2026-12-16, run 49688400819: the deadline killed
+## TestCreateWithDuplicatedWatchedNamespaces at 23 s mid-run;
+## TestServiceCALayer never started). Re-balance by editing the
+## SHARD_*_TESTS variables alone; new tests land in the least-loaded
+## shard. The ci contract test expands each target through `make -n`
+## and enforces the partition against the package's real test
+## functions — union over the shards plus the proofs is every test,
+## pairwise disjoint, no shard empty — so an unassigned or
+## doubly-assigned test fails lint-unit in seconds naming the test.
 ## The Go budget is the deadline that reports: it fires before the CI
-## job's timeout-minutes (95, with headroom) and names the running
-## test, so a red core run says what broke instead of dying to a
-## GitHub job kill. Hosted, this share measured ~62 min wall clock
-## (2026-12-16, run 49688400819: the suite ran out of a 60m budget
-## one test short, with the slowest pull-dominated test at 16 min);
-## 90m covers that plus pull variance. New tests land here by default.
-integration-core:
-	$(GO) test -tags integration -count=1 -v -timeout 90m -skip '$(PROOF_TESTS)' ./test/integration/...
+## job's timeout-minutes (35, with headroom) and names the running
+## test, so a red shard says what broke instead of dying to a GitHub
+## job kill. The 30 m covers the cross-run worst shard content
+## (16.84 m) plus each shard's cold-start costs (the node-image pull
+## and re-pulled layer families its serial number never paid); the
+## contract test refuses a deadline under the 21 m shard content
+## floor.
+SHARD_1_TESTS := ^TestImageOverridesRedMachineConfigOperatorCreate$$|^TestCIContractMutations$$|^TestCIContractHolds$$|^TestReadCIWorkflowPaths$$
+SHARD_2_TESTS := ^TestCreateCountThreeConcurrent$$|^TestCreateDefaultCountFullProfileAndVerify$$|^TestCreateWithRouteShimLayer$$|^TestSameNameReplacementRejected$$|^TestRouteShimWithoutPlatformObjects$$|^TestCreateWithSCCAdmissionLayer$$|^TestInterruptedCreateReplacementRejected$$|^TestLayerFailureRetryConvergesSameInstance$$|^TestAssertRuleGroupLoadedRetriesTransientFailure$$|^TestAssertRuleGroupLoadedDeadlineNamesReadError$$|^TestAssertRuleGroupLoadedBoundsStalledRead$$
+SHARD_3_TESTS := ^TestImageOverridesGreenSidecarCreate$$|^TestMachineConfigLayer$$|^TestMachineConfigLayerWithWorkerNode$$|^TestCreateWithPlatformObjectsLayer$$|^TestCreateWithOpenshiftAPICRDsLayer$$|^TestCreateWithDuplicatedWatchedNamespaces$$|^TestSecondCreateWithoutCacheAndNetwork$$|^TestDaemonPreflightBoundedQueryFailsClosed$$|^TestFailureDiagnosticsBoundsAndOrder$$|^TestTruncateCutsAndMarks$$|^TestSummarizePodsNamesPullProblems$$|^TestSummarizePodsCannotHidePullFailures$$|^TestSummarizeEventsBoundsAndTruncates$$|^TestParseDockerSize$$|^TestHostDiskHeadroomAdvisory$$|^TestDaemonPreflightWarnsOnLowHostDisk$$|^TestDaemonPreflightWarnsOnForeignSuiteToken$$|^TestDaemonPreflightShortCircuitsOnOrphan$$|^TestDaemonPreflightOrphanRemedyRejectsUnscopedDelete$$|^TestDaemonPreflightIgnoresForeignPrefixes$$|^TestDaemonPreflightFailedVerdictNeverMutates$$|^TestDaemonHeadroomNamesVolumeRemedy$$
+SHARD_4_TESTS := ^TestCreateWithMonitoringLayer$$|^TestImageOverridesGreenServiceCAOperatorCreate$$|^TestServiceCALayer$$|^TestCreateDeleteLifecycleMinimal$$|^TestCreateWithConfigOpenshiftAndNodeLabels$$|^TestCreateWithOLMLayer$$|^TestFailedCreateCleanupLeavesNothing$$|^TestDaemonPreflightWedgedStoreQueryWarnsOnly$$|^TestAssertRuleGroupLoadedDeadlineNamesLoadedGroups$$
+integration-core-1:
+	$(GO) test -tags integration -count=1 -v -timeout 30m -run '$(SHARD_1_TESTS)' ./test/integration/...
+integration-core-2:
+	$(GO) test -tags integration -count=1 -v -timeout 30m -run '$(SHARD_2_TESTS)' ./test/integration/...
+integration-core-3:
+	$(GO) test -tags integration -count=1 -v -timeout 30m -run '$(SHARD_3_TESTS)' ./test/integration/...
+integration-core-4:
+	$(GO) test -tags integration -count=1 -v -timeout 30m -run '$(SHARD_4_TESTS)' ./test/integration/...
 
 ## integration-proofs: the two product proofs in their own binary and
 ## budget, split from the core so the core lifecycle contract reports
 ## first and cheap while the proofs' image pulls proceed in parallel.
-## The -run set is exactly the core's -skip set — one shared pattern
-## (PROOF_TESTS), pinned equal by the ci contract test — so the
-## nightly (which runs both jobs) still covers the full suite. The
-## budget keeps the proofs' local worst case under Go's deadline: the
+## The ci contract test pins this recipe's filter to the proofs it
+## carries and enforces the partition — union over the four shards
+## plus the proofs is every test in the package, each exactly once —
+## so the nightly (which runs every job) still covers the full suite.
+## The budget keeps the proofs' local worst case under Go's deadline: the
 ## stackrox proof alone is budgeted 120 m locally (its test file
 ## documents the standalone run), the CO proof adds its own pulls, and
 ## the CI job's timeout-minutes (155) stays strictly above the sum

@@ -29,7 +29,7 @@ clusters; it deploys nothing.
 | Regeneration tool | ported to Go (`tools/regenerate`), fetches SHA-pinned upstream files over HTTPS, splices between `BEGIN/END UPSTREAM` markers | repo stays single-language; no python/PyYAML dependency |
 | Module path | `github.com/guzalv/kind-ocp` | final |
 | License | Apache-2.0 | org standard |
-| CI cadence | lint + unit + the integration core suite, plus the two product proofs as their own parallel job, on every PR (hosted shares derived from a green single-job run's per-test durations, 2026-12-15: core ~36 m, proofs ~14 m, lint-unit <1 m); `workflow_dispatch` and a nightly schedule on the default branch run every job, so the nightly still covers the full suite | shift-left: full test signal on every PR; every job's timeout-minutes sits strictly above its Go deadline (headroom pinned by an untagged contract test), so a hang reports the running test, never a deadline-killed red X; nightly determinism signal for the pinned external inputs |
+| CI cadence | lint + unit + the integration core suite sharded across four runners, plus the two product proofs as their own parallel job, on every PR (per-test durations measured from hosted runs, 2026-12-16: core 63.7 m serial → four ~16 m shards, proofs ~15.5 m, lint-unit ~2 m; three wrapper jobs report the required contexts as the whole battery's verdict, expected ~19 m); `workflow_dispatch` and a nightly schedule on the default branch run every job, so the nightly still covers the full suite | shift-left: full test signal on every PR; every job's timeout-minutes sits strictly above its Go deadline (headroom pinned by an untagged contract test), so a hang reports the running test, never a deadline-killed red X; nightly determinism signal for the pinned external inputs |
 | Binary distribution | `go install` initially; goreleaser deferred | |
 
 ## 3. Architecture
@@ -670,10 +670,11 @@ verify checks.
   pinned, externally-run crane. Measured cold, the full uncached
   suite (including the proof's per-cluster image pulls) runs in
   ~26-27 minutes against the `integration` target's 180m Go budget.
-  CI runs the suite split in two (Section 7, review must-4): the core
-  share measured ~62 min hosted against a 90m Go budget, the proofs
-  against 150m, with each job's timeout-minutes strictly above its
-  Go deadline.
+  CI runs the suite sharded (Section 7, review must-4): the core
+  share measured 63.7 min hosted serial and now runs as four ~16 min
+  shards (a 30m Go budget each, partition enforced by the untagged
+  contract test), the proofs against 150m, with every job's
+  timeout-minutes strictly above its Go deadline.
 - Manual evidence: real `create`/`verify`/`delete` runs with command
   output recorded.
 
@@ -778,6 +779,13 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **README: one copyable, low-cost recipe first (review should-6).** Done — the recipe lives in examples/readme.md, linked from the README; history: docs/agent-worklog/review-findings-hardening.md.
 
 - [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** History: docs/agent-worklog/review-findings-hardening.md.
+- [ ] **Parallelize the Docker-gated CI battery (ci-parallel round).** Shard `integration core (Docker)` across hosted runners: green battery 64 m → <25 m wall clock. Shards partition, never drop or gate tests (shift-left). The three required contexts (ruleset 29592739) keep their exact names, reporting from wrapper jobs over the shard matrix. Nightly cadence and pinned-input determinism semantics unchanged. Security posture unchanged (§18). Lands as a PR from `ci-parallel`; this round never merges to main itself. Design: docs/design/ci-sharding.md; history: docs/agent-worklog/ci-sharding.md.
+  - [x] Per-test measurement (run 49757584125, reconciled with the job wall clock) + shard design record (§19).
+  - [x] Makefile shard targets + staged workflow (`tools/ci/workflow-staging.yaml`) + ci contract guard extension, with mutation cases per design §19.
+  - [x] Placement `git mv` (commit 4888408, draft PR #15) + `readCIWorkflow` flip: the placed file serves alone; a staging copy, leftover or reappearance, is a refusal naming both paths.
+  - [x] Hosted green proof on PR #15: a pull_request run of workflow ci green, wall clock <25 m, run URL and per-job timings in docs/agent-worklog/ci-sharding.md. Run 49805625516 at e100ed7: 9/9 jobs green, 19 m 57 s.
+  - [x] Red-path probes on hosted runs: one failing shard reddens all three required contexts (merging blocked, the failing shard's own check red); an ordinary-cancel run and a force-cancelled run each leave merging blocked; probe commits reverted, the tip's latest run green. Failing-shard run 49814322100 at 4079a62: contexts FAILURE with isRequired=true. Ordinary-cancel run 49818244516 at 30a90dd: wrappers still ran, FAILURE with isRequired=true. Force-cancel run 49825872729 at 2ef67b8 (`gh run cancel --force`): wrappers never scheduled, zero required-name check runs at the SHA, ruleset 29592739 unsatisfied — merging blocked for any non-bypass actor.
+  - [x] Only if the hosted green proof runs ≥25 m: re-shard from a fresh hosted `-v` log by editing `SHARD_*_TESTS` alone (partition invariants and the 21 m content floor hold); fresh green run <25 m recorded. Not triggered — the proof ran 19 m 57 s (run 49805625516).
 
 ## 8. Consumer GitHub Actions — design record
 
