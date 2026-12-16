@@ -4,7 +4,11 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -284,21 +288,34 @@ func summarizeEvents(events []corev1.Event) []string {
 	return lines
 }
 
+// pullWaitReasons are the kubelet's waiting-state reasons that name
+// an image-pull failure — the one signal a red run must not lose to
+// the volume around it, so pods carrying one render ahead of every
+// other pod line, before the cap is applied.
+var pullWaitReasons = map[string]bool{
+	"ErrImagePull":     true,
+	"ImagePullBackOff": true,
+	"InvalidImageName": true,
+}
+
 // summarizePods renders the pods a failing run needs to see: every pod
 // that is not Running, plus every pod with a container in a Waiting
 // state — init containers included, where an init image's pull failure
 // lives even when the pod's Warning event has rotated away — named by
-// image. Healthy running pods are noise and are skipped; the count
-// and the full line are bounded so a broken cluster cannot flood the
-// log.
+// image. Succeeded pods are skipped: a completed Job is noise that
+// cannot explain a red run, and thirty of them will fill the cap
+// before the pending pod that can. Pods waiting on an image pull
+// render FIRST, ahead of every other pod line and before the cap is
+// applied, so benign volume cannot hide the pull status. The overflow
+// line counts the pods actually held back, not the skipped ones.
 func summarizePods(pods []corev1.Pod) []string {
-	var lines []string
+	var pullFailures, rest []string
 	for _, pod := range pods {
-		if len(lines) >= diagnosticsMaxLines {
-			lines = append(lines, fmt.Sprintf("… %d more pods not shown", len(pods)-diagnosticsMaxLines))
-			break
+		if pod.Status.Phase == corev1.PodSucceeded {
+			continue
 		}
 		var waiting []string
+		pullFailed := false
 		for _, group := range []struct {
 			label string
 			sts   []corev1.ContainerStatus
@@ -310,6 +327,9 @@ func summarizePods(pods []corev1.Pod) []string {
 				if st.State.Waiting == nil || st.State.Waiting.Reason == "" {
 					continue
 				}
+				if pullWaitReasons[st.State.Waiting.Reason] {
+					pullFailed = true
+				}
 				waiting = append(waiting, truncate(fmt.Sprintf("%s %s image %s waiting %s: %s",
 					group.label, st.Name, st.Image, st.State.Waiting.Reason, st.State.Waiting.Message), diagnosticsMaxText))
 			}
@@ -320,9 +340,20 @@ func summarizePods(pods []corev1.Pod) []string {
 		if len(waiting) == 0 {
 			waiting = []string{fmt.Sprintf("phase=%s", pod.Status.Phase)}
 		}
-		lines = append(lines, truncate(fmt.Sprintf("%s/%s %s", pod.Namespace, pod.Name, strings.Join(waiting, "; ")), diagnosticsMaxPodLine))
+		line := truncate(fmt.Sprintf("%s/%s %s", pod.Namespace, pod.Name, strings.Join(waiting, "; ")), diagnosticsMaxPodLine)
+		if pullFailed {
+			pullFailures = append(pullFailures, line)
+		} else {
+			rest = append(rest, line)
+		}
 	}
-	return lines
+	lines := append(pullFailures, rest...)
+	if len(lines) <= diagnosticsMaxLines {
+		return lines
+	}
+	held := len(lines) - diagnosticsMaxLines
+	return append(lines[:diagnosticsMaxLines:diagnosticsMaxLines],
+		fmt.Sprintf("… %d more pods not shown", held))
 }
 
 // truncate caps a log line's length, marking the cut. Event and
@@ -453,6 +484,71 @@ func TestSummarizePodsNamesPullProblems(t *testing.T) {
 	if !strings.HasSuffix(lines[3], "…") {
 		t.Errorf("the bounded line must mark the cut: %q", lines[3])
 	}
+}
+
+// TestSummarizePodsCannotHidePullFailures pins the cap's priority. The
+// review's probe: a red run's cluster held 30 Succeeded pods followed
+// by one pending ImagePullBackOff pod, and the renderer printed only
+// the 30 phase=Succeeded lines plus the overflow line — erasing the
+// one pull status that explained the failure. Succeeded pods are
+// skipped outright now, and a pull failure renders ahead of the cap
+// wherever it sits in the list.
+func TestSummarizePodsCannotHidePullFailures(t *testing.T) {
+	pullFail := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "openshift-compliance", Name: "puller"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "scanner",
+				Image: "quay.io/complianceascode/scanner@sha256:abcd",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason:  "ImagePullBackOff",
+					Message: `Back-off pulling image "quay.io/complianceascode/scanner@sha256:abcd"`,
+				}},
+			}},
+		},
+	}
+
+	t.Run("succeeded pods are skipped, never cap filler", func(t *testing.T) {
+		var pods []corev1.Pod
+		for i := 0; i < diagnosticsMaxLines+5; i++ {
+			pods = append(pods, corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: fmt.Sprintf("job-%d", i)},
+				Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+			})
+		}
+		pods = append(pods, pullFail)
+		lines := summarizePods(pods)
+		if len(lines) != 1 {
+			t.Fatalf("summarizePods = %d lines (%v), want exactly the pull failure: Succeeded pods are noise, never cap filler", len(lines), lines)
+		}
+		if !strings.Contains(lines[0], "ImagePullBackOff") || !strings.Contains(lines[0], "puller") {
+			t.Errorf("the single rendered line is not the pull failure: %q", lines[0])
+		}
+	})
+
+	t.Run("a pull failure renders first even when the cap bites", func(t *testing.T) {
+		var pods []corev1.Pod
+		for i := 0; i < diagnosticsMaxLines+5; i++ {
+			pods = append(pods, corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: fmt.Sprintf("pending-%d", i)},
+				Status:     corev1.PodStatus{Phase: corev1.PodPending},
+			})
+		}
+		pods = append(pods, pullFail)
+		lines := summarizePods(pods)
+		if len(lines) != diagnosticsMaxLines+1 {
+			t.Fatalf("summarizePods = %d lines, want %d kept plus the overflow line", len(lines), diagnosticsMaxLines)
+		}
+		if !strings.Contains(lines[0], "ImagePullBackOff") || !strings.Contains(lines[0], "puller") {
+			t.Errorf("the pull failure is not the first line: %q", lines[0])
+		}
+		held := diagnosticsMaxLines + 5 + 1 - diagnosticsMaxLines
+		last := lines[len(lines)-1]
+		if !strings.Contains(last, fmt.Sprintf("… %d more pods not shown", held)) {
+			t.Errorf("the overflow line does not count the pods actually held back (%d): %q", held, last)
+		}
+	})
 }
 
 // TestTruncateCutsAndMarks pins the truncation marker: a line under
@@ -589,6 +685,41 @@ func newDiagnosticsHarness(t *testing.T, prov *recProvisioner, report testReport
 	return &diagnosticsClient{Client: client, t: report, prefix: diagPrefix}
 }
 
+// plantKubeconfig writes the cached kubeconfig a real create would
+// have exported, pointing at serverURL: the capture reads the API
+// through the state cache only, so the regression plants exactly that
+// file instead of exporting through the provider. The TLS skip is for
+// the black-hole listener, which never completes a handshake; against
+// the plain-HTTP test server the flag is inert.
+func plantKubeconfig(t *testing.T, c *diagnosticsClient, serverURL string) {
+	t.Helper()
+	kcPath, err := state.Open(c.StateRoot()).KubeconfigPath(diagPrefix + "-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: %s
+    insecure-skip-tls-verify: true
+contexts:
+- name: c
+  context:
+    cluster: c
+    user: u
+current-context: c
+users:
+- name: u
+  user:
+    token: probe
+`, serverURL)
+	if err := os.WriteFile(kcPath, []byte(kc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestFailureDiagnosticsBoundsAndOrder proves the capture's bounds and
 // ordering Dockerless: the docker CLI is a PATH shim (stalling,
 // erroring, or answering), the client's provisioner a recorder, and
@@ -710,6 +841,188 @@ esac`, diagPrefix))
 		listAt := events.firstWith("provisioner.List")
 		if end < 0 || listAt < 0 || end >= listAt {
 			t.Fatalf("the capture must complete before the delete; end=%d list=%d; events: %v", end, listAt, events.events)
+		}
+	})
+
+	// The kube API queries are the capture's other daemon-reachable
+	// path, and they get their own wedged-and-answering pair: the
+	// kubeconfig is planted in the state cache (never re-exported
+	// through the provider), so the clientset dials exactly what the
+	// subtest serves.
+	t.Run("black-hole kube API degrades within the budget and the delete still runs", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		// A wedged API server: accept every connection, read nothing
+		// off it, answer nothing — the request never completes.
+		go func() {
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					buf := make([]byte, 512)
+					for {
+						if _, err := c.Read(buf); err != nil {
+							return
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		fakeDocker(t, fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  ps)
+    printf '%%s\n' '%s-1'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`, diagPrefix))
+		events := &eventLog{}
+		prov := &recProvisioner{events: events}
+		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
+		plantKubeconfig(t, client, "https://"+l.Addr().String())
+
+		start := time.Now()
+		if _, err := client.Delete(context.Background()); err != nil {
+			t.Fatalf("delete after a black-hole API capture: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("the cleanup took %s — a stalled kube API query must not hold the delete past the capture's bounded budget", elapsed)
+		}
+		if events.firstWith("cluster "+diagPrefix+"-1: state=present") < 0 {
+			t.Fatalf("the present cluster's line did not render; events: %v", events.events)
+		}
+		// The degradation must be the context deadline — the
+		// empirical proof the bounded context cancelled the
+		// client-go request, not a mere connection error.
+		for _, q := range []string{"Warning events", "pods"} {
+			i := events.firstWith("listing " + diagPrefix + "-1's " + q)
+			if i < 0 {
+				t.Fatalf("the stalled %s listing did not degrade to a log line; events: %v", q, events.events)
+			}
+			if !strings.Contains(events.events[i], "context deadline exceeded") {
+				t.Errorf("the %s-listing degradation is not the deadline: %q", q, events.events[i])
+			}
+		}
+		for _, want := range []string{"host disk", "=== end failure diagnostics ==="} {
+			if events.firstWith(want) < 0 {
+				t.Errorf("missing %q after a stalled API; events: %v", want, events.events)
+			}
+		}
+		end := events.firstWith("=== end failure diagnostics ===")
+		listAt := events.firstWith("provisioner.List")
+		delAt := events.firstWith("provisioner.Delete " + diagPrefix + "-1")
+		if end < 0 || listAt < 0 || delAt < 0 || !(end < listAt && listAt < delAt) {
+			t.Fatalf("the capture must complete before the delete; end=%d list=%d delete=%d; events: %v", end, listAt, delAt, events.events)
+		}
+	})
+
+	t.Run("answering kube API renders the failure state before the delete", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/events", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.EventList{
+				Items: []corev1.Event{{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "ns-a", Name: "ev-1"},
+					Reason:     "FailedScheduling",
+					Message:    "0/1 nodes are available: 1 Insufficient memory.",
+					Count:      3,
+					Type:       "Warning",
+				}},
+			})
+		})
+		mux.HandleFunc("/api/v1/pods", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						ObjectMeta: metav1.ObjectMeta{Namespace: "openshift-compliance", Name: "scanner"},
+						Status: corev1.PodStatus{
+							Phase: corev1.PodPending,
+							ContainerStatuses: []corev1.ContainerStatus{{
+								Name:  "scanner",
+								Image: "quay.io/probe/scanner@sha256:ffff",
+								State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+									Reason:  "ImagePullBackOff",
+									Message: `Back-off pulling image "quay.io/probe/scanner@sha256:ffff"`,
+								}},
+							}},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Namespace: "stackrox", Name: "admission"},
+						Status: corev1.PodStatus{
+							Phase: corev1.PodPending,
+							InitContainerStatuses: []corev1.ContainerStatus{{
+								Name:  "create-certs",
+								Image: "quay.io/probe/collector@sha256:eeee",
+								State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+									Reason:  "ErrImagePull",
+									Message: "manifest unknown",
+								}},
+							}},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "healthy"},
+						Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+				},
+			})
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		fakeDocker(t, fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  ps)
+    printf '%%s\n' '%s-1'
+    ;;
+  *)
+    exit 0
+    ;;
+esac`, diagPrefix))
+		events := &eventLog{}
+		prov := &recProvisioner{events: events}
+		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
+		plantKubeconfig(t, client, srv.URL)
+
+		if _, err := client.Delete(context.Background()); err != nil {
+			t.Fatalf("delete after a working-API capture: %v", err)
+		}
+		for _, want := range []string{
+			"cluster " + diagPrefix + "-1: state=present managed=true record-status=pending",
+			"event: ns-a/ev-1 FailedScheduling: 0/1 nodes are available: 1 Insufficient memory. (x3)",
+			"pod: openshift-compliance/scanner container scanner image quay.io/probe/scanner@sha256:ffff waiting ImagePullBackOff",
+			"pod: stackrox/admission init container create-certs image quay.io/probe/collector@sha256:eeee waiting ErrImagePull",
+			"host disk",
+			"=== end failure diagnostics ===",
+		} {
+			if events.firstWith(want) < 0 {
+				t.Errorf("the capture did not render %q; events: %v", want, events.events)
+			}
+		}
+		if events.firstWith("kube-system/healthy") >= 0 {
+			t.Errorf("the healthy running pod was rendered; events: %v", events.events)
+		}
+		for _, e := range events.events {
+			if strings.Contains(e, "listing ") || strings.Contains(e, "capturing the daemon-side state only") ||
+				strings.Contains(e, "no cached kubeconfig") || strings.Contains(e, "is missing; no API to capture") {
+				t.Errorf("an unexpected degradation line on the working-API path: %q", e)
+			}
+		}
+		end := events.firstWith("=== end failure diagnostics ===")
+		listAt := events.firstWith("provisioner.List")
+		delAt := events.firstWith("provisioner.Delete " + diagPrefix + "-1")
+		if end < 0 || listAt < 0 || delAt < 0 || !(end < listAt && listAt < delAt) {
+			t.Fatalf("the capture must complete before the delete; end=%d list=%d delete=%d; events: %v", end, listAt, delAt, events.events)
 		}
 	})
 

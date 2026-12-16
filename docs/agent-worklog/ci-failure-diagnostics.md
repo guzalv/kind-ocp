@@ -276,3 +276,100 @@ stays pending exactly as before.
 - Still pending the placement: run URLs, split-job durations, and a
   deliberately-failing run's captured diagnostics — recorded here by
   the orchestrator or a follow-up round.
+
+## 2026-12-16 — third review pass: anchored recipe shapes, pull-failure priority, API-path regressions (run_00mxpabc6k, branch cidiag-round)
+
+**Status:** Review returned changes_requested on 7b912d1 with two
+P1s and a P2; this entry lands the fixes. The `.github` placement
+stays pending exactly as before.
+
+### What
+- `test/integration/ci_contract_test.go`: the flag-scanning parser
+  is gone. Each go-test target now carries the exact expanded
+  command it must hold (`goTestTargets`' pinned specs) — every token
+  literal except the `-timeout` value, which is parsed and compared
+  as a duration. The three review probes are committed mutations and
+  were reproduced live against the real Makefile: a proofs recipe
+  without `-tags integration` (zero tagged tests, exit 0 on
+  `[no tests to run]`), a `-skip` beside the proofs' `-run` (nothing
+  matches, same silent green), and a `&& go test` tail on the core
+  recipe (a second, unbudgeted command under the same job) — each
+  now refused naming the target, the pinned shape, and the
+  deviation. The split targets' filter is pinned to the two proofs
+  the guard itself carries (`proofNames`; a rename or a third proof
+  moves the guard and the Makefile's `PROOF_TESTS` together), those
+  names are checked against the package's real tests, a target
+  outside the pinned set (`build`) may not run `go test` at all, and
+  the filter must stay single-quoted (unquoted, the shell reads the
+  alternation's `|` as a pipe and runs different commands than the
+  guard validated). The mutation table holds 33 cases.
+- `test/integration/failure_diagnostics_test.go`:
+  `summarizePods` skips Succeeded pods — the review's probe: 30
+  Succeeded pods followed by one pending ImagePullBackOff pod
+  printed only the Succeeded lines plus the overflow line, erasing
+  the only pull failure — and renders pods waiting on an image pull
+  (`ErrImagePull`, `ImagePullBackOff`, `InvalidImageName`) ahead of
+  every other pod line, before the 30-line cap is applied; the
+  overflow line now counts the pods actually held back, not the
+  skipped ones. New regression
+  `TestSummarizePodsCannotHidePullFailures` pins both priority
+  rules. The verify node's two kube-API probes are adopted as
+  committed subtests of `TestFailureDiagnosticsBoundsAndOrder` (the
+  committed suite covered the docker-CLI inventory paths but not the
+  API paths): a planted cached kubeconfig points the clientset at a
+  black-hole listener — both API listings degrade to the context
+  deadline inside the budget while the delete still completes — and
+  at an answering HTTP server, which must render the event with its
+  count and both waiting pods by image and reason with zero
+  degradation lines.
+- `Makefile`: the `PROOF_TESTS` comment records the pin — a new
+  proof or a rename moves the guard's `proofNames` in the same
+  commit. Recipes untouched.
+- design §18: the contract-test section rewritten to the anchored
+  shapes (including the three probes and the build-target refusal);
+  the capture section records the Succeeded skip, the pull-failure
+  priority, and the API-path regressions; the proof-split section
+  records that a new proof moves the guard's table and the Makefile
+  variable together; the placement section fixes the stale fallback
+  sentence (the old placed workflow is refused for its job set — two
+  missing split jobs plus one unknown job — not the 90/180 inversion)
+  and spells out the two hosted probes: a normal test failure proves
+  capture-before-cleanup, and a hard Go timeout proves Go names the
+  hung test before the job's deadline — running no cleanups, as the
+  design already notes.
+
+### Verification (Dockerless; the parallel recipe round holds the daemon)
+- `make test` 45 packages ok / 0 FAIL; `make lint` 0 issues; `go
+  vet` clean tagged and untagged; `gofmt` clean; `actionlint` clean
+  on the untouched staged workflow.
+- Contract: `TestCIContractHolds` green against the real staged
+  workflow and real Makefile (10m<15, 60m<65, 150m<155 with 5 min
+  headroom); all 33 mutation cases bite with the expected violation
+  text. The three review probes were additionally reproduced live
+  against the real Makefile (mutate, fail, restore clean): each was
+  refused with the pinned-shape message naming the target.
+- The dual-path fallback re-proven live on the new guard: staged
+  copy aside, the guard read the placed `.github/workflows/ci.yaml`
+  (the old workflow) and refused it with exactly the three
+  documented job-set violations; green again on restore.
+- Diagnostics: `TestFailureDiagnosticsBoundsAndOrder` green — the
+  stalled-inventory case degrades within the 750 ms test budget with
+  the record and host-disk lines rendered and capture-before-delete
+  ordering pinned; the black-hole API case degrades at the context
+  deadline (0.76 s against the 750 ms budget) with both listing
+  degradations naming `context deadline exceeded`; the
+  answering-API case renders the event with its count and both
+  waiting pods (init containers included) by image and reason with
+  zero degradation lines; a passing run asks the CLI nothing.
+  `TestSummarizePodsCannotHidePullFailures` green: 35 Succeeded pods
+  plus one pull failure renders exactly the pull failure, and 35
+  pending pods plus one pull failure at the end renders the pull
+  failure first with the overflow line counting exactly the 6 pods
+  held back.
+
+### Hosted evidence (unchanged slot)
+- Still pending the placement: the two hosted probes (a normal test
+  failure's captured diagnostics; a hung test's Go-timeout panic
+  naming the test) plus the split-job durations — recorded here by
+  the orchestrator or a follow-up round, per design §18's placement
+  section.

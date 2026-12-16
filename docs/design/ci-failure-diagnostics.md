@@ -58,9 +58,11 @@ equals `integration-proofs`'s `-run` pattern — both written once as
 the Makefile's `PROOF_TESTS` variable, so the two halves cannot
 drift apart — and nothing else changes: the same tests, never a
 weakened set. The contract test expands both recipes through
-`make -n` and pins the expanded patterns equal and real, so a new
-proof moves by editing the variable alone. New tests join the core
-by default.
+`make -n` and pins the expanded patterns equal to each other and to
+the two proofs its own table carries, and those names against the
+package's real tests — so a new proof or a rename moves the guard's
+table and `PROOF_TESTS` in the same commit, never silently. New
+tests join the core by default.
 
 Both jobs inherit the workflow's triggers (`pull_request`,
 `workflow_dispatch`, `schedule`), so the nightly covers the full
@@ -76,7 +78,12 @@ in the log, this names how far the run got), Warning events, and the
 pods that are not running or whose containers wait (image-pull
 failures carry the image in reason and message) — plus host-disk
 free space through the preflight's own source (`hostDisk`) against
-its floor (`hostFreeFloor`).
+its floor (`hostFreeFloor`). Succeeded pods are skipped — a
+completed Job is noise that cannot explain a red run, and thirty of
+them will fill the pod cap before the pending pod that can — and a
+pod waiting on an image pull renders ahead of every other pod line,
+before the cap is applied, so benign volume cannot hide the one pull
+status that explains the failure.
 
 Mechanism: the client helpers (`testClientAt`,
 `defaultProfileClient`) return a `diagnosticsClient` — a
@@ -116,7 +123,14 @@ have rotated away. The Dockerless regression
 (TestFailureDiagnosticsBoundsAndOrder) drives the real Delete
 wrapper with a stalling, erroring, and answering PATH shim over the
 docker CLI plus a recording provisioner, and pins the degradation
-lines, the budget, and capture-before-delete ordering.
+lines, the budget, and capture-before-delete ordering. The kube API
+path gets the same treatment without a daemon: a planted cached
+kubeconfig points the clientset at a black-hole listener (accepts,
+never answers) — both API listings must degrade to the context
+deadline inside the budget while the delete still completes — and at
+an answering HTTP server, which must render the event with its count
+and both waiting pods by image and reason with zero degradation
+lines.
 
 A Go timeout panic skips cleanups by Go's own design, so the capture
 serves test failures, not deadline kills; the deadline hierarchy is
@@ -139,15 +153,22 @@ Makefile's four go-test targets through `make -n` (dry run:
 variables and `$$` resolved, nothing executed, `GO` forced so the
 environment cannot change what the guard reads), so the budgets it
 validates are exactly the ones make would run. The expanded command
-must match the one shape the guard knows: only the flags it knows
-(`-tags`, `-count`, `-v`, `-timeout`, `-skip`, `-run`), each at most
-once, exactly one positive unit-ful `-timeout` (zero disables Go's
-deadline outright, and a hang then reports nothing at all), and a
-package pattern present. The strictness is the point: go's own flag
-parsing runs the last of a repeated flag, so `-timeout 10m -timeout
-0` would run with the deadline disabled while the first token on the
-line looked healthy — the guard refuses the line instead of scanning
-it.
+must match the exact token sequence the guard pins for that target —
+the integration tag, `-count=1`, `-v`, the package pattern, and which
+filter the target carries — with only the `-timeout` value free
+(parsed as a positive unit-ful duration; zero disables Go's deadline
+outright, and a hang then reports nothing at all) and the split
+targets' filter pinned to the two proofs the guard names, quoted
+(an unquoted alternation would make the shell read `|` as a pipe and
+run different commands than the guard validated). The anchoring is
+the point, and each escape it closes was a green probe against the
+earlier flag-scanning guard: a recipe without `-tags integration`
+runs zero tagged tests and exits 0 on `[no tests to run]`; a `-skip`
+beside the proofs' `-run` matches nothing and exits 0 the same way; a
+`&& go test` tail adds a second, unbudgeted command under the same
+job. A target the guard does not pin as a go-test target (`build`)
+may not run `go test` at all. All three probes are committed
+mutations.
 
 The workflow side is a fixed job-to-command mapping, not target
 discovery: exactly the three jobs of the split design, each running
@@ -166,11 +187,12 @@ workflow's triggers, and the nightly must keep covering the full
 suite; a step skipped on a trigger would drop a leg while still
 naming its target. Also refused: an artifact-upload step; a trigger
 set other than the standing three; any permissions other than
-`contents: read`; a `-skip`/`-run` partition mismatch or a pattern
-naming no real test; and a Makefile shape the guard does not
-recognize (a target expanding to more than one recipe line). Its
-mutation table proves each refusal bites against scratch Makefiles
-expanded by the same make path, and its resolution test pins the
+`contents: read`; a split filter that is not the guard's pinned
+pattern, or a pinned proof name that is no real test; and any
+deviation from a target's pinned shape — including a target
+expanding to more than one recipe line. Its mutation table proves
+each refusal bites against scratch Makefiles expanded by the same
+make path, and its resolution test pins the
 staged-wins / placed-fallback / neither-present behavior (neither
 present fails naming both paths — the guard never passes vacuously).
 The guard needs `make` on PATH and fails closed without it: a run
@@ -199,4 +221,22 @@ branch push that follows makes the hosted PR run the live proof,
 and the move itself needs no test edit (the contract test resolves
 the workflow at either path). Until the move lands,
 `.github/workflows/ci.yaml` stays byte-identical to the old
-workflow — the inversion the contract test's fallback still names.
+workflow — which the contract test's fallback refuses for its job
+set: both split jobs missing, the old single `integration` job
+unknown to the guard.
+
+The hosted evidence is two deliberate probes, and both belong in the
+worklog's evidence slot:
+
+1. A normal test failure — any assertion failing — proves the
+   capture runs before cleanup: the red run's log carries the
+   diagnostics section naming record status, Warning events, waiting
+   pods with their images, and host-disk headroom, for clusters that
+   are gone by the time anyone reads it.
+2. A hard Go timeout — a test that hangs past its target's
+   `-timeout` — proves the hierarchy's reporting direction: Go's
+   panic names the hung test and its stack while the job is still
+   inside its `timeout-minutes`, so the red never arrives as a bare
+   deadline-killed X. A Go timeout panic skips cleanups by Go's own
+   design (above), so this probe proves the deadline reports — the
+   capture does not run in it.

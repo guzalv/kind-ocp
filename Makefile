@@ -11,7 +11,10 @@ RELEASE_NAMES := kind-ocp-linux-amd64 kind-ocp-linux-arm64 kind-ocp-darwin-amd64
 # PROOF_TESTS is the split pattern: integration-core skips exactly what
 # integration-proofs runs, written once so the two recipes cannot drift
 # apart. The ci contract test expands both recipes through `make -n`
-# and refuses a partition whose halves differ.
+# and refuses a partition whose halves differ or whose pattern is not
+# the two proofs the guard itself carries — a new proof or a rename
+# moves test/integration/ci_contract_test.go's proofNames in the same
+# commit.
 PROOF_TESTS := ^TestComplianceOperatorFitness$$|^TestStackRoxSensorRoleDiscovery$$
 
 .PHONY: build test lint integration integration-core integration-proofs generate regenerate pin-compliance-catalog pin-strimzi-catalog pin-monitoring-catalog check-pins release release-linux release-darwin release-checksums all
