@@ -24,11 +24,9 @@ import (
 	"github.com/guzalv/kind-ocp/kindocp"
 )
 
-// crdProfileLayers is everything the openshift-api-crds layer builds on,
-// in registration order: the placeholder CRDs and singletons it
-// supersedes, the node labels OLM's operators schedule on, OLM itself,
-// and the new layer. The profile is not "full" — full grows as more
-// layers register, and this test is only about the layers up to
+// crdProfileLayers is everything the openshift-api-crds layer builds
+// on, in registration order. The profile is not "full" — full grows
+// as more layers register; this test covers only up to
 // openshift-api-crds.
 var crdProfileLayers = []string{"config-openshift", "node-labels", "olm", "openshift-api-crds"}
 
@@ -162,12 +160,10 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 		t.Errorf("Infrastructure/cluster status.platformStatus lost across the CRD supersede")
 	}
 
-	// The Route API is usable, not merely Established: a Route of the
-	// shape a deploying consumer's OpenShift mode creates round-trips
-	// through the served schema — spec preserved (host, backend, TLS
-	// termination), status empty, because this profile runs no router
-	// (route-shim is not applied here; its layer's own integration
-	// test proves the served path).
+	// The Route API is usable, not merely Established: a consumer-shaped
+	// Route round-trips with spec preserved and status empty — this
+	// profile runs no router (route-shim's own test proves the served
+	// path).
 	routeGVR := schema.GroupVersionResource{Group: "route.openshift.io", Version: "v1", Resource: "routes"}
 	route := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "route.openshift.io/v1",
@@ -279,11 +275,9 @@ func TestCreateWithOpenshiftAPICRDsLayer(t *testing.T) {
 	}
 }
 
-// downgradeCRDToPlaceholder applies the config-openshift placeholder
-// CRD over the real CRD under the layer's own field manager,
-// reproducing what an unrestrained bootstrap re-apply would do to a
-// converged cluster.
-// It returns the downgraded CRD as the apiserver now stores it.
+// downgradeCRDToPlaceholder applies the placeholder CRD over the real
+// one under the layer's own field manager, reproducing an unrestrained
+// bootstrap re-apply. It returns the downgraded CRD as stored.
 func downgradeCRDToPlaceholder(t *testing.T, ctx context.Context, kubeClient *kube.Client, name string) *unstructured.Unstructured {
 	t.Helper()
 	objs, err := kube.DecodeManifests(strings.NewReader(assets.ConfigOpenshiftCRDs))

@@ -19,50 +19,47 @@
 // ServiceMonitors and PrometheusRules — takes its inputs from that
 // one namespace and denies file-backed scrape credentials, so the
 // instance's input surface is the trusted namespace and nothing
-// beyond it: the operator's reconciliation and the instance's
-// selection are scoped to the same boundary. The instance's web
-// listener is closed to workloads by a default-deny NetworkPolicy
-// selecting the governing Service's own pods, because the pinned
-// operand is an affected release of CVE-2026-42154 (remote-read
-// denial of service) with no fixed release inside the pinned
-// operator's compatibility matrix — the node-local paths that must
-// survive the deny (the kubelet's probes, the apiserver's service
-// proxy) do so because this substrate's CNI exempts the node's own
-// root processes, a behavior read from the node and proven live. The
-// layer proves the closure live on every create and verify: its own
-// exporter image, in a dial mode, run as one throwaway pod in the
-// workload namespace outside the bounded one — a control dial that
-// must connect and a verdict dial that the boundary must refuse, the
-// two outcomes reported as a classified protocol so a resolution
-// failure can never masquerade as a policy verdict. The proof is
-// the layer's own: a tiny exporter it builds from embedded source
-// (digest-pinned builder, content-hashed tag), a ServiceMonitor and
-// PrometheusRule shaped like the charts' OpenShift mode, and live
-// assertions through the Prometheus HTTP API behind the apiserver's
-// service proxy: the target scraped and up, the exporter's gauge
-// delivered, the rule group loaded, the recording rule evaluated.
+// beyond it. The instance's web listener is closed to workloads by a
+// default-deny NetworkPolicy selecting the governing Service's own
+// pods, because the pinned operand is an affected release of
+// CVE-2026-42154 (remote-read denial of service) with no fixed
+// release inside the pinned operator's compatibility matrix — the
+// node-local paths that must survive the deny (the kubelet's probes,
+// the apiserver's service proxy) do so because this substrate's CNI
+// exempts the node's own root processes, a behavior read from the
+// node. The closure is proven live on every create and verify: the
+// layer's own exporter image, in a dial mode, run as one throwaway
+// pod in the workload namespace outside the bounded one — a control
+// dial that must connect and a verdict dial that the boundary must
+// refuse, the two outcomes reported as a classified protocol so a
+// resolution failure can never masquerade as a policy verdict. The
+// proof is the layer's own: a tiny exporter built from embedded
+// source (digest-pinned builder, content-hashed tag), a
+// ServiceMonitor and PrometheusRule shaped like the charts'
+// OpenShift mode, and live assertions through the Prometheus HTTP
+// API behind the apiserver's service proxy: the target scraped and
+// up, the exporter's gauge delivered, the rule group loaded, the
+// recording rule evaluated.
 //
-// It is not cluster-monitoring, and the layer records that honestly:
-// no openshift.io/cluster-monitoring selector policy, no Alertmanager,
-// no telemetry stack, no user-workload monitoring split, and the proof
-// endpoint scrapes plain HTTP where the charts' carry service-ca TLS
-// (certificate machinery that exists only in cluster-monitoring). The
-// scope is the honest divergence from the platform instance's own
-// posture: real OpenShift's platform Prometheus leaves the
-// arbitraryFSAccessThroughSMs denial unset because the service-ca file
-// machinery its pod mounts is exactly what the charts' ServiceMonitors
-// reference, while this layer's instance denies file-backed
-// credentials — nothing this layer ever mounts is named by them, so a
-// ServiceMonitor carrying them is refused at selection instead of
-// scraping a file that does not exist. What is proven: the CRDs the
-// charts apply exist and accept their objects, a ServiceMonitor of the
-// charts' shape is selected and scraped, and a PrometheusRule of the
-// charts' shape is loaded and evaluated.
+// It is not cluster-monitoring: no openshift.io/cluster-monitoring
+// selector policy, no Alertmanager, no telemetry stack, no
+// user-workload monitoring split, and the proof endpoint scrapes
+// plain HTTP where the charts' carry service-ca TLS (certificate
+// machinery that exists only in cluster-monitoring). The divergence
+// from the platform instance's posture is deliberate: real OpenShift
+// leaves the arbitraryFSAccessThroughSMs denial unset because the
+// service-ca file machinery its pod mounts is what the charts'
+// ServiceMonitors reference, while this layer's instance denies
+// file-backed credentials — nothing this layer mounts is named by
+// them, so a ServiceMonitor carrying them is refused at selection
+// instead of scraping a file that does not exist. What is proven:
+// the CRDs the charts apply exist and accept their objects, a
+// ServiceMonitor of the charts' shape is selected and scraped, and a
+// PrometheusRule of the charts' shape is loaded and evaluated.
 //
 // The layer registers after olm (it installs through OLM). It has no
-// settings: everything it applies is pinned content or fixed identity,
-// and no grounded consumer need has appeared for a knob. A
-// layers.monitoring config section with any key is therefore a
+// settings: everything it applies is pinned content or fixed
+// identity, so a layers.monitoring config section with any key is a
 // validation error, like any unknown key.
 package monitoring
 
@@ -358,28 +355,26 @@ func (l Layer) install(ctx context.Context, env layers.Env, client *kube.Client,
 	return nil
 }
 
-// Verify checks the layer's postconditions: a
-// live catalog delivery bound to the bytes this binary assembles
-// (the server pod present, not terminating, and Ready — the
-// readiness probe is the gRPC health check — with its named pinned
-// container and the content identity, the ConfigMap immutable and
-// matching, the Service the CatalogSource's address resolves to
-// carrying the catalog port and selecting the server pod, the
-// CatalogSource present and addressing the layer's server, no
-// retained CatalogSource image or Subscription config), the CSV
-// Succeeded, the operator Deployment Available with the committed
-// CSV's runtime inputs, the stored scrape RBAC exactly the layer's
-// shape, the Prometheus instance present with the pinned image and
-// the rendered input scope (the namespace selectors naming
+// Verify checks the layer's postconditions: a live catalog delivery
+// bound to the bytes this binary assembles (the server pod present,
+// not terminating, and Ready — the readiness probe is the gRPC health
+// check — with its named pinned container and the content identity,
+// the ConfigMap immutable and matching, the Service the
+// CatalogSource's address resolves to carrying the catalog port and
+// selecting the server pod, the CatalogSource present and addressing
+// the layer's server, no retained CatalogSource image or Subscription
+// config), the CSV Succeeded, the operator Deployment Available with
+// the committed CSV's runtime inputs, the stored scrape RBAC exactly
+// the layer's shape, the Prometheus instance present with the pinned
+// image and the rendered input scope (the namespace selectors naming
 // openshift-monitoring alone, and the arbitraryFSAccessThroughSMs
 // denial of file-backed scrape credentials), the ingress boundary
-// present with exactly the rendered shape — the governing Service's
-// pod selector, the Ingress policy type, and no ingress rules — and
-// the live proofs: the exporter scraped and the rule group loaded
-// and evaluated through the Prometheus HTTP API, and the web
-// listener refused from an unrelated workload. The boundary probe's
-// one pod is the only transient mutation a check here makes; it is
-// removed, and its removal confirmed, within the check.
+// present with exactly the rendered shape, and the live proofs: the
+// exporter scraped and the rule group loaded and evaluated through
+// the Prometheus HTTP API, and the web listener refused from an
+// unrelated workload. The boundary probe's one pod is the only
+// transient mutation a check here makes; it is removed, and its
+// removal confirmed, within the check.
 func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	if err := decodeSettings(env); err != nil {
 		return err

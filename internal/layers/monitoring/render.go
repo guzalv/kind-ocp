@@ -180,8 +180,8 @@ func catalogObjects(assembled *catalog.Assembled) []*unstructured.Unstructured {
 // refreshes, so a ConfigMap whose data could change under a running
 // server could never be proven to hold the bytes that server serves.
 // Immutability closes that hole from the API side — a changed catalog
-// can only arrive as a new object, never as an in-place relabel of
-// the one a running server snapshotted.
+// arrives as a new object, never as an in-place relabel of the one a
+// running server snapshotted.
 func catalogConfigMap(stream string) *unstructured.Unstructured {
 	immutable := true
 	return mustUnstructured(&corev1.ConfigMap{
@@ -216,13 +216,13 @@ func catalogService() *unstructured.Unstructured {
 // subPath-mounted file inside an otherwise-empty directory: a whole
 // ConfigMap volume's kubelet-managed layout (the ..data symlink and
 // its timestamped directory) reads as duplicate catalog content to
-// opm's walker. A subPath mount is a snapshot: kubelet does not
-// refresh it on ConfigMap content change, so a pin bump is
-// delete-and-recreate, not a re-apply — and because that is true, the
-// pod's immutable spec carries the stream's SHA-256 as its content
-// identity, which the binding gate compares against the bytes a
-// re-run assembled before anything is applied (see PLAN §11). The pod
-// needs no ServiceAccount token: the catalog is inert content.
+// opm's walker. A subPath mount is a snapshot the kubelet does not
+// refresh on content change, so a pin bump is delete-and-recreate,
+// not a re-apply — and because that is true, the pod's immutable
+// spec carries the stream's SHA-256 as its content identity, which
+// the binding gate compares against the bytes a re-run assembled
+// before anything is applied (see PLAN §11). No ServiceAccount
+// token: the catalog is inert content.
 func catalogServerPod(streamSHA256 string) *unstructured.Unstructured {
 	probe := &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{
@@ -597,42 +597,34 @@ func namespaceNameSelector(namespace string) map[string]any {
 // objects stay inside the scope while everything else stays outside
 // it. The label selectors stay empty (every object in the scoped
 // namespace); the namespace selectors name openshift-monitoring alone,
-// so a ServiceMonitor or PrometheusRule written to any other namespace
-// is not an input to this instance — whoever can write one inside the
-// scope is the trusted writer, and the operator's watch (the CSV's
+// so a ServiceMonitor or PrometheusRule written to any other
+// namespace is not an input — whoever can write one inside the scope
+// is the trusted writer, and the operator's watch (the CSV's
 // --namespaces argument, validated with the committed content) never
-// reaches beyond the same namespace either. The spec also denies
-// arbitrary filesystem access through ServiceMonitors: the operator
-// refuses a selected ServiceMonitor whose endpoints carry file-backed
-// scrape credentials (a bearerTokenFile, a TLS config naming files),
-// the channel through which a delegated ServiceMonitor writer could
-// otherwise point the instance's scrapes at files the Prometheus pod
-// can read — its mounted ServiceAccount token among them. What the
-// denial does not cover is recorded in PLAN §11: RBAC governs what
-// the Prometheus pods can discover through the Kubernetes API, not
-// what credentials a scrape configuration may name or what HTTP
-// destinations it may reach.
-// cluster-monitoring's openshift.io/cluster-monitoring selector policy
-// is deliberately not reimplemented; the fidelity limits are recorded
-// in PLAN §11.
+// reaches beyond it either. The spec also denies arbitrary filesystem
+// access through ServiceMonitors: the operator refuses a selected
+// ServiceMonitor whose endpoints carry file-backed scrape credentials
+// (a bearerTokenFile, a TLS config naming files), the channel through
+// which a delegated ServiceMonitor writer could point the instance's
+// scrapes at files the Prometheus pod can read — its mounted
+// ServiceAccount token among them. What the denial does not cover, and
+// the cluster-monitoring selector policy it deliberately does not
+// reimplement, are recorded in PLAN §11.
 //
-// The instance is pinned to the control-plane node for the read
-// path, not for capacity. The ingress boundary keeps the web listener
-// alive only to the node's own root processes — kindnet's exemption,
-// which is per node — and the verifier (and every reader through the
+// The instance is pinned to the control-plane node for the read path,
+// not for capacity. The ingress boundary keeps the web listener alive
+// only to the node's own root processes — kindnet's exemption, which
+// is per node — and the verifier (and every reader through the
 // apiserver's service proxy) connects as a root process of the node
-// the apiserver runs on: the control-plane node. On the single-node
-// shape every cluster here has always had, the instance landed there
-// by default; on a cluster with worker nodes the scheduler would
-// spread it, the boundary would then drop the verifier's reads at the
-// worker's policy enforcement (proven live: the apiserver's proxied
-// connection times out while node-local reads answer), and the proof
-// could never pass. The pin puts the instance where the recorded read
-// path holds, on every node count, and keys on kind's own
+// the apiserver runs on: the control-plane node. On a worker-bearing
+// cluster the scheduler would spread the instance, the boundary would
+// drop the verifier's reads at the worker's enforcement, and the
+// proof could never pass. The pin puts the instance where the recorded
+// read path holds, on every node count, and keys on kind's own
 // control-plane label so an OLM+monitoring profile without the
-// node-labels layer stays valid; the boundary itself is unchanged —
-// a workload's connection is refused from any node, local or remote,
-// because its source is a pod, not the node's root.
+// node-labels layer stays valid; the boundary itself is unchanged — a
+// workload's connection is refused from any node, because its source
+// is a pod, not the node's root.
 func prometheusInstance() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1",
@@ -663,24 +655,20 @@ func prometheusInstance() *unstructured.Unstructured {
 // ingressBoundaryPolicy renders the NetworkPolicy that closes the
 // Prometheus web listener to workloads: a default-deny for ingress —
 // the pods it selects are the governing Service's own selection, so
-// every pod the affected listener is reachable through is a pod the
-// policy bounds, and it allows no source at all. The node-local
-// paths that must survive — the kubelet's probes, which decide the
-// pod's readiness, and the apiserver's service proxy, the verifier's
-// own read path — do not need an allowance on this substrate: kindnet
-// exempts the node's own root processes from its policy enforcement
-// (read from the node's nftables table and proven live, PLAN §11),
-// which is why the deny needs no allow list here. The exemption is
-// per node, which is why prometheusInstance pins the proof workload
-// to the control-plane node — the apiserver's node — instead of
-// letting a worker-bearing cluster's scheduler move the read path
-// onto a node whose policy enforcement would drop it. What this
-// is not is recorded in PLAN §11: it is not cluster-monitoring's
-// authenticated API (real OpenShift requires a bearer token for the
-// platform Prometheus's web endpoint; this substrate bounds the same
-// endpoint at ingress instead), and it does not stop whoever can
-// write a NetworkPolicy in the namespace from re-opening what it
-// closed.
+// every pod the affected listener is reachable through is bounded,
+// and no source is allowed at all. The node-local paths that must
+// survive — the kubelet's probes, which decide the pod's readiness,
+// and the apiserver's service proxy, the verifier's own read path —
+// need no allowance on this substrate: kindnet exempts the node's
+// own root processes from its policy enforcement (read from the
+// node's nftables table, PLAN §11). The exemption is per node, which
+// is why prometheusInstance pins the proof workload to the
+// control-plane node. What this is not is recorded in PLAN §11: not
+// cluster-monitoring's authenticated API (real OpenShift requires a
+// bearer token for the platform Prometheus's web endpoint; this
+// substrate bounds the same endpoint at ingress instead), and it does
+// not stop whoever can write a NetworkPolicy in the namespace from
+// re-opening what it closed.
 func ingressBoundaryPolicy() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "networking.k8s.io/v1",

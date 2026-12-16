@@ -17,35 +17,27 @@ import (
 	"github.com/guzalv/kind-ocp/kindocp"
 )
 
-// TestComplianceOperatorFitness is the CO fitness proof, run per
-// cluster: the default count (1) of full-profile clusters is created,
-// and on each cluster the proof installs a real Compliance Operator
-// through OLM and drives one ocp4-cis scan to real PASS and FAIL
-// results — the workload shape this whole repo exists to host, proven
-// on every cluster the default configuration builds. The proofs run
-// concurrently, like the create wave they follow: the clusters are
-// independent, and the wall time is dominated by per-cluster image
-// pulls no sequencing would share.
-//
-// The proof mutates the clusters it runs on; the clusters are this
-// test's own, deleted in cleanup, which is the disposal path.
+// TestComplianceOperatorFitness is the CO fitness proof: the default
+// count of full-profile clusters is created, and on each the proof
+// installs a real Compliance Operator through OLM and drives one
+// ocp4-cis scan to real PASS and FAIL results — the workload shape
+// this repo exists to host. The proofs run concurrently, like the
+// create wave they follow: the clusters are independent, and wall time
+// is dominated by per-cluster pulls. The proof mutates clusters that
+// are this test's own, deleted in cleanup.
 func TestComplianceOperatorFitness(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
 	ctx := context.Background()
 	prefix := randomPrefix(t)
 
-	// The layer's default watched namespaces are the neutral probe
-	// namespace alone; the service-ca layer's operand namespace is
-	// appended automatically because this full-profile cluster's
-	// composition includes the service-ca layer. The proof's scanner
-	// pods need the UID injection in the proof's own operator
-	// namespace too, so this test's clusters set watchedNamespaces to
-	// exactly that one name — deliberately omitting the operand
-	// namespace: the override replaces only the user part of the
-	// list, and a regression that makes it replace the whole
-	// effective list fails this cluster at the service-ca operand's
-	// rollout (the consumer bug this arrangement pins).
+	// The proof's scanner pods need the UID injection in the proof's
+	// own operator namespace, so this test sets watchedNamespaces to
+	// exactly that one name — deliberately omitting the service-ca
+	// operand namespace: the override replaces only the user part of
+	// the list, and a regression replacing the whole effective list
+	// fails this cluster at the operand's rollout (the consumer bug
+	// this arrangement pins).
 	var scc struct {
 		SCC yaml.Node `yaml:"scc-admission"`
 	}

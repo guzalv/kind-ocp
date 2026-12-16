@@ -213,7 +213,6 @@ func TestCreateConcurrentFailuresAreAggregated(t *testing.T) {
 			t.Errorf("error %q does not mention %q (both wave failures must be reported)", err, substr)
 		}
 	}
-	// The successful cluster is still reported alongside the error.
 	if len(records) != 1 || records[0].Name != "p-1" {
 		t.Errorf("records = %+v, want only the successful p-1", records)
 	}
@@ -266,8 +265,6 @@ func TestCreateClusterOneFailureAggregatesWithTheWave(t *testing.T) {
 			t.Errorf("error %q does not mention %q", msg, substr)
 		}
 	}
-	// The wave ran to completion: the cluster-1 failure stopped nothing,
-	// and the sibling clusters were provisioned and reached the layer.
 	prov.mu.Lock()
 	created := slices.Clone(prov.created)
 	prov.mu.Unlock()
@@ -278,7 +275,6 @@ func TestCreateClusterOneFailureAggregatesWithTheWave(t *testing.T) {
 	if applied := layer.appliedClusters(); !slices.Contains(applied, "p-2") || !slices.Contains(applied, "p-3") {
 		t.Errorf("layer applied to %v, want both p-2 and p-3 (the wave completes)", applied)
 	}
-	// The successful sibling is still reported alongside the error.
 	if len(records) != 1 || records[0].Name != "p-2" || records[0].Status != state.StatusComplete {
 		t.Errorf("records = %+v, want only the successful, complete p-2", records)
 	}

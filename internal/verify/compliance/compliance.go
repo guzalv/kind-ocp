@@ -9,13 +9,7 @@
 //
 // It is one-shot on a fresh cluster: Prove refuses a cluster that
 // already carries the proof's serving-cert secret, because every wait
-// would be satisfied by the earlier run's stale state. The
-// operator-specific gotchas live with the code that needs them: the
-// CatalogSource must sit in namespace `olm`, the serving-cert secret
-// must exist before the operator can stay up (the platform's service
-// ca mints it where the cluster carries one; the proof mints it
-// locally where none does), and CSV resolution needs the
-// channel-head fallback.
+// would be satisfied by the earlier run's stale state.
 package compliance
 
 import (
@@ -58,13 +52,10 @@ const (
 	operatorDeployment = "compliance-operator"
 
 	// servingCertSecret must exist before the operator can stay up:
-	// the operator's addMetrics exits when it is absent, and restarts
-	// until it appears. Where the cluster carries a live service ca
-	// (the full profile), the platform's signer mints it through the
-	// annotation contract after the operator's addMetrics creates the
-	// annotated metrics Service — the path this proof waits for and
-	// validates; where none does, the proof mints it locally before
-	// the Subscription.
+	// the operator's addMetrics exits and restarts until it appears.
+	// Where the cluster carries a live service ca, the platform's
+	// signer mints it through the annotation contract; where none
+	// does, the proof mints it locally before the Subscription.
 	servingCertSecret = "compliance-operator-serving-cert"
 
 	// csvNamePrefix is the shape of every ClusterServiceVersion name
@@ -165,10 +156,7 @@ type Options struct {
 // which proves the platform layers the OVAL checks read are in place.
 // On success the operator, its objects, and the scan's results stay on
 // the cluster (a deployment proof, not a check); the caller owns the
-// cluster's lifecycle around it. Prove is one-shot: it refuses a
-// cluster that already carries the proof's serving-cert secret,
-// because every wait would be satisfied by that earlier run's stale
-// state.
+// cluster's lifecycle around it. One-shot: see the package doc.
 func Prove(ctx context.Context, opts Options) error {
 	return prove(ctx, opts, defaultBudgets())
 }
@@ -279,16 +267,14 @@ func prove(ctx context.Context, opts Options, b budgets) error {
 	// The platform path's own wait, between the CSV resolution and
 	// the CSV's Succeeded: the signer mints the secret only once the
 	// operator's addMetrics has created the annotated metrics
-	// Service, which requires OLM to have resolved and installed the
-	// Subscription's CSV, so this one wait covers the operator's
-	// first start and its one restart. After the resolution, so a
-	// Subscription that never resolves keeps the resolution wait's
-	// own diagnostic instead of a serving-cert timeout; before
-	// Succeeded, because the CSV cannot reach Succeeded while the
-	// operator restart-loops without the secret — a signer that
-	// never answers must fail here, in this wait's words, not at the
-	// CSV wait's. No fallback to a local mint on timeout — the
-	// fallback is what masked the annotation path.
+	// Service, which requires the resolved CSV, so this one wait
+	// covers the operator's first start and its one restart. After
+	// the resolution, so a never-resolving Subscription keeps the
+	// resolution wait's own diagnostic; before Succeeded, because the
+	// CSV cannot succeed while the operator restart-loops without
+	// the secret — a signer that never answers must fail in this
+	// wait's words. No local-mint fallback on timeout: the fallback
+	// is what masked the annotation path.
 	if serviceCAPEM != nil {
 		if err := waitForPlatformServingCert(ctx, client.Clientset, serviceCAPEM, b.servingCert); err != nil {
 			return err

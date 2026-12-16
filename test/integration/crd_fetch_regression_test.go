@@ -23,28 +23,22 @@ import (
 )
 
 // fetchRegressionLayers is the two layers whose interaction the
-// fetch-failure regression covers: config-openshift's placeholder CRDs, and the
-// openshift-api-crds layer that supersedes them. The regression needs
-// neither OLM nor node-labels, so it runs without them — which makes the
-// CRD fetch the only outbound HTTPS request the failing create can make.
-// The four-layer happy path lives in openshift_api_crds_test.go.
+// regression covers. It needs neither OLM nor node-labels, so the CRD
+// fetch is the failing create's only outbound HTTPS request. The
+// four-layer happy path lives in openshift_api_crds_test.go.
 var fetchRegressionLayers = []string{"config-openshift", "openshift-api-crds"}
 
 // TestSecondCreateWithoutCacheAndNetwork is the fetch-failure
-// regression: after a successful create, a second create runs with
-// the CRD cache removed and the pinned fetch made unreachable. It
-// must fail in openshift-api-crds with the fetch error — and the
-// cluster must keep the real CRDs: real schema,
-// api-approved.openshift.io present, no placeholder root schema.
-// Before the fix, config-openshift's server-side apply overwrote the
-// real CRDs with the placeholders before the fetch failed,
-// downgrading a working cluster on a failed re-create.
+// regression: after a successful create, a second create with the CRD
+// cache removed and the pinned fetch unreachable must fail in
+// openshift-api-crds with the fetch error while the cluster keeps the
+// real CRDs. Before the fix, config-openshift's server-side apply
+// overwrote the real CRDs with placeholders before the fetch failed.
 //
-// The second create runs as the kind-ocp CLI in a subprocess, because
-// the unreachability is scoped with proxy environment variables: Go's
-// http.DefaultTransport reads them once per process, and the test
-// binary's transport has long since read (and ignored) them. A fresh
-// process reads them fresh — the same way a user's shell would.
+// The second create runs as the CLI in a subprocess because the
+// unreachability is scoped with proxy environment variables, which
+// http.DefaultTransport reads once per process: a fresh process reads
+// them fresh, the same way a user's shell would.
 func TestSecondCreateWithoutCacheAndNetwork(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -95,9 +89,7 @@ func TestSecondCreateWithoutCacheAndNetwork(t *testing.T) {
 	// fetch unreachable: a local proxy refuses every request. The
 	// two-layer profile means the CRD fetch is the run's only outbound
 	// HTTPS request (the kind reuse and the apiserver on 127.0.0.1 are
-	// exempt through NO_PROXY), and the test depends on no upstream
-	// network policy, because nothing is tunneled and nothing is
-	// dialed.
+	// exempt through NO_PROXY).
 	bin := buildKindOcp(t)
 	cfgFile := writeCreateConfig(t, prefix, stateRoot)
 	proxy := newRefusingProxy(t)
@@ -170,11 +162,8 @@ func TestSecondCreateWithoutCacheAndNetwork(t *testing.T) {
 	}
 }
 
-// buildKindOcp builds the kind-ocp CLI into a scratch directory and
-// returns its path. The regression runs the second create as the
-// real CLI in a subprocess (see the test's comment for why), and the
-// test binary already runs inside the module, so the build needs
-// nothing but the Go toolchain the test itself needed.
+// buildKindOcp builds the CLI into a scratch directory (the second
+// create runs as the real CLI in a subprocess; see the test for why).
 func buildKindOcp(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "kind-ocp")
@@ -185,10 +174,9 @@ func buildKindOcp(t *testing.T) string {
 	return bin
 }
 
-// writeCreateConfig writes the config file the regression's
-// subprocess resolves: the same prefix, the same two-layer profile, and
-// the same state root as the in-process first create, so the subprocess
-// reuses (not replaces) the cluster.
+// writeCreateConfig writes the subprocess's config: same prefix,
+// profile, and state root as the first create, so it reuses (not
+// replaces) the cluster.
 func writeCreateConfig(t *testing.T, prefix, stateRoot string) string {
 	t.Helper()
 	content := fmt.Sprintf(`count: 1
@@ -206,14 +194,11 @@ profiles:
 	return path
 }
 
-// newRefusingProxy starts a local HTTP proxy that refuses every request
-// it receives — CONNECT tunnels included — with an error, without
-// dialing anywhere. The regression's failing create must fail its
-// one outbound HTTPS request (the CRD fetch); refusing everything
-// guarantees that failure regardless of the host's own upstream network
-// policy, because nothing is tunneled and nothing is dialed. The run's
-// local traffic (the kind reuse, the apiserver on 127.0.0.1) never
-// reaches the proxy: NO_PROXY exempts it.
+// newRefusingProxy starts a local proxy that refuses every request —
+// CONNECT tunnels included — without dialing anywhere, so the failing
+// create's one outbound HTTPS request fails regardless of upstream
+// network policy. Local traffic never reaches it: NO_PROXY exempts
+// 127.0.0.1.
 func newRefusingProxy(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -1478,11 +1478,9 @@ func TestConvergeFailsWhenTheCreateCommitsBehindAForeignHolder(t *testing.T) {
 	}
 }
 
-// A 502 answered with a Retry-After header is the response
-// client-go's default retry policy replays — one typed Create call
-// would be two wire POSTs under one name. The probe's create disables
-// those retries, and the unresolved attempt fails the probe naming
-// the pod.
+// The retryable 502 (retryAfterCreates) must reach the probe as one
+// wire POST, and the unresolved attempt fails the probe naming the
+// pod.
 func TestConvergeSendsTheProbeCreateAsOneWirePOST(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1504,9 +1502,9 @@ func TestConvergeSendsTheProbeCreateAsOneWirePOST(t *testing.T) {
 }
 
 // The probe's create is one wire POST even when the answer invites a
-// replay: a second POST under the same name is a second create the
-// probe did not ask for — the first can still commit behind the
-// second's outcome.
+// replay (retryAfterCreates): a replayed POST is a second create the
+// probe did not ask for, whose outcome the first can still commit
+// behind.
 func TestCreateProbePodIssuesOneWirePOST(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -1527,11 +1525,9 @@ func TestCreateProbePodIssuesOneWirePOST(t *testing.T) {
 	}
 }
 
-// The probe's create refuses redirects: Go's http.Client follows a
-// 307 by re-sending the original POST and body to the Location, so
-// one create call would be two wire POSTs under one name. The
-// redirect is surfaced as the create's answer, one POST is sent, and
-// nothing reaches the target.
+// The probe's create refuses redirects (redirectPodCreates): the 307
+// is surfaced as the create's answer, one POST is sent, and nothing
+// reaches the redirect target.
 func TestCreateProbePodDoesNotFollowARedirect(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.mu.Lock()
@@ -2191,10 +2187,8 @@ func TestVerify(t *testing.T) {
 	})
 
 	t.Run("a retryable 502 costs exactly one wire POST", func(t *testing.T) {
-		// A 502 answered with Retry-After is the response client-go's
-		// default retry policy replays: one typed Create call would
-		// be two wire POSTs under one name. The probe's create
-		// disables those retries.
+		// The retryable 502 (retryAfterCreates) must not become two
+		// wire POSTs: the unresolved attempt fails the check.
 		api.mu.Lock()
 		api.retryAfterCreates = 1
 		api.mu.Unlock()
@@ -2215,10 +2209,8 @@ func TestVerify(t *testing.T) {
 	})
 
 	t.Run("a redirected create is not re-sent to the target", func(t *testing.T) {
-		// A 307 with a Location is followed by Go's http client —
-		// the original POST and body re-sent to the target, under no
-		// retry policy's control. The probe's create refuses
-		// redirects: one POST, nothing reaches the target.
+		// The 307 (redirectPodCreates) is surfaced as the create's
+		// answer: one POST, nothing reaches the target.
 		api.mu.Lock()
 		api.redirectPodCreates = 1
 		api.mu.Unlock()

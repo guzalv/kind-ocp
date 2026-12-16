@@ -1,11 +1,10 @@
 package main
 
-// This file is the shim's decision core: everything here is pure —
-// Routes, Services, and domains in; verdicts, Service shapes, and
-// status shapes out. The loop (loop.go) does the I/O. Keeping the two
-// apart is what lets the reconcile, status, and Service logic be
-// driven by hermetic tests, and what keeps a bad Route from ever
-// reaching the apiserver without a named refusal.
+// The shim's decision core: everything here is pure — Routes,
+// Services, and domains in; verdicts, Service shapes, and status
+// shapes out. loop.go does the I/O. The split lets the reconcile,
+// status, and Service logic be driven by hermetic tests, and keeps a
+// bad Route from ever reaching the apiserver without a named refusal.
 
 import (
 	"encoding/json"
@@ -114,9 +113,9 @@ type route struct {
 
 // routeBackendRef is one backend reference under spec: spec.to, or an
 // entry of spec.alternateBackends. The weight is a pointer for the
-// same reason spec.to's is: an unset weight is the CRD's default 100,
-// a present zero is the API's "send no traffic here", and collapsing
-// them would admit a disabled backend.
+// same reason spec.to's is: collapsing unset (the CRD's default 100)
+// and explicit zero (the API's "send no traffic here") would admit a
+// disabled backend.
 type routeBackendRef struct {
 	Kind   string `json:"kind,omitempty"`
 	Name   string `json:"name"`
@@ -191,7 +190,7 @@ type domain string
 // every check that needs no cluster input — and refused=false when the
 // Route is not refused on its face. decide runs these same checks as
 // its head, so the loop can resolve a face refusal before it reads
-// anything: no lookup failure can then leave standing an exposure the
+// anything: no lookup failure can leave standing an exposure the
 // Route itself already refuses.
 func routeOnlyRefusal(r route) (verdict, bool) {
 	if name := r.Metadata.Name; !validDNS1123Label(name + serviceSuffix) {
@@ -202,10 +201,9 @@ func routeOnlyRefusal(r route) (verdict, bool) {
 		return refuse(reasonBackendShape,
 			fmt.Sprintf("spec.to.kind %q is not Service: the shim resolves only same-namespace Service backends", kind)), true
 	}
-	// The CRD requires only that spec.to.name be nonempty — it is the
-	// one Route field that can carry path metacharacters into the
-	// backend lookup's request URL, so a name that cannot be a Service
-	// name is refused before any request is built.
+	// The CRD requires only that spec.to.name be nonempty, and the
+	// lookup interpolates it into the request URL, so a name that
+	// cannot be a Service name is refused before any request is built.
 	if name := r.Spec.To.Name; !validDNS1123Label(name) {
 		return refuse(reasonBackendShape,
 			fmt.Sprintf("spec.to.name %q is not a Service name (at most 63 bytes of lowercase alphanumeric or '-'): the Route CRD requires only that it be nonempty, and the shim resolves the backend by interpolating that name into its Service lookup — a name that is not a Service name is refused, never fetched", name)), true
@@ -232,12 +230,11 @@ func routeOnlyRefusal(r route) (verdict, bool) {
 // check that needs the backend read but not the domain — and, when the
 // backend settles nothing, the resolved backend the admit path
 // exposes. decide runs these same checks as its middle, so the loop
-// can resolve a backend refusal once the backend is read and before
-// the domain read: no domain value can change a verdict the backend's
-// own state already settles (every refusal's status carries no host),
-// so a domain read that fails for its own reasons cannot leave
-// standing an exposure the backend refuses. The caller has already
-// resolved routeOnlyRefusal.
+// resolves a backend refusal once the backend is read and before the
+// domain read: a domain value cannot change a verdict the backend's
+// own state settles (every refusal's status carries no host), so a
+// failed domain read cannot leave standing an exposure the backend
+// refuses. The caller has already resolved routeOnlyRefusal.
 func backendRefusal(r route, svc *serviceSummary) (verdict, backend, bool) {
 	if svc == nil {
 		return refuse(reasonBackendMissing,
@@ -259,14 +256,14 @@ func backendRefusal(r route, svc *serviceSummary) (verdict, backend, bool) {
 	return verdict{}, backend{selector: copySelector(svc.Selector), port: port.Port, targetPort: port.TargetPort}, false
 }
 
-// decide is the shim's whole routing decision for one Route, given the
-// target Service (nil when it does not exist) and the domain read. It
-// touches nothing else: no I/O, no clock, so every refusal is
-// reproducible in a test. The refusals are ordered the way the loop
+// decide is the shim's whole routing decision for one Route, given
+// the target Service (nil when it does not exist) and the domain
+// read. It touches nothing else — no I/O, no clock — so every refusal
+// is reproducible in a test. The refusals are ordered the way the loop
 // resolves them — the Route's face, then the backend, then the domain
 // source — so each is settled by inputs the ones before it already
-// read, and no read failure can hold hostage a refusal the inputs
-// already in hand settle.
+// read, and no read failure can hold hostage a refusal the inputs in
+// hand settle.
 func decide(r route, svc *serviceSummary, dom domain) verdict {
 	if v, refused := routeOnlyRefusal(r); refused {
 		return v
@@ -506,10 +503,9 @@ func desiredServiceJSON(r route, b backend) ([]byte, error) {
 
 // serviceMatches reports whether the stored Service already carries
 // exactly what the verdict resolved: the shim's fields only — type,
-// selector, the one port's numbers, and its TCP protocol (the
-// transport the shim writes; anything else under the shim's own
-// Service is drift the next update repairs). Everything else is the
-// apiserver's and stays untouched.
+// selector, the one port's numbers, and its TCP protocol (anything
+// else under the shim's own Service is drift the next update
+// repairs). Everything else is the apiserver's and stays untouched.
 func (s serviceObject) serviceMatches(b backend) bool {
 	spec, _ := s.raw["spec"].(map[string]any)
 	if spec == nil {
@@ -599,11 +595,11 @@ func (s serviceObject) updateServiceJSON(b backend) ([]byte, error) {
 }
 
 // desiredIngress computes the one ingress entry the verdict writes:
-// host, router name, wildcard policy, and the Admitted condition, with
-// the condition's transition time preserved while its status is
-// unchanged — the way the real router treats transitions. The status
-// write and the idempotence check both read this one shape, so the
-// two can never disagree about what "already settled" means.
+// host, router name, wildcard policy, and the Admitted condition, the
+// transition time preserved while the condition's status is unchanged
+// — the way the real router treats transitions. The status write and
+// the idempotence check both read this one shape, so they cannot
+// disagree about what "already settled" means.
 func desiredIngress(r route, v verdict, now string) routeIngress {
 	cond := routeCond{Type: conditionAdmitted, Status: "False", Reason: v.reason, Message: v.message}
 	if v.admitted {
@@ -669,10 +665,10 @@ func findAdmitted(r route) *routeCond {
 }
 
 // statusReportsAdmission reports whether the Route's stored status
-// still claims an admitted exposure — the claim no owned NodePort may
-// be left backing, because the pass that revoked the exposure can
-// lose its status write to a conflict and defer the claim's
-// correction to a pass that must re-derive it from current state.
+// still claims an admitted exposure — a claim no owned NodePort may
+// back, because the revoking pass can lose its status write to a
+// conflict and a later pass must re-derive the correction from
+// current state.
 func statusReportsAdmission(r route) bool {
 	cond := findAdmitted(r)
 	return cond != nil && cond.Status == "True"
@@ -712,12 +708,12 @@ func deepCopyValue(v any) any {
 
 // validDNS1123Label checks the name rule the Service name must meet:
 // at most 63 bytes, lowercase alphanumerics, '-' and start/end
-// alphanumeric. The Route CRD already enforces a subdomain rule on the
-// Route's own name; this checks the derived name, and spec.to.name
-// before that field is interpolated into the Service lookup's request
-// path — every real Service name passes it (the apiserver requires a
-// stricter DNS label), and everything it rejects could never name the
-// one Service the lookup means.
+// alphanumeric. The Route CRD already enforces a subdomain rule on
+// the Route's own name; this checks the derived name, and spec.to.name
+// before it is interpolated into the lookup's request path — every
+// real Service name passes it (the apiserver requires a stricter
+// label), and everything it rejects could never name the one Service
+// the lookup means.
 func validDNS1123Label(name string) bool {
 	if len(name) == 0 || len(name) > 63 {
 		return false

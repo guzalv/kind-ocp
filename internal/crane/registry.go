@@ -21,12 +21,10 @@ var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var digestRefPattern = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 
 // indexMediaTypes are the media types a verified manifest list must
-// carry: an OCI image index or a Docker manifest list. Anything else —
-// a concrete image manifest, a schema-1 shape, a JSON document that
-// merely mentions platforms — is not a manifest list. Both shapes are
-// what the real registries serve (quay.io publishes both; measured
-// 2026-11-30), so requiring the field costs nothing real and refuses
-// the forged.
+// carry: an OCI image index or a Docker manifest list — anything else
+// is not a manifest list. Real registries serve both (quay.io
+// publishes both; measured 2026-11-30), so requiring the field
+// refuses the forged at no real cost.
 var indexMediaTypes = map[string]bool{
 	"application/vnd.oci.image.index.v1+json":                   true,
 	"application/vnd.docker.distribution.manifest.list.v2+json": true,

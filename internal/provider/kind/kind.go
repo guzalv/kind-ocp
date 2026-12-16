@@ -137,14 +137,14 @@ func (p *Provisioner) ExportKubeconfig(ctx context.Context, name string, path st
 	return nil
 }
 
-// LoadImage implements provider.ImageLoader (the kind runtime can
-// import images without a registry): the library-driven port of `kind
-// load docker-image`. It resolves the image's ID on the local daemon,
-// docker saves it into a tar once, then imports that tar with
-// containerd on every node that does not already carry the image under
-// the exact reference — the same import path kind's own load command
-// uses, so an image loaded here is indistinguishable from one loaded
-// by the CLI, and a re-load of the same image is a no-op.
+// LoadImage implements provider.ImageLoader (the kind runtime imports
+// images without a registry): the library-driven port of `kind load
+// docker-image`. It resolves the image's ID on the local daemon,
+// saves it into a tar once, then imports that tar with containerd on
+// every node not already carrying the image under the exact reference
+// — kind's own load path, so an image loaded here is
+// indistinguishable from one loaded by the CLI, and a re-load is a
+// no-op.
 func (p *Provisioner) LoadImage(ctx context.Context, cluster string, imageRef string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -219,11 +219,9 @@ func (p *Provisioner) BuildImage(ctx context.Context, ref, contextDir string) er
 
 // CheckBuildPrereq implements provider.BuildPrereqChecker: `docker
 // build` resolves the buildx CLI plugin at invocation, so `docker
-// buildx version` — the same resolution, DOCKER_CONFIG included, and
-// needing no daemon — names a missing plugin before any cluster
-// exists instead of failing every BuildImage mid-run. The install
-// remedy lives here, in the one package that knows the runtime is
-// Docker.
+// buildx version` — the same resolution, DOCKER_CONFIG included, no
+// daemon needed — names a missing plugin before any cluster exists
+// instead of failing every BuildImage mid-run.
 func (p *Provisioner) CheckBuildPrereq(ctx context.Context) error {
 	run := p.dockerRun()
 	if _, err := run(ctx, "buildx", "version"); err != nil {
@@ -238,12 +236,11 @@ func (p *Provisioner) CheckBuildPrereq(ctx context.Context) error {
 
 // PullImage implements provider.ImagePuller: one crictl pull per node
 // container, through the node's own containerd — the runtime the
-// kubelet pulls from — so a pod referencing the image starts without a
-// pull delay no matter which node it lands on. The node containers are
-// resolved through kind's labels exactly like the control-plane lookup,
-// and the typed reference arrives as crictl's own argv element, never
-// through a shell. Idempotent: crictl reports an up-to-date image as
-// success.
+// kubelet pulls from — so a pod referencing the image starts without
+// pull delay on any node. Node containers resolve through kind's
+// labels like the control-plane lookup; the typed reference arrives
+// as crictl's own argv element, never through a shell. Idempotent:
+// crictl reports an up-to-date image as success.
 func (p *Provisioner) PullImage(ctx context.Context, cluster string, imageRef string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -285,16 +282,15 @@ func clusterNodeContainerIDs(ctx context.Context, run dockerRunner, cluster stri
 	return ids, nil
 }
 
-// ProbeTCPFromNode implements provider.TCPProber: it connects from the
-// cluster's control-plane node container, via one non-privileged
-// docker exec (a TCP connect needs no privileges; kind's own node exec
-// path always adds them). Both Docker invocations run under ctx, and
-// each connect attempt is bounded by coreutils timeout inside the
-// container, so a silently-dropping endpoint is cut off at two
-// seconds. The typed endpoint never reaches a shell: the script is a
-// static constant and the address and port arrive as its own argv
-// elements; scoped addresses and out-of-range ports are refused before
-// Docker is invoked at all.
+// ProbeTCPFromNode implements provider.TCPProber: one non-privileged
+// docker exec from the control-plane node container (a TCP connect
+// needs no privileges; kind's own node exec path always adds them).
+// Both Docker invocations run under ctx, and coreutils timeout inside
+// the container bounds each connect attempt, so a silently-dropping
+// endpoint is cut off at two seconds. The typed endpoint never
+// reaches a shell: the script is a static constant, the address and
+// port arrive as its argv elements, and scoped addresses and
+// out-of-range ports are refused before Docker is invoked.
 func (p *Provisioner) ProbeTCPFromNode(ctx context.Context, cluster string, addr netip.Addr, port int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -347,15 +343,14 @@ func (p *Provisioner) ControlPlaneAPIEndpoints(ctx context.Context, cluster stri
 const kindAPIServerInternalPort = 6443
 
 // controlPlaneNodeAddresses returns the addresses Docker reports for
-// the cluster's control-plane node on the network it was created on.
-// Which network that is comes from Docker's own record
-// (HostConfig.NetworkMode, left unchanged by later attachments),
-// never from this process's environment: re-deriving kind's
-// create-time network override from the verify shell can only guess.
-// Only the recorded network's entry is read — an address on another
-// attachment need not identify the same node from a peer on the
-// recorded network — and a node without the recorded network or
-// attachment is an error, never a guess.
+// the cluster's control-plane node on the network it was created on —
+// from Docker's own record (HostConfig.NetworkMode, unchanged by
+// later attachments), never this process's environment, since
+// re-deriving kind's create-time network override from the verify
+// shell can only guess. Only the recorded network's entry is read: an
+// address on another attachment need not identify the same node, and
+// a node missing the recorded network or attachment is an error,
+// never a guess.
 func (p *Provisioner) controlPlaneNodeAddresses(ctx context.Context, cluster string) ([]netip.Addr, error) {
 	run := p.dockerRun()
 	containerID, err := controlPlaneContainerID(ctx, run, cluster)
@@ -634,13 +629,12 @@ func clusterConfig(opts provider.CreateOptions) *v1alpha4.Cluster {
 	return cfg
 }
 
-// dockerAvailable names which Docker prerequisite is missing and
-// what to do about it: the CLI on PATH (install Docker, or resolve
-// the lookup error it names) or the daemon's reachability from that
-// CLI (DOCKER_HOST names the override in effect, not necessarily
-// the endpoint — a Docker context can choose that too). New calls
-// it before anything else, so every command's first failure is
-// this message rather than a mid-run docker error.
+// dockerAvailable names which Docker prerequisite is missing and what
+// to do about it: the CLI on PATH, or the daemon's reachability from
+// that CLI (DOCKER_HOST names the override in effect, not necessarily
+// the endpoint — a Docker context can choose that too). New calls it
+// before anything else, so the first failure is this message, not a
+// mid-run docker error.
 func dockerAvailable() error {
 	if _, err := exec.LookPath("docker"); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {

@@ -36,8 +36,7 @@ import (
 
 // dockerAvailable reports whether the daemon answers `docker info`,
 // killed at daemonQueryTimeout when it does not: a wedged daemon is
-// unavailable — locally the gate skips, in CI it fails — exactly the
-// split requireDocker documents, never an open-ended hang.
+// unavailable, never an open-ended hang.
 func dockerAvailable() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), daemonQueryTimeout)
 	defer cancel()
@@ -45,12 +44,9 @@ func dockerAvailable() bool {
 }
 
 // requireDocker is the suite's Docker gate, and the split is the
-// point. Locally, an unavailable daemon skips the test with a clear
-// message. In CI — every GitHub Actions runner sets CI=true — an
-// unavailable daemon fails it instead: this suite is what the
-// integration job exists to run, so a green run that skipped every
-// test would be a false pass, indistinguishable in the job log from
-// a real one. A skipped CI run is a red run.
+// point: locally an unavailable daemon skips with a clear message; in
+// CI it fails, because a green run that skipped every test would be a
+// false pass. A skipped CI run is a red run.
 func requireDocker(t *testing.T) {
 	t.Helper()
 	if dockerAvailable() {
@@ -64,12 +60,11 @@ func requireDocker(t *testing.T) {
 
 // randomPrefix returns a fresh per-test prefix inside this binary's
 // run family: kindocp-it-<runToken>-<test>. A fixed, pre-deleted
-// prefix hides failures behind leftovers from earlier runs; the
-// random per-test part starts every test from provably empty state,
-// and the run token — fresh per test binary, KIND_OCP_IT_RUN_TOKEN
-// to override — lets the daemon preflight match this run's own
-// containers and only this run's: every other kind-ocp-prefixed
-// container on the shared daemon is foreign and only warned about.
+// prefix hides failures behind leftovers; the random per-test part
+// starts every test from provably empty state, and the run token lets
+// the daemon preflight match this run's own containers — every other
+// kind-ocp-prefixed container on the shared daemon is foreign and
+// only warned about.
 func randomPrefix(t *testing.T) string {
 	t.Helper()
 	var b [4]byte
@@ -172,10 +167,8 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Fatalf("pre-clean delete: %v", err)
 	}
 	t.Cleanup(func() {
-		// Recovery mode: the cleanup must reclaim this test's own
-		// clusters whatever shape a failed create left behind — an
-		// unbound record or a retain-kept half-created cluster is
-		// exactly what plain delete refuses.
+		// Recovery mode: reclaims this test's clusters whatever shape a
+		// failed create left behind — what plain delete refuses.
 		_, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true})
 	})
 
@@ -345,11 +338,10 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 		t.Error("no nodes visible through the exported kubeconfig")
 	}
 
-	// 8. A cluster without a matching state record is rejected: a second
-	// client over a different state root must refuse to reuse it — and
-	// refuse to delete it too, leaving the cluster and this root's
-	// records intact. Only the owning root's delete removes it (the
-	// wrong-state-root refusal; --recover is the documented override).
+	// 8. A second client over a different state root must refuse to
+	// reuse — and refuse to delete — a cluster without a matching
+	// record; only the owning root's delete removes it (--recover is
+	// the documented override).
 	otherClient, _ := testClient(t, prefix)
 	if _, err := otherClient.Create(ctx); err == nil ||
 		!strings.Contains(err.Error(), "not managed by kind-ocp") {
@@ -365,11 +357,10 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 }
 
 // TestSameNameReplacementRejected exercises the same-name replacement
-// hazard on a real daemon: a cluster deleted through one state root
-// and re-created under the same name through another must not be
-// trusted by the first root's record. The record is bound to the
-// cluster instance (kube-system UID); verify fails it explicitly and
-// create refuses to reuse it.
+// hazard: a cluster deleted through one state root and re-created
+// under the same name through another must not be trusted by the
+// first root's record — verify fails it explicitly (the record is
+// bound to the instance's kube-system UID) and create refuses reuse.
 func TestSameNameReplacementRejected(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -386,10 +377,9 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		t.Fatalf("create under root A: %v", err)
 	}
 
-	// Delete the cluster through a foreign root B, then re-create the
-	// same name under it; root A's state is untouched. B cannot prove
-	// it owns A's cluster, so its plain delete refuses and leaves both
-	// the cluster and A's records intact — the recovery option is what
+	// Delete the cluster through foreign root B and re-create the same
+	// name under it; root A's state is untouched. B cannot prove
+	// ownership, so its plain delete refuses — the recovery option
 	// removes it.
 	clientB, _ := testClient(t, prefix)
 	if _, err := clientB.Delete(ctx); err == nil || !errors.Is(err, kindocp.ErrUnproven) {
@@ -441,13 +431,12 @@ func TestSameNameReplacementRejected(t *testing.T) {
 }
 
 // TestInterruptedCreateReplacementRejected exercises the
-// interrupted-create replacement hazard on a real daemon: a create
-// that dies before the cluster identity is recorded (here: a
-// readiness timeout that fires before the first poll can answer)
-// leaves an unbound pending record. A same-named replacement cluster
-// — deleted and re-created through another state root — must not be
-// adopted by the retry, verify must fail the record explicitly, and
-// delete recovers.
+// interrupted-create replacement hazard: a create that dies before
+// the cluster identity is recorded (a readiness timeout firing before
+// the first poll) leaves an unbound pending record. A same-named
+// replacement cluster created through another state root must not be
+// adopted by the retry; verify fails the record explicitly and delete
+// recovers.
 func TestInterruptedCreateReplacementRejected(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -551,9 +540,8 @@ func (l *flakyLayer) Apply(_ context.Context, _ layers.Env) error {
 func (l *flakyLayer) Verify(_ context.Context, _ layers.Env) error { return nil }
 
 // TestLayerFailureRetryConvergesSameInstance is the interrupted-create
-// companion: a create interrupted mid-layer (after the
-// identity is bound, before completion) must converge on a retry against
-// the same instance, with the binding preserved.
+// companion: a create interrupted after the identity is bound must
+// converge on a retry against the same instance, binding preserved.
 func TestLayerFailureRetryConvergesSameInstance(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -616,26 +604,19 @@ func TestLayerFailureRetryConvergesSameInstance(t *testing.T) {
 	}
 }
 
-// TestFailedCreateCleanupLeavesNothing is the create-failure orphan
-// fix's proof, read from the orphan's side. The cleanup every
-// cluster-creating test registers must fire on a create that FAILS
-// too — proved here by letting the child subtest's registered cleanup
-// itself perform the delete, then asserting from the parent, after
-// the child returns and its cleanup has run, that nothing is left
-// from three independent views: docker's own container listing
-// (stopped containers included, kindocp's inventory not consulted),
-// the state tree on disk, and the client's listed clusters. With no
-// manual delete anywhere, those views pass only if the registered
-// cleanup really reclaimed.
+// TestFailedCreateCleanupLeavesNothing proves the registered cleanup
+// fires on a create that FAILS: the child subtest registers its
+// cleanup before a failing create (no manual delete anywhere), and
+// the parent — after the child returns and its cleanup has run —
+// asserts nothing is left from three independent views: docker's own
+// container listing, the state tree on disk, and the client's listed
+// clusters.
 //
-// The child drives the costliest shape to leak — the cluster is up
-// and its record bound when flakyLayer's first apply kills the run —
-// and asserts non-vacuity before returning: a create that failed
-// before provisioning anything would make every "nothing remains"
-// view in the parent pass for free. The raw state root is the
-// parent's TempDir for the same reason: had the child owned it, its
-// TempDir cleanup would wipe the per-prefix state dir the parent
-// judges, regardless of the delete.
+// The child drives the costliest shape to leak (cluster up, record
+// bound, flakyLayer's first apply kills the run) and asserts
+// non-vacuity before returning, so the parent's "nothing remains"
+// cannot pass for free. The raw state root is the parent's TempDir
+// so the child's cleanup cannot wipe the state dir the parent judges.
 func TestFailedCreateCleanupLeavesNothing(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)
@@ -653,10 +634,8 @@ func TestFailedCreateCleanupLeavesNothing(t *testing.T) {
 	client, _ := testClientAt(t, prefix, stateRoot, fullProfile, reg)
 
 	t.Run("create fails; the registered cleanup reclaims", func(t *testing.T) {
-		// The registration shape this test exists to prove: BEFORE
-		// the create it guards, so the failure just provoked cannot
-		// orphan it. This cleanup, not any manual delete, is what the
-		// parent's three views below judge.
+		// The registration shape under proof: BEFORE the create it
+		// guards, so the provoked failure cannot orphan it.
 		t.Cleanup(func() {
 			deleted, err := client.Delete(ctx)
 			if err != nil {
@@ -673,11 +652,9 @@ func TestFailedCreateCleanupLeavesNothing(t *testing.T) {
 			t.Fatalf("create = %v, want the it-flaky layer failure", err)
 		}
 
-		// Non-vacuity: the failed create left the costliest shape
-		// behind — a running cluster with an honest pending record, a
-		// state tree, and a docker container — or the registered
-		// cleanup would have nothing to reclaim and the parent would
-		// prove nothing.
+		// Non-vacuity: the failed create left a running cluster, an
+		// honest pending record, a state tree, and a docker container —
+		// or the cleanup would have nothing to reclaim.
 		infos, err := client.List(ctx)
 		if err != nil {
 			t.Fatalf("list after the failed create: %v", err)
@@ -700,11 +677,9 @@ func TestFailedCreateCleanupLeavesNothing(t *testing.T) {
 		}
 	})
 
-	// The child has returned, so its registered cleanup has fired.
-	// State goes by the client's own per-prefix dir — the directory
-	// the delete reclaims — not the raw input root: that raw root is
-	// test scaffolding under the parent's TempDir, and Delete leaves
-	// it (correctly) standing.
+	// The child's registered cleanup has fired. State goes by the
+	// client's per-prefix dir, not the raw input root: that root is
+	// test scaffolding, and Delete leaves it standing.
 	if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
 		t.Errorf("the state dir must be gone after the child's registered cleanup (stat err = %v)", err)
 	}

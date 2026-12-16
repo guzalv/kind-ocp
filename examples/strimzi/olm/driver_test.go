@@ -865,8 +865,8 @@ func TestInstallRefusesASurvivingInstallWhoseCatalogIsGone(t *testing.T) {
 	}
 }
 
-// TestInstallRefusesARetainedCatalogSourceImage is the security
-// round's regression: a reused cluster whose catalog pair binds and
+// TestInstallRefusesARetainedCatalogSourceImage pins a security
+// regression: a reused cluster whose catalog pair binds and
 // whose Subscription carries no config, but whose live CatalogSource
 // carries a retained spec.image, is refused before any apply. The
 // example renders no image — it serves committed bytes through its own
@@ -936,8 +936,8 @@ func TestInstallRefusesARetainedCatalogSourceImage(t *testing.T) {
 	}
 }
 
-// TestInstallRefusesARetainedSubscriptionConfig is the security
-// round's regression: a reused cluster whose catalog pair binds — every
+// TestInstallRefusesARetainedSubscriptionConfig pins a security
+// regression: a reused cluster whose catalog pair binds — every
 // wait's observable state converged — but whose live Subscription
 // carries a retained spec.config is refused before any apply. The
 // config is the one field that bypasses every pin the waits check: OLM
@@ -1071,8 +1071,8 @@ func TestInstallRefusesADeploymentCarryingAnInjectedEnv(t *testing.T) {
 	}
 }
 
-// TestInstallRefusesADeploymentCarryingAForeignImage is the security
-// round's image regression: a rolled-out operator Deployment whose
+// TestInstallRefusesADeploymentCarryingAForeignImage pins the security
+// image regression: a rolled-out operator Deployment whose
 // container image differs from the committed CSV's declaration — and
 // from nothing else — is refused by the rollout wait alone. An
 // image-only drift leaves every name-keyed wait and every other

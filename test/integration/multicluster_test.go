@@ -56,11 +56,9 @@ func defaultProfileClient(t *testing.T, prefix string, count int) (*diagnosticsC
 	return &diagnosticsClient{Client: client, t: t, prefix: prefix}, cfg
 }
 
-// profileLayers resolves the layers the resolved configuration's
-// profile must apply — for the default full profile, the builtin
-// registry's names in registration order — so the record assertions
-// below name a missing or extra layer instead of a count that rots
-// with every layer added.
+// profileLayers resolves the profile's layers, so record assertions
+// name a missing or extra layer instead of a count that rots with
+// every layer added.
 func profileLayers(t *testing.T, cfg *config.Config) []string {
 	t.Helper()
 	names, err := layers.LayerNamesForProfile(builtin.NewRegistry(), cfg.Profile, cfg.Profiles)
@@ -76,15 +74,13 @@ func profileLayers(t *testing.T, cfg *config.Config) []string {
 // pin pattern, like the CO catalog), pulled by the kubelet once.
 const podLevelNodePortImage = "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 
-// assertPodLevelNodePortReachable proves the literal property on the
-// live clusters: a pod running on the source cluster reaches a
-// NodePort service on the target cluster by node IP. It builds the
-// same service shape the product's check builds — a selectorless
-// NodePort Service whose hand-written EndpointSlice points at the
-// target's own apiserver endpoint, so kube-proxy's real NodePort path
-// carries the traffic — and runs a digest-pinned busybox client pod
-// on the source. The Central-to-Sensor pattern is exactly this shape
-// with real workloads instead of the probe pod.
+// assertPodLevelNodePortReachable proves a pod on the source cluster
+// reaches a NodePort Service on the target by node IP. It builds the
+// product check's own shape — a selectorless NodePort Service whose
+// EndpointSlice points at the target's apiserver, so kube-proxy's
+// real NodePort path carries the traffic — and runs a digest-pinned
+// busybox client on the source. The Central-to-Sensor pattern is this
+// shape with real workloads.
 func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, target string, sourceKC, targetKC string) {
 	t.Helper()
 	const ns = "kind-ocp-it-nodeport"
@@ -191,15 +187,11 @@ func assertPodLevelNodePortReachable(ctx context.Context, t *testing.T, source, 
 }
 
 // TestCreateDefaultCountFullProfileAndVerify is the canonical run:
-// the default count with the default profile (full, every registered
-// layer) on a real Docker daemon — what the bare `kind-ocp create`
-// builds. Every record is complete with the full profile's layers and
-// fronts exactly
-// its own live instance, every check passes on the cluster, and the
-// cross-cluster NodePort check — the one check that needs a peer —
-// takes its designed SKIP: the default count leaves the prefix
-// without one. The multi-cluster body of the same path (the
-// concurrent fan-out, cross-cluster PASS, the pod-level property) is
+// the default count, default profile — what the bare `kind-ocp
+// create` builds. Every record is complete with the full profile's
+// layers and fronts its own live instance, every check passes, and
+// the cross-cluster check takes its designed SKIP (no peer at the
+// default count). The multi-cluster body of the same path is
 // TestCreateCountThreeConcurrent's.
 func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	requireDocker(t)
@@ -296,14 +288,10 @@ func TestCreateDefaultCountFullProfileAndVerify(t *testing.T) {
 	assertNoLeftoverContainers(t, prefix)
 }
 
-// TestCreateCountThreeConcurrent is the N=3 acceptance: all three
-// clusters are created in one concurrent wave with the full profile —
-// concurrent layer application included (the PoC's parallel-deploy
-// lesson) — and no per-cluster state corrupts: three complete records,
-// three distinct live instances, all checks green, the pod-level
-// cross-cluster property (a pod on cluster 1 reaching a NodePort
-// service on cluster 2 by node IP) proven directly with a client pod,
-// and cleanup whole.
+// TestCreateCountThreeConcurrent is the N=3 acceptance: one concurrent
+// full-profile wave, no per-cluster state corrupts — three complete
+// records, three distinct live instances, all checks green, the
+// pod-level cross-cluster property proven directly, cleanup whole.
 func TestCreateCountThreeConcurrent(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)

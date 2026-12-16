@@ -84,8 +84,8 @@ func waitForCentral(ctx context.Context, a *centralAPI, timeout time.Duration, l
 // The name is deterministic, so a re-run collides with the previous
 // run's secret (Central refuses a name held by a non-revoked init
 // bundle or CRS). The collision converges: the existing secret is
-// revoked, a fresh one generated, and the following helm upgrade
-// re-applies the fresh manifest to every Sensor cluster.
+// revoked, a fresh one generated, and the next helm upgrade re-applies
+// the fresh manifest to every Sensor cluster.
 //
 // A 401 is retried within a bounded window: an upgrade that changed
 // the admin password rewrites central-htpasswd through a helm hook,

@@ -25,17 +25,14 @@ import (
 // probe-owned (a unique token-derived name, a worker-inheriting
 // machineConfigSelector per the MCO's custom-pool admission policy),
 // the node's role labels are patched to exactly the probe's own keys,
-// and every expected role set is computed from the live pools — never
-// asserted from a hand-written expectation alone: the substrate gate
-// reads the pools' real machineCounts first, and only a pool the real
-// MCO counted (machineCount ≥ 1) contributes roles. The role-key
+// and every expected role set is computed from the live pools, never
+// a hand-written expectation (see expectedNodeRoles). The role-key
 // change gates on an observed count transition — the old selector
 // recounted to zero before the new selector's one — because no field
 // pairing on the pool object can prove which selector produced a
-// count (the pinned controller reads the count's inputs and the
-// generation at different times; see rename). Nothing is
-// weakened to force a pass: if the MCO does not count the node, the
-// step fails as a STOP with the pool state in the message.
+// count (see rename). Nothing is weakened to force a pass: if the
+// MCO does not count the node, the step fails as a STOP with the
+// pool state in the message.
 
 // The API shapes the lifecycle drives. The MachineConfigPool is the
 // machine-config layer's served contract; the ScanSetting is the
@@ -349,19 +346,18 @@ func (l *poolLifecycle) readScanSetting(ctx context.Context) ([]string, error) {
 
 // waitForPoolCountingTheNode is the add step's and the role-key
 // change's second-phase substrate gate: the custom pool counts
-// exactly the one worker node — its primary pool, since the MCO
-// counts a node only toward its primary pool and exactly one custom
-// pool takes precedence over worker — and the master pool keeps
-// counting the control-plane node. The worker pool's count is
-// deliberately NOT gated: on this substrate the daemon never writes
-// the node annotations isNodeManaged requires, so the MCO's node
-// controller ignores node label updates and the worker pool's count
-// only ever moves through node-registration and pool-object events —
-// it stays at its last count while the custom pool holds the node.
-// The expected-role oracle reads whatever the live counts are, so the
-// union is correct either way (the custom pool's worker-inheriting MC
-// selector re-contributes "worker" beside the stale count); the
-// recorded fidelity limit lives in PLAN §15.
+// exactly the one worker node (its primary pool — the MCO counts a
+// node only toward its primary pool, and one custom pool takes
+// precedence over worker) and the master pool keeps counting the
+// control-plane node. The worker pool's count is deliberately NOT
+// gated: on this substrate the daemon never writes the node
+// annotations isNodeManaged requires, so the MCO's node controller
+// ignores node-label updates and the worker pool's count stays at its
+// last value while the custom pool holds the node. The expected-role
+// oracle reads the live counts, so the union is correct either way
+// (the custom pool's worker-inheriting MC selector re-contributes
+// "worker" beside the stale count); the recorded fidelity limit
+// lives in PLAN §15.
 func (l *poolLifecycle) waitForPoolCountingTheNode(ctx context.Context) error {
 	return kube.WaitForCondition(ctx, poolSettleTimeout,
 		fmt.Sprintf("the %s pool to count the worker node", l.pool),
@@ -376,11 +372,7 @@ func (l *poolLifecycle) waitForPoolCountingTheNode(ctx context.Context) error {
 // counts zero machines. The node was relabeled before this wait, so a
 // zero here is the MCO's own recount under that old selector against
 // the relabeled node. This observed zero is what makes the selector
-// move after it sound (see rename): the pinned controller serializes
-// syncs per pool key, so once the zero commits no sync that selected
-// nodes under the old role key is still in flight — every count the
-// pool can publish afterward was selected under the selector the pool
-// carried when that sync read it.
+// move after it sound (see rename).
 func (l *poolLifecycle) waitForPoolNotCountingTheNode(ctx context.Context) error {
 	return kube.WaitForCondition(ctx, poolSettleTimeout,
 		fmt.Sprintf("the %s pool to recount to zero under its old selector", l.pool),
@@ -426,21 +418,10 @@ func (l *poolLifecycle) waitForPoolGone(ctx context.Context) error {
 // the substrate is in the state the counting gates want: the custom
 // pool's status.machineCount is exactly the wanted count, and the
 // master pool still counts the control-plane node. The count is the
-// whole gate — no generation is consulted: the pinned MCO's node
-// controller selects the nodes it counts from the pool object its
-// sync read at its start, but stamps status.observedGeneration from a
-// fresh pool read at status-write time (pkg/controller/node/status.go
-// at the pinned ae173b5c: getNodesForPool over the sync's pool, then
-// mcpLister.Get for the generation), so one live object can carry a
-// count the old selector produced stamped with the new generation —
-// no field pairing on the object proves which selector produced its
-// count. What proves it is the order the rename's waits observe the
-// counts in (see rename): a zero observed under the old selector
-// means, through the controller's per-key sync serialization, that
-// every count of one published after it was selected under the new
-// one. The
-// worker pool's count is read for the message only — on this
-// substrate it does not move with the node's labels (see
+// whole gate — no generation is consulted: no field pairing on the
+// pool object can prove which selector produced its count (see
+// rename). The worker pool's count is read for the message only —
+// on this substrate it does not move with the node's labels (see
 // waitForPoolCountingTheNode), so it is never gated.
 func (l *poolLifecycle) poolCountState(ctx context.Context, want int) (bool, string) {
 	workerCount := "unknown"
@@ -481,16 +462,15 @@ func poolCountIs(pool *unstructured.Unstructured, name string, want int, workerC
 	return true, ""
 }
 
-// add labels the worker node with the probe's first role key and
-// then creates the pool: the node carries both the worker role and
-// the probe's custom role — the dual-labeled worker node the
-// lifecycle drives — before any pool exists to select it. The order
-// is load-bearing on this substrate: the MCO's node controller
-// ignores node-label updates (isNodeManaged requires the daemon
-// annotation the crash-looping daemon never writes), so a pool's
-// count only ever reflects the nodes that carried its selector at
-// the pool-object event that triggered the count — labeling first
-// makes the pool's own creation-and-render events count the node.
+// add labels the worker node with the probe's first role key, then
+// creates the pool: the dual-labeled worker node the lifecycle drives
+// exists before any pool selects it. The order is load-bearing on
+// this substrate: the MCO's node controller ignores node-label
+// updates (isNodeManaged requires the daemon annotation the
+// crash-looping daemon never writes), so a pool's count only
+// reflects the nodes that carried its selector at the pool-object
+// event that triggered the count — labeling first makes the pool's
+// own creation-and-render events count the node.
 func (l *poolLifecycle) add(ctx context.Context) error {
 	if err := l.labelNode(ctx, map[string]any{l.roleKeyA: ""}); err != nil {
 		return err
@@ -514,10 +494,13 @@ func (l *poolLifecycle) add(ctx context.Context) error {
 //
 // Why the detour through zero: the controller selects the nodes it
 // counts from the pool object its sync read at its start, but stamps
-// the status generation from a fresh read at write time, so a count
-// and a generation on one live object can come from different
-// selector generations — no field pairing on the pool object can
-// prove which selector produced its count. The observed zero can:
+// the status generation from a fresh read at write time
+// (pkg/controller/node/status.go at the pinned ae173b5c:
+// getNodesForPool over the sync's pool, then mcpLister.Get for the
+// generation), so a count and a generation on one live object can
+// come from different selector generations — no field pairing on
+// the pool object can prove which selector produced its count. The
+// observed zero can:
 // the controller serializes syncs per pool key, so when the old
 // selector's zero commits, every sync that selected nodes under the
 // old role key (before the relabel) has finished — none is still in
@@ -540,11 +523,10 @@ func (l *poolLifecycle) rename(ctx context.Context) error {
 // relabelAndRecount is the rename's first move: relabel the node to
 // the second role key (the old key nulled, the new one set — the
 // dual-labeled shape the add step built), then bump the pool's
-// recount annotation. The relabel comes first because the annotation
-// is what enqueues the recount (the pinned controller's pool watch
-// enqueues every pool update, unconditionally): the node must already
-// carry the new key and lack the old one when that count runs, the
-// same discipline the add step's label-before-create order enforces.
+// recount annotation. The relabel comes first so the node already
+// carries the new key and lacks the old one when the enqueued count
+// runs — the same discipline the add step's label-before-create
+// order enforces.
 func (l *poolLifecycle) relabelAndRecount(ctx context.Context) error {
 	if err := l.labelNode(ctx, map[string]any{l.roleKeyA: nil, l.roleKeyB: ""}); err != nil {
 		return err
@@ -553,12 +535,9 @@ func (l *poolLifecycle) relabelAndRecount(ctx context.Context) error {
 }
 
 // bumpPoolRecount writes the probe-owned recount annotation on the
-// pool — a metadata-only update that leaves the spec (the selector)
-// and the generation exactly as they are. On the pinned controller
-// this is a deliberate enqueue: the pool watch enqueues every pool
-// update unconditionally, so the annotation forces the node
-// controller to re-count the pool under the selector it already
-// carries.
+// pool — see recountAnnotationKey: a metadata-only enqueue that
+// forces the node controller to re-count under the selector the pool
+// already carries.
 func (l *poolLifecycle) bumpPoolRecount(ctx context.Context) error {
 	return l.updatePool(ctx, "the recount-annotation bump", func(pool *unstructured.Unstructured) error {
 		annotations := pool.GetAnnotations()

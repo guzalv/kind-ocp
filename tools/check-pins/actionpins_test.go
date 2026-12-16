@@ -84,7 +84,7 @@ func TestReadConsumerActionPinsRefusesAMissingPin(t *testing.T) {
 
 // TestReadConsumerActionPinsRefusesMalformedYAML: a consumer-action
 // file that does not parse is a structural failure — the pin source
-// cannot be read (the verify round's probe; pinned here).
+// cannot be read.
 func TestReadConsumerActionPinsRefusesMalformedYAML(t *testing.T) {
 	dir := t.TempDir()
 	broken := filepath.Join(dir, "broken.action.yml")
