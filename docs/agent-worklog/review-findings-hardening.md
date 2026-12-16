@@ -471,3 +471,25 @@ to adopt foreign clusters; delete held no such proof.
 - The remaining six roadmap items (must-2, must-3, should-8, should-10,
   should-7, should-6) are unchecked in PLAN §7 with their acceptance
   criteria. must-2 has since landed (above).
+
+## 2026-12-16 — should-8 follow-up: the RLIMIT probe poisons the testlog
+
+The first hosted run of the landed tree (nightly 49682070538) failed
+`internal/state` in lint+unit with `testing: can't write .../testlog.txt:
+file too large` printed after `PASS` — every test green, the package red.
+Root cause (reproduced 3/3, each verdict confirmed by an independent
+subagent): under plain `go test` the testing framework collects a
+per-open/getenv log via `-test.testlogfile`, and
+`TestWriteRecordMidWriteFailureLeavesNoStagingFile` lowers the
+process-wide `RLIMIT_FSIZE` to 8 bytes — every testlog write in that
+window returns EFBIG and fails the package. `-count=1` (no testlog) is
+why local runs and the gates never caught it; the same failure then
+surfaced on the cidiag PR once it merged main in (run 49737122628).
+
+Fix: the probe now runs in a subprocess — the parent re-execs the test
+binary with a guard env var and without the framework's testlog flag, so
+the lowered limit poisons nothing but the child; child failures surface
+through `CombinedOutput`. Repro chain verified: `go clean -testcache &&
+go test ./internal/state/` now passes where it failed deterministically
+before the fix, and a deliberately broken probe fails the parent with
+the child's detail.
