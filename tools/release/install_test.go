@@ -438,7 +438,7 @@ func TestInstallScriptStaticContract(t *testing.T) {
 // the README, in document order.
 func readmeShBlocks(t *testing.T) []string {
 	t.Helper()
-	return readmeFencedBlocks(t, "sh")
+	return readmeFencedBlocks(t, readmeFile, "sh")
 }
 
 // TestReadmeCIInstallExampleFailsClosed runs the README's pinned CI

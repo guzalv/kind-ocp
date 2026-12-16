@@ -5,146 +5,65 @@ Docker daemon and applies a configurable set of OpenShift layers to
 each. It is not OpenShift — see
 [Scope and limitations](docs/reference.md#scope-and-limitations).
 
+For a copyable, low-cost recipe, see
+[Examples](examples/readme.md): one paste that creates a cluster
+answering a real OpenShift API, verifies it, and deletes it, with
+its measured cost.
+
 ## Quick start
 
-The recipe below builds one cluster that answers a real OpenShift
-API. It needs:
+```sh
+$ curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
+kind-ocp installed to /Users/myuser/.local/bin/kind-ocp
 
-- a running Docker daemon and the `docker` CLI on PATH;
-- `kubectl`, for the assertion below.
+$ ko="$HOME/.local/bin/kind-ocp"
+$ ${ko} create
+... # Some logs removed for clarity
+time=2026-12-09T11:43:21.239+01:00 level=INFO msg="created kind cluster" cluster=kind-ocp-1
+time=2026-12-09T11:43:37.408+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=config-openshift
+time=2026-12-09T11:43:37.417+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=node-labels
+time=2026-12-09T11:43:46.779+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=olm
+time=2026-12-09T11:43:55.833+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=openshift-api-crds
+time=2026-12-09T11:43:57.989+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=platform-objects
+time=2026-12-09T11:44:04.332+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=scc-admission
+time=2026-12-09T11:44:14.590+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=service-ca
+time=2026-12-09T11:44:57.375+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=machine-config
+time=2026-12-09T11:46:56.665+01:00 level=INFO msg="applied layer" cluster=kind-ocp-1 layer=monitoring
+created kind-ocp-1 (context kind-kind-ocp-1, profile full, 10 layer(s))
+kubeconfig: kind-ocp kubeconfig <name> --config '' --prefix kind-ocp --state-root /Users/myuser/.local/state/kind-ocp
 
-No layer in this recipe builds an image, so the buildx CLI plugin is
-not needed; the full profile needs it (see
-[More clusters, more layers](#more-clusters-more-layers)). A command
-that needs a missing prerequisite aborts with what to fix: every
-command checks the Docker CLI and daemon, and `create` requires the
-buildx plugin only when a selected layer builds images.
+# Cluster is ready. Example commands
+$ export KUBECONFIG="$("${ko}" kubeconfig kind-ocp-1)"
+$ kubectl get nodes
+NAME                       STATUS   ROLES                         AGE   VERSION
+kind-ocp-1-control-plane   Ready    control-plane,master,worker   10m   v1.36.4
 
-Paste the whole block into one shell (bash or zsh). It installs
-kind-ocp, writes the recipe config to a throwaway path, creates
-one cluster, asserts, verifies, and deletes. The block carries no
-comments: a stock interactive zsh parses `#` as a word, not a
-comment. Its notes live in this prose. The profile,
-`api-surface`, is the OpenShift API data surface: the
-config.openshift.io singletons plus the real OpenShift platform
-CRDs that supersede their placeholders. No layer in it builds an
-image, and no operator payload is pulled.
+$ kubectl -n openshift-marketplace get packagemanifests
+NAME         CATALOG                                           AGE
+prometheus   Prometheus Operator (kind-ocp monitoring layer)   13m
 
-The paste runs in a subshell with its own scope: it unsets the
-`KIND_OCP_CONFIG`, `KIND_OCP_PREFIX`, `KIND_OCP_COUNT`,
-`KIND_OCP_PROFILE`, and `KIND_OCP_INSTALL_BASE` exports the shell
-carries, so a stray export cannot redirect a command below. The
-install base is on that list because it points the install pipe's
-fetch at its origin. An inherited value would make the checksum
-vouch for that origin's bytes, not GitHub's — and the paste runs
-what the pipe installs. Its prefix is fresh to that paste and
-its config is a throwaway file, so the recipe stays off existing
-kind-ocp state: `delete` is prefix-wide, so it matches only the
-cluster this paste created, never a leftover from an earlier
-paste. The prefix's suffix is OS entropy, not shell state: zsh
-hands sibling subshells the same `$RANDOM`, so a `$RANDOM`-bearing
-prefix would repeat across two pastes into one shell. Any failed
-step stops the paste before `delete`. The one thing it replaces:
-the install pipe puts the newest released kind-ocp at
-`~/.local/bin/kind-ocp` — skip the pipe line if you already run
-kind-ocp there.
+$ "${ko}" verify
+CLUSTER      CHECK                      STATUS   DETAIL
+kind-ocp     cluster-count              PASS     all 1 cluster(s) the last create expected are in the inventory
+kind-ocp-1   nodes-ready                PASS     1 node(s) Ready
+kind-ocp-1   layer:config-openshift     PASS
+kind-ocp-1   layer:node-labels          PASS
+kind-ocp-1   layer:olm                  PASS
+kind-ocp-1   layer:openshift-api-crds   PASS
+kind-ocp-1   layer:platform-objects     PASS
+kind-ocp-1   layer:scc-admission        PASS
+kind-ocp-1   layer:service-ca           PASS
+kind-ocp-1   layer:machine-config       PASS
+kind-ocp-1   layer:route-shim           PASS
+kind-ocp-1   layer:monitoring           PASS
+kind-ocp-1   cross-cluster-nodeport     SKIP     no other verified cluster in this prefix; the check needs at least two clusters
+all checks passed
 
-```bash
-(
-set -euo pipefail
-unset KIND_OCP_CONFIG KIND_OCP_PREFIX KIND_OCP_COUNT KIND_OCP_PROFILE KIND_OCP_INSTALL_BASE
-curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
-ko="$HOME/.local/bin/kind-ocp"
-
-prefix="kind-ocp-recipe-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
-cfg="$(mktemp)"
-trap 'rm -f "$cfg"' EXIT
-cat > "$cfg" <<EOF
-count: 1
-prefix: $prefix
-profile: api-surface
-profiles:
-  api-surface:
-    layers: [config-openshift, openshift-api-crds]
-EOF
-
-"${ko}" create --config "$cfg"
-kubeconfig="$("${ko}" kubeconfig --config "$cfg" "${prefix}-1")"
-
-platform="$(kubectl --kubeconfig "$kubeconfig" get infrastructure cluster -o jsonpath='{.status.platformStatus.type}')"
-printf 'platformStatus.type: %s\n' "$platform"
-[ "$platform" = None ] || {
-  echo "want platformStatus.type None, got \"$platform\"; cluster kept" >&2
-  printf 'clean up: "$HOME/.local/bin/kind-ocp" delete --config %s --prefix %s\n' "''" "'$prefix'" >&2
-  exit 1
-}
-
-"${ko}" verify --config "$cfg"
-"${ko}" delete --config "$cfg"
-)
+$ "${ko}" delete
+time=2026-12-09T12:01:22.843+01:00 level=INFO msg="Deleted nodes: [\"kind-ocp-1-control-plane\"]"
+time=2026-12-09T12:01:22.843+01:00 level=INFO msg="deleted kind cluster" cluster=kind-ocp-1
+deleted kind-ocp-1
 ```
-
-The assertion asks one question plain kind cannot answer: the
-real config.openshift.io API group serving the Infrastructure
-singleton with `status.platformStatus` — the field
-OpenShift-detecting components (StackRox Sensor among them) read.
-The paste prints `platformStatus.type: None` and stops on any
-other value. `verify` reports every check PASS (one SKIP: the
-cross-cluster check needs a second cluster), and `delete` removes
-the cluster and the state tree under it. Any failed step stops
-the paste before `delete`, and what it created is kept. The paste
-never puts `~/.local/bin` on PATH, so its wrong-answer hint
-names the installed binary as the quoted expression
-`"$HOME/.local/bin/kind-ocp"`; pasted verbatim, the expression
-re-expands to the binary in any shell. kind-ocp's own
-failed-`create` hint starts with a bare `kind-ocp` — run that
-name the same way.
-
-### Measured cost
-
-Measured cold on GitHub-hosted runners: five runs of the recipe,
-one fresh `ubuntu-latest` runner per run (Ubuntu 26.04, image
-`20261129.15.1`, x86_64). Each run built the binary from commit
-`4502f41` rather than fetching a release through the install
-pipe, and named its cluster at the default prefix (`kind-ocp-1`)
-— the paste's fresh prefix changes the cluster's name, not the
-steps the numbers cover
-([the public run](https://github.com/guzalv/kind-ocp/actions/runs/49695191698)).
-
-- Cold `create`: 41, 46, 49, 45, and 49 s. The timer covers the
-  `create` command alone, start to exit, on a fresh runner — no
-  cached node image, no prior kind-ocp state.
-- Failure rate: 0 of 5 runs. Every run created the cluster, printed
-  the assertion's `None`, passed `verify`, and deleted cleanly.
-- Peak disk: 2445340, 2445936, 2447536, 2447404, and 2447648 KiB
-  (about 2.3 GiB) — root-filesystem use above the runner's
-  pre-create baseline (`df -k`, 1-KiB blocks), sampled every 5 s
-  from `create` through `verify`.
-
-The full profile is a different measurement:
-[Comparisons](docs/comparisons.md) holds the pilot's full-profile
-numbers. Runner pricing is GitHub's rule, not a measurement here:
-[GitHub Actions
-billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
-— standard hosted runners are free in public repositories; in
-private ones they draw down the plan's included compute usage and
-then bill per minute.
-
-### More clusters, more layers
-
-The recipe's profile is one point in the config's range. Profile
-`full` (the default) applies every layer — including the three that
-build images (`scc-admission`, `route-shim`, `monitoring`), which
-need the buildx CLI plugin — and a custom profile selects any
-subset ([the layers](docs/reference.md#the-layers)). `--count` and
-per-cluster profile overrides drive multi-cluster creates in one
-run. Complete recipes for real multi-cluster use:
-[Strimzi](examples/strimzi) (Kafka operators with cross-cluster
-replication) and [StackRox](examples/stackrox) (Central on one
-cluster, Sensors on the others). In CI, see
-[GitHub Actions](docs/github-actions.md).
-
-## Install
 
 In CI, do not pipe the fetch. A pipeline without `pipefail`
 reports only the last process's status, so a failed download can

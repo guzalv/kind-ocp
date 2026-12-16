@@ -15,9 +15,10 @@ import (
 )
 
 // The Quick start recipe is pasted unconditionally, so one
-// table-driven test runs the block exactly as extracted from the
-// README, under bash and under zsh (the two shells the README
-// documents), in a shell that already holds kind-ocp state: a
+// table-driven test runs the block exactly as extracted from
+// examples/readme.md, under bash and under zsh (the two shells
+// its prose documents), in a shell that already holds kind-ocp
+// state: a
 // kind-ocp.yaml in the working directory, inherited KIND_OCP_*
 // scope exports (the install-base override among them — it steers
 // the install pipe's origin, and the paste runs what the pipe
@@ -49,13 +50,16 @@ import (
 // trace, the exit statuses, the surviving clusters, and the outer
 // shell.
 
+// recipeFile is the document carrying the Quick start recipe.
+const recipeFile = "../../examples/readme.md"
+
 // readmeFencedBlocks returns the contents of every fenced block in
-// the README tagged with the given language, in document order.
-func readmeFencedBlocks(t *testing.T, lang string) []string {
+// the given document tagged with the given language, in document order.
+func readmeFencedBlocks(t *testing.T, file, lang string) []string {
 	t.Helper()
-	body, err := os.ReadFile(readmeFile)
+	body, err := os.ReadFile(file)
 	if err != nil {
-		t.Fatalf("reading README.md: %v", err)
+		t.Fatalf("reading %s: %v", file, err)
 	}
 	var blocks []string
 	var cur []string
@@ -74,17 +78,16 @@ func readmeFencedBlocks(t *testing.T, lang string) []string {
 	return blocks
 }
 
-// recipeBlock extracts the README's Quick start block: the only
-// bash-fenced block, and the only one that pipes install.sh (the CI
-// example fetches the script without a pipe).
+// recipeBlock extracts the Quick start block from examples/readme.md:
+// the only bash-fenced block, and the only one that pipes install.sh.
 func recipeBlock(t *testing.T) string {
 	t.Helper()
-	for _, b := range readmeFencedBlocks(t, "bash") {
+	for _, b := range readmeFencedBlocks(t, recipeFile, "bash") {
 		if strings.Contains(b, "install.sh") {
 			return b
 		}
 	}
-	t.Fatal("README.md carries no bash block piping install.sh")
+	t.Fatal(recipeFile + " carries no bash block piping install.sh")
 	return ""
 }
 
@@ -110,8 +113,8 @@ const (
 // The paste must spare both.
 var recipeLeftovers = []string{"kind-ocp-1", "kind-ocp-recipe-1"}
 
-// recipeCurlShim serves the fake installer for the README's
-// documented install.sh URL (any other URL fails with curl's own
+// recipeCurlShim serves the fake installer for the documented
+// install.sh URL (any other URL fails with curl's own
 // 22), and fails the same way when the leg's refuse-fetch marker
 // exists — the failure pipefail must catch.
 const recipeCurlShim = `#!/bin/sh
@@ -630,7 +633,7 @@ func TestReadmeQuickstartRecipePaste(t *testing.T) {
 	}
 }
 
-// recipeShells returns the shells the README documents that this
+// recipeShells returns the shells the recipe documents that this
 // machine carries. The legs run under each; a missing shell skips
 // (zsh is not preinstalled on every CI image).
 func recipeShells(t *testing.T) []string {
@@ -640,7 +643,7 @@ func recipeShells(t *testing.T) []string {
 		if _, err := exec.LookPath(name); err == nil {
 			shells = append(shells, name)
 		} else {
-			t.Logf("%s is not installed; the Quick start legs skip it (the README documents bash or zsh)", name)
+			t.Logf("%s is not installed; the Quick start legs skip it (examples/readme.md documents bash or zsh)", name)
 		}
 	}
 	return shells
