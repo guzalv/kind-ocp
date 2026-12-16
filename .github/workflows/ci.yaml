@@ -1,28 +1,3 @@
-# STAGING COPY of the next .github/workflows/ci.yaml.
-#
-# Workflow nodes cannot edit .github — the session protection
-# refuses it (the first attempt at this round stopped at exactly
-# that refusal), and the refusal is honored, not evaded. The new
-# content therefore authors here, at an unprotected path, and the
-# orchestrator places it in a normal session once this round's
-# gates pass:
-#
-#     git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
-#
-# The -f is required, not optional: the destination is a tracked
-# file that already exists (the old workflow), and git-mv(1) refuses
-# to overwrite an existing destination without it. The placement is
-# a MOVE, not a copy — this staging copy must not survive it — so
-# after the move the orchestrator verifies the staging path is gone:
-# a copy left behind would silently shadow the live workflow for the
-# untagged contract test, which prefers the staged path while it
-# exists. The untagged contract test
-# (test/integration/ci_contract_test.go) resolves the workflow at
-# either path — the staged copy wins while present, the placed file
-# serves once the staging copy is gone — so the move needs no test
-# edit. After the move, push the branch: the hosted PR run is the
-# live proof (design: docs/design/ci-failure-diagnostics.md, §18).
-#
 # kind-ocp CI (BRIEF §10.3): lint + unit + the Docker-gated
 # integration suite on every PR — all tests always, shift-left —
 # split into two jobs so the core lifecycle contract reports first
