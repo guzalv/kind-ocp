@@ -19,15 +19,17 @@ import (
 // README, under bash and under zsh (the two shells the README
 // documents), in a shell that already holds kind-ocp state: a
 // kind-ocp.yaml in the working directory, inherited KIND_OCP_*
-// scope exports, a KUBECONFIG of the user's own, a stale kind-ocp
+// scope exports (the install-base override among them — it steers
+// the install pipe's origin, and the paste runs what the pipe
+// installs), a KUBECONFIG of the user's own, a stale kind-ocp
 // at the install path, and leftover clusters — one at the default
 // prefix, one under the recipe's own name shape. The zsh legs run
 // the script on a clean interactive zsh's stdin: no rc files, so
 // INTERACTIVE_COMMENTS stays off — the strictest documented paste
 // environment, where a comment line in the block breaks its parse.
-// curl, kubectl, and date are shims: the curl shim serves a
-// three-line installer that copies the stub kind-ocp to the
-// install path, and the date shim pins the clock, so the
+// curl, kubectl, and date are shims: the curl shim serves an
+// installer that copies the stub kind-ocp to the install path,
+// and the date shim pins the clock, so the
 // second-paste leg's prefix-freshness demand can only be met by
 // entropy from outside the clock and the shell. What is under
 // test is the block's own shell mechanics — scope isolation, step
@@ -37,7 +39,8 @@ import (
 // one, delete removes every <prefix>-* file, so a paste whose
 // prefix is not fresh to that paste deletes a pre-existing marker
 // and fails the leg. The stub and the shims check each step's
-// contract themselves — no inherited KIND_OCP_* scope, the
+// contract themselves — no inherited KIND_OCP_* scope at the stub,
+// no inherited install base at the installer, the
 // paste's recipe config, the config's own cluster named in the
 // kubeconfig lookup, the recipe's own assertion in the kubectl
 // argv — and record one trace of step names; the child shell's
@@ -93,6 +96,11 @@ const (
 	// recipePreExistingKubeconfig is the KUBECONFIG the shell
 	// carries into the paste and must still hold after it.
 	recipePreExistingKubeconfig = "/pre-existing/kubeconfig"
+	// recipeHostileInstallBase is the KIND_OCP_INSTALL_BASE the
+	// shell carries into the paste: an origin the install pipe
+	// must not be steered to (the paste unsets it in its
+	// subshell), and must still carry after it.
+	recipeHostileInstallBase = "http://127.0.0.1:9/releases"
 )
 
 // recipeLeftovers are clusters earlier runs left on the daemon: one
@@ -117,10 +125,14 @@ cat "$RECIPE_FAKE_INSTALLER"
 `
 
 // recipeFakeInstaller is what the curl shim serves as install.sh:
-// the one installer behavior the paste depends on. Checksums,
-// platform mapping, and latest-release resolution stay in
-// install_test.go.
-const recipeFakeInstaller = `mkdir -p "$HOME/.local/bin"
+// the one installer behavior the paste depends on, plus the
+// provenance contract the paste owes the install pipe — an
+// inherited KIND_OCP_INSTALL_BASE steers the real installer's
+// fetch origin, so the shim fails the paste if the unset did not
+// reach it. Checksums, platform mapping, and latest-release
+// resolution stay in install_test.go.
+const recipeFakeInstaller = `[ -z "${KIND_OCP_INSTALL_BASE+x}" ] || { echo "fake installer: saw inherited KIND_OCP_INSTALL_BASE" >&2; exit 1; }
+mkdir -p "$HOME/.local/bin"
 cp "$RECIPE_STUB_KIND_OCP" "$HOME/.local/bin/kind-ocp"
 chmod 0755 "$HOME/.local/bin/kind-ocp"
 `
@@ -246,7 +258,8 @@ var recipeStoppedTrace = []string{
 // recipeOuterProbe runs after the pastes in the same outer shell,
 // proving it survived with its own state — no leaked variables, no
 // leaked errexit (the bare false would end the shell if it had),
-// KUBECONFIG and the inherited KIND_OCP_* exports intact.
+// KUBECONFIG and the inherited KIND_OCP_* exports intact, the
+// install-base override included.
 func recipeOuterProbe() string {
 	return fmt.Sprintf(`
 test "${ko+set}" != set || exit 91
@@ -256,9 +269,10 @@ test "${kubeconfig+set}" != set || exit 96
 test "${platform+set}" != set || exit 97
 test "$KUBECONFIG" = %s || exit 93
 test "${KIND_OCP_PREFIX-}" = kind-ocp || exit 94
+test "${KIND_OCP_INSTALL_BASE-}" = %s || exit 98
 false
 echo OUTER-SURVIVED
-`, recipePreExistingKubeconfig)
+`, recipePreExistingKubeconfig, recipeHostileInstallBase)
 }
 
 // recipeBox is one leg's sandbox: a HOME holding the stale binary,
@@ -332,11 +346,14 @@ func (b recipeBox) paste(t *testing.T, shell, block string, pastes int) (stdout,
 		"RECIPE_STUB_KIND_OCP="+filepath.Join(b.stubDir, "kind-ocp-stub"),
 		"RECIPE_INSTALL_URL="+readmeScriptURL,
 		"PATH="+b.shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		// The inherited scope the paste must run without.
+		// The inherited scope the paste must run without: the
+		// four CLI variables and the install-base override the
+		// installer shim fails on.
 		"KIND_OCP_CONFIG="+filepath.Join(b.workdir, "kind-ocp.yaml"),
 		"KIND_OCP_PREFIX=kind-ocp",
 		"KIND_OCP_COUNT=8",
 		"KIND_OCP_PROFILE=full",
+		"KIND_OCP_INSTALL_BASE="+recipeHostileInstallBase,
 		"KUBECONFIG="+recipePreExistingKubeconfig,
 		// The paste's throwaway config lands in the working
 		// directory, so the sentinel assertion catches a paste
@@ -445,7 +462,9 @@ func (b recipeBox) assertSentinelIntact(t *testing.T) {
 // and wantStderr are substrings of the combined streams; keepFirst
 // expects the first paste's cluster to survive every paste (its
 // create ran, no delete ever named its prefix); wantHint expects
-// the failure hint naming the installed binary and the first
+// the failure hint naming the installed binary as the literal
+// quoted expression "$HOME/.local/bin/kind-ocp" — never the
+// expanded path spliced into shell source — plus the first
 // paste's prefix.
 type recipeLeg struct {
 	name       string
@@ -598,10 +617,12 @@ func TestReadmeQuickstartRecipePaste(t *testing.T) {
 					}
 				}
 				if leg.wantHint {
-					want := "clean up: \"" + filepath.Join(b.home, ".local", "bin", "kind-ocp") +
-						"\" delete --config '' --prefix '" + prefixes[0] + "'"
+					want := `clean up: "$HOME/.local/bin/kind-ocp" delete --config '' --prefix '` + prefixes[0] + "'"
 					if !strings.Contains(stderr, want) {
-						t.Fatalf("the failure did not name the cleanup command with the installed path and this paste's prefix; want %q; stderr:\n%s", want, stderr)
+						t.Fatalf("the failure hint is not the literal quoted cleanup expression with this paste's prefix; want %q; stderr:\n%s", want, stderr)
+					}
+					if strings.Contains(stderr, filepath.Join(b.home, ".local", "bin", "kind-ocp")) {
+						t.Fatalf("the failure hint embeds the expanded install path instead of the quoted expression; stderr:\n%s", stderr)
 					}
 				}
 			})

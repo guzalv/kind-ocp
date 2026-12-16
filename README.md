@@ -38,9 +38,14 @@ config.openshift.io singletons plus the real OpenShift platform
 CRDs that supersede their placeholders. No layer in it builds an
 image, and no operator payload is pulled.
 
-The paste runs in a subshell with its own scope: it unsets any
-`KIND_OCP_*` exports the shell carries, so a stray export cannot
-redirect a command below. Its prefix is fresh to that paste and
+The paste runs in a subshell with its own scope: it unsets the
+`KIND_OCP_CONFIG`, `KIND_OCP_PREFIX`, `KIND_OCP_COUNT`,
+`KIND_OCP_PROFILE`, and `KIND_OCP_INSTALL_BASE` exports the shell
+carries, so a stray export cannot redirect a command below. The
+install base is on that list because it points the install pipe's
+fetch at its origin. An inherited value would make the checksum
+vouch for that origin's bytes, not GitHub's — and the paste runs
+what the pipe installs. Its prefix is fresh to that paste and
 its config is a throwaway file, so the recipe stays off existing
 kind-ocp state: `delete` is prefix-wide, so it matches only the
 cluster this paste created, never a leftover from an earlier
@@ -55,7 +60,7 @@ kind-ocp there.
 ```bash
 (
 set -euo pipefail
-unset KIND_OCP_CONFIG KIND_OCP_PREFIX KIND_OCP_COUNT KIND_OCP_PROFILE
+unset KIND_OCP_CONFIG KIND_OCP_PREFIX KIND_OCP_COUNT KIND_OCP_PROFILE KIND_OCP_INSTALL_BASE
 curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
 ko="$HOME/.local/bin/kind-ocp"
 
@@ -78,7 +83,7 @@ platform="$(kubectl --kubeconfig "$kubeconfig" get infrastructure cluster -o jso
 printf 'platformStatus.type: %s\n' "$platform"
 [ "$platform" = None ] || {
   echo "want platformStatus.type None, got \"$platform\"; cluster kept" >&2
-  echo "clean up: \"$ko\" delete --config '' --prefix '$prefix'" >&2
+  printf 'clean up: "$HOME/.local/bin/kind-ocp" delete --config %s --prefix %s\n' "''" "'$prefix'" >&2
   exit 1
 }
 
@@ -97,9 +102,11 @@ cross-cluster check needs a second cluster), and `delete` removes
 the cluster and the state tree under it. Any failed step stops
 the paste before `delete`, and what it created is kept. The paste
 never puts `~/.local/bin` on PATH, so its wrong-answer hint
-prints the installed binary's full path; kind-ocp's own
+names the installed binary as the quoted expression
+`"$HOME/.local/bin/kind-ocp"`; pasted verbatim, the expression
+re-expands to the binary in any shell. kind-ocp's own
 failed-`create` hint starts with a bare `kind-ocp` — run that
-name as `"$HOME/.local/bin/kind-ocp"`.
+name the same way.
 
 ### Measured cost
 

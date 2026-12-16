@@ -5,6 +5,123 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-16 — the paste clears the install-base override; the hint prints a shell expression (should-6 security fixes, round 5)
+
+**Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+### What
+- The paste's unset now covers `KIND_OCP_INSTALL_BASE` too. That
+  override names the origin of both the executable and its
+  checksum, so with it inherited the checksum cannot establish
+  GitHub provenance — and the paste immediately runs what the
+  pipe installs. The prose around the block names the five
+  overrides the paste clears (the four CLI scope variables and
+  the install base) instead of claiming a generic `KIND_OCP_*`
+  sweep, and states why the install base is on the list.
+- The wrong-answer hint no longer splices the expanded install
+  path into shell source. It prints the literal quoted expression
+  `"$HOME/.local/bin/kind-ocp"` with printf — the format string is
+  single-quoted, so nothing in it expands — and a repaste
+  re-expands `$HOME` in the reader's shell. That holds where the
+  printed path and the repasting shell's `$HOME` differ, the shape
+  the review's `$`-in-path probe broke.
+- The installer shim the harness serves fails the paste when an
+  inherited `KIND_OCP_INSTALL_BASE` reaches it, the box's hostile
+  environment exports one (`http://127.0.0.1:9/releases`) so the
+  assertion has something to catch, and the outer probe checks the
+  outer shell still carries it after the pastes (exit 98). The
+  hint assertion demands the literal expression and fails on the
+  expanded path. install.sh, its fixture support, the pinned CI
+  block, and install_test.go are unchanged.
+
+### Why
+Round-5 security review: the Medium — the paste promised to clear
+inherited `KIND_OCP_*` exports but left `KIND_OCP_INSTALL_BASE`
+set, and that override controls the origin of both the executable
+and its checksum, so the checksum could not establish GitHub
+provenance for a binary the paste then ran. The Low (also the
+review's P2) — the cleanup hint embedded the expanded install
+path in double quotes, which a repaste reinterprets.
+
+### How
+- `unset` on a variable the shell does not carry is not an error
+  under `set -u` in either shell (only expansions fail), so the
+  fifth name costs nothing when nothing is exported.
+- The printf hint carries the two single-quoted literal quote runs
+  as format arguments (`"''"` and `"'$prefix'"`), and the prefix
+  is the only substitution; the paste generated it from
+  /dev/urandom hex, so it cannot carry a quote.
+- The shim assertion sits at the point the hazard lives — the
+  installer. The refused-fetch leg still passes an unset-dropping
+  mutation (curl exits 22 before the installer runs); the eight
+  installer-reaching legs fail it.
+
+### Testing / verification
+- 10 subtests green (5 legs × bash + zsh), `go test -count=1
+  ./...` exit 0, `make lint` 0 issues, gofmt clean; install_test.go
+  and install.sh zero-diff against HEAD; the CI install block
+  byte-identical (sha-verified) with its pin tests green.
+- Test-the-test, each mutation failing for the named reason:
+  dropping only `KIND_OCP_INSTALL_BASE` from the unset fails the
+  eight installer-reaching legs on `fake installer: saw inherited
+  KIND_OCP_INSTALL_BASE`; dropping the whole unset fails the same
+  eight legs the same way; reverting the hint to the expanded
+  `"$ko"` echo, and to a bare `kind-ocp`, each fail exactly the
+  two hint-bearing legs on the literal-expression assertion; the
+  `$RANDOM` revert fails the zsh second-paste leg 3/3 under the
+  pinned clock, naming the exact shared prefix (the harness edit
+  did not disturb it). The README was sha-verified pristine after
+  every probe.
+- Live (Docker 28.1.1, the real install pipe fetching v0.4.3,
+  real kubectl behind a once-AWS shim). Control probe first: the
+  raw pipe with `KIND_OCP_INSTALL_BASE=http://127.0.0.1:9/releases`
+  exported and no unset fails at release resolution (`install.sh:
+  resolving the newest release failed`, exit 1, the installed
+  binary untouched) — the inherited override does steer the real
+  installer. Then both pastes fed to ONE `zsh -f -i` session with
+  the hostile exports — the install base among them — a sentinel
+  kind-ocp.yaml in the working directory, and the two leftovers
+  (`kind-ocp-1`, `kind-ocp-recipe-1`, both re-verified "all checks
+  passed" before and after): each paste's pipe downloaded from
+  github.com/guzalv/kind-ocp/releases/download/v0.4.3 despite the
+  override. Paste 1 created
+  `kind-ocp-recipe-45e993301db9058f5cb54a51-1`, printed AWS,
+  exited 1, kept its cluster, and printed the hint with the
+  literal `"$HOME/.local/bin/kind-ocp"` expression; paste 2 in the
+  same session got a distinct prefix, printed None, verified
+  all-PASS plus the cross-cluster SKIP, and deleted only its own
+  cluster and state tree. The session survived (OUTER-SURVIVED,
+  exit 0) with every export intact, the install base included;
+  the sentinel stayed byte-identical and the working directory
+  held nothing else. The printed hint's command, pasted verbatim
+  into a fresh `zsh -f -i` with the same exports, removed exactly
+  the kept cluster and cleared only its state tree. The installed
+  binary's sha256 equals the v0.4.3 darwin-arm64 release asset
+  before and after. The leftovers were then deleted with
+  kind-ocp's own delete; daemon and state root are empty (the
+  `kind` docker network lingers with no containers — it predates
+  this round).
+- The review's `$`-in-path probe was not repeated live: the
+  guardrails deny HOME overrides in the shell. The property is
+  structural now — the hint's format string is single-quoted, so
+  no expansion can enter the printed text, and the test asserts
+  the literal expression and fails on the expanded path.
+- Environment note: the parallel round's `kindocp-it-*` container
+  left the shared daemon mid-round; no command this round names
+  that prefix (every create and delete this round issued names
+  kind-ocp, kind-ocp-recipe, or a kind-ocp-recipe-<hex> prefix),
+  recorded because the daemon is shared. A first hint-repaste
+  attempt fed the whole printed line including the `clean up: `
+  prose prefix and exited 127; the command portion after it is
+  the repasteable part, and that is what was verified.
+
+### Follow-ups
+- Unchanged and still orchestrator-owned: the branch-removal of
+  .github/workflows/recipe-measure.yaml and the staged copy
+  tools/recipe-measure/workflow.yaml before the round's final
+  gates (both still sha256 e2c6f56e…, untouched by this round).
+- Carried over, unchanged: the round-4 entry's follow-up list.
+
 ## 2026-12-16 — the paste parses in a stock interactive zsh (should-6 review fixes, round 4)
 
 **Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
