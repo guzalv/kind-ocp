@@ -54,7 +54,7 @@ Variance cross-check: between the two runs of this suite —
 49688400819 (red — the 60 m Go deadline killed it with two of its 46
 tests unrun, one mid-run, one never started) and 49757584125, seven
 hours apart — no cluster-bound test (≥ 30 s) moved more than +18 %,
-the worst movers being the green-sidecar image-override create
+the worst upward movers being the green-sidecar image-override create
 (+12.4 %) and, in the proofs job, the StackRox proof (+14.5 %). The
 floor test is stable at 961 s in both. Run 49568429343
 (green, an older commit's single-job suite) agrees on shared tests.
@@ -145,8 +145,9 @@ matrix" — never from a direct job, never from a worker.
   required context strings move to the wrappers, and no two jobs may
   own one context. `core-shard` (matrix, four legs): each leg is a
   plain `make integration-core-N` on its own ephemeral runner and
-  Docker daemon. Its check name carries the shard number, so no shard
-  leg can collide with a required context.
+  Docker daemon. Its pinned display name
+  `integration core shard ${{ matrix.shard }} (Docker)` carries the
+  shard number, so no shard leg can collide with a required context.
 - The wrappers — `lint-verdict`, `core-verdict`, `proofs-verdict` —
   own the required contexts `lint and unit tests`,
   `integration core (Docker)`, `integration proofs (Docker)`. They
@@ -211,17 +212,19 @@ test.
 | integration-proofs (worker) | `make integration-proofs` | 150m | 155 |
 | the wrappers (×3) | verdict step, no go test | — | 5 |
 
-Per shard, measured content is 15.87–16.02 m, the cross-run worst
-case is 16.84 m, and the cold-start allowances above add 1–3 m. The
-30 m Go deadline covers all of that with room for pull variance and
-the ≤2 m failure-diagnostics capture on a red run, while a hang still
-reports by Go's own deadline at 30 m. The job's
+Per shard, measured content is 15.87–16.02 m and the cross-run worst
+case is 16.84 m. The cold-start allowance above is one additive
+budget — the ~1 m node-image pull every shard makes plus up to 3 m of
+re-pulled layer families where its tests overlap another leg's —
+4 m at the top. The 30 m Go deadline covers all of that with room for
+pull variance and the ≤2 m failure-diagnostics capture on a red run,
+while a hang still reports by Go's own deadline at 30 m. The job's
 35 m never fires first (§18's hierarchy; the 5 m headroom is pinned by
 the contract test). A deadline under its own content greens nothing,
-so the guard adds a content floor for the shard targets: 20 m, the
-cross-run worst content (16.84 m) plus the cold-start upper allowance
-(3 m). The wrappers run no go test, and their 5 m meets the guard's
-headroom floor for a zero-Go-deadline job.
+so the guard adds a content floor for the shard targets: 21 m, the
+cross-run worst content (16.84 m) plus the 4 m cold-start upper
+allowance. The wrappers run no go test, and their 5 m meets the
+guard's headroom floor for a zero-Go-deadline job.
 
 ## Concurrency and wall clock
 
@@ -235,9 +238,10 @@ jobs, and the nightly (04:17 UTC) rarely overlaps a human's PR.
 Expected wall clock: the slowest shard carries ~16 m of content
 (cross-run worst 16.84 m), ~0.6 m of job overhead (checkout,
 setup-go, the tagged binary's compile, teardown — ~32 s measured in
-the baseline), and its cold-start allowance (~1 m node image plus
-1–3 m of re-pulls where its families overlap another leg's): expected
-~18 m, upper estimate ~21 m. The proofs (15.5 m job wall in the
+the baseline), and the cold-start allowance (the same additive budget
+as the floor: ~1 m node-image pull plus up to 3 m of re-pulls where
+its families overlap another leg's): expected ~18 m, upper estimate
+~21 m. The proofs (15.5 m job wall in the
 baseline, 15.8 m in the red run's green proofs job — their own cold
 start already inside both) and lint (2 m) finish under it, and the
 wrappers add seconds after the last worker. Expected battery ~19 m,
@@ -256,11 +260,19 @@ catalog), none of which sharding touches.
 
 ## Security posture
 
-Unchanged (§18's standing constraints, all still guard-enforced):
-SHA-pinned actions only; `permissions: contents: read` and no job
-grants more; plain `pull_request`, never `pull_request_target`; no
-secrets on test jobs; nothing uploads artifacts. The wrappers use no
-actions at all — no checkout, no setup step, one shell verdict each.
+Unchanged — §18's standing constraints all still hold: SHA-pinned
+actions only; `permissions: contents: read` and no job grants more;
+plain `pull_request`, never `pull_request_target`; no secrets on
+test jobs; nothing uploads artifacts. The wrappers use no actions at
+all — no checkout, no setup step, one shell verdict each.
+
+What the contract guard enforces of this: the trigger set, the
+workflow-level permission grant, the upload-artifact ban, and the
+whole job structure above. It does not check SHA pins, job-level
+permission grants, or secret references — those are review-enforced.
+Before placement the orchestrator re-reviews them explicitly:
+job-level `permissions` on every job and `persist-credentials: false`
+on every checkout.
 
 ## The Makefile and the guard (increment 2)
 
@@ -288,33 +300,41 @@ actions at all — no checkout, no setup step, one shell verdict each.
   proofs is every test, pairwise disjoint, no shard empty. An
   unassigned new test fails lint-unit in seconds naming the test. A
   doubly-assigned one names both shards.
-- The guard pins structure, not contents: matrix values exactly
-  `[1, 2, 3, 4]`; each shard leg runs exactly
+- The guard pins structure, not contents: the matrix is exactly one
+  key, `shard`, with the values `[1, 2, 3, 4]` — a dropped value
+  strands a shard's tests, a fifth names a target that need not
+  exist, and an exclude entry removes a leg without changing the
+  list; each shard leg runs exactly
   `make integration-core-${{ matrix.shard }}`; `fail-fast: false`
   pinned; the fixed job set grows to {lint-unit, core-shard,
   integration-proofs, lint-verdict, core-verdict, proofs-verdict};
-  the three workers carry no display `name:` and no `if:`; each
-  wrapper's display `name:` is pinned to its exact required context
-  string, its `needs` pinned to exactly the three workers, and its
-  two `always()` literals and verdict-step text pinned (one text,
-  shared by all three). The no-`if:` rule keeps holding everywhere
-  except the wrappers' pinned `always()` literals;
+  `lint-unit` and `integration-proofs` carry no display `name:` and
+  no `if:` (a worker name can collide with a required context), while
+  `core-shard`'s display name is pinned to the shard-numbered string
+  above; each wrapper's display `name:` is pinned to its exact
+  required context string, its `needs` pinned to exactly the three
+  workers, and its two `always()` literals and verdict-step text
+  pinned (one text, shared by all three). The no-`if:` rule keeps
+  holding everywhere except the wrappers' pinned `always()` literals;
   `continue-on-error` appears nowhere. The shard targets carry the
-  20 m content floor from the budget section beside §18's headroom
+  21 m content floor from the budget section beside §18's headroom
   rule.
 - Mutation cases, each refusing with its own message: a test in two
   shards; a test in no shard; a shard naming no real test; an empty
   shard; a dropped shard target; a dropped matrix value (the excluded
-  shard's tests never run); a fifth matrix value; a shard leg with a
-  step-level `if:`; a wrapper's `if:` removed (the verdict-as-skip
-  false-green shape); the verdict step replaced with an unconditional
-  exit 0; a wrapper's `needs` reduced below the three workers (a
-  green context over a burning battery); a wrapper's display name
-  changed off its required string; a worker regaining a display name
-  that collides with a required context; a shard's Go deadline set
-  under the 20 m content floor while its timeout-minutes still clears
+  shard's tests never run); a fifth matrix value; a matrix exclusion
+  (same values list, one leg fewer); a shard leg with a step-level
+  `if:`; a wrapper's `if:` removed (the verdict-as-skip false-green
+  shape); the verdict step replaced with an unconditional exit 0; a
+  wrapper's `needs` reduced below the three workers (a green context
+  over a burning battery); a wrapper's display name changed off its
+  required string; a worker regaining a display name that collides
+  with a required context; the shard matrix job's display name
+  changed off its shard-numbered string; a shard's Go deadline set
+  under the 21 m content floor while its timeout-minutes still clears
   deadline plus headroom; `continue-on-error` added to any job; an
-  unknown job.
+  unknown job; a wrapper job dropped (its context can no longer
+  report).
 - Standing docs that the new shape stales are updated in the same
   increment: §18's budget table (the core row becomes the wrappers and
   the shards), PLAN.md §2's CI-cadence row and §5's duration mention.

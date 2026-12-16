@@ -27,27 +27,35 @@ backstop.
 | job | runs | Go deadline | job timeout-minutes |
 |---|---|---|---|
 | lint-unit | `make build test` | 10m (explicit default, per package) | 15 |
-| integration-core | `make integration-core` | 90m | 95 |
+| core-shard (×4) | `make integration-core-N` | 30m | 35 |
 | integration-proofs | `make integration-proofs` | 150m | 155 |
+| lint-verdict, core-verdict, proofs-verdict | the battery verdict, no go test | — | 5 |
 
-Budgets against observed durations. The split jobs have never run
-hostedly — the placement (below) is still pending — so their shares
-derive from a green single-job hosted run (2026-12-15, run
-49568429343: integration job 50 m 36 s, lint-unit 34 s): the
-per-test durations it logged put the two proofs at 14.2 m together
-(CO proof 323.8 s, stackrox proof 529.7 s) and everything else —
-the core — at ~36 m. The core's 60 m budget covers that with room
-for slow pulls; the proofs' 150 m is sized by the local worst case,
-not the hosted number: the stackrox proof alone is budgeted 120 m
-locally. `make integration` (the full local suite, one binary) keeps
-its 180 m; CI does not run it. The split jobs' own hosted timings
-land with the placement and retune nothing without a recorded run.
+Budgets against observed durations; §19 re-derived them from the
+2026-12-16 hosted runs and shards the core row: the core share
+measured 63.7 m serial now runs as four ~16 m shards, each on a 30 m
+Go deadline under a 35 m job budget, with three wrapper jobs (5 m
+each, no go test) reporting the battery verdict. The shard legs have
+never run hostedly, so their cold-start costs are allowances until
+the first sharded run records them. The proofs' 150 m is sized by
+the local worst case, not the hosted number: the stackrox proof
+alone is budgeted 120 m locally. `make integration` (the full local
+suite, one binary) keeps its 180 m; CI does not run it. The sharded
+jobs' own hosted timings land with the placement and retune nothing
+without a recorded run.
 
 Retune a budget only with a recorded run, and never above its job's
 `timeout-minutes` minus headroom — the Go deadline must sit at most
 there, and the contract test refuses any other shape.
 
 ### The proof split
+
+(§19 supersedes the core half of this split: the core now runs as
+four shard targets with parsed `-run` filters, and the wrappers
+§19 adds are the one sanctioned `if:` carriers — a pinned
+`always()`, since a wrapper must run its verdict even when a worker
+fails. Everything below still describes the proofs' half and the
+partition property.)
 
 The two product proofs — the Compliance Operator fitness proof
 (`TestComplianceOperatorFitness`) and the StackRox consumer proof
@@ -183,10 +191,12 @@ may not run `go test` at all. All three probes are committed
 mutations.
 
 The workflow side is a fixed job-to-command mapping, not target
-discovery: exactly the three jobs of the split design, each running
-exactly its one make invocation (`lint-unit` → `make build test`,
+discovery: exactly the jobs of the split design, each running exactly
+its one make invocation (`lint-unit` → `make build test`,
 `integration-core` → `make integration-core`, `integration-proofs` →
-`make integration-proofs`). A job that stops matching — renamed,
+`make integration-proofs`). §19 grows the job set to six — the core
+job becomes the four-leg `core-shard` matrix, and three wrapper jobs
+own the required contexts — with the guard pinning the whole shape. A job that stops matching — renamed,
 collapsed into another, carrying extra invocations, or a job the
 mapping does not know — is a refusal naming the job, so the split
 cannot silently lose a leg while its target is still mentioned

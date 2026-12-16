@@ -3,6 +3,116 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — increment 2: shard targets, staged workflow, guard extension (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
+
+**Status:** Committed on the round branch, local only — not pushed.
+The live workflow still runs `make integration-core`, which this
+increment deletes, so the branch must not reach a hosted runner
+before the placement (increment 3).
+
+### What
+- Makefile: `integration-core` (90m, `-skip`) replaced by
+  `integration-core-1..4` (30m each, `-run` over `SHARD_1..4_TESTS`,
+  the §19 LPT assignment), `.PHONY` updated, the PROOF_TESTS comment
+  re-anchored to the new partition, and the run-49688400819 note
+  corrected: the red run died two tests short, not one
+  (`TestCreateWithDuplicatedWatchedNamespaces` killed at 23 s
+  mid-run; `TestServiceCALayer` never started).
+- `tools/ci/workflow-staging.yaml` (new): the six-job workflow —
+  workers `lint-unit`, `core-shard` (4-leg matrix, `fail-fast:
+  false`), `integration-proofs` (both minus their display names;
+  core-shard keeps the pinned shard-numbered one) — and wrappers
+  `lint-verdict` / `core-verdict` / `proofs-verdict` owning the three
+  required contexts, each `if: always()` at job and step with the
+  shared verdict script. Header keeps the posture block minus the
+  dead `BRIEF §10.3` pointer.
+- `test/integration/ci_contract_test.go`: the guard grows from three
+  jobs to six. New pins: the whole matrix shape (exactly
+  `shard: [1, 2, 3, 4]`, `fail-fast: false`, no exclude/include),
+  the wrapper shape (exact display name, exact three-worker needs,
+  the two `always()` literals, the verbatim verdict text, exactly one
+  step, no actions), the worker name ban (lint-unit /
+  integration-proofs carry no display name; core-shard's is pinned),
+  `continue-on-error` banned at job and step, and the shard partition
+  — the four `-run` filters are parsed anchored alternations checked
+  against the package's real tests: union over shards plus proofs is
+  every test, pairwise disjoint, no shard empty, every shard deadline
+  ≥ the 21 m content floor. The mutation table grows from 31 to 52
+  cases (every §19 case plus the matrix-exclusion,
+  wrapper-dropped, and matrix-name cases the gates asked for).
+- Docs: design §19 fixes from the gates (display-name conflict
+  resolved by pinning the example's shard-numbered name and
+  forbidding display names on the other two workers; one additive
+  cold-start allowance — ~1 m node-image pull plus up to 3 m of
+  re-pulls — putting the content floor at 21 m; the security section
+  now says exactly what the guard enforces and what stays
+  review-enforced; "worst upward movers"); §18's budget table and
+  stale claims; PLAN §2 CI-cadence row and §5 duration mention; the
+  lifecycle package comment names the shard targets.
+
+### Why
+Increment 2 of the §19 plan: the shard balance, job structure, and
+verdict contract become executable and guarded before anything
+touches the live workflow. The gates' P2s (display-name conflict,
+cold-start arithmetic, the overstated guard claim) were folded in
+while editing the same files.
+
+### How
+The staged file is what `readCIWorkflow` prefers while it exists, so
+the extended guard validates the staged six-job shape against the
+real Makefile in `make test` — the live `.github/workflows/ci.yaml`
+is untouched and ignored until the orchestrator's `git mv`. Shard
+contents live only in the Makefile's `SHARD_*_TESTS`; the guard
+reads them through `make -n` expansion, so re-balancing stays a
+one-file edit. The mutation fixtures are rebuilt for the six-job
+shape with fixture-local shard names (TestShardOne…TestShardFour),
+so the mutation test never goes stale when the real package gains a
+test.
+
+### Decisions & trade-offs
+- 21 m content floor (review P2): the cold-start costs are additive
+  (node-image pull + re-pulls), so the floor is 16.84 m + 4 m
+  rounded to 21 m, not 20 m. The 30 m Go deadline clears either.
+- core-shard keeps a pinned display name; lint-unit and
+  integration-proofs must carry none (review P2): the shard-numbered
+  name cannot collide with a required context, while a plain worker
+  name could — refusing it wholesale is simpler than screening
+  worker names against the context list.
+- The matrix is pinned as a whole map, not just the values list:
+  an `exclude:` removes a leg without changing the list, and a
+  values-only pin would not see it (review P2 + security).
+- Wrapper `needs` is pinned as a set: reordering the three workers
+  is cosmetic and must not refuse.
+
+### Testing / verification
+- `go test ./test/integration/ -run 'TestCIContractHolds|
+  TestCIContractMutations|TestReadCIWorkflowPaths'`: all green.
+  TestCIContractHolds passes with the real Makefile and the staged
+  workflow — the 48 package tests partition 4+11+22+9 across the
+  shards plus the 2 proofs, each exactly once, every shard deadline
+  30 m ≥ the 21 m floor, all six jobs matching their pins. All 52
+  mutation subtests refuse their breaks with the intended messages.
+- `go vet ./test/integration/` and `go vet -tags integration
+  ./test/integration/` clean; `gofmt` clean; `golangci-lint run`
+  reports 0 issues.
+- `make test` green under umask 0022 (the CI umask). Under this
+  VM's umask 0002, `internal/verify/stackrox` fails on
+  group-writable `t.TempDir()` ancestors — pre-existing and
+  unrelated to this diff (the package is untouched; the failure
+  cites /tmp modes, and it reproduces without these changes).
+- `make -n integration-core-N` expands to the exact pinned one-line
+  recipe for all four shards.
+
+### Follow-ups
+- Increment 3 (orchestrator): merge `origin/main` into `ci-parallel`,
+  re-verify the balance and guard against the merged tree, placement
+  `git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml`,
+  push, PR, hosted green battery under ~25 m with run URL recorded
+  here; verify a failing shard reddens all three required contexts
+  and a force-cancelled run leaves merging blocked; explicitly
+  review job-level permissions and `persist-credentials: false` on
+  every checkout (the guard does not check those).
+
 ## 2026-12-16 — increment 1 revision: wrappers own all three required contexts, measurement corrections (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
 
 **Status:** Committed on the round branch (review-fix pass; docs-only,
@@ -58,7 +168,8 @@ required context is therefore the whole battery's verdict.
   raw hosted logs fetched for increment 1: `TestStackRoxSensorRoleDiscovery`
   passed at 563.06 s in run 49688400819 vs 491.56 s in 49757584125;
   `TestImageOverridesGreenSidecarCreate` at 342.76 s vs 305.06 s; the
-  red run's proofs `ok` line totals 923.379 s (15 m 49 s job wall).
+  red run's proofs `ok` line totals 923.379 s (15 m 49 s from job
+  start to the ok line; the jobs API wall is 15 m 52 s).
 - Concurrency recomputed for the 9-instance graph: wrappers cannot
   run alongside the workers they need, so a battery peaks at 6
   concurrent jobs (1 lint + 4 shards + 1 proofs), 18 for three
