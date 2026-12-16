@@ -154,14 +154,11 @@ func ClusterInstanceID(ctx context.Context, cs kubernetes.Interface) (string, er
 
 // WaitForNodesReady polls NodesReady until every present node is Ready
 // and at least expected nodes are. expected is the node count the
-// caller asked the provisioner to create (control plane plus workers),
-// so a worker that has not registered yet keeps the wait open instead
-// of letting a one-node answer pass a workers-bearing create. It
-// replaces kind's own wait on both the create and the reuse path:
-// kind's logs a timeout and returns success, while this fails loudly.
-// The timeout bounds the whole wait (the poll runs under a deadline
-// context), and an all-Ready answer that arrives after the deadline is
-// rejected, never accepted as success. See pollCondition.
+// caller asked the provisioner to create, so an unregistered worker
+// keeps the wait open instead of letting a one-node answer pass a
+// workers-bearing create. It replaces kind's own wait on both the
+// create and the reuse path: kind's logs a timeout and returns
+// success; this fails loudly. Deadline handling is pollCondition's.
 func WaitForNodesReady(ctx context.Context, cs kubernetes.Interface, expected int, timeout time.Duration) error {
 	if expected < 1 {
 		expected = 1

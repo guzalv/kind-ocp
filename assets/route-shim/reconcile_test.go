@@ -320,8 +320,8 @@ func TestDecide(t *testing.T) {
 			wantPort: 80, wantTarget: intOrString{IsString: true, Str: "webhttp"},
 		},
 		{
-			// The review's 50/50 shape: a primary weighted against an
-			// alternate. The split is router behavior the shim cannot
+			// A primary weighted against an alternate.
+			// The split is router behavior the shim cannot
 			// provide, so the Route is refused rather than admitted
 			// primary-only with the split silently dropped.
 			name: "a 50/50 Route is refused: weighted splitting is router behavior",
@@ -482,14 +482,13 @@ func TestAlternateBackendsRefusalNamesTheCause(t *testing.T) {
 	}
 }
 
-// routeOnlyRefusal is decide's head: exactly the refusals the Route's
-// own fields name, nothing that needs a cluster input. The loop
-// resolves these before any read, so the boundary itself is a pinned
-// contract — an input-dependent refusal (the missing domain source, a
-// missing or shapeless backend) must not become a face refusal, or the
-// loop would refuse without reading the inputs that could yet heal; a
-// face refusal must not become input-dependent, or a failed read could
-// leave its exposure standing.
+// routeOnlyRefusal is decide's head: the refusals the Route's own
+// fields name, nothing that needs a cluster input. The loop resolves
+// these before any read, so the boundary itself is a pinned contract:
+// an input-dependent refusal must not become a face refusal (the loop
+// would refuse without reading the inputs that could yet heal), nor a
+// face refusal input-dependent (a failed read could leave its
+// exposure standing).
 func TestRouteOnlyRefusal(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -582,14 +581,13 @@ func TestRouteOnlyRefusal(t *testing.T) {
 	}
 }
 
-// backendRefusal is decide's middle: exactly the refusals the Route's
-// backend names, nothing that needs the domain read. The loop resolves
-// these before that read, so the boundary itself is a pinned contract
-// — the no-domain refusal must not become a backend refusal, or the
-// loop would refuse a Route whose backend is fine without reading the
-// domain that could yet admit it; a backend refusal must never depend
-// on the domain, or a failing domain read could leave its exposure
-// standing.
+// backendRefusal is decide's middle: the refusals the Route's backend
+// names, nothing that needs the domain read. The loop resolves these
+// before that read, so the boundary itself is a pinned contract: the
+// no-domain refusal must not become a backend refusal (the loop would
+// refuse a Route whose backend is fine without reading the domain that
+// could yet admit it), nor a backend refusal depend on the domain (a
+// failing domain read could leave its exposure standing).
 func TestBackendRefusal(t *testing.T) {
 	cases := []struct {
 		name       string

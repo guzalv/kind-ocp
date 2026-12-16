@@ -1347,11 +1347,11 @@ func TestRemovalHandoffRefusesLateState(t *testing.T) {
 }
 
 // A removal pins the directory it verified or prepared, not the
-// pathname: a tree renamed away and replaced by new, equally marked
-// state at the same path is indistinguishable by path, marker, and
-// policies while the directory is not the pinned one. Handoffs and
-// cleanup must both refuse the replacement. Both halves of delete are
-// covered: a preverified root and one the first handoff prepared.
+// pathname: a tree renamed away and replaced by equally marked state
+// at the same path is indistinguishable by path, marker, and
+// policies. Handoffs and cleanup must both refuse the replacement,
+// on both halves of delete: a preverified root and one the first
+// handoff prepared.
 func TestRemovalRefusesReplacedRoot(t *testing.T) {
 	// replace renames the pinned root away and puts new marked state at
 	// the same path.

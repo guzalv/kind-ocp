@@ -1,0 +1,12 @@
+# CodeRabbit config-as-code; the app install itself is deferred to P4
+# (org-side, post-transfer), so this file is inert until then.
+language: "en-US"
+reviews:
+  auto_review:
+    enabled: true
+  path_filters:
+    # Automation-written churn, not human review material: the round
+    # conductor rewrites PLAN increment checkboxes, and every change
+    # set appends a worklog entry.
+    - "!docs/PLAN.md"
+    - "!docs/agent-worklog/**"

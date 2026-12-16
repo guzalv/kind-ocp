@@ -5,14 +5,6 @@ Docker daemon and applies a configurable set of OpenShift layers to
 each. It is not OpenShift — see
 [Scope and limitations](docs/reference.md#scope-and-limitations).
 
-Three boundaries are worth knowing before the first run, stated in
-full in [Scope and limitations](docs/reference.md#scope-and-limitations):
-the `scc-admission` layer injects a UID into pod creates, which is
-not SCC enforcement; a Route's NodePort exposure is not an OpenShift
-router (a Route with `alternateBackends` is refused, not split); and
-the machine-config layer renders real MachineConfigs, but no kind
-node is ever remediating.
-
 ## Quick start
 
 The recipe below builds one cluster that answers a real OpenShift

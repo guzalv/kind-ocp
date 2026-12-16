@@ -1,6 +1,6 @@
 // Package state manages kind-ocp's on-disk state: one directory per
 // prefix under the state root, holding each cluster's kubeconfig
-// (cluster-admin credentials) and record. The package is internal.
+// (cluster-admin credentials) and record.
 //
 // The tree is a verified security boundary. Ancestors above the store
 // root may be shared system directories (caller- or root-owned,
@@ -34,9 +34,8 @@ import (
 )
 
 // Record is the per-cluster state written by create, used by
-// reuse-compatibility checks, list, and verify. It is written
-// StatusPending before layers run and rewritten StatusComplete after
-// they all succeed.
+// reuse-compatibility checks, list, and verify: written StatusPending
+// before layers run, rewritten StatusComplete after they all succeed.
 type Record struct {
 	Name          string    `json:"name"`
 	Context       string    `json:"context"`
@@ -91,8 +90,8 @@ type marker struct {
 
 // ErrCorruptCount is returned by ExpectedClusters when the persisted
 // expectation is present but not a count create could have written.
-// Ownership never depends on the count, so callers classify this as
-// corrupt state, never as a reason to refuse the tree.
+// Ownership never depends on the count — corrupt state, never a
+// reason to refuse the tree.
 var ErrCorruptCount = errors.New("a corrupt expected-cluster count")
 
 // Store is the state directory for one prefix:
@@ -220,12 +219,11 @@ func (s *Store) EnsureRoot() (string, error) {
 // The expectation deliberately does not live in the marker: the marker
 // is the ownership proof, and a failed count write must never
 // invalidate it. The sidecar is replaced atomically — staged by
-// os.CreateTemp in the same directory (so the rename never crosses a
+// os.CreateTemp in the same directory (the rename never crosses a
 // filesystem) and renamed over the target only after a successful
-// write and close — so a failed update leaves the previous expectation
-// as it was; the live file is never truncated in place. The staging
-// name is unique per writer and created exclusively (0600), so
-// overlapping updates cannot rename each other's staging file, and the
+// write and close, so a failed update leaves the previous expectation
+// as it was. The staging file is unique per writer and exclusive
+// (0600), so overlapping updates cannot rename each other's, and the
 // target is preflighted (CheckWriteTarget): a symlink or shared file
 // parked there is a refusal.
 func (s *Store) SetExpectedClusters(count int) error {
@@ -343,12 +341,11 @@ func (s *Store) ensureClusterDir(name string) (string, error) {
 //
 // Binding the layer name here keeps a layer inside its own cache: the
 // callback can address only its own directory under the one pin it
-// passes. Layer name and pin go through safename.Name because macOS (a
-// supported platform) resolves case-variant names to one directory and
-// non-ASCII names can merge through Unicode normalization; such
-// identifiers are refused before any disk touch, never silently
-// renamed — the identifier is the key the registry and config file
-// know the layer by.
+// passes. Layer name and pin go through safename.Name, which refuses
+// case-variant, Unicode-normalizing, and path-shaped identifiers
+// before any disk touch, never silently renaming them — the
+// identifier is the key the registry and config file know the layer
+// by.
 func (s *Store) CacheDirFor(layer string) func(pin string) (string, error) {
 	return func(pin string) (string, error) {
 		if err := safename.Name(layer); err != nil {
@@ -387,12 +384,10 @@ func (s *Store) KubeconfigPath(name string) (string, error) {
 // directory as needed. An existing record.json must verify as a private,
 // caller-owned regular file first.
 //
-// The record is staged and renamed like SetExpectedClusters: the temp
-// file is created exclusively (0600) in the record's own directory, so
-// the rename never crosses a filesystem, and only a fully written file
-// replaces the target. A reader therefore sees the previous complete
-// record or the new one, never partial JSON; a failed write leaves the
-// previous record intact and no temp file behind.
+// The record is staged and renamed exactly like SetExpectedClusters:
+// a reader sees the previous complete record or the new one, never
+// partial JSON; a failed write leaves the previous record intact and
+// no temp file behind.
 func (s *Store) WriteRecord(rec Record) error {
 	dir, err := s.ensureClusterDir(rec.Name)
 	if err != nil {
@@ -553,12 +548,11 @@ func openRootDir(resolved string) (*os.File, error) {
 // delete itself prepared.
 //
 // The pin is the directory, not the name: before every handoff and
-// before the cleanup, the held handle is compared (os.SameFile) with
-// whatever currently sits at the pinned path. A rename carries
-// identity along; a replacement at the same path is a refusal, and so
-// is a pinned root that went missing — recreating it would strand the
-// original, credentials included, wherever it was moved to. The
-// caller owns the handle's lifetime: Close releases it, and the delete
+// the cleanup, the held handle is compared (os.SameFile) with
+// whatever sits at the pinned path. A rename carries identity along;
+// a replacement at the same path is a refusal, and so is a pinned
+// root that went missing — recreating it would strand the original,
+// credentials included. Close releases the handle, and the delete
 // operation must call it on every return path. The pin makes a
 // replacement detectable, not impossible; callers should serialize
 // create and delete for the same prefix.
@@ -652,15 +646,7 @@ func (s *Store) requirePinnedResolution(root string) error {
 // provider is invoked, and the directory is ensured so kind's locking
 // never creates a missing parent 0755. The path is always explicit —
 // kind would otherwise fall back to the user's default kubeconfig.
-//
-// The path is pinned to the tree this removal verified — to the
-// directory, not just the pathname. With a root verified up front, the
-// configured state root must still resolve to exactly that tree (see
-// requirePinnedResolution). With no state at the start, the first
-// handoff prepares the tree itself, exclusively; later handoffs act on
-// the capture without consulting the state root again. Every handoff
-// checks the pinned root is still the directory it was (see
-// requirePinnedRoot).
+// The handoff follows the removal's pin rules (see Removal).
 func (r *Removal) KubeconfigPath(name string) (string, error) {
 	if r.root == "" {
 		root, err := r.store.prepareRoot()
@@ -693,12 +679,9 @@ func (r *Removal) KubeconfigPath(name string) (string, error) {
 
 // Record returns the cluster's record read through the tree this
 // removal is pinned to. found is false when no record exists; that is
-// not an error. The read is pinned and read-only: a removal that
-// captured no root (no state existed) holds no records, and the tree
-// is checked against the held handle first — a replaced or gone root
-// is a refusal, never a silent switch to whatever now sits at the
-// pinned path. Nothing is created, so a delete that has proven
-// nothing yet leaves no state behind.
+// not an error. The read is read-only — nothing is created, so a
+// delete that has proven nothing yet leaves no state behind; the
+// pin's refusals follow Removal's rules.
 func (r *Removal) Record(name string) (rec Record, found bool, err error) {
 	if r.root == "" {
 		return Record{}, false, nil
@@ -798,13 +781,11 @@ func (r *Removal) requireSameEntry(cur os.FileInfo) error {
 // so the caller can fix what the refusal named and call Remove again;
 // releasing the pin is the caller's job (Close).
 //
-// The pinned tree is identified before anything else: already gone means
-// nothing to remove (a no-op, never a recreation), and a different
-// directory at the pinned path is a refusal that leaves every tree in
-// place — removing the replacement would report success while erasing
-// state this removal never verified. A root verified up front must also
-// still be what the configured state root resolves to. A captured root
-// is removed as it stands; a removal that never got a root removes
+// Already gone means nothing to remove (a no-op, never a recreation);
+// a different directory at the pinned path is a refusal that leaves
+// every tree in place — removing the replacement would report success
+// while erasing state this removal never verified. A captured root is
+// removed as it stands; a removal that never got a root removes
 // nothing. The tree is re-verified — chain, policies, and marker —
 // immediately before the removal; those steps are sequential, not
 // atomic, so a substitution between them is caught by the held handle

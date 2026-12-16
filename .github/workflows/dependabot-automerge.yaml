@@ -1,0 +1,50 @@
+# Auto-merge (squash) for Dependabot's version-update PRs: ask GitHub
+# to merge the PR automatically once its checks pass, so routine
+# dependency bumps land without a human click. This pairs with branch
+# protection and the repository's auto-merge setting, both org-side
+# steps deferred to P4 — until they exist the step below fails softly
+# and Dependabot PRs merge by hand.
+#
+# Security posture:
+#   - pull_request_target is deliberate: the workflow file and its
+#     token grants come from main, never from the PR head, so a PR
+#     cannot edit its way to a write token. ci.yaml's "never
+#     pull_request_target" rule guards jobs that run PR code; this
+#     job runs none.
+#   - The job executes only for PRs authored by dependabot[bot],
+#     never checks out code, and its only input is the PR number from
+#     the trusted event payload.
+#   - No actions are used, so there is nothing to SHA-pin; gh
+#     authenticates with the ephemeral job token.
+name: dependabot-automerge
+
+on:
+  pull_request_target:
+    types: [opened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  automerge:
+    name: enable auto-merge (squash)
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Enabling auto-merge is the PR merge endpoint (contents
+      # write); gh also touches the PR's state (pull-requests
+      # write). Nothing else is granted.
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable auto-merge for the Dependabot PR
+        # Soft-fail: until P4 turns on auto-merge and branch
+        # protection, gh refuses ("auto-merge is not enabled on this
+        # repository") and the PR simply stays open.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr merge --auto --squash "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"

@@ -171,8 +171,8 @@ func TestDialReportsAnOpenBoundary(t *testing.T) {
 func TestDialReportsABrokenInstrument(t *testing.T) {
 	// The control target never resolves: the verdict dial must not
 	// run — a broken probe has no verdict to read. The staged
-	// lookup's error is the false-PASS probe the boundary rounds
-	// pinned: a DNS timeout whose raw text reads "i/o timeout".
+	// lookup's error is the false-PASS probe: a DNS timeout whose
+	// raw text reads "i/o timeout".
 	controlAddr := "control-target.invalid:8080"
 	oldLookup := lookupHost
 	lookupHost = func(string) ([]string, error) {
@@ -288,8 +288,8 @@ func TestDialReportsARefusedVerdict(t *testing.T) {
 
 // The classification the probe protocol reads: a DNS error must never
 // classify as a timeout — a lookup that never reached TCP is a broken
-// probe, not a policy verdict. The timed-out lookup is the review's
-// own probe: its raw error text reads "i/o timeout".
+// probe, not a policy verdict. The timed-out lookup's raw error text
+// reads "i/o timeout".
 func TestClassifyDialErrorSeparatesResolutionFromTCPOutcomes(t *testing.T) {
 	dnsTimeout := &net.DNSError{Err: "i/o timeout", Name: "prometheus-operated.openshift-monitoring.svc", IsTimeout: true}
 	if got := classifyDialError(dnsTimeout); got != "resolve-failed" {

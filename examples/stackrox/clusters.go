@@ -140,25 +140,25 @@ func ensureClusters(ctx context.Context, cfg *config.Config, log *slog.Logger) (
 	return records, kubeconfigs, nil
 }
 
-// openWorkDir prepares the example's private work directory, where the
-// chart archives are extracted and the secret values files are
-// written. It sits beside kind-ocp's state root, and deliberately
-// neither inside it (`kind-ocp delete` removes that tree, credentials
+// openWorkDir prepares the example's private work directory, where
+// the chart archives are extracted and the secret values files are
+// written. It sits beside kind-ocp's state root, deliberately neither
+// inside it (`kind-ocp delete` removes that tree, credentials
 // included) nor under the system temporary directory (a predictable
 // path there has substitutable parents, and tmp reaping would
 // invalidate the reused admin password).
 //
-// The two trees cannot overlap, and no comparison enforces that — the
-// construction does. The state root is resolved first, and the
-// workspace is derived from it: the resolved state base's own sibling,
-// holding one per-prefix directory, entered through the same walk the
-// state store uses (fscheck.WalkDirNames) with alias following
-// disabled, so a symlink at the workspace base or leaf is refused
-// outright. That closes the case-insensitive hole a spelling check
-// cannot: on macOS volumes, `State` and `state` are one directory
-// while remaining two strings, so an alias at the workspace base
-// naming the state root in the other case pointed the credentials
-// into the tree `kind-ocp delete` removes.
+// The two trees cannot overlap — the construction enforces it, not a
+// comparison. The state root is resolved first and the workspace
+// derived from it: the state base's own sibling, one per-prefix
+// directory, entered through the same walk the state store uses
+// (fscheck.WalkDirNames) with alias following disabled, so a symlink
+// at the workspace base or leaf is refused outright. That closes the
+// case-insensitive hole a spelling check cannot: on macOS volumes
+// `State` and `state` are one directory while remaining two strings,
+// so an alias at the workspace base naming the state root in the
+// other case pointed the credentials into the tree `kind-ocp delete`
+// removes.
 func openWorkDir(cfg *config.Config) (string, error) {
 	stateBase, err := fscheck.ResolveDir(cfg.StateRoot)
 	if err != nil {
@@ -177,11 +177,10 @@ func openWorkDir(cfg *config.Config) (string, error) {
 // base's own name with this suffix.
 const workDirSuffix = "-stackrox-example"
 
-// workDirBaseName names the work directory's base for a state base.
-// This is the one derivation of the workspace's name — openWorkDir's
-// creating walk and the startup override check (workspaceBase) both
-// name the workspace through it, so the tree the check refuses and
-// the tree the run rewrites are the same tree.
+// workDirBaseName names the work directory's base for a state base —
+// the one derivation: openWorkDir's creating walk and the startup
+// override check (workspaceBase) both use it, so the tree the check
+// refuses and the tree the run rewrites are the same tree.
 func workDirBaseName(stateBase string) string {
 	return filepath.Base(stateBase) + workDirSuffix
 }
@@ -216,12 +215,11 @@ func stateTreePath(stateRoot, prefix string) string {
 }
 
 // refuseValuesOverrideInTree refuses a values override inside one tree
-// the run rewrites. Containment is by directory identity, never by a
+// the run rewrites. Containment is by directory identity, never a
 // string prefix: on a case-insensitive volume (macOS, a supported
 // platform) two spellings that differ by case are one directory while
 // remaining two strings — exactly the shape a prefix comparison would
-// pass. A tree that does not exist matches nothing: no file can be
-// inside it.
+// pass. A tree that does not exist matches nothing.
 func refuseValuesOverrideInTree(path, tree, what string) error {
 	treeInfo, err := os.Stat(tree)
 	if err != nil {

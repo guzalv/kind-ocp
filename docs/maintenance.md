@@ -10,9 +10,7 @@ reason, with the bump instructions for each entry — and, since the
 digest-existence gate, a pinned image digest that no longer resolves
 reports the entry missing or not-anonymously-pullable instead. The
 [pins-stale
-workflow](../.github/workflows/pins-stale.yaml) runs it daily
-(weekly until 2026-12-10, moved after two same-tag re-publishes
-garbage-collected pinned digests within four days); the
+workflow](../.github/workflows/pins-stale.yaml) runs it daily; the
 report lives in the job's run log.
 
 The job is advisory about drift: `make check-pins` exits 0 on any
@@ -88,8 +86,8 @@ a staggered move leaves one layer's live gate red.
   re-decided against the new payload's kube-rbac-proxy component on
   evidence, never moved by default: scan both executables per the
   executable-scan procedure and keep the brancz pin unless the
-  payload's component clears the per-advisory triage (the 2026-12-15
-  decision kept brancz v0.23.1 because the SCOS component vendors
+  payload's component clears the per-advisory triage (the standing
+  decision keeps brancz v0.23.1 because the SCOS component vendors
   the reachable x/net set; the reason lives in
   `internal/layers/machineconfig/pins.go` and PLAN §17). Scan all
   four deployed binaries (operator, controller, daemon, server) and
@@ -147,9 +145,8 @@ inherits the security-patch duty that OKD otherwise carries (~1–3
 h/month once automated, with emergency spikes), plus ~2–3 focused
 days of one-time setup.
 
-The mechanics are trial-proven (2026-12-15 study: all three images
-built end-to-end on this VM from the exact payload commits, every
-input pulled anonymously):
+The mechanics are proven end-to-end: all three images build from
+the exact payload commits with every input pulled anonymously.
 
 1. The payload's image-references still name the commits to build —
    the provenance half of check-pins keeps working; only the digest
@@ -185,13 +182,6 @@ input pulled anonymously):
 6. Scan the executables per the executable-scan procedure above
    before any re-pin lands, and record the triage in the PLAN §17
    record.
-
-The full study with the trial evidence and the honest comparison
-against the SCOS and mirror options is machine-local and ephemeral
-(`/tmp/opencode/build-our-own-study.md`, 2026-12-15); the mechanics
-above are the durable part. The trial's three working Dockerfiles
-are kept beside it in `/tmp/opencode/selfbuild-dockerfiles/` while
-/tmp survives.
 
 ## Release binaries
 
@@ -240,10 +230,10 @@ published release, and a tag-scoped delete can hit either. Never
 delete a published release to re-run a build — fix forward with a
 new tag.
 
-## Local gates on the VM
+## Local gates under umask 002
 
-The shipped umask on the opencode-vm is 002. Under it,
-`internal/verify/stackrox`'s values tests fail the state root's
+Under a umask of 002 (some Linux setups ship it), the
+`internal/verify/stackrox` values tests fail the state root's
 group-writable-ancestor refusal. Run local gates with `umask 022`.
 
 ## Lint toolchain

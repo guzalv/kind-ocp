@@ -16,22 +16,23 @@
 // status.ingress. NodePort reachability is not OpenShift router
 // admission and enforces no host or TLS rules: the controller refuses
 // what it cannot carry (edge termination, selectorless backends, a
-// hostless Route with no domain source) instead of silently forwarding
-// a broken contract. The domain for hostless Routes comes from the
-// IngressController default the platform-objects layer applies — this
-// layer's one dependency on it, read live at reconcile time, so a
-// custom profile running route-shim without platform-objects gets a
-// defined refusal (Admitted=False naming the missing source), never an
-// invented domain. The controller never reads or logs Route TLS key
-// material (it decodes only tls.termination), never touches Secrets,
-// and never modifies a Service it does not own.
+// hostless Route with no domain source) instead of silently
+// forwarding a broken contract. The domain for hostless Routes comes
+// from the IngressController default the platform-objects layer
+// applies — this layer's one dependency on it, read live at reconcile
+// time, so a custom profile running route-shim without
+// platform-objects gets a defined refusal (Admitted=False naming the
+// missing source), never an invented domain. The controller never
+// reads or logs Route TLS key material (it decodes only
+// tls.termination), never touches Secrets, and never modifies a
+// Service it does not own.
 //
 // Apply and Verify end in a live self-test probe: a throwaway Route
 // over a serving pod, a client pod fetching the response through the
 // NodePort, and everything cleaned up — including waiting for the
 // garbage collector to remove the owned Service with the deleted
-// Route, which is the ownership design's live proof. Verify also reads
-// the stored RBAC back and fails on drift from the rendered shape:
+// Route, the ownership design's live proof. Verify also reads the
+// stored RBAC back and fails on drift from the rendered shape:
 // server-side apply preserves another field manager's fields, and a
 // broadened Role is a security-relevant drift a passing probe says
 // nothing about.

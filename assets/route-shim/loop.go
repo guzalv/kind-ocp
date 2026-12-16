@@ -1,10 +1,10 @@
 package main
 
 // The loop: poll the watched namespaces, reconcile every Route. One
-// pass lists Routes, and one reconcile re-reads the Route's own inputs
-// (target Service, domain source), so a change anywhere converges
-// within one interval. Errors are logged and retried by the next pass
-// — a running controller heals, it never gives up.
+// pass lists Routes, and one reconcile re-reads the Route's own
+// inputs (target Service, domain source), so a change anywhere
+// converges within one interval. Errors are logged and retried by
+// the next pass — a running controller heals, never gives up.
 
 import (
 	"context"
@@ -132,14 +132,13 @@ func (s *shim) domain(ctx context.Context) (domain, error) {
 
 // resolveFailedDomainRead settles a hostless Route whose domain read
 // failed after its face and its backend settled nothing, under two
-// invariants: a matching owned exposure is preserved — the failed
-// read blocks the replacement's admission, it does not revoke what
-// still serves the backend the Route selects — and once no owned
-// exposure stands, a stored Admitted=True is re-derived as the
-// refusal on every later pass until the status write lands.
-// Anything else found under the derived name is decide's to refuse
-// once the read succeeds, and the read's own failure propagates for
-// the next pass to retry.
+// invariants: a matching owned exposure is preserved (the failed read
+// blocks the replacement's admission, it does not revoke what still
+// serves the Route's backend), and once no owned exposure stands, a
+// stored Admitted=True is re-derived as the refusal on every later
+// pass until the status write lands. Anything else under the derived
+// name is decide's to refuse once the read succeeds; the read's
+// failure propagates for the next pass to retry.
 func (s *shim) resolveFailedDomainRead(ctx context.Context, r route, b backend, readErr error) error {
 	stored, err := s.getService(ctx, r.Metadata.Namespace, shimServiceName(r.Metadata.Name))
 	if err != nil && !isNotFound(err) {
@@ -167,12 +166,12 @@ func (s *shim) resolveFailedDomainRead(ctx context.Context, r route, b backend, 
 // owned NodePort first and says why in the status — never admitted
 // with an exposure standing.
 func (s *shim) reconcileRoute(ctx context.Context, r route) error {
-	// A refusal the Route's own fields name is resolved before any
-	// cluster input is read: neither the backend lookup nor the domain
-	// read can change that verdict, so a failure of either (the
-	// domain-read Role deleted, an apiserver error) must not leave
-	// standing an exposure the Route itself already refuses. The
-	// removal and status paths are the same ones every refusal takes.
+	// A face refusal is resolved before any cluster input is read:
+	// neither the backend lookup nor the domain read can change that
+	// verdict, so a failure of either (the domain-read Role deleted,
+	// an apiserver error) must not leave standing an exposure the
+	// Route itself already refuses. The removal and status paths are
+	// the same ones every refusal takes.
 	if v, refused := routeOnlyRefusal(r); refused {
 		if err := s.removeOwnedService(ctx, r); err != nil {
 			return err
@@ -182,10 +181,10 @@ func (s *shim) reconcileRoute(ctx context.Context, r route) error {
 	// The backend read runs only under a name that can be a Service
 	// name: spec.to.name is the one Route field the CRD leaves
 	// unvalidated beyond nonempty, and the GET interpolates it into
-	// the request path. routeOnlyRefusal above has already refused
-	// every other name; the label check stays as this boundary's own
-	// guard, so the decision layer and the request path each carry
-	// one and weakening either cannot open the lookup.
+	// the request path. routeOnlyRefusal has already refused every
+	// other name; the label check stays as this boundary's own guard,
+	// so decision layer and request path each carry one and weakening
+	// either cannot open the lookup.
 	var svc *serviceSummary
 	if validDNS1123Label(r.Spec.To.Name) {
 		if stored, err := s.getService(ctx, r.Metadata.Namespace, r.Spec.To.Name); err != nil {
@@ -197,12 +196,12 @@ func (s *shim) reconcileRoute(ctx context.Context, r route) error {
 			svc = summary
 		}
 	}
-	// A refusal the backend's own state settles is resolved before the
-	// domain read: no domain value can change it (every refusal's
-	// status carries no host), so a domain read that fails for its
-	// own reasons — the Role deleted, an apiserver error — must not
-	// leave standing an exposure the backend already refuses. The
-	// removal and status paths are the same ones every refusal takes.
+	// A backend refusal is resolved before the domain read: no domain
+	// value can change it (every refusal's status carries no host), so
+	// a domain read that fails for its own reasons — the Role deleted,
+	// an apiserver error — must not leave standing an exposure the
+	// backend already refuses. The removal and status paths are the
+	// same ones every refusal takes.
 	v, b, refused := backendRefusal(r, svc)
 	if refused {
 		if err := s.removeOwnedService(ctx, r); err != nil {
@@ -214,12 +213,12 @@ func (s *shim) reconcileRoute(ctx context.Context, r route) error {
 	if r.Spec.Host == "" {
 		d, err := s.domain(ctx)
 		if err != nil {
-			// The read failed, but the resolved backend is already in
+			// The read failed, but the resolved backend is in
 			// hand: a standing NodePort it no longer serves is drift
-			// this pass can see and revoke, while a matching exposure
-			// is legitimate — the failed read blocks the replacement's
+			// this pass can revoke, while a matching exposure is
+			// legitimate — the failed read blocks the replacement's
 			// admission, it does not revoke what still serves the
-			// backend the Route selects.
+			// Route's backend.
 			return s.resolveFailedDomainRead(ctx, r, b, err)
 		}
 		dom = d
@@ -305,10 +304,9 @@ func (s *shim) updateService(ctx context.Context, r route, stored serviceObject,
 
 // removeOwnedService deletes the NodePort Service this Route owns, so
 // a refused Route leaves no exposure. Only a Service owned by this
-// Route's UID is deleted, with the delete preconditioned on the
-// inspected shape's UID and resourceVersion: a name reused by
-// anything else is never removed by the shim. A Service the Route
-// does not own is left entirely alone.
+// Route's UID is deleted, preconditioned on the inspected shape's UID
+// and resourceVersion: a name reused by anything else is never removed
+// by the shim.
 func (s *shim) removeOwnedService(ctx context.Context, r route) error {
 	stored, err := s.getService(ctx, r.Metadata.Namespace, shimServiceName(r.Metadata.Name))
 	if err != nil {
@@ -324,12 +322,11 @@ func (s *shim) removeOwnedService(ctx context.Context, r route) error {
 }
 
 // deleteOwnedService deletes the owned Service the caller inspected,
-// with the preconditions taken from that inspected shape: the UID is
-// the object's identity, the resourceVersion the version the
-// inspection saw. A Service rewritten under the read — a concurrent
-// repair, a shape re-owned — fails the apiserver's precondition
-// instead of being removed on stale knowledge, and the error
-// propagates for the next pass to re-decide on the current shape.
+// preconditioned on that shape's UID and resourceVersion: a Service
+// rewritten under the read — a concurrent repair, a shape re-owned —
+// fails the apiserver's precondition instead of being removed on
+// stale knowledge, and the error propagates for the next pass to
+// re-decide on the current shape.
 func (s *shim) deleteOwnedService(ctx context.Context, r route, stored serviceObject) error {
 	metadata, _ := stored.raw["metadata"].(map[string]any)
 	uid, _ := metadata["uid"].(string)

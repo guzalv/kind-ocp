@@ -101,8 +101,7 @@ func TestKindLibraryVersion(t *testing.T) {
 // TestKindLibraryVersionRefusesNonRequirements pins the refusal side:
 // only a require directive is a requirement. exclude and replace
 // lines naming the module must not fabricate a pin — an earlier
-// version of the parser returned the excluded version as if required
-// (the tester's increment-1 probe).
+// version of the parser returned the excluded version as if required.
 func TestKindLibraryVersionRefusesNonRequirements(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -132,9 +131,9 @@ func TestKindLibraryVersionRefusesNonRequirements(t *testing.T) {
 
 // TestKindLibraryVersionRefusesAMalformedRequirement pins the parser
 // side of the structural failure: a requirement the go command would
-// refuse is refused here too, rather than being read as a pin (the
-// review round's probes — a token scanner accepted not-a-version and
-// passed literal quotes through as the value).
+// refuse is refused here too, rather than being read as a pin (a
+// token scanner accepted not-a-version and passed literal quotes
+// through as the value).
 func TestKindLibraryVersionRefusesAMalformedRequirement(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -168,9 +167,9 @@ func TestKindLibraryVersionRefusesAMalformedRequirement(t *testing.T) {
 
 // The ambiguity refusal: requirements naming different versions do
 // not resolve to a pin by file order — the inventory is ambiguous and
-// the run fails (a review round found the first version in document
-// order silently reported as the pin). A version listed more than
-// once is not ambiguous.
+// the run fails, where the first version in document order would
+// otherwise be silently reported as the pin. A version listed more
+// than once is not ambiguous.
 func TestKindLibraryVersionRefusesConflictingRequirements(t *testing.T) {
 	cases := []struct {
 		name  string

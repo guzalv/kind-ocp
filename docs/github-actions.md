@@ -16,7 +16,7 @@ the actions' metadata:
 [create](../.github/actions/create/action.yml) and
 [delete](../.github/actions/delete/action.yml). To install a release
 asset in your own step instead of using the actions, see
-[Install](../README.md#install) in the README.
+[Install](../README.md#quick-start) in the README.
 
 ```yaml
 jobs:
