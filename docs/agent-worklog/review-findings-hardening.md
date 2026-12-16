@@ -471,3 +471,12 @@ to adopt foreign clusters; delete held no such proof.
 - The remaining six roadmap items (must-2, must-3, should-8, should-10,
   should-7, should-6) are unchecked in PLAN §7 with their acceptance
   criteria. must-2 has since landed (above).
+
+### Orchestrator note — measurement workflow placed (2026-12-16)
+The pending `.github write blocked` question is answered with option 2
+(the check-pins/cidiag precedent): the orchestrator placed the staged
+file unchanged at `.github/workflows/recipe-measure.yaml` on
+recipe-round. Dispatch the workflow against recipe-round, record the
+five cold-run measurements (cold-create-seconds, peak-disk-kb,
+assertion output) in this worklog, and leave the branch-removal step
+to the orchestrator. Do not write `.github` from the node session.
