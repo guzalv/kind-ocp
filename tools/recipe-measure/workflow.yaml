@@ -1,22 +1,31 @@
 # Temporary measurement workflow for the review should-6 roadmap item
 # (docs/PLAN.md §7): the README's Quick start recipe, run cold on
 # GitHub-hosted runners — one fresh runner per matrix job, no caches,
-# binary built from the dispatched ref. Mirrors ci.yaml's posture:
+# binary built from the pushed ref. Mirrors ci.yaml's posture:
 # SHA-pinned actions, contents: read only, no secrets, ephemeral
 # runners, and nothing is ever uploaded (the state root holds
 # cluster-admin kubeconfigs).
 #
 # STAGED — a flowgraph node session cannot write .github (plugin
 # protection); a normal session moves this file to
-# .github/workflows/recipe-measure.yaml on the recipe-round branch,
-# unchanged, for the hosted measurement runs. It is removed from the
-# branch once the measurements are recorded (the same normal-session
-# path); docs/agent-worklog/review-findings-hardening.md documents
-# the runs and how to reproduce them.
+# .github/workflows/recipe-measure.yaml on the recipe-round branch.
+# The move commit itself fires the five cold runs: GitHub answers
+# workflow_dispatch for a file it has never run with 404 (ci.yaml
+# dispatched against cidiag-round because main registers ci.yaml;
+# repro-stackrox dispatched only after its ci-investigation runs), so
+# the path-scoped push trigger registers the workflow and takes the
+# measurement in one commit. The trigger matches exactly that commit;
+# later pushes to the branch change other files. It is removed from
+# the branch once the measurements are recorded (the same
+# normal-session path); docs/agent-worklog/review-findings-hardening.md
+# documents the runs and how to reproduce them.
 name: recipe-measure
 
 on:
   workflow_dispatch:
+  push:
+    branches: [recipe-round]
+    paths: ['.github/workflows/recipe-measure.yaml']
 
 permissions:
   contents: read

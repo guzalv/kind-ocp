@@ -480,3 +480,24 @@ recipe-round. Dispatch the workflow against recipe-round, record the
 five cold-run measurements (cold-create-seconds, peak-disk-kb,
 assertion output) in this worklog, and leave the branch-removal step
 to the orchestrator. Do not write `.github` from the node session.
+
+### Node note — dispatch 404s until the workflow has run once (2026-12-16)
+The dispatch the note prescribes is impossible as placed:
+`workflow_dispatch` against recipe-round answers 404 (path, name,
+and CLI all tried), because GitHub registers a dispatch-only
+workflow only after it has run at least once and the file exists on
+no default branch. The cited precedents do not carry over: ci.yaml
+dispatched against cidiag-round works because main registers ci.yaml,
+and repro-stackrox dispatched against ci-investigation only after its
+push-triggered runs had registered it. Remedy, staged in
+`tools/recipe-measure/workflow.yaml` and moved into
+`.github/workflows/recipe-measure.yaml` by the orchestrator: the
+placed copy gains a push trigger scoped to
+`branches: [recipe-round]` and
+`paths: [.github/workflows/recipe-measure.yaml]`, so the placement
+commit itself registers the workflow and fires the five cold runs —
+one deviation from the brief's "workflow_dispatch only", which stays
+for post-registration retries. The trigger fires on exactly that one
+commit; every later push to the branch changes other files. The
+posture is unchanged: SHA-pinned actions, `contents: read`, no
+secrets, ephemeral runner, nothing uploaded.
