@@ -3,6 +3,64 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — placement landed (4888408, PR #15, recorded after the cancelled run) + the readCIWorkflow flip to the placed file (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
+
+**Status:** Both committed on the round branch. The placement landed
+in a normal session after run run_00mxpzmxu4_4bb73c284022 was
+cancelled at step 19 — this entry records it because the cancelled
+run's entry was never written. Not merged; PR #15 stays draft.
+
+### What
+- Placement (4888408): `git mv -f tools/ci/workflow-staging.yaml
+  .github/workflows/ci.yaml`; the staging path is gone, the branch
+  pushed, draft PR #15 opened. First sharded run 49800152292 was
+  in flight on that commit as this pass started.
+- `test/integration/ci_contract_test.go`: `readCIWorkflow` serves
+  the placed file alone. A staging copy at the old path is a
+  refusal naming both paths — with the placed file present or not —
+  and the staged body is never returned.
+  `TestReadCIWorkflowPaths` pins all four shapes: staging alone,
+  both present, placed alone (serves), neither. The file-header and
+  function comments now state the placed-file-only contract.
+- Docs: §19's staged-placement paragraph records the landed move
+  and flip (and its "authored" typo); §18's record
+  (docs/design/ci-failure-diagnostics.md) drops the stale
+  staged-wins resolution wording and the stale "four go-test
+  targets" count (seven since the sharding increment); PLAN.md §7
+  splits the third sub-increment — placement+flip checked, the
+  hosted green proof, the red-path probes, and the conditional
+  re-shard left open.
+
+### Why
+A staging copy left beside the placed workflow would make the guard
+validate a file GitHub never runs — the silent-shadow shape the
+design record refuses. With the placement landed, preferring the
+staged copy is no longer the move's convenience; it is a hole, and
+the flip closes it with a refusal.
+
+### How
+`readCIWorkflow` reads the staged path first: any successful read
+is the refusal; `ErrNotExist` falls through to the placed file; any
+other read error fails closed. Neither file present fails naming
+both paths. On this checkout the resolution is placed-serves —
+`TestCIContractHolds` green against the placed file is that proof.
+
+### Testing / verification
+- `go test ./test/integration/ -run 'TestCIContractHolds|
+  TestReadCIWorkflowPaths'` under umask 0022: green.
+- `TestCIContractMutations`: 54/54 subtests refuse their breaks
+  (counted from -v output).
+- `make build test`, `go vet ./...`, `go vet -tags integration
+  ./...`, `make lint` (0 issues), gofmt clean — all under umask
+  0022.
+
+### Follow-ups
+- Hosted green proof on PR #15: the flip commit's pull_request run
+  green, wall clock under 25 m, run URL and per-job timings here.
+- Red-path probes: a single failing shard reddens all three
+  required contexts; a force-cancelled run leaves merging blocked.
+- Re-shard only if the green proof runs 25 m or more.
+
 ## 2026-12-16 — increment 3 (dev share): origin/main merged, merge-key refusal added; placement handed to a normal session (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
 
 **Status:** Committed on the round branch, local only — the placement

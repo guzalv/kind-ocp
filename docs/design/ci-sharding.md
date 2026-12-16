@@ -352,20 +352,20 @@ on every checkout.
 ## Staged placement and hosted proof (increment 3)
 
 Same mechanism as §18: workflow nodes cannot edit `.github` — the
-session protection refuses it — so the new ci.yaml authored at
+session protection refuses it — so the new ci.yaml was authored at
 `tools/ci/workflow-staging.yaml`, and the contract test preferred
-the staged copy while both existed. The placement is a
+the staged copy while both existed. The placement was a
 normal-session move (this round never merges to main itself):
 
     git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
 
 The `-f` overwrites the tracked old workflow; the staging path must
-not survive the move. The committing session then pushes
-`ci-parallel` and opens the PR as a draft. A follow-up commit on the
-branch flips the contract test's `readCIWorkflow` to the placed file
-alone: a staging copy reappearing beside the live workflow must be
-a refusal naming both paths, never a silent shadow of the file
-GitHub runs.
+not survive the move. The committing session pushed `ci-parallel`
+and opened draft PR #15 (commit 4888408). The follow-up commit on
+the branch flipped the contract test's `readCIWorkflow` to the
+placed file alone: a staging copy existing — or reappearing — beside
+the live workflow is a refusal naming both paths, never a silent
+shadow of the file GitHub runs.
 
 The hosted battery is the proof: green, wall clock under ~25 m, with
 the run URL and timings recorded in docs/agent-worklog/ci-sharding.md.

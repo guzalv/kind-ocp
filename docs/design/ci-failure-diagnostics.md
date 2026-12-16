@@ -166,9 +166,9 @@ ephemeral runner.
 
 `test/integration/ci_contract_test.go` is untagged: it runs in
 `make test` (lint-unit) with no Docker, and in the tagged suites. It
-parses the workflow the dual-path resolution returns — the staged
-copy this round, the placed file after the move — and expands the
-Makefile's four go-test targets through `make -n` (dry run:
+parses the placed workflow — a staging copy beside it is a refusal
+naming both paths, never a shadow — and expands the Makefile's
+seven go-test targets through `make -n` (dry run:
 variables and `$$` resolved, nothing executed, `GO` forced so the
 environment cannot change what the guard reads), so the budgets it
 validates are exactly the ones make would run. The expanded command
@@ -214,9 +214,11 @@ deviation from a target's pinned shape — a split filter that is not
 the guard's pattern, an unquoted one, or a target expanding to more
 than one recipe line. Its mutation table proves
 each refusal bites against scratch Makefiles expanded by the same
-make path, and its resolution test pins the
-staged-wins / placed-fallback / neither-present behavior (neither
-present fails naming both paths — the guard never passes vacuously).
+make path, and its resolution test pins the placed-file-only
+behavior: a staging copy — alone or beside the placed file — is a
+refusal naming both paths, the staged body is never returned, and
+neither file present fails the same way (the guard never passes
+vacuously).
 The guard needs `make` on PATH and fails closed without it: a run
 that skipped it would be a green pass that proved nothing.
 
@@ -224,21 +226,20 @@ that skipped it would be a green pass that proved nothing.
 
 Workflow nodes cannot edit `.github` — the session protection
 refuses it (the first attempt at this item stopped at exactly that
-refusal, as it must) — so the new ci.yaml content authored at an
+refusal, as it must) — so the new ci.yaml content was authored at an
 unprotected staging path, `tools/ci/workflow-staging.yaml`, until
-this round's gates passed; then a normal session performs the
+this round's gates passed; a normal session then performed the
 placement:
 
     git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
 
 The `-f` is required, not optional: the destination is a tracked
 file that already exists (the old workflow), and git-mv(1) refuses
-to overwrite an existing destination without it. The placement is a
-MOVE, not a copy — the staging copy must not survive it. Once the
-move lands, the contract test reads the placed file alone and
-refuses a staging copy beside it: a copy left at the staging path
-would otherwise silently shadow the live workflow for the guard —
-a file GitHub never runs.
+to overwrite an existing destination without it. The placement was a
+MOVE, not a copy — the staging copy did not survive it. The contract
+test reads the placed file alone and refuses a staging copy beside
+it: a copy left at the staging path would otherwise silently shadow
+the live workflow for the guard — a file GitHub never runs.
 
 The hosted evidence is two deliberate probes, and both belong in the
 worklog's evidence slot:

@@ -782,7 +782,10 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [ ] **Parallelize the Docker-gated CI battery (ci-parallel round).** Shard `integration core (Docker)` across hosted runners: green battery 64 m → <25 m wall clock. Shards partition, never drop or gate tests (shift-left). The three required contexts (ruleset 29592739) keep their exact names, reporting from wrapper jobs over the shard matrix. Nightly cadence and pinned-input determinism semantics unchanged. Security posture unchanged (§18). Lands as a PR from `ci-parallel`; this round never merges to main itself. Design: docs/design/ci-sharding.md; history: docs/agent-worklog/ci-sharding.md.
   - [x] Per-test measurement (run 49757584125, reconciled with the job wall clock) + shard design record (§19).
   - [x] Makefile shard targets + staged workflow (`tools/ci/workflow-staging.yaml`) + ci contract guard extension, with mutation cases per design §19.
-  - [ ] Placement `git mv` + hosted green proof under ~25 m (orchestrator handoff, after the origin/main merge).
+  - [x] Placement `git mv` (commit 4888408, draft PR #15) + `readCIWorkflow` flip: the placed file serves alone; a staging copy, leftover or reappearance, is a refusal naming both paths.
+  - [ ] Hosted green proof on PR #15: a pull_request run of workflow ci green, wall clock <25 m, run URL and per-job timings in docs/agent-worklog/ci-sharding.md.
+  - [ ] Red-path probes on hosted runs: one failing shard reddens all three required contexts (merging blocked, the failing shard's own check red); a force-cancelled run leaves merging blocked; probe commits reverted, the tip's latest run green.
+  - [ ] Only if the hosted green proof runs ≥25 m: re-shard from a fresh hosted `-v` log by editing `SHARD_*_TESTS` alone (partition invariants and the 21 m content floor hold); fresh green run <25 m recorded.
 
 ## 8. Consumer GitHub Actions — design record
 
