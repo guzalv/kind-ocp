@@ -2,7 +2,7 @@
 
 ## 2026-12-16 — delete ownership: the TLS regression joins the gate that runs it (review P1 × 2 + simplicity, twenty-sixth pass)
 
-**Status:** Landed  **Commits:** b480098, f03c69a (round run_00mxq8onzk_bc4b7aee323b — the review gate's two P1s and simplicity finding on the twenty-fifth pass, fixed forward on main)
+**Status:** Landed  (round run_00mxq8onzk_bc4b7aee323b — the review gate's two P1s and simplicity finding on the twenty-fifth pass, fixed forward on main)
 
 ### What
 - **`make integration` now runs `./internal/provider/kind` alongside
@@ -80,7 +80,7 @@ isolation real against the one ambient variable it had left open.
 
 ## 2026-12-16 — delete ownership: one pin form, proven against a live TLS listener (review P1 + simplicity + P2, twenty-fifth pass)
 
-**Status:** Landed  **Commits:** 418e29b, bb32eeb (round run_00mxq8onzk_bc4b7aee323b — the review gate's P1 and simplicity gate on the twenty-fourth pass, fixed forward on main; the gate's P2 comment precision folded in)
+**Status:** Landed  (round run_00mxq8onzk_bc4b7aee323b — the review gate's P1 and simplicity gate on the twenty-fourth pass, fixed forward on main; the gate's P2 comment precision folded in)
 
 ### What
 - **`internal/provider/kind`: the pin collapses to one form — the
@@ -192,7 +192,7 @@ on. And one pin form is one story to test and document, not two.
 
 ## 2026-12-16 — delete ownership: the pin keeps the context's TLS material (review P1 + P2, twenty-fourth pass)
 
-**Status:** Landed  **Commits:** c35d783, 9f726ec (round run_00mxq8onzk_bc4b7aee323b — the review gate's P1 on the twenty-third pass, fixed forward on main; the gate's P2 folded in)
+**Status:** Landed  (round run_00mxq8onzk_bc4b7aee323b — the review gate's P1 on the twenty-third pass, fixed forward on main; the gate's P2 folded in)
 
 ### What
 - **`internal/provider/kind`: the verified removal's pin keeps the
@@ -327,7 +327,7 @@ a pin to a daemon the CLI cannot talk to.
 
 ## 2026-12-16 — delete ownership: one endpoint binds the verified removal (review P1 + P2, twenty-third pass)
 
-**Status:** Landed  **Commits:** 17f284b, ca5b401 (round run_00mxq8onzk_bc4b7aee323b — the review gate's P1 on the twenty-second pass, fixed forward on main; the gate's P2 folded in)
+**Status:** Landed  (round run_00mxq8onzk_bc4b7aee323b — the review gate's P1 on the twenty-second pass, fixed forward on main; the gate's P2 folded in)
 
 ### What
 - **`internal/provider/kind`: the verified removal resolves one Docker
@@ -467,7 +467,7 @@ confirming read mean one daemon.
 
 ## 2026-12-16 — delete ownership: the rm's own output must acknowledge the removal (review P1 + P2, twenty-second pass)
 
-**Status:** Landed  **Commits:** 6ffb6b8, 4f07345 (round run_00mxq8onzk_bc4b7aee323b — the review gate's P1 on the twenty-first pass, fixed forward on main; the gate's P2 folded in)
+**Status:** Landed  (round run_00mxq8onzk_bc4b7aee323b — the review gate's P1 on the twenty-first pass, fixed forward on main; the gate's P2 folded in)
 
 ### What
 - **`internal/provider/kind`: a verified removal now requires the rm's
@@ -592,7 +592,7 @@ answer that cannot come from a daemon that did not do the removal.
 
 ## 2026-12-16 — delete ownership: the unconfirmed removal refuses (review P1, twenty-first pass)
 
-**Status:** Landed  **Commits:** eb0a833, 5d0ef89 (round run_00mxq8onzk_bc4b7aee323b — the continuation of the P1 delete-ownership round run_00mxpslp24, which ended one cycle short of convergence on its step budget; main fix-forward; closes the reviewer's ninth and final feedback)
+**Status:** Landed  (round run_00mxq8onzk_bc4b7aee323b — the continuation of the P1 delete-ownership round run_00mxpslp24, which ended one cycle short of convergence on its step budget; main fix-forward; closes the reviewer's ninth and final feedback)
 
 ### What
 - **`internal/provider/kind`: a verified removal reports the cluster
@@ -703,7 +703,7 @@ rm, the containers stayed, and the caller erased its records anyway.
 
 ## 2026-12-16 — delete ownership: an empty handoff selection refuses (review P1 + P3, twentieth pass)
 
-**Status:** Landed  **Commits:** 6565d4d, c6d9288 (round run_00mxpslp24_d0d0d0604c12's third review-gate fix pass, main fix-forward; closes the P1 and the P3 the review found against cecddc1)
+**Status:** Landed  (round run_00mxpslp24_d0d0d0604c12's third review-gate fix pass, main fix-forward; closes the P1 and the P3 the review found against cecddc1)
 
 ### What
 - **`internal/provider/kind`: a verified removal refuses on an empty
@@ -821,7 +821,7 @@ was open on exactly that shape.
 
 ## 2026-12-16 — delete ownership: the record-less cache joins the empty-daemon probe (review P1 + simplicity, nineteenth pass)
 
-**Status:** Landed  **Commits:** b20f37a, 8e12d3f (round run_00mxpslp24_d0d0d0604c12's second review-gate fix pass, main fix-forward; closes the P1 and the simplicity gate the review found against 750c0d1)
+**Status:** Landed  (round run_00mxpslp24_d0d0d0604c12's second review-gate fix pass, main fix-forward; closes the P1 and the simplicity gate the review found against 750c0d1)
 
 ### What
 - **`kindocp` + `internal/state`: the empty-daemon probe sees a
@@ -943,7 +943,7 @@ failure point that never changed which bytes the cache held.
 
 ## 2026-12-16 — delete ownership: the publish before the record, the boundary's silence (review P1 × 2 + simplicity, eighteenth pass)
 
-**Status:** Landed  **Commits:** bbc6f72, fd26f3a (round run_00mxpslp24_d0d0d0604c12's review-gate fix pass, main fix-forward; closes the two P1s and the simplicity gate the review found against 9b0935c)
+**Status:** Landed  (round run_00mxpslp24_d0d0d0604c12's review-gate fix pass, main fix-forward; closes the two P1s and the simplicity gate the review found against 9b0935c)
 
 ### What
 - **`kindocp`: a failed cache publish no longer leaves the new pending
@@ -1054,7 +1054,7 @@ failure point that never changed which bytes the cache held.
 
 ## 2026-12-16 — delete ownership: the two-read window closed at the fresh-path state write (security P1 + P2, seventeenth pass)
 
-**Status:** Landed  **Commits:** d2a0787, 811e4bc (round run_00mxpslp24_d0d0d0604c12's security-gate pass, main fix-forward; closes the P1 and P2 the round's security gate found against 3bfafad)
+**Status:** Landed  (round run_00mxpslp24_d0d0d0604c12's security-gate pass, main fix-forward; closes the P1 and P2 the round's security gate found against 3bfafad)
 
 ### What
 - **`kindocp`: a fresh create the guard never probed requires the cache
@@ -1970,7 +1970,7 @@ binaries and those two layers' defaults are amd64-only.
   pins.go) predate this round and are left alone here.
 ## 2026-12-16 — delete ownership: the record-less leftover cache joins the guard (review P1, sixteenth pass)
 
-**Status:** Landed  **Commits:** 3cd4c0d (round run_00mxpslp24_d0d0d0604c12, main fix-forward; closes the P1 the round's review gate found against 6c0d330)
+**Status:** Landed  (round run_00mxpslp24_d0d0d0604c12, main fix-forward; closes the P1 the round's review gate found against 6c0d330)
 
 ### What
 - **`kindocp`: a fresh create over a cache with no record keeps the
@@ -2070,7 +2070,7 @@ binaries and those two layers' defaults are amd64-only.
 
 ## 2026-12-16 — delete ownership: the guard-cleared stale cache displaced before readiness (review P1, fifteenth pass)
 
-**Status:** Landed  **Commits:** ca5a8e1 (round run_00mxpslp24_d0d0d0604c12, main fix-forward; closes the P1 the round's review gate found against c57dab5)
+**Status:** Landed  (round run_00mxpslp24_d0d0d0604c12, main fix-forward; closes the P1 the round's review gate found against c57dab5)
 
 ### What
 - **`kindocp`: the genuinely-gone re-create's pending record stays
@@ -2158,7 +2158,7 @@ binaries and those two layers' defaults are amd64-only.
 
 ## 2026-12-16 — delete ownership: the fresh create's answering-record guard, the probe docs qualified (review P1 + P2, fourteenth pass)
 
-**Status:** Landed  **Commits:** 8d3503c, 66d0a36 (round run_00mxpslp24_d0d0d0604c12, main fix-forward; closes the P1 and the P2 the round's review gate found against f324ac3)
+**Status:** Landed  (round run_00mxpslp24_d0d0d0604c12, main fix-forward; closes the P1 and the P2 the round's review gate found against f324ac3)
 
 ### What
 - **`kindocp`: a fresh create refuses over an answering record.** The
@@ -2268,7 +2268,7 @@ binaries and those two layers' defaults are amd64-only.
 
 ## 2026-12-16 — delete ownership: the probe's static transport, the legacy record's untouched cache (review P1 × 2, thirteenth pass)
 
-**Status:** Landed  **Commits:** 1d6b971, 4de824e (round run_00mxpslp24_d0d0d0604c12, main fix-forward; closes the two P1s the round's review gate found against 866405d)
+**Status:** Landed  (round run_00mxpslp24_d0d0d0604c12, main fix-forward; closes the two P1s the round's review gate found against 866405d)
 
 ### What
 - **`internal/kube`: the delete probe's transport comes from the cached
@@ -2409,7 +2409,7 @@ flow:
 
 ## 2026-12-16 — delete ownership: create's complete-status write joins the tree binding (verify-gate residual, twelfth pass)
 
-**Status:** Landed  **Commits:** 56d66f4 (round run_00mxpn2lpk_564825c62569's third implement pass, main fix-forward; closes the tree-binding residual the round's verify gate found against 7d43fae)
+**Status:** Landed  (round run_00mxpn2lpk_564825c62569's third implement pass, main fix-forward; closes the tree-binding residual the round's verify gate found against 7d43fae)
 
 ### What
 - **Create's complete-status record write resolves through the pinned
@@ -2476,7 +2476,7 @@ flow:
 
 ## 2026-12-16 — delete ownership: the tree binding, verify's container gate, the early publish (review P1 × 3, eleventh pass)
 
-**Status:** Landed  **Commits:** c6db91a, 9f08935, e1a4c69 (round run_00mxpn2lpk_564825c62569's second implement pass, main fix-forward; closes the three cache-path P1s the round's own review gate raised against 8b4a26a..6b0f971)
+**Status:** Landed  (round run_00mxpn2lpk_564825c62569's second implement pass, main fix-forward; closes the three cache-path P1s the round's own review gate raised against 8b4a26a..6b0f971)
 
 ### What
 - **Create and verify bind their whole per-cluster operation to one
@@ -2614,7 +2614,7 @@ flow:
 
 ## 2026-12-16 — delete ownership: full container IDs, staged kubeconfig publishes (review P1 × 2 + simplicity, tenth pass)
 
-**Status:** Landed  **Commits:** 8b4a26a, a6c3c38, 1d008c3 (round run_00mxpn2lpk_564825c62569's implement pass, main fix-forward; closes the two P1s the landing round's review gate raised against a05ac3b..ed731d0)
+**Status:** Landed  (round run_00mxpn2lpk_564825c62569's implement pass, main fix-forward; closes the two P1s the landing round's review gate raised against a05ac3b..ed731d0)
 
 ### What
 - **The ownership lookups and the verified removal use full container
@@ -2741,7 +2741,7 @@ flow:
 
 ## 2026-12-16 — delete ownership: the binding never re-established, the removal never resolves a name (review P1 × 2, ninth pass)
 
-**Status:** Landed  **Commits:** 712cc18, c5dce0f (round run_00mxpab6j1_8ed2146eae6e's implement pass, main fix-forward)
+**Status:** Landed  (round run_00mxpab6j1_8ed2146eae6e's implement pass, main fix-forward)
 
 ### What
 - **Create reuse checks the container binding, never replaces it**
@@ -2865,7 +2865,7 @@ flow:
 
 ## 2026-12-16 — delete ownership: the proof bound to the Docker objects it deletes (review P1 + P2, eighth pass)
 
-**Status:** Landed  **Commits:** d0fc3e1, f8b2126 (round run_00mxpab6j1_8ed2146eae6e's implement pass, main fix-forward)
+**Status:** Landed  (round run_00mxpab6j1_8ed2146eae6e's implement pass, main fix-forward)
 
 ### What
 - **The delete proof now binds the cluster it verifies to the Docker
