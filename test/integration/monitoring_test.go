@@ -844,6 +844,10 @@ func fakeRulesServer(t *testing.T, handler http.HandlerFunc) kubernetes.Interfac
 // into the next tick — success arrives on the second read, after one
 // full 5 s tick.
 func TestAssertRuleGroupLoadedRetriesTransientFailure(t *testing.T) {
+	// Red-path probe for the ci-parallel round: this commit deliberately
+	// fails one shard so a hosted run can prove the wrapper verdicts
+	// redden. The next commit reverts it.
+	t.Fatalf("red-path probe: shard 2 fails by design (reverted by the next commit)")
 	var calls atomic.Int32
 	cs := fakeRulesServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
