@@ -181,16 +181,20 @@ var goTestTargets = []goTestTargetSpec{
 	{shardTargets[2], shardSpec},
 	{shardTargets[3], shardSpec},
 	{proofsTarget, []string{"go", "test", "-tags", "integration", "-count=1", "-v", "-timeout", specTimeout, "-run", "'" + proofPattern + "'", "./test/integration/..."}},
+	{"integration-tls", []string{"go", "test", "-tags", "integration", "-count=1", "-v", "-timeout", specTimeout, "./internal/provider/kind"}},
 }
 
 // workerJobs is the fixed job-to-command mapping the workflow must
-// hold: the three jobs that run the battery's make invocations, each
+// hold: the jobs that run the battery's make invocations, each
 // running exactly one. The guard checks this mapping directly instead
 // of discovering targets in run steps: a step that merely mentions its
 // target while an `if:` skips it on the nightly, or two targets
 // collapsed into one job, must be refusals naming the job — a mention
 // would pass while breaking the split the nightly exists to cover.
-// Changing a job or what it runs means changing this table in the
+// integration-tls is a worker by the same rules (budget, steps,
+// triggers) but is deliberately absent from wrapperNeeds: it is a
+// non-required lane, so the wrappers aggregate the battery without
+// it. Changing a job or what it runs means changing this table in the
 // same commit. goTargets are the make targets whose Go deadlines the
 // job's budget must cover — summed for a plain job, and the maximum
 // for the matrix job, whose every leg runs exactly one.
@@ -203,6 +207,7 @@ var workerJobs = []struct {
 	{"lint-unit", "make build test", []string{"build", "test"}, false},
 	{coreShardJob, "make integration-core-${{ matrix.shard }}", shardTargets, true},
 	{"integration-proofs", "make " + proofsTarget, []string{proofsTarget}, false},
+	{"integration-tls", "make integration-tls", []string{"integration-tls"}, false},
 }
 
 // coreShardName is the matrix job's pinned display name: it carries
@@ -601,9 +606,10 @@ func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []
 		addf("Makefile: %s is in no shard — union over the four shards plus the proofs must be every test in the package; new tests land in the least-loaded shard", name)
 	}
 
-	// The workflow must hold exactly the six jobs of the sharded
-	// design: three workers, each running exactly its mapped make
-	// invocation, and three wrappers owning the required contexts. A
+	// The workflow must hold exactly the seven jobs of the sharded
+	// design: four workers, each running exactly its mapped make
+	// invocation (three battery workers plus the non-required TLS
+	// lane), and three wrappers owning the required contexts. A
 	// job the guard does not know is a refusal too: every job must be
 	// one the guard validates (its budget, its steps, its triggers),
 	// so adding or renaming a job means updating these tables in the
@@ -992,7 +998,7 @@ func TestReadCIWorkflowPaths(t *testing.T) {
 // mutationKnown below must list what it names.
 var mutationMakefile = `GO ?= go
 
-.PHONY: build test integration integration-core-1 integration-core-2 integration-core-3 integration-core-4 integration-proofs
+.PHONY: build test integration integration-core-1 integration-core-2 integration-core-3 integration-core-4 integration-proofs integration-tls
 
 build:
 	$(GO) build -o bin/x ./cmd/x
@@ -1024,6 +1030,9 @@ integration-core-4:
 
 integration-proofs:
 	$(GO) test -tags integration -count=1 -v -timeout 150m -run '$(PROOF_TESTS)' ./test/integration/...
+
+integration-tls:
+	$(GO) test -tags integration -count=1 -v -timeout 10m ./internal/provider/kind
 `
 
 // makeEscape doubles $ for a Makefile literal: the patterns' $ are
@@ -1069,6 +1078,11 @@ const mutationWorkers = `  lint-unit:
     timeout-minutes: 155
     steps:
       - run: make integration-proofs
+  integration-tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - run: make integration-tls
 `
 
 // wrapperFixture renders one wrapper job for the workflow fixture,
