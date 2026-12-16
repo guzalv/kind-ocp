@@ -3,6 +3,47 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — red-path probes: failing shard and force-cancel both redden the required contexts (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
+
+**Status:** Committed on the round branch. Two probe commits pushed to
+PR #15 and reverted; the restored tip is the revert commit 30a90dd
+(empty tree diff against 79d99eb). Merging-blocked evidence is
+GitHub's check data at the exact probe SHAs, not the draft's BLOCKED
+mergeStateStatus: the CLI identity is the ruleset's PR bypass actor,
+and a draft is BLOCKED regardless of checks.
+
+- Failing shard — run 49814322100 at 4079a62:
+  https://github.com/guzalv/kind-ocp/actions/runs/49814322100.
+  The probe commit (4 insertions, one t.Fatalf) failed exactly one
+  test, shard 2's TestAssertRuleGroupLoadedRetriesTransientFailure —
+  the sole red in the leg's log; the guard, lint-unit, shards 1/3/4
+  and the proofs worker all stayed green, fail-fast false letting
+  every shard report. All three required contexts reported FAILURE
+  with GraphQL CheckRun.isRequired(pullRequestNumber:15) = true —
+  "lint and unit tests", "integration core (Docker)",
+  "integration proofs (Docker)" — rollup FAILURE: the checks the
+  ruleset requires on PR #15 all failed at the head SHA, so merging
+  is blocked for any non-bypass actor. The verdict steps ran, not
+  skipped ("battery red: the integration core shards reported
+  failure"), and the failing shard stayed named by its own red check,
+  "integration core shard 2 (Docker)". Wall clock 17 m 27 s
+  (14:01:32Z → 14:18:59Z).
+- Force-cancel — run 49818244516 at 30a90dd, cancelled 95 s in:
+  https://github.com/guzalv/kind-ocp/actions/runs/49818244516.
+  All six workers concluded CANCELLED; the three required contexts
+  still ran and reported FAILURE (isRequired = true, rollup
+  FAILURE), the verdict step naming the cancelled workers ("battery
+  red: the lint and unit tests worker reported cancelled"). Observed:
+  GitHub scheduled the always() wrappers after the workers'
+  cancellation, so a force-cancel reddens the contexts outright —
+  stronger than the contract's allowance, which only required
+  merging to stay blocked with the contexts never green. Either way
+  the required checks failed at the head SHA; merging stays blocked.
+- Exit condition: the battery at the restored tip is byte-identical
+  to 79d99eb, and this commit's run — the tip's latest — must be
+  green (verified post-push, recorded by the gates against the live
+  run).
+
 ## 2026-12-16 — hosted green proof: 19 m 57 s at the PR #15 tip (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
 
 **Status:** Committed on the round branch. Docs-only pass — evidence
@@ -26,8 +67,9 @@ recording; no code, workflow, or Makefile change.
 - Corroboration: 49800152292 (4888408) 21 m 50 s and 49802792989
   (116d9a8) 24 m 28 s, both all-green (same measure: run createdAt →
   final job completed_at). The long pole moves between
-  runs (shard 3: 24 m 16 s there, 15 m 53 s here) — §19's
-  cold-start variance is real. No green run reached 25 m; the
+  runs (shard 3: 24 m 16 s there, 15 m 53 s here) — hosted runtime
+  variance; these timings alone do not show where the added time went.
+  No green run reached 25 m; the
   conditional re-shard increment closes as not triggered.
 - Follow-up for a pass touching test/integration/ci_contract_test.go:
   review P2 (ENOTDIR refusal shape) and P3 (comment trim) remain.

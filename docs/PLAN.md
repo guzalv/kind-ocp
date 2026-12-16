@@ -784,7 +784,7 @@ docs/agent-worklog/ (rules: docs/README.md).
   - [x] Makefile shard targets + staged workflow (`tools/ci/workflow-staging.yaml`) + ci contract guard extension, with mutation cases per design §19.
   - [x] Placement `git mv` (commit 4888408, draft PR #15) + `readCIWorkflow` flip: the placed file serves alone; a staging copy, leftover or reappearance, is a refusal naming both paths.
   - [x] Hosted green proof on PR #15: a pull_request run of workflow ci green, wall clock <25 m, run URL and per-job timings in docs/agent-worklog/ci-sharding.md. Run 49805625516 at e100ed7: 9/9 jobs green, 19 m 57 s.
-  - [ ] Red-path probes on hosted runs: one failing shard reddens all three required contexts (merging blocked, the failing shard's own check red); a force-cancelled run leaves merging blocked; probe commits reverted, the tip's latest run green.
+  - [x] Red-path probes on hosted runs: one failing shard reddens all three required contexts (merging blocked, the failing shard's own check red); a force-cancelled run leaves merging blocked; probe commits reverted, the tip's latest run green. Failing-shard run 49814322100 at 4079a62; force-cancel run 49818244516 at 30a90dd (the revert): all three required contexts FAILURE with isRequired=true at both SHAs.
   - [x] Only if the hosted green proof runs ≥25 m: re-shard from a fresh hosted `-v` log by editing `SHARD_*_TESTS` alone (partition invariants and the 21 m content floor hold); fresh green run <25 m recorded. Not triggered — the proof ran 19 m 57 s (run 49805625516).
 
 ## 8. Consumer GitHub Actions — design record
