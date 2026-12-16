@@ -3,7 +3,7 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
-## 2026-12-16 — red-path probes: failing shard and force-cancel both redden the required contexts (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
+## 2026-12-16 — red-path probes: failing shard and ordinary cancellation redden the required contexts (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
 
 **Status:** Committed on the round branch. Two probe commits pushed to
 PR #15 and reverted; the restored tip is the revert commit 30a90dd
@@ -28,17 +28,21 @@ and a draft is BLOCKED regardless of checks.
   failure"), and the failing shard stayed named by its own red check,
   "integration core shard 2 (Docker)". Wall clock 17 m 27 s
   (14:01:32Z → 14:18:59Z).
-- Force-cancel — run 49818244516 at 30a90dd, cancelled 95 s in:
-  https://github.com/guzalv/kind-ocp/actions/runs/49818244516.
-  All six workers concluded CANCELLED; the three required contexts
-  still ran and reported FAILURE (isRequired = true, rollup
-  FAILURE), the verdict step naming the cancelled workers ("battery
-  red: the lint and unit tests worker reported cancelled"). Observed:
-  GitHub scheduled the always() wrappers after the workers'
-  cancellation, so a force-cancel reddens the contexts outright —
-  stronger than the contract's allowance, which only required
-  merging to stay blocked with the contexts never green. Either way
-  the required checks failed at the head SHA; merging stays blocked.
+- Ordinary cancellation — run 49818244516 at 30a90dd, cancelled 95 s
+  in: https://github.com/guzalv/kind-ocp/actions/runs/49818244516.
+  The completed tool call was `gh run cancel` without `--force` —
+  the ordinary cancel endpoint, not the force endpoint. All six
+  workers concluded CANCELLED; the three required contexts still ran
+  and reported FAILURE (isRequired = true, rollup FAILURE), the
+  verdict step naming the cancelled workers ("battery red: the lint
+  and unit tests worker reported cancelled"). Observed: GitHub
+  scheduled the always() wrappers after the workers' cancellation,
+  so an ordinary cancel reddens the contexts outright — stronger
+  than the contract's allowance for a force-cancel, which only
+  requires merging to stay blocked with the contexts never green.
+  The required checks failed at the head SHA; merging stays blocked.
+  The force-cancel probe (`gh run cancel --force`, a different
+  endpoint) stays open; the entry above records it.
 - Exit condition: the battery at the restored tip is byte-identical
   to 79d99eb, and this commit's run — the tip's latest — must be
   green (verified post-push, recorded by the gates against the live
