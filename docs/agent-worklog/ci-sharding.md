@@ -3,6 +3,49 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — force-cancel probe: the wrappers never report, merging blocked by the unsatisfied ruleset (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
+
+**Status:** Committed on the round branch. Review P1 on the prior
+pass: run 49818244516 was an ordinary `gh run cancel` — the ordinary
+endpoint, not the force endpoint — and the entry below is corrected
+in 2ef67b8. This pass force-cancels a fresh run and records the
+state at its SHA.
+
+- Probe — run 49825872729 at 2ef67b8 (docs-only tip, the battery
+  unchanged):
+  https://github.com/guzalv/kind-ocp/actions/runs/49825872729.
+  All six workers started 14:56:08Z and were running when
+  `gh run cancel --force 49825872729` was submitted at 14:56:32Z —
+  acknowledgment "✓ Request to force cancel workflow 49825872729
+  submitted.", exit 0. Every worker concluded CANCELLED at
+  14:56:33Z (immediate kill, no grace) and the run at 14:56:34Z.
+- Observed, and different from ordinary cancellation: the three
+  always() wrappers were never scheduled. The SHA's check-runs API
+  holds exactly six check runs — the workers, all github-actions,
+  all conclusion cancelled — and zero for the required context
+  names; the PR rollup at that head shows the same six. Run
+  49818244516 (ordinary cancel) scheduled its wrappers after the
+  cancellation and they reported FAILURE; force-cancel does not.
+  The reviewer's concern was correct: ordinary cancellation's red
+  wrappers do not prove the force case.
+- Merging stays blocked, check-specifically: ruleset 29592739
+  (ci-required-on-main, enforcement active) requires exactly
+  "lint and unit tests", "integration core (Docker)",
+  "integration proofs (Docker)" (integration_id 15368). At 2ef67b8
+  none of the three exists as a check run, let alone SUCCESS — the
+  ruleset is unsatisfied, so any non-bypass merge is refused. §19's
+  allowance holds: a force-cancel need not produce a wrapper
+  verdict as long as merging stays blocked.
+- Exit condition: this commit's run — the new tip's — must be green
+  (verified post-push, recorded by the gates against the live run).
+  The prior tip's run 49819020173 (103c4b5) verified green, 9/9,
+  20 m 55 s (createdAt 14:23:57Z → last job 14:44:52Z). Longest
+  green run so far: 24 m 28 s (49802792989 at 116d9a8, 13:02:03Z →
+  13:26:31Z). No green run has reached 25 m; the 788 re-shard item
+  stays closed.
+- Follow-up for a pass touching test/integration/ci_contract_test.go:
+  review P2 (ENOTDIR refusal shape) and P3 (comment trim) remain.
+
 ## 2026-12-16 — red-path probes: failing shard and ordinary cancellation redden the required contexts (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
 
 **Status:** Committed on the round branch. Two probe commits pushed to
