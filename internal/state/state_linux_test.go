@@ -4,6 +4,7 @@ package state
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -11,13 +12,38 @@ import (
 	"testing"
 )
 
+// The probe's guard: only the subprocess re-exec runs the real body.
+const midWriteFailureProbeEnv = "KINDOCP_STATE_MID_WRITE_FAILURE_PROBE"
+
 // The write half of the atomic replace, probed past the staging file's
 // creation: the record's bytes fail against the process's lowered
 // file-size limit while the staging file exists, so only the deferred
 // remove can clean it up. The previous record must survive intact and
 // readable, and no staging file may remain. Linux-only: the probe
 // lowers RLIMIT_FSIZE, whose set/restore semantics differ elsewhere.
+//
+// The probe runs in a subprocess because the lowered limit is
+// process-wide: under plain `go test` the testing framework writes a
+// per-open/getenv log (testlog) in this process, and any such write
+// over the 8-byte limit fails the whole package with "testing: can't
+// write ... testlog.txt: file too large" even though every test
+// passed (nightly 49682070538). The child re-execs this binary
+// without the framework's testlog flag, so the limit poisons nothing
+// but the child. `-count=1` masks the failure the same way, which is
+// why local runs never caught it.
 func TestWriteRecordMidWriteFailureLeavesNoStagingFile(t *testing.T) {
+	if os.Getenv(midWriteFailureProbeEnv) == "1" {
+		writeRecordMidWriteFailureLeavesNoStagingFile(t)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWriteRecordMidWriteFailureLeavesNoStagingFile$", "-test.timeout=60s")
+	cmd.Env = append(os.Environ(), midWriteFailureProbeEnv+"=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the subprocess probe failed: %v\n%s", err, out)
+	}
+}
+
+func writeRecordMidWriteFailureLeavesNoStagingFile(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store := Open(root)
 	if err := store.WriteRecord(Record{Name: "p-1", Status: StatusComplete}); err != nil {
