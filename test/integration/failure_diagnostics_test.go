@@ -59,12 +59,14 @@ type diagnosticsClient struct {
 // The gate is Failed() at the moment cleanup calls Delete: a test that
 // failed names its clusters before they are reclaimed; a test still
 // running (a pre-clean delete) or passing captures nothing, so green
-// logs stay clean and expected-failure tests stay quiet.
-func (c *diagnosticsClient) Delete(ctx context.Context) ([]string, error) {
+// logs stay clean and expected-failure tests stay quiet. Variadic like
+// the embedded Client.Delete so must-1's Recover cleanups (and any
+// future option) route through the capture, not around it.
+func (c *diagnosticsClient) Delete(ctx context.Context, opts ...kindocp.DeleteOptions) ([]string, error) {
 	if c.t.Failed() {
 		c.captureFailureDiagnostics()
 	}
-	return c.Client.Delete(ctx)
+	return c.Client.Delete(ctx, opts...)
 }
 
 // The capture's bounds: a wedged daemon or API must never hold the
