@@ -5,6 +5,140 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-16 — one copyable, low-cost recipe first, measured cold (should-6)
+
+**Status:** Landed  **Commits:** recipe half 3273efe, measurements half this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+### What
+- README Quick start leads with one paste-able block (3273efe): the
+  kept install pipe, a two-layer `api-surface` profile
+  (config-openshift + openshift-api-crds), the platformStatus
+  assertion, `verify`, `delete`. The multi-cluster story moved below
+  it ("More clusters, more layers").
+- A "Measured cost" block follows the recipe's closing paragraph:
+  five cold hosted runs with every value published, what the timer
+  and the disk number cover, the 0-of-5 failure rate, the runner
+  class, provenance, and links to docs/comparisons.md for the
+  pilot's full-profile numbers and the public-vs-private runner
+  pricing — linked, not duplicated.
+- The recipe's profile is the smallest whose assertion reads the
+  real pinned infrastructure CRD, and it passes must-3's plan-time
+  validation: the create ran on every hosted leg, and 3273efe's
+  negative probes refused at plan time with no state created.
+- The measurements, taken by the workflow the orchestrator placed
+  at .github/workflows/recipe-measure.yaml (push trigger and
+  registration deviation: the Node note below). Run
+  [49695191698](https://github.com/guzalv/kind-ocp/actions/runs/49695191698),
+  binary built at 4502f41d2ee71766f5d4e2946adae81deb3f7ded, five
+  matrix jobs, `fail-fast: false`:
+
+  | leg | job id | create s | assertion | peak-disk-kb | job wall clock |
+  |-----|----------------|---------:|-----------|-------------:|----------------|
+  | 1 | 153078567175 | 41 | None | 2445340 | 1m58s |
+  | 2 | 153078566864 | 46 | None | 2445936 | 1m48s |
+  | 3 | 153078567388 | 49 | None | 2447536 | 2m7s |
+  | 4 | 153078567260 | 45 | None | 2447404 | 1m48s |
+  | 5 | 153078567297 | 49 | None | 2447648 | 1m54s |
+
+- What each column covers:
+  - create s — the `create` command alone, start to exit. Every leg
+    was fully cold: fresh ephemeral runner, node image pulled not
+    cached, no state root (the openshift-api-crds cache refetched,
+    fromCache=false), setup-go cache disabled so even the binary
+    build was cold. That build precedes the timer.
+  - assertion — `kubectl get infrastructure cluster -o
+    jsonpath='{.status.platformStatus.type}'`; the step fails on
+    any other value.
+  - peak-disk-kb — root-filesystem use above the runner's
+    pre-create baseline (read after the build step, so build
+    artifacts are excluded), sampled every 5 s from `create`
+    through `verify`. `delete` is outside the window.
+  - job wall clock — checkout and build included.
+- Failure rate: 0 of 5 legs. Create, assertion, `verify`, and
+  `delete` exited 0 on every leg; a failed leg would have published
+  anyway (`fail-fast: false`).
+- Runner class: GitHub-hosted `ubuntu-latest`, ImageOS ubuntu26,
+  image 20261129.15.1, x86_64, one fresh runner per leg.
+- PLAN §7 should-6 checked and collapsed to a pointer.
+
+### Why
+Review should-6: the README led with the full profile's story, so
+the cheapest useful recipe — one cluster answering one real
+OpenShift API assertion — was buried under it. The item also
+demands the recipe's own honest measurements from hosted runs:
+repeated cold-run times, failure rate, runner class, peak disk.
+
+### How
+- This is the round's third node attempt. The two dead attempts'
+  drafts landed as 3273efe (recipe) and 26c5f43 (the item's
+  measurements extension); the tree was clean at 4502f41 and every
+  kept line re-verified against the current README.
+- The recipe's assertion reads `status.platformStatus.type` off the
+  Infrastructure singleton — the field OpenShift-detecting
+  components (StackRox Sensor among them) read, and plain kind
+  cannot answer.
+- The workflow mirrors ci.yaml's posture: SHA-pinned actions,
+  `contents: read`, no secrets, ephemeral runner, nothing uploaded
+  (the state root holds cluster-admin kubeconfigs). A 5 s `df`
+  sampler runs around the create-verify window; the binary builds
+  from the pushed ref.
+- Provenance honesty: the measured binary is the branch build at
+  4502f41, not the released v0.4.0 — the README names the commit.
+
+### Decisions & trade-offs
+- Per-leg values live here; the README publishes every value too,
+  with n stated in both. The worklog adds the job ids and wall
+  clocks.
+- The recipe block itself, install.sh, comparisons.md, and
+  reference.md are untouched by the measurements half. The install
+  block stays byte-identical and fail-closed.
+- buildx: the README claims the recipe needs no buildx plugin. The
+  hosted runs cannot prove that — the ubuntu26 image ships
+  Docker-Buildx 0.39.1. The claim's evidence is the recipe's layer
+  set: create's buildx gate fires only on layers carrying the
+  ImageBuildingLayer marker (kindocp.go), and
+  TestImageBuildingLayers pins that set to exactly monitoring,
+  route-shim, scc-admission. Neither recipe layer is in it.
+
+### Testing / verification
+Every recipe-half claim, re-verified against the hosted logs:
+- assertion prints `None` — `RECIPE_MEASURE assertion-output=None`
+  on all five legs.
+- `verify` all-PASS plus one SKIP, exit 0 — cluster-count PASS,
+  nodes-ready PASS, layer:config-openshift PASS,
+  layer:openshift-api-crds PASS, cross-cluster-nodeport SKIP ("no
+  other verified cluster in this prefix"), "all checks passed", on
+  all five legs.
+- `delete` removes the cluster — "deleted kind-ocp-1" and "state
+  cleared under /home/runner/.local/state/kind-ocp/kind-ocp" on all
+  five legs, step exit 0.
+- state-tree removal — the hosted line above, the tested delete
+  semantics (TestDeleteProvesOwnership and the pinned tree tests),
+  and 3273efe's local run (its commit message records the create
+  through delete verified on the branch binary).
+- Every published number was extracted from the raw job logs by
+  this node (the `RECIPE_MEASURE` lines, five legs) and matches the
+  scope summary: create 41/46/49/45/49, assertion None ×5, disk
+  2445340/2445936/2447536/2447404/2447648.
+- Gates (observed): `go test -count=1 ./...` green; `make lint`
+  0 issues; `go test -count=1 ./tools/release/` green — the
+  measurements block adds no sh block, so the install pins are
+  untouched.
+
+### Follow-ups
+- Reproduction: `workflow_dispatch` against recipe-round is
+  registered now (the placement run registered it). The workflow's
+  removal from the branch — and the staged copy
+  tools/recipe-measure/workflow.yaml — stays with the orchestrator.
+- Remaining unchecked in PLAN §7: should-10 and the P0-2 per-layer
+  image-override increment, both other rounds'.
+- Carried over, unchanged: the 0640-seeded "group-writable kubeconfig"
+  subtest name; weight-0 primary reporting before the alternates
+  error; the integration cleanup swallow
+  (test/integration/route_shim_test.go:125,705); security's
+  future-refusal candidates (spec.httpHeaders.actions, spec.path);
+  the CLI failure-hint printing `--config ''` verbatim.
+
 ## 2026-12-15 — atomic record.json writes (should-8)
 
 **Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)

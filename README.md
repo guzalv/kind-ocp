@@ -66,6 +66,27 @@ The assertion prints `None`. `verify` reports every check PASS
 (one SKIP: the cross-cluster check needs a second cluster), and
 `delete` removes the cluster and the state tree under it.
 
+### Measured cost
+
+Measured cold on GitHub-hosted runners: five runs of the block
+above, one fresh `ubuntu-latest` runner per run (Ubuntu 26.04,
+image `20261129.15.1`, x86_64), binary built at commit `4502f41`
+([the public run](https://github.com/guzalv/kind-ocp/actions/runs/49695191698)).
+
+- Cold `create`: 41, 46, 49, 45, and 49 s. The timer covers the
+  `create` command alone, start to exit, on a fresh runner — no
+  cached node image, no prior kind-ocp state.
+- Failure rate: 0 of 5 runs. Every run created the cluster, printed
+  the assertion's `None`, passed `verify`, and deleted cleanly.
+- Peak disk: 2445340, 2445936, 2447536, 2447404, and 2447648 KB
+  (all about 2.4 GB) — root-filesystem use above the runner's
+  pre-create baseline, sampled every 5 s from `create` through
+  `verify`.
+
+The full profile is a different measurement:
+[Comparisons](docs/comparisons.md) holds the pilot's full-profile
+numbers and the public-vs-private runner pricing distinction.
+
 ### More clusters, more layers
 
 The recipe's profile is one point in the config's range. Profile
