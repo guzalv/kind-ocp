@@ -35,12 +35,6 @@ type WalkOptions struct {
 	// was substituted since.
 	FollowAliases bool
 
-	// ExclusiveRoot (with Create) creates the component at managedFrom
-	// exclusively: a directory that already exists there — or wins the
-	// Mkdir race — is a final refusal, so the walk proceeds only on a
-	// tree it created itself. It rules out pre-existing state only.
-	ExclusiveRoot bool
-
 	// OnManagedRoot, when set, runs right after the component at
 	// managedFrom passes the managed policy, before the walk descends
 	// below it. The state store uses it to mark its root.
@@ -76,43 +70,21 @@ func WalkDirNames(names []string, managedFrom int, o WalkOptions) (string, error
 
 		var info fs.FileInfo
 		var err error
-		if o.ExclusiveRoot && i == managedFrom {
-			// The Mkdir is both check and create: a separate existence
-			// check followed by a create would race with whatever
-			// appears in between.
-			if mkErr := os.Mkdir(next, 0o700); mkErr != nil {
-				if os.IsExist(mkErr) {
-					return "", fmt.Errorf(
-						"directory %s exists but was not created by this operation — kind-ocp will not act on state it did not prepare; re-run the operation",
-						next)
-				}
-				return "", fmt.Errorf("creating directory %s: %w", next, mkErr)
+		info, err = os.Lstat(next)
+		if os.IsNotExist(err) {
+			if !o.Create {
+				return "", fmt.Errorf("%s: %w", next, fs.ErrNotExist)
 			}
-			// next was just created by this walk and is inspected
-			// exactly once, with no retry and no adoption. A
-			// directory substituted after the inspection passes is
-			// not caught here; a caller that must stay pinned holds
-			// the tree open and compares.
+			if err := os.Mkdir(next, 0o700); err != nil && !os.IsExist(err) {
+				return "", fmt.Errorf("creating directory %s: %w", next, err)
+			}
+			// Re-inspect whatever is there now (also after a lost
+			// Mkdir race): only what passes the checks is used.
 			if info, err = os.Lstat(next); err != nil {
 				return "", fmt.Errorf("checking directory %s: %w", next, err)
 			}
-		} else {
-			info, err = os.Lstat(next)
-			if os.IsNotExist(err) {
-				if !o.Create {
-					return "", fmt.Errorf("%s: %w", next, fs.ErrNotExist)
-				}
-				if err := os.Mkdir(next, 0o700); err != nil && !os.IsExist(err) {
-					return "", fmt.Errorf("creating directory %s: %w", next, err)
-				}
-				// Re-inspect whatever is there now (also after a lost
-				// Mkdir race): only what passes the checks is used.
-				if info, err = os.Lstat(next); err != nil {
-					return "", fmt.Errorf("checking directory %s: %w", next, err)
-				}
-			} else if err != nil {
-				return "", fmt.Errorf("inspecting %s: %w", next, err)
-			}
+		} else if err != nil {
+			return "", fmt.Errorf("inspecting %s: %w", next, err)
 		}
 
 		if info.Mode()&fs.ModeSymlink != 0 {

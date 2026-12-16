@@ -194,7 +194,7 @@ ${XDG_STATE_HOME:-$HOME/.local/state}/kind-ocp/<prefix>/
 ├── expected-clusters              # 0600 — the count the last create set out to build
 ├── cache/<layer>/<pin>/…          # 0600 — layers' fetched-content caches, keyed by content pin
 ├── clusters/<name>/kubeconfig     # 0600 — cluster-admin credential
-└── clusters/<name>/record.json    # name, context, profile, layers, node image, instance ID, created
+└── clusters/<name>/record.json    # name, context, profile, layers, node image, instance ID, control-plane container ID, created
 ```
 
 The state root is created `0700` (kubeconfigs are cluster-admin
@@ -218,12 +218,31 @@ Verification and use are the same path: the walk returns the fully-resolved
 directory it verified, and every read, write, provider handoff, and
 recursive cleanup acts on that resolved path — never on the symlinked
 alias it started from, which would leave the verified chain behind.
-`delete` goes one step further for cleanup: it resolves the removable
-root once, before deleting anything, and removes exactly that tree — an
-ancestor alias re-pointed mid-delete is a refusal, not a silent switch
-to whatever the state root resolves to by then. The `kubeconfig`
+`delete` goes one step further: it resolves the removable root once,
+before deleting anything, holds the directory open, and compares that
+handle with whatever sits at the pinned path before every tree read,
+before every cluster deletion, and before the cleanup — a tree replaced
+at the same path mid-delete, a root that went missing, and an ancestor
+alias re-pointed are refusals, never a silent switch to whatever the
+state root resolves to by then. The pre-deletion check re-verifies the
+configured resolution too, so a tree swapped while the proof was
+reading identities stops the run before any cluster is handed to the
+provider — the refusal comes before the destructive handoff, not from
+the cleanup after it. Delete itself writes nothing into the tree, so a
+run whose state root never existed holds no tree and removes nothing. The `kubeconfig`
 re-export hands back the path its post-export verification returned,
-not the one resolved before it.
+not the one resolved before it. `create` and `verify` bind their whole
+per-cluster operation the same way, held handle aside (they publish
+into the tree, so the pin is the resolved root plus a re-check): the
+operation resolves the root once at its start, every record read,
+record write, and kubeconfig publish below resolves through that pinned
+root — never through the configured alias again — and every write first
+re-checks that the configured state root still resolves to exactly the
+pinned tree. A root that resolves elsewhere mid-operation — an ancestor
+alias re-pointed after the record read, while the identity request is
+in flight — refuses the write naming both trees, so bytes one tree's
+record approved can never become another tree's cache, and a record
+approved against one tree is never read from another.
 A restored or shared tree that cannot be verified fails closed with the
 fix in the error; kubeconfigs are likewise refused by the client builder
 (`kube.RESTConfig`) and by `kindocp.Kubeconfig` unless they are private,
@@ -235,7 +254,14 @@ destination, so the refusal has to happen before kind is invoked — and
 the kind provider verifies what kind actually wrote, without repairing
 it (no corrective chmod: kind creates new files at 0600, and a chmod
 through an unverified path would itself be a write outside the
-boundary). `record.json` gets the same treatment in both directions: a
+boundary). Provider output reaches the cache through one gate, the
+pinned-tree publish (`state.Tree.PublishKubeconfig`, §3.5): the source
+must verify as a private,
+caller-owned regular file, the destination is preflighted again, and
+the bytes land by exclusive-create temp file and rename — `record.json`'s
+shape, so a failed publish leaves the previous cache intact and a
+reader never sees a partial file. `record.json` gets the same treatment
+in both directions: a
 read or a write through a symlinked or shared record file is refused.
 
 Refusals carry their remedies. The ancestor policy's write-bit
@@ -296,27 +322,284 @@ reuse or verify compares the live ID against the record's so a same-named
 replacement is never trusted. An unbound record (its create run was
 interrupted before the API answered) is never adopted either: the name
 alone proves nothing, so reuse is rejected and recovery is delete
-(`--recover`) and re-create. `delete` removes every
+(`--recover`) and re-create. The record also carries the cluster's
+**control-plane container ID** (the Docker identity the runtime assigns
+the control-plane node, which nothing the cluster serves can change):
+create binds it together with the instance ID. On reuse the binding is
+checked, never replaced: the identities the reuse check reads come
+through the kubeconfig the live cluster exported (the provider's
+reconcile staged it from the candidate outside the tree), so a matching
+UID is data the candidate served — the recorded container is the only
+independent binding to the Docker objects, and a live container that is
+not the recorded one refuses the reuse instead of authorizing it. A
+record that predates the binding is refused rather than silently
+re-bound, for the same reason: only candidate-served data could vouch
+for the container. A refused reuse writes nothing: the candidate's
+kubeconfig is published into the cache only after both identities match
+the record (§3.5), and the record itself is not rewritten before its
+bindings are re-checked — so the cache keeps naming the endpoint the
+empty-daemon probe below reads, and the records of a cluster that still
+answers elsewhere cannot be erased behind a wrong-context refusal.
+The
+instance ID identifies the cluster's data; the container ID identifies
+the Docker object — `delete` needs both (below), and so does the gate
+`verify` publishes its staged kubeconfig through: the UID the checks
+compare is data the candidate served through its own export, and a
+same-named cluster restored from the same Kubernetes data can report
+the recorded UID under a different control-plane container, so a bound
+record whose live container is not the recorded one FAILs
+`control-plane-container` and stops the cluster's remaining checks
+before the cache is touched. A record predating the binding keeps the
+UID-only check — verify can no more establish the container than
+create can on reuse — but that check is a check, not authorization to
+publish: its match is candidate-served data a same-named restore can
+pass, so for such a record verify publishes the staged kubeconfig only
+where no cache exists and never replaces one. An existing cache stays,
+keeping the endpoint the empty-daemon probe below reads pointed where
+the last approved publish left it. `delete` removes every
 kind cluster whose name has the exact generated shape
 `<prefix>-<positive integer>` — queried from the provisioner, not from
 state, and independent of the current count, so leftovers from a larger
 count go too while overlapping prefixes (`team` vs `team-dev-1`) and
 foreign names are never touched — **and** deletes the whole per-prefix
 state directory. Deletion is proof-required: a live cluster is removed
-only when its state record exists and is bound to the live instance
-(`record.InstanceID` equals the live kube-system UID, read through the
-state-tree kubeconfig). Every matching cluster is proven before
-anything is deleted — the run is all-or-nothing, so the wrong Docker
-context or a same-named foreign cluster leaves both the cluster and
-the local records intact, and one unproven candidate aborts the run
-(wrapping `kindocp.ErrUnproven`) naming `--recover`, the opt-in flag
-that removes every matching cluster without the proof — the recovery
-path for interrupted creates, since a half-created cluster carries no
-record and a run that died before the API answered leaves an unbound
-one; the CLI prints the exact `--recover` command on the refusal.
+only when its state record exists and is bound to the live cluster
+through both identities — the control-plane container the runtime
+reports for the candidate on the selected daemon, and the live
+kube-system UID, read through the
+kubeconfig the provider exports for that candidate — the cluster the
+provisioner would delete; the state-tree
+kubeconfig is not the identity channel for candidates, because it can
+still reach the recorded cluster on another daemon. The container
+comparison is the binding to the Docker objects this run would delete:
+kind's export derives its endpoint and CA from the candidate's own
+control-plane container (kind v0.33.0 takes the endpoint from a
+container label when one is present), so a matching UID alone is data
+the candidate can serve — a foreign candidate can authenticate and
+answer as the recorded instance — while the container ID was assigned
+by the runtime at create and recorded then, so a candidate whose
+control-plane container is not the recorded one refuses before its
+export is even requested. A record whose create predates the container
+binding refuses the plain run too — create does not establish the
+binding on reuse, so the refusal names the confirm-context step and
+`--recover`, which removes both halves. The proof's verified container
+rides through the destructive call itself: the provider's deletion
+selects the cluster's node containers as immutable runtime IDs, refuses
+unless the verified container is among them, and removes exactly those
+IDs without resolving names — kind's own delete enumerates and removes
+nodes by their mutable container name, so a candidate replaced mid-run,
+after its proof or between one deletion and the next, stops the run
+instead of being deleted by name behind the proof. The handoff's three
+calls — selection, removal, confirmation — are bound to one Docker
+connection, resolved once up front and pinned onto every call:
+`--context` with the active context's name, resolved exactly as the
+CLI itself resolves it (a set DOCKER_HOST resolves to the `default`
+context, whose endpoint and TLS settings the CLI then reads from the
+inherited environment) — the form that keeps the context's own CA,
+client credentials, and TLS verification settings, which an
+endpoint-only `-H` pin drops.
+Unpinned, each invocation resolves the active context on its own
+and the context store can change between two calls, and the CLI
+echoes the rm's argument after a successful remove response — an
+rm a mid-run context change rerouted to another daemon could
+remove a different object there and still echo the requested IDs,
+so the echo and the
+confirming read are only meaningful against the one connection the
+selection proved. An empty selection
+at that handoff is the same refusal, never a no-op: the proof
+resolved its context on its own too, so a selection that
+reports nothing after it means the context moved between the proof
+and the handoff or the target did, and the tree stays until a run in
+the intended context re-proves —
+the genuinely-gone cleanup is the run that starts with no candidates,
+which never reaches a handoff. The removal's verdict is not its exit
+status either: a zero exit from the rm is the daemon accepting the
+removal, not completing it, so the rm's own stdout must acknowledge
+every removed ID — docker rm prints each argument only after the
+daemon removes it, while a forced removal of containers the daemon
+does not know exits zero and prints nothing — and one fresh
+selection on the same pinned connection must confirm every removed ID
+is gone before the deletion reports success: that read, not the
+echo, is the verdict. An unacknowledged ID, a
+selection that still reports one (a removal in progress, a wedged
+force-removal), one that errors, or one whose lines are not full
+container IDs is a plain refusal (not the replaced-target one: the
+target was proven and the removal accepted, not confirmed), and the
+tree stays for a re-run. The IDs are
+full ones: the identity lookup and the selection run with `--no-trunc`, and
+the verified boundary refuses any ID that is not a full container ID —
+the docker CLI's truncated form is a prefix, and a prefix resolves to
+whichever container matches, so it can never bind the removal (a record
+written before this discipline carries a truncated binding and refuses
+until the cluster is removed through `--recover`). The exported
+kubeconfig is loaded as foreign data through a restricted reader, never
+as trusted client-go configuration: kind preserves the user fields of
+the admin.conf inside the candidate's control-plane node, so the export
+could carry an exec credential plugin, a host file reference, or a
+candidate-controlled proxy or TLS override; the reader parses the file
+as raw data, accepts only the fields kind's export writes — the https
+server endpoint, the embedded certificate-authority-data, and the
+embedded client-certificate-data and client-key-data — and refuses
+every other field before any credential resolution or transport
+exists, so a candidate cannot execute, read, or route on this machine
+before the ownership comparison refuses the delete. The export boundary
+itself fails fixed: kind's exporter parses the node's admin.conf with a
+YAML parser whose diagnostics quote the input — credential material
+this reader would refuse once loaded, but a forwarded error would
+surface it before any reader runs — so the provider returns a fixed
+diagnostic (cluster name, operator's next step) and the upstream
+detail is dropped at the boundary entirely, log included: the CLI
+renders the provider's log on the same stderr as its refusals, so a
+logged detail would surface there verbatim. The proof and the
+deletion it gates assume the selected Docker daemon stays selected:
+kind's own subprocesses resolve the active context independently, so
+switching the shared Docker context mid-delete invalidates what the
+proof verified (the refusal's wrong-context remedy is the recovery).
+Every matching cluster is proven before
+anything is deleted — the run is all-or-nothing, so a same-named
+foreign cluster leaves both the cluster and the local records intact,
+and so does a wrong Docker context: a candidate it lists fails the
+instance proof, and an empty candidate list falls to the
+recorded-cluster probe below. One mixed shape stays out of scope: a
+daemon that lists a proven candidate while another record's cluster
+lives under a different daemon still cleans the whole tree — the probe
+runs only beside an empty candidate list. One unproven candidate
+aborts the run (wrapping `kindocp.ErrUnproven`) naming its remedy: the
+wrong-context one (`DOCKER_HOST` / docker context) when the live
+cluster is a different instance than the record, and `--recover`, the
+opt-in flag that removes every matching cluster without the proof —
+the recovery path for interrupted creates, since a half-created
+cluster carries no record and a run that died before the API answered
+leaves an unbound one — when removal is intended; the CLI prints the
+exact `--recover` command on the refusal. Each candidate's cached
+kubeconfig is preflighted as tree content before anything is deleted —
+a missing cache is fine, an existing one must be a private,
+caller-owned regular file, in the plain run and in `--recover` alike —
+and the provider's removal is never handed the package-owned cache: the
+verified path never touches any kubeconfig at all (it removes
+containers by ID, and allocates none of the scratch machinery), and the
+name-only `--recover` path is handed a
+scratch kubeconfig path outside the state tree whose file never exists
+— kind's own delete attempts its kubeconfig work first (locking,
+reading, stripping the cluster's entries), removes the nodes even when
+that work fails, and returns the saved error only afterwards, so a
+cache kind can read but not rewrite — an unknown mapping with a null
+key, a read-only mode, a stale lock — would delete the nodes and then
+fail the run, and no read-side preflight could foretell the rewrite.
+The cache's content therefore never gates the deletion; kind reads an
+empty config at the scratch path and writes nothing back, and the whole
+tree is removed on success anyway. When the selected
+daemon lists no matching candidate, a cached kubeconfig that still
+answers — recorded or not — refuses the run instead of letting the
+cleanup erase the tree: an answer means the endpoint the kubeconfig
+names is live, so the selected daemon or context may be the wrong one;
+it does not prove which daemon owns the cluster, or that its identity
+matches the record, and erasing an answering cache removes the only
+local export of a live cluster. The refusal names the wrong-context
+remedy (`DOCKER_HOST` / docker context); a dead kubeconfig beside an
+empty candidate list is the genuinely-gone case, and it keeps cleaning
+up. The probe enumerates caches, not records: a cache with no record
+beside it is the interrupted first create's shape (the fresh path
+publishes its export before the record write, §3.5 step 3, so a run
+that dies or fails between the two leaves an answering cache nothing
+names), and the `kubeconfig` command's export and a lost record's
+leftover are the same shape. That protection presumes every cache in
+the tree names the endpoint of the cluster it was exported from, so
+every writer of the cache upholds
+it: create's fresh path — the shape where the selected daemon lists no
+cluster with the name, whose record write and cache publish would
+otherwise displace an existing record's without any identity
+comparison — probes the existing cache first (§3.5), recorded or not:
+a cache can sit at a generated name with no record beside it (the
+`kubeconfig` command exports one for a cluster it does not manage, and
+a lost record leaves its cache behind), and create would displace that
+one too. An answer refuses the create before anything is provisioned,
+so only a cache whose endpoint is dead, or no cache at all, is ever
+displaced. The guard's daemon list and the provider's own existence
+check inside Create are two reads of the same daemon, and when the
+cluster set changes between them the provider reports a fresh create
+the guard never probed; the fresh path then requires the same verdict
+after provisioning and before its first state write (§3.5 step 1) —
+an answer refuses there with nothing written, naming the unrecorded
+cluster the provider provisioned (the `delete --recover` path is not
+the remedy: it erases the records the refusal preserved), so the
+no-verdict shape never reaches a record write or a cache publish. A
+dead cache displaced with a verdict in hand is replaced before the
+readiness wait and before the pending record replaces the previous one
+(§3.5 step 3), so a failed publish leaves the record and the cache
+exactly as they were — the previous dead cache, or none, the
+genuinely-gone shape a later plain delete keeps cleaning up — and a
+failed record write leaves this run's own live export beside the
+previous record, or beside nothing on a first create; the empty-daemon
+probe reads caches, recorded or not, so that shape refuses the cleanup
+on any daemon instead of arming it — and the
+pending record is never paired with a leftover endpoint; create and
+verify stage the candidate's kubeconfig outside the tree and publish
+it only after the record's identity checks approve it —
+and for a record predating the container binding the UID-only approval
+never replaces an existing cache (the publish runs only where no cache
+exists, the legacy rule above) — and the `kubeconfig` command's
+re-export refuses a live cluster whose control-plane container is not
+the recorded one — a foreign candidate, a same-named restore included,
+never displaces the endpoint the probe reads. The probe is header-based: an answer is the
+receipt of HTTP response headers, and nothing else is examined. One
+bounded GET runs as one RoundTrip through a transport built from the
+cached kubeconfig's current context and its static connection data
+alone (`kube.probeConfig`): the raw parse names one endpoint and its
+embedded TLS material — the certificate authority and the client
+certificate/key pair — and nothing else reaches the transport. No
+ambient fallback exists: an empty or partial kubeconfig names no
+endpoint and reads as dead whatever the environment offers, where the
+general config loader could fall back to in-cluster configuration. No
+external credential is resolved, executed, or sent: an exec credential
+plugin or auth-provider in the file is inert bytes the probe never
+runs (an external helper would otherwise execute on this machine
+before the transport returned a verdict, outside the request's
+deadline), and the embedded client-certificate pair is offered to the
+TLS handshake as static connection material, the way the embedded CA
+is — no file the kubeconfig names is read: a certificate-authority
+path is ignored; only embedded data is used. The operator's ambient
+proxy settings still govern the dial — environment the kubeconfig's
+writer cannot set — and every verdict a proxy can produce lands in the
+standing contract: its refusal to connect reads dead, and any
+response it returns is an answer. No http.Client sits above the
+transport, so no redirect
+decision exists at all — a 3xx is the recorded endpoint's own answer
+and its Location is never even parsed (one RoundTrip is not a promise
+of one transmission: the standard transport may retry an idempotent
+request after certain connection errors, which is fine for this
+read-only probe). The body is closed without
+reading it, so the status code and the body's
+decodability are irrelevant — a 401 or 403 (an endpoint that refuses
+the credential is still live), a 200 whose body no client could
+decode, and a body that dies mid-transmission once the headers
+arrived are all answers, while an endpoint that never returns headers
+reads as dead: connection refused, no route, a failed TLS handshake,
+silence past the probe's own bound — and a downed original daemon too.
+No UID is read at all (the state kubeconfig proves only that the
+cluster is not gone, never who owns it), and a kubeconfig that cannot
+produce a request — absent, unsafe, unparsable, or naming no endpoint
+of its own — names no endpoint to deny, so it reads as dead as well. The refusal is a plain
+error, not
+`ErrUnproven`: `--recover` would erase the records without removing
+any cluster from the selected daemon, so the only real remedy is the
+wrong-context fix the refusal names (the CLI accordingly prints no
+`--recover` command for it). A plain run whose caller canceled
+or timed out keeps the records: a probe abandoned because the
+caller's context ended reads as interrupted, not dead, and
+the run checks its context before the cleanup and refuses to remove
+the state tree once it is done — a check before the cleanup, not a
+guard against a cancel landing inside it (a
+connection failure or the probe's own bound with the caller still
+present still reads as dead, so the genuinely-gone cleanup keeps
+working).
 Records whose clusters are already gone (removed outside kind-ocp)
 are cleaned up with the tree — a run with nothing live and nothing
-provable removes the tree alone. That closes the PoC's stale-state
+provable removes the tree alone, and the probe's cache enumeration is
+by kubeconfig-file presence, never by decoding records, so a damaged
+record cannot strand a genuinely-gone tree behind a JSON error
+(candidate ownership still parses records strictly). That closes the
+PoC's stale-state
 bug: a `create` after `delete` starts from zero. Delete is
 idempotent; absent clusters and absent state are not errors.
 
@@ -327,27 +610,86 @@ resolved and every per-cluster override checked **before** the first cluster
 is provisioned, so a mistake in the last cluster's profile cannot leave
 earlier clusters behind), then for each cluster `<prefix>-<i>`:
 
-1. Provision: if the kind cluster already exists, reuse it (reconcile) — but
-   only when its state record matches the requested node image and profile
+1. Provision. The fresh path is guarded before it: while the selected
+   daemon lists no cluster with the name — the exact shape the provider
+   reports as a fresh create — the cache at that name is probed first
+   (the §3.4 header-receipt liveness check), whether a record sits
+   beside it or not (the `kubeconfig` command can export one for a
+   cluster it does not manage, and a lost record leaves its cache
+   behind); an answer refuses the create before anything is
+   provisioned, because the cluster the kubeconfig reaches still
+   answers on another daemon or context and a fresh create here would
+   strand it behind a replacement record and cache — or, with no
+   record, behind a replacement cache alone — while a dead or absent
+   cache is the genuinely-gone shape and proceeds. The guard's list
+   and the provider's own existence check inside Create are two reads
+   of the same daemon, and the cluster set can change between them: a
+   create the provider then reports as fresh although the list carried
+   the name — the cluster the list saw is gone — runs on with no
+   verdict, so the fresh path requires one after provisioning and
+   before its first state write (the same liveness check): an answer
+   refuses with the record and cache intact and names the unrecorded
+   cluster the provider provisioned (remove it with kind once the
+   contexts are reconciled; `delete --recover` is not the remedy — it
+   erases the records the refusal preserved), while a dead or absent
+   cache carries the guard's `staleCache` verdict into step 3's
+   pre-readiness publish. Then: if the kind
+   cluster already exists, reuse it (reconcile) — but only when its
+   state record matches the requested node image and profile
    and is bound to the live cluster instance; a mismatch (including
    "cluster exists with no record", i.e. unmanaged, an unbound record from
-   an interrupted create, or a same-named replacement of the recorded
+   an interrupted create, a record predating the container binding, or a
+   same-named replacement of the recorded
    instance) is rejected with instructions to delete and re-create, because
    kind-ocp never removes or upgrades applied layers. New clusters are
    created with `CreateWithRetain(true)` so kind keeps a half-created
    cluster instead of silently deleting it on a provisioning error.
-2. Export the kubeconfig into the state dir (kind external endpoint),
+2. Export the kubeconfig to a staging path outside the state tree (kind
+   external endpoint) — fresh creates and reconcile re-exports alike —
    then verify it: the kind provider's post-write check (§3.4) is fatal —
    kind merges into an existing destination and would create a missing
    parent directory 0755. The store's preflight (§3.4) has already
-   refused an unsafe existing destination before kind was invoked, so
-   the verification refuses what kind produced instead of repairing it.
-3. Write the record with status `pending` (managed, this image, this
-   profile) — an honest marker if the run dies partway. On the reuse path
-   it carries the existing record's binding; on the fresh path it is
-   unbound until step 5.
+   refused an unsafe existing *cache* before kind was invoked. The
+   candidate's kubeconfig never enters the tree on this step: publishing
+   it into the cache happens only after the identities bind — in step
+   5, or at step 3 for the export of a cluster this run itself just
+   created, unconditionally, because every path there holds the same
+   dead-cache verdict (step 1's guard, or the verdict step 1 requires
+   when the daemon's cluster set changed mid-run — the genuinely-gone
+   re-create, with a record or without one) — so a foreign same-named
+   candidate cannot
+   displace a kubeconfig that still reaches a live cluster: the
+   recorded one, which the empty-daemon cleanup reads, or an
+   unmanaged cluster's export.
+3. On the fresh path, publish this run's own export into the cache
+   first, then write the record with status `pending` (managed,
+   this image, this profile) — unbound until step 5, an honest marker if
+   the run dies partway — through the operation's pinned tree (§3.4).
+   The publish runs on every fresh path and carries its verdict in
+   hand — step 1's guard, or the verdict the fresh path required when
+   the daemon's cluster set changed between step 1's list and the
+   provider's own existence check (the genuinely-gone re-create,
+   recorded or not) — so a cache that still answers refused the create
+   at one of those probes, and only a dead or absent cache is ever
+   displaced: a readiness failure
+   in step 4 must not leave the pending record paired with an absent
+   cache or with a dead leftover one (the previous cluster's, or a
+   record-less export's), or the empty-daemon cleanup (§3.4) reads the
+   pair as "genuinely gone" and erases it while the cluster this run
+   created still answers. The publish-before-record order is the other
+   half of that invariant: a failed publish leaves the record and the
+   cache exactly as they were — the genuinely-gone shape a later plain
+   delete keeps cleaning up — and a failed record write leaves this
+   run's own live export beside the previous record, or beside nothing
+   on a first create; the empty-daemon probe (§3.4) reads caches,
+   recorded or not, so that shape refuses the cleanup on any daemon
+   instead of arming it. Every other leftover cache keeps its bytes
+   until step 5's identity-checked publish. On the reuse path nothing
+   is written or published here: the existing record already describes the cluster,
+   no mutation has run, and a refusal in the steps below must leave it
+   exactly as it was.
 4. Wait for node readiness: one bounded, context-aware check over the
-   exported kubeconfig (`internal/kube.WaitForNodesReady`), on both the
+   staged kubeconfig (`internal/kube.WaitForNodesReady`), on both the
    created and the reused path, before any layer touches the cluster. kind's
    internal wait is deliberately not used: it logs a timeout and returns
    success. The timeout bounds the whole wait through a deadline context
@@ -355,10 +697,20 @@ earlier clusters behind), then for each cluster `<prefix>-<i>`:
    at the deadline, and an all-Ready answer that arrives after the deadline
    is rejected, not accepted (the poll helper itself would accept a
    post-deadline "done"). Zero nodes is a failure, not a pass.
-5. Bind the record to the cluster instance (kube-system UID) and rewrite it
-   still pending — before any layer runs, so a mid-layer interruption
-   leaves a bound record whose retry converges. A cluster replaced between
-   the reuse check and this binding is rejected here too.
+5. Bind the record to the cluster instance (kube-system UID) and the
+   control-plane container ID, and write it still `pending` — the first
+   write on the reuse path — before any layer runs, so a mid-layer
+   interruption leaves a bound record whose retry converges. On reuse
+   both bindings are checked against the live cluster, never replaced
+   (§3.4): a cluster whose container is not the recorded one — replaced
+   since the reuse check, foreign, or a record that predates the
+   binding — is rejected here too. On the reuse path the staged
+   kubeconfig is then published into the cache (an exclusive-create
+   temp-and-rename copy through the operation's pinned tree, §3.4), so
+   the cache only ever carries a kubeconfig the record's identity
+   checks approved; the fresh path published the same staged bytes at
+   step 3, and the checks in between only read the staged file, so it
+   does not publish again.
 6. Apply each layer from the resolved profile, in registration order, with
    a contextualized logger; each layer decodes its own settings.
 7. Rewrite the record with status `complete`, keeping the binding.
@@ -407,7 +759,13 @@ cross-cluster check (§3.6).
 `verify` runs, per cluster: global checks (all nodes Ready — zero nodes is a
 FAIL; also cross-cluster NodePort reachability), the
 record's instance identity (a same-named replacement FAILs `instance-id`,
-and so does a record that was never bound to an instance), and every
+and so does a record that was never bound to an instance), the
+control-plane container binding for a bound record (the UID the
+identity check compared is data the candidate served, so a live
+container that is not the recorded one FAILs `control-plane-container`
+before the staged kubeconfig can become the cache; a record predating
+the binding keeps the UID-only check and never replaces an existing
+cache, §3.4), and every
 enabled layer's `Verify`. Management state is reported
 explicitly: an existing cluster without a state record FAILs
 `managed-state` (instead of passing vacuously with zero layer checks), and
@@ -416,7 +774,8 @@ are selected by `list`, but every record-derived check (management status,
 create status, instance identity, context, layer list) reads one current
 record snapshot after selection: a record removed mid-verify FAILs
 `managed-state` and stops, and a replaced record is verified as it now is.
-An `instance-id` FAIL stops that cluster's remaining checks: they are
+An `instance-id` or `control-plane-container` FAIL stops that cluster's
+remaining checks: they are
 meaningless against a cluster the record does not describe. Output is
 one line per check: PASS / FAIL (with detail) / SKIP (with reason). Any
 FAIL exits non-zero. `verify <name>…` restricts to named clusters.
@@ -786,6 +1145,35 @@ docs/agent-worklog/ (rules: docs/README.md).
   - [x] Hosted green proof on PR #15: a pull_request run of workflow ci green, wall clock <25 m, run URL and per-job timings in docs/agent-worklog/ci-sharding.md. Run 49805625516 at e100ed7: 9/9 jobs green, 19 m 57 s.
   - [x] Red-path probes on hosted runs: one failing shard reddens all three required contexts (merging blocked, the failing shard's own check red); an ordinary-cancel run and a force-cancelled run each leave merging blocked; probe commits reverted, the tip's latest run green. Failing-shard run 49814322100 at 4079a62: contexts FAILURE with isRequired=true. Ordinary-cancel run 49818244516 at 30a90dd: wrappers still ran, FAILURE with isRequired=true. Force-cancel run 49825872729 at 2ef67b8 (`gh run cancel --force`): wrappers never scheduled, zero required-name check runs at the SHA, ruleset 29592739 unsatisfied — merging blocked for any non-bypass actor.
   - [x] Only if the hosted green proof runs ≥25 m: re-shard from a fresh hosted `-v` log by editing `SHARD_*_TESTS` alone (partition invariants and the 21 m content floor hold); fresh green run <25 m recorded. Not triggered — the proof ran 19 m 57 s (run 49805625516).
+- [x] **Consumer GitHub Actions.** Done — design: docs/design/consumer-github-actions.md; history: docs/agent-worklog/consumer-github-actions.md.
+- [x] **Released-payload pins — provenance, existence gate, newer-payload detector.** Done — design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
+- [x] **OKD/SCOS stream as tracked provenance (check-pins).** Done — design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
+- [x] **The coupled service-ca + machine-config re-pin (§17 branch (d)).** Done — design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
+- [x] **OKD-stream docs record.** Done — history: docs/agent-worklog/released-payload-pins.md (standing record: docs/maintenance.md).
+- [x] **Pins-staleness CI job (check only).** Done — design: docs/design/pins-staleness-job.md; history: docs/agent-worklog/pins-staleness-job.md.
+- [x] **Operator starter: Strimzi (Kafka).** Done — design: docs/design/strimzi-operator-starter.md; history: docs/agent-worklog/strimzi-operator-starter.md.
+- [x] **Release binaries.** Done — design: docs/design/release-binaries.md; history: docs/agent-worklog/release-binaries.md.
+- [x] **OpenShift deployment-mode enablement.** Done — design: docs/design/ocp-deployment-mode.md; history: docs/agent-worklog/ocp-deployment-mode.md.
+- [x] **README rework: general value, CO-neutral defaults.** Done — design: docs/design/readme-rework.md; history: docs/agent-worklog/readme-rework.md.
+- [x] **Service-serving-cert layer (reuse the real service-ca-operator).** Done — design: docs/design/service-serving-cert.md; history: docs/agent-worklog/service-serving-cert.md.
+- [x] **Machine Config Operator layer (reuse the real MCO).** Done — design: docs/design/machine-config-operator.md; history: docs/agent-worklog/machine-config-operator.md.
+- [x] **`list` JSON output.** Done — history: docs/agent-worklog/core-features.md.
+- [x] **Fully parallel create.** Done — history: docs/agent-worklog/core-features.md.
+- [x] **scc-admission watched-namespaces and CO-proof serving-cert fixes.** Done — history: docs/agent-worklog/core-features.md.
+- [x] **openshift/api pin bump to the 5.x-era stable payload.** Done — history: docs/agent-worklog/core-features.md.
+- [x] **Test hygiene: create-failure orphans, the monitoring poll, and daemon checks before heavy gates.** Done — history: docs/agent-worklog/test-hygiene.md.
+- [x] **Pin drifts: the CO dev-feed repin and the StackRox chart pins.** Done — history: docs/agent-worklog/pin-drifts.md.
+- [x] **StackRox proof: the compliance-profile never reports.** Done — history: docs/agent-worklog/stackrox-compliance-proof.md (the 2026-12-12 diagnosis was refuted 2026-12-14: root cause host-disk-full, not an upstream bug).
+- [x] **Narrow the daemon preflight to this suite's own run.** Done — design: docs/design/daemon-preflight.md; history: docs/agent-worklog/daemon-preflight-narrowing.md.
+- [x] **Delete proves ownership (review must-1, 2026-12-15 production-readiness round).** Done — standing design: §3.4; history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Refuse OpenShift behavior the shim cannot provide (review must-2).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Validate the requested feature set before provisioning (review must-3).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Reproducible explicitly-selected inputs (review should-7).** Done — standing behavior: reference.md's Configuration; history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Atomic record.json writes (review should-8).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
+- [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.
+- [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Delete ownership: close the wrong-context gap (review P1 found at the landing's review gate).** Done — standing design: §3.4; history: docs/agent-worklog/review-findings-hardening.md.
 
 ## 8. Consumer GitHub Actions — design record
 

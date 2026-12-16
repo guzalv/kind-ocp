@@ -68,6 +68,10 @@ func newListFixture(t *testing.T) (*cliFakeProvisioner, string) {
 	if err := os.WriteFile(kc6, []byte("kubeconfig"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The counter pins what the command under test touches, so the
+	// fixture's own create does not count: create's fresh-path guard
+	// legitimately lists the daemon before probing the cache.
+	prov.lists = 0
 	return prov, stateRoot
 }
 

@@ -4,9 +4,18 @@ package integration
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -722,10 +731,15 @@ func (r *recordingReport) Logf(format string, args ...any) {
 
 // recProvisioner is a provider.Provisioner that records its calls and
 // touches nothing: the regression drives the real kindocp.Client
-// Delete path with no daemon at all.
+// Delete path with no daemon at all. When serverURL is set,
+// ExportKubeconfig writes a kubeconfig pointing at that API server —
+// the delete proof reads the cluster identity through the exported
+// file, so the subtests that expect a proven delete plant the same
+// server the identity query needs.
 type recProvisioner struct {
-	events *eventLog
-	list   []string
+	events     *eventLog
+	list       []string
+	kubeconfig []byte
 }
 
 func (p *recProvisioner) Create(ctx context.Context, opts provider.CreateOptions) (bool, error) {
@@ -733,8 +747,8 @@ func (p *recProvisioner) Create(ctx context.Context, opts provider.CreateOptions
 	return false, nil
 }
 
-func (p *recProvisioner) Delete(ctx context.Context, name string, kubeconfigPath string) error {
-	p.events.add("provisioner.Delete " + name)
+func (p *recProvisioner) Delete(ctx context.Context, name string, kubeconfigPath string, expectedContainerID string) error {
+	p.events.add("provisioner.Delete " + name + " " + expectedContainerID)
 	return nil
 }
 
@@ -743,8 +757,18 @@ func (p *recProvisioner) List(ctx context.Context) ([]string, error) {
 	return p.list, nil
 }
 
+func (p *recProvisioner) ControlPlaneContainerID(ctx context.Context, cluster string) (string, error) {
+	p.events.add("provisioner.ControlPlaneContainerID " + cluster)
+	return "diag-control-plane", nil
+}
+
 func (p *recProvisioner) ExportKubeconfig(ctx context.Context, name string, path string) error {
 	p.events.add("provisioner.ExportKubeconfig")
+	if p.kubeconfig != nil {
+		if err := os.WriteFile(path, p.kubeconfig, 0o600); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -764,13 +788,46 @@ const diagInstanceUID = "0e556a01-2a04-4d6f-8f68-47cf0d5c7321"
 // reaches it in the subtests that plant this server (an unknown
 // inventory presence skips the API queries), so no event or pod
 // handlers are served.
-func serveDiagAPI(t *testing.T) *httptest.Server {
+// newDiagTLS serves mux over TLS with a self-signed pair the planted
+// kubeconfigs embed — kind's export shape: https server, embedded CA
+// data, embedded client cert and key, never a token or the insecure
+// flag (the delete proof's restricted reader refuses those).
+func newDiagTLS(mux *http.ServeMux) (*httptest.Server, []byte, []byte) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "diag"},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		panic(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	srv.StartTLS()
+	return srv, certPEM, keyPEM
+}
+
+func serveDiagAPI(t *testing.T) (*httptest.Server, []byte, []byte) {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/namespaces/kube-system", serveKubeSystemUID)
-	srv := httptest.NewServer(mux)
+	srv, certPEM, keyPEM := newDiagTLS(mux)
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, certPEM, keyPEM
 }
 
 // serveKubeSystemUID renders the namespace the proof reads: the
@@ -822,6 +879,9 @@ func newDiagnosticsHarness(t *testing.T, prov *recProvisioner, report testReport
 		Layers:     []string{"config-openshift", "olm"},
 		Status:     "pending",
 		InstanceID: diagInstanceUID,
+		// Matches the recProvisioner's ControlPlaneContainerID so the
+		// delete's ownership proof binds the planted record.
+		ControlPlaneContainerID: "diag-control-plane",
 	}
 	if err := store.WriteRecord(rec); err != nil {
 		t.Fatal(err)
@@ -836,19 +896,27 @@ func newDiagnosticsHarness(t *testing.T, prov *recProvisioner, report testReport
 // file instead of exporting through the provider. The TLS skip is for
 // the black-hole listener, which never completes a handshake; against
 // the plain-HTTP test server the flag is inert.
-func plantKubeconfig(t *testing.T, c *diagnosticsClient, serverURL string) {
-	t.Helper()
-	kcPath, err := state.Open(c.StateRoot()).KubeconfigPath(diagPrefix + "-1")
-	if err != nil {
-		t.Fatal(err)
+// diagKubeconfig is the kubeconfig the regression plants and the fake
+// provisioner exports: one cluster pointed at serverURL, TLS skipped
+// (the black-hole listener never handshakes; the flag is inert
+// against the plain-HTTP test server).
+// diagKubeconfig is kind's export shape: embedded CA data, embedded
+// client cert and key, never a token or the insecure flag. The nil-cert
+// form (the black-hole cache plant) keeps the capture-only token
+// shape the proof never reads.
+func diagKubeconfig(serverURL string, certPEM, keyPEM []byte) string {
+	cluster := "    server: " + serverURL + "\n    insecure-skip-tls-verify: true"
+	user := "    token: probe"
+	if certPEM != nil {
+		cluster = "    server: " + serverURL + "\n    certificate-authority-data: " + base64.StdEncoding.EncodeToString(certPEM)
+		user = "    client-certificate-data: " + base64.StdEncoding.EncodeToString(certPEM) + "\n    client-key-data: " + base64.StdEncoding.EncodeToString(keyPEM)
 	}
-	kc := fmt.Sprintf(`apiVersion: v1
+	return fmt.Sprintf(`apiVersion: v1
 kind: Config
 clusters:
 - name: c
   cluster:
-    server: %s
-    insecure-skip-tls-verify: true
+%s
 contexts:
 - name: c
   context:
@@ -858,9 +926,17 @@ current-context: c
 users:
 - name: u
   user:
-    token: probe
-`, serverURL)
-	if err := os.WriteFile(kcPath, []byte(kc), 0o600); err != nil {
+%s
+`, cluster, user)
+}
+
+func plantKubeconfig(t *testing.T, c *diagnosticsClient, serverURL string, certPEM, keyPEM []byte) {
+	t.Helper()
+	kcPath, err := state.Open(c.StateRoot()).KubeconfigPath(diagPrefix + "-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kcPath, []byte(diagKubeconfig(serverURL, certPEM, keyPEM)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -890,7 +966,9 @@ esac`, marker))
 		events := &eventLog{}
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
-		plantKubeconfig(t, client, serveDiagAPI(t).URL)
+		srv, certPEM, keyPEM := serveDiagAPI(t)
+		plantKubeconfig(t, client, srv.URL, certPEM, keyPEM)
+		prov.kubeconfig = []byte(diagKubeconfig(srv.URL, certPEM, keyPEM))
 
 		start := time.Now()
 		if _, err := client.Delete(context.Background()); err != nil {
@@ -935,7 +1013,9 @@ esac`)
 		events := &eventLog{}
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
-		plantKubeconfig(t, client, serveDiagAPI(t).URL)
+		srv, certPEM, keyPEM := serveDiagAPI(t)
+		plantKubeconfig(t, client, srv.URL, certPEM, keyPEM)
+		prov.kubeconfig = []byte(diagKubeconfig(srv.URL, certPEM, keyPEM))
 
 		if _, err := client.Delete(context.Background()); err != nil {
 			t.Fatalf("delete after a failed capture: %v", err)
@@ -991,7 +1071,11 @@ esac`, diagPrefix))
 		if i := events.firstWith("no cached kubeconfig"); i < 0 || i < clusterAt {
 			t.Errorf("the missing kubeconfig cache did not degrade in place after the cluster line; events: %v", events.events)
 		}
-		if events.firstWith("provisioner.ExportKubeconfig") >= 0 {
+		endAt := events.firstWith("=== end failure diagnostics ===")
+		if endAt < 0 {
+			endAt = len(events.events)
+		}
+		if i := events.firstWith("provisioner.ExportKubeconfig"); i >= 0 && i < endAt {
 			t.Errorf("the capture re-exported a kubeconfig through the unbounded provider path; events: %v", events.events)
 		}
 		end := events.firstWith("=== end failure diagnostics ===")
@@ -1044,7 +1128,7 @@ esac`, diagPrefix))
 		events := &eventLog{}
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
-		plantKubeconfig(t, client, "https://"+l.Addr().String())
+		plantKubeconfig(t, client, "https://"+l.Addr().String(), nil, nil)
 
 		start := time.Now()
 		_, err = client.Delete(context.Background())
@@ -1143,7 +1227,7 @@ esac`, diagPrefix))
 				},
 			})
 		})
-		srv := httptest.NewServer(mux)
+		srv, certPEM, keyPEM := newDiagTLS(mux)
 		defer srv.Close()
 
 		fakeDocker(t, fmt.Sprintf(`#!/bin/sh
@@ -1158,7 +1242,8 @@ esac`, diagPrefix))
 		events := &eventLog{}
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
-		plantKubeconfig(t, client, srv.URL)
+		plantKubeconfig(t, client, srv.URL, certPEM, keyPEM)
+		prov.kubeconfig = []byte(diagKubeconfig(srv.URL, certPEM, keyPEM))
 
 		if _, err := client.Delete(context.Background()); err != nil {
 			t.Fatalf("delete after a working-API capture: %v", err)
@@ -1206,7 +1291,9 @@ esac`, marker))
 		events := &eventLog{}
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: false})
-		plantKubeconfig(t, client, serveDiagAPI(t).URL)
+		srv, certPEM, keyPEM := serveDiagAPI(t)
+		plantKubeconfig(t, client, srv.URL, certPEM, keyPEM)
+		prov.kubeconfig = []byte(diagKubeconfig(srv.URL, certPEM, keyPEM))
 
 		if _, err := client.Delete(context.Background()); err != nil {
 			t.Fatalf("delete with no capture: %v", err)

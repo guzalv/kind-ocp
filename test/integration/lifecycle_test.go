@@ -356,6 +356,162 @@ func TestCreateDeleteLifecycleMinimal(t *testing.T) {
 	}
 }
 
+// TestDeleteOutOfBandRemovalCleansRecords proves the empty-candidates
+// path live: a cluster removed outside kind-ocp leaves its record and
+// kubeconfig behind with nothing matching on the daemon, and the plain
+// delete still removes the records — the kubeconfig no longer answers,
+// so the run reads genuinely-gone and cleans up instead of refusing.
+func TestDeleteOutOfBandRemovalCleansRecords(t *testing.T) {
+	requireDocker(t)
+	requireCleanDaemon(t)
+	ctx := context.Background()
+	prefix := randomPrefix(t)
+	cluster := prefix + "-1"
+	client, _ := testClient(t, prefix)
+
+	if _, err := client.Delete(ctx); err != nil {
+		t.Fatalf("pre-clean delete: %v", err)
+	}
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
+	if _, err := client.Create(ctx); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// The probe reads the real kind cache — kind's export shape: an
+	// https endpoint, the embedded certificate authority, and the
+	// embedded client pair — so this pins the probe's answered verdict
+	// against a live cluster's own kubeconfig, the same bytes the
+	// delete probe reads below.
+	cache, found, err := client.CachedKubeconfig(cluster)
+	if err != nil || !found {
+		t.Fatalf("cached kubeconfig = (%q, %v, %v), want the published cache", cache, found, err)
+	}
+	answered, perr := kube.EndpointAnswered(ctx, cache)
+	if perr != nil || !answered {
+		t.Fatalf("EndpointAnswered against the live cluster's cache = (%v, %v); the endpoint the record names is live", answered, perr)
+	}
+
+	// Remove the cluster out-of-band: the node container goes away
+	// without kind-ocp, so the daemon lists nothing generated-shaped
+	// while the bound record and its kubeconfig stay behind.
+	out, err := dockerOutput(ctx, "ps", "-a", "--format", "{{.Names}}", "--filter", "name="+cluster)
+	if err != nil {
+		t.Fatalf("listing containers under %s: %v", cluster, err)
+	}
+	names := strings.Fields(out)
+	if len(names) == 0 {
+		t.Fatalf("no container found for %s — the out-of-band removal would prove nothing", cluster)
+	}
+	for _, name := range names {
+		if _, err := dockerOutput(ctx, "rm", "-f", name); err != nil {
+			t.Fatalf("removing %s out-of-band: %v", name, err)
+		}
+	}
+	t.Logf("removed %s out-of-band (%d container(s)); the state tree stays behind", cluster, len(names))
+
+	// The same cache now names a dead endpoint: the probe must read it
+	// as unanswered, so the delete below cleans up genuinely-gone
+	// records instead of refusing behind a live answer.
+	answered, perr = kube.EndpointAnswered(ctx, cache)
+	if perr != nil || answered {
+		t.Fatalf("EndpointAnswered against the removed cluster's cache = (%v, %v); the endpoint is gone, so the probe must read dead", answered, perr)
+	}
+
+	deleted, err := client.Delete(ctx)
+	if err != nil || len(deleted) != 0 {
+		t.Fatalf("plain delete after the out-of-band removal = (%v, %v), want (none, nil)", deleted, err)
+	}
+	if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+		t.Error("the record tree must be removed with nothing live and nothing answering")
+	}
+	if deleted, err := client.Delete(ctx); err != nil || len(deleted) != 0 {
+		t.Errorf("second delete = (%v, %v), want (none, nil)", deleted, err)
+	}
+}
+
+// A corrupted cached kubeconfig must not block delete, and kind's
+// kubeconfig work must never touch the package-owned cache or the
+// user's kubeconfig chain: the provider's delete is handed an explicit
+// scratch path, so kind's remove reads an empty config there, writes
+// nothing back, and the run deletes the nodes and removes the whole
+// tree. The sentinel $KUBECONFIG proves the path was explicit — kind
+// falls back to that chain only when handed an empty path, and it
+// would have stripped this cluster's context from it.
+func TestDeleteOverACorruptCacheHandsKindAScratchPath(t *testing.T) {
+	requireDocker(t)
+	requireCleanDaemon(t)
+	ctx := context.Background()
+	prefix := randomPrefix(t)
+	cluster := prefix + "-1"
+	client, _ := testClient(t, prefix)
+
+	// A sentinel kubeconfig kind must never touch: it carries this
+	// cluster's kind context, so a delete handed an empty path would
+	// strip that context out of it.
+	sentinel := filepath.Join(t.TempDir(), "kubeconfig")
+	sentinelContent := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: kind-%s
+  cluster:
+    server: https://127.0.0.1:6443
+contexts:
+- name: kind-%s
+  context:
+    cluster: kind-%s
+    user: kind-%s
+current-context: kind-%s
+users:
+- name: kind-%s
+  user: {}
+`, cluster, cluster, cluster, cluster, cluster, cluster)
+	if err := os.WriteFile(sentinel, []byte(sentinelContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", sentinel)
+
+	if _, err := client.Delete(ctx); err != nil {
+		t.Fatalf("pre-clean delete: %v", err)
+	}
+	t.Cleanup(func() { _, _ = client.Delete(ctx, kindocp.DeleteOptions{Recover: true}) })
+	if _, err := client.Create(ctx); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// The live trigger, both shapes the review found: a cyclic anchor
+	// the round-3 read preflight caught, and a null-keyed unknown
+	// mapping that read fine but broke kind's rewrite after the nodes
+	// were gone. Neither can gate the run now — nothing decodes the
+	// cache — and kind must delete cleanly through the scratch path.
+	cache := filepath.Join(client.StateRoot(), "clusters", cluster, "kubeconfig")
+	real, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatalf("reading the kind-written cache: %v", err)
+	}
+	corrupt := "a: &x\n  b: *x\nextra:\n  ? ~\n  : v\n" + string(real)
+	if err := os.WriteFile(cache, []byte(corrupt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := client.Delete(ctx)
+	if err != nil || !slices.Equal(deleted, []string{cluster}) {
+		t.Fatalf("plain delete over the corrupt cache = (%v, %v), want the clean deletion", deleted, err)
+	}
+	if _, serr := os.Stat(client.StateRoot()); !os.IsNotExist(serr) {
+		t.Error("state dir must be removed by the delete")
+	}
+	out, err := dockerOutput(ctx, "ps", "-a", "--format", "{{.Names}}", "--filter", "name="+cluster)
+	if err != nil {
+		t.Fatalf("listing containers under %s: %v", cluster, err)
+	}
+	if len(strings.Fields(out)) != 0 {
+		t.Errorf("the node containers must be gone; found %q", out)
+	}
+	if b, rerr := os.ReadFile(sentinel); rerr != nil || string(b) != sentinelContent {
+		t.Errorf("the sentinel kubeconfig was touched; kind must be handed an explicit scratch path (content now %q, err %v)", b, rerr)
+	}
+}
+
 // TestSameNameReplacementRejected exercises the same-name replacement
 // hazard: a cluster deleted through one state root and re-created
 // under the same name through another must not be trusted by the

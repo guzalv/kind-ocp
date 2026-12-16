@@ -391,8 +391,8 @@ func (p *probeOnlyProvisioner) Create(ctx context.Context, opts provider.CreateO
 	return p.inner.Create(ctx, opts)
 }
 
-func (p *probeOnlyProvisioner) Delete(ctx context.Context, name string, kubeconfigPath string) error {
-	return p.inner.Delete(ctx, name, kubeconfigPath)
+func (p *probeOnlyProvisioner) Delete(ctx context.Context, name string, kubeconfigPath string, expectedContainerID string) error {
+	return p.inner.Delete(ctx, name, kubeconfigPath, expectedContainerID)
 }
 
 func (p *probeOnlyProvisioner) List(ctx context.Context) ([]string, error) {
@@ -401,6 +401,10 @@ func (p *probeOnlyProvisioner) List(ctx context.Context) ([]string, error) {
 
 func (p *probeOnlyProvisioner) ExportKubeconfig(ctx context.Context, name string, path string) error {
 	return p.inner.ExportKubeconfig(ctx, name, path)
+}
+
+func (p *probeOnlyProvisioner) ControlPlaneContainerID(ctx context.Context, cluster string) (string, error) {
+	return p.inner.ControlPlaneContainerID(ctx, cluster)
 }
 
 func (p *probeOnlyProvisioner) ProbeTCPFromNode(ctx context.Context, cluster string, addr netip.Addr, port int) error {
