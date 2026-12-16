@@ -33,13 +33,16 @@ import (
 // role set is computed from the live pools the real MCO counted, and
 // an uncounted pool fails the step as a STOP.
 //
-// The run is the slowest in the suite: two full-profile clusters,
-// cold Central/Sensor pulls, the Compliance Operator's own proof, and
-// bounded waits. The Makefile target carries the matching 180 m
-// headroom; CI's integration job allows 90 m, so validating the full
-// suite in CI requires raising that job's timeout-minutes above the
-// suite budget first (the job must outlive the suite's own timeout,
-// which produces the failure output). Alone:
+// The run is the slowest in the suite by far: two full-profile
+// clusters, the Central and Sensor deployments with cold image pulls,
+// the Compliance Operator's own proof (catalog, operator, scanner,
+// and content image pulls, then one ocp4-cis scan to results), and
+// the lifecycle's bounded waits. CI runs this proof in the
+// integration-proofs job (`make integration-proofs`): the proofs'
+// 150 m Go deadline fires before the job's 155 m timeout-minutes and
+// names the running proof, so a red run says what broke — the
+// deadline hierarchy the untagged ci contract test in this package
+// pins. Alone:
 //
 //	go test -tags integration -count=1 -run TestStackRoxSensorRoleDiscovery -v -timeout 120m ./test/integration/
 func TestStackRoxSensorRoleDiscovery(t *testing.T) {
