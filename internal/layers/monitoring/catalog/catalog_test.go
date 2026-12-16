@@ -11,7 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8syaml "sigs.k8s.io/yaml"
 
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
 )
 
 // The committed catalog's own facts, resolved once so every case reads

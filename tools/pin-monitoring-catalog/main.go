@@ -47,9 +47,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/guzalv/kind-ocp/internal/crane"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/catalog"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/internal/crane"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/catalog"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
 )
 
 // The crane pin and the bundle and image pins live in

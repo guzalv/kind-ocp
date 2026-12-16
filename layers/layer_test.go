@@ -6,7 +6,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/guzalv/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/config"
 )
 
 type fakeLayer struct {

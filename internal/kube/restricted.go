@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net/url"
 
-	"github.com/guzalv/kind-ocp/internal/fscheck"
+	"github.com/stackrox/kind-ocp/internal/fscheck"
 
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"

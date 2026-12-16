@@ -106,7 +106,7 @@ inputs:
       Must be a single token of letters, digits, and
       . _ ~ ^ + < > / = - (CR/LF and every workflow-command byte
       refused).
-    default: 'v0.4.3'
+    default: 'v0.4.4'
   go_version:
     description: >-
       Go toolchain for the install; must satisfy the pinned release's
@@ -275,7 +275,7 @@ runs:
         # sanitizer; go's exit status is ko_run_tool's return value.
         install_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-bin"
         mkdir -p "$install_dir"
-        ko_run_tool env GOBIN="$install_dir" go install "github.com/guzalv/kind-ocp/cmd/kind-ocp@${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
+        ko_run_tool env GOBIN="$install_dir" go install "github.com/stackrox/kind-ocp/cmd/kind-ocp@${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
         printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
 
     - name: Create the clusters

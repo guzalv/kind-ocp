@@ -77,8 +77,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/examples/strimzi/olm"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // strimziAPIVersion is the API the workloads live in. The preflight

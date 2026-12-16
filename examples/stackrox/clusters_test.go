@@ -14,10 +14,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/centralapi"
-	"github.com/guzalv/kind-ocp/kindocp"
-	"github.com/guzalv/kind-ocp/provider"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/centralapi"
+	"github.com/stackrox/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/provider"
 )
 
 func mustConfig(t *testing.T, prefix, stateRoot string) *config.Config {

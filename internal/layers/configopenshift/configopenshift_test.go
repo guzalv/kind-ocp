@@ -18,7 +18,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 // The ported asset sets, pinned: the exact contents reviewed in the

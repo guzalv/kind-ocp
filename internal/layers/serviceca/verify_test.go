@@ -23,8 +23,8 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 // b64 PEM-encodes the way Secret data carries it.

@@ -6,8 +6,8 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/examples/strimzi/olm"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
 )
 
 // The names of everything the workload layer owns. Fixed, not options:

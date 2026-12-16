@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/layers/olm"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/layers/olm"
 )
 
 // testKindLibrary is the kind library version the per-checker tests

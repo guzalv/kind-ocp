@@ -15,7 +15,7 @@ package machineconfig
 // (docs/maintenance.md's machine-config procedure), and review the
 // diff like any vendored content.
 
-import "github.com/guzalv/kind-ocp/internal/payload"
+import "github.com/stackrox/kind-ocp/internal/payload"
 
 const (
 	// OperatorRepo is the repository behind the rendered manifests.

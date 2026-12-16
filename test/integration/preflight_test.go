@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guzalv/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/config"
 )
 
 // daemonFullBytes is the advisory reclaimable-bytes ceiling for the

@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/guzalv/kind-ocp/internal/centralapi"
+	"github.com/stackrox/kind-ocp/internal/centralapi"
 )
 
 // The Central REST calls the proof makes beyond deployment: reading

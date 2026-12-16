@@ -16,8 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
-	"github.com/guzalv/kind-ocp/internal/fscheck"
+	"github.com/stackrox/kind-ocp/examples/stackrox/chartpins"
+	"github.com/stackrox/kind-ocp/internal/fscheck"
 )
 
 // The StackRox chart pins live in examples/stackrox/chartpins (an

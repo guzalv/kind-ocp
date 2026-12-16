@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
+	"github.com/stackrox/kind-ocp/examples/stackrox/chartpins"
 )
 
 // productionChartPins builds the charts pin set from the enforcing

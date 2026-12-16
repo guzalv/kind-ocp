@@ -7,8 +7,8 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
-	"github.com/guzalv/kind-ocp/internal/payload"
+	"github.com/stackrox/kind-ocp/internal/layers/openshiftapicrds"
+	"github.com/stackrox/kind-ocp/internal/payload"
 )
 
 // The render's contract, pinned hermetically: the committed sources

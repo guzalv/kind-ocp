@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
 )
 
 // The CO-proof crane source: the GitHub releases listing for

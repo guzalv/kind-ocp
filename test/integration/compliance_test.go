@@ -11,10 +11,10 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/layers/sccadmission"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 // TestComplianceOperatorFitness is the CO fitness proof: the default

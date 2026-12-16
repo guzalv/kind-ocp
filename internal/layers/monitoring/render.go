@@ -15,9 +15,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	"github.com/guzalv/kind-ocp/assets"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/catalog"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/assets"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/catalog"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
 )
 
 // The names of everything the layer installs. Fixed, not options: they

@@ -20,8 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/layers"
 	"gopkg.in/yaml.v3"
 )
 

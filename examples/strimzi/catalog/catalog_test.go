@@ -11,7 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
 )
 
 // The catalog tests pin the committed catalog's contract: the pin

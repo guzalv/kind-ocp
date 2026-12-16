@@ -12,9 +12,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
-	"github.com/guzalv/kind-ocp/internal/crane"
-	"github.com/guzalv/kind-ocp/internal/crane/cranetest"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/internal/crane"
+	"github.com/stackrox/kind-ocp/internal/crane/cranetest"
 )
 
 // The tool's tests are hermetic: the crane runner is an inline

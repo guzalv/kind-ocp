@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
 )
 
 // The monitoring layer's checkable sources, three signals over the

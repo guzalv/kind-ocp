@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/state"
+	"github.com/stackrox/kind-ocp/internal/state"
 )
 
 // newListFixture builds, under one prefix and state root, every cluster

@@ -10,8 +10,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/examples/strimzi/catalog"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // catalogIdentityEnv is the env name that carries the catalog content

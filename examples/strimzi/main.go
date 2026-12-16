@@ -59,12 +59,12 @@ import (
 	"os/signal"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
-	"github.com/guzalv/kind-ocp/examples/strimzi/proof"
-	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
-	"github.com/guzalv/kind-ocp/internal/shell"
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/examples/strimzi/olm"
+	"github.com/stackrox/kind-ocp/examples/strimzi/proof"
+	"github.com/stackrox/kind-ocp/examples/strimzi/workload"
+	"github.com/stackrox/kind-ocp/internal/shell"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 func main() {

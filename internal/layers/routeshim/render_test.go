@@ -14,8 +14,8 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
-	"github.com/guzalv/kind-ocp/assets"
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/assets"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 func envWithSettings(t *testing.T, settingsYAML string) layers.Env {

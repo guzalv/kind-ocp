@@ -23,7 +23,7 @@ import (
 	"io/fs"
 	"os"
 
-	"github.com/guzalv/kind-ocp/internal/shell"
+	"github.com/stackrox/kind-ocp/internal/shell"
 )
 
 // CheckPrivateFile verifies that path is a regular file, owned by the

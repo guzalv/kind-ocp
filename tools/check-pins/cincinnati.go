@@ -15,8 +15,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
-	"github.com/guzalv/kind-ocp/internal/payload"
+	"github.com/stackrox/kind-ocp/internal/layers/openshiftapicrds"
+	"github.com/stackrox/kind-ocp/internal/payload"
 )
 
 // The Cincinnati update graph is the source of several checks, over

@@ -20,10 +20,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/catalog"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/catalog"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the

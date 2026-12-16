@@ -9,9 +9,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/examples/strimzi/catalog"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // FieldManager is the example's server-side-apply ownership identity —

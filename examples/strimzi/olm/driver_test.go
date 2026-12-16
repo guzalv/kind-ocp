@@ -18,7 +18,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
+	"github.com/stackrox/kind-ocp/examples/strimzi/catalog"
 )
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the

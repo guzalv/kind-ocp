@@ -29,12 +29,12 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/builtin"
-	"github.com/guzalv/kind-ocp/internal/layers/olm"
-	"github.com/guzalv/kind-ocp/internal/state"
-	"github.com/guzalv/kind-ocp/layers"
-	"github.com/guzalv/kind-ocp/provider"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/builtin"
+	"github.com/stackrox/kind-ocp/internal/layers/olm"
+	"github.com/stackrox/kind-ocp/internal/state"
+	"github.com/stackrox/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/provider"
 )
 
 // fakeProvisioner is an in-memory provider.Provisioner. Its maps and

@@ -8,7 +8,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/guzalv/kind-ocp/internal/fscheck"
+	"github.com/stackrox/kind-ocp/internal/fscheck"
 )
 
 // The proof's values overrides and its read of the example's one

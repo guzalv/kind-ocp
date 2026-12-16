@@ -5,7 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 func newDeleteCmd(vals *flagValues, build clientBuilder) *cobra.Command {

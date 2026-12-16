@@ -1,6 +1,6 @@
 package serviceca
 
-import "github.com/guzalv/kind-ocp/internal/payload"
+import "github.com/stackrox/kind-ocp/internal/payload"
 
 // The upstream provenance of the layer's managed content. The
 // operator is the real openshift service-ca-operator at a full

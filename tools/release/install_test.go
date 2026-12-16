@@ -40,7 +40,7 @@ const installScript = "../../install.sh"
 // the CI example beside it — and the release tag that example pins.
 const (
 	readmeFile          = "../../README.md"
-	readmeScriptURL     = "https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh"
+	readmeScriptURL     = "https://raw.githubusercontent.com/stackrox/kind-ocp/main/install.sh"
 	readmePinnedVersion = "v0.4.0"
 )
 
