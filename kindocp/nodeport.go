@@ -37,41 +37,14 @@ import (
 // node carries a connect tool, so a pod-based client would force a
 // registry pull).
 //
-// The endpoint is corroborated, never trusted from the cluster's API
-// alone: the objects reporting it inside B are writable by whoever can
-// edit them, so a stale or tampered endpoint could name an unrelated
-// listener and the check would report a PASS that tested nothing — the
-// probe establishes that a listener answered, never which one. The whole
-// endpoint, address and port together, must be one of the control-plane
-// API endpoints the provisioner itself reports
-// (provider.ControlPlaneAPIEndpointResolver) — the runtime's own
-// knowledge, which no in-cluster edit rewrites — and the matched endpoint
-// is the only backend the check ever writes. A provisioner without the
-// capability leaves the check skipped: an uncorroborated reachability
-// answer is never produced.
-//
-// Ownership of the probe's namespace is proven, never assumed. The name is
-// unique to one preparation (a fresh random tail every run), so the probe
-// never writes into a namespace another run — or anyone else — created.
-// Every preparation stamps its namespace with a per-attempt ownership
-// marker (a label only that attempt's create ever set), because a create
-// that errors is not proof nothing was created: the server can persist the
-// namespace and lose the response, and client-go's own retry can turn a
-// committed first attempt into an AlreadyExists. The namespace's UID is
-// the deletion precondition — a namespace replaced under the same name is
-// not this check's to remove — and no deletion's return is taken as proof
-// of absence: the API answers an admission refusal with the same 409 a
-// replacement's UID mismatch produces, and an accepted delete returns
-// while the namespace controller still drains. Every removal is confirmed
-// by reading the name; children carry the same marker and UID proofs.
-//
+// The endpoint the cluster's API reports is corroborated against the
+// provisioner's own report, never trusted in-cluster, and ownership of the
+// probe's namespace is proven, never assumed — see corroborateAPIEndpoint,
+// resolveCheckNamespaceCreate, and cleanNodePortTarget for the guarantees.
 // Like every layer check, this check leaves no state behind: the namespace
-// is deleted and its deletion confirmed on every path — a failed
-// preparation still returns its namespace, and the cleanup covers partial
-// preparations exactly like completed ones — and a cleanup failure FAILs
-// the owning cluster's line, folded into that line's verdict. Cleanup runs
-// under its own bounded context, so a cancelled check still removes what
-// it created.
+// is deleted and its deletion confirmed on every path, a cleanup failure
+// FAILs the owning cluster's line, and the cleanup runs under its own
+// bounded context so a cancelled check still removes what it created.
 const (
 	// crossClusterCheck is the check's name in verify output.
 	crossClusterCheck = "cross-cluster-nodeport"
@@ -244,10 +217,10 @@ func (c *Client) checkCrossClusterNodePort(ctx context.Context, clusters []verif
 		results = append(results, result)
 	}
 
-	// Cleanup: remove the probe namespace from every target, completed
-	// or partial, and confirm it gone. It runs under its own bounded
-	// context — a cancelled check still cleans up after itself — and a
-	// failure here FAILs the owning cluster's line.
+	// Cleanup removes every target's probe namespace, completed or
+	// partial, and confirms it gone, under its own bounded context (a
+	// cancelled check still cleans up). A failure here FAILs the owning
+	// cluster's line.
 	cleanupErrs := make(map[string]error, len(eligible))
 	for _, target := range targets {
 		if err := c.cleanNodePortTarget(target); err != nil {
@@ -299,15 +272,10 @@ func joinErrText(errs []error) string {
 // prepareNodePortTarget creates the probe's own namespace and, inside it,
 // the selectorless NodePort Service plus the EndpointSlice pointing at the
 // cluster's own apiserver endpoint. It returns the node address and the
-// allocated node port a connect should use.
-//
-// The endpoint read from the cluster's API is corroborated as a whole —
-// address and port together — against the control-plane API endpoints the
-// provisioner reports, and the matched endpoint is the only backend the
-// check writes: the objects reporting that endpoint are writable by
-// whoever can edit them, while the probe's answer can name neither the
-// listener nor the node. A mismatch is a refusal with nothing created and
-// nothing dialed.
+// allocated node port a connect should use. The endpoint is corroborated —
+// address and port together — before any probe object exists (see
+// corroborateAPIEndpoint); a mismatch is a refusal with nothing created
+// and nothing dialed.
 //
 // The mutation stays bound to the cluster instance verify validated: the
 // client built here is the one the namespace is created through, the live
@@ -356,8 +324,7 @@ func (c *Client) prepareNodePortTarget(ctx context.Context, peer verifiedCluster
 
 	// Corroborated before any probe object exists: an endpoint the
 	// cluster's API reports is writable in-cluster, so a stale or
-	// tampered one is refused here. The backend the check does write is
-	// the matched, provisioner-owned endpoint.
+	// tampered one is refused before the check writes its backend.
 	backend, err := corroborateAPIEndpoint(ctx, resolver, peer.name, addr, port)
 	if err != nil {
 		return nodePortTarget{}, err
@@ -382,17 +349,13 @@ func (c *Client) prepareNodePortTarget(ctx context.Context, peer verifiedCluster
 	target := attempt.baseTarget(peer, cs, ns.UID)
 
 	// The namespace is confirmed still the created instance before
-	// anything is written into it: children landing in a replacement
-	// would survive the UID-preconditioned delete. The window between
-	// this read and the write cannot be closed by a check; the
-	// children's marker and UIDs cover it at cleanup.
+	// anything is written into it; the window this read cannot close is
+	// what the children's marker and UIDs cover at cleanup.
 	if err := stillOurNamespace(ctx, cs, attempt.name, ns.UID); err != nil {
 		return target, err
 	}
-	// The Service carries the attempt marker like the namespace does:
-	// a child create can lose its response the same way, and the
-	// marker settles at cleanup whether the object under this name is
-	// this check's.
+	// The Service carries the attempt marker like the namespace: a
+	// child create can lose its response the same way.
 	target.svc.issued = true
 	svc, err := cs.CoreV1().Services(nsName).Create(ctx, &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -430,10 +393,9 @@ func (c *Client) prepareNodePortTarget(ctx context.Context, peer verifiedCluster
 	}
 	portName := "check"
 	protocol := corev1.ProtocolTCP
-	// The backend written is the matched, provisioner-owned endpoint,
-	// never the cluster-read values as such: the probe cannot tell
-	// listeners apart, so the published backend stays an endpoint the
-	// runtime configured.
+	// The backend written is the matched, provisioner-owned endpoint:
+	// the probe cannot tell listeners apart, so the published backend
+	// stays an endpoint the runtime configured.
 	portVal := int32(backend.Port())
 	target.slice.issued = true
 	slice, err := cs.DiscoveryV1().EndpointSlices(nsName).Create(ctx, &discoveryv1.EndpointSlice{
@@ -469,8 +431,8 @@ func (c *Client) prepareNodePortTarget(ctx context.Context, peer verifiedCluster
 // checkNamespaceAttempt is one preparation's namespace identity: the
 // unique name the probe writes under, and the per-attempt ownership
 // marker its create stamps onto the namespace. The marker settles an
-// ambiguous create — ownership of a resolved namespace is decided by a
-// value only this attempt stamped, never by the name it happened to use.
+// ambiguous create: ownership is decided by a value only this attempt
+// stamped, never by the name.
 type checkNamespaceAttempt struct {
 	name   string
 	marker string
@@ -513,11 +475,7 @@ func (a checkNamespaceAttempt) baseTarget(peer verifiedCluster, cs kubernetes.In
 // or client-go's retry committing one attempt and surfacing the next one's
 // refusal). One bounded read of the name, under its own context — never
 // the setup's, whose expiry must not break the read that settles what it
-// left behind — decides by the attempt's marker: a namespace carrying it
-// is this attempt's (returned for cleanup under the UID the read
-// observed), one without it is left alone, no namespace means the create
-// did not take effect, and an unreadable one is reported undetermined
-// with the marker a late landing would carry.
+// left behind — decides by the attempt's marker.
 //
 // Deliberately one read, not a retrying resolver: the namespace is
 // scaffolding, not the observation, so a failed preparation fails.
@@ -567,11 +525,10 @@ func stillOurNamespace(ctx context.Context, cs kubernetes.Interface, name string
 
 // apiserverEndpoint extracts the address and port of the apiserver's
 // advertise endpoint from the default kubernetes service's
-// EndpointSlices. The v1 Endpoints API carrying the same data is
-// deprecated (v1.33+), so the slice is the read. Both fields the connect
-// needs are optional in discovery/v1, so every candidate is validated and
-// an exhaustion of candidates is an error — never a zero-value endpoint
-// handed to a connect.
+// EndpointSlices (the v1 Endpoints API carrying the same data is
+// deprecated, v1.33+). Both fields the connect needs are optional in
+// discovery/v1, so every candidate is validated and exhaustion is an
+// error — never a zero-value endpoint handed to a connect.
 func apiserverEndpoint(slices *discoveryv1.EndpointSliceList) (netip.Addr, int32, error) {
 	var problems []string
 	for _, slice := range slices.Items {
@@ -609,16 +566,14 @@ func apiserverEndpoint(slices *discoveryv1.EndpointSliceList) (netip.Addr, int32
 }
 
 // corroborateAPIEndpoint proves the endpoint read from a cluster's own
-// API — the whole endpoint, address and port together — is one of the
-// control-plane API endpoints the provisioner itself reports for that
-// cluster, and returns the matched endpoint: the value the check binds
-// its Service backend to. The match is on the full endpoint, so a
-// corroborated address with a different port is as much a refusal as a
-// foreign address. The cluster-reported port is validated before it is
-// narrowed to the endpoint type (netip.AddrPort carries a uint16): an
-// int32 outside 1-65535 must be refused, never truncated into a value
-// that could match — the provisioner's port plus 2^16 is exactly such a
-// crafted value.
+// API — address and port together — is one of the control-plane API
+// endpoints the provisioner itself reports, and returns the matched
+// endpoint: the value the check binds its Service backend to. The match
+// is on the full endpoint, so a corroborated address with a different
+// port is as much a refusal as a foreign address. The cluster-reported
+// port is validated before it narrows to uint16: an int32 outside
+// 1-65535 must be refused, never truncated into a match — the
+// provisioner's port plus 2^16 is exactly such a crafted value.
 func corroborateAPIEndpoint(ctx context.Context, resolver provider.ControlPlaneAPIEndpointResolver, cluster string, addr netip.Addr, port int32) (netip.AddrPort, error) {
 	if port < 1 || port > 65535 {
 		return netip.AddrPort{}, fmt.Errorf(
@@ -650,19 +605,16 @@ func joinEndpointText(endpoints []netip.AddrPort) string {
 }
 
 // cleanNodePortTarget removes the probe's residue from one target and
-// confirms it gone. Deletion of the namespace requires its UID as a
-// precondition: a namespace replaced after creation is not this check's
-// to remove, and the API refuses the delete instead of taking the
-// replacement.
+// confirms it gone. The namespace delete is preconditioned on its UID: a
+// namespace replaced after creation is not this check's to remove.
 //
-// No deletion's answer is taken as proof of absence. A 409 on the
-// namespace delete is not only the replacement case — the API answers an
-// admission refusal the same way — and an accepted delete returns while
-// the namespace controller still drains the contents. The proof is the
-// read behind kube.WaitForUIDGone. Only when a different instance holds
-// the name are the children removed, each by its own UID, under a second
-// deadline that starts only once the name is known held: confirming that
-// can spend most of the first deadline, and children run under the
+// No deletion's answer is proof of absence: a 409 is not only the
+// replacement case (an admission refusal answers the same way), and an
+// accepted delete returns while the namespace controller still drains.
+// The proof is the read behind kube.WaitForUIDGone. Only when a different
+// instance holds the name are the children removed, each by its own UID,
+// under a second deadline that starts once the name is known held — the
+// confirmation can spend most of the first, and children run under the
 // remainder would have their deletes canceled mid-operation. The cleanup
 // runs under its own bounded contexts, never the check's.
 func (c *Client) cleanNodePortTarget(target nodePortTarget) error {
@@ -686,9 +638,8 @@ func (c *Client) cleanNodePortTarget(target nodePortTarget) error {
 		// and it is gone.
 		return nil
 	}
-	// A fresh deadline for the children, started only now that the
-	// replacement is confirmed: children run under the remainder would
-	// have their deletes canceled mid-operation.
+	// A fresh deadline, started only now that the replacement is
+	// confirmed.
 	childCtx, childCancel := context.WithTimeout(context.Background(), nsDeleteTimeout)
 	defer childCancel()
 	return cleanProbeChildren(childCtx, target)
@@ -696,13 +647,11 @@ func (c *Client) cleanNodePortTarget(target nodePortTarget) error {
 
 // cleanProbeChildren removes the Service and EndpointSlice the check
 // created (or tried to create) inside a namespace it can no longer
-// delete — the name is held by an instance the check did not create. It
-// runs under the child phase's own fresh deadline, and within that
-// deadline the children are cleaned at the same time, each from its
-// start: a child's confirmation can poll to the deadline's end, and a
-// child cleaned second would find the deadline spent — its delete
-// refused locally by the transport, never reaching the API. Both are
-// attempted however either goes.
+// delete — the name is held by an instance the check did not create.
+// Within the child phase's deadline the children are cleaned at the same
+// time, each from its start: a child's confirmation can poll to the
+// deadline's end, and a child cleaned second would find the deadline
+// spent. Both are attempted however either goes.
 func cleanProbeChildren(ctx context.Context, target nodePortTarget) error {
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
@@ -795,10 +744,8 @@ func deletePreconditioned(ctx context.Context, name string, uid types.UID,
 }
 
 // reachNodePort connects from the source cluster's control-plane node to
-// one target's NodePort through the provisioner's TCP-probe capability.
-// Bounded by connectTimeout; the probe itself retries inside the node for
-// about twenty seconds (kube-proxy needs a beat to program a freshly
-// created EndpointSlice).
+// one target's NodePort through the provisioner's TCP-probe capability,
+// bounded by connectTimeout.
 func (c *Client) reachNodePort(ctx context.Context, prober provider.TCPProber, source string, target nodePortTarget) error {
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()

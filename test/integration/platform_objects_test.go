@@ -20,10 +20,9 @@ import (
 	"github.com/guzalv/kind-ocp/kindocp"
 )
 
-// platformObjectsProfileLayers is everything the platform-objects layer builds on,
-// in registration order. The profile is not "full" — full grows as
-// more layers register, and this test is only about the layers up to
-// platform-objects.
+// platformObjectsProfileLayers is everything the platform-objects
+// layer builds on, in registration order. The profile is not "full";
+// this test covers only up to platform-objects.
 var platformObjectsProfileLayers = []string{"config-openshift", "node-labels", "olm", "openshift-api-crds", "platform-objects"}
 
 // The GVRs this test reads directly, independently of the layer's own
@@ -41,9 +40,8 @@ var (
 )
 
 // The SCC required fields come from the layer itself
-// (platformobjects.RequiredSCCFields, pinned against the pinned CRD by
-// unit test): the live proof reads the same set the layer's Verify and
-// the regeneration tool enforce.
+// (platformobjects.RequiredSCCFields, unit-pinned against the CRD):
+// the live proof reads the same set the layer's Verify enforces.
 
 // wantConfigMaps is the four control-plane ConfigMaps with the data key
 // each carries.
@@ -58,18 +56,16 @@ var wantConfigMaps = []struct {
 
 // TestCreateWithPlatformObjectsLayer exercises the platform-objects
 // layer end to end on a real Docker daemon: create with the
-// five-layer profile, verify passes every layer check, and the
-// layer's postconditions hold independently of its own Verify — both
-// SCCs installed with every field the CRD requires, the nullable
-// ones still null-valued (the create-semantics gotcha: an apply path
+// five-layer profile, verify passes, and the postconditions hold
+// independently of the layer's own Verify — both SCCs with every
+// field the CRD requires, nullable ones still null (an apply path
 // would strip them), the four control-plane ConfigMaps with their
 // data, and the status-bearing singletons carrying the statuses the
-// PoC's inline applies silently lost (infrastructures,
-// clusteroperators, and images serve a status subresource; networks
-// carries its status in the main resource). A re-run of create
-// reconciles — the SCC delete+recreate path included — and a deleted
-// SCC plus a cleared Network status FAIL verify naming both,
-// converging back on the next create.
+// PoC's inline applies lost (infrastructures, clusteroperators,
+// images serve a status subresource; networks carries status in the
+// main resource). A re-run reconciles — the SCC delete+recreate path
+// included — and a deleted SCC plus a cleared Network status FAIL
+// verify naming both, converging on the next create.
 func TestCreateWithPlatformObjectsLayer(t *testing.T) {
 	requireDocker(t)
 	requireCleanDaemon(t)

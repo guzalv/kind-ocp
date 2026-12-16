@@ -23,17 +23,16 @@ import (
 // kinds have no typed Go types in this module, so the waits read them
 // through the dynamic client. A Kafka cluster's readiness is observed
 // across the Kafka CR, its node pool, the pool's StrimziPodSet, and
-// the running broker pods themselves: a pool-only change never touches
-// the Kafka CR (observed live: a pool heap change left the Kafka CR at
-// generation 1, Ready=True, while the broker rolled), the pool's own
-// status carries no conditions at all, and the StrimziPodSet is the
-// operator's own controller for a pool's broker pods — its status
-// counts the pods at the pod set's current revision and the pods that
-// are ready. The broker pods are the direct evidence for the settings
-// the wait compares — the JVM heap and resource requests the run's
-// rendered pool pins; the status-write ordering that makes the direct
-// read necessary, with its bytecode and live-trace evidence, is
-// recorded in PLAN §10. The MirrorMaker 2 CR needs none of that: it
+// the running broker pods themselves: a pool-only change never
+// touches the Kafka CR (observed live: a pool heap change left the
+// Kafka CR at generation 1, Ready=True, while the broker rolled), the
+// pool's own status carries no conditions at all, and the
+// StrimziPodSet is the operator's own controller for a pool's broker
+// pods — its status counts the pods at the current revision and the
+// pods that are ready. The broker pods are the direct evidence for
+// the settings the wait compares — the JVM heap and resource requests
+// the rendered pool pins; the status-write ordering that makes the
+// direct read necessary is recorded in PLAN §10. The MirrorMaker 2 CR
 // owns no pools, so its wait reads the CR alone.
 var (
 	kafkaGVR = schema.GroupVersionResource{

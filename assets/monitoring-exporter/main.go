@@ -5,10 +5,10 @@
 // gauge on /metrics and nothing else — not a general exporter, not a
 // third-party image.
 //
-// The source lives under assets/ because the container image is built
-// at create time from these exact bytes: in place a normal, tested
-// package of this repo; copied into the build context, a standalone
-// stdlib-only module, keeping the image free of third-party code.
+// The source lives under assets/ because the image is built at
+// create time from these exact bytes: in place a normal, tested
+// package of this repo; in the build context, a standalone
+// stdlib-only module, free of third-party code.
 //
 // The gauge it serves is the assertion's content check: the layer
 // queries the metric through the Prometheus HTTP API, so a scrape
@@ -27,14 +27,14 @@
 // the dial precisely so a timeout class can only describe a TCP
 // attempt), and "error" (anything else). The verdict dial runs only
 // after the control dial connected. The exit code is the verdict —
-// the one thing the layer reads, from the container's termination
+// the one thing the layer reads from the container's termination
 // result: 0, the boundary held (the control connected and the
 // verdict was a policy verdict); 3, the boundary is open (both dials
 // connected) — the one refusal a just-applied policy's node
 // enforcement can still converge out of; 1, a broken instrument. The
-// classified lines are the
-// diagnostic beside it: the probe container runs with
-// FallbackToLogsOnError, so they land in the termination message.
+// classified lines are the diagnostic beside it: the probe container
+// runs with FallbackToLogsOnError, so they land in the termination
+// message.
 package main
 
 import (
@@ -174,9 +174,8 @@ func probeAddr(addr string) (string, error) {
 }
 
 // classifyDialError names a failed dial for the probe protocol. The
-// DNS check is defense in depth — probeAddr dials a resolved IP, but
-// a DNS error here must never classify as a timeout, because a
-// lookup that never reached TCP is not a policy verdict.
+// DNS check is defense in depth: a lookup that never reached TCP is
+// not a policy verdict, whatever the raw error text says.
 func classifyDialError(err error) string {
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {

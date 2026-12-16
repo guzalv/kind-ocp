@@ -212,8 +212,8 @@ func TestRunReadsTheFixtureFiles(t *testing.T) {
 // TestRunRefusesArguments pins the no-arguments contract (AC-5.3):
 // the tool defines no arguments and no flags, so any argument is a
 // structural failure — refused before anything is read or rendered,
-// with no report on stdout (the review round's probe: --bad-flag
-// printed a full report and exited 0).
+// with no report on stdout (an earlier version printed a full report
+// and exited 0 for --bad-flag).
 func TestRunRefusesArguments(t *testing.T) {
 	var b strings.Builder
 	err := run(context.Background(), &b, []string{"--bad-flag"}, realRepoFiles(), nil)

@@ -451,7 +451,7 @@ func committedManifests() (names []string, raw map[string][]byte, err error) {
 // catalog: the stream rides one ConfigMap (subPath-mounted as the
 // single served file, the CO proof's shape), and a ConfigMap object
 // may not exceed 1 MiB. The catalog measures ~605 KB against the
-// pinned bundle (2026-11-30), so the bound carries real headroom; the
+// pinned bundle, so the bound carries real headroom; the
 // size test fails a bump that approaches the cap, so the delivery
 // design is revisited at the moment it matters, not mid-run (see
 // PLAN §10).

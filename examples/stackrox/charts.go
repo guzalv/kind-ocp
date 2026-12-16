@@ -43,8 +43,8 @@ type chartPin struct {
 // the fetched bytes do not hash to the recorded SHA-256, the drift is
 // logged and the fetch proceeds (upstream re-publishes tarballs under
 // the same version, and the charts deploy tag-floating images, so the
-// digest never bounded the deployed bytes — recorded as a warning, not
-// a failure, by decision 2026-12-15).
+// digest never bounded the deployed bytes — recorded as a warning,
+// not a failure).
 func fetchCharts(ctx context.Context, log *slog.Logger, work string) (central, secured *chartPin, err error) {
 	chartsDir := filepath.Join(work, "charts")
 	if err := os.MkdirAll(chartsDir, 0o700); err != nil {

@@ -771,9 +771,7 @@ func TestGetCapsBodies(t *testing.T) {
 		// that fails — io.ReadAll returns both the bytes and the
 		// error. The cap is checked first: the body is past the bound
 		// whatever the read error says, so the failure is the size
-		// cap's after one attempt, never a retried read failure (the
-		// review round's probe made four requests and waited 2s, 4s,
-		// and 8s here).
+		// cap's after one attempt, never a retried read failure.
 		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
 			"https://api.example.test/blob": {
 				{status: 200, body: strings.Repeat("a", 1025), readErr: io.ErrUnexpectedEOF, readErrTogether: true},

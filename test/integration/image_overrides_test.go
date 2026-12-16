@@ -25,77 +25,60 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// The image-overrides roadmap item's increment 2: the integration
-// proof that a real override reaches real workloads. Layer settings
-// are global to a create run (ClusterOverride carries only profile
-// and workers), so each proof is its own create with its own config:
-// one green create under a kubeRbacProxy override (a functionally
-// identical sidecar build, digest-pinned, anonymously pullable), one
-// red create under the machine-config operator override (the layer's
-// pinned-provenance bar refuses any other commit's build forever, so
-// no green fixture can exist for that key), and one green create
-// under the service-ca operator override — the parent brief expected
-// a red rollout there on version-coherence grounds, but the 5.2
-// fixture observed live (2026-12-15) rolls out green on this
-// substrate, so its proof is the green half's shape (the parent
-// brief's AC-6(b) reconciliation re-opened the PLAN wording for
-// exactly this observation). The default path is untouched: the
-// default-path suite keeps its own tests, and make check-pins keeps
-// its fixtures.
+// The image-overrides item's integration proof that a real override
+// reaches real workloads. Layer settings are global to a create run
+// (ClusterOverride carries only profile and workers), so each proof is
+// its own create: a green kubeRbacProxy override (functionally
+// identical sidecar build, digest-pinned, anonymously pullable), a red
+// machine-config operator override (the pinned-provenance bar refuses
+// any other commit's build forever, so no green fixture can exist),
+// and a green service-ca operator override — expected red on
+// version-coherence grounds, but the 5.2 fixture rolls out green here.
+// The default path is untouched: its suite and make check-pins keep
+// their own tests and fixtures.
 
-// The three fixture digests, each anonymously pullable and probed
-// HTTP 200 on 2026-12-15. They are test fixtures only, deliberately
+// The three fixture digests, each anonymously pullable. They are
+// test fixtures only, deliberately
 // not part of make check-pins: the pin discipline covers what a
 // default create runs, and these exist to prove the override wiring.
 const (
 	// greenSidecarOverride is quay.io/brancz/kube-rbac-proxy, the
-	// v0.23.0 tag's linux/amd64 PLATFORM manifest — functionally the
-	// same component as the pinned v0.23.1 sidecar (a different
-	// release, same role). It must stay in the tag-carrying form: the
-	// runtime strips the tag from the image ID it reports, so this
-	// value live-proves the digest-only runtime-identity comparison.
-	// The tag's manifest-LIST digest is
-	// sha256:a6075902738eaf1780390561ea998a53a056ef1d2b312bcbf0e2e81fec084b3c
-	// — a list digest as the value would fail the live image ID check
-	// even with the digest comparison, because the runtime reports the
-	// platform manifest it resolved. Stability class: a release-tag
-	// platform digest on the brancz registry — stable.
+	// v0.23.0 tag's linux/amd64 platform manifest — functionally the
+	// same component as the pinned v0.23.1 sidecar. It must stay
+	// tag-carrying: the runtime strips the tag from the image ID it
+	// reports, live-proving the digest-only identity comparison. The
+	// tag's manifest-LIST digest (sha256:a6075902…) would fail that
+	// check — the runtime reports the platform manifest it resolved.
+	// Stability: a release-tag platform digest — stable.
 	greenSidecarOverride = "quay.io/brancz/kube-rbac-proxy:v0.23.0@sha256:5e224d8ce66641fb9c53cdbd56b70a31985d6a58f883ca55163194973831b4e9"
 
 	// redMachineConfigOperatorOverride is the 5.2-stream
 	// openshift/origin-machine-config-operator linux/amd64 platform
 	// manifest (the tag's list digest is sha256:629e3d0b…). Stability
-	// class: an origin-CI digest — GC-prone, probed 200 on 2026-12-15.
+	// class: an origin-CI digest — GC-prone.
 	redMachineConfigOperatorOverride = "quay.io/openshift/origin-machine-config-operator@sha256:fadba34d5f993280e1a3b357dd91fadcc758ae74db5aecd8ed37b730e149a3b2"
 
 	// serviceCAOperatorOverride is the 5.2-stream
 	// openshift/origin-service-ca-operator linux/amd64 platform
-	// manifest (the tag's list digest is sha256:f51d584a…). Stability
-	// class: an origin-CI digest — GC-prone, probed 200 on 2026-12-15.
-	// The parent brief classified this digest as a red fixture on
-	// version-coherence grounds; observed live (2026-12-15) it rolls
-	// out GREEN on this substrate — the 5.2 service-ca operator is
-	// compatible with the synthetic payload — so it is the green-side
-	// proof's fixture, and the re-pick rule below covers it.
+	// manifest (list digest sha256:f51d584a…). Stability: an origin-CI
+	// digest — GC-prone. Classified red by the parent brief on
+	// version-coherence grounds, but observed live it rolls out GREEN
+	// here — the 5.2 operator is compatible with the synthetic
+	// payload — so it is the green-side proof's fixture.
 	serviceCAOperatorOverride = "quay.io/openshift/origin-service-ca-operator@sha256:af43e397147b6800011cb765d52d6713926a25f7bb31178ce383eec19d843e76"
 )
 
 // Fixture lifetime and the re-pick rule. A dead digest fails loudly:
-// the kubelet's pull fails and the rollout wait's observation names
-// the dead reference, and on a worker-bearing create the pre-pull
-// refuses first, naming it. When one dies, pick a new fixture under
-// the same constraints — anonymously pullable, digest-pinned,
-// functionally the same component — and record the new observed mode
-// beside the assertion that reads it. For the machine-config
-// operator key the red requirement holds: any build of another
-// commit red-rollouts by the provenance bar, so any 5.2-stream build
-// works. For the service-ca operator key the proof is green-side, so
-// the re-pick needs any service-ca-operator build that rolls out
-// green (the 5.2 origin build did). The operator-key creates keep the
-// other layer at defaults on purpose: machine-config preflights on
-// service-ca's published CA, so one combined red create would fail
-// machine-config at preflight and mask the mco override's own
-// rollout.
+// the kubelet's pull fails, the rollout wait names the dead reference,
+// and on a worker-bearing create the pre-pull refuses first. When one
+// dies, pick a new fixture under the same constraints and record the
+// new observed mode beside the assertion that reads it. For the mco
+// key any 5.2-stream build works (any other commit red-rollouts by the
+// provenance bar); for the service-ca key the re-pick needs any build
+// that rolls out green. The operator-key creates keep the other layer
+// at defaults on purpose: machine-config preflights on service-ca's
+// published CA, so one combined red create would fail at preflight and
+// mask the mco override's own rollout.
 
 // machineConfigsGVR is the machineconfigs resource path, fixed by the
 // layer's CRD source; the test reads the pools' rendered
@@ -141,15 +124,13 @@ func overrideClient(t *testing.T, stateRoot, section string) (*kindocp.Client, *
 }
 
 // TestImageOverridesGreenSidecarCreate is the green half: a
-// full-profile create under a machine-config kubeRbacProxy override
-// rolls out green, every layer check passes against the override
-// configuration, the sidecar assertions prove the override bytes live
-// on the pod templates and the running pods (the image ID through the
-// digest-only comparison — the runtime strips the tag), the rendered
-// pools still name the pinned controller commit (a sidecar override
-// must not move the operator), and Verify under the DEFAULT
-// configuration fails naming the drift and both images — the
-// same-configuration consequence, live.
+// full-profile create under a kubeRbacProxy override rolls out green,
+// every layer check passes against the override configuration, the
+// override bytes live on the pod templates and running pods (image ID
+// through the digest-only comparison — the runtime strips the tag),
+// the rendered pools still name the pinned controller commit (a
+// sidecar override must not move the operator), and Verify under the
+// DEFAULT configuration fails naming the drift and both images.
 func TestImageOverridesGreenSidecarCreate(t *testing.T) {
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	client, reg, prefix, start := overrideClient(t, stateRoot,
@@ -166,9 +147,8 @@ func TestImageOverridesGreenSidecarCreate(t *testing.T) {
 	}
 
 	// Verify under the overriding configuration: every check passed
-	// and every registered layer's check ran — the machine-config
-	// check's sidecar gates ran against the override digest, image ID
-	// included.
+	// and every layer's check ran, the machine-config sidecar gates
+	// against the override digest, image ID included.
 	results, err := client.Verify(ctx, []string{records[0].Name})
 	if err != nil {
 		t.Fatalf("verify under the override: %v", err)
@@ -254,17 +234,14 @@ func TestImageOverridesGreenSidecarCreate(t *testing.T) {
 		}
 	}
 
-	// A sidecar override must not move the operator, and the rendered
-	// configurations must reference the override: both pools are
-	// still managed by exactly the pinned controller commit, and both
+	// A sidecar override must not move the operator: both pools stay
+	// managed by exactly the pinned controller commit, and both
 	// rendered MachineConfigs embed the effective sidecar. The render
-	// lands it in every role's base MachineConfig as the on-node
-	// kube-rbac-proxy-crio static pod — an ignition storage file at
-	// /etc/kubernetes/manifests/criometricsproxy.yaml, so
-	// spec.config.storage.files carries it, not spec.config.files
-	// (which the rendered config leaves empty) — and the pools'
-	// rendered names are an MD5 over the rendered spec (the pinned
-	// MCO's render hash), so they move with the pin.
+	// lands it as the on-node kube-rbac-proxy-crio static pod — an
+	// ignition storage file at /etc/kubernetes/manifests/
+	// criometricsproxy.yaml, so spec.config.storage.files carries it,
+	// not spec.config.files — and the pools' rendered names are an MD5
+	// over the rendered spec, so they move with the pin.
 	for _, pool := range []string{machineconfig.MasterPool, machineconfig.WorkerPool} {
 		provenance, err := machineconfig.ReadPoolProvenance(ctx, kubeconfig, pool)
 		if err != nil {
@@ -305,8 +282,7 @@ func TestImageOverridesGreenSidecarCreate(t *testing.T) {
 	}
 
 	// Verify under the DEFAULT configuration fails naming the drift
-	// and both images — the same-configuration consequence, live,
-	// through the same code the verify command runs.
+	// and both images — through the same code the verify command runs.
 	defaultClient, _ := testClientAt(t, prefix, stateRoot, func(cfg *config.Config) {
 		cfg.Count = 1
 		cfg.Profile = config.DefaultProfile
@@ -352,18 +328,16 @@ func sidecarTemplateImage(containers []corev1.Container) string {
 	return ""
 }
 
-// TestImageOverridesRedMachineConfigOperatorCreate is the
-// failure-path wiring proof for machine-config: a full-profile create
-// under a 5.2-stream operator override (service-ca at defaults) fails,
-// the joined error names the override — the layer, the key, and the
-// effective image reference — and the live operator Deployment
-// carries the override digest, read directly before the cleanup. No
-// green fixture can exist for this key: the layer's pinned-provenance
-// bar refuses every other commit's rendered pool forever. The
-// observed mode (live, 2026-12-15): the operator Deployment rolls out
-// and renders a valid pool, and the pool wait's provenance check
-// refuses it by controller version — the 15m pool bound expires
-// naming the rendered config, both commits, and the override.
+// TestImageOverridesRedMachineConfigOperatorCreate is the failure-path
+// wiring proof for machine-config: a full-profile create under a
+// 5.2-stream operator override (service-ca at defaults) fails, the
+// joined error names the override, and the live operator Deployment
+// carries the override digest. No green fixture can exist for this
+// key: the pinned-provenance bar refuses every other commit's rendered
+// pool forever. Observed mode: the operator renders a valid pool, the
+// provenance check refuses it by controller version, and the 15m pool
+// bound expires naming the rendered config, both commits, and the
+// override.
 func TestImageOverridesRedMachineConfigOperatorCreate(t *testing.T) {
 	client, _, prefix, start := overrideClient(t, filepath.Join(t.TempDir(), "state"),
 		"machine-config:\n  images:\n    operator: "+redMachineConfigOperatorOverride+"\n")
@@ -386,21 +360,18 @@ func TestImageOverridesRedMachineConfigOperatorCreate(t *testing.T) {
 }
 
 // TestImageOverridesGreenServiceCAOperatorCreate is the green-half
-// proof for service-ca's operator key. The parent brief's AC-6(b)
-// classified the 5.2-stream origin build as a red fixture on
-// version-coherence grounds; the live observation (2026-12-15)
-// re-opened that: the build rolls out green on this substrate, so
-// the proof carries the green half's assertions — the override drives
-// a full successful create, the live operator and operand Deployments
-// carry it (the operator binary chose the override as its operand's
-// image), every registered layer's check passes against the override
-// configuration, and Verify under the DEFAULT configuration fails the
-// service-ca drift alone, naming the override and the compiled pin —
-// the same-configuration consequence, live. The failure-path error
-// naming for this layer stays proven the hermetic way: every Apply
-// wait appends the override note (unit-tested), and the machine-config
-// red create live-proves the note mechanism reaches the joined create
-// error.
+// proof for service-ca's operator key: classified red by the parent
+// brief on version-coherence grounds, the 5.2 build rolls out green
+// on this substrate, so the proof carries the green half's assertions
+// — the override drives a successful create, the live operator and
+// operand Deployments carry it (the operator binary chose the
+// override as its operand's image), every layer check passes against
+// the override configuration, and Verify under the DEFAULT
+// configuration fails the service-ca drift alone, naming the override
+// and the compiled pin. The failure-path error naming stays proven
+// the hermetic way: every Apply wait appends the override note
+// (unit-tested), and the machine-config red create live-proves the
+// note reaches the joined create error.
 func TestImageOverridesGreenServiceCAOperatorCreate(t *testing.T) {
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	client, reg, prefix, start := overrideClient(t, stateRoot,
@@ -416,10 +387,9 @@ func TestImageOverridesGreenServiceCAOperatorCreate(t *testing.T) {
 		t.Fatalf("records = %d, want 1", len(records))
 	}
 
-	// Verify under the overriding configuration: every check passed
-	// and every registered layer's check ran — the service-ca checks
-	// derive the effective image, so the operator and operand
-	// Deployment checks ran against the override digest.
+	// Verify under the overriding configuration: every check passed and
+	// every layer's check ran against the derived effective image —
+	// the override digest.
 	results, err := client.Verify(ctx, []string{records[0].Name})
 	if err != nil {
 		t.Fatalf("verify under the override: %v", err)
@@ -434,9 +404,8 @@ func TestImageOverridesGreenServiceCAOperatorCreate(t *testing.T) {
 	assertDeploymentCarries(t, client, records[0].Name, serviceca.OperandNamespace, serviceca.OperandDeployment, "service-ca-controller", serviceCAOperatorOverride)
 
 	// Verify under the DEFAULT configuration fails the service-ca
-	// drift alone, naming both images — the same-configuration
-	// consequence, live, through the same code the verify command
-	// runs.
+	// drift alone, naming both images — through the same code the
+	// verify command runs.
 	defaultClient, _ := testClientAt(t, prefix, stateRoot, func(cfg *config.Config) {
 		cfg.Count = 1
 		cfg.Profile = config.DefaultProfile

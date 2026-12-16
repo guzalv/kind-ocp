@@ -36,11 +36,10 @@ import (
 )
 
 // monitoringProfileLayers is everything the monitoring layer builds
-// on, in registration order: OLM itself (the layer installs through
-// it). The proof instance's control-plane pin keys on kind's own
-// bootstrap label, so the slice deliberately carries no node-labels —
-// an OLM+monitoring profile is valid without it, which this test
-// proves live. The profile is not "full" — this test is only about
+// on, in registration order: OLM itself. The proof instance's
+// control-plane pin keys on kind's own bootstrap label, so the slice
+// deliberately carries no node-labels — an OLM+monitoring profile is
+// valid without it. The profile is not "full"; this test covers only
 // the monitoring slice.
 var monitoringProfileLayers = []string{"olm", monitoring.Name}
 
@@ -56,15 +55,14 @@ var (
 // TestCreateWithMonitoringLayer exercises the monitoring layer end to
 // end on a real Docker daemon: create with the three-layer profile
 // (the proof exporter image built and loaded at create, the operator
-// and Prometheus pulled from the pinned digests), verify passes —
-// read from the CheckResults, where a layer's verdict lands — and
-// the layer's claims hold independently of the layer's own proof —
-// the CSV Succeeded with the operator Deployment running the pinned
-// digest, the ten monitoring.coreos.com CRDs Established (the
-// precondition the StackRox charts' OpenShift mode fails on today),
-// the exporter scraped and the rule group loaded through the
-// Prometheus HTTP API, and the exact ServiceMonitor and
-// PrometheusRule shapes the pinned chart's OpenShift mode renders
+// and Prometheus pulled from pinned digests), verify passes — read
+// from the CheckResults, where a layer's verdict lands — and the
+// layer's claims hold independently of its own proof: the CSV
+// Succeeded with the Deployment running the pinned digest, the ten
+// monitoring.coreos.com CRDs Established (the precondition the
+// StackRox charts' OpenShift mode fails on today), the exporter
+// scraped and the rule group loaded through the Prometheus HTTP API,
+// and the chart's exact ServiceMonitor and PrometheusRule shapes
 // accepted by the served CRDs.
 func TestCreateWithMonitoringLayer(t *testing.T) {
 	requireDocker(t)
@@ -115,15 +113,12 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	}
 	requireAllPassAndLayerChecks(t, results, monitoringProfileLayers, "after create")
 
-	// 2b. The wiring regression the routing round pinned, live on
-	// the converged cluster: the catalog Service's targetPort
-	// pointed elsewhere — the front port still matches, the selector
-	// still selects, the EndpointSlice even converges to the wrong
-	// port, but the address's connections reach a port nothing
-	// listens on — must FAIL layer:monitoring through its
-	// CheckResult (the call itself returns no error), and restoring
-	// the wiring must PASS it again. The namespace and name are the
-	// monitoring layer's unexported catalog constants.
+	// 2b. The wiring regression, live: the catalog Service's targetPort
+	// pointed elsewhere — front port and selector still match, but
+	// connections reach a port nothing listens on — must FAIL
+	// layer:monitoring through its CheckResult (the call itself returns
+	// no error), and restoring the wiring must PASS it again. The
+	// namespace and name are the layer's unexported catalog constants.
 	const catalogSvcNamespace = "olm"
 	const catalogSvcName = "prometheus-catalog"
 	catalogSvc, err := cs.CoreV1().Services(catalogSvcNamespace).Get(ctx, catalogSvcName, metav1.GetOptions{})
@@ -153,14 +148,13 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	}
 	requireAllPassAndLayerChecks(t, restoredResults, monitoringProfileLayers, "after restoring the wiring")
 
-	// 2c. The selector regression the review round after the
-	// routing one pinned, live on the same converged cluster: a selector key the catalog pod's
-	// labels do not carry, at the empty value — a single-result map
-	// read sees the absent key as "" and matches, but an
-	// equality-based selector requires the key to exist, so the
-	// EndpointSlices carry no endpoint — must FAIL layer:monitoring
-	// through its CheckResult, and removing the key must PASS the
-	// full verify again.
+	// 2c. The selector regression, live on the same converged
+	// cluster: a selector key the catalog pod's labels do not carry,
+	// at the empty value — a single-result map read sees the absent
+	// key as "" and matches, but an equality-based selector requires
+	// the key to exist, so the EndpointSlices carry no endpoint —
+	// must FAIL layer:monitoring through its CheckResult, and
+	// removing the key must PASS the full verify again.
 	const absentSelectorKey = "kind-ocp-verify-absent"
 	addAbsentKey := fmt.Sprintf(`{"spec":{"selector":{%q:""}}}`, absentSelectorKey)
 	if _, err := cs.CoreV1().Services(catalogSvcNamespace).Patch(ctx, catalogSvcName, types.StrategicMergePatchType, []byte(addAbsentKey), metav1.PatchOptions{}); err != nil {
@@ -181,20 +175,14 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	}
 	requireAllPassAndLayerChecks(t, restoredSelectorResults, monitoringProfileLayers, "after restoring the selector")
 
-	// 2d. The instance's input scope, live on the same converged
-	// cluster: the fs-access denial turned off, and the
-	// ServiceMonitor input surface pointed at another namespace —
-	// each must FAIL layer:monitoring through its CheckResult (the
-	// drift is a finding even though the proof still passes), and
-	// restoring the rendered shape must PASS the full verify again.
-	// The patches are spec edits on the live Prometheus custom
-	// resource, the same drift path a foreign manager would take.
-	// One live discovery shapes the second patch: the field is
-	// x-kubernetes-map-type atomic, so a merge patch carrying the
-	// empty object is a no-op at the apiserver — the broadening
-	// drift is staged by naming another namespace instead (a shape
-	// the hermetic refusal table also covers directly, through the
-	// body it serves).
+	// 2d. The instance's input scope, live: the fs-access denial turned
+	// off, and the ServiceMonitor input surface pointed at another
+	// namespace — each must FAIL layer:monitoring through its
+	// CheckResult (the drift is a finding even though the proof still
+	// passes), and restoring the rendered shape must PASS the full
+	// verify again. The second patch names another namespace because
+	// the field is x-kubernetes-map-type atomic: a merge patch with the
+	// empty object is a no-op at the apiserver.
 	patchPrometheus := func(patch string) {
 		t.Helper()
 		if _, err := kubeClient.Dynamic.Resource(itPrometheusGVR).Namespace("openshift-monitoring").Patch(ctx, "prometheus-k8s", types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
@@ -227,11 +215,9 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	requireAllPassAndLayerChecks(t, narrowed, monitoringProfileLayers, "after restoring the input surface")
 
 	// 3. The CSV Succeeded, and the operator Deployment runs exactly
-	// the pinned operator digest — not a tag the apiserver could
-	// re-resolve — with its watch scoped to openshift-monitoring, the
-	// boundary the committed CSV's --namespaces argument carries (the
-	// runtime-inputs wait enforces the declared args on the live
-	// Deployment; this reads them independently).
+	// the pinned digest — not a re-resolvable tag — with its watch
+	// scoped to openshift-monitoring via --namespaces (read
+	// independently of the runtime-inputs wait that enforces it).
 	csv, err := kubeClient.Dynamic.Resource(itCSVGVR).Namespace("openshift-monitoring").Get(ctx, "prometheusoperator.v"+monitoringpins.OperatorVersion, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("reading the CSV: %v", err)
@@ -297,13 +283,10 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	// the CSV's clusterPermissions cluster-wide either way, so without
 	// the argument a writer of a Prometheus custom resource in any
 	// namespace could make the operator create workloads there). The
-	// operand is a one-replica Prometheus in a throwaway namespace:
+	// operand is a one-replica Prometheus in a throwaway namespace —
 	// benign today, and the exact escalation shape were the watch
-	// unscoped. Its verdict is read after the witness below — the
-	// chart's rule group loading through the instance's serving config
-	// proves the operator reconciled in-scope objects created after
-	// this one — so an ignored operand is an observed ignore, not an
-	// unpolled absence.
+	// unscoped. Its verdict is read after the witness below, so an
+	// ignored operand is an observed ignore, not an unpolled absence.
 	outOfScopeNamespace := "monitoring-out-of-scope"
 	if _, err := cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: outOfScopeNamespace}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatalf("creating the out-of-scope namespace: %v", err)
@@ -319,12 +302,11 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	}
 
 	// 5c. The instance refuses file-backed scrape credentials, live: a
-	// ServiceMonitor of the layer's own shape except that its endpoint
-	// carries a bearerTokenFile naming the path of the Prometheus
-	// pod's mounted ServiceAccount token — the disclosure channel the
-	// arbitraryFSAccessThroughSMs denial closes (the operator rejects
-	// the whole ServiceMonitor at selection, so no scrape
-	// configuration is generated from it). If it were selected, the
+	// ServiceMonitor of the layer's own shape except its endpoint
+	// carries a bearerTokenFile naming the Prometheus pod's mounted
+	// ServiceAccount token — the disclosure channel the
+	// arbitraryFSAccessThroughSMs denial closes. The operator rejects
+	// the whole ServiceMonitor at selection; were it selected, the
 	// exporter would be scraped twice and the up query below would
 	// return two samples.
 	fsTokenMonitor := &unstructured.Unstructured{Object: map[string]any{
@@ -354,13 +336,10 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 	// pinned StackRox chart's OpenShift mode renders, accepted by the
 	// served CRDs — the motivation for the layer, proven against the
 	// consumer's own objects. The chart's ServiceMonitor carries
-	// service-ca tlsConfig (the recorded fidelity gap: the layer's
-	// proof endpoint scrapes plain HTTP, and its instance denies
-	// file-backed scrape credentials, so the chart's monitor is
-	// accepted by the served schema and refused at selection — on a
-	// real cluster the platform instance accepts it because its pod
-	// mounts the very files it names), which the served schema must
-	// still accept.
+	// service-ca tlsConfig, which the served schema must accept even
+	// though the layer's own instance would refuse it at selection
+	// (its proof endpoint scrapes plain HTTP, and its instance denies
+	// file-backed scrape credentials).
 	chartMonitor := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1",
 		"kind":       "ServiceMonitor",
@@ -408,32 +387,24 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 		}
 	}
 	// The chart's rule group is loaded beside the layer's own — the
-	// instance takes its rule inputs from openshift-monitoring. The
-	// operator needs a reconcile cycle and the Prometheus pod a
-	// config reload to serve it, so the read is a bounded poll. The
-	// load is also the witness for the two negative cases above: a
-	// group created after the out-of-scope operand and the
-	// file-credential ServiceMonitor is served through the instance's
-	// config, so the operator has demonstrably reconciled in-scope
-	// inputs created after both.
+	// operator needs a reconcile cycle and the Prometheus pod a config
+	// reload, so the read is a bounded poll. The load is also the
+	// witness for the two negative cases above: the operator has
+	// demonstrably reconciled in-scope inputs created after both.
 	assertRuleGroupLoaded(t, ctx, cs, "rhacs.telemeter", 2*time.Minute)
 
 	// 6b. The file-credential ServiceMonitor was refused at selection,
-	// and the refusal is the operator's own, read from its log: the
-	// pinned selection rejects the whole ServiceMonitor and logs
-	// "skipping servicemonitor" with the rejection's error at warn
-	// level on every pass (resource_selector.go at the pin), so a
-	// line naming this monitor and the fs-access finding is the
-	// explicit rejection — stronger than a sample count, which a
-	// newly accepted target that has not emitted its first up sample
-	// yet would also satisfy. The rule group loaded above is the
-	// witness that a selection pass has run over objects created
-	// after this monitor, so the skip is already logged.
+	// read from the operator's own log: the pinned selection rejects
+	// the whole ServiceMonitor and logs "skipping servicemonitor" on
+	// every pass — a line naming this monitor is the explicit
+	// rejection, stronger than a sample count, which a newly accepted
+	// target without its first up sample would also satisfy. The rule
+	// group loaded above witnesses that a selection pass has already
+	// run over objects created after this monitor.
 	assertOperatorRejectedFileCredentials(t, ctx, cs, fsTokenMonitor.GetName())
-	// The end state the rejection leaves behind: the exporter's up
-	// query still returns exactly one sample — the layer's own
-	// monitor's target. A selected ServiceMonitor pointing the
-	// instance at the exporter would scrape it a second time.
+	// The rejection's end state: the exporter's up query still returns
+	// exactly one sample — a selected ServiceMonitor would scrape it a
+	// second time.
 	if samples := upSampleCount(t, ctx, cs); samples != 1 {
 		t.Fatalf("the exporter's up query returned %d samples, want exactly 1 — the file-credential ServiceMonitor must not be scraped (arbitraryFSAccessThroughSMs.deny)", samples)
 	}
@@ -491,17 +462,12 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 		t.Fatalf("the exporter image is %q, want the locally built content-hashed reference", c.Image)
 	}
 
-	// 7b. The ingress boundary, live and independently of the layer's
-	// own probe: the policy is a default-deny — the governing
-	// Service's pod set selected with the Ingress policy type and no
-	// ingress rules at all — and one benign dialer pod from the
-	// workload namespace (the layer's own exporter image in its dial
-	// mode, two dials in one process) cannot reach the web listener
-	// through the governing Service while the control dial to the
-	// exporter's own Service connects. Then the drift negative the
-	// shape check pins: the policy deleted fails layer:monitoring
-	// through its CheckResult, and restoring it passes the full
-	// verify again.
+	// 7b. The ingress boundary, independent of the layer's probe: the
+	// policy is a default-deny over the governing Service's pod set,
+	// and a benign dialer from the workload namespace cannot reach the
+	// web listener while the control dial connects. Then the drift
+	// negative: the policy deleted fails layer:monitoring, and
+	// restoring it passes the full verify again.
 	boundaryNamespace := "openshift-monitoring"
 	boundaryName := "prometheus-web-ingress"
 	policy, err := cs.NetworkingV1().NetworkPolicies(boundaryNamespace).Get(ctx, boundaryName, metav1.GetOptions{})
@@ -521,13 +487,11 @@ func TestCreateWithMonitoringLayer(t *testing.T) {
 		t.Fatalf("the boundary carries %d ingress rule(s) (%+v), want none — a default-deny", len(policy.Spec.Ingress), policy.Spec.Ingress)
 	}
 
-	// The test's own dialers, independent of the layer's probe: one
-	// dialer pod per exposure path — the governing Service, and the
-	// Prometheus pod's own IP read from the cluster (a policy enforced
-	// at the pod's ingress must refuse both). Each pod runs both dials
-	// the boundary contract names: the control dial to the exporter's
-	// own Service, which must connect, and the verdict dial to the
-	// path, which the boundary must refuse.
+	// The test's own dialers, one per exposure path — the governing
+	// Service and the Prometheus pod's own IP (a policy at the pod's
+	// ingress must refuse both). Each pod runs the control dial to the
+	// exporter's Service, which must connect, and the verdict dial to
+	// the path, which the boundary must refuse.
 	promPods, err := cs.CoreV1().Pods(boundaryNamespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=prometheus"})
 	if err != nil {
 		t.Fatalf("listing the Prometheus pods: %v", err)
@@ -663,14 +627,11 @@ func upSampleCount(t *testing.T, ctx context.Context, cs kubernetes.Interface) i
 	return len(answer.Data.Result)
 }
 
-// assertOperatorRejectedFileCredentials requires the operator's own
-// log to record the selection's rejection of the file-credential
-// ServiceMonitor: one line naming the skip, the monitor's
-// namespace/name key, and the fs-access finding — the shape the
-// pinned operator's ResourceSelector logs on every selection pass
-// (v0.70.0 resource_selector.go). The read is a bounded poll, so an
-// operator pod that restarted mid-test (whose fresh log re-records
-// the skip on its next pass) cannot fail the test vacuously.
+// assertOperatorRejectedFileCredentials requires the operator's log
+// to record the rejection: one line naming the skip, the monitor's
+// namespace/name, and the fs-access finding. The read is a bounded
+// poll, so a restarted operator pod (whose fresh log re-records the
+// skip on its next pass) cannot fail the test vacuously.
 func assertOperatorRejectedFileCredentials(t *testing.T, ctx context.Context, cs kubernetes.Interface, monitor string) {
 	t.Helper()
 	pods, err := cs.CoreV1().Pods("openshift-monitoring").List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=prometheus-operator"})
@@ -696,11 +657,10 @@ func assertOperatorRejectedFileCredentials(t *testing.T, ctx context.Context, cs
 	}
 }
 
-// requireOnlyMonitoringLayerFails reads a verify's CheckResults over
-// a cluster the test broke for the monitoring layer alone:
-// layer:monitoring FAILs with its detail naming wantSubstring, and
-// every other check passes — the same result read the passing steps
-// take, so a missing layer:monitoring result fails the test too.
+// requireOnlyMonitoringLayerFails reads a verify over a cluster broken
+// for the monitoring layer alone: layer:monitoring FAILs with its
+// detail naming wantSubstring, every other check passes, and a missing
+// layer:monitoring result fails the test too.
 func requireOnlyMonitoringLayerFails(t *testing.T, results []kindocp.CheckResult, wantSubstring, when string) {
 	t.Helper()
 	var monitoringCheck *kindocp.CheckResult
@@ -793,14 +753,11 @@ func assertScrapeProof(t *testing.T, ctx context.Context, cs kubernetes.Interfac
 	}
 }
 
-// assertRuleGroupLoaded requires one rule group to be loaded in the
-// Prometheus instance, waiting through the operator's config
-// regeneration for a group the test just created. The proxy read and
-// the unmarshal inside it can both fail transiently while that
-// regeneration runs; each is a retry on the poll's cadence, never a
-// failure — the deadline decides, and it names the last read's
-// state: the loaded groups when a read parsed, the read error when
-// one did not.
+// assertRuleGroupLoaded requires one rule group to be loaded, waiting
+// through the operator's config regeneration. The proxy read and its
+// unmarshal can fail transiently while that runs; each is a retry on
+// the poll's cadence, never a failure — the deadline decides and names
+// the last read's state.
 func assertRuleGroupLoaded(t *testing.T, ctx context.Context, cs kubernetes.Interface, group string, timeout time.Duration) {
 	t.Helper()
 	if err := waitRuleGroupLoaded(ctx, cs, group, timeout); err != nil {
@@ -809,15 +766,13 @@ func assertRuleGroupLoaded(t *testing.T, ctx context.Context, cs kubernetes.Inte
 }
 
 // waitRuleGroupLoaded is assertRuleGroupLoaded's deadline machinery,
-// split out so the unit tests can drive it against a fake API server
-// with a short bound. It runs in internal/kube's poll shape
-// (wait.PollUntilContextTimeout): the bound is a deadline context the
-// read itself runs under, so a stalled proxy read is cancelled at the
-// bound — not merely inspected after the read returns — and it
-// interrupts the cadence sleep. The PastDeadline guards follow the
-// shared poll's model: cancellation text never overwrites the last
-// real read's state, and an answer that raced past the deadline is
-// rejected, never accepted as success.
+// split out so unit tests can drive it against a fake API server with
+// a short bound. In internal/kube's poll shape the bound is a
+// deadline context the read itself runs under, so a stalled read is
+// cancelled at the bound, not inspected after it returns. The
+// PastDeadline guards follow the shared poll's model: cancellation
+// text never overwrites the last read's state, and an answer racing
+// past the deadline is rejected.
 func waitRuleGroupLoaded(ctx context.Context, cs kubernetes.Interface, group string, timeout time.Duration) error {
 	var last string
 	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, timeout, true,
@@ -885,9 +840,9 @@ func fakeRulesServer(t *testing.T, handler http.HandlerFunc) kubernetes.Interfac
 }
 
 // TestAssertRuleGroupLoadedRetriesTransientFailure proves the fix's
-// own case: the first read fails transiently and the poll carries
-// that error into the next cadence tick instead of failing the test —
-// success arrives on the second read, after one full 5 s tick.
+// own case: the first read fails transiently and the poll carries it
+// into the next tick — success arrives on the second read, after one
+// full 5 s tick.
 func TestAssertRuleGroupLoadedRetriesTransientFailure(t *testing.T) {
 	var calls atomic.Int32
 	cs := fakeRulesServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -910,12 +865,11 @@ func TestAssertRuleGroupLoadedRetriesTransientFailure(t *testing.T) {
 }
 
 // TestAssertRuleGroupLoadedBoundsStalledRead proves the deadline
-// bounds the read itself: a proxy that never answers is cancelled at
-// the bound, so no wedged read can hold the poll open past it. The
-// handler's backup release keeps that a failed assertion under
-// regressions: if the read ever stops carrying the poll's deadline,
-// the backup ends the request after 2× the bound and the test calls
-// it out instead of holding the suite open.
+// bounds the read itself: a never-answering proxy is cancelled at the
+// bound. The handler's backup release turns a regression into a
+// failed assertion: if the read stops carrying the deadline, the
+// backup ends the request after 2× the bound and the test calls it
+// out instead of hanging.
 func TestAssertRuleGroupLoadedBoundsStalledRead(t *testing.T) {
 	const bound = 2 * time.Second
 	var backupReleased atomic.Bool

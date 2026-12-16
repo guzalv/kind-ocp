@@ -309,19 +309,17 @@ func requireFreshCluster(ctx context.Context, cs kubernetes.Interface) error {
 }
 
 // serviceCASigningBundle reads the signing CA bundle the service-ca
-// layer's operand publishes, deciding the serving-cert path. A nil
-// return means no service ca: the proof mints the secret locally. A
-// bundle means the platform path: the proof waits for the signer to
-// mint the operator's secret and validates the chain against this
-// bundle. The ConfigMap's absence alone does not decide the path: the
-// layer's operator and operand Deployments are separate objects (the
-// layer applies the operator, the operator creates the operand, the
-// operand publishes the bundle), and a cluster that carries either
+// layer's operand publishes, deciding the serving-cert path: nil
+// means no service ca, so the proof mints the secret locally; a
+// bundle means the platform path — the proof waits for the signer to
+// mint and validates the chain against this bundle. The ConfigMap's
+// absence alone does not decide the path: the operator and operand
+// Deployments are separate objects, and a cluster carrying either
 // without the bundle is a broken or half-removed service-ca —
 // reported, never minted around, because a local mint there would
 // complete the proof without the annotation path it exists to
-// exercise. Anything else — a failed read, or a ConfigMap without its
-// data — fails the proof rather than guessing, because a wrong guess
+// exercise. Anything else — a failed read, or a ConfigMap without
+// its data — fails the proof rather than guessing: a wrong guess
 // either masks the annotation contract or starts an operator that
 // cannot stay up.
 func serviceCASigningBundle(ctx context.Context, cs kubernetes.Interface) ([]byte, error) {

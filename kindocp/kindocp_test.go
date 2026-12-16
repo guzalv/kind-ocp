@@ -1165,7 +1165,6 @@ func TestCreateReusesMatchingRecord(t *testing.T) {
 	if !records[0].CreatedAt.Equal(createdAt) {
 		t.Errorf("createdAt = %v, want the original %v preserved on reuse", records[0].CreatedAt, createdAt)
 	}
-	// Retrying a complete record preserves its binding.
 	if records[0].InstanceID != testInstanceID {
 		t.Errorf("instanceID = %q, want the preserved binding %q", records[0].InstanceID, testInstanceID)
 	}
@@ -1259,10 +1258,9 @@ func TestCreateRejectsIncompatibleReuse(t *testing.T) {
 	})
 }
 
-// A readiness timeout must leave the cluster in place for debugging and
-// mark the record pending and unbound — and an unbound record is never
-// adopted: the retry is rejected with the delete-and-re-create
-// recovery, and delete recovers.
+// A readiness timeout leaves the cluster in place for debugging and the
+// record pending and unbound. An unbound record is never adopted: the
+// retry is rejected pointing at delete-and-recreate, and delete recovers.
 func TestCreateReadinessTimeoutKeepsCluster(t *testing.T) {
 	cfg := testConfig(t, 1, "minimal")
 	cfg.Timeouts.NodeReady = 100 * time.Millisecond
@@ -1550,8 +1548,6 @@ func TestDeleteProvesOwnership(t *testing.T) {
 		if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
 			t.Error("state dir must be removed")
 		}
-		// Re-delete is a no-op: absent clusters and absent state are
-		// not errors.
 		if deleted, err := client.Delete(context.Background()); err != nil || len(deleted) != 0 {
 			t.Errorf("second Delete() = (%v, %v), want (none, nil)", deleted, err)
 		}
@@ -2085,8 +2081,7 @@ func TestVerifyFailsWhenAVanishedClusterLeavesNoTrace(t *testing.T) {
 	if r := findResult(results, "p-1", "nodes-ready"); r == nil || r.Status != StatusPass {
 		t.Errorf("p-1 nodes-ready = %+v, want PASS — the vanished sibling must not stop the survivor's checks", r)
 	}
-	// The vanished cluster produces no per-cluster lines of its own (it
-	// is invisible to list); the count line is its only mention.
+	// The vanished cluster is invisible to list; the count line is its only mention.
 	for _, r := range results {
 		if r.Cluster == "p-2" {
 			t.Errorf("result %+v names p-2; a vanished cluster has no per-cluster checks", r)
@@ -2106,8 +2101,7 @@ func TestVerifyCountAssertionUsesThePersistedExpectationNotTheConfig(t *testing.
 		t.Fatal(err)
 	}
 
-	// A plain verify resolves a different count (2); the
-	// assertion must still expect all three clusters.
+	// A plain verify resolves a different count (2).
 	verifyCfg := testConfig(t, 2, "minimal")
 	verifyCfg.StateRoot = createCfg.StateRoot
 	verifyClient := newTestClient(t, verifyCfg, layers.NewRegistry(), prov)
@@ -2129,11 +2123,10 @@ func TestVerifyCountAssertionUsesThePersistedExpectationNotTheConfig(t *testing.
 	}
 }
 
-// The readiness check requires the nodes the state record says the
-// cluster was created with, not just the nodes that answer the LIST:
-// a recorded worker that vanished (a node deleted outside kind-ocp)
-// must FAIL nodes-ready, never pass on the survivor's answer, and
-// both nodes Ready must PASS it.
+// The readiness check requires the nodes the record says the cluster
+// was created with, not just those answering the LIST: a recorded
+// worker that vanished must FAIL nodes-ready, never pass on the
+// survivor's answer; both nodes Ready must PASS.
 func TestVerifyNodesReadyRequiresTheRecordedWorkers(t *testing.T) {
 	verify := func(t *testing.T, cs kubernetes.Interface) CheckResult {
 		t.Helper()
@@ -2389,7 +2382,6 @@ func TestVerifyCountAssertionPassesOnLeftoversBeyondTheExpectation(t *testing.T)
 	if strings.Contains(count.Detail, "p-2") {
 		t.Errorf("cluster-count detail %q names the leftover; the count line reports the expectation only", count.Detail)
 	}
-	// The leftover is reported by its own lines, never by the count's.
 	if r := findResult(results, "p-2", "nodes-ready"); r == nil || r.Status != StatusPass {
 		t.Errorf("p-2 nodes-ready = %+v, want PASS — a leftover gets its own per-cluster lines (results: %v)", r, results)
 	}
@@ -2894,8 +2886,8 @@ func TestSameNameReplacementRejected(t *testing.T) {
 			t.Errorf("cluster-count = %+v, want SKIP with the old-state reason", r)
 		}
 		// The layer checks are bound to the instance the identity check
-		// just confirmed: a kubeconfig replaced between the two cannot
-		// turn its mutation onto an unverified replacement.
+		// just confirmed, so a kubeconfig swapped in between cannot
+		// retarget their mutation.
 		if verified := layer.verifiedEnvs(); len(verified) != 1 || verified[0].ClusterInstanceID != testInstanceID {
 			t.Errorf("layer verify environments = %+v, want one carrying the validated instance %s", verified, testInstanceID)
 		}
@@ -3011,11 +3003,9 @@ func TestDeleteEnsuresStateDirBeforeHandingKubeconfigPath(t *testing.T) {
 	if !slices.Equal(deleted, []string{"p-1"}) {
 		t.Errorf("deleted = %v, want [p-1]", deleted)
 	}
-	// Everything the delete had to create is gone again.
 	if _, err := os.Stat(client.StateRoot()); !os.IsNotExist(err) {
 		t.Errorf("state dir must not linger after delete: %v", err)
 	}
-	// Second delete stays a no-op.
 	if deleted, err := client.Delete(context.Background(), DeleteOptions{Recover: true}); err != nil || len(deleted) != 0 {
 		t.Errorf("second Delete() = (%v, %v), want (none, nil)", deleted, err)
 	}
@@ -3046,8 +3036,6 @@ func TestDeletePreservesUnrecognizedStateDirectory(t *testing.T) {
 	if !strings.Contains(err.Error(), "kind-ocp state") {
 		t.Errorf("error %q must say the directory is not recognized as kind-ocp state", err)
 	}
-	// The refusal gates every side effect: the directory and its
-	// contents survive, and the cluster is still there.
 	if b, rerr := os.ReadFile(foreign); rerr != nil || string(b) != "not kind-ocp's" {
 		t.Errorf("foreign file = (%q, %v), want it preserved", b, rerr)
 	}
@@ -3259,7 +3247,6 @@ func TestDeleteRefusesUnsafeKubeconfigBeforeProviderCall(t *testing.T) {
 	if len(prov.deleted) != 0 {
 		t.Errorf("provisioner deleted %v; the refusal must gate every provider call", prov.deleted)
 	}
-	// The refusal is recoverable: fixing the file lets delete proceed.
 	path := filepath.Join(client.StateRoot(), "clusters", "p-1", "kubeconfig")
 	if err := os.Chmod(path, 0o600); err != nil {
 		t.Fatal(err)
@@ -3360,7 +3347,6 @@ func TestDeleteRefusesRootSwitchMidDelete(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "will not act on a tree it did not verify") {
 		t.Fatalf("Delete() with the state root re-pointed mid-delete = %v, want the root-switch refusal", err)
 	}
-	// Neither tree was removed.
 	if _, serr := os.Stat(createClient.StateRoot()); serr != nil {
 		t.Errorf("the verified state tree must survive the refusal: %v", serr)
 	}
@@ -3425,8 +3411,6 @@ func TestDeleteRefusesReplacedStateRootMidDelete(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "it was replaced") {
 		t.Fatalf("Delete() with the state tree replaced mid-delete = %v, want the replacement refusal", err)
 	}
-	// The replacement at the pinned path survives the refusal, with the
-	// decoy record intact, and so does the renamed original.
 	if _, serr := os.Stat(filepath.Join(pinnedRoot, "clusters", "decoy", "record.json")); serr != nil {
 		t.Errorf("the replacement tree must survive the refusal: %v", serr)
 	}

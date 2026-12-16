@@ -1,15 +1,15 @@
 // Command route-shim-controller is the controller behind kind-ocp's
 // route-shim layer: it gives Routes on a plain kind cluster a real
 // exposure path — a NodePort Service per Route — where a real
-// OpenShift cluster runs openshift/router. It is a shim, not a router:
-// it multiplexes nothing by host, terminates no TLS, and enforces no
-// host or certificate rules. Reachability through the NodePort is all
-// it proves.
+// OpenShift cluster runs openshift/router. It is a shim, not a
+// router: no host multiplexing, no TLS termination, no host or
+// certificate rules; reachability through the NodePort is all it
+// proves.
 //
-// The source lives under assets/ because the container image is built
-// at create time from these exact bytes: in place a normal, tested
-// package of this repo; copied into the build context, a standalone
-// stdlib-only module, keeping the image free of third-party code.
+// The source lives under assets/ because the image is built at create
+// time from these exact bytes: in place a normal, tested package of
+// this repo; in the build context, a standalone stdlib-only module,
+// free of third-party code.
 //
 // Modes: with no argument the controller runs (poll the watched
 // namespaces, reconcile every Route). "serve" runs the self-test
@@ -18,12 +18,11 @@
 // already carries. "fetch URL" is the probe's client pod mode: it
 // performs the HTTP GET, prints the body, and exits 0 on a 2xx answer,
 // retrying connections the cluster has not finished programming for a
-// bounded window — a fresh NodePort refuses the first connections for
-// seconds, and that window is expected, not a verdict.
+// bounded window.
 //
-// The controller never reads Route TLS key material. It reads
-// spec.tls.termination and nothing else under spec.tls, and it logs
-// only the termination mode, never the certificate fields a Route can
+// The controller never reads Route TLS key material: it reads
+// spec.tls.termination and nothing else under spec.tls, and logs only
+// the termination mode, never the certificate fields a Route can
 // carry inline.
 package main
 
@@ -53,9 +52,9 @@ const (
 	// probeBody is the exact response the serve mode returns; the
 	// layer's probe asserts it came back through the NodePort.
 	probeBody = "route-shim self-test ok\n"
-	// pollInterval spaces the reconcile passes over the watched
-	// namespaces. A poll, not a watch stream: no resourceVersion
-	// bookkeeping, and a dropped connection costs one interval.
+	// pollInterval spaces the reconcile passes. A poll, not a watch
+	// stream: no resourceVersion bookkeeping, and a dropped connection
+	// costs one interval.
 	pollInterval = 2 * time.Second
 	// requestTimeout bounds one apiserver request.
 	requestTimeout = 30 * time.Second
@@ -140,13 +139,12 @@ func runServeMode() error {
 }
 
 // runFetchMode performs the client pod's GET: the response body on
-// stdout, exit 0 only on a 2xx answer. A connection that was never
-// established retries within a bounded window: this mode exists as the
-// probe's client, and the first connections through a freshly
-// programmed NodePort are routinely refused for seconds while the
-// cluster programs it — expected, not a verdict. The window bounds the
-// whole mode, the retries and every attempt alike: a final attempt
-// that starts just before the deadline cannot spend a request timeout
+// stdout, exit 0 only on a 2xx answer. A never-established connection
+// retries within a bounded window — the first connections through a
+// freshly programmed NodePort are routinely refused for seconds while
+// the cluster programs it, expected, not a verdict. The window bounds
+// the whole mode, retries and attempts alike: a final attempt that
+// starts just before the deadline cannot spend a request timeout
 // beyond it.
 func runFetchMode(url string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), fetchRetryWindow)

@@ -99,12 +99,10 @@ func TestDoSurfacesNonOKAnswers(t *testing.T) {
 	}
 }
 
-// Central's compliance profile list measures ~1.5 MiB — the old
-// 1 MiB read cap cut it mid-JSON, so the proof's ten-minute profiles
-// wait died on the misleading "unexpected end of JSON input" while
-// Central was answering, complete, every second. The cap now covers
-// the answer, and a body past it fails as a size error instead of a
-// parse error.
+// Central's compliance profile list measures ~1.5 MiB: the read cap
+// must cover it, and a body past the cap must fail as a size error,
+// not a parse error cut from valid JSON ("unexpected end of JSON
+// input" reads as Central never answering).
 func TestDoCoversCentralSizedAnswers(t *testing.T) {
 	// profileSetAnswer builds a valid profiles answer of at least
 	// size bytes.

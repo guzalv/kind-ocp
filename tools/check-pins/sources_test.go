@@ -72,8 +72,6 @@ func apiTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
 	return c, sleeper
 }
 
-// platformTestClient builds the platform-objects checker's client the
-// same way.
 func platformTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, platformObjectsHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
@@ -89,7 +87,6 @@ func kindTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
 	return c, sleeper
 }
 
-// olmTestClient builds the OLM checker's client the same way.
 func olmTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
 	c := newBoundedClient(tr, olmHosts...)
 	sleeper := &recordedSleeper{}
@@ -97,58 +94,42 @@ func olmTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
 	return c, sleeper
 }
 
-// chartsTestClient builds the charts checker's client the same way,
-// with the recorded sleeper installed so retry paths never wait in
-// real time.
 func chartsTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, chartsHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
 }
 
-// quayPinsTestClient builds the Quay :master checker's client the
-// same way.
 func quayPinsTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, quayPinsHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
 }
 
-// craneTestClient builds the crane checker's client the same way.
 func craneTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, craneHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
 }
 
-// strimziTestClient builds the Strimzi release checker's client the
-// same way.
 func strimziTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, strimziHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
 }
 
-// trackedPayloadTestClient builds the tracked-payload checker's
-// client the same way, over the OKD-stream hosts its graph and
-// registry reads run under.
 func trackedPayloadTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, payloadHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
 }
 
-// bindingTestClient builds the binding checker's client the same
-// way, over the OKD-stream hosts its graph and registry reads run
-// under.
 func bindingTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, bindingHosts...)
 	c.sleep = (&recordedSleeper{}).sleep
 	return c
 }
 
-// existenceTestClient builds the existence gate's client the same
-// way, over the three registries' hosts.
 func existenceTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
 	c := newBoundedClient(tr, existenceHosts...)
 	sleeper := &recordedSleeper{}
@@ -156,9 +137,6 @@ func existenceTestClient(tr *fakeTransport) (*boundedClient, *recordedSleeper) {
 	return c, sleeper
 }
 
-// strimziOPMTestClient builds the Strimzi catalog-server image
-// checker's client the same way, over the quay.io allowlist its
-// registry read (and any token handshake) runs under.
 func strimziOPMTestClient(tr *fakeTransport) *boundedClient {
 	c := newBoundedClient(tr, quayPinsHosts...)
 	c.sleep = (&recordedSleeper{}).sleep

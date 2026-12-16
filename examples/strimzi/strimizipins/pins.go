@@ -27,9 +27,8 @@ const (
 	// database. The values match the CO proof's crane pin (same tool,
 	// same GO-2026-6865 advisory, no reachable path in this use); the
 	// example carries its own copy so the two pins can bump
-	// independently, and each is covered by its own staleness entry.
-	// The advisory was reassessed at v0.22.1, 2026-12-04: the release
-	// still pins compress v1.19.2 (fix is v1.20.2), and this
+	// independently. The advisory was reassessed at v0.22.1: the
+	// release still pins compress v1.19.2 (fix v1.20.2), and this
 	// example's reads stay gzip-only, so the claim holds.
 	CraneModule  = "github.com/google/go-containerregistry/cmd/crane"
 	CraneVersion = "v0.22.1"

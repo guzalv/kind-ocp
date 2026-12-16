@@ -6,14 +6,13 @@
 // the committed-manifest writer. The two tools keep their own bundle
 // policies on top of it.
 //
-// The registry reads go through a pinned crane, built per run into a
-// private directory. Every index the tools trust is bound to its pin
-// by this package's own hash of the exact bytes `crane manifest`
-// printed, because the pinned crane's fetcher substitutes the
-// registry's Docker-Content-Digest header for its own computation on
-// signed schema-1 responses. Blobs are read as pull-then-export so
-// their digest check cannot be skipped, and no tag is ever resolved.
-// What the tools vouch for is their own hashes on the content that
+// Every index the tools trust is bound to its pin by this package's
+// own hash of the exact bytes `crane manifest` printed, because the
+// pinned crane's fetcher substitutes the registry's
+// Docker-Content-Digest header for its own computation on signed
+// schema-1 responses. Blobs are read as pull-then-export so their
+// digest check cannot be skipped, and no tag is ever resolved. What
+// the tools vouch for is their own hashes on the content that
 // matters, not every byte crane exchanges.
 package crane
 

@@ -760,9 +760,9 @@ func TestCheckValuesOverridesRefusesAHardLinkedFile(t *testing.T) {
 		}
 	})
 	t.Run("hard-linked to a generated values file, named by --central-values", func(t *testing.T) {
-		// The workspace side rides the same refusal: no acceptance
-		// criterion requires hard-link support, and a future acceptance
-		// would be a deliberate change, not drift.
+		// The workspace side rides the same refusal: nothing
+		// requires hard-link support, and adding it would be a
+		// deliberate change, not drift.
 		work := t.TempDir()
 		generated := filepath.Join(work, centralValuesFile)
 		if err := os.WriteFile(generated, []byte("central: {}\n"), 0o600); err != nil {

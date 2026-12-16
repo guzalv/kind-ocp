@@ -12,22 +12,22 @@
 // retained spec.image: the example's CatalogSource renders no image
 // (it serves committed bytes through its own pod and points
 // spec.address at it), and a server-side apply keeps whatever image
-// another manager left — an image the pinned OLM would run its own
+// another manager left — one the pinned OLM would run its own
 // registry pod from, unpinned by this repo, while deleting catalog
 // pods by the label the example's serving pod carries. The second is
 // the binding gate: the catalog ConfigMap is immutable and the server
-// pod's immutable spec carries the stream's SHA-256, so a catalog
-// delivery this run cannot verifiably bind to the bytes it assembled —
-// a pin bump, a same-version respin that keeps every name the waits
-// check, a delivery staged by an older shape, or a surviving install
-// whose catalog is gone — is refused with the delete-and-recreate
-// remedy instead of reported as converged. The third refuses a live
-// Subscription carrying a spec.config the Subscription this example
-// renders does not: OLM injects a Subscription config into the
-// operator Deployment, replacing the CSV's env values by name (the
-// Strimzi image maps are such values) and injecting envFrom sources,
-// volumes, and volume mounts beside them, so the retained field is
-// the one bypass of every pin the waits check. The rollout wait then
+// pod's immutable spec carries the stream's SHA-256, so a delivery
+// this run cannot verifiably bind to the bytes it assembled — a pin
+// bump, a same-version respin that keeps every name, a delivery
+// staged by an older shape, or a surviving install whose catalog is
+// gone — is refused with the delete-and-recreate remedy instead of
+// reported as converged. The third refuses a live Subscription
+// carrying a spec.config the rendered Subscription does not: OLM
+// injects a Subscription config into the operator Deployment —
+// replacing the CSV's env values by name (the Strimzi image maps are
+// such values) and injecting envFrom sources, volumes, and volume
+// mounts beside them — so the retained field is the one bypass of
+// every pin the waits check. The rollout wait then
 // proves the operator Deployment's effective runtime inputs — every
 // container's image, env, envFrom, and volume mounts, and the pod
 // spec's volumes — against the committed CSV's declaration, so a
@@ -117,9 +117,8 @@ const (
 
 // budgets carries the install's wait bounds, so the unit tests can
 // drive the install against a fake apiserver with budgets the test
-// can out-live: preflight bounds the pre-apply cluster reads (the
-// discovery check and the pre-apply gates), wait bounds each cluster
-// wait through a fresh deadline per wait.
+// can out-live: preflight bounds the pre-apply cluster reads, wait
+// bounds each cluster wait through a fresh deadline per wait.
 type budgets struct {
 	preflight time.Duration
 	wait      time.Duration
@@ -161,11 +160,11 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	}
 
 	// The local inputs assemble and validate before the cluster is
-	// touched: a run that fails on bad local content must not leave a
-	// half-staged catalog behind. One assembly serves the whole
-	// install — the stream the server delivers, the CSV identity the
-	// resolution wait requires, and the Deployment names the rollout
-	// wait polls — so the delivery and the waits cannot drift apart.
+	// touched: bad local content must not leave a half-staged catalog
+	// behind. One assembly serves the whole install — the stream the
+	// server delivers, the CSV identity the resolution wait requires,
+	// the Deployment names the rollout wait polls — so delivery and
+	// waits cannot drift apart.
 	assembled, err := catalog.Assemble()
 	if err != nil {
 		return fmt.Errorf("assembling the example's catalog: %w", err)
@@ -200,11 +199,10 @@ func install(ctx context.Context, opts Options, b budgets) error {
 
 	// The CatalogSource-image gate, first of the pre-apply gates: a
 	// live CatalogSource carrying a spec.image this run's render does
-	// not carry keeps the field through every re-apply, and the harm
-	// it does — OLM deleting the example's catalog server to run its
-	// own unpinned registry pod — is exactly what the delivery gates
-	// below would otherwise report as their own finding. A refusal
-	// applies nothing at all.
+	// not carry keeps the field through every re-apply, and the harm —
+	// OLM deleting the example's catalog server to run its own
+	// unpinned registry pod — is exactly what the delivery gates below
+	// would report as their own finding. A refusal applies nothing.
 	imageCtx, cancel := context.WithTimeout(ctx, b.preflight)
 	imageErr := refuseRetainedCatalogSourceImage(imageCtx, client.Dynamic)
 	cancel()
@@ -215,11 +213,10 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	// The binding gate, before anything is applied: a reused catalog
 	// delivery must be verifiably bound to the bytes this run
 	// assembled, and a delivery that is gone entirely must have no
-	// install surviving beside it. A refusal applies nothing at all,
-	// and the catalog ConfigMap's immutability means no apply can
-	// ever relabel an old snapshot as the current catalog — the two
-	// properties together are what make the waits below a proof
-	// rather than an observation of names.
+	// install surviving beside it. The catalog ConfigMap's
+	// immutability means no apply can ever relabel an old snapshot as
+	// the current catalog — the two properties together make the waits
+	// below a proof rather than an observation of names.
 	bindingCtx, cancel := context.WithTimeout(ctx, b.preflight)
 	bindingErr := verifyCatalogBinding(bindingCtx, client, assembled)
 	cancel()
@@ -227,12 +224,11 @@ func install(ctx context.Context, opts Options, b budgets) error {
 		return bindingErr
 	}
 
-	// The Subscription-config gate, before anything is applied too: a
-	// live Subscription carrying a spec.config this run's render does
-	// not carry is the one field that could bypass every pin below —
-	// OLM injects it into the operator Deployment, replacing the
-	// CSV's env values by name, and a server-side apply keeps the
-	// field. A refusal applies nothing at all.
+	// The Subscription-config gate, also pre-apply: a live Subscription
+	// carrying a spec.config this run's render does not carry is the
+	// one field that could bypass every pin below — OLM injects it
+	// into the operator Deployment, replacing the CSV's env values by
+	// name, and a server-side apply keeps the field.
 	configCtx, cancel := context.WithTimeout(ctx, b.preflight)
 	configErr := refuseRetainedSubscriptionConfig(configCtx, client.Dynamic)
 	cancel()

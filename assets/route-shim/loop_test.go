@@ -993,23 +993,21 @@ func TestLoopUnchangedBackendKeepsItsNodePortWhenTheDomainReadFails(t *testing.T
 }
 
 // An admitted hostless Route whose backend CHANGES to another valid
-// Service is revoked even while the domain read fails: nothing about
-// the new backend is refusable, so the only verdict the read gates is
-// the replacement's admission — and the old exposure must not survive
-// to serve a backend the Route no longer selects. The resolved
+// Service is revoked even while the domain read fails: the read gates
+// only the replacement's admission, and the old exposure must not
+// survive to serve a backend the Route no longer selects. The resolved
 // backend is in hand before the read, so the mismatch on the owned
 // NodePort is drift this pass can see: it is revoked through the
 // ownership-checked removal, the status records the failed read as
 // its own refusal (distinct from NoDomainSource — the source was
 // never read), and nothing is admitted until the read recovers, at
 // which point the Route converges on the NEW backend's selector and
-// port. The revocation pass's status write can lose a conflict — the
-// shape a Route edited under the controller's read produces — and the
-// stale admission that leaves behind (the NodePort gone, the status
-// still claiming it) must not outlive it: a later pass re-derives the
-// refusal from current state, no owned exposure plus a stored
-// admission, instead of deferring to the removal that already
-// happened.
+// port. The revocation pass's status write can lose a conflict, and
+// the stale admission that leaves behind (the NodePort gone, the
+// status still claiming it) must not outlive it: a later pass
+// re-derives the refusal from current state — no owned exposure plus
+// a stored admission — instead of deferring to the removal that
+// already happened.
 func TestLoopChangedBackendIsRevokedWhenTheDomainReadFails(t *testing.T) {
 	api, client := newFakeAPI(t)
 	api.seedIngressController("apps.example.com")

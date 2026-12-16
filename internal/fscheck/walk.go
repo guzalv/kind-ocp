@@ -47,24 +47,23 @@ type WalkOptions struct {
 	OnManagedRoot func(path string) error
 }
 
-// WalkDirNames is the verification loop behind the state tree's walks: it
-// walks names from the filesystem root down, applying the ancestor policy
-// (CheckAncestorDir) to components above managedFrom and the managed
-// policy (CheckManagedDir) from managedFrom on, and returns the
-// fully-resolved path it verified — the path later operations must use.
-// It contains no symlinks, and its entries are not substitutable by
-// another local user: every component is caller- or root-owned,
-// non-sticky ancestors are writable by their owner alone, and sticky
-// ancestors protect their entries.
+// WalkDirNames is the verification loop behind the state tree's walks:
+// it walks names from the filesystem root down, applying the ancestor
+// policy (CheckAncestorDir) above managedFrom and the managed policy
+// (CheckManagedDir) from it on, and returns the fully-resolved path it
+// verified — the path later operations must use. It contains no
+// symlinks and its entries are not substitutable by another local
+// user: every component is caller- or root-owned, non-sticky
+// ancestors are owner-only writable, and sticky ancestors protect
+// their entries.
 //
 // With Create, missing components are created 0700 and creation races
-// fail closed. Callers that create concurrently below one root must
-// ensure the root once before fanning out. The inspections are
-// sequential, not one atomic snapshot: the walk does not detect a
-// substitution that happens between two of its inspections within one
-// call. Cross-call substitution is what the callers guard: operations
-// that must stay pinned to one tree hold the verified directory open
-// and compare (see the state store's Removal).
+// fail closed; concurrent creators below one root must ensure the
+// root once before fanning out. The inspections are sequential, not
+// atomic: a substitution between two inspections within one call is
+// not detected here — operations that must stay pinned hold the
+// verified directory open and compare (see the state store's
+// Removal).
 func WalkDirNames(names []string, managedFrom int, o WalkOptions) (string, error) {
 	if err := validateNames(names); err != nil {
 		return "", err

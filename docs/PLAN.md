@@ -82,15 +82,14 @@ layer can reach only its own cache directory under the pin it declares
 Only Apply environments carry it — calling it creates a directory, and
 Verify leaves no state behind: the one transient mutation a check may
 need (the scc-admission layer's probe pod) is removed, and its removal
-confirmed, within the check. Layer names and pins are held to one safe
+confirmed, within the check. Layer names and pins use one safe
 state-tree alphabet (`internal/safename`: lowercase ASCII letters and
 digits with '-' inside, the shape of a layer name or a commit SHA),
-enforced both at `Registry.Register` and at the state store's
-`CacheDirFor` mapping: on a case-insensitive filesystem (macOS, a
-supported platform) two identifiers differing only by case are one
-directory, so two layers or two pins would silently share cache files —
-kind-ocp refuses such identifiers explicitly instead of renaming them,
-because the identifier is also the registry and config key.
+enforced at `Registry.Register` and at the state store's `CacheDirFor`:
+on a case-insensitive filesystem (macOS, a supported platform) two
+identifiers differing only by case are one directory, so two layers or
+pins would silently share cache files. kind-ocp refuses them instead
+of renaming them — the identifier is also the registry and config key.
 
 - The `Registry` maps names to implementations and keeps registration order.
 - Profiles: `full` = every registered layer in registration order; `minimal` =
@@ -364,18 +363,16 @@ earlier clusters behind), then for each cluster `<prefix>-<i>`:
    a contextualized logger; each layer decodes its own settings.
 7. Rewrite the record with status `complete`, keeping the binding.
 
-Failure at any step: exit non-zero with a chain that names cluster, step, and
-cause; clusters are left in place; and an executable cleanup command
+Failure at any step: exit non-zero with a chain naming cluster, step,
+and cause; clusters stay in place; and an executable cleanup command
 — `kind-ocp delete --config '' --prefix <p> --state-root <root>` for the
 effective prefix and state root, POSIX-shell-quoted by `internal/shell.Quote`
-so a state root containing spaces or quotes survives a copy-paste — is
-always printed after a failed attempt, whether or not the run recorded any
-clusters. The `--config ''` pin makes the pasted command independent of the
-config-file lookup: a losing or stale `KIND_OCP_CONFIG` in the shell the
-command is pasted into cannot break recovery (the kubeconfig success hint
-carries the same pin). Explicit `delete` is the cleanup path; there is no
-`--teardown-on-failure` flag (it deleted pre-existing clusters too, and an
-always-printed exact command is simpler and safer).
+so spaces and quotes survive a copy-paste — is always printed, whether
+or not the run recorded clusters. The `--config ''` pin keeps the pasted
+command independent of the target shell's `KIND_OCP_CONFIG` (the
+kubeconfig success hint carries the same pin). There is no
+`--teardown-on-failure` flag: it deleted pre-existing clusters too, and
+an always-printed exact command is simpler and safer.
 
 All clusters are provisioned in one concurrent wave (per-cluster state
 isolation, the PoC's parallel-deploy lesson): kind's `ensureNetwork` is
@@ -574,9 +571,9 @@ The two StackRox chart tarballs (central-services and
 secured-cluster-services 500.0.1, appVersion 5.0.1) are fetched once
 per run from charts.stackrox.io by pinned version, with the recorded
 SHA-256 reported as a drift warning when upstream re-publishes the
-version (digest enforcement dropped 2026-12-15: upstream re-publishes
-tarballs under the same version, and the charts deploy tag-floating
-images, so the digest never bounded the deployed bytes), before a
+version (upstream re-publishes tarballs under the same version, and
+the charts deploy tag-floating images, so a digest would never bound
+the deployed bytes), before a
 bounded, traversal-refusing extraction. Sensors
 register with a cluster registration secret (CRS — init bundles are
 deprecated in Central 5.0) generated through Central's REST API over a
@@ -628,28 +625,14 @@ reports the exit status and the full shell-quoted command line.
 
 ## 4. Porting map from PR #23841
 
-| PoC (tests/e2e/kind-compliance/) | kind-ocp |
-|---|---|
-| `ensure_kind_cluster` | `internal/provider/kind` Create + wait |
-| `raise_inotify` | best-effort Linux sysctl with warning |
-| `install_olm` | `internal/layers/olm` |
-| placeholder CRDs + 3 singletons + Infrastructure status patch (`install_co` config-shim part) | `internal/layers/configopenshift` + `assets/` |
-| node labeling (`install_co_olm` label line) | `internal/layers/nodelabels` |
-| `OPENSHIFT_CRD_MAP` + `stage_openshift_crds` | `internal/layers/openshiftapicrds` (path map + staging from the pinned `openshift/api` module) |
-| `apply_platform_shim` (objects.yaml, sccs.yaml) | `internal/layers/platformobjects` + `assets/` |
-| `regenerate.sh` (+ python splice) | `tools/regenerate` (Go) |
-| `install_scc_webhook` + `scc-shim-webhook.py` | `internal/layers/sccadmission` (Go webhook, TLS generated in Go, namespaces/UID configurable, concurrent server) |
-| `install_co` OLM part (CatalogSource/OperatorGroup/Subscription, CSV fallback), `wait_profilebundles_valid` | `internal/verify/compliance` (CO fitness proof — never reachable from `create`) |
-| multi-cluster parallel `up`/`down`/`verify` orchestration | `kindocp` façade |
-| NOT ported: `render_charts`, `deploy_central`, `central_internal_endpoint`, `start_central_pf`, `generate_init_bundle`, `deploy_secured`, `central_api`, `cluster_id_for`, `cluster_ready` | `examples/stackrox` (example only) |
-
-Gotchas to preserve land with the code that needs them and are
-asserted by verify checks: OLM CRDs via SSA; wait for CRD Established before
-using kinds; CatalogSource in namespace `olm`; SCCs via create (or SSA), with
-delete+recreate on re-runs; status writes through the status subresource;
-master label on control-plane nodes; serving-cert secret before CO starts;
-CSV channel-head fallback; per-cluster temp/state paths; per-wait deadlines;
-exit-code fidelity in Make recipes.
+The PoC-to-kind-ocp porting map is history: the porting commits and
+the PR carry it. The ported gotchas (OLM CRDs via SSA, CRD-Established
+waits, status writes through the status subresource, the master node
+label, serving-cert secret before CO starts, CatalogSource in
+namespace `olm`, SCC create-or-SSA with delete+recreate on re-runs,
+CSV channel-head fallback, per-wait deadlines, exit-code fidelity in
+Make recipes) land with the code that needs them and are asserted by
+verify checks.
 
 ## 5. Testing strategy
 
@@ -686,9 +669,7 @@ exit-code fidelity in Make recipes.
   re-derives it from the pinned bundle and image digests through a
   pinned, externally-run crane. Measured cold, the full uncached
   suite (including the proof's per-cluster image pulls) runs in
-  ~26–27 minutes against the Makefile's 60m go test budget
-  (re-measured 2026-12-02 with the route-shim and monitoring
-  tests in the suite; the six-layer-era number was ~17–18 minutes).
+  ~26–27 minutes against the Makefile's 60m go test budget.
 - Manual evidence: real `create`/`verify`/`delete` runs with command
   output recorded.
 
@@ -719,33 +700,26 @@ wrapping.
 
 ### 5.2 Measured performance and resource budget
 
-On the development machine (Docker Desktop 28.1.1), re-measured
-2026-12-02 with all eight layers (the create numbers are historical —
-measured on the sequential-first wave; the fully parallel wave's
-before/after measurements are recorded with the §7 "Fully parallel
-create" roadmap item): create 279 s cold and 273 s warm
-for a `--count 2` full-profile run — 2 was the count default until
-2026-12-04, when it became 1, and the re-run, verify, and delete
-numbers in this list are from the same 2-cluster runs — cold and warm
-have converged, because the dominant cost now sits inside the ephemeral
-node containers (every fresh node pulls the OLM, prometheus
-operator, reloader, and Prometheus images into its own containerd;
-the daemon-level node image, 1.28 GB, is most of what cold adds);
-three full clusters 239 s (clusters 2..N run concurrently, their
-pulls and waits overlapping); a minimal cluster pair 52 s; a no-op
-re-run (reconcile) 20 s; verify 27 s; delete ~1 s. The cold
-integration suite runs ~26.5 min (§5.1). Per-cluster idle budget:
-~1.8–2.0 GiB RAM and 8–20 % of one CPU per node container — the
-monitoring stack (one Prometheus, the operator, the catalog server,
-per cluster) roughly doubled the six-layer-era ~1 GiB — plus ~1.8 GB
-in-node containerd and a ~4 MB writable layer per node; the node
-image is shared once per daemon and the three locally built layer
-images (scc-admission, route-shim, monitoring exporter) total
-~43 MB. A small disk caps the practical cluster count well below the
-64 limit. The hard count cap is 64 (enforced by create); there is no
-concurrency limiter (a deliberate scope cut). The six-layer-era numbers this replaces: create 105 s cold /
-85 s warm, reconcile 8 s, verify 17 s, minimal pair 58 s, three full
-clusters 89 s, suite ~17 min.
+On the development machine (Docker Desktop 28.1.1), with the full
+profile, a `--count 2` full-profile run: create 279 s cold and 273 s
+warm — cold and warm have converged, because the dominant cost sits
+inside the ephemeral node containers (every fresh node pulls the OLM,
+prometheus operator, reloader, and Prometheus images into its own
+containerd; the daemon-level node image, 1.28 GB, is most of what
+cold adds); three full clusters 239 s (clusters 2..N run
+concurrently, their pulls and waits overlapping); a minimal cluster
+pair 52 s; a no-op re-run (reconcile) 20 s; verify 27 s; delete ~1 s
+(all from the same 2-cluster runs). The cold integration suite runs
+~26–27 min (§5). Per-cluster idle budget: ~1.8–2.0 GiB RAM and
+8–20 % of one CPU per node container — the monitoring stack (one
+Prometheus, the operator, the catalog server, per cluster) roughly
+doubled the pre-monitoring ~1 GiB — plus ~1.8 GB in-node containerd
+and a ~4 MB writable layer per node; the node image is shared once
+per daemon and the three locally built layer images (scc-admission,
+route-shim, monitoring exporter) total ~43 MB. A small disk caps the
+practical cluster count well below the 64 limit. The hard count cap
+is 64 (enforced by create); there is no concurrency limiter (a
+deliberate scope cut).
 
 ## 6. Risks and mitigations
 
@@ -770,34 +744,34 @@ sub-increment checklist. Completed items collapse to a pointer — the
 standing design lives in docs/design/, the change history in
 docs/agent-worklog/ (rules: docs/README.md).
 
-- [x] **Consumer GitHub Actions.** Done — design: docs/design/consumer-github-actions.md; history: docs/agent-worklog/consumer-github-actions.md.
-- [x] **Released-payload pins — provenance, existence gate, newer-payload detector.** Done — design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
-- [x] **OKD/SCOS stream as tracked provenance (check-pins).** Done — design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
-- [x] **The coupled service-ca + machine-config re-pin (§17 branch (d)).** Done — design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
-- [x] **OKD-stream docs record.** Done — history: docs/agent-worklog/released-payload-pins.md (standing record: docs/maintenance.md).
-- [x] **Pins-staleness CI job (check only).** Done — design: docs/design/pins-staleness-job.md; history: docs/agent-worklog/pins-staleness-job.md.
-- [x] **Operator starter: Strimzi (Kafka).** Done — design: docs/design/strimzi-operator-starter.md; history: docs/agent-worklog/strimzi-operator-starter.md.
-- [x] **Release binaries.** Done — design: docs/design/release-binaries.md; history: docs/agent-worklog/release-binaries.md.
-- [x] **OpenShift deployment-mode enablement.** Done — design: docs/design/ocp-deployment-mode.md; history: docs/agent-worklog/ocp-deployment-mode.md.
-- [x] **README rework: general value, CO-neutral defaults.** Done — design: docs/design/readme-rework.md; history: docs/agent-worklog/readme-rework.md.
-- [x] **Service-serving-cert layer (reuse the real service-ca-operator).** Done — design: docs/design/service-serving-cert.md; history: docs/agent-worklog/service-serving-cert.md.
-- [x] **Machine Config Operator layer (reuse the real MCO).** Done — design: docs/design/machine-config-operator.md; history: docs/agent-worklog/machine-config-operator.md.
-- [x] **`list` JSON output.** Done — history: docs/agent-worklog/core-features.md.
-- [x] **Fully parallel create.** Done — history: docs/agent-worklog/core-features.md.
-- [x] **scc-admission watched-namespaces and CO-proof serving-cert fixes.** Done — history: docs/agent-worklog/core-features.md.
-- [x] **openshift/api pin bump to the 5.x-era stable payload.** Done — history: docs/agent-worklog/core-features.md.
-- [x] **Test hygiene: create-failure orphans, the monitoring poll, and daemon checks before heavy gates.** Done — history: docs/agent-worklog/test-hygiene.md.
-- [x] **Pin drifts: the CO dev-feed repin and the StackRox chart pins.** Done — history: docs/agent-worklog/pin-drifts.md.
-- [x] **StackRox proof: the compliance-profile never reports.** Done — history: docs/agent-worklog/stackrox-compliance-proof.md (the 2026-12-12 diagnosis was refuted 2026-12-14: root cause host-disk-full, not an upstream bug).
-- [x] **Narrow the daemon preflight to this suite's own run.** Done — design: docs/design/daemon-preflight.md; history: docs/agent-worklog/daemon-preflight-narrowing.md.
-- [x] **Delete proves ownership (review must-1, 2026-12-15 production-readiness round).** Done — standing design: §3.4; history: docs/agent-worklog/review-findings-hardening.md.
-- [x] **Refuse OpenShift behavior the shim cannot provide (review must-2).** Done — history: docs/agent-worklog/review-findings-hardening.md.
-- [x] **Validate the requested feature set before provisioning (review must-3).** Done — history: docs/agent-worklog/review-findings-hardening.md.
-- [x] **Reproducible explicitly-selected inputs (review should-7).** Done — standing behavior: reference.md's Configuration; history: docs/agent-worklog/review-findings-hardening.md.
-- [x] **Atomic record.json writes (review should-8).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Consumer GitHub Actions.** Design: docs/design/consumer-github-actions.md; history: docs/agent-worklog/consumer-github-actions.md.
+- [x] **Released-payload pins — provenance, existence gate, newer-payload detector.** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
+- [x] **OKD/SCOS stream as tracked provenance (check-pins).** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
+- [x] **The coupled service-ca + machine-config re-pin (§17 branch (d)).** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
+- [x] **OKD-stream docs record.** Standing record: docs/maintenance.md; history: docs/agent-worklog/released-payload-pins.md.
+- [x] **Pins-staleness CI job (check only).** Design: docs/design/pins-staleness-job.md; history: docs/agent-worklog/pins-staleness-job.md.
+- [x] **Operator starter: Strimzi (Kafka).** Design: docs/design/strimzi-operator-starter.md; history: docs/agent-worklog/strimzi-operator-starter.md.
+- [x] **Release binaries.** Design: docs/design/release-binaries.md; history: docs/agent-worklog/release-binaries.md.
+- [x] **OpenShift deployment-mode enablement.** Design: docs/design/ocp-deployment-mode.md; history: docs/agent-worklog/ocp-deployment-mode.md.
+- [x] **README rework: general value, CO-neutral defaults.** Design: docs/design/readme-rework.md; history: docs/agent-worklog/readme-rework.md.
+- [x] **Service-serving-cert layer (reuse the real service-ca-operator).** Design: docs/design/service-serving-cert.md; history: docs/agent-worklog/service-serving-cert.md.
+- [x] **Machine Config Operator layer (reuse the real MCO).** Design: docs/design/machine-config-operator.md; history: docs/agent-worklog/machine-config-operator.md.
+- [x] **`list` JSON output.** History: docs/agent-worklog/core-features.md.
+- [x] **Fully parallel create.** History: docs/agent-worklog/core-features.md.
+- [x] **scc-admission watched-namespaces and CO-proof serving-cert fixes.** History: docs/agent-worklog/core-features.md.
+- [x] **openshift/api pin bump to the 5.x-era stable payload.** History: docs/agent-worklog/core-features.md.
+- [x] **Test hygiene: create-failure orphans, the monitoring poll, and daemon checks before heavy gates.** History: docs/agent-worklog/test-hygiene.md.
+- [x] **Pin drifts: the CO dev-feed repin and the StackRox chart pins.** History: docs/agent-worklog/pin-drifts.md.
+- [x] **StackRox proof: the compliance-profile never reports.** History: docs/agent-worklog/stackrox-compliance-proof.md.
+- [x] **Narrow the daemon preflight to this suite's own run.** Design: docs/design/daemon-preflight.md; history: docs/agent-worklog/daemon-preflight-narrowing.md.
+- [x] **Delete proves ownership (review must-1).** Standing design: §3.4; history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Refuse OpenShift behavior the shim cannot provide (review must-2).** History: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Validate the requested feature set before provisioning (review must-3).** History: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Reproducible explicitly-selected inputs (review should-7).** Standing behavior: reference.md's Configuration; history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Atomic record.json writes (review should-8).** History: docs/agent-worklog/review-findings-hardening.md.
 - [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
 - [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.
-- [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** History: docs/agent-worklog/review-findings-hardening.md.
 
 ## 8. Consumer GitHub Actions — design record
 
@@ -809,86 +783,7 @@ existing references resolve).
 Design record moved to docs/design/pins-staleness-job.md (2026-12-15 split; content unchanged — the §9 number is kept so
 existing references resolve).
 
-- [x] **Per-layer image overrides through layer settings (review
-  P0-2's escape hatch).** Consumers with restricted networks or their
-  own registries cannot redirect the images the machine-config and
-  service-ca layers run: until this item both layers took no settings
-  — a `layers.machine-config:` or `layers.service-ca:` section was
-  silently ignored, and the compiled pins were immovable. Add a
-  digest-only `images:` map under both layers' settings
-  (`machine-config`: `operator` and `kubeRbacProxy`; `service-ca`:
-  `operator`), wired end to end: the applied manifests, the pre-pull,
-  the synthetic ClusterVersion status, and every Verify image
-  assertion derive the effective image — the override where
-  configured, the compiled pin otherwise. Digest-only is deliberate
-  policy (§3.2): a drifted tag fails silently while a dead digest
-  fails loudly; a floating tag or a bare repository is a validation
-  error naming the layer and key. Unknown keys under either section
-  become validation errors (the monitoring empty-struct pattern,
-  strict `DecodeSettings`); no shipped users exist, so no compat
-  work. The default path is byte-identical: the committed assets,
-  SourceDigests, and check-pins fixtures stay untouched, and the
-  existing tests pass unchanged. The override is the consumer's
-  trust decision: nothing scans an overridden executable (the
-  maintenance.md scan discipline covers the compiled defaults), and
-  the machine-config `kubeRbacProxy` override bypasses the recorded
-  brancz security decision (§17) — documented in reference.md, never
-  a silent knob. Non-goals: registry mirrors stay parked
-  (~/ai/future-work/kind-ocp-airgap-mirrors.md); extending the
-  override surface to the monitoring/olm/scc-admission builder images
-  is a PO decision for a later round (those layers already expose
-  their own overrides); no signature verification (P0-2's third
-  "Do").
-
-  Increment checklist (one gated increment per pass; this roadmap item
-  is checked off only when every increment below has landed).
-
-  - [x] 1. **Override mechanism + wiring.** Settings structs with
-    digest-only validation (the scc-admission `builderImage`
-    discipline, `digestRefPattern`, through the strict
-    `DecodeSettings`), apply-time substitution into the decoded
-    assets (anchored-count refusal, the render's own discipline;
-    olm's apply-time arg rewrite is the in-repo precedent), the
-    pre-pull, the ClusterVersion status write, and Verify deriving
-    the effective image from `Env.Settings` — the subtle part: both
-    layers' Verify today compares against the compiled constants.
-    Hermetic tests per the round's AC-1..AC-4: decode refusals
-    (tag/bare/short/uppercase/empty/unknown-key, each naming the
-    layer and key), substitution surfaces and refusal on
-    occurrence-count drift, and the two-sided verify proof (an
-    overridden cluster passes Verify under the overriding
-    configuration and fails under the default one, naming the
-    drift). Docs per AC-5: reference.md's Configuration gains both
-    layers' entries (digest-only rule, effective-image semantics,
-    the consumer-trust note), the layer notes gain the sidecar
-    override consequence, and §6's "overridable by config" claim
-    becomes true.
-  - [x] 2. **Integration proof of a real override.** Layer settings
-    are global to a create run (ClusterOverride carries only `profile`
-    and `workers`), so each proof is its own create with its own
-    config, not a per-cluster override. Green path: a full-profile
-    create under a `kubeRbacProxy` override (a functionally identical
-    sidecar build, digest-pinned, anonymously pullable) rolls out
-    green, both layers' Verify passes against the override
-    configuration, and Verify under the default config fails naming
-    the drift — the same-configuration consequence, live.
-    Machine-config's `operator` key has no green fixture by
-    construction: the layer's pinned-provenance bar refuses every
-    other commit's rendered pool forever, so a 5.2-stream operator
-    digest red-rollouts its own create — that red rollout IS the
-    failure-path wiring proof: the override reaches the live
-    Deployment, the failing error names it, and the test records the
-    observed failure mode and the fixture's lifetime. Service-ca's
-    `operator` key: the tried 5.2-stream digest rolled out green
-    (observed live, 2026-12-15 — version coherence does not bind it
-    on this substrate), so its proof is the green path's shape — the
-    override drives a full create, the operator and operand
-    Deployments carry it, and default-config Verify fails the drift
-    alone naming both images; its failure-path error naming stays
-    hermetic (the override note rides every Apply wait, unit-tested —
-    the machine-config red proves the note mechanism live). The
-    default-path integration suite stays green and `make check-pins`
-    stays untouched.
+- [x] **Per-layer image overrides through layer settings (review P0-2's escape hatch).** Standing behavior: reference.md's Configuration; the digest-only policy is §3.2's; history: docs/agent-worklog/image-overrides.md.
 
 ## 10. Strimzi operator starter — design record
 

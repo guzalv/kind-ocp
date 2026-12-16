@@ -273,8 +273,6 @@ func TestVerifyCrossClusterNodePortPassesBothPairs(t *testing.T) {
 		}
 	}
 
-	// The connects ran through the capability, once per ordered pair,
-	// each carrying its target's typed endpoint.
 	wantProbes := []probeCall{
 		{cluster: "p-1", addr: netip.MustParseAddr("10.42.0.2"), port: 31002},
 		{cluster: "p-2", addr: netip.MustParseAddr("10.42.0.1"), port: 31001},
@@ -283,8 +281,6 @@ func TestVerifyCrossClusterNodePortPassesBothPairs(t *testing.T) {
 		t.Errorf("probes = %+v, want one per ordered pair with its target's endpoint %+v", probes, wantProbes)
 	}
 
-	// Every target's endpoint was corroborated before anything was
-	// created.
 	if resolved := prov.resolutionList(); !reflect.DeepEqual(resolved, []string{"p-1", "p-2"}) {
 		t.Errorf("endpoint corroborations = %v, want one per target cluster [p-1 p-2]", resolved)
 	}
@@ -378,8 +374,7 @@ func TestVerifyCrossClusterNodePortSkipsWithoutAPIEndpointResolver(t *testing.T)
 			t.Errorf("line for %s = %s (%s), want SKIP naming the missing API-endpoint capability", line.Cluster, line.Status, line.Detail)
 		}
 	}
-	// The capability it does have was never exercised either: no
-	// connect ran, because no target was ever prepared.
+	// No connect ran either: no target was ever prepared.
 	if probes := prov.inner.probeList(); len(probes) != 0 {
 		t.Errorf("probes = %+v, want none under a skipped check", probes)
 	}
@@ -473,7 +468,6 @@ func TestVerifyCrossClusterNodePortTargetPrepFailure(t *testing.T) {
 	if probes := prov.probeList(); len(probes) != 0 {
 		t.Errorf("probes = %+v, want none when a target failed preparation", probes)
 	}
-	// p-1 was prepared; its namespace must still be cleaned.
 	assertNoProbeResidue(t, byCluster)
 }
 
@@ -510,7 +504,6 @@ func TestVerifyCrossClusterNodePortRefusesHostileEndpoint(t *testing.T) {
 			t.Errorf("line for %s = %s (%s), want FAIL naming the unprepared p-2", line.Cluster, line.Status, line.Detail)
 		}
 	}
-	// The hostile address never reached a node: no probe ran at all.
 	if probes := prov.probeList(); len(probes) != 0 {
 		t.Errorf("probes = %+v, want none when the endpoint failed validation", probes)
 	}
@@ -558,17 +551,14 @@ func TestVerifyCrossClusterNodePortRefusesUncorroboratedEndpoint(t *testing.T) {
 			if line.Status != StatusFail || !strings.Contains(line.Detail, "p-2") {
 				t.Errorf("line for %s = %s (%s), want FAIL naming the refused target p-2", line.Cluster, line.Status, line.Detail)
 			}
-			// The refusal names the uncorroborated endpoint and the
-			// provisioner's own one, so a human can see what pointed
-			// where.
+			// The refusal names both endpoints, so a human can see
+			// what pointed where.
 			for _, substr := range []string{"203.0.113.10:6443", "not one of the control-plane API endpoints", "10.42.0.2:6443"} {
 				if !strings.Contains(line.Detail, substr) {
 					t.Errorf("line for %s (%s) does not mention %q", line.Cluster, line.Detail, substr)
 				}
 			}
 		}
-		// The refusal preceded every probe object and every dial: no
-		// connect ran, and p-2 saw no create of any kind.
 		if probes := prov.probeList(); len(probes) != 0 {
 			t.Errorf("probes = %+v, want none when the endpoint was refused", probes)
 		}
@@ -577,7 +567,6 @@ func TestVerifyCrossClusterNodePortRefusesUncorroboratedEndpoint(t *testing.T) {
 				t.Errorf("p-2 saw a %s of %s; the mismatch must be rejected before any probe object exists", a.GetVerb(), a.GetResource().Resource)
 			}
 		}
-		// p-1 was prepared and cleaned; p-2 was never touched.
 		assertNoProbeResidue(t, byCluster)
 	})
 
@@ -661,8 +650,6 @@ func TestVerifyCrossClusterNodePortRefusesUnmatchedBackendPort(t *testing.T) {
 				}
 			}
 		}
-		// The refusal preceded every probe object and every dial: no
-		// connect ran, and p-2 saw no create of any kind.
 		if probes := prov.probeList(); len(probes) != 0 {
 			t.Errorf("probes = %+v, want none when the backend port was not the provisioner's", probes)
 		}
@@ -671,7 +658,6 @@ func TestVerifyCrossClusterNodePortRefusesUnmatchedBackendPort(t *testing.T) {
 				t.Errorf("p-2 saw a %s of %s; the mismatch must be rejected before any probe object exists", a.GetVerb(), a.GetResource().Resource)
 			}
 		}
-		// p-1 was prepared and cleaned; p-2 was never touched.
 		assertNoProbeResidue(t, byCluster)
 	})
 
@@ -733,7 +719,6 @@ func TestVerifyCrossClusterNodePortRefusesOutOfRangePort(t *testing.T) {
 					t.Errorf("line for %s = %s (%s), want FAIL naming the out-of-range port on p-2", line.Cluster, line.Status, line.Detail)
 				}
 			}
-			// The refusal preceded every probe object and every dial.
 			if probes := prov.probeList(); len(probes) != 0 {
 				t.Errorf("probes = %+v, want none when the port was out of range", probes)
 			}
@@ -916,7 +901,6 @@ func TestVerifyCrossClusterNodePortCleansPartialTargetOnSetupFailure(t *testing.
 	if probes := prov.probeList(); len(probes) != 0 {
 		t.Errorf("probes = %+v, want none when a target failed preparation", probes)
 	}
-	// Both clusters' namespaces — p-2's partial one included — are gone.
 	assertNoProbeResidue(t, byCluster)
 }
 
@@ -1028,7 +1012,6 @@ func TestVerifyCrossClusterNodePortRefusesSwappedKubeconfig(t *testing.T) {
 	if probes := prov.probeList(); len(probes) != 0 {
 		t.Errorf("probes = %+v, want none when a target was refused", probes)
 	}
-	// p-1 was prepared before the refusal; its namespace is cleaned.
 	assertNoProbeResidue(t, byCluster)
 }
 
@@ -1382,8 +1365,6 @@ func TestVerifyCrossClusterNodePortConfirmsChildRemoval(t *testing.T) {
 			}
 		}
 	}
-	// The replacement survived and is the only prefix namespace on
-	// p-1; the unrelated object in it survived with it.
 	left := probeNamespaces(t, byCluster["p-1"])
 	if len(left) != 1 {
 		t.Fatalf("prefix namespaces on p-1 = %v, want exactly the replacement", left)
@@ -1395,9 +1376,6 @@ func TestVerifyCrossClusterNodePortConfirmsChildRemoval(t *testing.T) {
 	if _, err := byCluster["p-1"].CoreV1().Services(nsName).Get(ctx, unrelatedService, metav1.GetOptions{}); err != nil {
 		t.Errorf("the unrelated service must survive the cleanup: %v", err)
 	}
-	// The service the API would not finish removing is still there —
-	// reported, not assumed gone — while the second child, attempted
-	// despite the first one's failure, is gone.
 	svc, err := byCluster["p-1"].CoreV1().Services(nsName).Get(ctx, nodePortService, metav1.GetOptions{})
 	if err != nil || string(svc.UID) != probeServiceUID {
 		t.Errorf("the stuck service = (UID %q, %v), want it still present under %q and honestly reported", svc.UID, err, probeServiceUID)
@@ -1778,8 +1756,6 @@ func TestVerifyCrossClusterNodePortReportsUndeterminedChild(t *testing.T) {
 	if marker != "" && !strings.Contains(p1.Detail, marker) {
 		t.Errorf("p-1 line (%s) does not carry this attempt's marker %q", p1.Detail, marker)
 	}
-	// The replacement survived and is the only prefix namespace on
-	// p-1.
 	left := probeNamespaces(t, byCluster["p-1"])
 	if len(left) != 1 {
 		t.Fatalf("prefix namespaces on p-1 = %v, want exactly the replacement", left)
@@ -1876,7 +1852,6 @@ func TestVerifyCrossClusterNodePortNamesFailedChildDelete(t *testing.T) {
 	if !strings.Contains(detail, "endpointslice "+nsName+"/"+nodePortSlice) {
 		t.Errorf("p-1 line (%s) must name the child as %s/%s", detail, nsName, nodePortSlice)
 	}
-	// The sibling child was still attempted and removed.
 	if _, err := byCluster["p-1"].CoreV1().Services(nsName).Get(ctx, nodePortService, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("reading the check's service: %v, want NotFound (attempted despite the sibling's failed delete)", err)
 	}
@@ -1931,15 +1906,11 @@ func TestVerifyCrossClusterNodePortRefusesWritingIntoReplacedNamespace(t *testin
 			t.Errorf("line for %s = %s (%s), want FAIL refusing the write into the replacement", line.Cluster, line.Status, line.Detail)
 		}
 	}
-	// No child was ever written on p-1: the refusal preceded both
-	// creates.
 	for _, a := range byCluster["p-1"].Actions() {
 		if a.GetVerb() == "create" && (a.GetResource().Resource == "services" || a.GetResource().Resource == "endpointslices") {
 			t.Errorf("p-1 saw %s %s; the re-check must refuse before any child is written", a.GetVerb(), a.GetResource().Resource)
 		}
 	}
-	// The replacement survived, and it is the only prefix namespace on
-	// p-1.
 	left := probeNamespaces(t, byCluster["p-1"])
 	if len(left) != 1 {
 		t.Fatalf("prefix namespaces on p-1 = %v, want exactly the replacement", left)

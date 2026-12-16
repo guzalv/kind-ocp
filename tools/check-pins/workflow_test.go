@@ -17,9 +17,9 @@ import (
 // The pins-stale workflow's structural contract (PLAN.md §7,
 // increment 5): the workflow staged beside this tool must be exactly
 // the job the authorized session will move into .github/workflows/ —
-// one daily job (weekly until 2026-12-10, when two same-tag
-// re-publishes inside four days garbage-collected pinned digests
-// between runs), read-only permissions, no secrets, ci.yaml's own
+// one daily job (same-tag re-publishes garbage-collect pinned
+// digests; a weekly gap was long enough to lose one), read-only
+// permissions, no secrets, ci.yaml's own
 // SHA-pinned actions — and nothing in it may depend on where it
 // lives, so the move stays a pure git mv.
 //
