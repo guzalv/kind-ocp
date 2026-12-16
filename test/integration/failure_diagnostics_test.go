@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -751,12 +752,43 @@ func (p *recProvisioner) ExportKubeconfig(ctx context.Context, name string, path
 // is diagPrefix-1, a foreign name the capture must ignore.
 const diagPrefix = "kindocp-it-diag"
 
+// diagInstanceUID is the kube-system namespace UID the harness's
+// record is bound to — the identity a create records once the cluster
+// answers, and what an answering test API must serve for the delete's
+// ownership proof to pass (must-1). Subtests that premise an
+// unreachable or missing API get the proof's refusal instead.
+const diagInstanceUID = "0e556a01-2a04-4d6f-8f68-47cf0d5c7321"
+
+// serveDiagAPI answers the one query the ownership proof makes — the
+// kube-system namespace carrying diagInstanceUID. The capture never
+// reaches it in the subtests that plant this server (an unknown
+// inventory presence skips the API queries), so no event or pod
+// handlers are served.
+func serveDiagAPI(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/kube-system", serveKubeSystemUID)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// serveKubeSystemUID renders the namespace the proof reads: the
+// harness record's identity.
+func serveKubeSystemUID(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: diagInstanceUID},
+	})
+}
+
 // newDiagnosticsHarness builds a real kindocp.Client over the
-// recording provisioner, writes one pending record for diagPrefix-1
-// (the shape a create interrupted mid-layer leaves), and returns the
-// wrapped client whose Delete the regression drives, logging into
-// report. The state root is ensured and marked so the client's own
-// delete path can remove it.
+// recording provisioner, writes one bound pending record for
+// diagPrefix-1 (the shape a create interrupted mid-layer leaves once
+// the cluster has answered: instance identity recorded, layers not
+// yet finished), and returns the wrapped client whose Delete the
+// regression drives, logging into report. The state root is ensured
+// and marked so the client's own delete path can remove it.
 func newDiagnosticsHarness(t *testing.T, prov *recProvisioner, report testReport) *diagnosticsClient {
 	t.Helper()
 	prefixCopy := diagPrefix
@@ -771,6 +803,10 @@ func newDiagnosticsHarness(t *testing.T, prov *recProvisioner, report testReport
 		t.Fatal(err)
 	}
 	cfg.StateRoot = filepath.Join(t.TempDir(), "state")
+	// The production bound on the identity read is minutes (the node
+	// wait); the regression's black-hole API must stay cheap, while a
+	// loaded runner still gets loopback answers through in time.
+	cfg.Timeouts.NodeReady = 2 * time.Second
 	client, err := kindocp.New(kindocp.Options{Config: cfg, Provisioner: prov, Log: testLogger()})
 	if err != nil {
 		t.Fatal(err)
@@ -780,11 +816,12 @@ func newDiagnosticsHarness(t *testing.T, prov *recProvisioner, report testReport
 		t.Fatal(err)
 	}
 	rec := state.Record{
-		Name:    diagPrefix + "-1",
-		Context: "kind-" + diagPrefix + "-1",
-		Profile: "minimal",
-		Layers:  []string{"config-openshift", "olm"},
-		Status:  "pending",
+		Name:       diagPrefix + "-1",
+		Context:    "kind-" + diagPrefix + "-1",
+		Profile:    "minimal",
+		Layers:     []string{"config-openshift", "olm"},
+		Status:     "pending",
+		InstanceID: diagInstanceUID,
 	}
 	if err := store.WriteRecord(rec); err != nil {
 		t.Fatal(err)
@@ -853,6 +890,7 @@ esac`, marker))
 		events := &eventLog{}
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
+		plantKubeconfig(t, client, serveDiagAPI(t).URL)
 
 		start := time.Now()
 		if _, err := client.Delete(context.Background()); err != nil {
@@ -897,6 +935,7 @@ esac`)
 		events := &eventLog{}
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
+		plantKubeconfig(t, client, serveDiagAPI(t).URL)
 
 		if _, err := client.Delete(context.Background()); err != nil {
 			t.Fatalf("delete after a failed capture: %v", err)
@@ -913,9 +952,12 @@ esac`)
 		}
 	})
 
-	t.Run("working inventory captures the prefix's clusters before deleting them", func(t *testing.T) {
+	t.Run("working inventory captures the prefix's clusters before the delete refuses", func(t *testing.T) {
 		// The shim answers with this run's cluster AND a foreign one:
-		// the capture must scope itself to the prefix.
+		// the capture must scope itself to the prefix. No kubeconfig is
+		// planted: the capture degrades in place, and the delete's
+		// ownership proof (must-1) then refuses — an unprovable cluster
+		// is never deleted by a plain delete.
 		fakeDocker(t, fmt.Sprintf(`#!/bin/sh
 case "$1" in
   ps)
@@ -929,8 +971,15 @@ esac`, diagPrefix))
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: true})
 
-		if _, err := client.Delete(context.Background()); err != nil {
-			t.Fatalf("delete after a working capture: %v", err)
+		_, err := client.Delete(context.Background())
+		if !errors.Is(err, kindocp.ErrUnproven) {
+			t.Fatalf("delete with no cached kubeconfig: want an %s refusal, got %v", kindocp.ErrUnproven, err)
+		}
+		if !strings.Contains(err.Error(), "--recover") {
+			t.Errorf("the refusal does not name the recovery path: %v", err)
+		}
+		if events.firstWith("provisioner.Delete ") >= 0 {
+			t.Errorf("an unproven cluster was deleted; events: %v", events.events)
 		}
 		clusterAt := events.firstWith("cluster " + diagPrefix + "-1: state=present")
 		if clusterAt < 0 {
@@ -948,7 +997,7 @@ esac`, diagPrefix))
 		end := events.firstWith("=== end failure diagnostics ===")
 		listAt := events.firstWith("provisioner.List")
 		if end < 0 || listAt < 0 || end >= listAt {
-			t.Fatalf("the capture must complete before the delete; end=%d list=%d; events: %v", end, listAt, events.events)
+			t.Fatalf("the capture must complete before the delete attempt; end=%d list=%d; events: %v", end, listAt, events.events)
 		}
 	})
 
@@ -957,7 +1006,7 @@ esac`, diagPrefix))
 	// kubeconfig is planted in the state cache (never re-exported
 	// through the provider), so the clientset dials exactly what the
 	// subtest serves.
-	t.Run("black-hole kube API degrades within the budget and the delete still runs", func(t *testing.T) {
+	t.Run("black-hole kube API degrades within the budget and the delete refuses", func(t *testing.T) {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -998,8 +1047,12 @@ esac`, diagPrefix))
 		plantKubeconfig(t, client, "https://"+l.Addr().String())
 
 		start := time.Now()
-		if _, err := client.Delete(context.Background()); err != nil {
-			t.Fatalf("delete after a black-hole API capture: %v", err)
+		_, err = client.Delete(context.Background())
+		if !errors.Is(err, kindocp.ErrUnproven) {
+			t.Fatalf("delete after a black-hole API capture: want an %s refusal, got %v", kindocp.ErrUnproven, err)
+		}
+		if !strings.Contains(err.Error(), "--recover") {
+			t.Errorf("the refusal does not name the recovery path: %v", err)
 		}
 		if elapsed := time.Since(start); elapsed > 10*time.Second {
 			t.Fatalf("the cleanup took %s — a stalled kube API query must not hold the delete past the capture's bounded budget", elapsed)
@@ -1026,14 +1079,19 @@ esac`, diagPrefix))
 		}
 		end := events.firstWith("=== end failure diagnostics ===")
 		listAt := events.firstWith("provisioner.List")
-		delAt := events.firstWith("provisioner.Delete " + diagPrefix + "-1")
-		if end < 0 || listAt < 0 || delAt < 0 || !(end < listAt && listAt < delAt) {
-			t.Fatalf("the capture must complete before the delete; end=%d list=%d delete=%d; events: %v", end, listAt, delAt, events.events)
+		if end < 0 || listAt < 0 || end >= listAt {
+			t.Fatalf("the capture must complete before the delete attempt; end=%d list=%d; events: %v", end, listAt, events.events)
+		}
+		if events.firstWith("provisioner.Delete ") >= 0 {
+			t.Errorf("an unproven cluster was deleted; events: %v", events.events)
 		}
 	})
 
 	t.Run("answering kube API renders the failure state before the delete", func(t *testing.T) {
 		mux := http.NewServeMux()
+		// The identity the ownership proof reads: without it the
+		// delete refuses before reaching the provisioner.
+		mux.HandleFunc("/api/v1/namespaces/kube-system", serveKubeSystemUID)
 		mux.HandleFunc("/api/v1/events", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(corev1.EventList{
@@ -1148,6 +1206,7 @@ esac`, marker))
 		events := &eventLog{}
 		prov := &recProvisioner{events: events}
 		client := newDiagnosticsHarness(t, prov, &recordingReport{events: events, failed: false})
+		plantKubeconfig(t, client, serveDiagAPI(t).URL)
 
 		if _, err := client.Delete(context.Background()); err != nil {
 			t.Fatalf("delete with no capture: %v", err)
