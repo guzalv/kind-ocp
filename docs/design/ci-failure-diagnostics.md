@@ -224,28 +224,21 @@ that skipped it would be a green pass that proved nothing.
 
 Workflow nodes cannot edit `.github` — the session protection
 refuses it (the first attempt at this item stopped at exactly that
-refusal, as it must) — so the new ci.yaml content authors at an
-unprotected staging path: `tools/ci/workflow-staging.yaml`, whose
-header comment records the intended placement. After this round's
-gates pass, the orchestrator performs the placement in a normal
-session:
+refusal, as it must) — so the new ci.yaml content authored at an
+unprotected staging path, `tools/ci/workflow-staging.yaml`, until
+this round's gates passed; then a normal session performs the
+placement:
 
     git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
 
 The `-f` is required, not optional: the destination is a tracked
 file that already exists (the old workflow), and git-mv(1) refuses
 to overwrite an existing destination without it. The placement is a
-MOVE, not a copy — the staging copy must not survive it — and the
-orchestrator verifies exactly that after the move: a copy left at
-the staging path would silently shadow the live workflow for the
-contract test, which prefers the staged path while it exists. The
-branch push that follows makes the hosted PR run the live proof,
-and the move itself needs no test edit (the contract test resolves
-the workflow at either path). Until the move lands,
-`.github/workflows/ci.yaml` stays byte-identical to the old
-workflow — which the contract test's fallback refuses for its job
-set: both split jobs missing, the old single `integration` job
-unknown to the guard.
+MOVE, not a copy — the staging copy must not survive it. Once the
+move lands, the contract test reads the placed file alone and
+refuses a staging copy beside it: a copy left at the staging path
+would otherwise silently shadow the live workflow for the guard —
+a file GitHub never runs.
 
 The hosted evidence is two deliberate probes, and both belong in the
 worklog's evidence slot:

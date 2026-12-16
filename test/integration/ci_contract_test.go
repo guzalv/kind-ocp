@@ -511,6 +511,16 @@ func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []
 		expand(gt.target)
 	}
 
+	// Merge keys are refused on the raw text, before the decode:
+	// yaml.v3 accepts `<<:` (and folds the mapping) while GitHub's
+	// workflow parser rejects it — without this the guard could stay
+	// green on a workflow GitHub cannot run. Anchors and aliases
+	// (`&verdict-steps` / `*verdict-steps`) are fine: both parsers
+	// resolve them.
+	if strings.Contains(ciBody, "<<:") {
+		addf("ci.yaml: carries a YAML merge key (`<<:`) — GitHub's workflow parser rejects merge keys while yaml.v3, which this guard decodes with, accepts them; inline the mapping or alias a whole node as the verdict steps do")
+	}
+
 	var ci ciShape
 	if err := yaml.Unmarshal([]byte(ciBody), &ci); err != nil {
 		return append(violations, fmt.Sprintf("ci.yaml must parse as YAML: %v", err))
@@ -1006,18 +1016,6 @@ var mutationKnown = map[string]bool{
 	"TestShardFour":                   true,
 }
 
-// withoutTests copies the known-tests oracle minus the named tests, for
-// mutations that remove one test from the package: the rest of the
-// oracle stays, so the case's expected diagnostic cannot be matched by
-// an unrelated shard refusal.
-func withoutTests(known map[string]bool, names ...string) map[string]bool {
-	trimmed := maps.Clone(known)
-	for _, name := range names {
-		delete(trimmed, name)
-	}
-	return trimmed
-}
-
 // mutationWorkers is the workflow fixture's three workers, in the
 // minimal shape: budgets and commands pinned, everything cosmetic
 // dropped.
@@ -1116,6 +1114,12 @@ func TestCIContractMutations(t *testing.T) {
 		}
 	})
 
+	// The lost-proof oracle drops only the one proof its case removes:
+	// the rest of the fixture's tests stay, so the expected diagnostic
+	// cannot be matched by an unrelated shard refusal.
+	lostProof := maps.Clone(mutationKnown)
+	delete(lostProof, "TestStackRoxSensorRoleDiscovery")
+
 	cases := []struct {
 		name string
 		ci   string
@@ -1155,7 +1159,7 @@ func TestCIContractMutations(t *testing.T) {
 		{name: "a shard naming no real test", mk: strings.Replace(mutationMakefile, "^TestShardThree$$", "^TestNoSuchTest$$", 1), want: "which is no test in this package"},
 		{name: "a dropped shard target", mk: strings.Replace(mutationMakefile, "integration-core-2:\n\t$(GO) test -tags integration -count=1 -v -timeout 30m -run '$(SHARD_2_TESTS)' ./test/integration/...\n\n", "", 1), want: "shard 2 is missing its target"},
 		{name: "shard deadline under the content floor, headroom intact", mk: strings.Replace(mutationMakefile, "-timeout 30m -run '$(SHARD_2_TESTS)'", "-timeout 10m -run '$(SHARD_2_TESTS)'", 1), want: "shard content floor"},
-		{name: "a proof the guard pins is no real test", known: withoutTests(mutationKnown, "TestStackRoxSensorRoleDiscovery"), want: "the guard's proofNames and the package's tests must move together"},
+		{name: "a proof the guard pins is no real test", known: lostProof, want: "the guard's proofNames and the package's tests must move together"},
 		{name: "split target renamed in the Makefile", mk: strings.Replace(mutationMakefile, "integration-core-2:", "integration-lite:", 1), want: "shard 2 is missing its target"},
 		// The matrix shape: pinned whole, so a leg cannot vanish or
 		// duplicate behind an unchanged values list.
@@ -1175,6 +1179,7 @@ func TestCIContractMutations(t *testing.T) {
 		{name: "the verdict step replaced with an unconditional exit 0", ci: strings.Replace(mutationCI, "if: always()\n        run: |\n", "if: always()\n        run: |\n          exit 0\n", 1), mk: mutationMakefile, want: "the verdict step must be the pinned battery verdict"},
 		{name: "a wrapper's needs reduced below the three workers", ci: strings.Replace(mutationCI, "needs: [lint-unit, core-shard, integration-proofs]", "needs: [lint-unit, integration-proofs]", 1), mk: mutationMakefile, want: "needs must be exactly the three workers"},
 		{name: "a wrapper's display name changed off its required context", ci: strings.Replace(mutationCI, "    name: integration core (Docker)\n", "    name: core battery\n", 1), mk: mutationMakefile, want: "ruleset 29592739 requires that context string"},
+		{name: "a merge key merges shared keys into a wrapper", ci: strings.Replace(mutationCI, "  lint-verdict:\n    name: lint and unit tests", "  lint-verdict:\n    <<: *wrapper-base\n    name: lint and unit tests", 1), mk: mutationMakefile, want: "GitHub's workflow parser rejects merge keys"},
 		{name: "a worker regains a display name that collides with a required context", ci: strings.Replace(mutationCI, "  lint-unit:\n    runs-on: ubuntu-latest", "  lint-unit:\n    name: integration core (Docker)\n    runs-on: ubuntu-latest", 1), mk: mutationMakefile, want: "a worker must carry no display"},
 		{name: "the shard matrix job's display name changed", ci: strings.Replace(mutationCI, "    name: integration core shard ${{ matrix.shard }} (Docker)\n", "    name: core ${{ matrix.shard }}\n", 1), mk: mutationMakefile, want: "so each leg's check name carries its shard number"},
 		{name: "continue-on-error added to a job", ci: strings.Replace(mutationCI, "  core-shard:\n    name:", "  core-shard:\n    continue-on-error: true\n    name:", 1), mk: mutationMakefile, want: "nothing may mask a worker failure"},

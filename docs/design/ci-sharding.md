@@ -342,33 +342,37 @@ on every checkout.
   dependency burns); a plain worker behind a matrix (its steps run
   once per leg, running its share of the suite twice); an
   unknown job; a wrapper job dropped (its context can no longer
-  report).
+  report); a YAML merge key in the workflow text (yaml.v3 folds `<<:`
+  while GitHub's parser rejects it — without the refusal the guard
+  would stay green on a workflow GitHub cannot run).
 - Standing docs that the new shape stales are updated in the same
   increment: §18's budget table (the core row becomes the wrappers and
   the shards), PLAN.md §2's CI-cadence row and §5's duration mention.
 
-## Staged placement and hosted proof (increment 3, orchestrator)
+## Staged placement and hosted proof (increment 3)
 
-Same mechanism as §18: workflow nodes cannot edit `.github`, so the
-new ci.yaml authors at `tools/ci/workflow-staging.yaml`, and the
-contract test prefers the staged copy while it exists. After the gates
-pass, the orchestrator (this round never merges to main itself):
+Same mechanism as §18: workflow nodes cannot edit `.github` — the
+session protection refuses it — so the new ci.yaml authored at
+`tools/ci/workflow-staging.yaml`, and the contract test preferred
+the staged copy while both existed. The placement is a
+normal-session move (this round never merges to main itself):
 
-1. Merge `origin/main` into `ci-parallel` (the endgame will have moved
-   main; expect conflicts in `test/integration/preflight_test.go` and
-   harness plumbing — the P1 round's semantics win on
-   ownership/preflight behavior, this round's on the shard targets).
-2. Re-verify the balance and the guard against the merged tree. The
-   partition is keyed to the package's real test functions, never a
-   test count.
-3. `git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml`
-   and verify the staging path is gone.
-4. Push, open the PR from `ci-parallel`. The hosted battery is the
-   proof: green, wall clock under ~25 m. Record the run URL and
-   timings in docs/agent-worklog/ci-sharding.md. Two red-path checks
-   on hosted runs: a failing shard must redden all three required
-   contexts (merging blocked, the failing shard still named by its own
-   check), and a force-cancelled run must leave merging blocked.
+    git mv -f tools/ci/workflow-staging.yaml .github/workflows/ci.yaml
+
+The `-f` overwrites the tracked old workflow; the staging path must
+not survive the move. The committing session then pushes
+`ci-parallel` and opens the PR as a draft. A follow-up commit on the
+branch flips the contract test's `readCIWorkflow` to the placed file
+alone: a staging copy reappearing beside the live workflow must be
+a refusal naming both paths, never a silent shadow of the file
+GitHub runs.
+
+The hosted battery is the proof: green, wall clock under ~25 m, with
+the run URL and timings recorded in docs/agent-worklog/ci-sharding.md.
+Two red-path checks on hosted runs: a failing shard must redden all
+three required contexts (merging blocked, the failing shard still
+named by its own check), and a force-cancelled run must leave merging
+blocked.
 
 ## Per-test durations (the assignment record)
 

@@ -3,6 +3,69 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — increment 3 (dev share): origin/main merged, merge-key refusal added; placement handed to a normal session (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
+
+**Status:** Committed on the round branch, local only — the placement
+`git mv` needs a normal session: the session protection refuses
+workflow nodes writing `.github`, exactly as the design record said.
+
+### What
+- `origin/main` d3e8250 (PRs #13/#14 + the P1 endgame) merged into
+  `ci-parallel` (856ddb3). The round brief's expected
+  `test/integration/preflight_test.go` conflict did not materialize;
+  only `docs/PLAN.md` §7 conflicted and auto-merged with both sides'
+  items intact. Main touched nothing under `test/`, `Makefile`,
+  `.github/`, or `tools/ci` that this round changes.
+- Full local battery on the merged tree, before and after this
+  change set: contract guard + mutations, `make build test`,
+  `go vet ./...`, `make lint` — all green.
+- `test/integration/ci_contract_test.go`: the guard refuses a literal
+  `<<:` in the workflow text before the yaml.v3 decode (verify's
+  close: yaml.v3 folds merge keys, GitHub's parser rejects them —
+  the guard would otherwise stay green on a workflow GitHub cannot
+  run). Mutation table 53 → 54. Review P3 folded in: the one-caller
+  `withoutTests` helper inlined at the lost-proof case.
+- `tools/ci/workflow-staging.yaml`: the header's staged-placement
+  paragraph deleted — stale history after the move, and `.github`
+  edits are normal-session-only then.
+- Design records updated to the landed placement mechanism
+  (docs/design/ci-sharding.md §"Staged placement and hosted proof",
+  docs/design/ci-failure-diagnostics.md §"The staged placement"):
+  the move, the follow-up `readCIWorkflow` flip to the placed file
+  alone, and the hosted proof obligations.
+
+### Why
+The placement increment's precondition was the origin/main merge
+(main had moved 24 commits past the branch point). The merge-key
+refusal closes the one guard gap the verify node named: the guard
+must never stay green on a workflow GitHub cannot parse.
+
+### How
+The merge was clean apart from `docs/PLAN.md` (auto-merge kept both
+sides). The merge-key check runs on the raw workflow bytes before
+the decode so it fires even when yaml.v3 can parse the file — the
+exact false-green shape.
+
+### Testing / verification
+Guard + 54 mutations, `make build test`, `go vet ./...`,
+`make lint` — all observed green on the merged tree at this change
+set. The hosted proof is still pending: it requires the placed
+workflow.
+
+### Follow-ups
+- Normal session (the handoff): `git mv -f
+  tools/ci/workflow-staging.yaml .github/workflows/ci.yaml`, commit,
+  push `ci-parallel`, open the PR as a draft.
+- Follow-up dev pass on the branch: flip `readCIWorkflow` to the
+  placed file alone (refusing a surviving or reintroduced staging
+  copy), run the hosted red-path probes (a single-shard failure
+  reddens all three required contexts; a force-cancel leaves merging
+  blocked), record the green run URL and timings here, tick the
+  PLAN.md increment.
+- The `needs: []`-vs-"nonempty" wording nit from triage was not
+  locatable in tracked files (it describes the round brief, which is
+  untracked); not taken.
+
 ## 2026-12-16 — increment 2 review fixes: worker independence enforced, verdict defined once (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
 
 **Status:** Committed on the round branch, local only — not pushed

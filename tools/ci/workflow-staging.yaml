@@ -27,12 +27,6 @@
 #     explicitly and the contract test pins the hierarchy — so a hang
 #     is reported by Go's own timeout naming the running test, never
 #     by a deadline-killed red X.
-#
-# Staged placement: this file is the round's staged copy (§19). The
-# orchestrator moves it to .github/workflows/ci.yaml with
-# `git mv -f` — a move, never a copy — once the round's gates pass;
-# the contract test prefers it here until the move lands and falls
-# back to the placed file after, so the move needs no test edit.
 name: ci
 
 on:
