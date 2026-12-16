@@ -777,6 +777,10 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
 - [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.
 - [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** History: docs/agent-worklog/review-findings-hardening.md.
+- [ ] **Parallelize the Docker-gated CI battery (ci-parallel round).** Shard `integration core (Docker)` across hosted runners: green battery 64 m → <25 m wall clock. Shards partition, never drop or gate tests (shift-left). The three required contexts (ruleset 29592739) keep their exact names, reporting from wrapper jobs over the shard matrix. Nightly cadence and pinned-input determinism semantics unchanged. Security posture unchanged (§18). Lands as a PR from `ci-parallel`; this round never merges to main itself. Design: docs/design/ci-sharding.md; history: docs/agent-worklog/ci-sharding.md.
+  - [x] Per-test measurement (run 49757584125, reconciled with the job wall clock) + shard design record (§19).
+  - [ ] Makefile shard targets + staged workflow (`tools/ci/workflow-staging.yaml`) + ci contract guard extension, with mutation cases per design §19.
+  - [ ] Placement `git mv` + hosted green proof under ~25 m (orchestrator handoff, after the origin/main merge).
 
 ## 8. Consumer GitHub Actions — design record
 
