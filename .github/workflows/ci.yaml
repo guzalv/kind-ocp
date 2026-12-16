@@ -126,6 +126,31 @@ jobs:
       - name: Run the product proofs
         run: make integration-proofs
 
+  integration-tls:
+    # The provider TLS regression (make integration-tls): the real
+    # docker CLI against a loopback TLS listener in an isolated
+    # DOCKER_CONFIG — no daemon, no cluster, seconds not minutes.
+    # Its own non-required check by design: the wrapper contexts
+    # aggregate the battery workers, and this lane reports alongside
+    # them so a provider TLS regression reddens every PR without
+    # entering that aggregation. The contract test pins it like any
+    # worker (budget, steps, triggers).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Run the provider TLS regression
+        run: make integration-tls
+
   lint-verdict:
     name: lint and unit tests
     # A required context (ruleset 29592739) and the whole battery's
