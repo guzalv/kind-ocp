@@ -986,6 +986,36 @@ func TestInstallScriptLatestAfterOwnerTransfer(t *testing.T) {
 	}
 }
 
+// TestInstallScriptRejectsForeignOriginMoveRedirect pins the
+// move-acceptance case's negative: a redirect off the trusted origin
+// — however plausible its path looks — falls through to the fail-closed
+// tag case, so the pipe never follows a stranger's server.
+func TestInstallScriptRejectsForeignOriginMoveRedirect(t *testing.T) {
+	const oldOwner = "/guzalv/kind-ocp"
+	const latestPath = "/releases/latest/download/SHA256SUMS"
+	f := newFixtureRelease()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == oldOwner+latestPath {
+			http.Redirect(w, r, "https://kind-ocp-attacker.example.com/stackrox/kind-ocp"+latestPath, http.StatusMovedPermanently)
+			return
+		}
+		f.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	binDir := t.TempDir()
+	res := installRun{unameS: "Linux", unameM: "x86_64", args: []string{"--bin-dir", binDir}}.run(t, srv.URL+oldOwner+"/releases")
+	if res.err == nil {
+		t.Fatal("install followed a foreign-origin move redirect")
+	}
+	if !strings.Contains(res.stderr, "cannot find the newest release tag") {
+		t.Fatalf("wrong failure: %v\nstderr:\n%s", res.err, res.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(binDir, "kind-ocp")); err == nil {
+		t.Error("a failed resolution still wrote a binary")
+	}
+}
+
 // TestInstallScriptLatestProbeIgnoresCurlrcRedirects reproduces the
 // user environment the resolution probe must survive: a ~/.curlrc
 // with `location` (curl's config file, applied to every invocation).
