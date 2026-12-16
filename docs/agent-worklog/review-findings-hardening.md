@@ -719,6 +719,73 @@ Every recipe-half claim, re-verified against the hosted logs:
   future-refusal candidates (spec.httpHeaders.actions, spec.path);
   the CLI failure-hint printing `--config ''` verbatim.
 
+## 2026-12-15 — stackrox test portability + developer-machine limits (should-10)
+
+**Status:** Landed  **Commits:** this change (round run_00mxp586nf_3c9920adb798, branch portab-round)
+
+### What
+- `internal/verify/stackrox` gets a TestMain wired to `testscratch.Main`
+  (new main_test.go, mirroring internal/state/main_test.go). Production
+  permission checks unchanged.
+- testscratch's doc list now names all ten TestMain callers, and the
+  "walk state trees" framing is dropped for "scratch under
+  t.TempDir()" — examples/strimzi and examples/strimzi/proof were
+  already unlisted callers, and they scratch kubeconfigs, not state
+  trees.
+- reference.md's Scope and limitations states the developer-machine
+  limits: the four-binary release matrix, the three linux/amd64
+  single-arch pins, and the profile-to-emulation mapping (full and any
+  custom profile selecting `service-ca` or `machine-config` emulates on
+  arm64; minimal and selections without them run natively).
+
+### Why
+Review should-10: the stackrox verify package resolves the example's
+state root through fscheck.ResolveDir, so a cold machine (umask 0002, a
+user-owned group-writable non-sticky TMPDIR) failed its hermetic suite —
+it was the one fscheck-resolving package without a TestMain. And
+reference.md said nothing about arm64, though the release ships arm64
+binaries and those two layers' defaults are amd64-only.
+
+### How
+- main_test.go is the standing pattern verbatim; no new testscratch
+  behavior.
+- Every claim in the limits statement was re-verified live at write
+  time by anonymous registry reads, not sourced from the pins' stale
+  "natively on amd64 (this machine…)" parentheticals: kindest/node@
+  sha256:099e0493… and operator-framework/olm@sha256:4404… are manifest
+  lists carrying linux/amd64 and linux/arm64; scos-content@
+  sha256:e830d67b…, scos-content@sha256:8726f93d…, and brancz/
+  kube-rbac-proxy@sha256:bb7c6fbf… are single-arch linux/amd64
+  manifests (config blobs read: os linux, architecture amd64). The
+  arm64 payload gap is the design record's fact
+  (docs/design/released-payload-pins.md).
+
+### Decisions & trade-offs
+- The doc list is completed, not appended — an incomplete list invites
+  the next package to copy it.
+- OLM's configmap-registry pin (sha256:c59709ea…, also amd64-only) is
+  recorded in the statement as never running (nothing shipped uses
+  ConfigMap-based CatalogSources), keeping the "multi-arch except two
+  layers" claim honest.
+- internal/verify/compliance and internal/centralapi get no TestMain:
+  their credential tests check the file only (CheckPrivateFile), no
+  ancestor walk, and both suites pass under the hostile environment —
+  verified, not assumed.
+
+### Testing / verification
+- Failure reproduced before the fix: umask 0002, TMPDIR and GOTMPDIR
+  pointed at a user-owned 0775 non-sticky directory, `go test -count=1
+  ./internal/verify/stackrox/` failed the three admin-password tests
+  (values_test.go:78, :101, :125), each "unsafe ancestor directory …
+  group-writable (mode 0775)". The same run passes with the fix.
+- `go test -count=1 ./...` green under a normal umask (exit 0, 44
+  packages). `make lint` clean (0 issues).
+
+### Follow-ups
+- The pins' stale "natively on amd64 (this machine…)" parentheticals
+  (internal/layers/serviceca/pins.go, internal/layers/machineconfig/
+  pins.go) predate this round and are left alone here.
+
 ## 2026-12-15 — atomic record.json writes (should-8)
 
 **Status:** Landed  **Commits:** this change (round run_00mxoqyeex_30b19b5db2cb, branch review-findings-fixes)

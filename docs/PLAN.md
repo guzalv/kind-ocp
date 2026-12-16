@@ -29,7 +29,7 @@ clusters; it deploys nothing.
 | Regeneration tool | ported to Go (`tools/regenerate`), fetches SHA-pinned upstream files over HTTPS, splices between `BEGIN/END UPSTREAM` markers | repo stays single-language; no python/PyYAML dependency |
 | Module path | `github.com/guzalv/kind-ocp` | final |
 | License | Apache-2.0 | org standard |
-| CI cadence | lint + unit + integration (create + verify + CO proof, ~10–20 min, one runner) on every PR, plus `workflow_dispatch` and a nightly schedule on the default branch | shift-left: full test signal on every PR; nightly determinism signal for the pinned external inputs |
+| CI cadence | lint + unit + the integration core suite, plus the two product proofs as their own parallel job, on every PR (hosted shares derived from a green single-job run's per-test durations, 2026-12-15: core ~36 m, proofs ~14 m, lint-unit <1 m); `workflow_dispatch` and a nightly schedule on the default branch run every job, so the nightly still covers the full suite | shift-left: full test signal on every PR; every job's timeout-minutes sits strictly above its Go deadline (headroom pinned by an untagged contract test), so a hang reports the running test, never a deadline-killed red X; nightly determinism signal for the pinned external inputs |
 | Binary distribution | `go install` initially; goreleaser deferred | |
 
 ## 3. Architecture
@@ -669,7 +669,11 @@ verify checks.
   re-derives it from the pinned bundle and image digests through a
   pinned, externally-run crane. Measured cold, the full uncached
   suite (including the proof's per-cluster image pulls) runs in
-  ~26–27 minutes against the Makefile's 60m go test budget.
+  ~26-27 minutes against the `integration` target's 180m Go budget.
+  CI runs the suite split in two (Section 7, review must-4): the core
+  share measured ~62 min hosted against a 90m Go budget, the proofs
+  against 150m, with each job's timeout-minutes strictly above its
+  Go deadline.
 - Manual evidence: real `create`/`verify`/`delete` runs with command
   output recorded.
 
@@ -733,7 +737,7 @@ deliberate scope cut).
   measured once and documented; if it proves fragile, the documented fallback
   is a digest-pinned third-party image with the patch logic tested by
   integration only (weaker webhook coverage than the fake-apiserver unit tests — avoid).
-- CI cost of the CO proof → single job, label-gated on PRs, nightly (§2).
+- CI cost of the CO proof → the proof split: the core reports first and cheap per-PR, the proofs carry their own job and budget (§2, §18); the nightly covers the full suite.
 - macOS quirks (inotify, sysctl) → warnings, never failures.
 
 ## 7. Roadmap
@@ -769,7 +773,8 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **Validate the requested feature set before provisioning (review must-3).** History: docs/agent-worklog/review-findings-hardening.md.
 - [x] **Reproducible explicitly-selected inputs (review should-7).** Standing behavior: reference.md's Configuration; history: docs/agent-worklog/review-findings-hardening.md.
 - [x] **Atomic record.json writes (review should-8).** History: docs/agent-worklog/review-findings-hardening.md.
-- [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
+- [x] **CI result identifies what broke (review must-4).** Design: docs/design/ci-failure-diagnostics.md; history: docs/agent-worklog/ci-failure-diagnostics.md.
+- [x] **stackrox test portability + developer-machine limits (review should-10).** Done — standing statement: reference.md's Scope and limitations; history: docs/agent-worklog/review-findings-hardening.md.
 - [x] **README: one copyable, low-cost recipe first (review should-6).** Done — history: docs/agent-worklog/review-findings-hardening.md.
 
 - [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** History: docs/agent-worklog/review-findings-hardening.md.
