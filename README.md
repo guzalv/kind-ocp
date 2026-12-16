@@ -53,8 +53,11 @@ ko="$HOME/.local/bin/kind-ocp"
 # no operator payload is pulled. A prefix fresh to this paste and a
 # throwaway config file keep the recipe off any existing kind-ocp
 # state: delete is prefix-wide, so it matches only the cluster this
-# paste created, never a leftover from an earlier paste.
-prefix="kind-ocp-recipe-$(date +%s)-$RANDOM"
+# paste created, never a leftover from an earlier paste. The
+# suffix is OS entropy, not shell state: zsh hands sibling
+# subshells the same $RANDOM, so a $RANDOM-bearing prefix would
+# repeat across two pastes into one shell.
+prefix="kind-ocp-recipe-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 cfg="$(mktemp)"
 trap 'rm -f "$cfg"' EXIT
 cat > "$cfg" <<EOF
@@ -78,7 +81,7 @@ platform="$(kubectl --kubeconfig "$kubeconfig" get infrastructure cluster -o jso
 printf 'platformStatus.type: %s\n' "$platform"
 [ "$platform" = None ] || {
   echo "want platformStatus.type None, got \"$platform\"; cluster kept" >&2
-  echo "clean up: kind-ocp delete --config '' --prefix '$prefix'" >&2
+  echo "clean up: \"$ko\" delete --config '' --prefix '$prefix'" >&2
   exit 1
 }
 
@@ -90,10 +93,12 @@ printf 'platformStatus.type: %s\n' "$platform"
 The paste prints `platformStatus.type: None` and stops on any
 other value. `verify` reports every check PASS (one SKIP: the
 cross-cluster check needs a second cluster), and `delete` removes
-the cluster and the state tree under it. Any failed step stops the
-paste before `delete`, and what it created is kept: a failed
-`create` prints its own cleanup command, and a wrong assertion
-answer names the `delete` command carrying this paste's prefix.
+the cluster and the state tree under it. Any failed step stops
+the paste before `delete`, and what it created is kept. The paste
+never puts `~/.local/bin` on PATH, so its wrong-answer hint
+prints the installed binary's full path; kind-ocp's own
+failed-`create` hint starts with a bare `kind-ocp` — run that
+name as `"$HOME/.local/bin/kind-ocp"`.
 
 ### Measured cost
 

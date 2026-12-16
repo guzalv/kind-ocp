@@ -5,9 +5,127 @@ Findings from the 2026-12-15 production-readiness review
 machine; kind-ocp-review.md on the review-findings branch), addressed
 one gated increment per roadmap item (docs/PLAN.md §7).
 
+## 2026-12-16 — OS entropy, the installed path in every hint, one trace (should-6 review fixes, round 3)
+
+**Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+### What
+- The fresh prefix ends in OS entropy, not shell state:
+  `kind-ocp-recipe-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')`
+  — 12 bytes as 24 lowercase hex, so the whole prefix is exactly
+  40 chars, config.ValidatePrefix's exact bound. zsh hands
+  sibling subshells the same `$RANDOM` (observed 3/3 identical in
+  one zsh process), so the round-2 `$(date +%s)-$RANDOM` suffix
+  could repeat across two pastes into one shell — the round-3
+  review reproduced exactly that. The block's comment states the
+  invariant.
+- The second-paste leg runs both pastes in ONE outer shell — no
+  sleep, no separate shell processes — with a `date` shim pinning
+  the box's clock (the review's "same simulated second"): the
+  first paste stops at the assertion (the answer file is consumed
+  by its one kubectl call) keeping its cluster; the second paste
+  must get its own prefix and its prefix-wide delete must spare
+  the first paste's kept cluster.
+- P2: the recipe's wrong-answer hint prints the installed path —
+  `clean up: "$ko" delete --config '' --prefix '<prefix>'` —
+  because the paste never puts `~/.local/bin` on PATH; the
+  closing prose tells readers to run kind-ocp's own
+  failed-`create` hint (which starts with a bare `kind-ocp`) as
+  `"$HOME/.local/bin/kind-ocp"`.
+- Simplicity gate: the harness is one trace of steps. The stub
+  checks each step's contract itself — inherited KIND_OCP_* scope,
+  the recipe config, the kubeconfig lookup naming the config's own
+  cluster — so a violation fails the paste; the separate
+  invocation/env logs, the per-command config copies, the generic
+  scenario callbacks, and the per-run shell processes are gone.
+  One case table, common assertions for exit statuses, step order,
+  per-paste prefix freshness, trap-cleaned configs, surviving
+  clusters, the sentinel, and the outer shell. The file is 632
+  lines vs 622: the review-named machinery is gone, and the
+  growth is this round's demands (the pinned-clock shim, the
+  same-shell double-paste machinery) plus the stub's self-checks
+  replacing the Go-side assertions.
+
+### Why
+Round-3 review: P1 (zsh repeats `$RANDOM` across sibling
+subshells, so the fresh prefix was probabilistic, not
+fresh-by-construction), the simplicity gate on the 622-line
+harness, and P2 (cleanup hints invoked bare `kind-ocp` while the
+recipe deliberately works without `~/.local/bin` on PATH).
+
+### How
+- `od` + `tr` over `/dev/urandom`: a POSIX pair present on macOS
+  and Linux; a failing pipeline fails the assignment under
+  `set -e`, so the paste stays fail-closed. 16 + 24 = 40, the
+  exact ValidatePrefix bound — live-accepted by the released
+  binary (`kind-ocp-recipe-a0a20a6eb619579a614c3db5`).
+- The `date` shim pins the clock so a regressed block's clock-based
+  entropy reads the same second for both pastes: the leg's failure
+  is deterministic (the $RANDOM mutation failed 2 of 3 runs before
+  the shim, 3 of 3 after it).
+- bash reseeds `$RANDOM` per subshell (observed: sibling subshells
+  differ), so the zsh legs are the canary for a `$RANDOM`-class
+  regression — and both shells' legs run in every suite run.
+
+### Testing / verification
+- 12 subtests green (6 legs × bash + zsh), `go test -count=1
+  ./...` exit 0, `make lint` 0 issues, gofmt clean; install_test.go
+  and the CI install block byte-identical (28 pin subtests green).
+- Test-the-test, each mutation failing for the named reason:
+  reverting the prefix to `$(date +%s)-$RANDOM` fails the zsh
+  second-paste leg 3/3 with `two pastes shared the prefix
+  "kind-ocp-recipe-1700000000-32360"` (bash legs pass — bash
+  reseeds; the zsh leg is the canary); reverting the hint to bare
+  `kind-ocp` fails exactly the two hint-bearing legs in both
+  shells; dropping the `unset` line fails the happy leg in both
+  shells on the stub's `saw inherited KIND_OCP_CONFIG`; a fixed
+  `kind-ocp-recipe` prefix fails the happy leg with the leftover
+  `kind-ocp-recipe-1` deleted.
+- Live (Docker 28.1.1, the real install pipe and released binary):
+  a leftover `kind-ocp-recipe-1` verified "all checks passed"
+  before and after. Two pastes into ONE zsh process with hostile
+  exports and a once-AWS kubectl shim: paste 1 created
+  `kind-ocp-recipe-a0a20a6eb619579a614c3db5-1`, printed AWS,
+  exited 1, and printed the hint naming
+  `/Users/gualvare/.local/bin/kind-ocp`; paste 2 created
+  `kind-ocp-recipe-88cdbbb9dc3b59f4f1a06bde-1` — a distinct
+  prefix in the same shell — printed None, verified all-PASS plus
+  the cross-cluster SKIP, and deleted only its own cluster and
+  state tree. Paste 1's kept cluster and the leftover survived;
+  the outer shell's KUBECONFIG and KIND_OCP_* exports were
+  intact with no leaked variables; the sentinel kind-ocp.yaml
+  stayed byte-identical. The printed hint, pasted verbatim,
+  removed exactly the kept cluster and cleared only its state
+  tree. A clean bash happy paste round-tripped exit 0. Daemon and
+  state root empty afterwards.
+- Environment note: a `kindocp-it-*` integration container present
+  on the shared daemon at round start disappeared mid-round; no
+  command this round ran names that prefix (every create/delete
+  this round issued is quoted above), so it is parallel-round
+  activity, recorded here because the daemon is shared.
+
+### Follow-ups
+- Unchanged and still orchestrator-owned: the branch-removal of
+  .github/workflows/recipe-measure.yaml and the staged copy
+  tools/recipe-measure/workflow.yaml before the round's final
+  gates.
+- The live pastes replaced ~/.local/bin/kind-ocp through the
+  install pipe again (same release; the pre-round binary is backed
+  up in the round's temp dir).
+- Carried over, unchanged: the rest of the round-2 entry's
+  follow-up list.
+
 ## 2026-12-16 — the paste owns only what it created (should-6 review fixes, round 2)
 
 **Status:** Landed  **Commits:** this change (round run_00mxpgwjl2_1d49fd1ff779, branch recipe-round)
+
+(Superseded in part by the round-3 entry above, as landed: the
+prefix's `$(date +%s)-$RANDOM` suffix is now 24 hex characters of
+OS entropy, the wrong-answer hint names the installed binary's
+path instead of bare `kind-ocp`, and the harness runs both pastes
+of the second-paste leg in one outer shell with the clock pinned,
+one trace of steps, and the stub checking scope and config
+itself.)
 
 ### What
 - Every paste gets a prefix fresh to that paste —
