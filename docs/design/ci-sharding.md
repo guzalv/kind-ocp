@@ -54,8 +54,9 @@ Variance cross-check: between the two runs of this suite —
 49688400819 (red — the 60 m Go deadline killed it with two of its 46
 tests unrun, one mid-run, one never started) and 49757584125, seven
 hours apart — no cluster-bound test (≥ 30 s) moved more than +18 %,
-the worst being the pull-dominated route-shim and machine-config
-creates. The floor test is stable at 961 s in both. Run 49568429343
+the worst movers being the green-sidecar image-override create
+(+12.4 %) and, in the proofs job, the StackRox proof (+14.5 %). The
+floor test is stable at 961 s in both. Run 49568429343
 (green, an older commit's single-job suite) agrees on shared tests.
 The full per-test table below carries the cross-run max per test; the
 sums over the final assignment give the per-shard worst case.
@@ -96,6 +97,11 @@ per-test table below records the assignment).
 
 ## Job structure
 
+Three workers run the battery; three wrappers own the required
+contexts. The round item in PLAN.md §7 is binding: the three exact
+context names keep "reporting from wrapper jobs over the shard
+matrix" — never from a direct job, never from a worker.
+
 ```yaml
   core-shard:
     name: integration core shard ${{ matrix.shard }} (Docker)
@@ -109,59 +115,86 @@ per-test table below records the assignment).
       - name: Run the integration core shard
         run: make integration-core-${{ matrix.shard }}
 
-  integration-core:
-    name: integration core (Docker)     # the required context, unchanged
-    needs: [core-shard]
+  lint-verdict:                  # core-verdict and proofs-verdict:
+    name: lint and unit tests    # identical, except their name: lines
+    needs: [lint-unit, core-shard, integration-proofs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Aggregate the shard verdict
+      - name: Aggregate the battery verdict
         if: always()
         run: |
-          if [ "${{ needs.core-shard.result }}" != "success" ]; then
-            echo "integration core shards did not all succeed: ${{ needs.core-shard.result }}" >&2
+          if [ "${{ needs.lint-unit.result }}" != "success" ]; then
+            echo "battery red: the lint and unit tests worker reported ${{ needs.lint-unit.result }}" >&2
             exit 1
           fi
-          echo "all integration core shards succeeded"
+          if [ "${{ needs.core-shard.result }}" != "success" ]; then
+            echo "battery red: the integration core shards reported ${{ needs.core-shard.result }}" >&2
+            exit 1
+          fi
+          if [ "${{ needs.integration-proofs.result }}" != "success" ]; then
+            echo "battery red: the integration proofs worker reported ${{ needs.integration-proofs.result }}" >&2
+            exit 1
+          fi
+          echo "battery green: lint and unit tests, all four core shards, both product proofs"
 ```
 
-- `core-shard` (matrix, four legs): each leg is a plain
-  `make integration-core-N` on its own ephemeral runner and Docker
-  daemon. Its check name carries the shard number, so no shard leg can
-  collide with a required context.
-- `integration-core` (the wrapper): owns the required context
-  `integration core (Docker)`. It checks out nothing, uses no actions,
-  and runs one verdict step. `integration-proofs` and `lint-unit` are
-  unchanged and keep their required contexts
-  (`integration proofs (Docker)`, `lint and unit tests`).
-- Ruleset 29592739 keeps binding the three exact context names to the
-  Actions app, so main protection stays satisfiable with no ruleset
-  change. Every job inherits the workflow's three triggers
-  (`pull_request`, `workflow_dispatch`, `schedule`), so the nightly
-  runs the same sharded battery.
+- The workers `lint-unit` and `integration-proofs` keep their ids,
+  steps, and budgets exactly as today, minus their `name:` lines: the
+  required context strings move to the wrappers, and no two jobs may
+  own one context. `core-shard` (matrix, four legs): each leg is a
+  plain `make integration-core-N` on its own ephemeral runner and
+  Docker daemon. Its check name carries the shard number, so no shard
+  leg can collide with a required context.
+- The wrappers — `lint-verdict`, `core-verdict`, `proofs-verdict` —
+  own the required contexts `lint and unit tests`,
+  `integration core (Docker)`, `integration proofs (Docker)`. They
+  are identical except `name:`: each needs all three workers, always
+  runs (`if: always()`), and runs one verdict step (also
+  `if: always()`) that succeeds only when every worker's aggregate
+  result is exactly `success`. Each checks out nothing, uses no
+  actions, holds no secrets.
+- Each required context is therefore the whole battery's verdict: no
+  worker failure, cancellation, or unexpected skip can leave a
+  required check green or unreported. Ruleset 29592739 keeps binding
+  the three exact context names to the Actions app, so main protection
+  stays satisfiable with no ruleset change. Every job inherits the
+  workflow's three triggers (`pull_request`, `workflow_dispatch`,
+  `schedule`), so the nightly runs the same sharded battery.
 
 ### The wrapper verdict (binding)
 
 A wrapper must run a verdict step, never express the verdict as a
 wrapper skip: GitHub accepts conditionally skipped required jobs, and
 that false-greens. Hence the pinned `if: always()` at both the job and
-the step — the job runs whatever the shards did, and the step is the
+the step — the job runs whatever the workers did, and the step is the
 only thing that can set the context's verdict.
 
-- Succeed only when `needs.core-shard.result` is exactly `success` —
-  GitHub's aggregate over all matrix legs, not a matrix output (a
-  last-written output is not proof of anything).
-- Fail on any shard failure, cancellation, or unexpected skip
-  (`failure`, `cancelled`, `skipped` all fail the step). The
-  empty-selection allowance (aggregate `skipped` on a deliberately
-  empty matrix) is deliberately not implemented: sharding always runs
-  all shards, so a skipped aggregate is unexpected and must fail.
+- Succeed only when all three of `needs.lint-unit.result`,
+  `needs.core-shard.result`, and `needs.integration-proofs.result`
+  are exactly `success` — GitHub's own aggregates (for the matrix,
+  over all four legs), not a matrix output (a last-written output is
+  not proof of anything). Each required context is then the whole
+  battery's verdict.
+- Fail on any worker failure, cancellation, or unexpected skip
+  (`failure`, `cancelled`, `skipped` all fail the step, naming the
+  worker and its result). The empty-selection allowance (aggregate
+  `skipped` on a deliberately empty matrix) is deliberately not
+  implemented: sharding always runs all shards, so a skipped aggregate
+  is unexpected and must fail.
+- A wrapper whose `needs` shrinks — `proofs-verdict` dropping the
+  matrix, say — would hold its context green while the sharded core
+  burns. The guard pins each wrapper's `needs` to exactly the three
+  workers.
 - No `continue-on-error` anywhere; nothing may mask a worker failure.
 - A force-cancel need not produce a wrapper verdict. Merging must stay
   blocked in that case — the placement verifies it (the required
   contexts never report success on a cancelled run).
-- `lint and unit tests` stays unconditional.
+- `lint and unit tests` stays unconditional twice over: its worker is
+  a plain job (no `if:`, no `needs:`) that runs on every trigger, and
+  its wrapper's only condition is the pinned `always()` — never a skip
+  condition.
 
 `fail-fast: false` is a deliberate choice: a red battery reports every
 failing shard, not just the first. The cost is bounded (at most four
@@ -173,10 +206,10 @@ test.
 
 | job | runs | Go deadline | timeout-minutes |
 |---|---|---|---|
-| lint-unit | `make build test` | 10m | 15 |
-| core-shard (×4) | `make integration-core-N` | 30m | 35 |
-| integration-core (wrapper) | verdict step, no go test | — | 5 |
-| integration-proofs | `make integration-proofs` | 150m | 155 |
+| lint-unit (worker) | `make build test` | 10m | 15 |
+| core-shard (worker, ×4) | `make integration-core-N` | 30m | 35 |
+| integration-proofs (worker) | `make integration-proofs` | 150m | 155 |
+| the wrappers (×3) | verdict step, no go test | — | 5 |
 
 Per shard, measured content is 15.87–16.02 m, the cross-run worst
 case is 16.84 m, and the cold-start allowances above add 1–3 m. The
@@ -184,26 +217,34 @@ case is 16.84 m, and the cold-start allowances above add 1–3 m. The
 the ≤2 m failure-diagnostics capture on a red run, while a hang still
 reports by Go's own deadline at 30 m. The job's
 35 m never fires first (§18's hierarchy; the 5 m headroom is pinned by
-the contract test). The wrapper runs no go test, and its 5 m meets the
-guard's headroom floor for a zero-Go-deadline job.
+the contract test). A deadline under its own content greens nothing,
+so the guard adds a content floor for the shard targets: 20 m, the
+cross-run worst content (16.84 m) plus the cold-start upper allowance
+(3 m). The wrappers run no go test, and their 5 m meets the guard's
+headroom floor for a zero-Go-deadline job.
 
 ## Concurrency and wall clock
 
-One battery is 7 concurrent jobs (1 lint + 4 shards + 1 wrapper + 1
-proofs), well under the ~20 hosted standard jobs. Two overlapping
-batteries are 14; a third queues — acceptable, and the nightly
-(04:17 UTC) rarely overlaps a human's PR.
+One battery is 9 job instances but never more than 6 concurrent: the
+three workers — lint-unit, integration-proofs, and the four core-shard
+legs — run together, and the wrappers need all three, so they run only
+after the last worker finishes, seconds each. Two overlapping
+batteries peak at 12; a third at 18 — under the ~20 hosted standard
+jobs, and the nightly (04:17 UTC) rarely overlaps a human's PR.
 
 Expected wall clock: the slowest shard carries ~16 m of content
 (cross-run worst 16.84 m), ~0.6 m of job overhead (checkout,
 setup-go, the tagged binary's compile, teardown — ~32 s measured in
 the baseline), and its cold-start allowance (~1 m node image plus
 1–3 m of re-pulls where its families overlap another leg's): expected
-~18 m, upper estimate ~21 m. The proofs (15.5 m, their own cold start
-already inside that number) and lint (2 m) run under it, and the
-wrapper adds seconds. Expected battery ~19 m, upper estimate ~22 m —
-the <25 m bar holds. These are estimates from serial data; the first
-hosted sharded run is the proof and the retune point.
+~18 m, upper estimate ~21 m. The proofs (15.5 m job wall in the
+baseline, 15.8 m in the red run's green proofs job — their own cold
+start already inside both) and lint (2 m) finish under it, and the
+wrappers add seconds after the last worker. Expected battery ~19 m,
+upper estimate ~22 m — the <25 m bar holds. The three contexts report
+together at battery end, so PR merge latency is unchanged: the core
+was always the long pole. These are estimates from serial data; the
+first hosted sharded run is the proof and the retune point.
 
 ## Nightly and determinism
 
@@ -218,8 +259,8 @@ catalog), none of which sharding touches.
 Unchanged (§18's standing constraints, all still guard-enforced):
 SHA-pinned actions only; `permissions: contents: read` and no job
 grants more; plain `pull_request`, never `pull_request_target`; no
-secrets on test jobs; nothing uploads artifacts. The wrapper uses no
-actions at all — no checkout, no setup step, one shell verdict.
+secrets on test jobs; nothing uploads artifacts. The wrappers use no
+actions at all — no checkout, no setup step, one shell verdict each.
 
 ## The Makefile and the guard (increment 2)
 
@@ -227,11 +268,18 @@ actions at all — no checkout, no setup step, one shell verdict.
   the same make-escaped shape as `PROOF_TESTS`. Four targets:
   `integration-core-1` … `integration-core-4`, each
   `go test -tags integration -count=1 -v -timeout 30m -run '$(SHARD_N_TESTS)' ./test/integration/...`.
-  The old `integration-core` target is deleted (the wrapper job runs no
+  The old `integration-core` target is deleted (no wrapper job runs a
   make target, so the target would be dead weight the guard cannot
   pin). `make integration` (the full local suite, 180 m) and
   `make integration-proofs` are unchanged. One command runs one shard
   locally: `make integration-core-2`.
+- Two standing comments are corrected in the same increment. The
+  Makefile's note on run 49688400819 says it went one test short — it
+  went two (the deadline killed TestCreateWithDuplicatedWatchedNamespaces
+  at 23 s mid-run; TestServiceCALayer never started). The staged
+  workflow's header keeps the standing posture block minus the dead
+  `BRIEF §10.3` pointer (removed from the BRIEF in 5af4410); the
+  shift-left contract lives in the header itself.
 - Re-balancing edits the shard variables alone. The guard does not pin
   shard contents: it expands each shard target through `make -n`,
   requires the pinned token shape with the filter slot a single-quoted
@@ -243,20 +291,32 @@ actions at all — no checkout, no setup step, one shell verdict.
 - The guard pins structure, not contents: matrix values exactly
   `[1, 2, 3, 4]`; each shard leg runs exactly
   `make integration-core-${{ matrix.shard }}`; `fail-fast: false`
-  pinned; the wrapper shape pinned (needs `core-shard`, the two
-  `always()` literals, the exact verdict-step text); the fixed job set
-  grows to {lint-unit, core-shard, integration-core,
-  integration-proofs}. The no-`if:` rule keeps holding everywhere
-  except the wrapper's two pinned `always()` literals.
+  pinned; the fixed job set grows to {lint-unit, core-shard,
+  integration-proofs, lint-verdict, core-verdict, proofs-verdict};
+  the three workers carry no display `name:` and no `if:`; each
+  wrapper's display `name:` is pinned to its exact required context
+  string, its `needs` pinned to exactly the three workers, and its
+  two `always()` literals and verdict-step text pinned (one text,
+  shared by all three). The no-`if:` rule keeps holding everywhere
+  except the wrappers' pinned `always()` literals;
+  `continue-on-error` appears nowhere. The shard targets carry the
+  20 m content floor from the budget section beside §18's headroom
+  rule.
 - Mutation cases, each refusing with its own message: a test in two
   shards; a test in no shard; a shard naming no real test; an empty
-  shard; a dropped shard target; the wrapper's `if:` removed (the
-  verdict-as-skip false-green shape); the verdict step replaced with an
-  unconditional exit 0; the wrapper's `needs` dropped; a shard budget
-  under its Go deadline; a fifth matrix value; a shard leg with a
-  step-level `if:`; an unknown job.
+  shard; a dropped shard target; a dropped matrix value (the excluded
+  shard's tests never run); a fifth matrix value; a shard leg with a
+  step-level `if:`; a wrapper's `if:` removed (the verdict-as-skip
+  false-green shape); the verdict step replaced with an unconditional
+  exit 0; a wrapper's `needs` reduced below the three workers (a
+  green context over a burning battery); a wrapper's display name
+  changed off its required string; a worker regaining a display name
+  that collides with a required context; a shard's Go deadline set
+  under the 20 m content floor while its timeout-minutes still clears
+  deadline plus headroom; `continue-on-error` added to any job; an
+  unknown job.
 - Standing docs that the new shape stales are updated in the same
-  increment: §18's budget table (the core row becomes the wrapper and
+  increment: §18's budget table (the core row becomes the wrappers and
   the shards), PLAN.md §2's CI-cadence row and §5's duration mention.
 
 ## Staged placement and hosted proof (increment 3, orchestrator)
@@ -277,8 +337,10 @@ pass, the orchestrator (this round never merges to main itself):
    and verify the staging path is gone.
 4. Push, open the PR from `ci-parallel`. The hosted battery is the
    proof: green, wall clock under ~25 m. Record the run URL and
-   timings in docs/agent-worklog/ci-sharding.md, and verify that a
-   force-cancelled run leaves merging blocked.
+   timings in docs/agent-worklog/ci-sharding.md. Two red-path checks
+   on hosted runs: a failing shard must redden all three required
+   contexts (merging blocked, the failing shard still named by its own
+   check), and a force-cancelled run must leave merging blocked.
 
 ## Per-test durations (the assignment record)
 
@@ -291,7 +353,7 @@ tests are the untagged `ci_contract_test.go` tests (0.24 s together).
 | test | 49757584125 (s) | max (s) | shard |
 |---|---:|---:|---|
 | `TestImageOverridesRedMachineConfigOperatorCreate` | 961.08 | 961.08 | 1 |
-| `TestStackRoxSensorRoleDiscovery` | 491.56 | 529.70 | proofs |
+| `TestStackRoxSensorRoleDiscovery` | 491.56 | 563.06 | proofs |
 | `TestComplianceOperatorFitness` | 416.84 | 416.84 | proofs |
 | `TestCreateCountThreeConcurrent` | 385.45 | 385.45 | 2 |
 | `TestImageOverridesGreenSidecarCreate` | 305.06 | 342.76 | 3 |

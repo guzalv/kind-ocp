@@ -3,6 +3,77 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — increment 1 revision: wrappers own all three required contexts, measurement corrections (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
+
+**Status:** Committed on the round branch (review-fix pass; docs-only,
+no workflow, Makefile, or test edit).
+
+### What
+- `docs/design/ci-sharding.md` (§19): all three required contexts
+  become wrapper jobs over the workers — the shard matrix included —
+  replacing increment 1's core-only wrapper. Worker/wrapper job split,
+  budget table with a 20 m shard content floor, concurrency (9 job
+  instances, 6 concurrent peak), wall clock, and the increment-2
+  guard spec with its extended mutation list.
+- Two measurement corrections, re-derived from the fetched hosted
+  logs: the StackRox proof's cross-run max is 563.06 s (run
+  49688400819's green proofs job), not 529.70 s; the worst cross-run
+  movers are the green-sidecar create (+12.4 %) and the StackRox
+  proof (+14.5 %), not the route-shim and machine-config creates.
+
+### Why
+The round's review (P1) and the round item in PLAN.md §7 require the
+three exact context names to report from wrapper jobs that need the
+matrix; increment 1's record wrapped only the core and left lint and
+proofs as direct jobs holding their contexts. Direct jobs are
+structurally unskippable, but the binding texts are explicit, so the
+record moves to the uniform aggregate topology instead of the simpler
+per-suite one.
+
+### How
+Six jobs: workers `lint-unit`, `core-shard` (matrix, 4 legs),
+`integration-proofs` — today's jobs minus their display names — and
+wrappers `lint-verdict`, `core-verdict`, `proofs-verdict` owning the
+required context strings. Each wrapper needs all three workers, always
+runs (`if: always()` at job and step), and its verdict step succeeds
+only when all three `needs.*.result` are exactly `success`. Every
+required context is therefore the whole battery's verdict.
+
+### Decisions & trade-offs
+- Uniform aggregation over per-suite wrappers: a wrapper over one
+  unskippable worker guards nothing its worker does not, and a
+  partial-needs wrapper can hold a context green while another worker
+  burns. The guard pins each wrapper's `needs` to exactly the three
+  workers.
+- The lint context now reports at battery end (~18 m) instead of
+  ~2 m. Merge latency is unchanged — the core was always the long
+  pole.
+- The 20 m shard content floor (16.84 m cross-run worst content plus
+  the 3 m cold-start upper allowance): a 10 m Go deadline behind a
+  35 m timeout passes the deadline hierarchy yet greens nothing; the
+  guard must refuse it.
+
+### Testing / verification
+- Docs-only; nothing to run. The corrections were recomputed from the
+  raw hosted logs fetched for increment 1: `TestStackRoxSensorRoleDiscovery`
+  passed at 563.06 s in run 49688400819 vs 491.56 s in 49757584125;
+  `TestImageOverridesGreenSidecarCreate` at 342.76 s vs 305.06 s; the
+  red run's proofs `ok` line totals 923.379 s (15 m 49 s job wall).
+- Concurrency recomputed for the 9-instance graph: wrappers cannot
+  run alongside the workers they need, so a battery peaks at 6
+  concurrent jobs (1 lint + 4 shards + 1 proofs), 18 for three
+  overlapping batteries.
+
+### Follow-ups
+- Increment 2 implements §19 as revised: Makefile shard targets,
+  staged 9-instance workflow, guard extension with the extended
+  mutation list, plus the two standing-comment corrections §19 names
+  (the Makefile's "one test short" note on run 49688400819 — two
+  tests were unrun — and the staged header's dead `BRIEF §10.3`
+  pointer).
+- Increment 3 (orchestrator) unchanged; see §19's staged-placement
+  section.
+
 ## 2026-12-16 — increment 1: per-test measurement, shard design record (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
 
 **Status:** Committed on the round branch. No workflow, Makefile, or
