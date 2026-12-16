@@ -63,8 +63,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/examples/strimzi/catalog"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // The names of everything the install owns. Fixed, not options: they

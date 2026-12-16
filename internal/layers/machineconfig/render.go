@@ -21,7 +21,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // renderOrder is the sources' assembly order — upstream's own

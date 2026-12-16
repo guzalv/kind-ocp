@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 func TestResolveConfigUsesKindOCPDefaults(t *testing.T) {

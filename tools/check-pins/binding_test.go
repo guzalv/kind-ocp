@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/payload"
+	"github.com/stackrox/kind-ocp/internal/payload"
 )
 
 // The deployed-image binding, current path: the tracked version's

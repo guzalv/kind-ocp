@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
 )
 
 // checkPrometheusResult runs checkPrometheusAgainst over one

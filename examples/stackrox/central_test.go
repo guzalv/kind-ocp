@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guzalv/kind-ocp/internal/centralapi"
+	"github.com/stackrox/kind-ocp/internal/centralapi"
 )
 
 // discardLogger keeps the wait functions' progress logging out of test

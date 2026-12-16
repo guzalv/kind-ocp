@@ -24,10 +24,10 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/layers/routeshim"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 // routeShimProfileLayers is everything the route-shim layer builds on:

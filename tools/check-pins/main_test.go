@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/payload"
+	"github.com/stackrox/kind-ocp/internal/payload"
 )
 
 // realRepoFiles points run at the repository's real pin sources,

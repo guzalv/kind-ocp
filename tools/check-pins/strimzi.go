@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
 )
 
 // The Strimzi example's checkable sources, three signals over the

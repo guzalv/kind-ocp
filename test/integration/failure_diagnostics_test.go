@@ -29,11 +29,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/state"
-	"github.com/guzalv/kind-ocp/kindocp"
-	"github.com/guzalv/kind-ocp/provider"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/state"
+	"github.com/stackrox/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/provider"
 )
 
 // testReport is the slice of *testing.T the capture needs: the failure

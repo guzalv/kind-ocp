@@ -42,9 +42,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
-	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/examples/strimzi/olm"
+	"github.com/stackrox/kind-ocp/examples/strimzi/workload"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // The Kafka CLI tools the broker image carries, by absolute path —

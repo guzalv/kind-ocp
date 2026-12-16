@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/crane/cranetest"
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/internal/crane/cranetest"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
 )
 
 // The tool's network-free halves: the rewrite, the CSV validation,

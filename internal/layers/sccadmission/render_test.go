@@ -14,9 +14,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 
-	"github.com/guzalv/kind-ocp/assets"
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/assets"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 func envWithSettings(t *testing.T, settingsYAML string) layers.Env {

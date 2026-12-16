@@ -15,8 +15,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/fscheck"
-	"github.com/guzalv/kind-ocp/provider"
+	"github.com/stackrox/kind-ocp/internal/fscheck"
+	"github.com/stackrox/kind-ocp/provider"
 	"sigs.k8s.io/kind/pkg/apis/config/v1alpha4"
 	"sigs.k8s.io/kind/pkg/cluster"
 	kindlog "sigs.k8s.io/kind/pkg/log"

@@ -13,7 +13,7 @@ its measured cost.
 ## Quick start
 
 ```sh
-$ curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
+$ curl -fsSL https://raw.githubusercontent.com/stackrox/kind-ocp/main/install.sh | bash
 kind-ocp installed to /Users/myuser/.local/bin/kind-ocp
 
 $ ko="$HOME/.local/bin/kind-ocp"
@@ -75,7 +75,7 @@ and stop the step on every failure:
 tmp="$(mktemp)" || exit $?
 trap 'rm -f "$tmp"' EXIT
 curl -fsSL -o "$tmp" \
-  https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh || exit $?
+  https://raw.githubusercontent.com/stackrox/kind-ocp/main/install.sh || exit $?
 sh "$tmp" --version v0.4.0 || exit $?
 export PATH="$HOME/.local/bin:$PATH"   # the pin: a kind-ocp already on PATH would shadow it
 ```

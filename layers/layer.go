@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/guzalv/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/config"
 	"gopkg.in/yaml.v3"
 )
 

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/crane/cranetest"
+	"github.com/stackrox/kind-ocp/internal/crane/cranetest"
 )
 
 // The registry-read tests are hermetic: the crane runner is a fake or

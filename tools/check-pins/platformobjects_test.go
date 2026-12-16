@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/assets"
-	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
+	"github.com/stackrox/kind-ocp/assets"
+	"github.com/stackrox/kind-ocp/internal/layers/platformobjects"
 )
 
 // mutatedKASConfig is a valid upstream default configuration whose

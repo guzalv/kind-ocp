@@ -34,7 +34,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
+	"github.com/stackrox/kind-ocp/internal/layers/machineconfig"
 )
 
 // machineConfigRawBase prefixes every machine-config-operator

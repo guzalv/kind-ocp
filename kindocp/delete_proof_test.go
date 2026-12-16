@@ -30,7 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 // liveInstanceID is the kube-system UID the proof apiserver double

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
 )
 
 // craneAPIBaseFor is the tests' one spelling of the listing base.

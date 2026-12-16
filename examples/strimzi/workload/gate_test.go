@@ -17,7 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
+	"github.com/stackrox/kind-ocp/examples/strimzi/olm"
 )
 
 // The gate tests sit over one fake apiserver and prove what only a

@@ -21,7 +21,7 @@ import (
 	kfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // The oracle: the expected role set is the union over pools the MCO

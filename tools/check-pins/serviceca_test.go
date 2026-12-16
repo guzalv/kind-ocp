@@ -18,7 +18,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
 )
 
 // serviceCACommittedSources reads the layer's committed source

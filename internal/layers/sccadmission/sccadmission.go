@@ -52,10 +52,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
-	"github.com/guzalv/kind-ocp/internal/shell"
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/internal/shell"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 // Name is the layer's stable identifier.

@@ -36,9 +36,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
-	"github.com/guzalv/kind-ocp/internal/crane"
+	"github.com/stackrox/kind-ocp/examples/strimzi/catalog"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/internal/crane"
 )
 
 // The crane pin and the bundle and image pins live in

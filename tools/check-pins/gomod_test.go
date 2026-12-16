@@ -18,7 +18,7 @@ func TestKindLibraryVersion(t *testing.T) {
 	}{
 		{
 			name: "block entry",
-			gomod: "module github.com/guzalv/kind-ocp\n\nrequire (\n" +
+			gomod: "module github.com/stackrox/kind-ocp\n\nrequire (\n" +
 				"\tgithub.com/openshift/api v0.0.0-20260317165824-54a3998d81eb\n" +
 				"\tsigs.k8s.io/kind v0.33.0\n)\n",
 			want: "v0.33.0",

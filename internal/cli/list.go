@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 // listOutputFlagUsage documents the output flag's consumer contract; the

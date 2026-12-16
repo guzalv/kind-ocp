@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/builtin"
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/builtin"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 // TestServiceCALayer is the service-serving-cert roadmap item's

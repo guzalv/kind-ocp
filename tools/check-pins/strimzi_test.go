@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
 )
 
 // strimziReleaseFiles serves the given release-listing pages at the

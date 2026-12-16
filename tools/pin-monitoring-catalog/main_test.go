@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/crane"
-	"github.com/guzalv/kind-ocp/internal/crane/cranetest"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/catalog"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/internal/crane"
+	"github.com/stackrox/kind-ocp/internal/crane/cranetest"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/catalog"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
 )
 
 // The tool's tests are hermetic: the crane runner is an inline

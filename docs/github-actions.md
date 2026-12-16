@@ -28,7 +28,7 @@ jobs:
     steps:
       - name: Create the kind-ocp clusters
         id: kindocp
-        uses: guzalv/kind-ocp/.github/actions/create@v0.3.0
+        uses: stackrox/kind-ocp/.github/actions/create@v0.3.0
         with:
           count: '2'
           profile: full
@@ -57,7 +57,7 @@ jobs:
           done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
-        uses: guzalv/kind-ocp/.github/actions/delete@v0.3.0
+        uses: stackrox/kind-ocp/.github/actions/delete@v0.3.0
         with:
           prefix: ${{ steps.kindocp.outputs.prefix }}
           state_root: ${{ steps.kindocp.outputs.state_root }}

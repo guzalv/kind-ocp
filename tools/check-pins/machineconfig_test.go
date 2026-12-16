@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
+	"github.com/stackrox/kind-ocp/internal/layers/machineconfig"
 )
 
 // machineConfigCommittedSources reads the layer's committed source

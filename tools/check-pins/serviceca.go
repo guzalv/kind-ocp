@@ -28,7 +28,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
 )
 
 // serviceCARawBase prefixes every service-ca-operator manifest fetch.

@@ -18,9 +18,9 @@ import (
 	transportspdy "k8s.io/client-go/transport/spdy"
 	streamspdy "k8s.io/streaming/pkg/httpstream/spdy"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
-	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/examples/strimzi/olm"
+	"github.com/stackrox/kind-ocp/examples/strimzi/workload"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // kafkaContainerName is the container the operator renders the broker

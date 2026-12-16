@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
+	"github.com/stackrox/kind-ocp/internal/layers/platformobjects"
 )
 
 // committedAssetsDir locates the committed assets relative to this test file.

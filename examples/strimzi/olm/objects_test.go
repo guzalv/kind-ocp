@@ -9,8 +9,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/catalog"
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/examples/strimzi/catalog"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
 )
 
 // The rendering tests pin the install's object contract: the catalog

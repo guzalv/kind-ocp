@@ -74,11 +74,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/catalog"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
-	"github.com/guzalv/kind-ocp/internal/layers/olm"
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/catalog"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/internal/layers/olm"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 // Name is the layer's stable identifier.

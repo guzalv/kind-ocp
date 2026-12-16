@@ -4,7 +4,7 @@
 # and SHA256SUMS, verifies the checksum, and installs it to a bin
 # directory. POSIX sh; runs piped to sh or bash on macOS and Linux.
 #
-#   curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/stackrox/kind-ocp/main/install.sh | bash
 #
 # Flags, after "sh -s --" when the script is piped:
 #   --version <tag>   pin a release tag instead of the newest release
@@ -61,7 +61,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-base=${KIND_OCP_INSTALL_BASE:-https://github.com/guzalv/kind-ocp/releases}
+base=${KIND_OCP_INSTALL_BASE:-https://github.com/stackrox/kind-ocp/releases}
 if [ -n "$version" ]; then
     base=$base/download/$version
 else

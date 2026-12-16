@@ -31,8 +31,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/guzalv/kind-ocp/internal/crane"
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/internal/crane"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
 )
 
 // The crane pin and the bundle and image pins live in

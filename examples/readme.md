@@ -29,7 +29,7 @@ image, and no operator payload is pulled.
 (
 set -euo pipefail
 unset KIND_OCP_CONFIG KIND_OCP_PREFIX KIND_OCP_COUNT KIND_OCP_PROFILE KIND_OCP_INSTALL_BASE
-curl -fsSL https://raw.githubusercontent.com/guzalv/kind-ocp/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/stackrox/kind-ocp/main/install.sh | bash
 ko="$HOME/.local/bin/kind-ocp"
 
 prefix="kind-ocp-recipe-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
@@ -85,7 +85,7 @@ one fresh `ubuntu-latest` runner per run (Ubuntu 26.04, image
 pipe, and named its cluster at the default prefix (`kind-ocp-1`)
 — the paste's fresh prefix changes the cluster's name, not the
 steps the numbers cover
-([the public run](https://github.com/guzalv/kind-ocp/actions/runs/49695191698)).
+([the public run](https://github.com/stackrox/kind-ocp/actions/runs/49695191698)).
 
 - Cold `create`: 41, 46, 49, 45, and 49 s. The timer covers the
   `create` command alone, start to exit, on a fresh runner — no

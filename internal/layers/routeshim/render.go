@@ -19,8 +19,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 
-	"github.com/guzalv/kind-ocp/assets"
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/assets"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 // The names of everything the layer installs. The domain-read Role

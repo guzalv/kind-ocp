@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/crane/cranetest"
+	"github.com/stackrox/kind-ocp/internal/crane/cranetest"
 )
 
 // The bundle-read tests are hermetic: the crane runner is an inline

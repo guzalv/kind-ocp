@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/config"
 )
 
 // The kind source: the compatible kubernetes-sigs/kind release's
