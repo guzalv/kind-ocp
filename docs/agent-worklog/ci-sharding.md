@@ -3,6 +3,34 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — hosted green proof: 19 m 57 s at the PR #15 tip (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
+
+**Status:** Committed on the round branch. Docs-only pass — evidence
+recording; no code, workflow, or Makefile change.
+
+- Evidence run 49805625516 — `pull_request` on PR #15 at e100ed7,
+  the tip carrying the Lstat guard fix:
+  https://github.com/guzalv/kind-ocp/actions/runs/49805625516.
+  All 9 jobs green. Wall clock 19 m 57 s (createdAt 13:16:51Z →
+  final job completed_at 13:36:48Z) — inside §19's ~19 m estimate,
+  under the 25 m bar.
+- Per-job: lint-unit 2 m 04 s; core shard 1 16 m 50 s, shard 2
+  16 m 33 s, shard 3 15 m 53 s, shard 4 19 m 32 s (long pole);
+  integration-proofs 14 m 42 s; wrappers — lint and unit tests 5 s,
+  integration core 3 s, integration proofs 3 s, each reporting after
+  all workers.
+- The three required contexts report success at e100ed7 via the
+  github-actions app: "lint and unit tests", "integration core
+  (Docker)", "integration proofs (Docker)", beside the four shard
+  checks and both worker checks.
+- Corroboration: 49800152292 (4888408) 21 m 48 s and 49802792989
+  (116d9a8) 24 m 28 s, both all-green. The long pole moves between
+  runs (shard 3: 24 m 16 s there, 15 m 53 s here) — §19's
+  cold-start variance is real. No green run reached 25 m; the
+  conditional re-shard increment closes as not triggered.
+- Follow-up for a pass touching test/integration/ci_contract_test.go:
+  review P2 (ENOTDIR refusal shape) and P3 (comment trim) remain.
+
 ## 2026-12-16 — staging-probe review fix: any entry at the staging path refuses (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
 
 **Status:** Committed on the round branch. Review P1 on the flip:
