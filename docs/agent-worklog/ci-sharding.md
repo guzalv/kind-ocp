@@ -28,20 +28,26 @@ shift-left commitment.
 ### How
 Measurement source: the baseline run's core-job `go test -v` log,
 fetched through `gh` (already hosted, green, free). Parsed the 46
-top-level per-test durations; the sum (3820.2 s = 63.67 m) reconciles
-with the test step (3840.2 s) and the job wall clock (3852 s =
-64 m 12 s). The ~20 s gap is the tagged binary's compile plus
-framework overhead; ~12 s is checkout and setup-go. Cross-checked
-against runs 49688400819 (red, deadline overrun) and 49568429343
-(green, older suite): per-test spread ≤ +18 % (the pull-heavy
-machine-config tests), ≤ +6 % elsewhere, and the 961 s floor test
-stable in both runs that ran it.
+top-level per-test durations; the sum (3820.2 s = 63.67 m) is exact —
+the run's `ok` line totals 3820.212 s — and reconciles with the test
+step (3840.2 s) and the job wall clock (3852 s = 64 m 12 s). The ~20 s
+gap is the tagged binary's compile plus framework overhead; ~12 s is
+checkout and setup-go. Cross-checked against runs 49688400819 (red,
+deadline overrun — it died with two of its 46 tests unrun, one killed
+mid-run, one never started) and 49568429343 (green, older suite):
+between the two runs of this suite, no cluster-bound test (≥ 30 s)
+moved more than +18 %, and the 961 s floor test is stable in both runs
+that ran it. The serial numbers hide per-shard cold-start costs
+(node-image pull ~1 m, re-pulled layer families); §19 carries them as
+allowances in the wall-clock estimate.
 
 ### Decisions & trade-offs
 - N = 4: the 961 s floor test bounds every shard count from below, and
-  63.67 m / 4 ≈ 16 m puts each shard at that floor. N = 3 forces
-  19–24 m per shard (the <25 m bar gone on a bad-pull day); N ≥ 5
-  cannot beat the floor and buys nothing per runner.
+  63.67 m / 4 ≈ 16 m puts each shard at that floor. N = 3 balances at
+  21.1–21.4 m of content per shard (LPT over the same durations) —
+  23–25 m with overhead and cold start, the bar gone; N ≥ 5 cannot
+  beat the floor (LPT still leaves the floor test's shard the maximum)
+  and buys nothing per runner.
 - `fail-fast: false`: a red battery reports every failing shard, not
   just the first. Bounded cost, paid only on red. must-4 holds either
   way.
@@ -50,8 +56,9 @@ stable in both runs that ran it.
   point for re-balancing), over guard-pinned shard tables (two edit
   points for every re-balance). The guard still pins structure: shard
   count, matrix values, job wiring, the wrapper shape.
-- 30 m Go deadline / 35 m timeout per shard: 1.8× the cross-run worst
-  case, so pull variance cannot turn a green run red, and a hang still
+- 30 m Go deadline / 35 m timeout per shard: covers the cross-run
+  worst content (16.84 m) plus the cold-start allowances with slack,
+  so pull variance cannot turn a green run red, and a hang still
   reports by Go's own deadline (§18's hierarchy).
 
 ### Testing / verification
@@ -63,8 +70,10 @@ stable in both runs that ran it.
   identical to main abcd4b7 (diff empty).
 - Numbers as committed in §19: shards 16.02 / 15.89 / 15.87 / 15.89 m
   measured, 16.02 / 16.02 / 16.84 / 16.17 m cross-run max; proofs
-  15.14 m content in a 15 m 32 s job; expected battery ~17 m, worst
-  measured-content bound ~18 m.
+  15.14 m content in a 15 m 32 s job; expected battery ~19 m, upper
+  estimate ~22 m with the cold-start allowances — under the 25 m bar.
+  All LPT figures (N = 3, 4, 5) were recomputed from the parsed
+  durations and match the record.
 
 ### Follow-ups
 - Increment 2: Makefile shard targets + staged workflow +

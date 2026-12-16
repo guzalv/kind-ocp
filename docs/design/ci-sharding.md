@@ -38,15 +38,27 @@ suite is serial (no `t.Parallel`), so shard content is additive.
 
 The ~20 s between the sum and the step is the tagged test binary's
 compile plus framework overhead. The ~12 s outside the step is
-checkout and setup-go. The sum reconciles with the job wall clock.
+checkout and setup-go. The sum reconciles with the job wall clock, and
+the run's `ok` line totals 3820.212 s — the per-test sum is exact.
 
-Variance cross-check: run 49688400819 (red — the 60 m Go deadline
-killed it one test short) and run 49568429343 (green single-job run of
-the older suite) agree on every shared test within +18 % (the
-pull-heavy machine-config tests) and +6 % or less everywhere else. The
-floor test is stable at 961 s in both runs that ran it. The full
-per-test table below carries the cross-run max per test; the sums over
-the final assignment give the per-shard worst case.
+One caveat the serial numbers carry: a single daemon served all 46
+tests, so every image was pulled once per job. Each shard's daemon
+starts cold and pays costs its serial number does not include — the
+node-image pull (~1 m hosted) in its first cluster-creating test, and
+re-pulls of layer-image families another test pulled first (the MCO
+images: shard 1 pulls them for the floor test, shard 3 pulls them
+again for its machine-config pair). These allowances are estimates
+until the first hosted sharded run records them (increment 3).
+
+Variance cross-check: between the two runs of this suite —
+49688400819 (red — the 60 m Go deadline killed it with two of its 46
+tests unrun, one mid-run, one never started) and 49757584125, seven
+hours apart — no cluster-bound test (≥ 30 s) moved more than +18 %,
+the worst being the pull-dominated route-shim and machine-config
+creates. The floor test is stable at 961 s in both. Run 49568429343
+(green, an older commit's single-job suite) agrees on shared tests.
+The full per-test table below carries the cross-run max per test; the
+sums over the final assignment give the per-shard worst case.
 
 ## The balance: four shards
 
@@ -57,9 +69,11 @@ no partition can put any shard under that test's own duration. So
 ~16 m is the wall-clock floor of any shard count.
 
 Four shards put every shard at the floor. The measured core content
-(63.67 m) divides into 15.87–16.02 m per shard. Three shards force
-19–24 m per shard and give up the <25 m bar on a bad-pull day. Five or
-more cannot beat the 16 m floor and buy nothing for a runner each.
+(63.67 m) divides into 15.87–16.02 m per shard. Three shards balance
+at 21.1–21.4 m of content per shard (LPT over the same durations) —
+23–25 m once overhead and cold-start land, the bar gone. Five or more
+cannot beat the 16 m floor (at N=5 LPT still leaves the floor test's
+shard the maximum) and buy nothing for a runner each.
 
 The assignment: longest-processing-time over the measured durations —
 sort descending, fill the least-loaded shard — with the floor test's
@@ -164,10 +178,11 @@ test.
 | integration-core (wrapper) | verdict step, no go test | — | 5 |
 | integration-proofs | `make integration-proofs` | 150m | 155 |
 
-Per shard, measured content is 15.87–16.02 m and the cross-run worst
-case is 16.84 m. The 30 m Go deadline is 1.8× that worst case: room for
-pull variance and the ≤2 m failure-diagnostics capture on a red run,
-while a hang still reports by Go's own deadline at 30 m. The job's
+Per shard, measured content is 15.87–16.02 m, the cross-run worst
+case is 16.84 m, and the cold-start allowances above add 1–3 m. The
+30 m Go deadline covers all of that with room for pull variance and
+the ≤2 m failure-diagnostics capture on a red run, while a hang still
+reports by Go's own deadline at 30 m. The job's
 35 m never fires first (§18's hierarchy; the 5 m headroom is pinned by
 the contract test). The wrapper runs no go test, and its 5 m meets the
 guard's headroom floor for a zero-Go-deadline job.
@@ -179,12 +194,16 @@ proofs), well under the ~20 hosted standard jobs. Two overlapping
 batteries are 14; a third queues — acceptable, and the nightly
 (04:17 UTC) rarely overlaps a human's PR.
 
-Expected wall clock: the slowest shard carries ~16 m of content plus
-~0.6 m of job overhead (checkout, setup-go, the tagged binary's
-compile, teardown — ~32 s measured in the baseline), so ~16.6 m. The
-cross-run worst case is ~17.4 m. The proofs (15.5 m) and lint (2 m)
-run under it, and the wrapper adds seconds. Expected battery: ~17 m.
-Worst measured-content bound: ~18 m. The <25 m bar holds with margin.
+Expected wall clock: the slowest shard carries ~16 m of content
+(cross-run worst 16.84 m), ~0.6 m of job overhead (checkout,
+setup-go, the tagged binary's compile, teardown — ~32 s measured in
+the baseline), and its cold-start allowance (~1 m node image plus
+1–3 m of re-pulls where its families overlap another leg's): expected
+~18 m, upper estimate ~21 m. The proofs (15.5 m, their own cold start
+already inside that number) and lint (2 m) run under it, and the
+wrapper adds seconds. Expected battery ~19 m, upper estimate ~22 m —
+the <25 m bar holds. These are estimates from serial data; the first
+hosted sharded run is the proof and the retune point.
 
 ## Nightly and determinism
 
