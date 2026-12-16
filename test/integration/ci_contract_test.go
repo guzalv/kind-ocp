@@ -900,7 +900,7 @@ func requireMake(t *testing.T) {
 // state-root upload ban.
 func TestCIContractHolds(t *testing.T) {
 	requireMake(t)
-	ciBody, err := readCIWorkflow(placedWorkflowPath, stagedWorkflowPath)
+	ciBody, err := readCIWorkflow(stagedWorkflowPath, placedWorkflowPath)
 	if err != nil {
 		t.Fatal(err)
 	}

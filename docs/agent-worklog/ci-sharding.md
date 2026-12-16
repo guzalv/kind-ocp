@@ -3,6 +3,24 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — flip repair: TestCIContractHolds call order restored (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
+
+**Status:** Committed on the round branch; a4bc7e4 as pushed failed
+its own guard.
+
+- a4bc7e4 swept up a concurrent edit to the TestCIContractHolds call
+  site — the arguments swapped against the unchanged (staged, placed)
+  signature — so the pushed tip read the placed file as a "staging
+  copy" and refused it: TestCIContractHolds red locally, lint-unit
+  failure on run 49802215467 (cancelled as superseded).
+- Repair: the call reads (stagedWorkflowPath, placedWorkflowPath)
+  again; nothing else changes. Verified under umask 0022:
+  TestCIContractHolds, TestCIContractMutations (54/54),
+  TestReadCIWorkflowPaths green; go vet untagged and -tags
+  integration; gofmt clean.
+- B's evidence run is the post-repair push's run; 49802215467 never
+  qualified.
+
 ## 2026-12-16 — placement landed (4888408, PR #15, recorded after the cancelled run) + the readCIWorkflow flip to the placed file (run_00mxq4lkp9_69590fc958de, branch ci-parallel)
 
 **Status:** Both committed on the round branch. The placement landed
