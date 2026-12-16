@@ -23,8 +23,9 @@ recording; no code, workflow, or Makefile change.
   github-actions app: "lint and unit tests", "integration core
   (Docker)", "integration proofs (Docker)", beside the four shard
   checks and both worker checks.
-- Corroboration: 49800152292 (4888408) 21 m 48 s and 49802792989
-  (116d9a8) 24 m 28 s, both all-green. The long pole moves between
+- Corroboration: 49800152292 (4888408) 21 m 50 s and 49802792989
+  (116d9a8) 24 m 28 s, both all-green (same measure: run createdAt →
+  final job completed_at). The long pole moves between
   runs (shard 3: 24 m 16 s there, 15 m 53 s here) — §19's
   cold-start variance is real. No green run reached 25 m; the
   conditional re-shard increment closes as not triggered.
