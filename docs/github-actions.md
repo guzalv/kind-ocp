@@ -28,11 +28,11 @@ jobs:
     steps:
       - name: Create the kind-ocp clusters
         id: kindocp
-        uses: stackrox/kind-ocp/.github/actions/create@v0.3.0
+        uses: stackrox/kind-ocp/.github/actions/create@v0.4.4
         with:
           count: '2'
           profile: full
-          kind_ocp_version: v0.3.0
+          kind_ocp_version: v0.4.4
       - name: Consume the clusters
         env:
           CLUSTERS: ${{ steps.kindocp.outputs.clusters }}
@@ -57,11 +57,11 @@ jobs:
           done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
-        uses: stackrox/kind-ocp/.github/actions/delete@v0.3.0
+        uses: stackrox/kind-ocp/.github/actions/delete@v0.4.4
         with:
           prefix: ${{ steps.kindocp.outputs.prefix }}
           state_root: ${{ steps.kindocp.outputs.state_root }}
-          kind_ocp_version: v0.3.0
+          kind_ocp_version: v0.4.4
 ```
 
 ## Caveats
