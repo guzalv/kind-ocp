@@ -194,7 +194,15 @@ type expandedTarget struct {
 // mapped job runs (build, say) must not run go test at all — a test
 // run there would sit outside the deadline hierarchy.
 func expandMakeTarget(mkPath, target string) (*expandedTarget, error) {
-	out, err := exec.Command("make", "-n", "-f", mkPath, "GO=go", target).Output()
+	// The CI jobs run `make test` and friends, and a parent make exports
+	// MAKELEVEL/MAKEFLAGS into recipe environments; make >= 4 then treats
+	// the child as a sub-make and prints Entering/Leaving directory around
+	// the recipe, which corrupts the one-recipe-line pin. The guard pins
+	// the Makefile's expansion, never the invoking context, so the child
+	// runs with the sub-make markers stripped and directory printing off.
+	cmd := exec.Command("make", "-n", "--no-print-directory", "-f", mkPath, "GO=go", target)
+	cmd.Env = append(os.Environ(), "MAKEFLAGS=", "MAKELEVEL=0")
+	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
