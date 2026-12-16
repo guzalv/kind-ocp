@@ -241,7 +241,7 @@ setup-go, the tagged binary's compile, teardown — ~32 s measured in
 the baseline), and the cold-start allowance (the same additive budget
 as the floor: ~1 m node-image pull plus up to 3 m of re-pulls where
 its families overlap another leg's): expected ~18 m, upper estimate
-~21 m. The proofs (15.5 m job wall in the
+~21 m. The proofs (15.5 m from job start to the ok line in the
 baseline, 15.8 m in the red run's green proofs job — their own cold
 start already inside both) and lint (2 m) finish under it, and the
 wrappers add seconds after the last worker. Expected battery ~19 m,
@@ -308,13 +308,18 @@ on every checkout.
   `make integration-core-${{ matrix.shard }}`; `fail-fast: false`
   pinned; the fixed job set grows to {lint-unit, core-shard,
   integration-proofs, lint-verdict, core-verdict, proofs-verdict};
-  `lint-unit` and `integration-proofs` carry no display `name:` and
-  no `if:` (a worker name can collide with a required context), while
-  `core-shard`'s display name is pinned to the shard-numbered string
-  above; each wrapper's display `name:` is pinned to its exact
-  required context string, its `needs` pinned to exactly the three
-  workers, and its two `always()` literals and verdict-step text
-  pinned (one text, shared by all three). The no-`if:` rule keeps
+  `lint-unit` and `integration-proofs` carry no display `name:`, no
+  `if:`, and no `strategy:` (a worker name can collide with a
+  required context; a matrix on a plain worker runs its steps once
+  per leg and breaks the exact-once partition), while `core-shard`'s
+  display name is pinned to the shard-numbered string above; no
+  worker carries `needs:` — the wrappers alone aggregate, and a
+  worker that needs another is skipped when it burns, dropping its
+  tests from a red run; each wrapper's display `name:` is pinned to
+  its exact required context string, its `needs` pinned to exactly
+  the three workers, and its two `always()` literals and verdict-step
+  text pinned (one text — one anchored `steps:` list in the workflow
+  file, aliased by the other two wrappers). The no-`if:` rule keeps
   holding everywhere except the wrappers' pinned `always()` literals;
   `continue-on-error` appears nowhere. The shard targets carry the
   21 m content floor from the budget section beside §18's headroom
@@ -332,7 +337,10 @@ on every checkout.
   with a required context; the shard matrix job's display name
   changed off its shard-numbered string; a shard's Go deadline set
   under the 21 m content floor while its timeout-minutes still clears
-  deadline plus headroom; `continue-on-error` added to any job; an
+  deadline plus headroom; `continue-on-error` added to any job; a
+  worker that needs another worker (its tests skipped whenever the
+  dependency burns); a plain worker behind a matrix (its steps run
+  once per leg, running its share of the suite twice); an
   unknown job; a wrapper job dropped (its context can no longer
   report).
 - Standing docs that the new shape stales are updated in the same

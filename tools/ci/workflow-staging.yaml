@@ -145,7 +145,10 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    steps:
+    # The three wrappers share one verdict step: this job anchors the
+    # steps list and the other two alias it, so the text cannot drift
+    # between the contexts (GitHub Actions resolves YAML anchors).
+    steps: &verdict-steps
       - name: Aggregate the battery verdict
         if: always()
         run: |
@@ -172,23 +175,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    steps:
-      - name: Aggregate the battery verdict
-        if: always()
-        run: |
-          if [ "${{ needs.lint-unit.result }}" != "success" ]; then
-            echo "battery red: the lint and unit tests worker reported ${{ needs.lint-unit.result }}" >&2
-            exit 1
-          fi
-          if [ "${{ needs.core-shard.result }}" != "success" ]; then
-            echo "battery red: the integration core shards reported ${{ needs.core-shard.result }}" >&2
-            exit 1
-          fi
-          if [ "${{ needs.integration-proofs.result }}" != "success" ]; then
-            echo "battery red: the integration proofs worker reported ${{ needs.integration-proofs.result }}" >&2
-            exit 1
-          fi
-          echo "battery green: lint and unit tests, all four core shards, both product proofs"
+    steps: *verdict-steps
 
   proofs-verdict:
     name: integration proofs (Docker)
@@ -197,20 +184,4 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    steps:
-      - name: Aggregate the battery verdict
-        if: always()
-        run: |
-          if [ "${{ needs.lint-unit.result }}" != "success" ]; then
-            echo "battery red: the lint and unit tests worker reported ${{ needs.lint-unit.result }}" >&2
-            exit 1
-          fi
-          if [ "${{ needs.core-shard.result }}" != "success" ]; then
-            echo "battery red: the integration core shards reported ${{ needs.core-shard.result }}" >&2
-            exit 1
-          fi
-          if [ "${{ needs.integration-proofs.result }}" != "success" ]; then
-            echo "battery red: the integration proofs worker reported ${{ needs.integration-proofs.result }}" >&2
-            exit 1
-          fi
-          echo "battery green: lint and unit tests, all four core shards, both product proofs"
+    steps: *verdict-steps

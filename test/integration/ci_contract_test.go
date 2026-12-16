@@ -38,14 +38,16 @@ package integration
 // is a four-leg shard matrix), and three wrapper jobs that own the
 // required contexts and report the whole battery's verdict. A job
 // that stops matching — renamed, collapsed into another,
-// reconditioned onto a trigger, or carrying extra invocations — is a
-// refusal naming the job, so the nightly cannot silently stop
-// covering a leg of the split suite.
+// reconditioned onto a trigger, chained to another worker through
+// `needs:`, duplicated behind a stray matrix, or carrying extra
+// invocations — is a refusal naming the job, so the nightly cannot
+// silently stop covering a leg of the split suite.
 
 import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -645,6 +647,13 @@ func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []
 		if job.ContinueOnError != nil {
 			addf("ci.yaml job %s: carries continue-on-error — nothing may mask a worker failure; the wrappers must be the ones to report it", w.job)
 		}
+		// Workers are independent: the wrappers alone aggregate the
+		// battery. A worker that needs another is skipped when it
+		// burns, so a red run reports less of what broke and the
+		// battery no longer runs the same tests always.
+		if len(job.Needs) > 0 {
+			addf("ci.yaml job %s: a worker must carry no `needs:` — the wrappers alone aggregate the battery, and a worker that needs another is skipped when it burns, dropping its tests from a red run; got %v", w.job, job.Needs)
+		}
 		if w.matrix {
 			if job.Strategy == nil {
 				addf("ci.yaml job %s: the strategy matrix is missing — the shard legs are gone", w.job)
@@ -656,6 +665,12 @@ func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []
 					addf("ci.yaml job %s: the matrix must be exactly one key `shard` with the values [1 2 3 4] — a dropped value strands a shard's tests, a fifth names a target that need not exist, and an exclude entry removes a leg without changing the list; got %v", w.job, job.Strategy.Matrix)
 				}
 			}
+		} else if job.Strategy != nil {
+			// The matrix job is the only fan-out: one on a plain
+			// worker runs its steps once per leg, running the
+			// worker's tests twice and breaking the exact-once
+			// partition.
+			addf("ci.yaml job %s: a plain worker must carry no `strategy:` — only the shard job is a matrix, and one here runs its steps once per leg, breaking the exact-once suite partition", w.job)
 		}
 		// Every job gets an explicit integer budget, whatever it runs:
 		// the deadline hierarchy has no room for GitHub's 360m default
@@ -991,6 +1006,18 @@ var mutationKnown = map[string]bool{
 	"TestShardFour":                   true,
 }
 
+// withoutTests copies the known-tests oracle minus the named tests, for
+// mutations that remove one test from the package: the rest of the
+// oracle stays, so the case's expected diagnostic cannot be matched by
+// an unrelated shard refusal.
+func withoutTests(known map[string]bool, names ...string) map[string]bool {
+	trimmed := maps.Clone(known)
+	for _, name := range names {
+		delete(trimmed, name)
+	}
+	return trimmed
+}
+
 // mutationWorkers is the workflow fixture's three workers, in the
 // minimal shape: budgets and commands pinned, everything cosmetic
 // dropped.
@@ -1128,7 +1155,7 @@ func TestCIContractMutations(t *testing.T) {
 		{name: "a shard naming no real test", mk: strings.Replace(mutationMakefile, "^TestShardThree$$", "^TestNoSuchTest$$", 1), want: "which is no test in this package"},
 		{name: "a dropped shard target", mk: strings.Replace(mutationMakefile, "integration-core-2:\n\t$(GO) test -tags integration -count=1 -v -timeout 30m -run '$(SHARD_2_TESTS)' ./test/integration/...\n\n", "", 1), want: "shard 2 is missing its target"},
 		{name: "shard deadline under the content floor, headroom intact", mk: strings.Replace(mutationMakefile, "-timeout 30m -run '$(SHARD_2_TESTS)'", "-timeout 10m -run '$(SHARD_2_TESTS)'", 1), want: "shard content floor"},
-		{name: "a proof the guard pins is no real test", known: map[string]bool{"TestComplianceOperatorFitness": true}, want: "no test in this package"},
+		{name: "a proof the guard pins is no real test", known: withoutTests(mutationKnown, "TestStackRoxSensorRoleDiscovery"), want: "the guard's proofNames and the package's tests must move together"},
 		{name: "split target renamed in the Makefile", mk: strings.Replace(mutationMakefile, "integration-core-2:", "integration-lite:", 1), want: "shard 2 is missing its target"},
 		// The matrix shape: pinned whole, so a leg cannot vanish or
 		// duplicate behind an unchanged values list.
@@ -1137,6 +1164,11 @@ func TestCIContractMutations(t *testing.T) {
 		{name: "a matrix exclusion removes a leg", ci: strings.Replace(mutationCI, "shard: [1, 2, 3, 4]", "shard: [1, 2, 3, 4]\n        exclude:\n          - shard: 4", 1), mk: mutationMakefile, want: "the matrix must be exactly one key"},
 		{name: "fail-fast flips to true", ci: strings.Replace(mutationCI, "fail-fast: false", "fail-fast: true", 1), mk: mutationMakefile, want: "strategy.fail-fast must be `false`"},
 		{name: "a shard leg gains a step-level if:", ci: strings.Replace(mutationCI, "      - run: make integration-core-${{ matrix.shard }}", "      - if: github.event_name != 'schedule'\n        run: make integration-core-${{ matrix.shard }}", 1), mk: mutationMakefile, want: "the nightly must keep covering the full suite"},
+		// Worker independence: the wrappers alone aggregate, and only
+		// the shard job is a matrix. Both probes passed the guard
+		// before these pins existed.
+		{name: "a worker needs another worker", ci: strings.Replace(mutationCI, "  lint-unit:\n    runs-on: ubuntu-latest", "  lint-unit:\n    needs: [core-shard]\n    runs-on: ubuntu-latest", 1), mk: mutationMakefile, want: "a worker must carry no `needs:`"},
+		{name: "a plain worker behind a matrix", ci: strings.Replace(mutationCI, "  integration-proofs:\n    runs-on: ubuntu-latest", "  integration-proofs:\n    strategy:\n      matrix:\n        copy: [1, 2]\n    runs-on: ubuntu-latest", 1), mk: mutationMakefile, want: "a plain worker must carry no `strategy:`"},
 		// The wrapper verdict: each false-green shape is its own
 		// refusal.
 		{name: "a wrapper's job-level always() removed", ci: strings.Replace(mutationCI, "    if: always()\n    runs-on: ubuntu-latest\n    timeout-minutes: 5", "    runs-on: ubuntu-latest\n    timeout-minutes: 5", 1), mk: mutationMakefile, want: "GitHub accepts a conditionally skipped required job"},

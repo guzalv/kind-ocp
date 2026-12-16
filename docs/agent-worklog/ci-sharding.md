@@ -3,6 +3,59 @@
 Standing design: [docs/design/ci-sharding.md](../design/ci-sharding.md)
 (§19). This file records the change events.
 
+## 2026-12-16 — increment 2 review fixes: worker independence enforced, verdict defined once (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
+
+**Status:** Committed on the round branch, local only — not pushed
+(the increment-2 placement gate stands: the live workflow still runs
+the deleted `make integration-core`).
+
+### What
+- `test/integration/ci_contract_test.go`: review P1 — no worker may
+  carry `needs:`, and `strategy:` only on the shard job. The two
+  probes that passed the old guard are refusal cases: `lint-unit`
+  needing `core-shard` (lint skipped whenever a shard burns) and
+  `integration-proofs` behind a matrix (both proofs run per leg).
+  Review P2 — the missing-proof mutation now removes only the one
+  proof from the oracle (the shard names stay) and asserts the
+  proof-specific diagnostic, so it cannot pass on an unrelated shard
+  refusal. Mutation table 51 → 53 (the increment-2 entry's "52" was
+  off by one; corrected to the verify node's count).
+- `tools/ci/workflow-staging.yaml`: review simplicity item — the
+  three wrappers' identical step lists collapse to one anchored
+  `steps: &verdict-steps`, aliased by `core-verdict` and
+  `proofs-verdict`. GitHub Actions documents anchor/alias support
+  ("Reusing workflow configurations" in the Actions docs); no
+  context, dependency, or diagnostic changes.
+- `docs/design/ci-sharding.md` §19: the guard-spec enumeration and
+  the mutation list gain the two worker pins; the "one text" note
+  now says the workflow file itself carries one anchored steps list;
+  the proofs' 15.5 m is labeled start-to-ok-line, not job wall (the
+  jobs-API wall is 15 m 52 s).
+
+### Why
+The guard decoded worker `needs` and `strategy` but never checked
+them, so a workflow that gates lint on a shard or duplicates the
+proofs behind a matrix passed green — breaking the
+unconditional-lint and exact-once coverage contracts (§19) with the
+guard silent.
+
+### Testing / verification
+- `go test ./test/integration/ -run 'TestCIContractHolds|
+  TestReadCIWorkflowPaths'` under umask 0022: green — the guard
+  accepts the anchored workflow, so yaml.v3 resolves the alias into
+  three identical pinned verdict steps. PyYAML resolves it the same
+  way independently.
+- `TestCIContractMutations`: 53/53 subtests refuse their breaks with
+  the intended messages (counted from the run output).
+- `make build test` green under umask 0022; `go vet` untagged and
+  `-tags integration` clean; gofmt clean; `make lint` 0 issues.
+
+### Follow-ups
+- Increment 3 (placement) unchanged and still the push point. While
+  re-verifying against the merged tree, also consider verify's P3:
+  cross-check the tagged binary's `go test -tags integration -list`
+  against the guard's text scan, closing the narrower-build-tag gap.
+
 ## 2026-12-16 — increment 2: shard targets, staged workflow, guard extension (run_00mxpzmxu4_4bb73c284022, branch ci-parallel)
 
 **Status:** Committed on the round branch, local only — not pushed.
@@ -37,7 +90,7 @@ before the placement (increment 3).
   — the four `-run` filters are parsed anchored alternations checked
   against the package's real tests: union over shards plus proofs is
   every test, pairwise disjoint, no shard empty, every shard deadline
-  ≥ the 21 m content floor. The mutation table grows from 31 to 52
+  ≥ the 21 m content floor. The mutation table grows from 31 to 51
   cases (every §19 case plus the matrix-exclusion,
   wrapper-dropped, and matrix-name cases the gates asked for).
 - Docs: design §19 fixes from the gates (display-name conflict
@@ -90,7 +143,7 @@ test.
   TestCIContractHolds passes with the real Makefile and the staged
   workflow — the 48 package tests partition 4+11+22+9 across the
   shards plus the 2 proofs, each exactly once, every shard deadline
-  30 m ≥ the 21 m floor, all six jobs matching their pins. All 52
+  30 m ≥ the 21 m floor, all six jobs matching their pins. All 51
   mutation subtests refuse their breaks with the intended messages.
 - `go vet ./test/integration/` and `go vet -tags integration
   ./test/integration/` clean; `gofmt` clean; `golangci-lint run`
