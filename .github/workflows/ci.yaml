@@ -99,6 +99,14 @@ jobs:
       # runner sets CI=true and there the same condition fails the
       # suite — a green run that skipped every test would be a false
       # pass.
+      # The runner image ships a stored Docker Hub auth that is stale:
+      # every docker.io pull fails with "authentication required"
+      # (actions/runner-images#15549, 2026-12-16). Dropping it restores
+      # anonymous pulls, which hosted runners are entitled to. Remove
+      # this pre-step when the runner image is fixed — see
+      # future-work/kind-ocp-remove-docker-logout-workaround.md.
+      - name: Drop the runner image's stale Docker Hub credentials
+        run: docker logout
       - name: Run the integration core shard
         run: make integration-core-${{ matrix.shard }}
 
@@ -113,6 +121,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 155
     steps:
+      # See the shard worker's note: stale runner-image Docker Hub
+      # credentials break anonymous pulls; drop them before any
+      # docker.io pull. Remove when the runner image is fixed.
+      - name: Drop the runner image's stale Docker Hub credentials
+        run: docker logout
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

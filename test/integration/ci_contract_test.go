@@ -194,20 +194,28 @@ var goTestTargets = []goTestTargetSpec{
 // integration-tls is a worker by the same rules (budget, steps,
 // triggers) but is deliberately absent from wrapperNeeds: it is a
 // non-required lane, so the wrappers aggregate the battery without
-// it. Changing a job or what it runs means changing this table in the
-// same commit. goTargets are the make targets whose Go deadlines the
-// job's budget must cover — summed for a plain job, and the maximum
-// for the matrix job, whose every leg runs exactly one.
+// it. preRun is the exact single run step a worker must run BEFORE
+// its target command (empty = no pre-step): it exists only for the
+// stale runner-image Docker Hub credential (actions/runner-images
+// #15549, 2026-12-16) and is removed with the future-work item once
+// GitHub fixes the image. Changing a job or what it runs means
+// changing this table in the same commit. goTargets are the make
+// targets whose Go deadlines the job's budget must cover — summed for
+// a plain job, and the maximum for the matrix job, whose every leg
+// runs exactly one.
+const logoutPreRun = "docker logout"
+
 var workerJobs = []struct {
 	job       string
 	command   string
 	goTargets []string
 	matrix    bool
+	preRun    string
 }{
-	{"lint-unit", "make build test", []string{"build", "test"}, false},
-	{coreShardJob, "make integration-core-${{ matrix.shard }}", shardTargets, true},
-	{"integration-proofs", "make " + proofsTarget, []string{proofsTarget}, false},
-	{"integration-tls", "make integration-tls", []string{"integration-tls"}, false},
+	{"lint-unit", "make build test", []string{"build", "test"}, false, ""},
+	{coreShardJob, "make integration-core-${{ matrix.shard }}", shardTargets, true, logoutPreRun},
+	{"integration-proofs", "make " + proofsTarget, []string{proofsTarget}, false, logoutPreRun},
+	{"integration-tls", "make integration-tls", []string{"integration-tls"}, false, ""},
 }
 
 // coreShardName is the matrix job's pinned display name: it carries
@@ -712,8 +720,22 @@ func checkCIContract(ciBody, makefilePath string, knownTests map[string]bool) []
 				runSteps = append(runSteps, step.Run)
 			}
 		}
-		if len(runSteps) != 1 || runSteps[0] != w.command {
-			addf("ci.yaml job %s: must run exactly one run step, `%s` — got %d run step(s) %q", w.job, w.command, len(runSteps), runSteps)
+		want := []string{w.command}
+		if w.preRun != "" {
+			want = []string{w.preRun, w.command}
+		}
+		if len(runSteps) != len(want) {
+			addf("ci.yaml job %s: must run exactly the pinned run step(s) %q — got %d run step(s) %q", w.job, want, len(runSteps), runSteps)
+			continue
+		}
+		mismatch := false
+		for i, ws := range want {
+			if runSteps[i] != ws {
+				addf("ci.yaml job %s: run step %d must be `%s` — got `%s`; the pre-step ordering is pinned so the logout cannot drift behind the tests it protects", w.job, i+1, ws, runSteps[i])
+				mismatch = true
+			}
+		}
+		if mismatch {
 			continue
 		}
 		// The job's Go budget: the sum over the targets a plain job
@@ -1072,11 +1094,13 @@ const mutationWorkers = `  lint-unit:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
+      - run: docker logout
       - run: make integration-core-${{ matrix.shard }}
   integration-proofs:
     runs-on: ubuntu-latest
     timeout-minutes: 155
     steps:
+      - run: docker logout
       - run: make integration-proofs
   integration-tls:
     runs-on: ubuntu-latest
@@ -1229,8 +1253,8 @@ func TestCIContractMutations(t *testing.T) {
 		{name: "continue-on-error added to a job", ci: strings.Replace(mutationCI, "  core-shard:\n    name:", "  core-shard:\n    continue-on-error: true\n    name:", 1), mk: mutationMakefile, want: "nothing may mask a worker failure"},
 		// The workflow wiring, as before.
 		{name: "artifact upload step appears", ci: strings.Replace(mutationCI, "      - run: make integration-core-${{ matrix.shard }}", "      - uses: actions/upload-artifact@ffff # v9\n      - run: make integration-core-${{ matrix.shard }}", 1), mk: mutationMakefile, want: "cluster-admin kubeconfigs"},
-		{name: "lint-unit's run step replaced by a bare go test", ci: strings.Replace(mutationCI, "run: make build test", "run: go test ./...", 1), mk: mutationMakefile, want: "must run exactly one run step, `make build test`"},
-		{name: "shard step no longer runs the shard target", ci: strings.Replace(mutationCI, "run: make integration-core-${{ matrix.shard }}", "run: make integration", 1), mk: mutationMakefile, want: "must run exactly one run step, `make integration-core-${{ matrix.shard }}`"},
+		{name: "lint-unit's run step replaced by a bare go test", ci: strings.Replace(mutationCI, "run: make build test", "run: go test ./...", 1), mk: mutationMakefile, want: "run step 1 must be `make build test`"},
+		{name: "shard step no longer runs the shard target", ci: strings.Replace(mutationCI, "run: make integration-core-${{ matrix.shard }}", "run: make integration", 1), mk: mutationMakefile, want: "run step 2 must be `make integration-core-${{ matrix.shard }}`"},
 		{name: "job gains an if:", ci: strings.Replace(mutationCI, "  integration-proofs:\n    runs-on: ubuntu-latest", "  integration-proofs:\n    if: github.event_name != 'schedule'\n    runs-on: ubuntu-latest", 1), mk: mutationMakefile, want: "the nightly covers the full suite"},
 		{name: "proof step skipped on the nightly", ci: strings.Replace(mutationCI, "      - run: make integration-proofs", "      - if: github.event_name != 'schedule'\n        run: make integration-proofs", 1), mk: mutationMakefile, want: "the nightly must keep covering the full suite"},
 		{name: "nightly trigger dropped", ci: strings.Replace(mutationCI, "  schedule:\n    - cron: \"17 4 * * *\"\n", "", 1), mk: mutationMakefile, want: "schedule is missing"},
@@ -1239,6 +1263,7 @@ func TestCIContractMutations(t *testing.T) {
     runs-on: ubuntu-latest
     timeout-minutes: 155
     steps:
+      - run: docker logout
       - run: make integration-proofs
 `, "", 1), mk: mutationMakefile, want: "job integration-proofs is missing"},
 		{name: "a wrapper job dropped from the workflow", ci: strings.Replace(mutationCI, wrapperFixture("core-verdict", "integration core (Docker)"), "", 1), mk: mutationMakefile, want: "job core-verdict is missing"},
@@ -1247,10 +1272,14 @@ func TestCIContractMutations(t *testing.T) {
     runs-on: ubuntu-latest
     timeout-minutes: 155
     steps:
+      - run: docker logout
       - run: make integration-proofs
 `, "", 1),
 			"run: make integration-core-${{ matrix.shard }}", "run: make integration-core-${{ matrix.shard }} integration-proofs", 1), want: "job integration-proofs is missing"},
 		{name: "an extra job the guard does not know", ci: strings.Replace(mutationCI, "  lint-unit:", "  extra-job:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n      - run: make integration\n\n  lint-unit:", 1), mk: mutationMakefile, want: "matches no job the guard knows"},
+		{name: "the logout pre-step dropped from the shard worker", ci: strings.Replace(mutationCI, "      - run: docker logout\n      - run: make integration-core-${{ matrix.shard }}", "      - run: make integration-core-${{ matrix.shard }}", 1), mk: mutationMakefile, want: "must run exactly the pinned run step(s)"},
+		{name: "the logout pre-step moved after the target step", ci: strings.Replace(mutationCI, "      - run: docker logout\n      - run: make integration-core-${{ matrix.shard }}", "      - run: make integration-core-${{ matrix.shard }}\n      - run: docker logout", 1), mk: mutationMakefile, want: "the pre-step ordering is pinned"},
+		{name: "the logout pre-step added to the TLS worker, which needs no pull", ci: strings.Replace(mutationCI, "  integration-tls:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n      - run: make integration-tls", "  integration-tls:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n      - run: docker logout\n      - run: make integration-tls", 1), mk: mutationMakefile, want: "must run exactly the pinned run step(s)"},
 	}
 
 	for _, tc := range cases {
