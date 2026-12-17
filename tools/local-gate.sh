@@ -100,17 +100,20 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-# The actions live under action/ while staged and under
-# .github/actions/ after the MOVE.md handoff; support both so this
-# gate survives the move unchanged.
-ACTIONS_DIR="$REPO/action"
-SELF_TEST_YML="$ACTIONS_DIR/self-test.yaml"
-if [ -d "$ACTIONS_DIR/create" ] && [ ! -f "$SELF_TEST_YML" ]; then
-  SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
-elif [ ! -d "$ACTIONS_DIR/create" ]; then
-  ACTIONS_DIR="$REPO/.github/actions"
-  SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
-fi
+# The MOVE.md handoff landed: the actions and the self-test live in
+# the live tree, and nothing remains under action/. The gate checks
+# exactly the files GitHub runs; a leftover action/create directory
+# must not flip it onto a layout GitHub no longer runs.
+ACTIONS_DIR="$REPO/.github/actions"
+SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
+# The self-test change was staged under tools/ci/ while .github was
+# owner-session-only; the placement git mv removed that copy, so the
+# placed file resolved above is the one this gate checks. Any entry
+# at the staging path — a leftover or a reappearance — must never
+# shadow it; the check after GATE_ROOT dies naming both paths, the
+# same placed-file-only refusal test/integration's self-test contract
+# guard applies.
+SELF_TEST_STAGED_YML="$REPO/tools/ci/action-self-test-staging.yaml"
 CREATE_YML="$ACTIONS_DIR/create/action.yml"
 DELETE_YML="$ACTIONS_DIR/delete/action.yml"
 
@@ -127,6 +130,14 @@ pass() { echo "PASS: $*"; }
 GATE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kind-ocp-gate.XXXXXXXX")"
 mkdir -p "$GATE_ROOT/ambient-gobin"
 RUN_ID="$$${RANDOM}"
+
+# Fail fast, before any scenario runs: a staging copy beside the
+# placed workflow would make the gate check a file GitHub never runs.
+# -L beside -e so a dangling symlink (which -e misses) refuses too.
+if [ -e "$SELF_TEST_STAGED_YML" ] || [ -L "$SELF_TEST_STAGED_YML" ]; then
+  die "an entry exists at the staging path $SELF_TEST_STAGED_YML — the placement removed that path, and an entry there must never shadow the placed workflow $SELF_TEST_YML"
+fi
+pass "no self-test staging copy shadows the placed workflow"
 
 # The PATH every step starts from: the tools the steps themselves
 # need, and deliberately NOT $(go env GOPATH)/bin — an install

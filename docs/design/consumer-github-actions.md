@@ -41,6 +41,79 @@ local gate:
   cannot silently never run. Scenarios: `yaml`, `smoke`, `e2e`,
   `failure`, `spaced`. Not used by CI.
 
+### Failure-cleanup leg
+
+After the green-path asserts, the self-test proves the failure path
+(the local gate's e2e sabotage model runs on macOS only; this leg is
+the hosted-Linux proof):
+
+- Sabotage: drop `node-role.kubernetes.io/master` from the first
+  cluster's first node. The node-labels verify check FAILs on
+  exactly that deviation, so the failure is deterministic and its
+  row identifiable.
+- Real failure, green job: the verify step runs `kind-ocp verify`
+  under `continue-on-error: true` and fails with the tool's own
+  exit status, so GitHub records a failed step outcome ahead of the
+  delete step while the nightly stays green. Its output lands in a
+  runner-local file, never the step log: nothing from it is
+  published until the diagnostics step has checked it.
+- Diagnostics assert (runs only on
+  `steps.sabotage-verify.outcome == 'failure'` — GitHub's own
+  record, not an inverted rc assert): the captured file is checked
+  for credential-looking content FIRST (a refusal echoes a fixed
+  message, never the file); then ONE row must bind the sabotaged
+  cluster, the `layer:node-labels` check, the FAIL status, and the
+  missing-master detail — a split match (the FAIL row from one
+  cluster, the missing-label text from another's) does not satisfy
+  it. The capture never crosses to a step log on any branch: verify
+  details are free-form tool output (they can quote Kubernetes API
+  errors verbatim), and the three-literal credential scan is a
+  fail-closed canary on the product, not a redaction — so the step
+  publishes only fixed strings over the validated prefix and the
+  known check and label, on success and on every refusal alike
+  (security review 2026-12-17; the earlier shape replayed the
+  capture, neutralized, on a missing row).
+- Fail-closed (runs only on `sabotage.outcome == 'success'` and a
+  non-failure verify outcome): a sabotage that fails to fail verify
+  reddens the job — the one unacceptable outcome is a false green.
+  A failed or skipped sabotage never reaches it; the job is already
+  red and the delete step still cleans.
+- Teardown: the delete step and the deletion asserts are unchanged
+  and run under `if: always()` after the failed step. Cost: ~2–5
+  runner-minutes per nightly run (same job, same clusters). No
+  artifact steps — the raw failure output never leaves the runner —
+  no new `uses:` steps, triggers unchanged.
+
+Guard: `test/integration/selftest_contract_test.go` pins the
+contract fail-closed over the placed file alone,
+`.github/workflows/action-self-test.yaml` — the failure-cleanup
+content was authored at `tools/ci/action-self-test-staging.yaml`
+(`tools/ci/workflow-staging.yaml` is ci.yaml's reserved slot, never
+this file's) until the placement `git mv` removed that copy, and any
+entry there now, left over or reintroduced, is a refusal naming
+both paths, exactly as ci.yaml's guard does
+(docs/design/ci-sharding.md). The local gate resolves the same
+placed-file-only way and dies on a staging entry. One ordered step
+projection pins names, ids, action references, conditions,
+continue-on-error, and with blocks — no separate scans duplicate
+those cases; around it the guard pins the trigger set and the
+nightly cron, the workflow-level `contents: read` with job-level
+`if`/`continue-on-error`/`permissions` bans, the ubuntu-latest
+runner and 30-minute budget, the no-`${{ }}`-in-run rule, and
+`bash -n` over every run body. Mutations run against the real
+workflow, not a fixture. Two steps' scripts are executed rather
+than pinned as text: `TestSelfTestVerifyConfinement` runs the
+verify step against a stub kind-ocp — the tool's exit status
+survives to the step, the step's own log stays empty, and both
+streams land in the runner-local capture, so a tee or a
+failure-time replay of the capture fails it — and
+`TestSelfTestDiagnosticsScript` runs the diagnostics step against
+synthetic logs (single-row binding, fixed-string publication — the
+capture never crosses to the step log on any branch, so a synthetic
+Kubernetes API error carrying none of the blocked markers stays
+private) and `TestSelfTestFalseGreenRefusal` proves the fail-closed
+step's exit status, which no hosted run reaches.
+
 ## Decisions
 
 - Input names use underscores (`state_root`): the step `env:`
