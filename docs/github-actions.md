@@ -137,7 +137,9 @@ the provider.
   GitHub runner banners can log values passed through `with:` or
   `env:` before the action validates them. The file is securely
   created under `RUNNER_TEMP`; the action needs no kind-ocp install.
-  It removes the
+  It reads the file once, into a private snapshot under `RUNNER_TEMP`
+  (mode 600), and validates and consumes only the snapshot: the file
+  changing after validation cannot reach kubectl. It removes the
   `node.kubernetes.io/exclude-from-external-load-balancers` label
   from every node of the passed clusters (kubeadm puts it on
   control-plane nodes and the provider honors it — an excluded node
@@ -182,7 +184,10 @@ Caveats:
   [docs/maintenance.md](maintenance.md).
 - Create keeps its `clusters` JSON output for compatibility. New
   consumers should use `clusters_file` in `with:` or `env:` instead,
-  so runner-visible banners carry only a path.
+  so runner-visible banners carry only a path. The path handoff
+  removes the banner exposure, not all logging: with step debug
+  logging enabled, the runner logs `GITHUB_OUTPUT` values — both
+  outputs among them.
 - One provider per job. The provider watches every kind cluster on
   the Docker daemon, so `start-load-balancer` refuses a second
   concurrent one — before it touches anything (its validation step

@@ -4,6 +4,85 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — start validates and consumes one private clusters snapshot; fail-closed scan (LoadBalancer continuation, round run_00mxroi9yz_977eea737572)
+
+**Status:** Landed  **Commits:** this round's commits on main
+
+### What
+`start-load-balancer`'s validation step now reads the caller's
+`clusters_file` exactly once, into a private snapshot (one `mktemp`
+allocation, mode 600, under `RUNNER_TEMP`). The raw-byte credential
+scan, the jq shape validation, and the unexclude step's kubectl
+drive all read the snapshot; the caller's path is never reopened.
+Only the snapshot's path crosses between the steps, through the
+validation step's new `clusters_snapshot` output (the unexclude
+step maps `steps.validated.outputs.clusters_snapshot`), so the
+JSON never crosses a runner-visible `with:` or `env:` value. The
+credential scan now fails closed: only grep's no-match status (1)
+continues — a match (0) is the credential refusal, any other
+status is the fixed `internal error: could not scan the clusters
+file` diagnostic, with grep's stderr discarded.
+
+### Why
+Security review found two P2s in the file handoff. First, the
+caller's path was opened three separate times (the scan, the jq
+validation, the kubectl drive), so a file changed between the
+openings could supply kubeconfig or context values that never
+passed validation. Second, quiet mode suppresses matches, not
+errors: `if grep -q` treated an I/O error (exit 2) as no match,
+failing open.
+
+### How
+The validation step allocates the snapshot with mktemp after the
+readable-file check, copies with `cat -- ... 2>/dev/null`, and
+publishes the path directive only after every check passes — a
+refusal publishes nothing (allocation and copy failures likewise
+refuse with fixed messages, tool stderr discarded). The gate's
+recorded wiring follows: `id: validated`, and the unexclude step's
+env mapping swaps `INPUT_CLUSTERS_FILE` for
+`CLUSTERS_SNAPSHOT=${{ steps.validated.outputs.clusters_snapshot }}`;
+`run_start_action` reads the step's output file and feeds the
+unexclude step, exactly the handoff the asserted mapping delivers
+on a real runner. Three lb probes pin the behavior: a TOCTOU
+regression (validate, replace the caller's file with different
+entries, run the unexclude step with a recording kubectl stand-in —
+it must see the validated entries only, and nothing from the
+changed file may reach the log), a fault-injected failing scan
+(grep PATH-shimmed to exit 2 after dumping the scanned bytes and
+its own diagnostic to stderr — the step log must be the fixed
+message alone, nothing published), and a failing snapshot
+allocation (a realistic mktemp stand-in that fails only the
+snapshot template and delegates the lib's own calls). The marker
+probe now runs the real validation step first, so the snapshot
+handoff it exercises is the real one. Docs follow: the action
+header, the §8 design record, github-actions.md (which now also
+states the security round's nonblocking scope note explicitly: the
+path handoff removes the `with:`/`env:` banner exposure, not all
+logging — the runner logs `GITHUB_OUTPUT` values when step debug
+logging is enabled, the compatibility `clusters` output among
+them), PLAN §7 prose (the staged-vs-operative create distinction
+the review asked for, the snapshot in the lifecycle bullet, the
+pending post-placement `all`), and STAGING.md (the `git add` lines
+that stage the copied replacements — `cp` updates only the working
+tree — and the gate run from the clean placement commit).
+
+### Testing / verification
+- `tools/local-gate.sh yaml`, `smoke`, `failure`, `spaced`, `lb`
+  ALL PASS on Docker Desktop darwin/arm64 beside the parallel
+  round's two clusters (2026-12-17; logs under
+  /private/var/folders/yj/mxgnddj96p105pd5cnf5fc400000gn/T/opencode/security-fix/):
+  lb exit 0, 26 PASS lines — the three new probes among them — the
+  marker probe byte-exact through the real handoff, and the live
+  lifecycle leg emitting the mode-600 `clusters_file` and a
+  LoadBalancer Service gaining the non-pending EXTERNAL-IP
+  172.18.0.5 before a clean stop/delete.
+- `all` still not rerun: the daemon carries the parallel round's
+  clusters and the e2e leg needs more VM memory than free.
+  Standing pre-release item: run `all` on an idle daemon after the
+  placement (STAGING.md).
+- No `ko-`/`kindccm` containers and no provider process left
+  behind; `.github` byte-untouched; no tags or history changes.
+
 ## 2026-12-17 — the self-test reads `clusters_file` from disk; Emit-step mktemp stderr (LoadBalancer continuation, round run_00mxroi9yz_977eea737572)
 
 **Status:** Landed  **Commits:** this round's commits on main

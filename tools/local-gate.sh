@@ -107,6 +107,17 @@
 #             cannot hide it —, two same-line JSON documents,
 #             decoded control characters in the values) never echo
 #             the raw value;
+#             the validation step reads the caller's file once, into
+#             a private snapshot (mktemp under RUNNER_TEMP, mode
+#             600), and the unexclude step consumes only that
+#             snapshot: entries changed in the caller's file AFTER
+#             validation never reach kubectl (a recording kubectl
+#             stand-in proves it) nor the log; a failing credential
+#             scan (grep PATH-shimmed to exit 2 after dumping the
+#             scanned bytes to stderr) fails closed with the fixed
+#             message and no scan byte reaches the log; a failing
+#             snapshot allocation (mktemp PATH-shimmed) fails the
+#             same fixed-message way and publishes nothing;
 #             kubectl diagnostics stay inert through the real
 #             unexclude step (marker probe, byte-exact); a tampered
 #             download (curl PATH-shimmed) and an unsupported
@@ -358,6 +369,7 @@ expected_step_id() {
   case "$1/$2" in
     create/"Resolve the scope") echo "scope" ;;
     create/"Emit the clusters output") echo "clusters" ;;
+    start-load-balancer/"Validate the inputs") echo "validated" ;;
     *) echo "" ;;
   esac
 }
@@ -409,9 +421,14 @@ expected_step_env() {
         'KIND_OCP_ACTION_STATE_ROOT=${{ steps.scope.outputs.state_root }}' \
         'ACTION_LIB=${{ github.action_path }}/../lib.sh'
       ;;
-    start-load-balancer/"Validate the inputs" | start-load-balancer/"Unexclude the cluster nodes")
+    start-load-balancer/"Validate the inputs")
       printf '%s\n' \
         'INPUT_CLUSTERS_FILE=${{ inputs.clusters_file }}' \
+        'ACTION_LIB=${{ github.action_path }}/../lib.sh'
+      ;;
+    start-load-balancer/"Unexclude the cluster nodes")
+      printf '%s\n' \
+        'CLUSTERS_SNAPSHOT=${{ steps.validated.outputs.clusters_snapshot }}' \
         'ACTION_LIB=${{ github.action_path }}/../lib.sh'
       ;;
     start-load-balancer/"Install the cloud provider" | \
@@ -853,17 +870,25 @@ run_delete_action() {
 # run_start_action WORK RUN_ID CLUSTERS_FILE — the start action's run steps,
 # in START_RUN_STEPS order (the single source of the call sequence, as
 # with run_create_action). CLUSTERS_FILE is what the consumer's guarded
-# pattern feeds: the create action's path output. Returns the first
-# failing step's exit status, or 0.
+# pattern feeds: the create action's path output. The validation step's
+# clusters_snapshot output feeds the unexclude step exactly as the
+# asserted steps.validated.outputs.clusters_snapshot env mapping delivers
+# it on a real runner. Returns the first failing step's exit status, or 0.
 run_start_action() {
-  local work="$1" clusters_file="$3" step
+  local work="$1" clusters_file="$3" snapshot step
   CURRENT_RUN_ID="$2"
   fresh_work "$work"
   for step in "${START_RUN_STEPS[@]}"; do
     case "$step" in
-      "Validate the inputs" | "Unexclude the cluster nodes")
+      "Validate the inputs")
         run_step start-load-balancer "$step" "$work" "" \
           "INPUT_CLUSTERS_FILE=$clusters_file" || return $?
+        snapshot="$(github_output_get "$work/step-outputs/validated.output" clusters_snapshot)"
+        [ -n "$snapshot" ] || die "the start action's validation step published no clusters_snapshot"
+        ;;
+      "Unexclude the cluster nodes")
+        run_step start-load-balancer "$step" "$work" "" \
+          "CLUSTERS_SNAPSHOT=$snapshot" || return $?
         ;;
       "Install the cloud provider" | "Start the cloud provider")
         run_step start-load-balancer "$step" "$work" "" || return $?
@@ -2234,11 +2259,168 @@ gate_lb() {
   fi
   pass "clusters_file path/content refusals (empty, multiline, malformed, wrong shape, credential-looking in raw bytes and decoded values — including a duplicate key jq would discard —, multiple documents, decoded and literal controls) fire with fixed messages; neither paths nor contents reach the log"
 
+  # 3b. The private snapshot (the security round's TOCTOU finding):
+  #     the validation step reads the caller's file exactly once —
+  #     into a private snapshot under RUNNER_TEMP — and every check
+  #     plus the unexclude step's kubectl drive reads that snapshot,
+  #     never the caller's path again. Prove it: validate a file,
+  #     replace the caller's file with different entries, then run
+  #     the unexclude step with a recording kubectl stand-in — it
+  #     must see the VALIDATED entries only, and nothing from the
+  #     changed file may reach the step log.
+  local tw="$GATE_ROOT/lb-toctou" tclusters tsnap kccalls mode
+  fresh_work "$tw"
+  CURRENT_RUN_ID="$rid"
+  tclusters="$tw/clusters.json"
+  printf '%s' '{"lb-toctou": {"kubeconfig": "/kc-validated-entry", "context": "kind-validated"}}' >"$tclusters"
+  run_step start-load-balancer "Validate the inputs" "$tw" "-toctou" \
+    "INPUT_CLUSTERS_FILE=$tclusters" \
+    || die "the validation step refused the TOCTOU probe's valid clusters file"
+  tsnap="$(github_output_get "$tw/step-outputs/validated.output" clusters_snapshot)"
+  [ -n "$tsnap" ] || die "the validation step published no clusters_snapshot"
+  [ -f "$tsnap" ] && [ -r "$tsnap" ] \
+    || die "the clusters_snapshot output points at no readable file"
+  mode="$(ls -ld "$tsnap" | cut -c1-10)"
+  [ "$mode" = -rw------- ] \
+    || die "the clusters_snapshot permissions are $mode, expected mktemp's private mode 600"
+  case "$tsnap" in
+    "$tw/runner-temp/"*) ;;
+    *) die "the clusters_snapshot is outside the action's RUNNER_TEMP: $tsnap" ;;
+  esac
+  [ "$(cat "$tsnap")" = '{"lb-toctou": {"kubeconfig": "/kc-validated-entry", "context": "kind-validated"}}' ] \
+    || die "the snapshot content differs from the caller's file at validation time"
+  # Tamper AFTER validation: whatever the caller's file says now, the
+  # unexclude step must consume the validated snapshot.
+  printf '%s' '{"lb-toctou": {"kubeconfig": "/kc-changed-after-validation", "context": "kind-changed"}}' >"$tclusters"
+  fakes="$tw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/kubectl" <<'FAKE_KUBECTL_RECORD'
+#!/usr/bin/env bash
+# Recording kubectl stand-in: appends every invocation's arguments to
+# ./kubectl-calls.log so the probe can assert which entries the step
+# consumed. Prints nothing (an empty node list keeps the label loop
+# empty).
+printf '%s\n' "$*" >>./kubectl-calls.log
+exit 0
+FAKE_KUBECTL_RECORD
+  chmod +x "$fakes/kubectl"
+  GATE_PATH_PREPEND="$fakes"
+  rc=0
+  run_step start-load-balancer "Unexclude the cluster nodes" "$tw" "-toctou" \
+    "CLUSTERS_SNAPSHOT=$tsnap" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -eq 0 ] || die "the unexclude step failed on the validated snapshot (see the step log above)"
+  kccalls="$(cat "$tw/kubectl-calls.log")"
+  grep -q -- '--kubeconfig /kc-validated-entry' <<<"$kccalls" \
+    || die "kubectl did not consume the validated kubeconfig entry: $kccalls"
+  grep -q -- '--context kind-validated' <<<"$kccalls" \
+    || die "kubectl did not consume the validated context entry: $kccalls"
+  if grep -q 'changed-after-validation\|kind-changed' "$kccalls" \
+    "$tw/logs/"*toctou*Unexclude*.log; then
+    die "the post-validation change of the caller's file reached kubectl or the log — the caller's path was reopened"
+  fi
+  pass "the unexclude step consumes only the validated snapshot (mktemp, mode 600, under RUNNER_TEMP): entries changed in the caller's file after validation never reach kubectl or the log"
+
+  # 3c. Scan failure fails closed (the security round's grep
+  #     finding): quiet mode suppresses matches, not errors, so the
+  #     old `if grep -q` treated an I/O error as no match. A
+  #     fault-injecting grep stand-in fails the credential scan with
+  #     status 2 AFTER dumping the scanned file's content and its own
+  #     diagnostic to stderr — the exact bytes the step must discard.
+  #     The step must fail with the fixed message only and publish
+  #     nothing; every other grep call delegates to the real binary.
+  local gw="$GATE_ROOT/lb-scanfail" gclusters
+  fresh_work "$gw"
+  CURRENT_RUN_ID="$rid"
+  gclusters="$gw/clusters.json"
+  printf '%s' '{"lb-scanfail": {"kubeconfig": "/kc-with-##[set-output name=pwned]marker", "context": "kind-scanfail"}}' >"$gclusters"
+  fakes="$gw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/grep" <<'FAKE_GREP_SCANFAIL'
+#!/usr/bin/env bash
+# Fault-injecting grep stand-in: the credential-scan call fails the
+# way a real grep does on an I/O error — status 2 — but only AFTER
+# dumping the scanned file's content and its own diagnostic to
+# stderr, the exact bytes the step must discard. Every other grep
+# call delegates to the real binary.
+case "$*" in
+  *client-certificate-data*)
+    last=""
+    for a in "$@"; do last="$a"; done
+    cat -- "$last" >&2 || true
+    echo "grep: $last: input/output error" >&2
+    exit 2
+    ;;
+esac
+exec "${KO_REAL_GREP:?KO_REAL_GREP is not set}" "$@"
+FAKE_GREP_SCANFAIL
+  chmod +x "$fakes/grep"
+  KO_REAL_GREP="$(command -v grep)"
+  export KO_REAL_GREP
+  GATE_PATH_PREPEND="$fakes"
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$gw" "-scanfail" \
+    "INPUT_CLUSTERS_FILE=$gclusters" || rc=$?
+  unset GATE_PATH_PREPEND KO_REAL_GREP
+  [ "$rc" -ne 0 ] || die "the validation step survived a failing credential scan"
+  [ "$(cat "$gw/logs/"*scanfail*Validate*.log)" = "internal error: could not scan the clusters file" ] \
+    || die "the scan-failure log is not the fixed message alone: $(cat "$gw/logs/"*scanfail*Validate*.log)"
+  [ ! -s "$gw/step-outputs/validated.output" ] \
+    || die "the scan-failed validation still published output directives: $(cat "$gw/step-outputs/validated.output")"
+  pass "a failing credential scan fails the step with the fixed message only: the scan's stderr and the scanned content never reach the log, nothing is published"
+
+  # 3d. The snapshot allocation fails the same fixed-message way as
+  #     the Emit step's clusters-file allocation: a
+  #     realistic mktemp stand-in fails only the snapshot template —
+  #     with the path diagnostic the real mktemp writes to stderr
+  #     before exiting non-zero — while delegating the lib's own
+  #     mktemp calls to the real binary. The step must fail with the
+  #     fixed message, discard mktemp's stderr, and publish nothing.
+  local aw="$GATE_ROOT/lb-snapalloc" aclusters
+  fresh_work "$aw"
+  CURRENT_RUN_ID="$rid"
+  aclusters="$aw/clusters.json"
+  printf '%s' '{"lb-snapalloc": {"kubeconfig": "/kc-snapalloc", "context": "kind-snapalloc"}}' >"$aclusters"
+  fakes="$aw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/mktemp" <<'FAKE_MKTEMP_SNAP'
+#!/usr/bin/env bash
+# Realistic mktemp stand-in: only the snapshot allocation fails —
+# with the path diagnostic the real mktemp writes to stderr before
+# exiting non-zero — while every other mktemp call (the lib's
+# stderr-capture files) delegates to the real binary, so the probe
+# fails the step exactly where the action's own allocation sits.
+case "${1:-}" in
+  *kind-ocp-lb-clusters*)
+    echo "mktemp: mkstemp failed on $1: Permission denied" >&2
+    exit 1
+    ;;
+esac
+exec "${KO_REAL_MKTEMP:?KO_REAL_MKTEMP is not set}" "$@"
+FAKE_MKTEMP_SNAP
+  chmod +x "$fakes/mktemp"
+  KO_REAL_MKTEMP="$(command -v mktemp)"
+  export KO_REAL_MKTEMP
+  GATE_PATH_PREPEND="$fakes"
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$aw" "-snapalloc" \
+    "INPUT_CLUSTERS_FILE=$aclusters" || rc=$?
+  unset GATE_PATH_PREPEND KO_REAL_MKTEMP
+  [ "$rc" -ne 0 ] || die "the validation step survived a failing snapshot allocator"
+  [ "$(cat "$aw/logs/"*snapalloc*Validate*.log)" = "internal error: could not create the clusters snapshot" ] \
+    || die "the snapshot-allocation log is not the fixed message alone: $(cat "$aw/logs/"*snapalloc*Validate*.log)"
+  [ ! -s "$aw/step-outputs/validated.output" ] \
+    || die "the allocation-failed validation still published output directives: $(cat "$aw/step-outputs/validated.output")"
+  pass "a failing snapshot allocator fails the validation step with the fixed message; mktemp's own stderr is discarded; nothing published"
+
   # 4. kubectl diagnostics stay inert through the real unexclude
   #    step: a fake kubectl emits the marker payload on stderr (the
   #    log-bound channel on both wrapper paths), and the step log is
-  #    byte-exact the hand-authored neutralized payload.
-  local mw="$GATE_ROOT/lb-markers" payload="$GATE_ROOT/lb-marker-payload" expected="$GATE_ROOT/lb-marker-expected" mlog clusters_file
+  #    byte-exact the hand-authored neutralized payload. The step
+  #    consumes the validation step's snapshot, so the real
+  #    validation step runs first — the handoff under test is the
+  #    real one.
+  local mw="$GATE_ROOT/lb-markers" payload="$GATE_ROOT/lb-marker-payload" expected="$GATE_ROOT/lb-marker-expected" mlog clusters_file msnap
   write_marker_fixtures "$payload" "$expected"
   fresh_work "$mw"
   CURRENT_RUN_ID="$rid"
@@ -2256,11 +2438,16 @@ cat ./marker-payload >&2 || exit 9
 exit "${KO_FAKE_KUBECTL_EXIT:-0}"
 FAKE_KUBECTL
   chmod +x "$fakes/kubectl"
-  GATE_PATH_PREPEND="$fakes"
   clusters_file="$mw/marker.json"
   printf '%s' '{"markerprobe": {"kubeconfig": "marker-kubeconfig", "context": "kind-markerprobe"}}' >"$clusters_file"
-  run_step start-load-balancer "Unexclude the cluster nodes" "$mw" "-markers" \
+  run_step start-load-balancer "Validate the inputs" "$mw" "-markers" \
     "INPUT_CLUSTERS_FILE=$clusters_file" \
+    || die "the validation step refused the marker probe's clusters file"
+  msnap="$(github_output_get "$mw/step-outputs/validated.output" clusters_snapshot)"
+  [ -n "$msnap" ] || die "the marker probe's validation step published no clusters_snapshot"
+  GATE_PATH_PREPEND="$fakes"
+  run_step start-load-balancer "Unexclude the cluster nodes" "$mw" "-markers" \
+    "CLUSTERS_SNAPSHOT=$msnap" \
     || die "the unexclude step failed while running the marker-emitting fake kubectl (see the step log above)"
   unset GATE_PATH_PREPEND
   mlog="$mw/logs/-markersUnexclude_the_cluster_nodes.log"

@@ -205,18 +205,30 @@ local gate:
   per-job. The path crosses through `with:` and each action step's
   `env:` mapping. Do not pass the compatibility `clusters` JSON
   output through either surface: GitHub runner banners may log
-  those values before action validation. The action reads the file
-  directly with jq, so shell command substitution cannot alter
-  literal NUL bytes. jq slurps the content and requires exactly one
-  JSON document, a non-empty object of non-empty kubeconfig/context
-  strings without control characters. Credential-looking content is
-  refused by two layers: a silent raw-byte scan of the file before
-  jq parses anything, and a marker check over jq's reserialized
-  object. Both are load-bearing — jq keeps only one value per
-  duplicated key, so a marker hidden in a discarded duplicate is
-  visible only to the raw scan, while a marker that appears only
-  after JSON escape decoding is visible only to the reserialized
-  check. The consumer-side loop in
+  those values before action validation. The validation step reads
+  the caller's file exactly once, into a private snapshot (one
+  mktemp allocation, mode 600, under RUNNER_TEMP); the raw-byte
+  credential scan, the jq validation, and the unexclude step's
+  kubectl drive all read the snapshot, so a file changing after
+  validation cannot supply kubeconfig or context values that never
+  passed it. Only the snapshot's path crosses between the steps,
+  through the validation step's output — the unexclude step maps
+  `steps.validated.outputs.clusters_snapshot` — so the JSON itself
+  never crosses a runner-visible value. The action reads the
+  snapshot directly with jq, so shell command substitution cannot
+  alter literal NUL bytes. jq slurps the content and requires
+  exactly one JSON document, a non-empty object of non-empty
+  kubeconfig/context strings without control characters.
+  Credential-looking content is refused by two layers: a silent
+  raw-byte scan of the snapshot before jq parses anything, and a
+  marker check over jq's reserialized object. Both are load-bearing
+  — jq keeps only one value per duplicated key, so a marker hidden
+  in a discarded duplicate is visible only to the raw scan, while a
+  marker that appears only after JSON escape decoding is visible
+  only to the reserialized check. The scan accepts only grep's
+  no-match status: a match is the credential refusal, and any scan
+  error fails closed with a fixed diagnostic — quiet mode suppresses
+  matches, not errors. The consumer-side loop in
   docs/github-actions.md asserts the same one-document shape. The
   hosted self-test consumes the path the same way: its
   create-output assertion reads the file from disk (staged under
