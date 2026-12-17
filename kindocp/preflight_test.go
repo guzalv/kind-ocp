@@ -772,6 +772,98 @@ func TestCreateGovernsASharedReferenceByItsDeployedUse(t *testing.T) {
 	}
 }
 
+// The merge that upgrades a host-pulled target to its deployed use
+// re-runs the verdict — and over a custom node image that verdict
+// stays advisory. An advisory merge must not end the preflight: the
+// loop keeps waiting for the collectors still out, so their errors
+// still refuse the create instead of provisioning behind a preflight
+// that quietly stopped listening.
+func TestCreateWaitsForRemainingCollectorsAfterAnAdvisoryMerge(t *testing.T) {
+	for name, resolution := range map[string]digestcheck.Resolution{
+		"an anonymous denial": digestcheck.Unpullable,
+		"a missing digest":    digestcheck.Missing,
+	} {
+		t.Run(name, func(t *testing.T) {
+			shared := "quay.io/example/shared@sha256:" + strings.Repeat("7", 64)
+
+			cfg := testConfig(t, 1, "full")
+			cfg.KindNodeImage = "kindest/node:custom-preload"
+			prov := newFakeProvisioner()
+			reg := layers.NewRegistry()
+			logs := &captureHandler{entries: make(chan string, 64)}
+			client, err := New(Options{Config: cfg, Registry: reg, Provisioner: prov, Log: slog.New(logs)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{shared: resolution}}
+			client.resolveDigest = resolver.resolve
+			// The held collectors only ever release after the
+			// advisories they follow were logged, so the preflight
+			// provably sees the host verdict, then the deployed use,
+			// while the independent collector is still out.
+			deployedGate, independentGate := make(chan struct{}), make(chan struct{})
+			hostUse := &probeLayer{recordingLayer: recordingLayer{name: "hostbuild"}}
+			hostUse.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
+				return []layers.PinnedImage{{Ref: shared, HostPulled: true}}, nil
+			}
+			deployedUse := &probeLayer{recordingLayer: recordingLayer{name: "deploys"}}
+			deployedUse.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
+				select {
+				case <-deployedGate:
+					return []layers.PinnedImage{{Ref: shared}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			independent := &probeLayer{recordingLayer: recordingLayer{name: "independent"}}
+			independent.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
+				select {
+				case <-independentGate:
+					return nil, errors.New("the last collector failed")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			for _, l := range []layers.Layer{hostUse, deployedUse, independent} {
+				if err := reg.Register(l); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := client.Create(context.Background())
+				errCh <- err
+			}()
+			// The host-pulled use arrives first and earns its advisory.
+			waitForEntry(t, logs.entries, advisoryPrefix(resolution))
+			// Then the deployed use arrives; over a custom node image
+			// its re-run verdict stays advisory.
+			close(deployedGate)
+			waitForEntry(t, logs.entries, "custom kind node image may already carry the exact digest")
+			// Only now may the last collector report, and its error
+			// still refuses the create.
+			close(independentGate)
+			select {
+			case err := <-errCh:
+				if err == nil {
+					t.Fatal("the create succeeded although a collector the advisory merge skipped still failed")
+				}
+				for _, want := range []string{"layer independent", "the last collector failed"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("the create failed on the wrong error, missing %q: %s", want, err)
+					}
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the create never returned: the preflight is still waiting, or ended early and the create is stuck past it")
+			}
+			if created := prov.createdNames(); len(created) != 0 {
+				t.Errorf("the create provisioned %v before the last collector reported", created)
+			}
+		})
+	}
+}
+
 // advisoryPrefix is the log line the host-pulled advisory for one
 // resolution produces, so the shared-reference test can wait for the
 // warning before releasing the deployed use.

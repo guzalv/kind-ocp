@@ -521,8 +521,13 @@ func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) err
 						if t.decided && (t.resolution == digestcheck.Missing || t.resolution == digestcheck.Unpullable) {
 							// The advisory verdict the host-pulled use
 							// earned is not the verdict a deployed use
-							// gets: the recorded answer now refuses.
-							return c.verdictFor(t)
+							// gets: the recorded answer now refuses — or
+							// stays advisory over a custom node image,
+							// and a nil here must not end the preflight:
+							// collectors still out may still refuse.
+							if err := c.verdictFor(t); err != nil {
+								return err
+							}
 						}
 					}
 					continue

@@ -7,6 +7,48 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 review rework, round 6: an advisory merge does not end the preflight (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The review gate's P1 on 2125bdf:
+
+- The merge that upgrades a host-pulled target to its deployed use
+  re-ran the verdict with an unconditional `return` — over a custom
+  kind node image the re-run verdict is an advisory (nil), so the
+  merge ended the whole preflight and cancelled collectors still
+  out: a pending collector error or malformed pin was skipped, and
+  `Create` provisioned behind an incomplete preflight. The merge now
+  uses the same guarded pattern as the verdict channel
+  (`if err := …; err != nil { return err }`): an advisory keeps the
+  loop waiting for every collector still out.
+
+### Why
+An advisory is "not proven dead", never "proven alive": ending the
+preflight on one let a later collector's confirmed failure — or a
+layer bug — vanish behind a create that proceeded anyway.
+
+### Testing / verification
+- New `TestCreateWaitsForRemainingCollectorsAfterAnAdvisoryMerge`
+  (both refusable answers): over a custom node image the preflight
+  sees the host advisory, then the deployed use's advisory merge,
+  and still waits for a held independent collector whose error
+  refuses the create — nothing provisioned. Verified red on the
+  unconditional `return` (both subtests fail) and green on the fix.
+- `go test ./...` green (46 packages); `go vet`/`gofmt` clean;
+  `make lint` 0 issues; TestCIContractHolds passes (unit test only,
+  no SHARD_N_TESTS/goTestTargets changes); `-race -count=2` green on
+  kindocp, digestcheck, provider/kind; `git diff --check 6ed9e59`
+  clean.
+
+### Follow-ups
+- The review's P2s stay queued for increment 3's docs pass, per the
+  review's own routing: PLAN.md §increment-1 and the
+  `PinnedImageLayer` capability comment still describe deployed-pin
+  refusals without the custom-node exception. (The kind.go CRLF note
+  needs no change: no valid generated cluster name contains a CR.)
+
 ## 2026-12-17 — Increment 1 review rework, round 5: verbatim cluster labels, puller-true repository rule, custom-node-image advisories (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit
