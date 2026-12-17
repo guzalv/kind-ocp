@@ -62,8 +62,6 @@ deleted nothing.
   change.
 
 ### Testing / verification
-- `bash -n tools/local-gate.sh` clean; header/usage line range
-  updated for the three added header lines.
 - Environment on the round VM (not product behavior): the gate's
   preflight needs the buildx CLI plugin discoverable — the Ubuntu
   package lives outside `$HOME/.docker`, so run with
@@ -72,31 +70,21 @@ deleted nothing.
   umask 0002 makes the gate's work dirs group-writable, which the
   state-root safety check refuses — run under `umask 022` (same
   environmental note as the mcd-rollout-race round).
-- Live rehearsal of the recovery leg on the killed run's leftovers
-  (kept gate root from an earlier attempt): `kind-ocp delete
-  --recover` removed both half-created clusters and cleared state.
-- `tools/local-gate.sh failure` PASS live (shared daemon, idle,
-  umask 022): create killed after cluster 2's container appeared;
-  the delete action's step refused with the v0.4.4 message (names
-  the cluster and prefix, "nothing was deleted", offers `--recover`)
-  and the scenario asserted step exit 1, the log markers, and the
-  untouched containers + state; the `--recover` run then removed
-  both half-created clusters and `assert_clean` held (no containers,
-  no list rows, no state dir).
-- `tools/local-gate.sh spaced` PASS live — the delete success mode
-  through the modified `run_delete_action` branch (the e2e path's
-  same code); `yaml` and `smoke` PASS (step wiring, input refusals,
-  sanitizer contract, install branch contract).
-- `tools/local-gate.sh all` PASS live (round VM, umask 022, buildx
-  wrapper, shared daemon idle): all five scenarios in one run,
-  including `e2e` — the delete success mode on full-profile clusters
-  through the modified branch.
 - Review-fix teeth: offline, the exact superset expression passes
   the untouched set and a late arrival, and fails 2→1 and all-gone
   naming the missing. Live, a locally injected `docker rm` of one
   baseline container (never committed) failed the `failure`
   scenario before recovery, naming the removed container; the
   leftover was cleaned through `kind-ocp delete --recover` (the
-  documented path). Full `tools/local-gate.sh all` PASS live on the
-  final head (7517e07): all five scenarios, refusal + `--recover`
-  + assert_clean included.
+  documented path).
+- `bash -n` clean; usage()'s `sed -n '2,100p'` window still ends
+  exactly at the header's last line (body-only edits) — update the
+  window if header lines ever change. `tools/local-gate.sh all`
+  PASS live on the final code head (7517e07, wrappers above, daemon
+  left clean; only this worklog followed): all five scenarios in
+  one run — the failure leg observed
+  the v0.4.4 refusal verbatim (names cluster and prefix, "nothing
+  was deleted", offers `--recover`), asserted the untouched
+  containers + state, then `--recover` removed both half-created
+  clusters and `assert_clean` held; e2e/spaced exercised the delete
+  success mode through the same `run_delete_action` branch.
