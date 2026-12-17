@@ -6,7 +6,7 @@ change events.
 
 ## 2026-12-17 — the round: version command, creator stamping, skew-named diagnosis (run_00mxrazk4j_1ec86f97933a, branch fix/verify-version-skew)
 
-**Status:** All increments implemented and empirically verified (D1 repro, D2 `kind-ocp version`, D3+D4+D5); draft PR opens once this increment passes its gates  **Commits:** see the branch; PR cited here when the draft opens
+**Status:** All increments implemented, empirically verified, and gate-hardened (D1 repro, D2 `kind-ocp version`, D3+D4+D5, two review-gate fix rounds); draft PR #25 is open for local-orchestrator's merge review  **Commits:** see the branch; draft PR: https://github.com/stackrox/kind-ocp/pull/25
 
 ### What
 `kind-ocp version` (one version source shared by the CLI and the
