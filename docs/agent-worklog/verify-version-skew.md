@@ -6,12 +6,14 @@ change events.
 
 ## 2026-12-17 — the round: version command, creator stamping, skew-named diagnosis (run_00mxrazk4j_1ec86f97933a, branch fix/verify-version-skew)
 
-**Status:** In progress — D2 of 3 done (D1 repro, D2 `kind-ocp version`)  **Commits:** see the branch; PR cited here when the draft opens
+**Status:** In progress — all increments implemented (D1 repro, D2 `kind-ocp version`, D3+D4+D5); empirical skew matrix below  **Commits:** see the branch; PR cited here when the draft opens
 
 ### What
 `kind-ocp version` (one version source shared by the CLI and the
-kindocp library: the main module's version in Go's build info — the
-tag at a release tag, which the release workflow's clean tag checkout
+kindocp library: the kind-ocp module's version in Go's build info —
+Main's for a binary built from this module, the kind-ocp dependency's
+for a downstream embedding, never the host application's; the tag at
+a release tag, which the release workflow's clean tag checkout
 already yields, a commit-naming pseudo-version on any other checkout);
 create
 records the creating build's version in the state record; verify emits
@@ -19,7 +21,9 @@ an advisory skew-naming WARN row per cluster on mismatch; the
 routeshim and
 monitoring drift errors name creator/verifier skew as a possible cause;
 examples/stackrox/README.md ties the recipe's library link to the
-installed binary. Roadmap item and increment checklist: PLAN.md §7.
+installed binary, and the documented example commands carry
+`go run -buildvcs=true` (a plain `go run` build records no version).
+Roadmap item and increment checklist: PLAN.md §7.
 
 ### Why
 A cluster created through one kind-ocp build and verified through another
@@ -53,12 +57,51 @@ which build created a cluster. Spec:
   identical across rebuilds; the release workflow builds exactly this
   way in a clean tag checkout, and the archived v0.4.3 artifact's
   build info records `mod … v0.4.3` — release and checkout builds of
-  a tag agree by construction. `go install pkg@version` prints the
-  version. `go run`, `go test`, and `-buildvcs=false` record nothing
-  and print `(unknown)`. This refutes the round's earlier note that
-  `go run` embeds VCS info: the toolchain loads run/test packages
-  without VCS metadata (cmd/go/internal/run/run.go sets no AutoVCS),
-  verified by probe binary; D3's skew comparison therefore runs only
-  where metadata permits. Raw logs:
+  a tag agree by construction (checkout side verified live: a detached
+  worktree build at v0.4.3 records `mod … v0.4.3`, binary kept at
+  /tmp/opencode/verify-skew-evidence/tagcheck-bin; the verify gate ran
+  it). `go install pkg@version` prints the version (verified live:
+  @v0.4.4 installs and its binary records `mod … v0.4.4`, binary kept
+  at /tmp/opencode/verify-skew-evidence/tester-atversion/). Plain
+  `go run`, `go test`, and `-buildvcs=false` record nothing and print
+  `(unknown)` — the toolchain loads run/test packages without VCS
+  metadata (cmd/go/internal/run/run.go sets no AutoVCS), verified by
+  probe binary. CORRECTION at D3's review gate: `go run
+  -buildvcs=true` DOES record the version (the reviewer's live probe,
+  re-confirmed below at D3), so the documented example commands carry
+  the flag and a recipe build stamps its creator version; the
+  comparison-skip stands only for builds that recorded nothing.
+  Raw logs:
   /tmp/opencode/verify-skew-evidence/d2-build-modes.log (exit codes
   captured).
+- D3+D4+D5, 2026-12-17: implemented as PLAN §7/1180 — state.Record
+  gains `creatorVersion` (stamped on create's fresh and reuse paths,
+  unit-pinned); verify emits one advisory `version-skew` WARN row per
+  cluster (unit-pinned: leading position, both versions named, no
+  FAIL, no row for same-version/unrecorded creators); routeshim and
+  monitoring drift errors append the skew hint (scc-admission
+  untouched); PLAN §3.4/§3.6 updated; the stackrox README bridges the
+  recipe's library link to the installed binary and both examples'
+  commands carry `-buildvcs=true`. Version() now selects the kind-ocp
+  module in the build info (Main or Deps) instead of assuming it is
+  the main module — the review's downstream probe caught it reporting
+  the host application's version; a local replacement records no
+  version. Unit tests pin the selection on synthesized build info
+  with distinct host/dependency versions. `make test` PASS, `make
+  lint` 0 issues; no new integration tests or Makefile targets, so
+  no SHARD_N_TESTS/goTestTargets obligations.
+- D3 empirical, 2026-12-17 (prefix `vskewd3`, scratch state root,
+  distinct from wl-*): `go run -buildvcs=true ./cmd/kind-ocp create`
+  — the documented recipe mechanism — created vskewd3-1 (full
+  profile, 10 layers, exit 0) and stamped `creatorVersion:
+  v0.4.5-0.20261217092513-c28d4f18e76f+dirty` into the record; the
+  same command without the flag prints `(unknown)` (both captured in
+  the same session). A `go build` from the same tree prints the
+  identical string, and that binary's verify of the cluster emits NO
+  version-skew row, all checks PASS, exit 0 — same-source builds
+  never warn. The recipe-binary half of the documented-recipe
+  acceptance: `go build -buildvcs=true ./examples/stackrox` records
+  the same pseudo-version (build-info probe, no cluster needed — the
+  recipe's create path is the same kindocp.Create that stamped the
+  CLI's). Raw logs: d3-create-gorun.log, d3-verify-same.log in the
+  evidence directory.

@@ -27,8 +27,13 @@ increment checklist are §7.
 - A Go toolchain, to run the example from a checkout:
 
 ```
-go run ./examples/strimzi [--prefix <p>] [--count <n>] [--state-root <r>]
+go run -buildvcs=true ./examples/strimzi [--prefix <p>] [--count <n>] [--state-root <r>]
 ```
+
+`-buildvcs=true` stamps the running build's kind-ocp version into the
+clusters' state records, so a later verify can name a creator/verifier
+version skew (see the [StackRox example's
+note](../stackrox/README.md#run)).
 
 `--count` must be at least 2: the example puts the source Kafka on
 cluster 1 and replicates to clusters 2..N, so a single cluster cannot

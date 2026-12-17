@@ -25,6 +25,7 @@ import (
 	"github.com/stackrox/kind-ocp/internal/kube"
 	kindprov "github.com/stackrox/kind-ocp/internal/provider/kind"
 	"github.com/stackrox/kind-ocp/internal/state"
+	"github.com/stackrox/kind-ocp/internal/version"
 	"github.com/stackrox/kind-ocp/layers"
 	"github.com/stackrox/kind-ocp/provider"
 )
@@ -65,6 +66,12 @@ type Client struct {
 	// read a host file, or route through its own proxy before the
 	// ownership comparison refuses the delete.
 	proofClientset func(kubeconfigPath string) (kubernetes.Interface, error)
+
+	// verifierVersion is this build's kind-ocp version as verify
+	// reports it, read once at construction. A field so tests can
+	// force a creator/verifier skew; production callers get
+	// internal/version.Version().
+	verifierVersion string
 }
 
 // New builds a Client and opens the per-prefix state store. The prefix is
@@ -96,13 +103,14 @@ func New(opts Options) (*Client, error) {
 		opts.Provisioner = prov
 	}
 	return &Client{
-		cfg:            cfg,
-		reg:            opts.Registry,
-		prov:           opts.Provisioner,
-		log:            opts.Log,
-		store:          state.Open(filepath.Join(cfg.StateRoot, cfg.Prefix)),
-		clientset:      kube.NewClientset,
-		proofClientset: kube.NewRestrictedClientset,
+		cfg:             cfg,
+		reg:             opts.Registry,
+		prov:            opts.Provisioner,
+		log:             opts.Log,
+		store:           state.Open(filepath.Join(cfg.StateRoot, cfg.Prefix)),
+		clientset:       kube.NewClientset,
+		proofClientset:  kube.NewRestrictedClientset,
+		verifierVersion: version.Version(),
 	}, nil
 }
 
@@ -473,6 +481,7 @@ func (c *Client) createCluster(ctx context.Context, plan clusterPlan) (state.Rec
 		Workers:                 workers,
 		InstanceID:              previousID,
 		ControlPlaneContainerID: previousContainerID,
+		CreatorVersion:          version.Version(),
 	}
 	// On the fresh path this run's own export is installed before the
 	// pending record replaces the previous one, and both land before
@@ -1369,6 +1378,9 @@ const (
 	StatusPass    CheckStatus = "PASS"
 	StatusFail    CheckStatus = "FAIL"
 	StatusSkipped CheckStatus = "SKIP"
+	// StatusWarn marks an advisory row: it names context, never a
+	// failure, and cannot change verify's exit code.
+	StatusWarn CheckStatus = "WARN"
 )
 
 // CheckResult is one line of verify output.
@@ -1569,6 +1581,23 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		return results, vc
 	}
 
+	// Creator/verifier version skew, named ahead of the per-layer
+	// rows it explains: the image-building layers derive their
+	// expected image refs from each binary's embedded source, so the
+	// refs a different build produced may legitimately differ from
+	// this one's. Advisory only — the row never fails verify (the
+	// drift checks stay fail-closed on their own), and a creator
+	// version that was not recorded keeps today's behavior exactly.
+	if creator, verifier := rec.CreatorVersion, c.verifierVersion; version.Skew(creator, verifier) {
+		results = append(results, CheckResult{
+			Cluster: info.Name,
+			Check:   "version-skew",
+			Status:  StatusWarn,
+			Detail: fmt.Sprintf("cluster created by kind-ocp %s, verify runs %s — the image-building layers' image-ref checks compare refs derived from each binary's embedded source, so the refs may differ across versions",
+				creator, verifier),
+		})
+	}
+
 	recordResults, stop := c.checkRecordIdentity(ctx, info.Name, rec, staged)
 	results = append(results, recordResults...)
 	if stop {
@@ -1665,6 +1694,9 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		// what else was applied resolves the same list the create path
 		// did.
 		LayerNames: rec.Layers,
+		// The recorded creator version, so the image-building layers
+		// can name creator/verifier skew in their drift findings.
+		CreatorVersion: rec.CreatorVersion,
 	}
 	for _, layerName := range rec.Layers {
 		l, ok := c.reg.Get(layerName)

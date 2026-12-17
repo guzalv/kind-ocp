@@ -16,7 +16,9 @@ when no names are given: global checks (nodes Ready, cross-cluster NodePort
 reachability) and each recorded layer's verify check. With no names, verify
 also asserts that every cluster the last create set out to build is still
 in the inventory (the count create persisted in its state). Prints one
-PASS/FAIL/SKIP line per check and exits non-zero when any check fails.`,
+PASS/FAIL/SKIP line per check — plus a WARN line when the cluster was
+created by a different kind-ocp build than the one verifying (advisory;
+it never fails the run) — and exits non-zero when any check fails.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig(cmd, vals)

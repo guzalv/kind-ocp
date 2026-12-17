@@ -33,6 +33,7 @@ import (
 	"github.com/stackrox/kind-ocp/internal/builtin"
 	"github.com/stackrox/kind-ocp/internal/layers/olm"
 	"github.com/stackrox/kind-ocp/internal/state"
+	"github.com/stackrox/kind-ocp/internal/version"
 	"github.com/stackrox/kind-ocp/layers"
 	"github.com/stackrox/kind-ocp/provider"
 )
@@ -818,6 +819,10 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	rec, found, err := client.store.Record("p-2")
 	if err != nil || !found || rec.Profile != "full" || rec.Status != state.StatusComplete {
 		t.Errorf("state record for p-2 = (%v, %v, %v)", rec, found, err)
+	}
+	// The record stamps the creating build's version.
+	if rec.CreatorVersion != version.Version() {
+		t.Errorf("record creatorVersion = %q, want the creating build's version %q", rec.CreatorVersion, version.Version())
 	}
 }
 
@@ -4885,6 +4890,87 @@ func TestVerifyPendingRecordFails(t *testing.T) {
 	}
 	if layerPass != 1 || nodesPass != 1 {
 		t.Errorf("layer:one PASS = %d, nodes-ready PASS = %d, want 1 each (results: %v)", layerPass, nodesPass, results)
+	}
+}
+
+// A state record whose creator version differs from the verifying
+// build's (both recorded) adds one advisory version-skew WARN row,
+// ahead of the per-layer rows it explains — never a FAIL, so verify
+// keeps its exit code; matching versions, or a creator that recorded
+// no version, keep today's behavior (no row).
+func TestVerifyNamesCreatorVerifierVersionSkew(t *testing.T) {
+	write := func(creator string) *Client {
+		t.Helper()
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		reg := layers.NewRegistry()
+		l1 := &recordingLayer{name: "one"}
+		if err := reg.Register(l1); err != nil {
+			t.Fatal(err)
+		}
+		client := newTestClient(t, cfg, reg, prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Context: "kind-p-1", Profile: "full",
+			Layers: []string{"one"}, Status: state.StatusComplete, InstanceID: testInstanceID,
+			CreatorVersion: creator,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+
+	// Skew: one WARN row, ahead of the layer rows, advisory only.
+	client := write("v0.0.0-creator")
+	client.verifierVersion = "v0.0.0-verifier"
+	results, err := client.Verify(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var skewRow, firstLayer int
+	for i, r := range results {
+		if r.Status == StatusFail {
+			t.Errorf("the skew row must be advisory: unexpected FAIL %v", r)
+		}
+		if strings.HasPrefix(r.Check, "layer:") && firstLayer == 0 {
+			firstLayer = i + 1
+		}
+		if r.Check == "version-skew" {
+			skewRow = i + 1
+			if r.Status != StatusWarn {
+				t.Errorf("version-skew row status = %s, want WARN", r.Status)
+			}
+			for _, want := range []string{"v0.0.0-creator", "v0.0.0-verifier"} {
+				if !strings.Contains(r.Detail, want) {
+					t.Errorf("version-skew detail %q must name %s", r.Detail, want)
+				}
+			}
+		}
+	}
+	if skewRow == 0 {
+		t.Fatalf("no version-skew WARN row in results: %v", results)
+	}
+	if firstLayer == 0 || skewRow > firstLayer {
+		t.Errorf("version-skew row at %d, first layer row at %d — the skew row must lead the per-layer rows", skewRow, firstLayer)
+	}
+
+	// Matching versions and unrecorded creators keep today's behavior.
+	for _, tc := range []struct{ creator, verifier string }{
+		{"v0.0.0-same", "v0.0.0-same"},
+		{"", "v0.0.0-verifier"},
+		{"(unknown)", "v0.0.0-verifier"},
+	} {
+		client := write(tc.creator)
+		client.verifierVersion = tc.verifier
+		results, err := client.Verify(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range results {
+			if r.Check == "version-skew" {
+				t.Errorf("creator %q, verifier %q: version-skew row %v, want none", tc.creator, tc.verifier, r)
+			}
+		}
 	}
 }
 

@@ -60,8 +60,20 @@ registration secret (revoked and regenerated under the recipe's name).
 ## Run
 
 ```sh
-go run ./examples/stackrox
+go run -buildvcs=true ./examples/stackrox
 ```
+
+**Which kind-ocp build creates the clusters?** The recipe links the
+kindocp library from your checkout and runs it in-process, so the
+clusters are created by the checkout's build, not by an installed
+`kind-ocp` binary. `-buildvcs=true` stamps that build's version into
+each cluster's state record; `kind-ocp version` prints the version of
+any installed binary you later verify with. Verifying a
+checkout-created cluster with an installed release binary is exactly
+the creator/verifier version skew `verify` warns about first: the
+route-shim and monitoring layers each build their images from the
+binary's embedded source, so a different build expects different image
+refs.
 
 Flags mirror kind-ocp's own: `--prefix` (default `kind-ocp`), `--count`
 (default 2, minimum 2 — Central on 1, Sensor on 2..N), `--state-root`
@@ -128,7 +140,7 @@ image:
   main:
     fullRef: my-registry.example.com/stackrox/main:my-branch
 EOF
-go run ./examples/stackrox --sensor-values my-sensor.yaml
+go run -buildvcs=true ./examples/stackrox --sensor-values my-sensor.yaml
 ```
 
 helm merges the later file over the example's generated values, so only
