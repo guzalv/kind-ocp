@@ -144,11 +144,17 @@ the provider.
   `post:`, so stop is its own action: run it under `if: always()`,
   ordered BEFORE the delete step — the provider watches Docker, and
   stopping first avoids reconciling against dying clusters. It is
-  idempotent: when start never ran, it succeeds as a no-op. It stops
-  the provider, emits the captured log sanitized, and removes the
-  provider's `kindccm-*` containers, which the provider removes
-  itself on a graceful shutdown — stop guarantees the end state
-  after a crash or a killed step.
+  idempotent: when start never ran, it succeeds as a no-op. It
+  stops only the provider its start step launched: start records
+  the launch (the installed executable's path, under `RUNNER_TEMP`)
+  before the provider starts, and stop signals a process only when
+  its own command line names that recorded executable — a
+  same-named unrelated process is never signaled, and with no
+  recorded launch stop touches no process and no container. It
+  emits the captured log sanitized and removes the provider's
+  `kindccm-*` containers, which the provider removes itself on a
+  graceful shutdown — stop guarantees the end state after a crash
+  or a killed step.
 
 Caveats:
 
@@ -160,7 +166,12 @@ Caveats:
   [docs/maintenance.md](maintenance.md).
 - One provider per job. The provider watches every kind cluster on
   the Docker daemon, so `start-load-balancer` refuses a second
-  concurrent one and `stop-load-balancer` stops every one it finds.
+  concurrent one — before it touches anything (its validation step
+  checks, ahead of any label removal or binary replacement). And
+  `stop-load-balancer` stops only the provider the pair itself
+  launched; when the pair launched nothing (start skipped, or its
+  `if:` guard failed), stop touches no process and no container,
+  whatever their names or labels.
 - Ephemeral GitHub-hosted runners only, like the create/delete pair:
   stop's container removal is scoped to the provider's own label,
   but the provider itself has no namespace concept on a shared

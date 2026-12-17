@@ -96,30 +96,45 @@
 #             JSON valid and usable
 #   lb      E: the opt-in LoadBalancer pair. Static wiring of both
 #             staged actions; the clusters input refusals (empty,
-#             CR/LF, malformed, wrong shape, credential-looking)
-#             never echo the raw value; kubectl diagnostics stay
-#             inert through the real unexclude step (marker probe,
-#             byte-exact); a tampered download (curl PATH-shimmed)
-#             and an unsupported platform (uname PATH-shimmed) fail
-#             with fixed messages and start nothing;
-#             stop-without-start is a no-op success; then the
-#             lifecycle on one minimal cluster: create → start
-#             (with the exclusion label re-added gate-side so the
-#             removal runs for real) → a LoadBalancer Service gains
-#             a non-pending EXTERNAL-IP and a kindccm-* container →
-#             stop → no provider process, no kindccm-* container,
-#             the captured log emitted sanitized → a live planted
-#             provider makes a later start refuse (one provider per
-#             job) → two partial-failure legs on the same cluster
-#             (a provider SIGKILLed with its containers left
-#             behind; a provider whose pidfile never made it, found
-#             by process name) → delete, clean
+#             CR/LF, malformed, wrong shape, credential-looking,
+#             two same-line JSON documents, decoded control
+#             characters in the values) never echo the raw value;
+#             kubectl diagnostics stay inert through the real
+#             unexclude step (marker probe, byte-exact); a tampered
+#             download (curl PATH-shimmed) and an unsupported
+#             platform (uname PATH-shimmed) fail with fixed
+#             messages and start nothing; the pgrep pattern and the
+#             ownership verification (ps args= naming the recorded
+#             executable) are probed in an ubuntu:24.04 container
+#             with TWO same-named executables planted (the
+#             hosted-runner image, where both share the truncated
+#             comm); then the lifecycle on one minimal cluster:
+#             create → start (with the exclusion label re-added
+#             gate-side so the removal runs for real) → a
+#             LoadBalancer Service gains a non-pending EXTERNAL-IP
+#             and a kindccm-* container → stop → no provider
+#             process, no kindccm-* container, the captured log
+#             emitted sanitized → a live planted provider makes the
+#             FULL start action refuse at its validation step
+#             BEFORE any mutation (label intact, nothing installed,
+#             the plant untouched) and the launch step refuse again
+#             at its own gate → two partial-failure legs on the
+#             same cluster: a provider SIGKILLed with its
+#             containers left behind (stop cleans them), and a
+#             provider that dies at once (the launch step fails;
+#             stop still succeeds, nothing signaled, the log
+#             emitted sanitized) → stop-without-start beside a live
+#             unrelated same-comm process and a pre-existing
+#             labeled container (both untouched), then the same
+#             plants beside a hand-written marker (the foreign
+#             process still untouched; the marker authorizes the
+#             container's removal) → delete, clean
 #
 # Needs on PATH: bash, go, docker, jq, yq (mikefarah), kubectl,
-# pgrep, and curl (pin resolution only). The lb scenario additionally
+# pgrep, ps, and curl (pin resolution only). The lb scenario additionally
 # needs network for the provider download and its Envoy image pull, and
 # the machine must not already run a cloud-provider-kind: start refuses
-# a second provider, and stop stops every one it finds. Each run gets a
+# a second provider. Each run gets a
 # fresh mktemp -d scratch root and a unique run id (so the derived
 # ko-<run id>-<random> prefixes never collide with another run's
 # or invocation's scope); the root is removed on success and kept
@@ -183,7 +198,7 @@ STOP_YML="$LB_ACTIONS_DIR/stop-load-balancer/action.yml"
 # sets it.
 GATE_PATH_BASE="/usr/bin:/bin:/usr/sbin:/sbin"
 GATE_PATH_PREPEND=""
-for t in go docker jq yq kubectl curl pgrep; do
+for t in go docker jq yq kubectl curl pgrep ps; do
   command -v "$t" >/dev/null 2>&1 || die "required tool not on PATH: $t"
   GATE_PATH_BASE="$(dirname "$(command -v "$t")"):$GATE_PATH_BASE"
 done
@@ -216,6 +231,23 @@ PROVIDER_PATTERN='cloud-provider-(k|kind)?'
 
 # The GITHUB_RUN_ID of the current action run.
 CURRENT_RUN_ID="$RUN_ID"
+
+# gate_owned_provider_pid EXE — the pid of the provider process whose
+# own command line names EXE ('' when none), mirroring the stop
+# action's ownership check: pgrep finds candidates by name, the
+# command line proves which candidate is the recorded executable. The
+# gate runs its own provider probes through it so the actions and the
+# gate cannot drift apart.
+gate_owned_provider_pid() {
+  local pid args
+  for pid in $(pgrep -x "$PROVIDER_PATTERN" || true); do
+    args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+    case "$args" in
+      "$1"|"$1 "*) printf '%s\n' "$pid"; return 0 ;;
+    esac
+  done
+  return 1
+}
 
 # The gate's step sequences: every run step of each action, by
 # name, in order — the single source of the call sequence. The
@@ -1754,20 +1786,23 @@ gate_lb() {
   done
   pass "every run step of the LoadBalancer pair carries exactly the recorded wiring; the outputs sections map exactly"
 
-  # 2. The provider process-name pattern: static consistency plus a
-  #    Linux proof. Every pgrep -x call in both action.yml files must
-  #    carry the gate's recorded pattern verbatim, and the pattern
-  #    must match the Linux comm shape — which this macOS gate host
-  #    cannot produce: the Linux kernel truncates comm to 15
-  #    characters, so the provider's 19-character executable name
-  #    never appears in /proc/<pid>/comm in full, and a pattern that
-  #    only matches the macOS shape passes every host-side check. An
-  #    ubuntu:24.04 container (the hosted-runner image) plants a
-  #    process named cloud-provider-kind and asserts both halves: the
-  #    comm is the 15-char truncation, and the pair's exact pattern
-  #    matches it — with an empty stderr, because stop's script runs
-  #    pgrep without redirecting stderr and a procps warning would
-  #    reach the runner log.
+  # 2. The provider process-name pattern and the ownership
+  #    verification: static consistency plus a Linux proof. Every
+  #    pgrep -x call in both action.yml files must carry the gate's
+  #    recorded pattern verbatim, and the pattern must match the
+  #    Linux comm shape — which this macOS gate host cannot
+  #    produce: the Linux kernel truncates comm to 15 characters,
+  #    so the provider's 19-character executable name never appears
+  #    in /proc/<pid>/comm in full, and a pattern that only matches
+  #    the macOS shape passes every host-side check. The probe goes
+  #    further, because a name is never ownership: TWO executables
+  #    named cloud-provider-kind are planted (one at the path a
+  #    launch would record, one unrelated), both reading the same
+  #    truncated comm — and the stop action's candidate scan
+  #    (pgrep by name, then ps args= first-word compare against the
+  #    recorded executable) must own exactly the recorded one, with
+  #    an empty stderr, because stop runs pgrep without redirecting
+  #    stderr and a procps warning would reach the runner log.
   local total recorded llog="$GATE_ROOT/lb-linux-comm.log"
   for action in start-load-balancer stop-load-balancer; do
     yml="$(action_yml_dir "$action")/$action/action.yml"
@@ -1781,11 +1816,18 @@ gate_lb() {
         set -euo pipefail
         apt-get -qq update
         apt-get -qq install -y procps
-        cp /bin/sleep /tmp/cloud-provider-kind
-        chmod +x /tmp/cloud-provider-kind
-        /tmp/cloud-provider-kind 30 & pid=$!
-        [ "$(cat /proc/$pid/comm)" = "cloud-provider-" ] || {
-          echo "FAIL: comm is not the 15-char truncation: $(cat /proc/$pid/comm)"
+        mkdir -p /tmp/runner/cloud-provider-kind /tmp/unrelated
+        cp /bin/sleep /tmp/runner/cloud-provider-kind/cloud-provider-kind
+        cp /bin/sleep /tmp/unrelated/cloud-provider-kind
+        chmod +x /tmp/runner/cloud-provider-kind/cloud-provider-kind /tmp/unrelated/cloud-provider-kind
+        /tmp/runner/cloud-provider-kind/cloud-provider-kind 30 & owned=$!
+        /tmp/unrelated/cloud-provider-kind 30 & foreign=$!
+        [ "$(cat /proc/$owned/comm)" = "cloud-provider-" ] || {
+          echo "FAIL: owned comm is not the 15-char truncation: $(cat /proc/$owned/comm)"
+          exit 1
+        }
+        [ "$(cat /proc/$foreign/comm)" = "cloud-provider-" ] || {
+          echo "FAIL: foreign comm is not the 15-char truncation: $(cat /proc/$foreign/comm)"
           exit 1
         }
         matched="$(pgrep -x "$PROVIDER_PATTERN" 2>/tmp/pgrep.err)" || {
@@ -1793,13 +1835,23 @@ gate_lb() {
           cat /tmp/pgrep.err
           exit 1
         }
-        [ "$matched" = "$pid" ] || { echo "FAIL: matched unexpected pid(s): $matched"; exit 1; }
+        [ "$(printf "%s\n" $matched | sort)" = "$(printf "%s\n" "$owned" "$foreign" | sort)" ] \
+          || { echo "FAIL: matched unexpected pid(s): $matched (wanted $owned $foreign)"; exit 1; }
         [ ! -s /tmp/pgrep.err ] || { echo "FAIL: pgrep warned on stderr:"; cat /tmp/pgrep.err; exit 1; }
-        echo "container probe ok: comm=cloud-provider-, pattern matched pid $pid, stderr empty"
+        exe=/tmp/runner/cloud-provider-kind/cloud-provider-kind
+        verified=""
+        for pid in $matched; do
+          args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+          case "$args" in
+            "$exe"|"$exe "*) verified+="$pid " ;;
+          esac
+        done
+        [ "$verified" = "$owned " ] || { echo "FAIL: the ownership scan returned [$verified], wanted [$owned ]"; exit 1; }
+        echo "container probe ok: both comms cloud-provider-, pattern matched both pids with empty stderr, ownership isolated pid $owned"
       ' >"$llog" 2>&1; then
-    die "the provider pattern failed the Linux comm-shape probe (see $llog)"
+    die "the provider pattern/ownership probe failed the Linux comm-shape check (see $llog)"
   fi
-  pass "the pair's every pgrep -x call carries the recorded pattern, and it matches the Linux comm (ubuntu:24.04: comm 'cloud-provider-', match, empty stderr)"
+  pass "the pair's every pgrep -x call carries the recorded pattern; it matches the Linux comm with empty stderr, and the ownership scan isolates the recorded executable from a same-named foreign one (ubuntu:24.04, two planted executables)"
 
   # 3. Input refusals at the validation step: empty, CR/LF-carrying,
   #    malformed, wrong-shape, and credential-looking clusters values
@@ -1846,7 +1898,51 @@ gate_lb() {
   if grep -q 'client-certificate-data' "$vw/logs/"*creds*Validate*.log; then
     die "the credential-looking clusters value was echoed to the log"
   fi
-  pass "the clusters input refusals (empty, CR/LF, malformed, wrong shape, credential-looking) fire with fixed messages; the raw values never reach the log"
+  # Two JSON documents on one line: each alone would be the right
+  # shape, and jq without slurp applies its filter to both and
+  # reports only the last — so this used to pass validation and
+  # fed the unexclude step pairs from BOTH documents. The slurped
+  # length == 1 check must refuse it.
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$vw" "-twodocs" 'INPUT_CLUSTERS={"lb-probe-a": {"kubeconfig": "/kc-a", "context": "kind-lb-probe-a"}}{"lb-probe-b": {"kubeconfig": "/kc-b", "context": "kind-lb-probe-b"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted two JSON documents on one line"
+  grep -q 'is not the create action.s clusters output' "$vw/logs/"*twodocs*Validate*.log \
+    || die "the two-documents refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'lb-probe-a\|lb-probe-b\|kc-a\|kc-b' "$vw/logs/"*twodocs*Validate*.log; then
+    die "the refused two-document value was echoed to the log — a workflow-command injection surface"
+  fi
+  # An invalid document ahead of a valid one on the same line: the
+  # review's exact shape — the filter once saw only the valid tail.
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$vw" "-taildoc" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": 1}}{"lb-probe-b": {"kubeconfig": "/kc-b", "context": "kind-lb-probe-b"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted an invalid document ahead of a valid one on the same line"
+  grep -q 'is not the create action.s clusters output' "$vw/logs/"*taildoc*Validate*.log \
+    || die "the trailing-document refusal is missing its fixed message (see $vw/logs)"
+  # Decoded control characters: each value below is a single
+  # physical line (the raw input passes the single-line rule) but
+  # JSON escapes decode into embedded LF, CR, or NUL — and a
+  # newline-only value would reach kubectl as an empty shell
+  # argument, selecting its default kubeconfig or context.
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$vw" "-ctl" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "kc\nline2", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted a decoded LF inside a value"
+  grep -q 'is not the create action.s clusters output' "$vw/logs/"*ctl*Validate*.log \
+    || die "the decoded-control refusal is missing its fixed message (see $vw/logs)"
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$vw" "-nlonly" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "\n", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted a newline-only kubeconfig value"
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$vw" "-cr" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "/kc", "context": "kind-lb-probe\rline2"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted a decoded CR inside a value"
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$vw" "-nul" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "kc\u0000x", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted a decoded NUL inside a value"
+  grep -q 'is not the create action.s clusters output' "$vw/logs/"*nul*Validate*.log \
+    || die "the decoded-NUL refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'line2\|lb-probe' "$vw/logs/"*-ctl*Validate*.log "$vw/logs/"*-nlonly*Validate*.log; then
+    die "a refused control-carrying value was echoed to the log — a workflow-command injection surface"
+  fi
+  pass "the clusters input refusals (empty, CR/LF, malformed, wrong shape, credential-looking, two same-line documents, decoded controls in the values) fire with fixed messages; the raw values never reach the log"
 
   # 4. kubectl diagnostics stay inert through the real unexclude
   #    step: a fake kubectl emits the marker payload on stderr (the
@@ -1915,8 +2011,8 @@ FAKE_CURL
     || die "the checksum failure is missing its fixed message (see $cw/logs)"
   [ ! -x "$cw/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
     || die "a binary exists despite the failed checksum"
-  [ ! -e "$cw/runner-temp/cloud-provider-kind/provider.pid" ] \
-    || die "a provider pidfile exists despite the failed checksum"
+  [ ! -e "$cw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "a launch marker exists despite the failed checksum"
   pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process runs despite the failed checksum" || true
   pass "a tampered download fails the fixed checksum refusal; nothing is installed and nothing starts"
@@ -1951,19 +2047,7 @@ FAKE_UNAME
     || die "the install step created its directory despite the refused platform"
   pass "an unsupported platform is refused with the fixed message (missing pin entry, no fallback)"
 
-  # 7. Stop without start: a fresh work dir (no provider state at all)
-  #    and a clean daemon make stop a no-op success — the same
-  #    contract delete has for absent clusters.
-  local nw="$GATE_ROOT/lb-nostart"
-  fresh_work "$nw"
-  run_stop_action "$nw" || die "stop failed when start never ran (see the step log above)"
-  grep -q 'no cloud-provider-kind process to stop' "$nw/logs/"*Stop_the_cloud_provider.log \
-    || die "the stop-without-start log is missing its no-process note (see $nw/logs)"
-  grep -q 'no cloud-provider-kind log was captured' "$nw/logs/"*Clean_up*.log \
-    || die "the stop-without-start log is missing its no-log note (see $nw/logs)"
-  pass "stop without start is a no-op success (no process, no log)"
-
-  # 8. The lifecycle: create one minimal cluster, re-add the exclusion
+  # 7. The lifecycle: create one minimal cluster, re-add the exclusion
   #    label gate-side (kind removes it on single-node clusters
   #    itself, so the probe must plant it to prove the removal), start
   #    the pair's provider, watch a LoadBalancer Service gain a
@@ -1995,11 +2079,18 @@ FAKE_UNAME
     -l node.kubernetes.io/exclude-from-external-load-balancers \
     -o jsonpath='{.items[*].metadata.name}' | grep -q . \
     && die "the start action left the exclusion label on the nodes" || true
-  [ -f "$sw/runner-temp/cloud-provider-kind/provider.pid" ] \
-    || die "the start action wrote no provider pidfile"
-  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
-    || die "no live provider process after the start action"
-  pass "start removed the re-added exclusion label, launched the provider, and left the pidfile"
+  # The launch evidence: recorded before the launch, and recording the
+  # installed executable's path — exactly what stop's ownership scan
+  # verifies candidate processes against.
+  [ -f "$sw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the start action wrote no launch marker"
+  [ "$(cat "$sw/runner-temp/cloud-provider-kind/launched")" = "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
+    || die "the launch marker does not record the installed executable's path"
+  [ ! -e "$sw/runner-temp/cloud-provider-kind/provider.pid" ] \
+    || die "a pidfile exists although nothing reads one"
+  gate_owned_provider_pid "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null \
+    || die "no live provider process owned by the launch marker after the start action"
+  pass "start removed the re-added exclusion label, recorded the launch marker, and left a live owned provider"
 
   kubectl --kubeconfig "$kc" --context "$ctx" apply -f - <<'LB_SERVICE' >/dev/null
 apiVersion: v1
@@ -2032,8 +2123,9 @@ LB_SERVICE
   pass "a LoadBalancer Service gained the non-pending EXTERNAL-IP $ip with a kindccm-* container ($ccm)"
 
   run_stop_action "$sw" || die "the stop action failed in the lb lifecycle (see the step log above)"
-  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
-    && die "a provider process outlived the stop action" || true
+  if gate_owned_provider_pid "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null; then
+    die "a provider process owned by the launch marker outlived the stop action"
+  fi
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the stop action: $ccm"
   clog="$sw/logs/Clean_up_the_load_balancer_containers.log"
@@ -2046,15 +2138,20 @@ LB_SERVICE
     || die "the sanitized provider log carries no provider content (see $clog)"
   pass "stop ended the lifecycle: no provider process, no kindccm-* container, the captured log emitted sanitized"
 
-  # 9. One provider per job: plant a live provider beside the stopped
-  #    one's clusters — the real binary the lifecycle just downloaded,
-  #    pointed at podman (an uninstalled runtime), so it stays alive,
-  #    lists nothing, and touches nothing — and prove the start step
-  #    refuses. Planting a copy of a system binary would not work on
-  #    macOS: Apple's platform-signed binaries are SIGKILLed when run
-  #    from a copied path, so the probe reuses the provider binary.
+  # 9. One provider per job, refused BEFORE any mutation: plant a
+  #    live provider beside the stopped one's clusters — the real
+  #    binary the lifecycle just downloaded, pointed at podman (an
+  #    uninstalled runtime), so it stays alive, lists nothing, and
+  #    touches nothing. The FULL start action must refuse at its
+  #    validation step — before it un-excludes a node or replaces a
+  #    binary — and the launch step must refuse again at its own gate
+  #    (a provider could appear between the two). Neither refusal
+  #    signals anything: the plant must outlive both. Planting a copy
+  #    of a system binary would not work on macOS: Apple's
+  #    platform-signed binaries are SIGKILLed when run from a copied
+  #    path, so the probe reuses the provider binary.
   local pw="$GATE_ROOT/lb-second" plantedpid
-  fresh_work "$pw"
+  mkdir -p "$pw"
   mkdir -p "$GATE_ROOT/lb-provider-bin"
   cp "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" \
     "$GATE_ROOT/lb-provider-bin/cloud-provider-kind"
@@ -2068,22 +2165,51 @@ LB_SERVICE
     || die "the planted provider died before the probe (log: $pw/planted.log)"
   pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     || die "the planted provider is not discoverable by the provider process-name pattern — the probe cannot work"
+  # Probe A, the full action: re-add the exclusion label gate-side
+  # (so the no-mutation assertion bites), run every start step, and
+  # require the refusal at the validation step with nothing mutated.
+  kubectl --kubeconfig "$kc" --context "$ctx" label nodes --all \
+    node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null
+  local pwfull="$GATE_ROOT/lb-second-full"
   rc=0
-  run_step start-load-balancer "Start the cloud provider" "$pw" "-second" || rc=$?
+  run_start_action "$pwfull" "$rid" "$clusters" || rc=$?
+  [ "$rc" -ne 0 ] || die "the full start action ran beside a live provider (the one-provider-per-job refusal did not fire)"
+  grep -q 'only one provider per job' "$pwfull/logs/"*Validate*.log \
+    || die "the pre-mutation second-provider refusal is missing from the validation step (see $pwfull/logs)"
+  kubectl --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
+    -l node.kubernetes.io/exclude-from-external-load-balancers \
+    -o jsonpath='{.items[*].metadata.name}' | grep -q . \
+    || die "the refused start still mutated the clusters (the exclusion label is gone)"
+  [ ! -e "$pwfull/runner-temp/cloud-provider-kind" ] \
+    || die "the refused start still installed or replaced a binary"
+  [ ! -e "$pwfull/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused start still recorded a launch"
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "the refused start signaled the planted provider — a refusal must never signal"
+  pass "a live provider makes the full start action refuse at its validation step, before any mutation; the plant is untouched"
+  # Probe B, the launch gate alone: the last check before the launch.
+  local pwstep="$GATE_ROOT/lb-second-step"
+  fresh_work "$pwstep"
+  rc=0
+  run_step start-load-balancer "Start the cloud provider" "$pwstep" "-second" || rc=$?
+  [ "$rc" -ne 0 ] || die "the launch step ran beside a live provider (its own one-provider gate did not fire)"
+  grep -q 'only one provider per job' "$pwstep/logs/"*second*Start*.log \
+    || die "the launch-gate refusal is missing its fixed message (see $pwstep/logs)"
+  [ ! -e "$pwstep/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused launch step still recorded a launch"
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "the refused launch step signaled the planted provider — a refusal must never signal"
   kill "$plantedpid" 2>/dev/null || true
   wait "$plantedpid" 2>/dev/null || true
-  [ "$rc" -ne 0 ] || die "the start step launched beside a live provider (the one-provider-per-job refusal did not fire)"
-  grep -q 'only one provider per job' "$pw/logs/"*second*Start*.log \
-    || die "the second-provider refusal is missing its fixed message (see $pw/logs)"
   pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process outlived the probe" || true
-  pass "a live provider makes start refuse (one provider per job); nothing was launched"
+  pass "the launch step's own gate refuses too, before recording a launch; nothing was launched"
 
   # 10. Partial failure, SIGKILLed provider: start again (the label
   #    step is now the idempotent no-op path), let the provider
   #    recreate the envoy container, then SIGKILL it — the killed-step
-  #    shape: a stale pidfile, a dead provider, containers left
-  #    behind. Stop must clean them itself.
+  #    shape: a dead provider, its launch marker still recorded,
+  #    containers left behind. Stop must clean them itself.
   local sw2="$GATE_ROOT/lb-start2" provider_pid
   run_start_action "$sw2" "$rid" "$clusters" \
     || die "the start action failed in the SIGKILL leg (see the step log above)"
@@ -2097,7 +2223,8 @@ LB_SERVICE
       die "the provider never recreated the kindccm-* container (${waited}s)"
     fi
   done
-  provider_pid="$(cat "$sw2/runner-temp/cloud-provider-kind/provider.pid")"
+  provider_pid="$(gate_owned_provider_pid "$sw2/runner-temp/cloud-provider-kind/cloud-provider-kind")" \
+    || die "no owned provider process to SIGKILL in the SIGKILL leg"
   kill -KILL "$provider_pid" 2>/dev/null || true
   waited=0
   while kill -0 "$provider_pid" 2>/dev/null; do
@@ -2108,37 +2235,116 @@ LB_SERVICE
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -n "$ccm" ] || die "no kindccm-* container survived the SIGKILLed provider — the cleanup probe has nothing to clean"
   run_stop_action "$sw2" || die "the stop action failed in the SIGKILL leg (see the step log above)"
-  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
-    && die "a provider process outlived the stop action" || true
+  if gate_owned_provider_pid "$sw2/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null; then
+    die "a provider process outlived the stop action"
+  fi
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the SIGKILL leg's stop: $ccm"
-  pass "a SIGKILLed provider's stale state (dead pidfile, leftover containers) is fully cleaned by stop"
+  pass "a SIGKILLed provider's leftovers (live launch marker, leftover containers) are fully cleaned by stop"
 
-  # 11. Partial failure, missing pidfile: the provider runs but the
-  #     pidfile never made it (a start killed between launch and the
-  #     write). Stop must find the provider by process name and stop
-  #     it anyway.
-  local sw3="$GATE_ROOT/lb-start3"
-  run_start_action "$sw3" "$rid" "$clusters" \
-    || die "the start action failed in the missing-pidfile leg (see the step log above)"
-  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
-    || die "no live provider process in the missing-pidfile leg"
-  rm -f "$sw3/runner-temp/cloud-provider-kind/provider.pid"
-  run_stop_action "$sw3" || die "the stop action failed in the missing-pidfile leg (see the step log above)"
-  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
-    && die "a provider process outlived the stop action in the missing-pidfile leg" || true
-  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
-  [ -z "$ccm" ] || die "kindccm-* containers remain after the missing-pidfile leg's stop: $ccm"
-  pass "a provider without a pidfile is found by process name and stopped; containers cleaned"
+  # 11. Partial failure, provider dead on arrival: a fake provider
+  #     binary that emits one log line and exits at once. The launch
+  #     step records the marker, launches, and fails its own liveness
+  #     poll — the start-killed-shortly-after-the-launch shape. Stop
+  #     must still succeed: no owned process to signal, the captured
+  #     log emitted sanitized, and (no provider ever reconciled) no
+  #     containers to remove.
+  local iw="$GATE_ROOT/lb-deadonarrival"
+  fresh_work "$iw"
+  CURRENT_RUN_ID="$rid"
+  mkdir -p "$iw/runner-temp/cloud-provider-kind"
+  cat >"$iw/runner-temp/cloud-provider-kind/cloud-provider-kind" <<'FAKE_PROVIDER'
+#!/usr/bin/env bash
+# Dies-at-once provider stand-in: one log line, then exit 1.
+echo "fake provider: launched and dying at once"
+exit 1
+FAKE_PROVIDER
+  chmod +x "$iw/runner-temp/cloud-provider-kind/cloud-provider-kind"
+  rc=0
+  run_step start-load-balancer "Start the cloud provider" "$iw" "-dead" || rc=$?
+  [ "$rc" -ne 0 ] || die "the launch step survived a provider that dies at once"
+  grep -q 'exited immediately after launch' "$iw/logs/"*dead*Start*.log \
+    || die "the dead-on-arrival launch is missing its fixed message (see $iw/logs)"
+  [ -f "$iw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the launch step wrote no marker before launching — stop would be left unauthorized"
+  run_stop_action "$iw" || die "the stop action failed after a dead-on-arrival provider (see the step log above)"
+  grep -q 'no cloud-provider-kind process to stop' "$iw/logs/"*Stop_the_cloud_provider.log \
+    || die "the dead-on-arrival stop is missing its no-process note (see $iw/logs)"
+  grep -q 'kind-ocp| fake provider: launched and dying at once' "$iw/logs/"*Clean_up*.log \
+    || die "the dead-on-arrival stop did not emit the captured log sanitized (see $iw/logs)"
+  pass "a provider that dies at once fails the launch step after recording the marker; stop succeeds, signals nothing, emits the log sanitized"
 
-  # 12. Delete the cluster through the delete action, then assert the
+  # 12. Stop without start, beside foreign look-alikes (the review
+  #     regression): no marker in this work dir, but the machine
+  #     carries a live unrelated same-comm provider process (a second
+  #     copy of the real binary, podman-pointed, alive and touching
+  #     nothing) and the daemon carries a pre-existing container with
+  #     the provider's own label. Stop must touch NEITHER: the old
+  #     behavior killed anything the name matched and removed any
+  #     labeled container, with no launch evidence at all.
+  local nw="$GATE_ROOT/lb-nostart" plantedpid planted_container="gate-lb-foreign-probe"
+  fresh_work "$nw"
+  KIND_EXPERIMENTAL_PROVIDER=podman \
+    "$GATE_ROOT/lb-provider-bin/cloud-provider-kind" \
+    --gateway-channel disabled --enable-lb-port-mapping \
+    >>"$nw/planted.log" 2>&1 &
+  plantedpid=$!
+  docker run -d --name "$planted_container" \
+    --label io.x-k8s.cloud-provider-kind.cluster=foreign-probe \
+    ubuntu:24.04 sleep 300 >/dev/null \
+    || die "could not plant the pre-existing labeled container"
+  sleep 2
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "the planted provider died before the probe (log: $nw/planted.log)"
+  run_stop_action "$nw" || die "stop failed when start never ran (see the step log above)"
+  grep -q 'no cloud-provider-kind launch by this action to stop' "$nw/logs/"*Stop_the_cloud_provider.log \
+    || die "the stop-without-start log is missing its no-launch note (see $nw/logs)"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$nw/logs/"*Clean_up*.log \
+    || die "the stop-without-start cleanup log is missing its no-launch note (see $nw/logs)"
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "stop signaled the unrelated same-comm process — no launch evidence authorized that"
+  [ -n "$(docker ps -aq --filter "name=$planted_container")" ] \
+    || die "stop removed the pre-existing labeled container — no launch evidence authorized that"
+  pass "stop without start is a no-op that touches nothing: the same-comm process and the pre-existing labeled container survive"
+
+  # 13. Marker present, candidate foreign: the state a start killed
+  #     right after recording the marker leaves (a hand-written
+  #     marker naming a binary that never ran), beside the same live
+  #     foreign candidate and labeled container. Stop must signal
+  #     NOTHING — the candidate's own command line names a different
+  #     executable — yet the marker still authorizes the cleanup, so
+  #     the labeled container goes and the no-log note is emitted.
+  local ow="$GATE_ROOT/lb-foreigncandidate"
+  fresh_work "$ow"
+  mkdir -p "$ow/runner-temp/cloud-provider-kind"
+  printf '%s\n' "$ow/runner-temp/cloud-provider-kind/cloud-provider-kind" \
+    >"$ow/runner-temp/cloud-provider-kind/launched"
+  run_stop_action "$ow" || die "stop failed with a marker and a foreign candidate (see the step log above)"
+  grep -q 'no cloud-provider-kind process to stop' "$ow/logs/"*Stop_the_cloud_provider.log \
+    || die "the foreign-candidate stop is missing its no-process note (see $ow/logs)"
+  grep -q 'no cloud-provider-kind log was captured' "$ow/logs/"*Clean_up*.log \
+    || die "the foreign-candidate cleanup is missing its no-log note (see $ow/logs)"
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "stop signaled the foreign same-comm process — its command line names a different executable"
+  [ -z "$(docker ps -aq --filter "name=$planted_container")" ] \
+    || die "stop left the labeled container although the marker authorized its removal"
+  kill "$plantedpid" 2>/dev/null || true
+  wait "$plantedpid" 2>/dev/null || true
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "a provider process outlived the stop-without-start legs" || true
+  pass "a marker naming a binary that never ran signals nothing (the foreign candidate survives); the marker still authorizes the container cleanup"
+
+  # 14. Delete the cluster through the delete action, then assert the
   #     whole prefix is gone.
   run_delete_action "$GATE_ROOT/lb-delete" "$prefix" "$state_root"
   assert_clean "$work" "$prefix" "$state_root"
 }
 
 usage() {
-  sed -n '2,121p' "$0" | sed 's/^# \{0,1\}//'
+  # The whole header comment block, self-locating: print comment
+  # lines from line 2 and stop at the first line that is not one,
+  # so header edits cannot silently fall outside a fixed range.
+  awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"
 }
 
 case "${1:-}" in

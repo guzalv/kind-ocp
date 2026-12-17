@@ -11,20 +11,27 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 ### What
 The `start-load-balancer`/`stop-load-balancer` composite pair, staged
 under `action/` with a `STAGING.md` placement map: `start` takes
-create's `clusters` output, removes the
+create's `clusters` output (validated as exactly one JSON document
+whose values carry no control characters), removes the
 `node.kubernetes.io/exclude-from-external-load-balancers` label from
 every node of the passed clusters, downloads cloud-provider-kind
 v0.12.0 with its per-asset SHA256 verified against repo-carried pin
 data, and runs the provider detached with its log captured under
-`RUNNER_TEMP`; `stop` (its own action — composites cannot define
-`post:`) stops the provider, emits the captured log sanitized, and
+`RUNNER_TEMP` and its launch recorded before it happens; `stop` (its
+own action — composites cannot define `post:`) stops only the
+provider the pair launched (launch evidence plus per-candidate
+command-line verification), emits the captured log sanitized, and
 removes the provider's `kindccm-*` containers, ordered before delete
 under `if: always()`. `tools/local-gate.sh` gained a `lb` scenario
-(recorded wiring, input refusals, a Linux comm-shape container
-probe, a tampered-download probe, an unsupported-platform probe,
-the lifecycle, stop-without-start, two partial-failure legs) and
-dual-location resolution for the staged pair. `create`, `delete`,
-and `lib.sh` untouched.
+(recorded wiring, input refusals including two same-line JSON
+documents and decoded control characters, a Linux comm-shape and
+ownership container probe planting TWO same-named executables, a
+tampered-download probe, an unsupported-platform probe, the
+lifecycle, a pre-mutation one-provider refusal plus the launch-gate
+re-check, a SIGKILLed provider, a dead-on-arrival provider, and
+stop-without-start beside a foreign same-comm process and a
+pre-existing labeled container) and dual-location resolution for the
+staged pair. `create`, `delete`, and `lib.sh` untouched.
 
 ### Why
 Consumers needing LoadBalancer Services ran their own provider today
@@ -40,17 +47,24 @@ provider watches — a mutation the consumer did not request) and, on
 darwin only, `--enable-lb-port-mapping` (upstream's darwin
 auto-detection picks tunnel mode, which hard-errors without root;
 port-mapping is the rootless path the macOS gate proves). The
-provider is discovered by process name — `pgrep -x
-'cloud-provider-(k|kind)?'`, whose optional tail matches both
-Linux's comm ("cloud-provider-", the kernel's 15-char truncation of
-the name) and macOS's full basename ("cloud-provider-kind") — not
-by the pidfile, so a start killed between launch and the pidfile
-write is still stoppable. All three
-empirical unknowns from the scoping brief resolved in the provider's
-and gate's favor: rootless darwin works, the graceful SIGTERM removes
-the kindccm-* containers themselves (stop's own removal pass covers
-the SIGKILLed shape), and the provider honors a pinned `DOCKER_HOST`
-(it drives everything through the `docker` CLI).
+provider's launch is recorded before it happens — start writes the
+installed executable's path to the `launched` file under
+`<RUNNER_TEMP>/cloud-provider-kind/` immediately before launching —
+and stop signals a process
+only when its own command line names that recorded executable
+(`pgrep -x 'cloud-provider-(k|kind)?'` finds candidates — its
+optional tail matches both Linux's comm ("cloud-provider-", the
+kernel's 15-char truncation of the name) and macOS's full basename
+("cloud-provider-kind") — and `ps -p <pid> -o args=` proves which
+candidate is the launch), so a same-named unrelated process is never
+signaled and a start killed before the launch leaves no evidence —
+it authorizes nothing.
+All three empirical unknowns from the scoping brief resolved in the
+provider's and gate's favor: rootless darwin works, the graceful
+SIGTERM removes the kindccm-* containers themselves (stop's own
+removal pass covers the SIGKILLed shape), and the provider honors a
+pinned `DOCKER_HOST` (it drives everything through the `docker`
+CLI).
 
 ### Testing / verification
 - `tools/local-gate.sh lb` ALL PASS on Docker Desktop (darwin/arm64):
@@ -59,8 +73,7 @@ the SIGKILLed shape), and the provider honors a pinned `DOCKER_HOST`
   process, no kindccm-* container, the captured log emitted with the
   sanitizer prefix on every line. The checksum and platform refusal
   probes start nothing; stop-without-start is a no-op success; a
-  SIGKILLed provider's leftovers and a pidfile-less live provider are
-  both cleaned.
+  SIGKILLed provider's leftovers are cleaned by stop.
 - `tools/local-gate.sh all` ALL PASS (see the round's gate log) —
   including the create/delete scenarios unchanged in their
   assertions.
@@ -70,8 +83,69 @@ the SIGKILLed shape), and the provider honors a pinned `DOCKER_HOST`
   "cloud-provider-", and the pair's exact pattern matches it with
   empty stderr (procps 4.0.4; 3.3.17 verified by hand — both
   match, neither warns).
+- Both review defects were reproduced against the exact landed code
+  before the fix (2026-12-17): the old jq filter returned exit 0
+  for an invalid-shape document followed by a valid one on the
+  same line, and the unexclude step's query then emitted
+  {kubeconfig, context} pairs from BOTH documents; a
+  JSON-escaped newline-only kubeconfig value decoded through
+  command substitution to an empty shell argument.
+- The review-fix round's gate run (2026-12-17, Docker Desktop
+  darwin/arm64, log:
+  /private/var/folders/yj/mxgnddj96p105pd5cnf5fc400000gn/T/opencode/gate-all-reviewfix.log):
+  `tools/local-gate.sh all` ALL PASS, exit 0, 48 PASS lines — a
+  PASS-line diff against the previous round's verified log shows
+  the 46→48 delta is exactly the split one-provider legs and the
+  two new stop legs, with every other line byte-identical after
+  run-id normalization. The lb scenario now observes: the FULL
+  start action refusing at its validation step beside a live
+  planted provider — exclusion label intact, nothing installed,
+  no launch recorded, the plant untouched; the launch step's own
+  gate refusing the same way; a SIGKILLed provider's leftovers
+  cleaned through its live launch marker; a provider that dies at
+  once failing the launch step after recording the marker, with
+  stop succeeding, signaling nothing, and emitting the captured
+  log sanitized; stop-without-start leaving BOTH a live unrelated
+  same-comm process and a pre-existing labeled container
+  untouched; and a hand-written marker naming a binary that never
+  ran signaling nothing while still authorizing the labeled
+  container's removal. The ubuntu:24.04 probe plants TWO
+  executables named cloud-provider-kind: both read comm
+  "cloud-provider-", the pattern matches both with empty stderr,
+  and the ps-args ownership scan isolates exactly the recorded
+  one. The clusters-input refusals additionally cover two
+  same-line JSON documents and decoded control characters (LF,
+  CR, NUL, a newline-only value), all with fixed messages and no
+  raw-value echo.
 
 ### Decisions & trade-offs
+- **Stop touches only what the pair's own launch evidence
+  authorizes (review round P1, 2026-12-17).** The first landing
+  found the provider by process name alone: on Ubuntu 24.04 an
+  unrelated executable named cloud-provider-kind shares the
+  truncated Linux comm `cloud-provider-`, so stop killed it, and
+  with no start state at all stop still requested removal of a
+  mocked, pre-existing provider-labeled container — the promised
+  no-op was not one. The landed design records the launch BEFORE
+  it happens (the executable's path, under `RUNNER_TEMP`), gates
+  both stop steps on that evidence, and verifies every pgrep
+  candidate through its own command line
+  (`ps -p <pid> -o args=`, first word = the recorded executable —
+  one mechanism on procps and BSD ps, proven with two same-named
+  executables planted in an ubuntu:24.04 container). The
+  one-provider-per-job refusal stays start's own check and now
+  fires in its validation step, ahead of any cluster mutation or
+  binary replacement, and again at the launch. The pidfile is
+  gone: nothing at runtime read it. The same review round found
+  the clusters-input validation passing a second JSON document on
+  the same line (jq without `-s` reports only the last document's
+  filter result, so a valid tail made the whole input pass, and
+  the unexclude step then selected pairs from both documents) and
+  decoded control characters reaching kubectl as empty arguments
+  (a JSON-escaped newline-only value strips to `""`): the filter
+  now slurps and requires `length == 1` — the same shape the docs
+  example's consumer loop asserts — and rejects values carrying
+  any control character.
 - **The provider pattern's Linux half is proven, not assumed.** The
   first landing matched the provider with
   `pgrep -x 'cloud-provider-(k|kind)'` and a comment claiming

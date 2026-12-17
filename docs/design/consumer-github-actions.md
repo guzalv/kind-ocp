@@ -44,20 +44,25 @@ local gate:
   after placement) — the opt-in LoadBalancer pair, one companion
   to create/delete per §7's roadmap entry:
   - `start-load-balancer` — validate the `clusters` input (exactly
-    the create output's shape) → remove
+    one JSON document of the create output's shape, values free of
+    control characters) → remove
     `node.kubernetes.io/exclude-from-external-load-balancers` from
     every node of every passed cluster → download
     cloud-provider-kind v0.12.0 with per-asset SHA256 verified
     against checksums recorded in the action (the release is
     mutable upstream) → run it detached with its log appended to
-    `<RUNNER_TEMP>/cloud-provider-kind/provider.log` and its PID
-    recorded beside it.
+    `<RUNNER_TEMP>/cloud-provider-kind/provider.log` and the launch
+    recorded beside it (the executable's path, written BEFORE the
+    provider starts).
   - `stop-load-balancer` — the `if: always()` half (composites
-    cannot define `post:`): stop the provider (SIGTERM, bounded
-    wait, SIGKILL), emit the captured log through
-    `ko_neutralize_log`, and remove every container labeled
-    `io.x-k8s.cloud-provider-kind.cluster` (the provider's own
-    kindccm-* envoy containers). Ordered before delete.
+    cannot define `post:`): stop the provider the pair launched
+    (SIGTERM, bounded wait, SIGKILL — a candidate process counts
+    only when its own command line names the recorded executable),
+    emit the captured log through `ko_neutralize_log`, and remove
+    every container labeled `io.x-k8s.cloud-provider-kind.cluster`
+    (the provider's own kindccm-* envoy containers). Ordered before
+    delete; with no recorded launch it is a no-op that touches
+    nothing.
 
 ## Decisions
 
@@ -178,22 +183,56 @@ local gate:
   carries exactly what the label removal needs (kubeconfig paths
   and contexts), so the pair needs no kind-ocp install, no prefix,
   and no state root. Stop needs no inputs at all: every path it
-  touches derives from `RUNNER_TEMP`, which is per-job.
-- The provider is found by process name, not by the pidfile:
-  `pgrep -x 'cloud-provider-(k|kind)?'`. The provider's process
-  name differs by platform: Linux's kernel comm holds at most 15
-  characters, so the 19-character executable name survives only as
-  its prefix ("cloud-provider-"), while macOS's process name keeps
-  the full basename ("cloud-provider-kind") — the pattern's
-  optional tail makes its minimum match the 15-char comm, so one
-  pattern covers both. `pgrep -x` compares process names only —
-  the script's own `bash -c` text (which names the binary) can
-  never match itself, which a `pgrep -f` pattern would. This
-  covers every partial failure: a pidfile never written (start
-  killed between launch and the write), a stale pidfile (provider
-  dead — no-op), and a recycled PID (the process name check fails,
-  an innocent process is never killed). The pidfile start writes
-  is advisory state for humans; no script's control flow reads it.
+  touches derives from `RUNNER_TEMP`, which is per-job. The input
+  is validated as exactly ONE JSON document (jq slurps the input
+  and `length == 1` must hold — jq without `-s` applies its filter
+  to every document on the line and `-e` reports only the last
+  output, so a valid document trailing an invalid one on the same
+  line passed the first landing's check, and the unexclude step
+  then selected pairs from both) whose `kubeconfig`/`context`
+  values are non-empty and free of control characters: JSON
+  escapes decode a single-line input into embedded CR/LF/NUL, and
+  a decoded newline-only value would reach kubectl as an empty
+  shell argument, selecting its default kubeconfig or context.
+  The consumer-side loop in docs/github-actions.md asserts the
+  same one-document shape.
+- Stop signals and deletes only what start's own launch evidence
+  authorizes. Start writes
+  `<RUNNER_TEMP>/cloud-provider-kind/launched` — recording the
+  installed executable's path — immediately BEFORE launching, so
+  the evidence survives an interrupted start and a crashed
+  provider alike; a start that never reached the launch leaves no
+  evidence and authorizes nothing. Both stop steps treat a missing
+  or empty marker as "nothing of ours": no process is signaled, no
+  labeled container removed — a same-named unrelated process and a
+  pre-existing labeled container are somebody else's (the review
+  round's P1: stop once killed an unrelated process on Ubuntu
+  24.04 because both executables share the truncated Linux comm,
+  and requested removal of a mocked pre-existing labeled
+  container, with no start state at all).
+- With the marker present, ownership is proven per candidate, not
+  assumed from a name: `pgrep -x 'cloud-provider-(k|kind)?'` finds
+  candidates — the pattern matches the provider's process name on
+  both runner platforms (Linux's kernel comm holds at most 15
+  characters, so the 19-character executable name survives only
+  as its prefix "cloud-provider-", while macOS keeps the full
+  basename "cloud-provider-kind"; the pattern's optional tail
+  makes its minimum match the 15-char comm, so one pattern covers
+  both) — and each candidate is verified through its own command
+  line: `ps -p <pid> -o args=` prints argv[0] on procps and BSD
+  ps alike, and a candidate counts only when that first word is
+  the recorded executable (a prefix compare — the path may
+  contain spaces). A candidate that already died is simply not
+  owned; a recycled PID cannot impersonate the launch. The wait
+  loops after SIGTERM/SIGKILL rescan with the same proof, so a
+  foreign same-named process appearing mid-wait is neither
+  awaited nor forced. `pgrep -x` compares process names only, so
+  a script's own `bash -c` text (which names the binary) can never
+  match itself, which a `pgrep -f` pattern would. This keeps the
+  one-provider-per-job refusal — start's own check, fired in its
+  validation step ahead of any mutation and again at the launch —
+  separate from stop's permission to stop. No PID file exists:
+  nothing at runtime reads one.
 - The provider runs with `--gateway-channel disabled`: the feature
   this pair serves is LoadBalancer Services, and the default
   channel would install Gateway API CRDs into every cluster the
@@ -222,7 +261,10 @@ local gate:
 - Stop's container removal is scoped to the provider's own label
   (`io.x-k8s.cloud-provider-kind.cluster`), which is upstream's own
   cleanup rule — tighter than a name glob: nothing else on the
-  daemon can match it. The provider removes its containers itself
+  daemon can match it — and gated behind the same launch evidence
+  as the signaling: a labeled container that predates this pair's
+  start belongs to whoever created it, and no recorded launch
+  means no removal. The provider removes its containers itself
   on a graceful SIGTERM (verified: the provider traps SIGTERM,
   cancels its context, and deletes its kindccm-* containers within
   seconds); stop's own removal pass guarantees the end state after
@@ -264,13 +306,34 @@ local gate:
   matches the full basename (`cloud-provider-kind`), while Linux's
   kernel comm truncates the 19-character name to
   `cloud-provider-` (15 characters, TASK_COMM_LEN) — a full-name
-  pattern matches nothing on Linux, and procps warns that it
-  cannot. The landed pattern `cloud-provider-(k|kind)?` (optional
+  pattern matches nothing on Linux, and procps 4.0.4 warns that it
+  cannot (3.3.17 fails the same literal silently, rc=1, empty
+  stderr). The landed pattern `cloud-provider-(k|kind)?` (optional
   tail — its minimum match is the 15-char comm) matches the Linux
   comm on procps 3.3.17 and 4.0.4 with empty stderr (stop runs
   pgrep without redirecting stderr) and the macOS basename; the
   gate probes the Linux half in an ubuntu:24.04 container because
   its host-side checks all run on macOS.
+- A process's own command line names its executable on both
+  platforms: `ps -p <pid> -o args=` prints argv[0] — the full path
+  the launch used — on procps 4.0.4 (ubuntu:24.04) and BSD ps
+  (macOS) alike, so the ownership check is one mechanism on both.
+  Verified with two executables named cloud-provider-kind planted
+  in an ubuntu:24.04 container (both read comm
+  `cloud-provider-`, pgrep -x finds both): the first-word compare
+  against the recorded path isolates exactly the recorded one.
+- jq without `-s` applies its filter to every JSON document in the
+  input, and `-e` reports only the LAST output's truth — so
+  `{"bad": 1}{"good": …}` on one line passed the first landing's
+  validation (reproduced: exit 0) while the unexclude step's
+  `to_entries` then selected pairs from both documents. The fixed
+  filter slurps and requires `length == 1`, the same shape the
+  docs example's consumer loop asserts. Separately, JSON escapes
+  decode a single-line input into values with embedded CR/LF/NUL
+  (jq's `test("[[:cntrl:]]")` sees all of them, NUL included), and
+  a decoded newline-only value becomes an empty shell argument
+  after command substitution — kubectl would fall back to its
+  default kubeconfig or context.
 
 ## Constraints
 

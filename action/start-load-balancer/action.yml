@@ -18,10 +18,21 @@
 #     ko_capture_tool).
 #   - Inputs are validated once, in the first run step, before any tool
 #     runs: the clusters input must be a single line, must not carry
-#     credential-looking content, and must be exactly the object the
-#     create action emits. Refusals use fixed messages that never echo
-#     the raw value — the runner parses workflow commands from stderr
-#     too.
+#     credential-looking content, and must be exactly one JSON
+#     document — the object the create action emits — whose
+#     kubeconfig/context values carry no control characters (JSON
+#     escapes decode a single-line input into embedded CR/LF/NUL, and
+#     a decoded newline-only value would reach kubectl as an empty
+#     argument). Refusals use fixed messages that never echo the raw
+#     value — the runner parses workflow commands from stderr too.
+#   - The one-provider-per-job refusal fires in the first run step,
+#     before any cluster mutation or binary replacement, and again
+#     at the launch itself: a provider could appear between the two.
+#   - The launch is recorded before it happens: the installed
+#     executable's path is written under RUNNER_TEMP before the
+#     provider starts, and the stop action signals a process or
+#     deletes a container only when that record proves this pair
+#     launched.
 #   - The provider is an untrusted output source like kind-ocp: its
 #     stdout and stderr never reach the runner log directly. They append
 #     to a deterministic log file under RUNNER_TEMP, which the stop
@@ -71,21 +82,55 @@ runs:
             echo "clusters input must carry kubeconfig paths and contexts, never credential content" >&2
             exit 1 ;;
         esac
-        # Exactly the object the create action emits: a non-empty object
-        # of non-empty {kubeconfig, context} string pairs. jq's own
-        # diagnostics (which can quote input bytes) reach the log only
-        # sanitized through ko_capture_tool; a failed check is reported
-        # with this fixed message.
-        if ! ko_capture_tool jq -e '
-             (type == "object" and length > 0)
-             and (to_entries | all(
-               (.key | (type == "string" and length > 0))
-               and (.value | (type == "object")
-                 and ((keys | sort) == ["context", "kubeconfig"])
-                 and (.kubeconfig | (type == "string" and length > 0))
-                 and (.context | (type == "string" and length > 0)))))
+        # Exactly one JSON document holding exactly the object the
+        # create action emits: jq slurps the whole input first, so
+        # length == 1 rejects a second document on the same line —
+        # jq without -s applies its filter to every document and -e
+        # reports only the last one, so a valid document following
+        # an invalid one used to pass. The two values must also be
+        # free of control characters: JSON escapes decode a
+        # single-line input into embedded CR/LF/NUL, and a decoded
+        # newline-only value would reach kubectl as an empty shell
+        # argument, selecting its default kubeconfig or context.
+        # jq's own diagnostics (which can quote input bytes) reach
+        # the log only sanitized through ko_capture_tool; a failed
+        # check is reported with this fixed message.
+        if ! ko_capture_tool jq -e -s '
+             length == 1
+             and (.[0]
+                  | (type == "object" and length > 0)
+                    and (to_entries
+                         | all((.key | type == "string" and length > 0)
+                               and (.value
+                                    | type == "object"
+                                      and ((keys | sort) == ["context", "kubeconfig"])
+                                      and (.kubeconfig
+                                           | type == "string" and length > 0
+                                             and (test("[[:cntrl:]]") | not))
+                                      and (.context
+                                           | type == "string" and length > 0
+                                             and (test("[[:cntrl:]]") | not))))))
            ' <<<"$INPUT_CLUSTERS" >/dev/null; then
-          echo "clusters input is not the create action's clusters output (expected a non-empty JSON object of {kubeconfig, context})" >&2
+          echo "clusters input is not the create action's clusters output (expected exactly one JSON document: a non-empty object of {kubeconfig, context} pairs of non-empty control-free strings)" >&2
+          exit 1
+        fi
+        # One provider per job, refused before any mutation below:
+        # the provider watches every kind cluster on the Docker
+        # daemon, so a second process would fight the first, and
+        # this action must refuse before it un-excludes a node or
+        # replaces a binary. The launch step repeats the check (a
+        # provider could appear between the two); this one keeps
+        # the refusal ahead of every mutation. The pattern matches
+        # the provider's process name on both runner platforms:
+        # Linux's kernel comm holds at most 15 characters, so the
+        # executable name survives only as its prefix
+        # ("cloud-provider-"), while macOS keeps the full basename
+        # ("cloud-provider-kind") — the optional tail makes one
+        # pattern cover both. pgrep -x compares process names only,
+        # so this script's own bash (comm "bash") can never match
+        # itself.
+        if pgrep -x 'cloud-provider-(k|kind)?' >/dev/null 2>&1; then
+          echo "a cloud-provider-kind provider is already running for this job (the provider watches every kind cluster on the daemon; only one provider per job)" >&2
           exit 1
         fi
 
@@ -196,22 +241,33 @@ runs:
         provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
         provider_bin="$provider_dir/cloud-provider-kind"
         provider_log="$provider_dir/provider.log"
-        provider_pidfile="$provider_dir/provider.pid"
         # One provider per job: it watches every kind cluster on the
-        # Docker daemon, so a second process would fight the first. The
-        # process scan (not the pidfile) is the check: it also refuses a
-        # provider this action did not start. The pattern matches the
-        # provider's process name on both runner platforms: Linux's
-        # kernel comm holds at most 15 characters, so the executable
-        # name survives only as its prefix ("cloud-provider-"), while
-        # macOS keeps the full basename ("cloud-provider-kind") — the
-        # optional tail makes one pattern cover both. pgrep -x compares
-        # process names only, so this script's own bash (comm "bash")
-        # can never match itself.
+        # Docker daemon, so a second process would fight the first.
+        # The validation step already refused this shape ahead of
+        # every mutation; the check repeats here because a provider
+        # could appear between the two, and this is the last gate
+        # before the launch. The pattern matches the provider's
+        # process name on both runner platforms: Linux's kernel comm
+        # holds at most 15 characters, so the executable name
+        # survives only as its prefix ("cloud-provider-"), while
+        # macOS keeps the full basename ("cloud-provider-kind") —
+        # the optional tail makes one pattern cover both. pgrep -x
+        # compares process names only, so this script's own bash
+        # (comm "bash") can never match itself.
         if pgrep -x 'cloud-provider-(k|kind)?' >/dev/null 2>&1; then
           echo "a cloud-provider-kind provider is already running for this job (the provider watches every kind cluster on the daemon; only one provider per job)" >&2
           exit 1
         fi
+        # Record the launch evidence BEFORE launching: the stop
+        # action signals a process or removes a container only when
+        # this record proves this pair launched a provider, and
+        # writing it ahead of the launch keeps stop authorized after
+        # an interrupted start or a crashed provider alike. Recording
+        # the executable's path lets stop verify every candidate
+        # process against this launch — a same-named unrelated
+        # executable must never be signaled. No PID file: nothing at
+        # runtime reads one.
+        printf '%s\n' "$provider_bin" >"$provider_dir/launched"
         provider_flags=(--gateway-channel disabled)
         # darwin only: upstream's auto-detection picks tunnel mode there,
         # which hard-errors without root; port-mapping mode is the
@@ -227,7 +283,6 @@ runs:
         # mutation the consumer did not request.
         nohup "$provider_bin" "${provider_flags[@]}" >>"$provider_log" 2>&1 &
         provider_pid=$!
-        printf '%s\n' "$provider_pid" >"$provider_pidfile"
         # The provider must not die on launch (a broken download, an
         # unreachable daemon): poll briefly, and if it died leave the
         # diagnosis to the captured log (the stop action emits it) and

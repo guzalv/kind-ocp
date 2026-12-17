@@ -7,13 +7,18 @@
 # action: the provider watches Docker, and stopping first avoids
 # reconciling against dying clusters.
 #
-# It stops the provider (graceful signal first, bounded wait, then
-# force), emits the captured provider log through the workflow-command
-# sanitizer, and removes the provider's load balancer containers — the
-# provider removes them itself on a graceful shutdown, and stop
-# guarantees the end state either way (a killed step, a crash). It fails
-# the job only when its own machinery fails, not when there was nothing
-# to stop.
+# It stops only the provider start launched: the launch marker start
+# records (the installed executable's path, under RUNNER_TEMP) before
+# launching is the evidence, and every candidate process is verified
+# against it through its own command line — a same-named unrelated
+# process is never signaled, and with no launch evidence no container
+# is removed either. Signaling is graceful first, bounded wait, then
+# force; the captured provider log is emitted through the
+# workflow-command sanitizer; and the provider's load balancer
+# containers are removed — the provider removes them itself on a
+# graceful shutdown, and stop guarantees the end state either way (a
+# killed step, a crash). It fails the job only when its own machinery
+# fails, not when there was nothing to stop.
 #
 # Security posture, same as the create action: no `${{ }}` inside any
 # `run:` script, `euo pipefail`, quoted expansions, and every tool byte
@@ -37,32 +42,64 @@ runs:
       run: |
         set -euo pipefail
         source "${ACTION_LIB:?ACTION_LIB is not set}"
-        # The provider is found by process name, not by the pidfile: a
-        # start killed between launch and the pidfile write still leaves
-        # a provider stop must reach, and a stale pidfile must never
-        # stop an unrelated recycled PID. The pattern matches the
-        # provider's process name on both runner platforms: Linux's
-        # kernel comm holds at most 15 characters, so the executable
-        # name survives only as its prefix ("cloud-provider-"), while
-        # macOS keeps the full basename ("cloud-provider-kind") — the
-        # optional tail makes one pattern cover both. pgrep -x compares
-        # process names only, so this script's own bash (comm "bash")
-        # can never match itself. A missing provider — start never ran,
-        # or it died with its step — is a no-op, not an error.
-        pids="$(pgrep -x 'cloud-provider-(k|kind)?' || true)"
+        provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        launch_marker="$provider_dir/launched"
+        # Evidence before action: stop signals nothing without proof
+        # that this pair launched a provider. Start writes the marker
+        # — the installed executable's path — BEFORE launching, so
+        # the evidence survives an interrupted start and a crashed
+        # provider alike. A missing or empty marker means no launch
+        # ever committed, and nothing on this runner is this
+        # action's to stop: a process sharing the provider's name
+        # and a container carrying the provider's label are
+        # somebody else's.
+        provider_exe="$(head -n 1 "$launch_marker" 2>/dev/null || true)"
+        if [ -z "$provider_exe" ]; then
+          echo "no cloud-provider-kind launch by this action to stop"
+          exit 0
+        fi
+        # Candidates by name, ownership by command line: pgrep -x
+        # finds every process whose name matches the recorded
+        # pattern — the pattern matches the provider's process name
+        # on both runner platforms (Linux's kernel comm holds at
+        # most 15 characters, so the executable name survives only
+        # as its prefix "cloud-provider-", while macOS keeps the
+        # full basename "cloud-provider-kind"; the optional tail
+        # makes one pattern cover both) — but a name is never
+        # proof: two unrelated executables can share the truncated
+        # Linux comm. A candidate is this action's provider only
+        # when its own command line names the executable the marker
+        # recorded; ps -p <pid> -o args= prints that command line
+        # on procps and BSD ps alike, and the match is a
+        # first-word prefix compare (the executable path may
+        # contain spaces). A candidate that already died is simply
+        # not owned; a stale marker cannot reach an innocent
+        # process this way.
+        owned_pids() {
+          local pid args
+          for pid in $(pgrep -x 'cloud-provider-(k|kind)?' || true); do
+            args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+            case "$args" in
+              "$provider_exe"|"$provider_exe "*) printf '%s\n' "$pid" ;;
+            esac
+          done
+        }
+        pids="$(owned_pids)"
         if [ -z "$pids" ]; then
           echo "no cloud-provider-kind process to stop"
           exit 0
         fi
         # Graceful first: the provider traps SIGTERM, cancels its
         # context, and removes its own load balancer containers; then a
-        # bounded wait, then force.
+        # bounded wait, then force. The wait rescans with the same
+        # ownership proof, so a same-named foreign process appearing
+        # mid-wait is neither awaited nor forced.
         for pid in $pids; do
           kill -TERM "$pid" 2>/dev/null || true
         done
         waited=0
         while [ "$waited" -lt 30 ]; do
-          pids="$(pgrep -x 'cloud-provider-(k|kind)?' || true)"
+          pids="$(owned_pids)"
           [ -z "$pids" ] && break
           sleep 1
           waited=$((waited + 1))
@@ -73,7 +110,7 @@ runs:
           done
           waited=0
           while [ "$waited" -lt 30 ]; do
-            pids="$(pgrep -x 'cloud-provider-(k|kind)?' || true)"
+            pids="$(owned_pids)"
             [ -z "$pids" ] && break
             sleep 1
             waited=$((waited + 1))
@@ -92,7 +129,18 @@ runs:
         set -euo pipefail
         source "${ACTION_LIB:?ACTION_LIB is not set}"
         provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        launch_marker="$provider_dir/launched"
         provider_log="$provider_dir/provider.log"
+        # The same evidence gate as the stop step, read from the same
+        # marker: without a recorded launch there is nothing here this
+        # action may delete — a container carrying the provider's label
+        # that predates this pair belongs to whoever created it (start
+        # writes the marker before launching, so a start that never
+        # reached the launch never authorizes a cleanup either).
+        if [ -z "$(head -n 1 "$launch_marker" 2>/dev/null || true)" ]; then
+          echo "no cloud-provider-kind launch by this action to clean up after"
+          exit 0
+        fi
         # The captured provider log reaches the runner log only through
         # the sanitizer: the provider is an untrusted output source like
         # kind-ocp, and its diagnostics can quote cluster and node
