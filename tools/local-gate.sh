@@ -105,7 +105,9 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 # gate survives the move unchanged.
 ACTIONS_DIR="$REPO/action"
 SELF_TEST_YML="$ACTIONS_DIR/self-test.yaml"
-if [ ! -d "$ACTIONS_DIR/create" ]; then
+if [ -d "$ACTIONS_DIR/create" ] && [ ! -f "$SELF_TEST_YML" ]; then
+  SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
+elif [ ! -d "$ACTIONS_DIR/create" ]; then
   ACTIONS_DIR="$REPO/.github/actions"
   SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
 fi
@@ -193,9 +195,11 @@ expected_step_id() {
 # run step must declare: one KEY=VALUE line per entry, the VALUE
 # verbatim from the action.yml. The gate asserts the actions carry
 # exactly this wiring and supplies test values for exactly these
-# keys; no expression is ever resolved. ACTION_LIB is the one
-# non-input mapping: the runner-resolved path of the shared lib,
-# carried as an environment value like every input.
+# keys; no expression is ever resolved. ACTION_LIB and
+# ACTION_INSTALLER are the non-input mappings: the runner-resolved
+# paths of the shared lib beside the action directories and of the
+# repository's root install.sh, carried as environment values like
+# every input.
 expected_step_env() {
   case "$1/$2" in
     create/"Validate the inputs")
@@ -203,6 +207,7 @@ expected_step_env() {
         'INPUT_CONFIG=${{ inputs.config }}' \
         'INPUT_KIND_OCP_VERSION=${{ inputs.kind_ocp_version }}' \
         'INPUT_GO_VERSION=${{ inputs.go_version }}' \
+        'INPUT_USE_RELEASE_BINARY=${{ inputs.use_release_binary }}' \
         'ACTION_LIB=${{ github.action_path }}/../lib.sh'
       ;;
     create/"Resolve the scope")
@@ -213,7 +218,9 @@ expected_step_env() {
     create/"Install kind-ocp" | delete/"Install kind-ocp")
       printf '%s\n' \
         'INPUT_KIND_OCP_VERSION=${{ inputs.kind_ocp_version }}' \
-        'ACTION_LIB=${{ github.action_path }}/../lib.sh'
+        'INPUT_USE_RELEASE_BINARY=${{ inputs.use_release_binary }}' \
+        'ACTION_LIB=${{ github.action_path }}/../lib.sh' \
+        'ACTION_INSTALLER=${{ github.action_path }}/../../../install.sh'
       ;;
     create/"Create the clusters")
       printf '%s\n' \
@@ -237,6 +244,7 @@ expected_step_env() {
         'INPUT_STATE_ROOT=${{ inputs.state_root }}' \
         'INPUT_KIND_OCP_VERSION=${{ inputs.kind_ocp_version }}' \
         'INPUT_GO_VERSION=${{ inputs.go_version }}' \
+        'INPUT_USE_RELEASE_BINARY=${{ inputs.use_release_binary }}' \
         'ACTION_LIB=${{ github.action_path }}/../lib.sh'
       ;;
     delete/"Delete the clusters")
@@ -321,7 +329,7 @@ $got"
     [ -n "$ref" ] || continue
     grep -Fxq "$ref" <<<"$env_keys" \
       || die "$yml: step '$name' references \$$ref, but its recorded env maps nothing onto it — composite run steps get no automatic INPUT_* variables and no ACTION_LIB, so the script would never see it on a real runner"
-  done < <(jq -r '.run' <<<"$step_json" | grep -oE '(INPUT_[A-Z0-9_]+|ACTION_LIB)' | sort -u || true)
+  done < <(jq -r '.run' <<<"$step_json" | grep -oE '(INPUT_[A-Z0-9_]+|ACTION_LIB|ACTION_INSTALLER)' | sort -u || true)
   declared_inputs="$(yq -r '.inputs // {} | keys | join("\n")' "$yml")"
   declared_ids="$(yq -r '[.runs.steps[] | select(.id != null) | .id] | join("\n")' "$yml")"
   while read -r val; do
@@ -338,12 +346,22 @@ $got"
           || die "$yml: the recorded env references $val, but no step declares the id '$sid'"
         ;;
       "$P_ACTION_PATH"*)
-        # The one github.action_path-derived value: the shared lib,
-        # one sibling up from each action, and it must exist.
-        [ "$val" = "$P_ACTION_PATH/../lib.sh" ] \
-          || die "$yml: the recorded env maps '$val', but github.action_path may only reference the shared lib as ../lib.sh"
-        [ -f "$ACTIONS_DIR/lib.sh" ] \
-          || die "$yml: ACTION_LIB points at the shared lib, but $ACTIONS_DIR/lib.sh does not exist"
+        case "$val" in
+          "$P_ACTION_PATH/../lib.sh")
+            [ -f "$ACTIONS_DIR/lib.sh" ] \
+              || die "$yml: ACTION_LIB points at the shared lib, but $ACTIONS_DIR/lib.sh does not exist"
+            ;;
+          "$P_ACTION_PATH/../../../install.sh")
+            # The repository's root installer, three levels up from
+            # the action directory in the final .github/actions/
+            # layout. It never moves with the actions, so the gate
+            # maps the reference onto the same repo-root file in the
+            # staged action/ layout.
+            [ -f "$REPO/install.sh" ] \
+              || die "$yml: ACTION_INSTALLER points at the repository's root install.sh, but $REPO/install.sh does not exist"
+            ;;
+          *) die "$yml: unsupported github.action_path reference '$val'" ;;
+        esac
         ;;
       *)
         die "internal: recorded env value is neither an inputs, steps, nor action_path reference: $val"
@@ -460,11 +478,13 @@ run_step() {
   # The supplied values must cover exactly the recorded key set.
   # Keys are taken per argument (values may span lines — the CR/LF
   # probe supplies one), so a missing or extra mapping is a gate-side
-  # bug, not a silent empty. ACTION_LIB is recorded wiring but is
-  # supplied by the harness itself (the staged lib's path — the
-  # gate-side equivalent of the runner-resolved mapping), never by
-  # the scenario, so it is not part of the caller-supplied set.
-  expected_keys="$(expected_step_env "$action" "$want" | sed 's/=.*//' | grep -v '^ACTION_LIB$' | LC_ALL=C sort)"
+  # bug, not a silent empty. ACTION_LIB and ACTION_INSTALLER are
+  # recorded wiring but are supplied by the harness itself (the
+  # staged lib's path, and the repo-root install.sh the final
+  # layout's action_path reference resolves to — the gate-side
+  # equivalent of the runner-resolved mappings), never by the
+  # scenario, so they are not part of the caller-supplied set.
+  expected_keys="$(expected_step_env "$action" "$want" | sed 's/=.*//' | grep -Ev '^ACTION_(LIB|INSTALLER)$' | LC_ALL=C sort)"
   supplied_keys="$(for kv in "$@"; do printf '%s\n' "${kv%%=*}"; done | LC_ALL=C sort)"
   [ "$expected_keys" = "$supplied_keys" ] \
     || die "run_step '$want': the supplied values must cover exactly the recorded env keys
@@ -481,12 +501,16 @@ $supplied_keys"
     done
     export GITHUB_OUTPUT="$out" GITHUB_PATH="$work/github-path"
     export GITHUB_RUN_ID="${CURRENT_RUN_ID:?CURRENT_RUN_ID is not set}" RUNNER_TEMP="$work/runner-temp"
-    # ACTION_LIB is supplied only when the step's recorded wiring
-    # maps it: a script that references it without the mapping must
-    # fail under set -u here exactly as it would on a real runner —
-    # an unconditional export would mask that bug.
+    # ACTION_LIB and ACTION_INSTALLER are supplied only when the
+    # step's recorded wiring maps them: a script that references
+    # either without the mapping must fail under set -u here exactly
+    # as it would on a real runner — an unconditional export would
+    # mask that bug.
     case "$(expected_step_env "$action" "$want")" in
       *ACTION_LIB=*) export ACTION_LIB="$ACTIONS_DIR/lib.sh" ;;
+    esac
+    case "$(expected_step_env "$action" "$want")" in
+      *ACTION_INSTALLER=*) export ACTION_INSTALLER="$REPO/install.sh" ;;
     esac
     # One shared GOPATH so the pinned-release download happens once.
     # GOBIN points at a directory the install steps must override
@@ -534,13 +558,15 @@ run_create_action() {
   config="$(with_input "$yml" config "$@")" || return 1
   version="$(with_input "$yml" kind_ocp_version "$@")" || return 1
   go_version="$(with_input "$yml" go_version "$@")" || return 1
+  local use_release_binary
+  use_release_binary="$(with_input "$yml" use_release_binary "$@")" || return 1
   local scope_prefix scope_root scope_env
   for step in "${CREATE_RUN_STEPS[@]}"; do
     case "$step" in
       "Validate the inputs")
         run_step create "$step" "$work" "" \
           "INPUT_CONFIG=$config" "INPUT_KIND_OCP_VERSION=$version" \
-          "INPUT_GO_VERSION=$go_version" || return $?
+          "INPUT_GO_VERSION=$go_version" "INPUT_USE_RELEASE_BINARY=$use_release_binary" || return $?
         ;;
       "Resolve the scope")
         run_step create "$step" "$work" "" \
@@ -556,7 +582,7 @@ run_create_action() {
         ;;
       "Install kind-ocp")
         run_step create "$step" "$work" "" \
-          "INPUT_KIND_OCP_VERSION=$version" || return $?
+          "INPUT_KIND_OCP_VERSION=$version" "INPUT_USE_RELEASE_BINARY=$use_release_binary" || return $?
         ;;
       "Create the clusters")
         run_step create "$step" "$work" "" \
@@ -581,21 +607,24 @@ run_create_action() {
 # the delete action's own install step), fed like the consumer's
 # if: always() pattern: create's outputs as inputs.
 run_delete_action() {
-  local work="$1" prefix="$2" state_root="$3" yml="$DELETE_YML" version go_version step
+  local work="$1" prefix="$2" state_root="$3" yml="$DELETE_YML" version go_version use_release_binary step
   CURRENT_RUN_ID="${RUN_ID}9"
   fresh_work "$work"
   version="$(declared_default "$yml" kind_ocp_version)" || return 1
   go_version="$(declared_default "$yml" go_version)" || return 1
+  use_release_binary="$(declared_default "$yml" use_release_binary)" || return 1
   for step in "${DELETE_RUN_STEPS[@]}"; do
     case "$step" in
       "Validate the inputs")
         run_step delete "$step" "$work" "" \
           "INPUT_PREFIX=$prefix" "INPUT_STATE_ROOT=$state_root" \
           "INPUT_KIND_OCP_VERSION=$version" "INPUT_GO_VERSION=$go_version" \
+          "INPUT_USE_RELEASE_BINARY=$use_release_binary" \
           || die "the delete action failed at '$step' (see the step log above)"
         ;;
       "Install kind-ocp")
-        run_step delete "$step" "$work" "" "INPUT_KIND_OCP_VERSION=$version" \
+        run_step delete "$step" "$work" "" \
+          "INPUT_KIND_OCP_VERSION=$version" "INPUT_USE_RELEASE_BINARY=$use_release_binary" \
           || die "the delete action failed at '$step' (see the step log above)"
         ;;
       "Delete the clusters")
@@ -742,10 +771,32 @@ $declared"
     || die "$DELETE_YML: the declared run steps and the gate's DELETE_RUN_STEPS differ:
 $declared"
   pass "the step arrays (the drivers' call sequence, iterated) equal the declared run steps, in order"
+  local yml default setup_if install_run
+  for action in create delete; do
+    yml="$ACTIONS_DIR/$action/action.yml"
+    default="$(yq -r '.inputs.use_release_binary.default // ""' "$yml")"
+    [ "$default" = false ] \
+      || die "$yml: use_release_binary must default to false, got '$default'"
+    setup_if="$(yq -r '.runs.steps[] | select(.name == "Set up Go") | .if // ""' "$yml")"
+    [ "$setup_if" = "inputs.use_release_binary != 'true'" ] \
+      || die "$yml: setup-go must run only when release-binary installation is not selected"
+    # Shape only: the executable branch contract (which installer
+    # runs, and what a checksum failure does) is probe 14 in smoke.
+    install_run="$(yq -r '.runs.steps[] | select(.name == "Install kind-ocp") | .run' "$yml")"
+    grep -Fq 'if [ "${INPUT_USE_RELEASE_BINARY:-false}" = true ]; then' <<<"$install_run" \
+      || die "$yml: the install step must branch on the opt-in input"
+    grep -Fq 'ko_run_tool sh "${ACTION_INSTALLER:?ACTION_INSTALLER is not set}"' <<<"$install_run" \
+      || die "$yml: the opt-in branch must run install.sh through the log wrapper"
+    grep -Fq -- '--version "${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"' <<<"$install_run" \
+      || die "$yml: the opt-in branch must pin the tag on install.sh"
+    grep -Fq 'ko_run_tool env GOBIN="$install_dir" go install' <<<"$install_run" \
+      || die "$yml: the default source-install branch is missing"
+  done
+  pass "source installation stays default; the opt-in branch reuses the repository's install.sh through the log wrapper"
 }
 
 gate_smoke() {
-  echo "=== smoke: exact step wiring; supplied/default inputs; reserved default prefix; input refusals; inert tool diagnostics"
+  echo "=== smoke: exact step wiring; supplied/default inputs; reserved default prefix; input refusals; inert tool diagnostics; the install step's branch contract"
   local create_yml="$CREATE_YML" delete_yml="$DELETE_YML"
 
   # 1. Static wiring, per step and per action — purely structural,
@@ -915,7 +966,8 @@ line2" || rc=$?
     "INPUT_CONFIG=cfg-missing
 ::set-output::prefix=pwned" \
     "INPUT_KIND_OCP_VERSION=$(declared_default "$create_yml" kind_ocp_version)" \
-    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" || rc=$?
+    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$create_yml" use_release_binary)" || rc=$?
   [ "$rc" -ne 0 ] || die "a config containing a newline was accepted"
   grep -q 'config must be a single line' "$tw/logs/"*cfg*Validate*.log \
     || die "the validation step failed without the expected config refusal (see $tw/logs)"
@@ -936,7 +988,8 @@ line2" || rc=$?
     "INPUT_CONFIG=" \
     "INPUT_KIND_OCP_VERSION=v0.1.1
 ::set-output::prefix=pwned" \
-    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" || rc=$?
+    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$create_yml" use_release_binary)" || rc=$?
   [ "$rc" -ne 0 ] || die "a kind_ocp_version containing a newline was accepted"
   grep -q 'kind_ocp_version may contain only' "$tw/logs/"*ver*Validate*.log \
     || die "the validation step failed without the expected kind_ocp_version refusal (see $tw/logs)"
@@ -947,7 +1000,8 @@ line2" || rc=$?
   run_step create "Validate the inputs" "$tw" "-gover" \
     "INPUT_CONFIG=" \
     "INPUT_KIND_OCP_VERSION=$(declared_default "$create_yml" kind_ocp_version)" \
-    "INPUT_GO_VERSION=1.27.4 ##[set-output name=pwned]x" || rc=$?
+    "INPUT_GO_VERSION=1.27.4 ##[set-output name=pwned]x" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$create_yml" use_release_binary)" || rc=$?
   [ "$rc" -ne 0 ] || die "a go_version carrying the legacy workflow-command introducer was accepted"
   grep -q 'go_version may contain only' "$tw/logs/"*gover*Validate*.log \
     || die "the validation step failed without the expected go_version refusal (see $tw/logs)"
@@ -955,6 +1009,37 @@ line2" || rc=$?
     die "the refused go_version was echoed to the log — a workflow-command injection surface:"$'\n'"$(cat "$tw/logs/"*gover*Validate*.log)"
   fi
   pass "kind_ocp_version and go_version are refused unless single tokens of the safe charset; the raw values never reach the log"
+
+  # 8b. Negative: a kind_ocp_version that is a safe token but not one
+  #     URL path (the token charset allows '/') is refused — the
+  #     opt-in install path interpolates the tag into install.sh's
+  #     download URL, so traversal or empty segments would address a
+  #     different path than the tag names. Fixed message, never the
+  #     raw value.
+  rc=0
+  run_step create "Validate the inputs" "$tw" "-tagshape" \
+    "INPUT_CONFIG=" \
+    "INPUT_KIND_OCP_VERSION=v0.4.4/../../evil" \
+    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$create_yml" use_release_binary)" || rc=$?
+  [ "$rc" -ne 0 ] || die "a kind_ocp_version carrying path traversal was accepted"
+  grep -q 'kind_ocp_version must be a release tag' "$tw/logs/"*tagshape*Validate*.log \
+    || die "the validation step failed without the expected release-tag refusal (see $tw/logs)"
+  if grep -q 'evil' "$tw/logs/"*tagshape*Validate*.log; then
+    die "the refused tag was echoed to the log — a workflow-command injection surface:"$'\n'"$(cat "$tw/logs/"*tagshape*Validate*.log)"
+  fi
+  pass "a kind_ocp_version that is not one URL path is refused; the raw value never reaches the log"
+
+  rc=0
+  run_step create "Validate the inputs" "$tw" "-release-bool" \
+    "INPUT_CONFIG=" \
+    "INPUT_KIND_OCP_VERSION=$(declared_default "$create_yml" kind_ocp_version)" \
+    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=maybe" || rc=$?
+  [ "$rc" -ne 0 ] || die "use_release_binary accepted a non-boolean value"
+  grep -q 'use_release_binary must be true or false' "$tw/logs/"*-release-bool*Validate*.log \
+    || die "the boolean input refusal did not use its fixed error message"
+  pass "use_release_binary accepts only true or false"
 
   # 9. Negative: delete's validation step refuses a multiline
   #     prefix and a multiline state_root before kind-ocp runs.
@@ -965,7 +1050,8 @@ line2" || rc=$?
     "INPUT_PREFIX=ko-inject
 ::set-output::prefix=pwned" "INPUT_STATE_ROOT=" \
     "INPUT_KIND_OCP_VERSION=$(declared_default "$delete_yml" kind_ocp_version)" \
-    "INPUT_GO_VERSION=$(declared_default "$delete_yml" go_version)" || rc=$?
+    "INPUT_GO_VERSION=$(declared_default "$delete_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$delete_yml" use_release_binary)" || rc=$?
   [ "$rc" -ne 0 ] || die "delete accepted a prefix containing a newline"
   grep -q 'prefix must be a single line' "$tw/logs/"*delpfx*Validate*.log \
     || die "delete failed without the expected prefix refusal (see $tw/logs)"
@@ -977,7 +1063,8 @@ line2" || rc=$?
     "INPUT_PREFIX=delguard" "INPUT_STATE_ROOT=$tw/root-a
 ::set-output::state_root=pwned" \
     "INPUT_KIND_OCP_VERSION=$(declared_default "$delete_yml" kind_ocp_version)" \
-    "INPUT_GO_VERSION=$(declared_default "$delete_yml" go_version)" || rc=$?
+    "INPUT_GO_VERSION=$(declared_default "$delete_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$delete_yml" use_release_binary)" || rc=$?
   [ "$rc" -ne 0 ] || die "delete accepted a state_root containing a newline"
   grep -q 'state_root must be a single line' "$tw/logs/"*delroot*Validate*.log \
     || die "delete failed without the expected state_root refusal (see $tw/logs)"
@@ -1136,6 +1223,144 @@ FAKE_KO
   grep -q 'prefix input is required' "$dlw/logs/"*Delete*.log \
     || die "delete failed without the expected required-prefix error (see $dlw/logs)"
   pass "delete refuses a missing prefix (required input enforced through the mapping)"
+
+  # 14. The install step's branch contract, executable on BOTH
+  #     actions' real step scripts: the default installs from source
+  #     (only go runs), the opt-in installs only through the
+  #     repository's install.sh (which checksum-verifies against a
+  #     local file:// fixture release tree), and a corrupted asset
+  #     fails the step without any go fallback and without publishing
+  #     GITHUB_PATH. A recording go stand-in and a recording sh
+  #     stand-in sit on PATH: the markers are the proof of which
+  #     installer each branch invoked, and the sh stand-in restores
+  #     the fixture base the step itself clears (install.sh's
+  #     KIND_OCP_INSTALL_BASE test hook) before exec'ing the real sh
+  #     on the real installer — and records a leak if the step failed
+  #     to clear an ambient base — so the platform mapping, exact-tag
+  #     URLs, and checksum gate under test stay the repository's own
+  #     code. Platform, pin, and manifest behavior live in
+  #     tools/release/install_test.go.
+  local fiw fdir fakes tag="v9.8.7" fpayload fos farch fasset
+  local iw mgod msh bin rc=0
+  case "$(uname -s)" in Darwin) fos=darwin ;; Linux) fos=linux ;; *) die "the install probe needs Darwin or Linux" ;; esac
+  case "$(uname -m)" in x86_64) farch=amd64 ;; arm64 | aarch64) farch=arm64 ;; *) die "the install probe needs a published architecture" ;; esac
+  fasset="kind-ocp-$fos-$farch"
+  fiw="$GATE_ROOT/smoke-install-branch"
+  fdir="$fiw/releases/download/$tag"
+  mkdir -p "$fdir"
+  fpayload="install-fixture kind-ocp $tag $fasset"$'\n'
+  printf '%s' "$fpayload" >"$fdir/$fasset"
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$(sha256sum "$fdir/$fasset" | awk '{print $1}')" "$fasset" >"$fdir/SHA256SUMS"
+  else
+    printf '%s  %s\n' "$(shasum -a 256 "$fdir/$fasset" | awk '{print $1}')" "$fasset" >"$fdir/SHA256SUMS"
+  fi
+  fakes="$fiw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/go" <<'FAKE_GO'
+#!/usr/bin/env bash
+# Recording go stand-in: its marker is the probe's only proof of a
+# source-install invocation, so a fallback after a verification
+# failure cannot hide.
+printf '%s\n' "$*" >>"${KO_GO_STUB_MARKER:?KO_GO_STUB_MARKER is not set}"
+exit "${KO_FAKE_GO_EXIT:-0}"
+FAKE_GO
+  cat >"$fakes/sh" <<'FAKE_SH'
+#!/bin/sh
+# Recording sh stand-in. The step under test clears the fixture base
+# install.sh would read, so it is restored here before exec'ing the
+# real sh on the real installer: the download and its checksum gate
+# stay the repository's own code, only the release host is a fixture.
+# A leak line records that the step did NOT clear the base — an
+# ambient value from the calling workflow must not redirect the
+# download.
+printf '%s\n' "$*" >>"${KO_SH_STUB_MARKER:?KO_SH_STUB_MARKER is not set}"
+[ -z "${KIND_OCP_INSTALL_BASE:-}" ] || printf 'leaked base\n' >>"${KO_SH_STUB_MARKER}"
+KIND_OCP_INSTALL_BASE="${STEP_TEST_FIXTURE_BASE:?STEP_TEST_FIXTURE_BASE is not set}" \
+  exec /bin/sh "$@"
+FAKE_SH
+  chmod +x "$fakes/go" "$fakes/sh"
+  export STEP_TEST_FIXTURE_BASE="file://$fiw/releases"
+  for action in create delete; do
+    # Default: only go runs, with the pinned module, and the bin dir
+    # is published.
+    iw="$GATE_ROOT/smoke-install-$action-default"
+    fresh_work "$iw"
+    mgod="$iw/go-invoked" msh="$iw/sh-invoked"
+    export KO_GO_STUB_MARKER="$mgod" KO_SH_STUB_MARKER="$msh"
+    CURRENT_RUN_ID="$rid"
+    rc=0
+    GATE_PATH_PREPEND="$fakes"
+    run_step "$action" "Install kind-ocp" "$iw" "-install-default" \
+      "INPUT_KIND_OCP_VERSION=v0.4.4" "INPUT_USE_RELEASE_BINARY=false" || rc=$?
+    unset GATE_PATH_PREPEND
+    [ "$rc" -eq 0 ] || die "the default install step failed (see $iw/logs)"
+    [ -s "$mgod" ] || die "the default branch never invoked go"
+    grep -Fq -- 'install github.com/stackrox/kind-ocp/cmd/kind-ocp@v0.4.4' "$mgod" \
+      || die "the default branch's go invocation did not carry the pinned module: $(cat "$mgod")"
+    [ ! -e "$msh" ] || die "the default branch invoked the release installer"
+    [ "$(cat "$iw/github-path")" = "$iw/runner-temp/kind-ocp-bin" ] \
+      || die "the default branch did not publish exactly the bin dir: $(cat "$iw/github-path")"
+
+    # Opt-in: only install.sh runs — tag and bin dir pinned on it,
+    # ambient base cleared — and it installs the checksum-verified
+    # fixture binary into the published bin dir.
+    iw="$GATE_ROOT/smoke-install-$action-release"
+    fresh_work "$iw"
+    mgod="$iw/go-invoked" msh="$iw/sh-invoked"
+    export KO_GO_STUB_MARKER="$mgod" KO_SH_STUB_MARKER="$msh" KIND_OCP_INSTALL_BASE="ambient-poison-base"
+    KO_FAKE_GO_EXIT=44
+    export KO_FAKE_GO_EXIT
+    rc=0
+    GATE_PATH_PREPEND="$fakes"
+    run_step "$action" "Install kind-ocp" "$iw" "-install-release" \
+      "INPUT_KIND_OCP_VERSION=$tag" "INPUT_USE_RELEASE_BINARY=true" || rc=$?
+    unset GATE_PATH_PREPEND KO_FAKE_GO_EXIT KIND_OCP_INSTALL_BASE
+    [ "$rc" -eq 0 ] || die "the opt-in install step failed against the fixture (see $iw/logs)"
+    [ -s "$msh" ] || die "the opt-in branch never invoked the release installer"
+    grep -Fq -- "--version $tag" "$msh" \
+      || die "the opt-in branch did not pin the tag on install.sh: $(cat "$msh")"
+    grep -Fq -- "--bin-dir $iw/runner-temp/kind-ocp-bin" "$msh" \
+      || die "the opt-in branch did not pin the bin dir on install.sh: $(cat "$msh")"
+    if grep -q 'leaked base' "$msh"; then
+      die "the opt-in branch let an ambient KIND_OCP_INSTALL_BASE reach the installer"
+    fi
+    [ ! -e "$mgod" ] || die "the opt-in branch invoked go"
+    [ "$(cat "$iw/github-path")" = "$iw/runner-temp/kind-ocp-bin" ] \
+      || die "the opt-in branch did not publish exactly the bin dir: $(cat "$iw/github-path")"
+    bin="$iw/runner-temp/kind-ocp-bin/kind-ocp"
+    [ -x "$bin" ] || die "the verified binary was not installed executable"
+    cmp -s "$bin" "$fdir/$fasset" \
+      || die "the installed bytes are not the checksum-verified fixture asset"
+
+    # Corrupted asset: the step fails, nothing is installed, go is
+    # never invoked, and GITHUB_PATH is never written.
+    printf 'tampered asset bytes that cannot verify\n' >"$fdir/$fasset"
+    iw="$GATE_ROOT/smoke-install-$action-corrupt"
+    fresh_work "$iw"
+    mgod="$iw/go-invoked" msh="$iw/sh-invoked"
+    export KO_GO_STUB_MARKER="$mgod" KO_SH_STUB_MARKER="$msh" KIND_OCP_INSTALL_BASE="ambient-poison-base"
+    KO_FAKE_GO_EXIT=44
+    export KO_FAKE_GO_EXIT
+    rc=0
+    GATE_PATH_PREPEND="$fakes"
+    run_step "$action" "Install kind-ocp" "$iw" "-install-corrupt" \
+      "INPUT_KIND_OCP_VERSION=$tag" "INPUT_USE_RELEASE_BINARY=true" || rc=$?
+    unset GATE_PATH_PREPEND KO_FAKE_GO_EXIT KIND_OCP_INSTALL_BASE
+    [ "$rc" -ne 0 ] || die "a corrupted release asset installed successfully"
+    grep -q 'checksum mismatch' "$iw/logs/"*install-corrupt*Install*.log \
+      || die "the corrupted run's failure does not name the checksum mismatch (see $iw/logs)"
+    [ -s "$msh" ] || die "the corrupted run never invoked the release installer"
+    [ ! -e "$mgod" ] || die "the failed verification fell back to go install"
+    [ ! -s "$iw/github-path" ] \
+      || die "the failed verification still published GITHUB_PATH: $(cat "$iw/github-path")"
+    [ ! -e "$iw/runner-temp/kind-ocp-bin/kind-ocp" ] \
+      || die "a binary was installed despite the checksum mismatch"
+    # Restore the verifying asset for the next action's runs.
+    printf '%s' "$fpayload" >"$fdir/$fasset"
+  done
+  unset KO_GO_STUB_MARKER KO_SH_STUB_MARKER STEP_TEST_FIXTURE_BASE
+  pass "install step branch contract (both actions): default invokes only go; opt-in invokes only install.sh with tag and bin dir pinned and the ambient base cleared; a corrupted asset fails without go fallback or GITHUB_PATH"
 }
 
 gate_e2e() {
