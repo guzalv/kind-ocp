@@ -447,6 +447,59 @@ func TestRunFailsWhenAReleasedTagDigestIsMissing(t *testing.T) {
 	}
 }
 
+// TestRunFailLoudSanitizesUpstreamDetailText pins the stderr half of
+// the report's escaping contract (the security gate's finding on
+// c20985e): the fail-loud refusal repeats the failing details on
+// stderr, outside render's sanitization, and those details carry
+// upstream-derived text — a released tag's tar member name, which a
+// tag author controls. A member name forging a runner workflow
+// command after a raw newline, a terminal escape, and a legacy ##[
+// sequence reaches the error and the report only in their escaped
+// forms, while the formatter's own line breaks survive.
+func TestRunFailLoudSanitizesUpstreamDetailText(t *testing.T) {
+	tr := cannedSourcesTransport(t)
+	// Still a scanned member: the name ends in ".go" and is not a
+	// test file; everything before the suffix is the forged payload.
+	forgedFile := "internal/layers/machineconfig/\n::error::title=forged\x1b[31m##[error]also forged\npins.go"
+	manifestURL, _, _, err := digestcheck.PinnedDigestURL(releaseTagFixtureRefA)
+	if err != nil {
+		t.Fatalf("the fixture ref does not parse: %v", err)
+	}
+	tr.files[manifestURL] = fakeResponse{status: 404, body: `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`}
+	tr.files[fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1)] = fakeResponse{status: 200, body: tagsPage("v9.8.7")}
+	tr.files[kindOCPTarballURL+"v9.8.7"] = fakeResponse{status: 200, body: tagTarball("v9.8.7", map[string]string{
+		forgedFile: tagGoSource(releaseTagFixtureRefA, ""),
+	})}
+
+	var b strings.Builder
+	err = run(context.Background(), &b, nil, realRepoFiles(), tr)
+	if err == nil {
+		t.Fatal("run exited nil with a dead released-tag digest, want the fail-loud refusal")
+	}
+	escaped := "internal/layers/machineconfig/\\u000a::error::title=forged\\u001b[31m\\#\\#[error]also forged\\u000apins.go"
+	if !strings.Contains(err.Error(), escaped) {
+		t.Errorf("the refusal does not carry the member name in its escaped form:\n%s", err)
+	}
+	got := b.String()
+	if !strings.Contains(got, escaped) {
+		t.Errorf("the report does not carry the member name in its escaped form; got:\n%s", firstLines(got))
+	}
+	// No raw forging sequence survives in either output.
+	for _, forged := range []string{"machineconfig/\n::error::", "\x1b[31m", "##[error]"} {
+		if strings.Contains(err.Error(), forged) {
+			t.Errorf("the refusal carries the raw forged sequence %q:\n%s", forged, err)
+		}
+		if strings.Contains(got, forged) {
+			t.Errorf("the report carries the raw forged sequence %q; got:\n%s", forged, firstLines(got))
+		}
+	}
+	// The formatter's own line breaks survive: the header ends and
+	// the first detail starts on the next line.
+	if !strings.Contains(err.Error(), "every workload that must pull one fails (the full report is above):\nreleased tag v9.8.7") {
+		t.Errorf("the refusal does not keep its own line break before the first detail:\n%s", err)
+	}
+}
+
 // TestRunFailsWhenAReleasedTagPairDigestIsMissing pins the
 // review-found coverage hole: a released tag's deployed pin can live
 // as a Floating/Digest pair in a pin table (v0.4.4's monitoring

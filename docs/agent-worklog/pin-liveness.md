@@ -7,6 +7,31 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Security rework on PR #30: fail-loud stderr details sanitized (round run_00mxrn7osr_be3db47604d2)
+
+**Status:** Landed on the round branch  **Commits:** this rework's commit
+
+### What
+- The security gate's medium finding on c20985e: the fail-loud
+  refusal repeated the failing details on stderr raw, outside
+  render's escaping, and the details carry upstream-derived text —
+  a released tag's tar member names, which a tag author controls.
+  A forged member name could forge lines in the CI job log when a
+  pin reported missing or unpullable. main.go's fail-loud pass now
+  runs each detail through the report's own `sanitizeForReport`
+  before joining; the join's and the template's line breaks are the
+  formatter's own and stay literal. Log integrity only — the
+  nightly's token is read-only.
+
+### Testing / verification
+- New regression TestRunFailLoudSanitizesUpstreamDetailText: a
+  forged member name (`\n::error::`, ESC, `##[`) reaches the
+  returned error and the rendered report only in their escaped
+  forms. Verified it fails on the unfixed pass (raw forged lines on
+  stderr) before landing the fix.
+- `go test -count=1 ./...` green, `make lint` 0 issues,
+  vet/gofmt clean.
+
 ## 2026-12-17 — Second review rework on PR #30: OLM operator image attributed per tag, lowercase pairs read, phantom pairs closed (round run_00mxrn7osr_be3db47604d2)
 
 **Status:** Landed on the round branch  **Commits:** this rework's commit

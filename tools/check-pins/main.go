@@ -119,7 +119,11 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 	// The report is complete; fail loudly over any pinned image
 	// digest that no longer resolves. The report itself stays
 	// advisory about drift and unknowns — this pass reads only the
-	// existence gate's two failing states.
+	// existence gate's two failing states. The details carry
+	// upstream-derived text (a released tag's source-file path) and
+	// land on stderr, outside render's escaping, so each is
+	// sanitized the same way; the newlines the join and the template
+	// add below are the formatter's own and stay literal.
 	var unresolvable []string
 	for _, e := range entries {
 		switch e.outcome.state {
@@ -127,7 +131,7 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 			for _, d := range e.outcome.details {
 				switch d.kind {
 				case driftMissingDigest, driftUnpullableDigest:
-					unresolvable = append(unresolvable, d.text)
+					unresolvable = append(unresolvable, sanitizeForReport(d.text))
 				}
 			}
 		}
