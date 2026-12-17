@@ -31,23 +31,28 @@ package integration
 //     workflow — and the nightly cron itself is pinned;
 //   - the permission grant is exactly the workflow-level
 //     contents: read; a job-level if is banned (it can skip the
-//     whole job while the workflow stays green) and so is a
-//     job-level permissions override (it replaces the grant
-//     wholesale);
+//     whole job while the workflow stays green) and so are
+//     job-level continue-on-error (it lets the run pass while the
+//     job is red, hiding a failed diagnostics or teardown
+//     assertion) and a job-level permissions override (it replaces
+//     the grant wholesale);
 //   - one job, one pinned 30-minute budget, on ubuntu-latest — the
 //     hosted-Linux proof the local gate cannot provide;
-//   - the sabotage-verify step's body keeps kind-ocp verify's output
-//     in the runner-local file (the pinned redirect), so nothing is
-//     published before the diagnostics step has checked it;
 //   - no ${{ }} inside a run: script (values cross through env:
 //     mappings, never script language);
 //   - every run: script parses under bash -n, so a typo'd leg fails
 //     here, not at the nightly's first dispatch.
-// The diagnostics assert's actual script is executed against
-// synthetic logs by TestSelfTestDiagnosticsScript: the evidence must
-// bind to ONE FAIL row, the credential check runs before anything
-// from the file is published, and only the checked, neutralized row
-// is echoed.
+// Two steps' actual scripts are executed, never pinned as text:
+// TestSelfTestVerifyConfinement runs the sabotage-verify step against
+// a stub kind-ocp — the tool's exit status must survive to the step,
+// the step's own output must stay empty, and both of the tool's
+// streams must land in the runner-local capture — so any shape that
+// leaks unchecked tool output (a tee, a failure-time replay of the
+// capture) fails the test where a fragment pin would pass.
+// TestSelfTestDiagnosticsScript runs the diagnostics assert against
+// synthetic logs: the evidence must bind to ONE FAIL row, the
+// credential check runs before anything from the file is published,
+// and only the checked, neutralized row is echoed.
 
 import (
 	"errors"
@@ -86,22 +91,17 @@ const (
 	// two never collide on a runner burst. Retuning it is a contract
 	// change that moves this constant in the same commit.
 	selfTestNightlyCron = "41 4 * * *"
-
-	// selfTestVerifyRedirect pins the sabotage-verify step's
-	// publication posture: both output streams land in the
-	// runner-local file the diagnostics step checks before any of
-	// its text is published. Any other sink — a pipe that copies to
-	// the step log included — publishes unchecked tool output.
-	selfTestVerifyRedirect = `>"${RUNNER_TEMP:?RUNNER_TEMP is not set}/sabotage-verify.log" 2>&1`
 )
 
 // selfTestStepSpec is one pinned step of the self-test job: what the
 // step must declare for name, id, uses, if:, continue-on-error, and
 // with. The empty string pins absence; a nil with pins no with block
-// at all. Run bodies are not pinned — the hosted run proves behavior
-// — but they must parse (bash -n below) and carry no ${{ }}, and the
-// sabotage-verify step's redirect is pinned (selfTestVerifyRedirect)
-// because publication safety cannot wait for a nightly to prove it.
+// at all. Run bodies are not pinned as text — the hosted run proves
+// behavior — but they must parse (bash -n below), carry no ${{ }},
+// and the sabotage-verify and diagnostics steps' scripts are
+// executed against stubs (TestSelfTestVerifyConfinement,
+// TestSelfTestDiagnosticsScript) because publication safety cannot
+// wait for a nightly to prove it.
 type selfTestStepSpec struct {
 	name            string
 	id              string
@@ -181,15 +181,17 @@ type selfTestStepShape struct {
 }
 
 // selfTestJobShape and selfTestShape are the subsets of a workflow
-// job and document the guard asserts. If and Permissions stay
-// `any`/map so a job-level `if: false` (a boolean GitHub accepts and
-// honors as skip) decodes as a present value, not a decode error.
+// job and document the guard asserts. If, ContinueOnError, and
+// Permissions stay `any`/map so a job-level `if: false` or
+// `continue-on-error: false` (booleans GitHub accepts and honors)
+// decodes as a present value, not a decode error.
 type selfTestJobShape struct {
-	RunsOn         string              `yaml:"runs-on"`
-	If             any                 `yaml:"if"`
-	Permissions    map[string]string   `yaml:"permissions"`
-	TimeoutMinutes any                 `yaml:"timeout-minutes"`
-	Steps          []selfTestStepShape `yaml:"steps"`
+	RunsOn          string              `yaml:"runs-on"`
+	If              any                 `yaml:"if"`
+	ContinueOnError any                 `yaml:"continue-on-error"`
+	Permissions     map[string]string   `yaml:"permissions"`
+	TimeoutMinutes  any                 `yaml:"timeout-minutes"`
+	Steps           []selfTestStepShape `yaml:"steps"`
 }
 
 type selfTestShape struct {
@@ -301,11 +303,16 @@ func checkSelfTestContract(body string) []string {
 	}
 	// The job is pinned to RUN, unconditionally: a job-level if can
 	// skip the whole self-test while the workflow stays green (GitHub
-	// records a skipped job, not a red one), and a job-level
-	// permissions override replaces the workflow-level grant
-	// wholesale — either silently voids the checks above.
+	// records a skipped job, not a red one), a job-level
+	// continue-on-error lets the run pass when the job itself fails
+	// (hiding a failed diagnostics or teardown assertion), and a
+	// job-level permissions override replaces the workflow-level
+	// grant wholesale — each silently voids the checks above.
 	if job.If != nil {
 		addf("job %s: a job-level if is banned — it can skip the whole self-test while the workflow stays green; the job must run on every dispatch and nightly, got %v", selfTestJobName, job.If)
+	}
+	if job.ContinueOnError != nil {
+		addf("job %s: a job-level continue-on-error is banned — it lets the workflow run pass when the self-test job fails, hiding a failed diagnostics or teardown assertion, got %v", selfTestJobName, job.ContinueOnError)
 	}
 	if job.Permissions != nil {
 		addf("job %s: a job-level permissions override is banned — it replaces the workflow-level contents: read wholesale, got %v", selfTestJobName, job.Permissions)
@@ -355,25 +362,10 @@ func checkSelfTestContract(body string) []string {
 		}
 	}
 
-	// The sabotage-verify step's body keeps kind-ocp verify's output
-	// OFF the step log: both streams land in the runner-local file
-	// the diagnostics step checks before publishing anything from
-	// it. A pipe that copies to the step log (or any other sink)
-	// publishes raw tool bytes before that check runs; the step still
-	// fails with the tool's own exit status under set -e, so nothing
-	// about the real failure is lost.
-	for i, spec := range selfTestSteps {
-		if spec.id != "sabotage-verify" || i >= len(job.Steps) {
-			continue
-		}
-		if !strings.Contains(job.Steps[i].Run, selfTestVerifyRedirect) {
-			addf("job %s: the sabotage-verify step must redirect both output streams into the runner-local sabotage-verify.log (pinned fragment %q) — nothing from kind-ocp verify may reach the step log before the diagnostics step has checked the file", selfTestJobName, selfTestVerifyRedirect)
-		}
-	}
-
-	// Run bodies otherwise stay unpinned (the hosted run proves
-	// behavior; TestSelfTestDiagnosticsScript executes the
-	// diagnostics step's own script), but they must not carry ${{ }}
+	// Run bodies otherwise stay unpinned as text (the hosted run
+	// proves behavior; TestSelfTestVerifyConfinement and
+	// TestSelfTestDiagnosticsScript execute the verify and
+	// diagnostics steps' own scripts), but they must not carry ${{ }}
 	// (values cross through env: mappings, never script language)
 	// and must parse under bash -n.
 	for i, s := range job.Steps {
@@ -493,13 +485,13 @@ func TestSelfTestContractMutations(t *testing.T) {
 		{name: "workflow permissions escalated", from: "permissions:\n  contents: read\n", to: "permissions:\n  contents: write\n", want: "exactly contents: read"},
 		{name: "job-level permissions override appears", from: "    timeout-minutes: 30\n", to: "    timeout-minutes: 30\n    permissions:\n      contents: write\n", want: "job-level permissions override is banned"},
 		{name: "job-level if skips the job", from: "    timeout-minutes: 30\n", to: "    timeout-minutes: 30\n    if: false\n", want: "job-level if is banned"},
+		{name: "job-level continue-on-error greens a failed job", from: "    timeout-minutes: 30\n", to: "    timeout-minutes: 30\n    continue-on-error: true\n", want: "job-level continue-on-error is banned"},
 		{name: "continue-on-error added to the sabotage step", from: "        id: sabotage\n", to: "        id: sabotage\n        continue-on-error: true\n", want: "breaks the pinned step shape"},
 		{name: "continue-on-error dropped from the verify step", from: "        continue-on-error: true\n", to: "", want: "breaks the pinned step shape"},
 		{name: "continue-on-error: false on the verify step", from: "continue-on-error: true", to: "continue-on-error: false", want: "breaks the pinned step shape"},
 		{name: "the fail-closed step's sabotage guard dropped", from: "if: always() && steps.sabotage.outcome == 'success' && steps.sabotage-verify.outcome != 'failure'", to: "if: always() && steps.sabotage-verify.outcome != 'failure'", want: "breaks the pinned step shape"},
 		{name: "the diagnostics step's condition inverted", from: "if: always() && steps.sabotage-verify.outcome == 'failure'", to: "if: always() && steps.sabotage-verify.outcome == 'success'", want: "breaks the pinned step shape"},
 		{name: "the verify step's id renamed", from: "id: sabotage-verify", to: "id: sabotage-verify-renamed", want: "breaks the pinned step shape"},
-		{name: "the verify step publishes its raw output again", from: selfTestVerifyRedirect, to: "| tee \"${RUNNER_TEMP:?RUNNER_TEMP is not set}/sabotage-verify.log\"", want: "must redirect both output streams"},
 		{name: "the delete step's always() dropped", from: "        if: always() && steps.create.outputs.prefix != ''\n", to: "", want: "breaks the pinned step shape"},
 		{name: "the deletion assert no longer checks the delete outcome", from: "if: always() && steps.delete.outcome == 'success'", to: "if: always()", want: "breaks the pinned step shape"},
 		{name: "job timeout dropped", from: "    timeout-minutes: 30\n", to: "", want: "timeout-minutes must be exactly 30"},
@@ -529,6 +521,111 @@ func TestSelfTestContractMutations(t *testing.T) {
 	}
 }
 
+// selfTestStepRun returns the run: script of the named step in the
+// workflow body readSelfTestWorkflow serves, decoded through the
+// same projection the contract check uses (selfTestShape) — never a
+// second, drifting one.
+func selfTestStepRun(t *testing.T, body []byte, stepName string) string {
+	t.Helper()
+	var wf selfTestShape
+	if err := yaml.Unmarshal(body, &wf); err != nil {
+		t.Fatalf("the self-test workflow must parse as YAML: %v", err)
+	}
+	job, ok := wf.Jobs[selfTestJobName]
+	if !ok {
+		t.Fatalf("job %s is missing from the workflow", selfTestJobName)
+	}
+	for _, s := range job.Steps {
+		if s.Name != stepName {
+			continue
+		}
+		if s.Run == "" {
+			t.Fatalf("step %q carries no run: script — the pinned step table and this test must move together", stepName)
+		}
+		return s.Run
+	}
+	t.Fatalf("step %q is missing from the workflow — the pinned step table and this test must move together", stepName)
+	return ""
+}
+
+// TestSelfTestVerifyConfinement executes the sabotage-verify step's
+// real script with a stub kind-ocp on PATH, so the step's
+// publication posture is proven behaviorally, not pinned as text:
+// the stub's distinctive failure must leave the step's own exit
+// status intact (GitHub records it as the failed step outcome), the
+// step's combined output empty (nothing the tool printed reaches a
+// log), and both of the stub's output streams in the runner-local
+// capture the diagnostics step checks before publishing anything
+// from it. A script that tees, replays the capture on failure,
+// redirects one stream only, or masks the exit status fails one of
+// the three asserts — a fragment pin would accept the first two.
+// The verify and diagnostics steps stay separate steps: GitHub must
+// record the failed step outcome before the diagnostics step reads
+// it, and only the real two-step shape proves that.
+func TestSelfTestVerifyConfinement(t *testing.T) {
+	body, err := readSelfTestWorkflow(selfTestStagedPath, selfTestPlacedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := selfTestStepRun(t, body, "Verify the sabotaged prefix (expected to fail)")
+
+	const (
+		stubStdout = "stub-verify-stdout-row"
+		stubStderr = "stub-verify-stderr-row"
+		stubStatus = 37 // distinctive: neither 0 nor 1, so a wrapper's exit cannot pass for the tool's
+	)
+	dir := t.TempDir()
+	stubDir := filepath.Join(dir, "stub-bin")
+	if err := os.Mkdir(stubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := fmt.Sprintf("#!/bin/sh\necho %s\necho %s >&2\nexit %d\n", stubStdout, stubStderr, stubStatus)
+	if err := os.WriteFile(filepath.Join(stubDir, "kind-ocp"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// The step's env: PREFIX and STATE_ROOT satisfy the script's
+	// set -u; RUNNER_TEMP names the capture directory; PATH puts the
+	// stub kind-ocp ahead of any real one.
+	var env []string
+	for _, kv := range os.Environ() {
+		switch {
+		case strings.HasPrefix(kv, "PATH="), strings.HasPrefix(kv, "PREFIX="), strings.HasPrefix(kv, "RUNNER_TEMP="), strings.HasPrefix(kv, "STATE_ROOT="):
+		default:
+			env = append(env, kv)
+		}
+	}
+	env = append(env,
+		"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"PREFIX=st3",
+		"STATE_ROOT="+dir,
+		"RUNNER_TEMP="+dir,
+	)
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+
+	// The step fails with the tool's own exit status.
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != stubStatus {
+		t.Errorf("the step must fail with the stub's own exit status %d (GitHub records it as the failed step outcome), err=%v, output:\n%s", stubStatus, err, out)
+	}
+	// Nothing from the tool reaches the step log.
+	if len(out) != 0 {
+		t.Errorf("the step log must stay empty — the tool's output is published before the diagnostics step has checked it; output:\n%s", out)
+	}
+	// Both output streams land in the runner-local capture.
+	capture, err := os.ReadFile(filepath.Join(dir, "sabotage-verify.log"))
+	if err != nil {
+		t.Fatalf("reading the capture the diagnostics step checks: %v", err)
+	}
+	for _, want := range []string{stubStdout, stubStderr} {
+		if !strings.Contains(string(capture), want) {
+			t.Errorf("the capture must hold %q (both of the tool's streams land in the file the diagnostics step checks); capture:\n%s", want, capture)
+		}
+	}
+}
+
 // TestSelfTestDiagnosticsScript runs the diagnostics step's actual
 // script — extracted from the workflow readSelfTestWorkflow serves —
 // against synthetic verify logs, so the publication contract is
@@ -547,27 +644,7 @@ func TestSelfTestDiagnosticsScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var wf struct {
-		Jobs map[string]struct {
-			Steps []selfTestStepShape `yaml:"steps"`
-		} `yaml:"jobs"`
-	}
-	if err := yaml.Unmarshal(body, &wf); err != nil {
-		t.Fatalf("the self-test workflow must parse as YAML: %v", err)
-	}
-	job, ok := wf.Jobs[selfTestJobName]
-	if !ok {
-		t.Fatalf("job %s is missing from the workflow", selfTestJobName)
-	}
-	var script string
-	for _, s := range job.Steps {
-		if s.Name == "Assert the verify-failure diagnostics" {
-			script = s.Run
-		}
-	}
-	if script == "" {
-		t.Fatal("the diagnostics assert step (its run body) is missing — the pinned step table and this test must move together")
-	}
+	script := selfTestStepRun(t, body, "Assert the verify-failure diagnostics")
 
 	// The step sources lib.sh through ACTION_LIB exactly as the
 	// actions' own run steps do; the test points it at the same file.

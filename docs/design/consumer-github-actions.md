@@ -93,13 +93,18 @@ projection pins names, ids, action references, conditions,
 continue-on-error, and with blocks — no separate scans duplicate
 those cases; around it the guard pins the trigger set and the
 nightly cron, the workflow-level `contents: read` with job-level
-`if`/`permissions` bans, the ubuntu-latest runner and 30-minute
-budget, the verify step's output redirect (nothing is published
-unchecked), the no-`${{ }}`-in-run rule, and `bash -n` over every
-run body. Mutations run against the real workflow, not a fixture;
-`TestSelfTestDiagnosticsScript` executes the diagnostics step's
-actual script against synthetic logs (single-row binding,
-check-before-publish, neutralized publication).
+`if`/`continue-on-error`/`permissions` bans, the ubuntu-latest
+runner and 30-minute budget, the no-`${{ }}`-in-run rule, and
+`bash -n` over every run body. Mutations run against the real
+workflow, not a fixture. Two steps' scripts are executed rather
+than pinned as text: `TestSelfTestVerifyConfinement` runs the
+verify step against a stub kind-ocp — the tool's exit status
+survives to the step, the step's own log stays empty, and both
+streams land in the runner-local capture, so a tee or a
+failure-time replay of the capture fails it — and
+`TestSelfTestDiagnosticsScript` runs the diagnostics step against
+synthetic logs (single-row binding, check-before-publish,
+neutralized publication).
 
 ## Decisions
 

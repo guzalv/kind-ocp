@@ -4,6 +4,43 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Review rework 2: job-level continue-on-error ban, behavioral verify-step confinement (round run_00mxrn7oy1_3e1b65ff704d, F1)
+
+**Status:** Landed on the round branch (draft PR #28)  **Commits:** PR #28 review-fix change set
+
+### What
+Two guard gaps from F1's second review, closed in
+`test/integration/selftest_contract_test.go` alone (the staged
+workflow is unchanged): a job-level `continue-on-error` — which
+lets the run pass while the self-test job is red — is banned next
+to the job-level `if`/`permissions` bans with its own mutation
+case; and the verify step's pinned redirect fragment is replaced by
+`TestSelfTestVerifyConfinement`, which executes the step's real
+script against a stub kind-ocp (exit status 37 preserved, empty
+combined step output, both stub streams in the
+`sabotage-verify.log` capture). `TestSelfTestDiagnosticsScript` now
+decodes through the guard's own `selfTestShape` projection (shared
+`selfTestStepRun` helper). `TestSelfTestVerifyConfinement` joined
+SHARD_1_TESTS.
+
+### Testing / verification
+- Non-vacuity, each against the real staged copy then restored
+  (tree clean, all green after): job-level `continue-on-error:
+  true` reddens `TestSelfTestContractHolds` ("job-level
+  continue-on-error is banned"); the reviewer's exact counterexample
+  — redirect kept, capture replayed with `cat` on failure, exit
+  status preserved — passes the old contract checks and reddens
+  `TestSelfTestVerifyConfinement` on the empty-step-log assert
+  alone; a `tee` reddens it the same way.
+- `make test` green; `make lint` 0 issues; `TestCIContractHolds`
+  green (union assertion over the five self-test tests);
+  `actionlint` clean on the unchanged staged copy.
+
+### Follow-ups
+- F2/F3 unchanged: owner-session placement + guard flip; local
+  `hs-` sabotage proof, then one hosted dispatch recording the run
+  URL, FAIL row, failed-step outcome, and teardown asserts.
+
 ## 2026-12-17 — Review rework: single-row sabotage evidence, checked-before-published failure output, job-contract pins (round run_00mxrn7oy1_3e1b65ff704d, F1)
 
 **Status:** Landed on the round branch (draft PR #28)  **Commits:** `eedd8c2` (review-fix change set)
