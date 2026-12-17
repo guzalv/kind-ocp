@@ -1445,6 +1445,12 @@ func TestCreateReusesMatchingRecord(t *testing.T) {
 		t.Errorf("controlPlaneContainerID = %q, want the preserved binding %q",
 			rec.ControlPlaneContainerID, fakeControlPlaneID("p-1"))
 	}
+	// The reuse path rewrites the creator version with the converging
+	// run's: a reuse re-applies the layers, so the cluster's
+	// composition is that run's (the plan's D3 wording).
+	if rec.CreatorVersion != version.Version() {
+		t.Errorf("creatorVersion = %q, want the converging run's version %q", rec.CreatorVersion, version.Version())
+	}
 }
 
 // Create binds the record to both of the cluster's identities: the
