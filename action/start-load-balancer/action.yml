@@ -201,12 +201,14 @@ runs:
         # Docker daemon, so a second process would fight the first. The
         # process scan (not the pidfile) is the check: it also refuses a
         # provider this action did not start. The pattern matches the
-        # provider's process name on both runner platforms — Linux's
-        # kernel comm is truncated to 15 characters ("cloud-provider-k"),
-        # macOS keeps the full executable basename ("cloud-provider-kind")
-        # — and pgrep -x compares process names only, so this script's
-        # own bash (comm "bash") can never match itself.
-        if pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1; then
+        # provider's process name on both runner platforms: Linux's
+        # kernel comm holds at most 15 characters, so the executable
+        # name survives only as its prefix ("cloud-provider-"), while
+        # macOS keeps the full basename ("cloud-provider-kind") — the
+        # optional tail makes one pattern cover both. pgrep -x compares
+        # process names only, so this script's own bash (comm "bash")
+        # can never match itself.
+        if pgrep -x 'cloud-provider-(k|kind)?' >/dev/null 2>&1; then
           echo "a cloud-provider-kind provider is already running for this job (the provider watches every kind cluster on the daemon; only one provider per job)" >&2
           exit 1
         fi

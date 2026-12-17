@@ -180,18 +180,20 @@ local gate:
   and no state root. Stop needs no inputs at all: every path it
   touches derives from `RUNNER_TEMP`, which is per-job.
 - The provider is found by process name, not by the pidfile:
-  `pgrep -x 'cloud-provider-(k|kind)'`. Linux's kernel comm is
-  truncated to 15 characters ("cloud-provider-k") while macOS's
-  process name keeps the full executable basename
-  ("cloud-provider-kind"), so the alternation matches both, and
-  `pgrep -x` compares process names only — the script's own
-  `bash -c` text (which names the binary) can never match itself,
-  which a `pgrep -f` pattern would. This covers every partial
-  failure: a pidfile never written (start killed between launch
-  and the write), a stale pidfile (provider dead — no-op), and a
-  recycled PID (the process name check fails, an innocent process
-  is never killed). The pidfile start writes is advisory state for
-  humans; no script's control flow reads it.
+  `pgrep -x 'cloud-provider-(k|kind)?'`. The provider's process
+  name differs by platform: Linux's kernel comm holds at most 15
+  characters, so the 19-character executable name survives only as
+  its prefix ("cloud-provider-"), while macOS's process name keeps
+  the full basename ("cloud-provider-kind") — the pattern's
+  optional tail makes its minimum match the 15-char comm, so one
+  pattern covers both. `pgrep -x` compares process names only —
+  the script's own `bash -c` text (which names the binary) can
+  never match itself, which a `pgrep -f` pattern would. This
+  covers every partial failure: a pidfile never written (start
+  killed between launch and the write), a stale pidfile (provider
+  dead — no-op), and a recycled PID (the process name check fails,
+  an innocent process is never killed). The pidfile start writes
+  is advisory state for humans; no script's control flow reads it.
 - The provider runs with `--gateway-channel disabled`: the feature
   this pair serves is LoadBalancer Services, and the default
   channel would install Gateway API CRDs into every cluster the
@@ -258,9 +260,17 @@ local gate:
 - On SIGTERM the provider exits within ~2s and removes its own
   kindccm-* containers; on SIGKILL they remain (stop's removal
   pass covers that shape).
-- `pgrep -x cloud-provider-kind` matches on macOS (full basename)
-  but not on Linux (15-char comm); the alternation pattern covers
-  both platforms.
+- The provider's process name is platform-shaped: macOS's pgrep
+  matches the full basename (`cloud-provider-kind`), while Linux's
+  kernel comm truncates the 19-character name to
+  `cloud-provider-` (15 characters, TASK_COMM_LEN) — a full-name
+  pattern matches nothing on Linux, and procps warns that it
+  cannot. The landed pattern `cloud-provider-(k|kind)?` (optional
+  tail — its minimum match is the 15-char comm) matches the Linux
+  comm on procps 3.3.17 and 4.0.4 with empty stderr (stop runs
+  pgrep without redirecting stderr) and the macOS basename; the
+  gate probes the Linux half in an ubuntu:24.04 container because
+  its host-side checks all run on macOS.
 
 ## Constraints
 

@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — Opt-in LoadBalancer support: the start/stop companion pair (consumer-action wishlist item 2)
 
-**Status:** Landed  **Commits:** this round's commit on main
+**Status:** Landed  **Commits:** this round's commits on main
 
 ### What
 The `start-load-balancer`/`stop-load-balancer` composite pair, staged
@@ -20,10 +20,11 @@ data, and runs the provider detached with its log captured under
 `post:`) stops the provider, emits the captured log sanitized, and
 removes the provider's `kindccm-*` containers, ordered before delete
 under `if: always()`. `tools/local-gate.sh` gained a `lb` scenario
-(recorded wiring, input refusals, a tampered-download probe, an
-unsupported-platform probe, the lifecycle, stop-without-start, two
-partial-failure legs) and dual-location resolution for the staged
-pair. `create`, `delete`, and `lib.sh` untouched.
+(recorded wiring, input refusals, a Linux comm-shape container
+probe, a tampered-download probe, an unsupported-platform probe,
+the lifecycle, stop-without-start, two partial-failure legs) and
+dual-location resolution for the staged pair. `create`, `delete`,
+and `lib.sh` untouched.
 
 ### Why
 Consumers needing LoadBalancer Services ran their own provider today
@@ -40,9 +41,11 @@ darwin only, `--enable-lb-port-mapping` (upstream's darwin
 auto-detection picks tunnel mode, which hard-errors without root;
 port-mapping is the rootless path the macOS gate proves). The
 provider is discovered by process name — `pgrep -x
-'cloud-provider-(k|kind)'`, covering Linux's 15-char comm truncation
-and macOS's full basename — not by the pidfile, so a start killed
-between launch and the pidfile write is still stoppable. All three
+'cloud-provider-(k|kind)?'`, whose optional tail matches both
+Linux's comm ("cloud-provider-", the kernel's 15-char truncation of
+the name) and macOS's full basename ("cloud-provider-kind") — not
+by the pidfile, so a start killed between launch and the pidfile
+write is still stoppable. All three
 empirical unknowns from the scoping brief resolved in the provider's
 and gate's favor: rootless darwin works, the graceful SIGTERM removes
 the kindccm-* containers themselves (stop's own removal pass covers
@@ -61,8 +64,33 @@ the SIGKILLed shape), and the provider honors a pinned `DOCKER_HOST`
 - `tools/local-gate.sh all` ALL PASS (see the round's gate log) —
   including the create/delete scenarios unchanged in their
   assertions.
+- The provider pattern's Linux half is proven in an ubuntu:24.04
+  container (the gate host is macOS and cannot produce it): a
+  planted cloud-provider-kind process reads comm
+  "cloud-provider-", and the pair's exact pattern matches it with
+  empty stderr (procps 4.0.4; 3.3.17 verified by hand — both
+  match, neither warns).
 
 ### Decisions & trade-offs
+- **The provider pattern's Linux half is proven, not assumed.** The
+  first landing matched the provider with
+  `pgrep -x 'cloud-provider-(k|kind)'` and a comment claiming
+  Linux's comm was "cloud-provider-k" — a 16-char value comm can
+  never hold. The verify round caught it in an ubuntu container:
+  Linux comm is the 15-char "cloud-provider-", so the pattern
+  matched nothing on the target platform (stop silently no-opped
+  while the provider ran on; start's one-provider-per-job refusal
+  never fired), and the macOS-only gate could not see it because
+  macOS matches the full basename. The landed pattern is
+  `cloud-provider-(k|kind)?`: the optional tail makes the regex's
+  minimum match the 15-char comm, so one pattern covers both
+  platforms. The gate now carries the Linux half — an ubuntu:24.04
+  container probe plants a cloud-provider-kind process, asserts
+  the comm is the 15-char truncation and the pair's exact pattern
+  matches it with empty stderr — and a static check ties every
+  `pgrep -x` call in both action.yml files to the same recorded
+  pattern the gate itself uses, so the actions and the gate cannot
+  drift apart.
 - **The gate's `failure` scenario was re-pointed** (the one change
   outside the pair): it killed the create at cluster 2's container
   appearance and expected the plain delete to clean the half-created

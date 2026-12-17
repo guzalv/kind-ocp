@@ -41,14 +41,15 @@ runs:
         # start killed between launch and the pidfile write still leaves
         # a provider stop must reach, and a stale pidfile must never
         # stop an unrelated recycled PID. The pattern matches the
-        # provider's process name on both runner platforms — Linux's
-        # kernel comm is truncated to 15 characters ("cloud-provider-k"),
-        # macOS keeps the full executable basename
-        # ("cloud-provider-kind") — and pgrep -x compares process names
-        # only, so this script's own bash (comm "bash") can never match
-        # itself. A missing provider — start never ran, or it died with
-        # its step — is a no-op, not an error.
-        pids="$(pgrep -x 'cloud-provider-(k|kind)' || true)"
+        # provider's process name on both runner platforms: Linux's
+        # kernel comm holds at most 15 characters, so the executable
+        # name survives only as its prefix ("cloud-provider-"), while
+        # macOS keeps the full basename ("cloud-provider-kind") — the
+        # optional tail makes one pattern cover both. pgrep -x compares
+        # process names only, so this script's own bash (comm "bash")
+        # can never match itself. A missing provider — start never ran,
+        # or it died with its step — is a no-op, not an error.
+        pids="$(pgrep -x 'cloud-provider-(k|kind)?' || true)"
         if [ -z "$pids" ]; then
           echo "no cloud-provider-kind process to stop"
           exit 0
@@ -61,7 +62,7 @@ runs:
         done
         waited=0
         while [ "$waited" -lt 30 ]; do
-          pids="$(pgrep -x 'cloud-provider-(k|kind)' || true)"
+          pids="$(pgrep -x 'cloud-provider-(k|kind)?' || true)"
           [ -z "$pids" ] && break
           sleep 1
           waited=$((waited + 1))
@@ -72,7 +73,7 @@ runs:
           done
           waited=0
           while [ "$waited" -lt 30 ]; do
-            pids="$(pgrep -x 'cloud-provider-(k|kind)' || true)"
+            pids="$(pgrep -x 'cloud-provider-(k|kind)?' || true)"
             [ -z "$pids" ] && break
             sleep 1
             waited=$((waited + 1))

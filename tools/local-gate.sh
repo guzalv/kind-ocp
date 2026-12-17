@@ -203,6 +203,17 @@ P_STEPS='${{ steps.'
 P_ACTION_PATH='${{ github.action_path }}'
 P_END=' }}'
 
+# The provider process-name pattern every `pgrep -x` call of the
+# LoadBalancer pair must carry verbatim: the gate asserts it against
+# both action.yml files and runs its own provider checks with it, so
+# the actions and the gate cannot drift apart. Linux's kernel comm
+# holds at most 15 characters, so the provider's 19-character
+# executable name survives only as its prefix ("cloud-provider-"),
+# while macOS's process name keeps the full basename
+# ("cloud-provider-kind"); the optional tail makes the regex's
+# minimum match the 15-char comm, so one pattern covers both.
+PROVIDER_PATTERN='cloud-provider-(k|kind)?'
+
 # The GITHUB_RUN_ID of the current action run.
 CURRENT_RUN_ID="$RUN_ID"
 
@@ -1743,7 +1754,54 @@ gate_lb() {
   done
   pass "every run step of the LoadBalancer pair carries exactly the recorded wiring; the outputs sections map exactly"
 
-  # 2. Input refusals at the validation step: empty, CR/LF-carrying,
+  # 2. The provider process-name pattern: static consistency plus a
+  #    Linux proof. Every pgrep -x call in both action.yml files must
+  #    carry the gate's recorded pattern verbatim, and the pattern
+  #    must match the Linux comm shape — which this macOS gate host
+  #    cannot produce: the Linux kernel truncates comm to 15
+  #    characters, so the provider's 19-character executable name
+  #    never appears in /proc/<pid>/comm in full, and a pattern that
+  #    only matches the macOS shape passes every host-side check. An
+  #    ubuntu:24.04 container (the hosted-runner image) plants a
+  #    process named cloud-provider-kind and asserts both halves: the
+  #    comm is the 15-char truncation, and the pair's exact pattern
+  #    matches it — with an empty stderr, because stop's script runs
+  #    pgrep without redirecting stderr and a procps warning would
+  #    reach the runner log.
+  local total recorded llog="$GATE_ROOT/lb-linux-comm.log"
+  for action in start-load-balancer stop-load-balancer; do
+    yml="$(action_yml_dir "$action")/$action/action.yml"
+    total="$(grep -c "pgrep -x '" "$yml" || true)"
+    recorded="$(grep -cF "pgrep -x '$PROVIDER_PATTERN'" "$yml" || true)"
+    [ "$total" = "$recorded" ] && [ "$total" -gt 0 ] \
+      || die "$yml: $total pgrep -x call(s) found, $recorded carrying the recorded pattern '$PROVIDER_PATTERN' — every provider process-name check must use exactly that pattern"
+  done
+  if ! docker run --rm -e PROVIDER_PATTERN="$PROVIDER_PATTERN" \
+      ubuntu:24.04 bash -c '
+        set -euo pipefail
+        apt-get -qq update
+        apt-get -qq install -y procps
+        cp /bin/sleep /tmp/cloud-provider-kind
+        chmod +x /tmp/cloud-provider-kind
+        /tmp/cloud-provider-kind 30 & pid=$!
+        [ "$(cat /proc/$pid/comm)" = "cloud-provider-" ] || {
+          echo "FAIL: comm is not the 15-char truncation: $(cat /proc/$pid/comm)"
+          exit 1
+        }
+        matched="$(pgrep -x "$PROVIDER_PATTERN" 2>/tmp/pgrep.err)" || {
+          echo "FAIL: the recorded pattern matched no Linux process"
+          cat /tmp/pgrep.err
+          exit 1
+        }
+        [ "$matched" = "$pid" ] || { echo "FAIL: matched unexpected pid(s): $matched"; exit 1; }
+        [ ! -s /tmp/pgrep.err ] || { echo "FAIL: pgrep warned on stderr:"; cat /tmp/pgrep.err; exit 1; }
+        echo "container probe ok: comm=cloud-provider-, pattern matched pid $pid, stderr empty"
+      ' >"$llog" 2>&1; then
+    die "the provider pattern failed the Linux comm-shape probe (see $llog)"
+  fi
+  pass "the pair's every pgrep -x call carries the recorded pattern, and it matches the Linux comm (ubuntu:24.04: comm 'cloud-provider-', match, empty stderr)"
+
+  # 3. Input refusals at the validation step: empty, CR/LF-carrying,
   #    malformed, wrong-shape, and credential-looking clusters values
   #    are all refused with fixed messages, and the raw value never
   #    reaches the log (workflow-command injection).
@@ -1790,7 +1848,7 @@ gate_lb() {
   fi
   pass "the clusters input refusals (empty, CR/LF, malformed, wrong shape, credential-looking) fire with fixed messages; the raw values never reach the log"
 
-  # 3. kubectl diagnostics stay inert through the real unexclude
+  # 4. kubectl diagnostics stay inert through the real unexclude
   #    step: a fake kubectl emits the marker payload on stderr (the
   #    log-bound channel on both wrapper paths), and the step log is
   #    byte-exact the hand-authored neutralized payload.
@@ -1822,7 +1880,7 @@ FAKE_KUBECTL
     || die "the unexclude step's log is not the exact neutralized payload: $(cmp "$mlog" "$expected" 2>&1 || true)"
   pass "kubectl diagnostics stay inert through the unexclude step: the step log is byte-exact the hand-authored neutralized payload"
 
-  # 4. Checksum failure: a fake curl writes garbage where the archive
+  # 5. Checksum failure: a fake curl writes garbage where the archive
   #    belongs, so the shasum verification fails deterministically. The
   #    step must refuse with the fixed message and install nothing;
   #    nothing starts.
@@ -1859,11 +1917,11 @@ FAKE_CURL
     || die "a binary exists despite the failed checksum"
   [ ! -e "$cw/runner-temp/cloud-provider-kind/provider.pid" ] \
     || die "a provider pidfile exists despite the failed checksum"
-  pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1 \
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process runs despite the failed checksum" || true
   pass "a tampered download fails the fixed checksum refusal; nothing is installed and nothing starts"
 
-  # 5. Unsupported platform: a fake uname answers an unsupported
+  # 6. Unsupported platform: a fake uname answers an unsupported
   #    os/arch pair, and the install step refuses with the fixed
   #    message (the missing-pin-entry path — no fallback exists).
   local uw="$GATE_ROOT/lb-platform"
@@ -1893,7 +1951,7 @@ FAKE_UNAME
     || die "the install step created its directory despite the refused platform"
   pass "an unsupported platform is refused with the fixed message (missing pin entry, no fallback)"
 
-  # 6. Stop without start: a fresh work dir (no provider state at all)
+  # 7. Stop without start: a fresh work dir (no provider state at all)
   #    and a clean daemon make stop a no-op success — the same
   #    contract delete has for absent clusters.
   local nw="$GATE_ROOT/lb-nostart"
@@ -1905,7 +1963,7 @@ FAKE_UNAME
     || die "the stop-without-start log is missing its no-log note (see $nw/logs)"
   pass "stop without start is a no-op success (no process, no log)"
 
-  # 7. The lifecycle: create one minimal cluster, re-add the exclusion
+  # 8. The lifecycle: create one minimal cluster, re-add the exclusion
   #    label gate-side (kind removes it on single-node clusters
   #    itself, so the probe must plant it to prove the removal), start
   #    the pair's provider, watch a LoadBalancer Service gain a
@@ -1939,7 +1997,7 @@ FAKE_UNAME
     && die "the start action left the exclusion label on the nodes" || true
   [ -f "$sw/runner-temp/cloud-provider-kind/provider.pid" ] \
     || die "the start action wrote no provider pidfile"
-  pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1 \
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     || die "no live provider process after the start action"
   pass "start removed the re-added exclusion label, launched the provider, and left the pidfile"
 
@@ -1974,7 +2032,7 @@ LB_SERVICE
   pass "a LoadBalancer Service gained the non-pending EXTERNAL-IP $ip with a kindccm-* container ($ccm)"
 
   run_stop_action "$sw" || die "the stop action failed in the lb lifecycle (see the step log above)"
-  pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1 \
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process outlived the stop action" || true
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the stop action: $ccm"
@@ -1988,7 +2046,7 @@ LB_SERVICE
     || die "the sanitized provider log carries no provider content (see $clog)"
   pass "stop ended the lifecycle: no provider process, no kindccm-* container, the captured log emitted sanitized"
 
-  # 8. One provider per job: plant a live provider beside the stopped
+  # 9. One provider per job: plant a live provider beside the stopped
   #    one's clusters — the real binary the lifecycle just downloaded,
   #    pointed at podman (an uninstalled runtime), so it stays alive,
   #    lists nothing, and touches nothing — and prove the start step
@@ -2008,7 +2066,7 @@ LB_SERVICE
   sleep 2
   kill -0 "$plantedpid" 2>/dev/null \
     || die "the planted provider died before the probe (log: $pw/planted.log)"
-  pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1 \
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     || die "the planted provider is not discoverable by the provider process-name pattern — the probe cannot work"
   rc=0
   run_step start-load-balancer "Start the cloud provider" "$pw" "-second" || rc=$?
@@ -2017,11 +2075,11 @@ LB_SERVICE
   [ "$rc" -ne 0 ] || die "the start step launched beside a live provider (the one-provider-per-job refusal did not fire)"
   grep -q 'only one provider per job' "$pw/logs/"*second*Start*.log \
     || die "the second-provider refusal is missing its fixed message (see $pw/logs)"
-  pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1 \
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process outlived the probe" || true
   pass "a live provider makes start refuse (one provider per job); nothing was launched"
 
-  # 9. Partial failure, SIGKILLed provider: start again (the label
+  # 10. Partial failure, SIGKILLed provider: start again (the label
   #    step is now the idempotent no-op path), let the provider
   #    recreate the envoy container, then SIGKILL it — the killed-step
   #    shape: a stale pidfile, a dead provider, containers left
@@ -2050,30 +2108,30 @@ LB_SERVICE
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -n "$ccm" ] || die "no kindccm-* container survived the SIGKILLed provider — the cleanup probe has nothing to clean"
   run_stop_action "$sw2" || die "the stop action failed in the SIGKILL leg (see the step log above)"
-  pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1 \
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process outlived the stop action" || true
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the SIGKILL leg's stop: $ccm"
   pass "a SIGKILLed provider's stale state (dead pidfile, leftover containers) is fully cleaned by stop"
 
-  # 10. Partial failure, missing pidfile: the provider runs but the
+  # 11. Partial failure, missing pidfile: the provider runs but the
   #     pidfile never made it (a start killed between launch and the
   #     write). Stop must find the provider by process name and stop
   #     it anyway.
   local sw3="$GATE_ROOT/lb-start3"
   run_start_action "$sw3" "$rid" "$clusters" \
     || die "the start action failed in the missing-pidfile leg (see the step log above)"
-  pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1 \
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     || die "no live provider process in the missing-pidfile leg"
   rm -f "$sw3/runner-temp/cloud-provider-kind/provider.pid"
   run_stop_action "$sw3" || die "the stop action failed in the missing-pidfile leg (see the step log above)"
-  pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1 \
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process outlived the stop action in the missing-pidfile leg" || true
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the missing-pidfile leg's stop: $ccm"
   pass "a provider without a pidfile is found by process name and stopped; containers cleaned"
 
-  # 11. Delete the cluster through the delete action, then assert the
+  # 12. Delete the cluster through the delete action, then assert the
   #     whole prefix is gone.
   run_delete_action "$GATE_ROOT/lb-delete" "$prefix" "$state_root"
   assert_clean "$work" "$prefix" "$state_root"
