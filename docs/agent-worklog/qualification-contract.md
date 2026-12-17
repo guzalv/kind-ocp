@@ -1,9 +1,10 @@
 # Product-test qualification contract
 
-## 2026-12-17 — the must-5 kind-ocp-side half: rubric, admission steps, OCP lane (round run_00mxrhxtnw_f16251bb3ce0, branch must5/qualification-rubric)
+## 2026-12-17 — the must-5 kind-ocp-side half: rubric, admission steps, OCP lane (draft PR #26, round run_00mxrhxtnw_f16251bb3ce0, branch must5/qualification-rubric)
 
-**Status:** Committed on the round branch; the round lands as a
-draft PR and never merges to main itself.
+**Status:** Open as draft PR #26; the round never merges to main
+itself — any agent readies and squash-merges once all CI checks are
+green (protocol note, 2026-12-17).
 
 ### What
 - **docs/qualification.md** — the contract a downstream product
@@ -61,22 +62,25 @@ was fixed where it had holes.
 - The chartpins version-is-the-pin citation stays a commit sha
   (85b3747) beside the maintenance pointer: no standing doc section
   carries that decision yet.
-- Mid-round, concurrent edits appeared in the round workdir
-  (unstaged work lost and rewritten twice). Their substance was
-  verified against the code and kept: the failure-diagnostics
-  sentence in criterion 3 (PLAN §3.7), the cluster-monitoring
-  client-certificates item in criterion 2 (grounded in
-  reference.md's scope-and-limitations and the StackRox example's
-  proof scope), the `openshift-compliance` watchedNamespaces note in
-  admission step 3 (the example's `--compliance` flag,
+- Mid-round the round session (workflow-run) implemented the same
+  handoff in parallel, then stood down and handed the checkout to
+  this node; its branch rebase onto e45a7ff (PR #25) preceded all
+  tracked edits here, and its unstaged saves cost this node one
+  round of reference/README edits. Its substance was verified
+  against the code and kept: the failure-diagnostics sentence in
+  criterion 3 (PLAN §3.7), the cluster-monitoring client-certificates
+  item in criterion 2 (grounded in reference.md's
+  scope-and-limitations and the StackRox example's proof scope), the
+  `openshift-compliance` watchedNamespaces note in admission step 3
+  (the example's `--compliance` flag,
   `internal/verify/compliance/compliance.go`), and the Acceptance
   section (the source draft's closing). Two overlapping reference
-  bullets (mine plus the concurrent one) were merged into one
-  ("Operator-delivered API groups"); a second pointer to the
-  contract at the end of the layers section was dropped — the
-  scope-and-limitations pointer is the one the round requires.
+  bullets were merged into one ("Operator-delivered API groups");
+  a second pointer to the contract at the end of the layers section
+  was dropped — the scope-and-limitations pointer is the one the
+  round requires.
 - The 85b3747 citation was restored to criterion 5 after the
-  concurrent edit dropped it: the scope requires the drift-warning
+  parallel edit dropped it: the scope requires the drift-warning
   anchor, and the sha is its decision record.
 
 ### Testing / verification

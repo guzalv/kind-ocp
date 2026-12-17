@@ -99,12 +99,14 @@ Both already have integration proofs in this repo
    with the same assertions. On kind-ocp use the create/delete
    action pair at a release tag
    ([github-actions](github-actions.md)); profile `full` carries the
-   layers this suite needs. Add `openshift-compliance` to the
+   layers this suite needs, and the create action's `config` input
+   carries any per-layer override. Add `openshift-compliance` to the
    scc-admission layer's `watchedNamespaces`: the Compliance
    Operator's scanner pods set `runAsNonRoot` without a UID and need
-   the injection ([Configuration](reference.md#configuration); the
-   [StackRox example's `--compliance`
-   flag](../examples/stackrox#run) is the same shape).
+   the injection
+   ([Configuration](reference.md#configuration); the [StackRox
+   example's `--compliance` flag](../examples/stackrox#run) is the
+   same shape).
 4. **Record the agreement table.** One row per assertion: agrees on
    both substrates, or the disagreement's reason — a substrate
    boundary (criterion 2) or a real gap (a kind-ocp issue). The
