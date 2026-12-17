@@ -38,13 +38,13 @@ const (
 	stateExcluded
 	// stateMissing: a pinned image digest no longer resolves at its
 	// registry (the existence gate; 404 / manifest unknown) — not
-	// staleness but breakage: every create using the pin fails at
-	// rollout, so the run fails loudly.
+	// staleness but breakage: every workload that must pull it fails,
+	// so the run fails loudly.
 	stateMissing
 	// stateUnpullable: a pinned image digest is served only to
 	// authenticated pulls (the existence gate; 401/403 even with the
-	// anonymous token) — kind nodes pull anonymously, so every create
-	// using the pin fails at rollout and the run fails loudly.
+	// anonymous token) — kind nodes pull anonymously, so every
+	// workload that must pull it fails and the run fails loudly.
 	stateUnpullable
 )
 
@@ -74,7 +74,7 @@ const (
 	driftUnboundImage driftKind = "unbound deployed image"
 	// The existence gate's detail kinds label resolution failures, not
 	// staleness: the pinned bytes are gone or unreadable, so every
-	// create using the pin fails at rollout.
+	// workload that must pull them fails.
 	driftMissingDigest     driftKind = "missing digest"
 	driftUnpullableDigest  driftKind = "not anonymously pullable"
 	driftUnreachableDigest driftKind = "unreachable"
@@ -280,7 +280,7 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 		{
 			name:      "pinned image digest existence (internal/)",
 			pins:      existencePins,
-			enforcing: "internal/payload/payload.go (TrackedPayload), internal/layers/serviceca/pins.go (OperatorImage), internal/layers/machineconfig/pins.go (OperatorImage, KubeRbacProxyImage), internal/layers/olm/olm.go (DefaultConfigmapRegistryImage), internal/layers/monitoring/monitoringpins/pins.go (BundleImage, CatalogServerImage, PrometheusImage, BuilderImage, ImagePins), internal/layers/sccadmission/render.go (DefaultBuilderImage), internal/layers/routeshim/render.go (DefaultBuilderImage), internal/verify/compliance/compliance.go (DefaultCatalogServerImage), internal/verify/compliance/pins.go (BundleImage, ImagePins), internal/verify/stackrox/pins.go (MainImage, CentralDBImage) — every digest-pinned registry image under internal/, read by tools/check-pins/existence.go (existenceTargets). The one tag-provenance manifest-list digest left (KubeRbacProxyImageListDigest) is excluded by policy: nothing pulls it, and the same-tag check already reports its death as drift",
+			enforcing: "internal/payload/payload.go (TrackedPayload), internal/layers/serviceca/pins.go (OperatorImage), internal/layers/machineconfig/pins.go (OperatorImage, KubeRbacProxyImage), internal/layers/olm/olm.go (DefaultConfigmapRegistryImage, DefaultOperatorImage), internal/layers/monitoring/monitoringpins/pins.go (BundleImage, CatalogServerImage, PrometheusImage, BuilderImage, ImagePins), internal/layers/sccadmission/render.go (DefaultBuilderImage), internal/layers/routeshim/render.go (DefaultBuilderImage), internal/verify/compliance/compliance.go (DefaultCatalogServerImage), internal/verify/compliance/pins.go (BundleImage, ImagePins), internal/verify/stackrox/pins.go (MainImage, CentralDBImage) — every digest-pinned registry image under internal/, read by tools/check-pins/existence.go (existenceTargets). The one tag-provenance manifest-list digest left (KubeRbacProxyImageListDigest) is excluded by policy: nothing pulls it, and the same-tag check already reports its death as drift",
 			bump:      "no bump procedure: the entry resolves what the pins already hold. A missing digest is that pin's emergency-repin procedure (docs/maintenance.md); a not-anonymously-pullable digest is a deployed-image source decision (docs/PLAN.md §17) — never a pull secret, never a silent substitution",
 			check:     &sourceCheck{check: checkImageDigests, hosts: existenceHosts},
 			outcome: result{

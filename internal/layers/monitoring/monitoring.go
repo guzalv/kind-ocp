@@ -145,6 +145,25 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return decodeSettings(env)
 }
 
+// PinnedImages returns the layer's resolved registry images for
+// create's digest preflight: the catalog server and Prometheus the
+// layer deploys, and the operator and reloader digests the committed
+// CSV carries — all pulled by the kind nodes at rollout — plus the
+// exporter build's pinned builder, which the host's `docker build`
+// pulls with its own credential store (host-pulled: an anonymous
+// denial there is advisory). BundleImage — the content source the
+// committed catalog was extracted from — stays outside: create never
+// pulls it.
+func (Layer) PinnedImages(context.Context, layers.Env) ([]layers.PinnedImage, error) {
+	return []layers.PinnedImage{
+		{Ref: monitoringpins.CatalogServerImage},
+		{Ref: monitoringpins.PrometheusImage},
+		{Ref: monitoringpins.OperatorImagePin.DigestRef()},
+		{Ref: monitoringpins.ReloaderImagePin.DigestRef()},
+		{Ref: monitoringpins.BuilderImage, HostPulled: true},
+	}, nil
+}
+
 // Prerequisites names the layers Apply assumes: the operator installs
 // through OLM (CatalogSource, OperatorGroup, Subscription).
 func (Layer) Prerequisites() []string {

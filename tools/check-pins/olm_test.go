@@ -417,7 +417,7 @@ func TestCheckOLMUnknownOnUnexpectedShapes(t *testing.T) {
 				}
 				return resp
 			},
-			reason: "the pinned tag's registry body does not parse as JSON",
+			reason: "the registry's body does not parse as JSON",
 		},
 		{
 			name: "registry body not schemaVersion 2",

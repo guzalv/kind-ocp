@@ -980,3 +980,80 @@ func TestVerifyReviewedDigest(t *testing.T) {
 
 // namespaceBody is a minimal decodable manifest body.
 const namespaceBody = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
+
+// preflightFailureTransport serves one canned response per test case:
+// a non-200 body carrying a synthetic marker (the body excerpt the
+// shared downloader's StatusError would quote), or a redirect whose
+// Location carries one (the signed-query shape a GitHub asset URL
+// has). The preflight's advisory log must classify the failure —
+// fixed class, numeric status — and never relay either marker.
+type preflightFailureTransport struct {
+	status   int
+	location string
+	body     string
+	requests []string
+}
+
+func (t *preflightFailureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.requests = append(t.requests, req.URL.String())
+	header := http.Header{"Content-Type": []string{"application/yaml"}}
+	if t.location != "" {
+		header.Set("Location", t.location)
+	}
+	return &http.Response{
+		StatusCode: t.status,
+		Status:     fmt.Sprintf("%d %s", t.status, http.StatusText(t.status)),
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(t.body)),
+		Request:    req,
+	}, nil
+}
+
+// The preflight logs a release-manifest fetch failure as a fixed
+// failure class plus the numeric status, never the raw error: the
+// shared downloader's failures quote upstream bytes (a non-200 body
+// excerpt, a refused redirect's Location with its signed query), and
+// the preflight logs even on runs that never reach Apply. The
+// synthetic markers prove neither reaches the log.
+func TestPreflightFetchFailureLogsFixedClassesOnly(t *testing.T) {
+	const marker = "MARKER-signed-value-42"
+	cases := []struct {
+		name     string
+		tr       *preflightFailureTransport
+		wantWord string
+	}{
+		{
+			name:     "a non-200 body excerpt stays out of the log",
+			tr:       &preflightFailureTransport{status: http.StatusNotFound, body: "missing asset " + marker},
+			wantWord: "http status 404",
+		},
+		{
+			name:     "a refused redirect's Location stays out of the log",
+			tr:       &preflightFailureTransport{status: http.StatusFound, location: "https://evil.example.test/olm.yaml?sig=" + marker},
+			wantWord: "refused a redirect hop",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf strings.Builder
+			log := slog.New(slog.NewTextHandler(&logBuf, nil))
+			refs, err := overrideReleaseImages(context.Background(), log, tc.tr, overrideSettings("aaaa", "bbbb"))
+			if err != nil {
+				t.Fatalf("a fetch failure is advisory, not an error: %v", err)
+			}
+			if len(refs) != 0 {
+				t.Errorf("refs = %v, want none from a failed fetch", refs)
+			}
+			logged := logBuf.String()
+			if !strings.Contains(logged, tc.wantWord) {
+				t.Errorf("the log does not carry %q:\n%s", tc.wantWord, logged)
+			}
+			if strings.Contains(logged, marker) {
+				t.Errorf("the preflight log relayed the upstream marker:\n%s", logged)
+			}
+			if strings.Contains(logged, "evil.example.test") {
+				t.Errorf("the preflight log named the refused redirect host:\n%s", logged)
+			}
+		})
+	}
+}

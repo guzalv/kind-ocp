@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
 	"github.com/stackrox/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/stackrox/kind-ocp/internal/payload"
 )
@@ -75,8 +76,10 @@ const (
 	okdPayloadRegistry = "https://quay.io/v2/okd/scos-release"
 
 	// manifestAccept names the manifest schemas the checker parses, so
-	// the registry cannot pick a schema on the caller's behalf.
-	manifestAccept = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
+	// the registry cannot pick a schema on the caller's behalf. The
+	// digest resolution's own list (internal/digestcheck), aliased so
+	// every registry read in this tool sends the same Accept.
+	manifestAccept = digestcheck.ManifestAccept
 
 	// imageReferencesPath is the payload image file carrying the
 	// component source commits.
@@ -749,8 +752,8 @@ func changedCRDs(ctx context.Context, c *boundedClient, commit string) ([]string
 		}
 		body, err := c.get(ctx, url)
 		if err != nil {
-			var status *fetchStatusError
-			if errors.As(err, &status) && status.status == 404 {
+			var status *digestcheck.StatusError
+			if errors.As(err, &status) && status.Status == 404 {
 				changed = append(changed, src.Name+" (absent at the payload's commit)")
 				continue
 			}

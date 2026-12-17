@@ -269,17 +269,21 @@ const releaseURL = "https://github.example.test/olm/releases/download/v0.46.0/cr
 // The fetch must validate https on every hop, not only the initial
 // URL: net/http's default redirect policy counts hops but never checks
 // their scheme. The policy must refuse a non-https hop before the
-// request is issued, follow https hops across hosts, and keep the
-// chain bounded.
+// request is issued, follow https hops only to the initial host and
+// the caller's reviewed hosts, delete the derived Referer on every
+// hop, and keep the chain bounded.
 func TestFetchManifestRedirects(t *testing.T) {
 	t.Run("rejects a redirect to http before it reaches the transport", func(t *testing.T) {
 		tr := &scriptedTransport{responses: []cannedResponse{
 			{status: http.StatusFound, location: "http://release-assets.example.test/crds.yaml"},
 			{status: http.StatusOK, body: namespaceManifest}, // poison: must never be served
 		}}
-		_, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL)
+		_, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL, "release-assets.example.test")
 		if err == nil || !strings.Contains(err.Error(), "non-https") {
 			t.Fatalf("FetchManifest(http redirect) = %v, want a non-https refusal", err)
+		}
+		if !errors.Is(err, ErrRedirectRefused) {
+			t.Errorf("the non-https refusal does not carry ErrRedirectRefused: %v", err)
 		}
 		if len(tr.requests) != 1 {
 			t.Fatalf("%d requests reached the transport, want only the initial https request",
@@ -290,12 +294,12 @@ func TestFetchManifestRedirects(t *testing.T) {
 		}
 	})
 
-	t.Run("follows a cross-host https redirect", func(t *testing.T) {
+	t.Run("follows a reviewed cross-host https redirect", func(t *testing.T) {
 		tr := &scriptedTransport{responses: []cannedResponse{
 			{status: http.StatusFound, location: "https://release-assets.example.test/asset/crds.yaml?sig=abc"},
 			{status: http.StatusOK, body: namespaceManifest},
 		}}
-		body, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL)
+		body, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL, "release-assets.example.test")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -311,6 +315,47 @@ func TestFetchManifestRedirects(t *testing.T) {
 		}
 	})
 
+	t.Run("refuses a redirect to a host outside the reviewed set", func(t *testing.T) {
+		// The unreviewed hop must never reach the transport, whatever
+		// it serves — its Location is upstream-controlled bytes, and a
+		// signed query or an attacker-chosen host is not a destination
+		// to follow.
+		tr := &scriptedTransport{responses: []cannedResponse{
+			{status: http.StatusFound, location: "https://evil.example.test/asset/crds.yaml?sig=steer"},
+			{status: http.StatusOK, body: namespaceManifest}, // poison: must never be served
+		}}
+		_, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL, "release-assets.example.test")
+		if err == nil || !errors.Is(err, ErrRedirectRefused) {
+			t.Fatalf("FetchManifest(unreviewed redirect) = %v, want an ErrRedirectRefused refusal", err)
+		}
+		if strings.Contains(err.Error(), "sig=") {
+			t.Errorf("the refusal quotes the refused Location's query: %v", err)
+		}
+		if !strings.Contains(err.Error(), "evil.example.test") {
+			t.Errorf("the refusal does not name the refused host: %v", err)
+		}
+		if len(tr.requests) != 1 {
+			t.Fatalf("%d requests reached the transport, want only the initial one", len(tr.requests))
+		}
+	})
+
+	t.Run("follows a same-host redirect without any reviewed set", func(t *testing.T) {
+		tr := &scriptedTransport{responses: []cannedResponse{
+			{status: http.StatusFound, location: "https://github.example.test/other/crds.yaml"},
+			{status: http.StatusOK, body: namespaceManifest},
+		}}
+		body, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != namespaceManifest {
+			t.Fatalf("body = %q, want the same-host hop's body", body)
+		}
+		if len(tr.requests) != 2 {
+			t.Fatalf("%d requests, want the initial one plus the same-host hop", len(tr.requests))
+		}
+	})
+
 	t.Run("refuses an http hop after a followed https hop", func(t *testing.T) {
 		// The per-hop invariant, not just a first-hop one: the legal
 		// https hop is followed before the http hop is refused.
@@ -319,7 +364,7 @@ func TestFetchManifestRedirects(t *testing.T) {
 			{status: http.StatusFound, location: "http://release-assets.example.test/b"},
 			{status: http.StatusOK, body: namespaceManifest}, // poison: must never be served
 		}}
-		_, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL)
+		_, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL, "cdn.example.test", "release-assets.example.test")
 		if err == nil || !strings.Contains(err.Error(), "non-https") {
 			t.Fatalf("FetchManifest(second-hop http redirect) = %v, want a non-https refusal", err)
 		}
@@ -338,7 +383,7 @@ func TestFetchManifestRedirects(t *testing.T) {
 		tr := &scriptedTransport{responses: []cannedResponse{
 			{status: http.StatusFound, location: "ftp://release-assets.example.test/crds.yaml"},
 		}}
-		_, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL)
+		_, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL, "release-assets.example.test")
 		if err == nil || !strings.Contains(err.Error(), "non-https") {
 			t.Fatalf("FetchManifest(ftp redirect) = %v, want a non-https refusal", err)
 		}
@@ -354,7 +399,7 @@ func TestFetchManifestRedirects(t *testing.T) {
 			{status: http.StatusFound, location: "//release-assets.example.test/asset/crds.yaml"},
 			{status: http.StatusOK, body: namespaceManifest},
 		}}
-		body, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL)
+		body, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL, "release-assets.example.test")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -387,7 +432,7 @@ func TestFetchManifestRedirects(t *testing.T) {
 
 	t.Run("bounds the redirect chain", func(t *testing.T) {
 		tr := &scriptedTransport{responses: []cannedResponse{
-			{status: http.StatusFound, location: "https://example.test/loop"},
+			{status: http.StatusFound, location: "https://github.example.test/loop"},
 		}}
 		_, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL)
 		if err == nil || !strings.Contains(err.Error(), "stopped after") {
@@ -395,6 +440,28 @@ func TestFetchManifestRedirects(t *testing.T) {
 		}
 		if len(tr.requests) != maxRedirects {
 			t.Fatalf("%d requests, want the chain bounded at %d", len(tr.requests), maxRedirects)
+		}
+	})
+
+	t.Run("deletes the derived Referer on every hop", func(t *testing.T) {
+		// net/http derives a Referer from the previous request's URL
+		// on each hop; the first URL's signed query must never cross
+		// to the asset host, reviewed or not. The hop does go out, so
+		// the request the transport records is the proof.
+		tr := &scriptedTransport{responses: []cannedResponse{
+			{status: http.StatusFound, location: "https://release-assets.example.test/asset/crds.yaml?sig=abc"},
+			{status: http.StatusOK, body: namespaceManifest},
+		}}
+		if _, err := FetchManifest(context.Background(), tr, testFetchTimeout, releaseURL+"?ref=secret", "release-assets.example.test"); err != nil {
+			t.Fatal(err)
+		}
+		if len(tr.requests) != 2 {
+			t.Fatalf("%d requests, want the initial one plus the hop", len(tr.requests))
+		}
+		for i, req := range tr.requests {
+			if got := req.Header.Get("Referer"); got != "" {
+				t.Errorf("hop %d carried Referer %q, want none", i+1, got)
+			}
 		}
 	})
 }

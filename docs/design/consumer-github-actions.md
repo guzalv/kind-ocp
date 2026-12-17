@@ -95,6 +95,17 @@ local gate:
   `<RUNNER_TEMP>/kind-ocp-bin` and publish that directory through
   GITHUB_PATH: an ambient GOBIN must not decide where the binary
   lands or which one runs.
+- `use_release_binary` defaults to `false`, preserving the source
+  install. When true, setup-go is skipped and the opt-in step reuses
+  the repository's root `install.sh` — the same checksum-verifying
+  installer the README quickstart pipes to bash — with an explicit
+  `--version` and a runner-local `--bin-dir`. Any download or
+  verification failure stops the action; there is no fallback to
+  `go install`. `kind_ocp_version` must be one URL path (no `.`,
+  `..`, or empty segments) because the tag is interpolated into
+  install.sh's download URL, and the step clears an ambient
+  `KIND_OCP_INSTALL_BASE` so a calling workflow cannot redirect the
+  download.
 - `clusters` is composed by the action (`jq -c`) from
   `kind-ocp list` and `kind-ocp kubeconfig`, with `context` =
   `kind-<name>` (kind's naming invariant, asserted against live
@@ -117,15 +128,20 @@ local gate:
   against api.github.com, so a typo'd or drifted pin fails gating
   locally. `setup-go` runs with `cache: false`: the caller need
   not be a Go project.
-- `kind_ocp_version` names a released kind-ocp tag. The actions
-  build it from source with `go install`, so the input pin, not
-  the action ref's tag, decides which kind-ocp runs. Keep
+- `kind_ocp_version` names a released kind-ocp tag. Both install paths
+  use the input pin, not the action ref's tag, to select the kind-ocp
+  version that runs. Keep
   `kind_ocp_version` and `go_version` aligned between create and
   delete. Failure mode: a release's own embedded image pins can be
   garbage-collected upstream, and every fresh create through the
-  actions then fails at the layer that pins them. The action pair
-  itself is healthy in that failure; the remedy is a new kind-ocp
-  release plus a default bump, never an action change.
+  actions then fails at the layer that pins them. kind-ocp builds
+  carrying the create-time digest preflight refuse fast instead —
+  the probe names the layer, the reference, and the remedy before
+  anything is provisioned — and the nightly pins-stale run names a
+  released tag's dead digest the day it dies (the release-tag
+  coverage), so the failure is known before a consumer hits it. The
+  action pair itself is healthy in that failure; the remedy is a new
+  kind-ocp release plus a default bump, never an action change.
 
 ## Constraints
 
@@ -145,6 +161,10 @@ local gate:
 
 ## Open items
 
-- The v0.4.2 default's machine-config pin died upstream. The fix
-  — a new kind-ocp release plus a default bump — has not been cut;
-  an owner decision. See the worklog.
+- The v0.4.2 default's machine-config pin died upstream. Closed
+  2026-12-17: the default is v0.4.4 now, the nightly pins-stale run
+  names every released tag's dead digest (the release-tag coverage,
+  which reported v0.4.2's the day it landed), and kind-ocp builds
+  carrying the create-time preflight refuse fast on a dead pinned
+  digest. A released tag's dead pin is repaired only by a new
+  kind-ocp release; history: docs/agent-worklog/pin-liveness.md.

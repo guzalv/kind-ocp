@@ -30,9 +30,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -69,6 +71,16 @@ const (
 	// kind-ocp targets uses ConfigMap-based CatalogSources.
 	DefaultConfigmapRegistryImage = "quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709eaadcb33651b7753399532cc636788394023383b54dffc166631627f54"
 
+	// DefaultOperatorImage is the operator image the default release's
+	// olm.yaml pins in every Deployment Apply waits on — olm-operator,
+	// catalog-operator, packageserver — so the image a create actually
+	// pulls and rolls out. It is a compiled mirror of the verified
+	// release's bytes: reviewedReleaseDigests freezes the manifests,
+	// and this pin must name the image those manifests carry — bump it
+	// together with DefaultVersion and the reviewed digests, and the
+	// staleness gate resolves it like every other tree pin.
+	DefaultOperatorImage = "quay.io/operator-framework/olm@sha256:4404599eb7b7736bdbd0f36260a60599f32acb6edeaf7d0c54bb10b36619e5fe"
+
 	crdsManifest = "crds.yaml"
 	olmManifest  = "olm.yaml"
 )
@@ -78,8 +90,15 @@ const (
 const defaultCatalogSource = "operatorhubio-catalog"
 
 // releaseBaseURL is the GitHub release-asset prefix every OLM manifest
-// is fetched from.
+// fetch starts from; the fetch is then redirected to a release asset
+// host, the only additional destination the redirect policy reviews.
 const releaseBaseURL = "https://github.com/operator-framework/operator-lifecycle-manager/releases/download"
+
+// releaseAssetHosts is the reviewed redirect set for the release
+// fetch: github.com serves the download URL's asset from
+// release-assets.githubusercontent.com, whose URLs carry a signed
+// query — a hop anywhere else is refused before its request exists.
+var releaseAssetHosts = []string{"release-assets.githubusercontent.com"}
 
 // The release's operator Deployments, in the olm namespace: facts of
 // the release, not configuration.
@@ -213,6 +232,148 @@ func (Layer) Name() string { return Name }
 func (Layer) ValidateSettings(env layers.Env) error {
 	_, err := decodeSettings(env)
 	return err
+}
+
+// preflightFetchWindow bounds the preflight's fetch of an overridden
+// release's manifest, alongside the caller's context (cancellation
+// aborts it mid-flight). Shorter than Apply's fetchRetryWindow: a
+// preflight that cannot read the release is advisory (the image probe
+// is skipped and Apply refetches with its own bounds), while a healthy
+// fetch is single-digit seconds.
+const preflightFetchWindow = 30 * time.Second
+
+// PinnedImages returns the layer's resolved registry images for
+// create's digest preflight: the operator image the release's
+// Deployments run, which every rollout waits on. The default
+// release's image is the compiled mirror (DefaultOperatorImage); a
+// non-default release's images ride its own bytes, so the release's
+// olm.yaml — the manifest that carries the Deployments — is fetched
+// through the caller's context and the same bounded retry Apply uses,
+// and verified against the settings' reviewed digest before the
+// Deployment images are read out (overrideReleaseImages). The
+// configmap-registry image stays out: no built-in target creates a
+// ConfigMap-based CatalogSource, so a create never pulls it (the
+// staleness gate still resolves the pin).
+func (Layer) PinnedImages(ctx context.Context, env layers.Env) ([]layers.PinnedImage, error) {
+	s, err := decodeSettings(env)
+	if err != nil {
+		return nil, err
+	}
+	if s.Version == DefaultVersion {
+		return []layers.PinnedImage{{Ref: DefaultOperatorImage}}, nil
+	}
+	refs, err := overrideReleaseImages(ctx, env.Log, http.DefaultTransport, s)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]layers.PinnedImage, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, layers.PinnedImage{Ref: ref})
+	}
+	return out, nil
+}
+
+// overrideReleaseImages reads the selected non-default release's
+// Deployment images out of its own verified olm.yaml — the compiled
+// mirror belongs to the default release alone, so probing it here
+// would refuse healthy creates when the default's image dies. The
+// fetch runs through fetchManifestWithRetry (bounded by
+// preflightFetchWindow and the caller's context, so a cancelled create
+// stops it) and the bytes are verified against the settings' reviewed
+// digest before anything is decoded, exactly like Apply. A fetch
+// failure is advisory — the probe holds no verdict on bytes it could
+// not read, and Apply refetches with its own bounds — so it logs and
+// returns no targets; a digest mismatch or a decode failure of
+// verified bytes is a deterministic settings mistake and refuses the
+// create. transport is the injection point the unit tests replay
+// fixtures through.
+func overrideReleaseImages(ctx context.Context, log *slog.Logger, transport http.RoundTripper, s settings) ([]string, error) {
+	url, err := releaseManifestURL(s.Version, olmManifest)
+	if err != nil {
+		// decodeSettings already validated the version; guard anyway.
+		return nil, err
+	}
+	body, err := fetchManifestWithRetry(ctx, transport, url, preflightFetchWindow, fetchRetryInterval)
+	if err != nil {
+		if log != nil {
+			log.Warn("could not read the selected OLM release's manifest at preflight; skipping its image probe (Apply refetches with its own bounds)",
+				"version", s.Version, "reason", preflightFetchReason(err))
+		}
+		return nil, nil
+	}
+	if err := verifyReviewedDigest(s.manifestDigests(), s.Version, olmManifest, body); err != nil {
+		return nil, err
+	}
+	objs, err := kube.DecodeManifests(bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("manifest %s: %w", url, err)
+	}
+	return deploymentImages(objs), nil
+}
+
+// preflightFetchReason renders one release-manifest fetch failure as a
+// fixed class plus the numeric status — never the raw error. The
+// shared downloader's failures quote upstream bytes: a non-200 answer
+// carries a body excerpt, a refused redirect carries the hop's URL
+// with its signed query, and the preflight logs even on runs that
+// never reach Apply. Apply keeps the full error (the excerpt is the
+// established diagnostic for a refused release fetch); the preflight's
+// advisory log must not relay upstream text.
+func preflightFetchReason(err error) string {
+	var status *kube.StatusError
+	if errors.As(err, &status) {
+		return fmt.Sprintf("http status %d", status.Code)
+	}
+	switch {
+	case errors.Is(err, kube.ErrRedirectRefused):
+		return "the fetch refused a redirect hop"
+	case errors.Is(err, context.Canceled):
+		return "the fetch was cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "the fetch timed out"
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Timeout() {
+		return "the fetch timed out"
+	}
+	return "the fetch could not read the release asset"
+}
+
+// deploymentImages reads the digest-pinned container images the
+// release's Deployment pods pull at rollout — the refs kind nodes
+// pull anonymously. Images without a sha256 digest are skipped: they
+// are not pins, and the probe resolves pins only. The configmap-registry
+// reference never appears: it rides the catalog-operator's args, not a
+// container image, and Apply pins it separately. Duplicates (the
+// release's three Deployments share one image) collapse to one ref,
+// first occurrence kept.
+func deploymentImages(objs []*unstructured.Unstructured) []string {
+	var refs []string
+	seen := make(map[string]bool)
+	for _, obj := range objs {
+		if obj.GetKind() != "Deployment" {
+			continue
+		}
+		for _, field := range []string{"containers", "initContainers"} {
+			raw, _, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", field)
+			if err != nil {
+				continue
+			}
+			for _, c := range raw {
+				container, ok := c.(map[string]any)
+				if !ok {
+					continue
+				}
+				image, _, err := unstructured.NestedString(container, "image")
+				if err != nil || image == "" || !strings.Contains(image, "@sha256:") || seen[image] {
+					continue
+				}
+				seen[image] = true
+				refs = append(refs, image)
+			}
+		}
+	}
+	return refs
 }
 
 // Apply converges the cluster to the pinned OLM release: fetch both
@@ -370,7 +531,7 @@ func fetchManifestWithRetry(ctx context.Context, transport http.RoundTripper, ur
 	retryCtx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
 	for {
-		body, err := kube.FetchManifest(retryCtx, transport, fetchTimeout, url)
+		body, err := kube.FetchManifest(retryCtx, transport, fetchTimeout, url, releaseAssetHosts...)
 		if err == nil {
 			return body, nil
 		}

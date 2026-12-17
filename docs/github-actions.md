@@ -127,9 +127,20 @@ something the self-test proves.
 
 ## Caveats
 
-- The actions do not install a release asset: they build the
-  `kind_ocp_version` tag from source with `go install`, so the input
-  pin, not the action ref's tag, decides which kind-ocp runs.
+- By default, the actions build the `kind_ocp_version` tag from
+  source with `go install`. Set `use_release_binary: 'true'` in both
+  create and delete to use the binary attached to that exact release
+  instead. The optional path reuses the repository's `install.sh`:
+  it selects the runner's OS and architecture, verifies the binary
+  against that release's `SHA256SUMS`, and fails without falling back
+  to source installation if download or verification fails. It
+  supports Linux and macOS on amd64 and arm64. `go_version` is used
+  only by the default source-install path, but it is validated in
+  both modes. The input must come from an action ref that itself
+  includes it: reference a commit or release tag carrying
+  `use_release_binary`. Pinning `kind_ocp_version: v0.4.4` is not
+  enough on its own — the v0.4.4 action manifests predate the input,
+  so `uses: …@v0.4.4` rejects it as unknown.
 - `count` and `profile` are passed as flags only when non-empty.
   `count` defaults to `2` in the action, so a config file governs it
   only when the caller sets the input empty. `profile` defaults

@@ -509,7 +509,7 @@ func testConfig(t *testing.T, count int, profile string) *config.Config {
 		Prefix:        "p",
 		Count:         count,
 		Profile:       profile,
-		KindNodeImage: "kindest/node:test",
+		KindNodeImage: config.DefaultKindNodeImage,
 		StateRoot:     filepath.Join(t.TempDir(), "state"),
 		Timeouts:      config.TimeoutsConfig{NodeReady: time.Minute},
 		Clusters:      map[string]config.ClusterOverride{},
@@ -623,7 +623,7 @@ func seedManagedRecord(t *testing.T, client *Client, name, instanceID string) {
 		Name:                    name,
 		Context:                 "kind-" + name,
 		Profile:                 "minimal",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		InstanceID:              instanceID,
 		ControlPlaneContainerID: fakeControlPlaneID(name),
@@ -813,7 +813,7 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	}
 	// The result Create returns is the public contract; probe the fields
 	// the other assertions do not cover.
-	if records[0].KindNodeImage != "kindest/node:test" || records[0].CreatedAt.IsZero() {
+	if records[0].KindNodeImage != config.DefaultKindNodeImage || records[0].CreatedAt.IsZero() {
 		t.Errorf("record = %+v, want the configured node image and a creation time", records[0])
 	}
 	rec, found, err := client.store.Record("p-2")
@@ -1409,7 +1409,7 @@ func TestCreateReusesMatchingRecord(t *testing.T) {
 		Name:                    "p-1",
 		Context:                 "kind-p-1",
 		Profile:                 "minimal",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		CreatedAt:               createdAt,
 		InstanceID:              testInstanceID, // bound to the live cluster
@@ -1496,7 +1496,7 @@ func TestCreateBindsTheControlPlaneContainer(t *testing.T) {
 			Name:          "p-1",
 			Context:       "kind-p-1",
 			Profile:       "minimal",
-			KindNodeImage: "kindest/node:test",
+			KindNodeImage: config.DefaultKindNodeImage,
 			Status:        state.StatusComplete,
 			InstanceID:    testInstanceID, // bound; the container binding is missing
 		}); err != nil {
@@ -1542,7 +1542,7 @@ func TestCreateBindsTheControlPlaneContainer(t *testing.T) {
 			Name:                    "p-1",
 			Context:                 "kind-p-1",
 			Profile:                 "minimal",
-			KindNodeImage:           "kindest/node:test",
+			KindNodeImage:           config.DefaultKindNodeImage,
 			Status:                  state.StatusComplete,
 			InstanceID:              testInstanceID,
 			ControlPlaneContainerID: "container-recorded",
@@ -1623,7 +1623,7 @@ func TestUnprovenCandidatesNeverTouchTheRecordedCache(t *testing.T) {
 			Name:                    "p-1",
 			Context:                 "kind-p-1",
 			Profile:                 "minimal",
-			KindNodeImage:           "kindest/node:test",
+			KindNodeImage:           config.DefaultKindNodeImage,
 			Status:                  state.StatusComplete,
 			InstanceID:              testInstanceID,
 			ControlPlaneContainerID: "container-recorded",
@@ -1964,7 +1964,7 @@ func TestUnprovenCandidatesNeverTouchTheRecordedCache(t *testing.T) {
 			Name:          "p-1",
 			Context:       "kind-p-1",
 			Profile:       "minimal",
-			KindNodeImage: "kindest/node:test",
+			KindNodeImage: config.DefaultKindNodeImage,
 			Status:        state.StatusComplete,
 			InstanceID:    testInstanceID,
 		}); err != nil {
@@ -2027,7 +2027,7 @@ func TestUnprovenCandidatesNeverTouchTheRecordedCache(t *testing.T) {
 			Name:                    "p-1",
 			Context:                 "kind-p-1",
 			Profile:                 "minimal",
-			KindNodeImage:           "kindest/node:test",
+			KindNodeImage:           config.DefaultKindNodeImage,
 			Status:                  state.StatusComplete,
 			InstanceID:              testInstanceID,
 			ControlPlaneContainerID: fakeControlPlaneID("p-1"),
@@ -2064,7 +2064,7 @@ func TestUnprovenCandidatesNeverTouchTheRecordedCache(t *testing.T) {
 			Name:                    "p-1",
 			Context:                 "kind-p-1",
 			Profile:                 "minimal",
-			KindNodeImage:           "kindest/node:test",
+			KindNodeImage:           config.DefaultKindNodeImage,
 			Status:                  state.StatusComplete,
 			InstanceID:              testInstanceID,
 			ControlPlaneContainerID: fakeControlPlaneID("p-1"),
@@ -2107,7 +2107,7 @@ func TestCreateRejectsIncompatibleReuse(t *testing.T) {
 		Context:       "kind-p-1",
 		Profile:       "full",
 		Layers:        []string{"one"},
-		KindNodeImage: "kindest/node:test",
+		KindNodeImage: config.DefaultKindNodeImage,
 		Status:        state.StatusComplete,
 	}
 
@@ -2462,7 +2462,7 @@ func TestCreateReadinessFailureKeepsAProbeableCache(t *testing.T) {
 			Name:                    "p-1",
 			Context:                 "kind-p-1",
 			Profile:                 "minimal",
-			KindNodeImage:           "kindest/node:test",
+			KindNodeImage:           config.DefaultKindNodeImage,
 			Status:                  state.StatusComplete,
 			InstanceID:              "uid-previous",
 			ControlPlaneContainerID: "container-previous",
@@ -2557,7 +2557,7 @@ func TestCreateFreshAfterInventoryChangeRequiresACacheVerdict(t *testing.T) {
 			Name:                    "p-1",
 			Context:                 "kind-p-1",
 			Profile:                 "minimal",
-			KindNodeImage:           "kindest/node:test",
+			KindNodeImage:           config.DefaultKindNodeImage,
 			Status:                  state.StatusComplete,
 			InstanceID:              "uid-previous",
 			ControlPlaneContainerID: "container-previous",
@@ -2831,7 +2831,7 @@ func TestCreatePublishFailureKeepsThePreviousRecord(t *testing.T) {
 		Name:                    "p-1",
 		Context:                 "kind-p-1",
 		Profile:                 "minimal",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		InstanceID:              "uid-previous",
 		ControlPlaneContainerID: "container-previous",
@@ -2993,7 +2993,7 @@ func TestCreateRejectsReplacementAfterInterruptedCreate(t *testing.T) {
 		client := newTestClient(t, cfg, layers.NewRegistry(), prov)
 		if err := client.store.WriteRecord(state.Record{
 			Name: "p-1", Context: "kind-p-1", Profile: "minimal",
-			KindNodeImage: "kindest/node:test", Status: state.StatusComplete,
+			KindNodeImage: config.DefaultKindNodeImage, Status: state.StatusComplete,
 			InstanceID: "uid-recorded", ControlPlaneContainerID: fakeControlPlaneID("p-1"),
 		}); err != nil {
 			t.Fatal(err)
@@ -5284,7 +5284,7 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		Name:                    "p-1",
 		Context:                 "kind-p-1",
 		Profile:                 "minimal",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		InstanceID:              "uid-previous-instance",
 		ControlPlaneContainerID: fakeControlPlaneID("p-1"),
@@ -5486,7 +5486,7 @@ func TestRecordMirrorsStateRecord(t *testing.T) {
 		Context:       "kind-p-1",
 		Profile:       "full",
 		Layers:        []string{"one", "two"},
-		KindNodeImage: "kindest/node:test",
+		KindNodeImage: config.DefaultKindNodeImage,
 		Status:        state.StatusComplete,
 		CreatedAt:     time.Now().UTC().Truncate(time.Second),
 		InstanceID:    "uid-x",
@@ -5496,7 +5496,7 @@ func TestRecordMirrorsStateRecord(t *testing.T) {
 		Context:       "kind-p-1",
 		Profile:       "full",
 		Layers:        []string{"one", "two"},
-		KindNodeImage: "kindest/node:test",
+		KindNodeImage: config.DefaultKindNodeImage,
 		Status:        RecordStatusComplete,
 		CreatedAt:     in.CreatedAt,
 		InstanceID:    "uid-x",
@@ -6258,7 +6258,7 @@ func TestVerifyRefusesStateRootMovedMidVerify(t *testing.T) {
 		Name:                    "p-1",
 		Context:                 "kind-p-1",
 		Profile:                 "minimal",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		InstanceID:              testInstanceID,
 		ControlPlaneContainerID: fakeControlPlaneID("p-1"),
@@ -6277,7 +6277,7 @@ func TestVerifyRefusesStateRootMovedMidVerify(t *testing.T) {
 		Name:                    "p-1",
 		Context:                 "kind-p-1",
 		Profile:                 "minimal",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		InstanceID:              "uid-decoy",
 		ControlPlaneContainerID: "container-decoy",
@@ -6393,7 +6393,7 @@ func TestCreateRefusesStateRootMovedMidCreate(t *testing.T) {
 		Name:                    "p-1",
 		Context:                 "kind-p-1",
 		Profile:                 "minimal",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		InstanceID:              "uid-decoy",
 		ControlPlaneContainerID: "container-decoy",
@@ -6488,7 +6488,7 @@ func TestCreateRefusesStateRootMovedMidLayers(t *testing.T) {
 		Name:                    "p-1",
 		Context:                 "kind-p-1",
 		Profile:                 "alias-mover",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		InstanceID:              "uid-decoy",
 		ControlPlaneContainerID: "container-decoy",

@@ -132,3 +132,29 @@ ko_require_version_token() {
       return 1 ;;
   esac
 }
+
+# ko_require_release_tag LABEL VALUE — refuse a tag that is not one
+# URL path. The opt-in install path interpolates the tag into
+# install.sh's download URL (<base>/download/<tag>/…), so a value
+# whose path can normalize to something else — '.', '..', or empty
+# segments, a leading or trailing '/' — would address a different
+# path than the tag names. The version-token rule already refused
+# every other byte. Fixed message, never the raw value.
+ko_require_release_tag() {
+  case "/$2/" in
+    *"/./"*|*"/../"*|*"//"*)
+      echo "$1 must be a release tag without '.', '..', or empty path segments" >&2
+      return 1 ;;
+  esac
+}
+
+# ko_require_boolean LABEL VALUE — accept the canonical strings the
+# composite action receives for its opt-in boolean input.
+ko_require_boolean() {
+  case "$2" in
+    true | false) ;;
+    *)
+      echo "$1 must be true or false" >&2
+      return 1 ;;
+  esac
+}
