@@ -132,8 +132,8 @@ the `v0.4.4` release binary through the release-binary install
 path. The example above matches that install mode — the same
 checksum-verified `v0.4.4` binary — and pins the action code to
 the reviewed commit `e1c49a8`; the self-test never exercises the
-example's fixed ref, its remote `uses:` invocation, or its
-diagnostics. That install mode also keeps setup-go — and its
+example's fixed ref, its remote `uses:` invocation, or its consume
+and diagnostics scripts. That install mode also keeps setup-go — and its
 job-wide Go problem matcher — out of both actions; a matcher's
 regexp would match even the sanitized `diag| `-prefixed lines,
 letting cluster-influenced probe errors forge annotations. The
