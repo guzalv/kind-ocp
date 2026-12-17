@@ -221,7 +221,7 @@ is pinned to the control-plane node (kindnet's ingress-boundary
 exemption is per node, so a proxied read arriving at a worker as a
 remote node IP is dropped).
 
-Three mechanisms the worker shape needs:
+Two mechanisms the worker shape needs:
 
 - **The readiness gate**: create holds open until the requested
   node count exists and is Ready. Every-present-node-Ready alone is
@@ -235,23 +235,29 @@ Three mechanisms the worker shape needs:
   daemon pod is simultaneously available, and each daemon pod is
   available only between its container start and its re-exec
   crash; the pre-pull removes the stagger so the windows coincide.
-- **The daemon-pod re-synchronization** (`resyncStuckDaemonPods`):
-  recovery for a chain that loses the first-window race. When the
-  ControllerConfig is still absent past `daemonResyncGrace`
-  (2 minutes — far past a healthy chain's half-minute, so it never
-  fires on one), the daemon DaemonSet reports unavailable pods,
-  and its pod cohort is complete and settled (one active, bound,
-  UID-owned pod per recorded node, each showing the kubelet's own
-  CrashLoopBackOff mark — a first non-zero exit is not evidence),
-  the wait deletes every pod the DaemonSet owns,
-  UID-preconditioned, restarting them together and recreating the
-  coinciding window. The ControllerConfig appears only through the
-  controller sync after the daemon rollout wait passes, so the race
-  is real. The recovery is stage-gated on the machine-config-controller
-  Deployment's absence, scoped to the DaemonSet's own pods,
-  deadline-bounded at every checkpoint, unreachable on the
-  single-node shape, and changes no operator object: the DaemonSet
-  recreates the pods and the daemon genuinely crashes again.
+
+**The daemon-pod re-synchronization** (`resyncStuckDaemonPods`)
+runs on every cluster shape. Owner decision 2026-12-17, superseding
+the earlier worker-only scope: the single-node shape — the default,
+and the shape of the recorded stalled create — sat out the recovery
+and waited out the operator's ten-minute poll; with the gate gone
+the recovery bounds the stall at the grace on every shape.
+Recovery for a chain that loses the first-window race. When the
+ControllerConfig is still absent past `daemonResyncGrace`
+(2 minutes — far past a healthy chain's half-minute, so it never
+fires on one), the daemon DaemonSet reports unavailable pods,
+and its pod cohort is complete and settled (one active, bound,
+UID-owned pod per recorded node, each showing the kubelet's own
+CrashLoopBackOff mark — a first non-zero exit is not evidence),
+the wait deletes every pod the DaemonSet owns,
+UID-preconditioned, restarting them together and recreating the
+coinciding window. The ControllerConfig appears only through the
+controller sync after the daemon rollout wait passes, so the race
+is real. The recovery is stage-gated on the machine-config-controller
+Deployment's absence, scoped to the DaemonSet's own pods,
+deadline-bounded at every checkpoint, and changes no operator
+object: the DaemonSet recreates the pods and the daemon genuinely
+crashes again.
 
 ## Decisions
 
