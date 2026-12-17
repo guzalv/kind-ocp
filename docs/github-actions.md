@@ -75,7 +75,11 @@ jobs:
   to source installation if download or verification fails. It
   supports Linux and macOS on amd64 and arm64. `go_version` is used
   only by the default source-install path, but it is validated in
-  both modes.
+  both modes. The input must come from an action ref that itself
+  includes it: reference a commit or release tag carrying
+  `use_release_binary`. Pinning `kind_ocp_version: v0.4.4` is not
+  enough on its own — the v0.4.4 action manifests predate the input,
+  so `uses: …@v0.4.4` rejects it as unknown.
 - `count` and `profile` are passed as flags only when non-empty.
   `count` defaults to `2` in the action, so a config file governs it
   only when the caller sets the input empty. `profile` defaults

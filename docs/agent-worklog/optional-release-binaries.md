@@ -47,3 +47,14 @@ the real `install.sh` over a local `file://` fixture release tree;
 hosted Linux runner validation remains pending placement of the
 staged action under `.github/actions/`, an authorized self-test
 update to select the opt-in, and a green run of that self-test.
+
+Authorized placement on 2026-12-17: copied the staged create,
+delete, and lib.sh over the operative `.github/actions/` files and
+removed the staged copies, so the gate resolves the operative tree.
+Enabled `use_release_binary: 'true'` on both the create and delete
+steps of `.github/workflows/action-self-test.yaml` — that dispatch
+is the hosted Linux proof. Clarified in `docs/github-actions.md`
+that the input needs an action ref that carries it (the v0.4.4
+manifests predate the input). The three untracked round-8 leftovers
+under `action/` (`install-release.sh`, `test-install-release.py`,
+`__pycache__/`) stay untracked and out of the PR.

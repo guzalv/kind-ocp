@@ -50,6 +50,10 @@ jobs:
           # full exercises the scc-admission webhook image build (the
           # docker/buildx path) on top of the plain kind lifecycle.
           profile: full
+          # The opt-in install path this workflow proofs: the binary
+          # attached to kind_ocp_version, checksum-verified against
+          # that release's SHA256SUMS, no go install fallback.
+          use_release_binary: 'true'
 
       - name: Assert the create output
         # Runs only when create succeeded (the default condition);
@@ -99,6 +103,9 @@ jobs:
         with:
           prefix: ${{ steps.create.outputs.prefix }}
           state_root: ${{ steps.create.outputs.state_root }}
+          # Match the create step: proof the delete action's own
+          # opt-in install path on the hosted Linux runner.
+          use_release_binary: 'true'
 
       - name: Assert the deletion
         # Runs only when the delete step itself succeeded: a failed
