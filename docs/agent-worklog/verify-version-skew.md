@@ -6,7 +6,7 @@ change events.
 
 ## 2026-12-17 — the round: version command, creator stamping, skew-named diagnosis (run_00mxrazk4j_1ec86f97933a, branch fix/verify-version-skew)
 
-**Status:** In progress — D1 of 3 done  **Commits:** see the branch; PR cited here when the draft opens
+**Status:** In progress — D2 of 3 done (D1 repro, D2 `kind-ocp version`)  **Commits:** see the branch; PR cited here when the draft opens
 
 ### What
 `kind-ocp version` (one version source shared by the CLI and the
@@ -43,3 +43,22 @@ which build created a cluster. Spec:
   exit 0. Cluster, volumes, and state tree removed afterwards (verified
   empty). Raw logs kept in the round's evidence directory
   (/tmp/opencode/verify-skew-evidence/), not in the repo.
+- D2, 2026-12-17: `kind-ocp version` prints `internal/version`'s
+  value — the main module's version from Go's build info — one line,
+  exit 0, no config, state, or Docker (unit tests pin all three).
+  No Makefile change: the go command records the version itself.
+  Verified per build mode on the pinned toolchain (go1.27.4):
+  `go build` and in-module `go install` print the commit-naming
+  pseudo-version (`v0.4.5-0.20261217091437-3bd7aa4dde94+dirty` here),
+  identical across rebuilds; the release workflow builds exactly this
+  way in a clean tag checkout, and the archived v0.4.3 artifact's
+  build info records `mod … v0.4.3` — release and checkout builds of
+  a tag agree by construction. `go install pkg@version` prints the
+  version. `go run`, `go test`, and `-buildvcs=false` record nothing
+  and print `(unknown)`. This refutes the round's earlier note that
+  `go run` embeds VCS info: the toolchain loads run/test packages
+  without VCS metadata (cmd/go/internal/run/run.go sets no AutoVCS),
+  verified by probe binary; D3's skew comparison therefore runs only
+  where metadata permits. Raw logs:
+  /tmp/opencode/verify-skew-evidence/d2-build-modes.log (exit codes
+  captured).
