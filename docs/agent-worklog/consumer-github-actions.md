@@ -4,6 +4,27 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Copyable multi-cluster example, tested-together pair, ownership section (draft PR #27)
+
+**Status:** Draft — PR #27 open pending the round's gates; this round never merges itself  **Commits:** `e308b2b` plus the PLAN/worklog finishing commit; draft PR: https://github.com/stackrox/kind-ocp/pull/27
+
+### What
+- docs/github-actions.md: a best-effort diagnostics step between consume and delete in the example; a "The tested-together pair" section; an "Ownership and support" section. Docs-only round — no runtime, workflow, or `.github/` change.
+
+### Why
+Wishlist #4: consumers lacked a copyable multi-cluster example that collects diagnostics before deletion, a statement of what the self-test actually proves runs together, and an ownership boundary before broader adoption.
+
+### How
+- The diagnostics step mirrors delete's guard (`if: always() && steps.kindocp.outputs.prefix != ''`) and cannot fail the job: `set -u` without `-e`, `|| true` per read, tolerates a missing kind-ocp binary and an empty/unparseable clusters output, and never prints kubeconfig file contents.
+- The tested-together section states only verified facts from the self-test workflow: actions invoked from the checkout commit (nightly = default-branch HEAD, dispatch = selected ref), no `kind_ocp_version` set so the CLI comes from the input default (v0.4.4 in both actions at the time of writing); never a released action ref.
+- Ownership cites docs/maintenance.md (release cutting, consumer-actions bump procedure), SECURITY.md (maintainer triage, no SLA yet), and CODEOWNERS (maintainer for all paths). No invented owners or SLAs.
+
+### Testing / verification
+Static only, per the round brief (docs-only; no clusters, docker, or self-test dispatch): example YAML parsed; `bash -n` and shellcheck clean on both run scripts; a stubbed harness ran the diagnostics script against a valid two-cluster map, empty output, unparseable output, and a missing binary — exit 0 in every case, no kubeconfig content printed. Ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS, and the action metadata.
+
+### Follow-ups
+- Per the merge protocol, any agent may mark PR #27 ready and squash-merge once all CI checks and the round's gates are green.
+
 ## 2026-12-15 — Nightly action-self-test red: the released binary's machine-config pin died upstream
 
 **Status:** Skipped (fix is a new release cut, an owner decision; not cut)  **Commits:** none

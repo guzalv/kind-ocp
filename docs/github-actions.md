@@ -151,5 +151,6 @@ self-test. Consumer issues go to this repository's maintainers —
 [SECURITY.md](../SECURITY.md) routes security reports to them,
 with maintainer triage and no SLA yet. The support boundary is the
 actions' documented inputs and outputs (the two `action.yml`
-files) and the released kind-ocp tags they install. The repo's
-docs name no individual owners; none are invented here.
+files) and the released kind-ocp tags they install. The
+repository's [CODEOWNERS](../CODEOWNERS) names the maintainer for
+all paths.
