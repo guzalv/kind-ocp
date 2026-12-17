@@ -39,7 +39,25 @@ local gate:
   same no-`${{ }}` invariant under `bash -n`. Its step arrays are
   the single source of the call sequence, so a declared step
   cannot silently never run. Scenarios: `yaml`, `smoke`, `e2e`,
-  `failure`, `spaced`. Not used by CI.
+  `failure`, `spaced`, `lb`. Not used by CI.
+- `action/{start,stop}-load-balancer/` (staged; `.github/actions/`
+  after placement) — the opt-in LoadBalancer pair, one companion
+  to create/delete per §7's roadmap entry:
+  - `start-load-balancer` — validate the `clusters` input (exactly
+    the create output's shape) → remove
+    `node.kubernetes.io/exclude-from-external-load-balancers` from
+    every node of every passed cluster → download
+    cloud-provider-kind v0.12.0 with per-asset SHA256 verified
+    against checksums recorded in the action (the release is
+    mutable upstream) → run it detached with its log appended to
+    `<RUNNER_TEMP>/cloud-provider-kind/provider.log` and its PID
+    recorded beside it.
+  - `stop-load-balancer` — the `if: always()` half (composites
+    cannot define `post:`): stop the provider (SIGTERM, bounded
+    wait, SIGKILL), emit the captured log through
+    `ko_neutralize_log`, and remove every container labeled
+    `io.x-k8s.cloud-provider-kind.cluster` (the provider's own
+    kindccm-* envoy containers). Ordered before delete.
 
 ## Decisions
 
@@ -143,6 +161,107 @@ local gate:
   action pair itself is healthy in that failure; the remedy is a new
   kind-ocp release plus a default bump, never an action change.
 
+## Decisions — the LoadBalancer pair
+
+- The provider version and its per-asset SHA256s are repo data in
+  the start action's install step, never inputs: the
+  cloud-provider-kind release is mutable upstream (GitHub release
+  API `immutable: false`), so a checksum fetched from the release
+  would verify the release against itself. An overridable version
+  without a checksum path would break the §3.2 never-trust-a-tag
+  rule. A mismatch, a missing pin entry, or an unsupported
+  platform is a hard error with a fixed message — no fallback
+  (no `go install`, no mirror). This also keeps the pair free of
+  third-party `uses:` and of a Go toolchain: kubectl, docker,
+  curl, jq are preinstalled on hosted runners.
+- `clusters` (create's output JSON) is the pair's only input. It
+  carries exactly what the label removal needs (kubeconfig paths
+  and contexts), so the pair needs no kind-ocp install, no prefix,
+  and no state root. Stop needs no inputs at all: every path it
+  touches derives from `RUNNER_TEMP`, which is per-job.
+- The provider is found by process name, not by the pidfile:
+  `pgrep -x 'cloud-provider-(k|kind)'`. Linux's kernel comm is
+  truncated to 15 characters ("cloud-provider-k") while macOS's
+  process name keeps the full executable basename
+  ("cloud-provider-kind"), so the alternation matches both, and
+  `pgrep -x` compares process names only — the script's own
+  `bash -c` text (which names the binary) can never match itself,
+  which a `pgrep -f` pattern would. This covers every partial
+  failure: a pidfile never written (start killed between launch
+  and the write), a stale pidfile (provider dead — no-op), and a
+  recycled PID (the process name check fails, an innocent process
+  is never killed). The pidfile start writes is advisory state for
+  humans; no script's control flow reads it.
+- The provider runs with `--gateway-channel disabled`: the feature
+  this pair serves is LoadBalancer Services, and the default
+  channel would install Gateway API CRDs into every cluster the
+  provider watches — a mutation the consumer did not request. On
+  darwin only, the provider runs with `--enable-lb-port-mapping`:
+  upstream's auto-detection selects tunnel mode there, which
+  hard-errors without root (`sudo` is not available to GitHub
+  jobs), and port-mapping mode is the rootless path. Hosted linux
+  runners keep upstream's default mode, where the kind network is
+  directly routable from the runner.
+- Start unsets `KIND_EXPERIMENTAL_PROVIDER`,
+  `KIND_EXPERIMENTAL_DOCKER_NETWORK`, and
+  `CLOUD_PROVIDER_KIND_REGISTRY_URL` before launching: the
+  provider honors all three (a podman override, a foreign Docker
+  network, a mirror registry for its envoy image), and the action's
+  contract is its inputs, not the runner's ambient environment.
+  The gate plants all three around the launch step to prove it.
+- The exclusion-label removal is idempotent and pre-selected: the
+  step queries nodes labeled
+  `node.kubernetes.io/exclude-from-external-load-balancers` and
+  removes the label from exactly those, so the default single-node
+  shape (where kind itself already removed it — kind#3506/#3507)
+  runs zero label calls, and worker-bearing shapes (where kubeadm's
+  label survives) get their control-plane nodes back as load
+  balancer backends.
+- Stop's container removal is scoped to the provider's own label
+  (`io.x-k8s.cloud-provider-kind.cluster`), which is upstream's own
+  cleanup rule — tighter than a name glob: nothing else on the
+  daemon can match it. The provider removes its containers itself
+  on a graceful SIGTERM (verified: the provider traps SIGTERM,
+  cancels its context, and deletes its kindccm-* containers within
+  seconds); stop's own removal pass guarantees the end state after
+  a SIGKILLed or crashed provider. Docker failures in stop are
+  machinery failures and fail the action; "nothing to stop" is a
+  no-op success, the same contract delete has for absent clusters.
+- The provider is an untrusted output source like kind-ocp: its
+  stdout/stderr append to a deterministic log under `RUNNER_TEMP`,
+  which only stop reads, and only through `ko_neutralize_log`.
+  Start polls the launched provider's liveness for five seconds
+  and fails the step if it died (the log stays for stop to emit).
+- The pair is staged under `action/` with a placement map
+  (`action/STAGING.md`), location-independent by construction. The
+  gate resolves the pair's location independently of create/delete
+  (staged first, operative after placement, both at once refused),
+  because the pair's staging tree must never contain
+  `action/create/` — its presence would flip the gate's
+  create/delete resolution onto a tree with no create action.
+
+## Empirical findings — cloud-provider-kind v0.12.0 (2026-12-17)
+
+- Runs rootless on darwin in port-mapping mode
+  (`--enable-lb-port-mapping`): no sudo anywhere in the local
+  gate's lifecycle (Docker Desktop, darwin/arm64). The tunnel mode
+  upstream's docs prescribe sudo for is auto-selected on darwin
+  WITHOUT the flag, and hard-errors — the flag is what makes the
+  rootless path deterministic.
+- A Service of type LoadBalancer gets its non-pending EXTERNAL-IP
+  (the envoy container's address on the `kind` Docker network)
+  within seconds, with no endpoints behind the Service — the
+  provider creates the envoy container on Service sync.
+- The provider discovers clusters and drives everything through
+  the `docker` CLI, so it honors the gate's pinned `DOCKER_HOST`
+  (verified against Docker Desktop's socket).
+- On SIGTERM the provider exits within ~2s and removes its own
+  kindccm-* containers; on SIGKILL they remain (stop's removal
+  pass covers that shape).
+- `pgrep -x cloud-provider-kind` matches on macOS (full basename)
+  but not on Linux (15-char comm); the alternation pattern covers
+  both platforms.
+
 ## Constraints
 
 - `.github/` is authorized-session-only for the automated sessions
@@ -158,6 +277,9 @@ local gate:
   self-test remotely and require green — local gating cannot prove
   Linux-runner behavior. Details in docs/maintenance.md
   ("consumer actions").
+- Bumping the LoadBalancer pair's provider: re-record the version
+  and all four per-asset SHA256s in the start action's install
+  step. Details in docs/maintenance.md ("consumer actions").
 
 ## Open items
 
@@ -168,3 +290,12 @@ local gate:
   carrying the create-time preflight refuse fast on a dead pinned
   digest. A released tag's dead pin is repaired only by a new
   kind-ocp release; history: docs/agent-worklog/pin-liveness.md.
+- The hosted LoadBalancer proof (LB traffic from the runner,
+  cross-cluster traffic, forced-verification-failure cleanup) is
+  wishlist item 3: the local gate proves the darwin rootless
+  lifecycle only, and the self-test does not exercise the pair
+  yet.
+- The provider's binary-checksum pin is not covered by
+  `make check-pins` (which tracks image digests). A
+  pin-resolvability monitor for release-binary checksums is a
+  possible follow-up to wishlist item 1's machinery.

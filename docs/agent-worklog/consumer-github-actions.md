@@ -4,6 +4,90 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Opt-in LoadBalancer support: the start/stop companion pair (consumer-action wishlist item 2)
+
+**Status:** Landed  **Commits:** this round's commit on main
+
+### What
+The `start-load-balancer`/`stop-load-balancer` composite pair, staged
+under `action/` with a `STAGING.md` placement map: `start` takes
+create's `clusters` output, removes the
+`node.kubernetes.io/exclude-from-external-load-balancers` label from
+every node of the passed clusters, downloads cloud-provider-kind
+v0.12.0 with its per-asset SHA256 verified against repo-carried pin
+data, and runs the provider detached with its log captured under
+`RUNNER_TEMP`; `stop` (its own action — composites cannot define
+`post:`) stops the provider, emits the captured log sanitized, and
+removes the provider's `kindccm-*` containers, ordered before delete
+under `if: always()`. `tools/local-gate.sh` gained a `lb` scenario
+(recorded wiring, input refusals, a tampered-download probe, an
+unsupported-platform probe, the lifecycle, stop-without-start, two
+partial-failure legs) and dual-location resolution for the staged
+pair. `create`, `delete`, and `lib.sh` untouched.
+
+### Why
+Consumers needing LoadBalancer Services ran their own provider today
+— the piece StackRox still supplies locally. Opt-in keeps the default
+create path untouched: nothing in the existing pair references the
+provider.
+
+### How
+One design deviation from the wishlist sketch, evidence in the design
+record: the provider runs with `--gateway-channel disabled` (the
+default channel would install Gateway API CRDs into every cluster the
+provider watches — a mutation the consumer did not request) and, on
+darwin only, `--enable-lb-port-mapping` (upstream's darwin
+auto-detection picks tunnel mode, which hard-errors without root;
+port-mapping is the rootless path the macOS gate proves). The
+provider is discovered by process name — `pgrep -x
+'cloud-provider-(k|kind)'`, covering Linux's 15-char comm truncation
+and macOS's full basename — not by the pidfile, so a start killed
+between launch and the pidfile write is still stoppable. All three
+empirical unknowns from the scoping brief resolved in the provider's
+and gate's favor: rootless darwin works, the graceful SIGTERM removes
+the kindccm-* containers themselves (stop's own removal pass covers
+the SIGKILLed shape), and the provider honors a pinned `DOCKER_HOST`
+(it drives everything through the `docker` CLI).
+
+### Testing / verification
+- `tools/local-gate.sh lb` ALL PASS on Docker Desktop (darwin/arm64):
+  a LoadBalancer Service gained the non-pending EXTERNAL-IP
+  172.18.0.5 with a live kindccm-* container; after stop, no provider
+  process, no kindccm-* container, the captured log emitted with the
+  sanitizer prefix on every line. The checksum and platform refusal
+  probes start nothing; stop-without-start is a no-op success; a
+  SIGKILLed provider's leftovers and a pidfile-less live provider are
+  both cleaned.
+- `tools/local-gate.sh all` ALL PASS (see the round's gate log) —
+  including the create/delete scenarios unchanged in their
+  assertions.
+
+### Decisions & trade-offs
+- **The gate's `failure` scenario was re-pointed** (the one change
+  outside the pair): it killed the create at cluster 2's container
+  appearance and expected the plain delete to clean the half-created
+  prefix. Since the delete-ownership hardening (review must-1,
+  2026-12-15) that shape is an `ErrUnproven` refusal by design —
+  kind's label-based listing makes a half-created cluster a delete
+  candidate, and unproven candidates abort the run naming
+  `--recover`. No consumer-gate run is recorded after the hardening,
+  so nothing caught it; this round's first `all` run did (refusal
+  text: "cluster …-1 matches the generated shape … but has no
+  kind-ocp state record"). The scenario now kills mid-verify — both
+  clusters' records are written and bound, the shape the `if:
+  always()` delete actually cleans — asserts the scope AND clusters
+  outputs survived, and dies loudly if the kill misses the run. The
+  interrupted-provisioning `--recover` contract stays owned by
+  kind-ocp's integration suite.
+
+### Follow-ups
+- The hosted LoadBalancer proof (runner traffic, cross-cluster
+  traffic, failure cleanup through the pair) is wishlist item 3; it
+  needs this landed first.
+- The provider's binary-checksum pin is not covered by `make
+  check-pins`; a release-binary checksum monitor is a possible
+  follow-up (noted in the design record's open items).
+
 ## 2026-12-15 — Nightly action-self-test red: the released binary's machine-config pin died upstream
 
 **Status:** Skipped (fix is a new release cut, an owner decision; not cut)  **Commits:** none

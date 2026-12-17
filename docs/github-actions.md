@@ -101,3 +101,80 @@ jobs:
   runner can collide.
 - Do not cache the state root: it holds cluster-admin kubeconfigs,
   which a cache step would persist beyond the job.
+
+## Opt-in LoadBalancer support
+
+By default nothing in a kind cluster answers a Service of type
+`LoadBalancer`: the `EXTERNAL-IP` stays `<pending>` unless a cloud
+provider runs. The `start-load-balancer`/`stop-load-balancer` pair
+runs the pinned
+[`cloud-provider-kind`](https://github.com/kubernetes-sigs/cloud-provider-kind)
+on the runner so LoadBalancer Services in the clusters get real
+EXTERNAL-IPs. Opt-in only: add the two steps below to the example
+above; `create`, `delete`, and the default create path never touch
+the provider.
+
+```yaml
+      - name: Start the load balancer provider
+        if: steps.kindocp.outputs.clusters != ''
+        # reference the FIRST kind-ocp release tag that carries these
+        # actions — v0.4.4 predates them
+        uses: stackrox/kind-ocp/.github/actions/start-load-balancer@vX.Y.Z
+        with:
+          clusters: ${{ steps.kindocp.outputs.clusters }}
+      # ... consumer steps that create or exercise LoadBalancer
+      # Services ...
+      - name: Stop the load balancer provider
+        if: always()
+        uses: stackrox/kind-ocp/.github/actions/stop-load-balancer@vX.Y.Z
+      # the delete step from the example above, also under
+      # if: always(), comes AFTER the stop step
+```
+
+- `start-load-balancer` takes create's `clusters` output — nothing
+  else; it needs no kind-ocp install. It removes the
+  `node.kubernetes.io/exclude-from-external-load-balancers` label
+  from every node of the passed clusters (kubeadm puts it on
+  control-plane nodes and the provider honors it — an excluded node
+  is not a load balancer backend; kind removes it itself on
+  single-node clusters, so the step is what makes worker-bearing
+  shapes work), then runs the provider detached with its log
+  captured under `RUNNER_TEMP`.
+- `stop-load-balancer` takes no inputs. Composites cannot define
+  `post:`, so stop is its own action: run it under `if: always()`,
+  ordered BEFORE the delete step — the provider watches Docker, and
+  stopping first avoids reconciling against dying clusters. It is
+  idempotent: when start never ran, it succeeds as a no-op. It stops
+  the provider, emits the captured log sanitized, and removes the
+  provider's `kindccm-*` containers, which the provider removes
+  itself on a graceful shutdown — stop guarantees the end state
+  after a crash or a killed step.
+
+Caveats:
+
+- The provider version and its per-asset SHA256 checksums are pinned
+  repo data, never an input: the provider release is mutable
+  upstream, so the start action verifies the download against
+  checksums recorded in the repo and fails hard on mismatch, with no
+  fallback. The bump procedure lives in
+  [docs/maintenance.md](maintenance.md).
+- One provider per job. The provider watches every kind cluster on
+  the Docker daemon, so `start-load-balancer` refuses a second
+  concurrent one and `stop-load-balancer` stops every one it finds.
+- Ephemeral GitHub-hosted runners only, like the create/delete pair:
+  stop's container removal is scoped to the provider's own label,
+  but the provider itself has no namespace concept on a shared
+  daemon.
+- Hosted linux runners run the provider in upstream's default mode,
+  where the assigned EXTERNAL-IP (an address on the `kind` Docker
+  network) is directly reachable from the runner. The action selects
+  the provider's rootless port-mapping mode on macOS (upstream's
+  tunnel mode there needs `sudo`, which GitHub jobs do not have);
+  this is the mode the local gate proves. Hosted macOS runners ship
+  no Docker daemon — use ubuntu runners.
+- The provider's Gateway API support is disabled in the action's
+  invocation: the feature this pair serves is LoadBalancer Services,
+  and the default channel would install Gateway API CRDs into every
+  cluster the provider watches.
+- These actions exist from the first kind-ocp release tag cut after
+  they land; the example above must reference that tag, not v0.4.4.

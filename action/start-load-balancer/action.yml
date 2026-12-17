@@ -1,0 +1,241 @@
+# kind-ocp consumer action: start-load-balancer (docs/PLAN.md §7, the
+# opt-in LoadBalancer support). Companion to the create/delete pair: it
+# installs the pinned, checksum-verified cloud-provider-kind release
+# binary on the ephemeral GitHub-hosted runner, removes the external-
+# load-balancer exclusion label from every node of the passed clusters,
+# and runs the provider detached with its log captured under RUNNER_TEMP.
+# The matching stop-load-balancer action runs under `if: always()`
+# (composites cannot define `post:`). Opt-in only: the create/delete
+# pair never references the provider.
+#
+# Security posture, same as the create action:
+#   - No `${{ }}` interpolation inside any `run:` script. Every input
+#     crosses through a step `env:` mapping, and the scripts quote every
+#     expansion. ACTION_LIB is the one non-input mapping: the
+#     runner-resolved path of the shared lib.sh.
+#   - Every `run:` script sets `euo pipefail`; tool exit statuses
+#     propagate through the log wrappers (lib.sh's ko_run_tool /
+#     ko_capture_tool).
+#   - Inputs are validated once, in the first run step, before any tool
+#     runs: the clusters input must be a single line, must not carry
+#     credential-looking content, and must be exactly the object the
+#     create action emits. Refusals use fixed messages that never echo
+#     the raw value — the runner parses workflow commands from stderr
+#     too.
+#   - The provider is an untrusted output source like kind-ocp: its
+#     stdout and stderr never reach the runner log directly. They append
+#     to a deterministic log file under RUNNER_TEMP, which the stop
+#     action emits through lib.sh's ko_neutralize_log. Every tool byte
+#     this action itself logs (jq, kubectl, curl, tar) passes the same
+#     sanitizer.
+#   - The provider version and its per-asset SHA256s are reviewed repo
+#     data, never an input: the release is mutable upstream (the GitHub
+#     release API reports `immutable: false`), so the download is
+#     verified against the checksums recorded in the install step — a
+#     mismatch is a hard error with no fallback.
+#
+name: 'kind-ocp start-load-balancer'
+description: >-
+  Opt-in: run a pinned cloud-provider-kind on the runner so LoadBalancer
+  Services in the kind-ocp clusters get real EXTERNAL-IPs. Takes the
+  create action's clusters output. Pair with the stop-load-balancer
+  action under `if: always()`, ordered before the delete action.
+
+inputs:
+  clusters:
+    description: >-
+      The create action's clusters output: single-line JSON keyed by
+      cluster name, each value a {kubeconfig, context} pair of non-empty
+      strings. Guarded consumers pass it only when it is non-empty.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Validate the inputs
+      env:
+        # Composite run steps get no automatic INPUT_* variables;
+        # the env mapping is the wiring that carries each input in.
+        INPUT_CLUSTERS: ${{ inputs.clusters }}
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        ko_require_single_line clusters "${INPUT_CLUSTERS:?clusters input is required}"
+        # Fixed refusal, never the raw value: the runner parses
+        # workflow commands from stderr too, and a rejected payload
+        # echoed back could inject one.
+        case "$INPUT_CLUSTERS" in
+          *client-certificate-data*|*client-key-data*|*token:*)
+            echo "clusters input must carry kubeconfig paths and contexts, never credential content" >&2
+            exit 1 ;;
+        esac
+        # Exactly the object the create action emits: a non-empty object
+        # of non-empty {kubeconfig, context} string pairs. jq's own
+        # diagnostics (which can quote input bytes) reach the log only
+        # sanitized through ko_capture_tool; a failed check is reported
+        # with this fixed message.
+        if ! ko_capture_tool jq -e '
+             (type == "object" and length > 0)
+             and (to_entries | all(
+               (.key | (type == "string" and length > 0))
+               and (.value | (type == "object")
+                 and ((keys | sort) == ["context", "kubeconfig"])
+                 and (.kubeconfig | (type == "string" and length > 0))
+                 and (.context | (type == "string" and length > 0)))))
+           ' <<<"$INPUT_CLUSTERS" >/dev/null; then
+          echo "clusters input is not the create action's clusters output (expected a non-empty JSON object of {kubeconfig, context})" >&2
+          exit 1
+        fi
+
+    - name: Unexclude the cluster nodes
+      env:
+        INPUT_CLUSTERS: ${{ inputs.clusters }}
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        # kubeadm labels control-plane nodes with
+        # node.kubernetes.io/exclude-from-external-load-balancers, and
+        # the provider honors the label: an excluded node is not a
+        # load balancer backend. kind removes the label itself on
+        # single-node clusters (kind#3507 — kind-ocp's default shape),
+        # so this covers the worker-bearing shapes and is a no-op
+        # otherwise; removing an absent label is not an error (kubectl
+        # exits 0 and the command is idempotent).
+        entries="$(ko_capture_tool jq -c 'to_entries[] | {kubeconfig: .value.kubeconfig, context: .value.context}' <<<"$INPUT_CLUSTERS")"
+        while IFS= read -r entry; do
+          [ -n "$entry" ] || continue
+          kubeconfig="$(jq -r '.kubeconfig' <<<"$entry")"
+          context="$(jq -r '.context' <<<"$entry")"
+          kubectl_args=(--kubeconfig "$kubeconfig" --context "$context")
+          names="$(ko_capture_tool kubectl "${kubectl_args[@]}" get nodes \
+            --no-headers \
+            -l node.kubernetes.io/exclude-from-external-load-balancers \
+            -o jsonpath='{.items[*].metadata.name}')"
+          for name in $names; do
+            ko_run_tool kubectl "${kubectl_args[@]}" label node "$name" \
+              node.kubernetes.io/exclude-from-external-load-balancers-
+          done
+        done <<<"$entries"
+
+    - name: Install the cloud provider
+      env:
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        # cloud-provider-kind v0.12.0 (latest release, published
+        # 2026-10-02). The release is mutable upstream (the GitHub
+        # release API reports `immutable: false`), so each asset's
+        # SHA256 is carried here as reviewed data and the download is
+        # refused on mismatch — never a fallback: no `go install`, no
+        # mirror, no checksum fetched from the same release (PLAN §3.2's
+        # never-trust-a-tag rule). Values re-verified 2026-12-17 against
+        # the GitHub release API digests; they match the release's own
+        # cloud-provider-kind_0.12.0_checksums.txt:
+        #   linux_amd64   5716aca8f01a85172c12f3b6329c70f151bec02c91b6f600c9f230845ee138e6
+        #   linux_arm64   8c13bb92ec621d23a77397fe894ac36c10e9d22b92c04fe54d8c9256355d3263
+        #   darwin_amd64  4436beabc598d592518951561227369bd1fa026634d4c63769337cdce6a79d6b
+        #   darwin_arm64  ebaead0f8ce339fff4fbc2f5139728487518e8eca7ae98fda9907bbf915922a6
+        case "$(uname -s)/$(uname -m)" in
+          Linux/x86_64)  asset="linux_amd64" ;;
+          Linux/aarch64) asset="linux_arm64" ;;
+          Darwin/x86_64) asset="darwin_amd64" ;;
+          Darwin/arm64)  asset="darwin_arm64" ;;
+          *)
+            # Fixed message: the runner's platform is data this action
+            # refuses to run on, not something to echo or work around.
+            echo "unsupported platform for the pinned cloud-provider-kind binary (supported: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64)" >&2
+            exit 1 ;;
+        esac
+        case "$asset" in
+          linux_amd64)  expected="5716aca8f01a85172c12f3b6329c70f151bec02c91b6f600c9f230845ee138e6" ;;
+          linux_arm64)  expected="8c13bb92ec621d23a77397fe894ac36c10e9d22b92c04fe54d8c9256355d3263" ;;
+          darwin_amd64) expected="4436beabc598d592518951561227369bd1fa026634d4c63769337cdce6a79d6b" ;;
+          darwin_arm64) expected="ebaead0f8ce339fff4fbc2f5139728487518e8eca7ae98fda9907bbf915922a6" ;;
+        esac
+        provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        mkdir -p "$provider_dir"
+        archive="$provider_dir/cloud-provider-kind_0.12.0_${asset}.tar.gz"
+        ko_run_tool curl --fail --silent --show-error --location \
+          --output "$archive" \
+          "https://github.com/kubernetes-sigs/cloud-provider-kind/releases/download/v0.12.0/cloud-provider-kind_0.12.0_${asset}.tar.gz"
+        # The computed digest never reaches the log: a fixed refusal on
+        # mismatch, like every input-driven refusal.
+        case "$(uname -s)" in
+          Darwin) computed="$(ko_capture_tool shasum -a 256 "$archive")" ;;
+          *)      computed="$(ko_capture_tool sha256sum "$archive")" ;;
+        esac
+        if [ "${computed%% *}" != "$expected" ]; then
+          echo "cloud-provider-kind download failed checksum verification" >&2
+          exit 1
+        fi
+        ko_run_tool tar -xzf "$archive" -C "$provider_dir"
+        [ -x "$provider_dir/cloud-provider-kind" ] || {
+          echo "cloud-provider-kind archive did not yield an executable binary" >&2
+          exit 1
+        }
+
+    - name: Start the cloud provider
+      env:
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        # The action's contract is its inputs, not the runner's ambient
+        # environment: neutralize the cloud-provider-kind and kind knobs
+        # a calling workflow could carry (the provider would otherwise
+        # honor them — a podman override, a foreign Docker network, a
+        # mirror registry for its Envoy image).
+        unset KIND_EXPERIMENTAL_PROVIDER KIND_EXPERIMENTAL_DOCKER_NETWORK CLOUD_PROVIDER_KIND_REGISTRY_URL
+        provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        provider_bin="$provider_dir/cloud-provider-kind"
+        provider_log="$provider_dir/provider.log"
+        provider_pidfile="$provider_dir/provider.pid"
+        # One provider per job: it watches every kind cluster on the
+        # Docker daemon, so a second process would fight the first. The
+        # process scan (not the pidfile) is the check: it also refuses a
+        # provider this action did not start. The pattern matches the
+        # provider's process name on both runner platforms — Linux's
+        # kernel comm is truncated to 15 characters ("cloud-provider-k"),
+        # macOS keeps the full executable basename ("cloud-provider-kind")
+        # — and pgrep -x compares process names only, so this script's
+        # own bash (comm "bash") can never match itself.
+        if pgrep -x 'cloud-provider-(k|kind)' >/dev/null 2>&1; then
+          echo "a cloud-provider-kind provider is already running for this job (the provider watches every kind cluster on the daemon; only one provider per job)" >&2
+          exit 1
+        fi
+        provider_flags=(--gateway-channel disabled)
+        # darwin only: upstream's auto-detection picks tunnel mode there,
+        # which hard-errors without root; port-mapping mode is the
+        # rootless path and is selected explicitly. Hosted linux runners
+        # keep upstream's default mode, where the kind network is
+        # directly routable from the runner.
+        if [ "$(uname -s)" = "Darwin" ]; then
+          provider_flags+=(--enable-lb-port-mapping)
+        fi
+        # Gateway API is disabled: the feature this pair serves is
+        # LoadBalancer Services, and the default channel would install
+        # Gateway API CRDs into every cluster the provider watches — a
+        # mutation the consumer did not request.
+        nohup "$provider_bin" "${provider_flags[@]}" >>"$provider_log" 2>&1 &
+        provider_pid=$!
+        printf '%s\n' "$provider_pid" >"$provider_pidfile"
+        # The provider must not die on launch (a broken download, an
+        # unreachable daemon): poll briefly, and if it died leave the
+        # diagnosis to the captured log (the stop action emits it) and
+        # fail the step.
+        i=0
+        while [ "$i" -lt 5 ]; do
+          if ! kill -0 "$provider_pid" 2>/dev/null; then
+            echo "cloud-provider-kind exited immediately after launch (the stop-load-balancer action emits its captured log)" >&2
+            exit 1
+          fi
+          sleep 1
+          i=$((i + 1))
+        done

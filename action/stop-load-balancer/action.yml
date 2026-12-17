@@ -1,0 +1,119 @@
+# kind-ocp consumer action: stop-load-balancer (docs/PLAN.md §7, the
+# opt-in LoadBalancer support). The `if: always()` half of the
+# start/stop pair — composites cannot define `post:`, so the stop is its
+# own action. Self-sufficient and idempotent: when start never ran there
+# is nothing to stop and the action succeeds, the same contract the
+# delete action has for absent clusters. Stop it BEFORE the delete
+# action: the provider watches Docker, and stopping first avoids
+# reconciling against dying clusters.
+#
+# It stops the provider (graceful signal first, bounded wait, then
+# force), emits the captured provider log through the workflow-command
+# sanitizer, and removes the provider's load balancer containers — the
+# provider removes them itself on a graceful shutdown, and stop
+# guarantees the end state either way (a killed step, a crash). It fails
+# the job only when its own machinery fails, not when there was nothing
+# to stop.
+#
+# Security posture, same as the create action: no `${{ }}` inside any
+# `run:` script, `euo pipefail`, quoted expansions, and every tool byte
+# bound for the runner log passes lib.sh's ko_neutralize_log — the
+# provider's log included, since the provider is an untrusted output
+# source like kind-ocp.
+#
+name: 'kind-ocp stop-load-balancer'
+description: >-
+  Opt-in: stop the cloud provider started by start-load-balancer, emit
+  its captured log sanitized, and remove its load balancer containers.
+  Run under `if: always()`, ordered before the delete action.
+
+runs:
+  using: composite
+  steps:
+    - name: Stop the cloud provider
+      env:
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        # The provider is found by process name, not by the pidfile: a
+        # start killed between launch and the pidfile write still leaves
+        # a provider stop must reach, and a stale pidfile must never
+        # stop an unrelated recycled PID. The pattern matches the
+        # provider's process name on both runner platforms — Linux's
+        # kernel comm is truncated to 15 characters ("cloud-provider-k"),
+        # macOS keeps the full executable basename
+        # ("cloud-provider-kind") — and pgrep -x compares process names
+        # only, so this script's own bash (comm "bash") can never match
+        # itself. A missing provider — start never ran, or it died with
+        # its step — is a no-op, not an error.
+        pids="$(pgrep -x 'cloud-provider-(k|kind)' || true)"
+        if [ -z "$pids" ]; then
+          echo "no cloud-provider-kind process to stop"
+          exit 0
+        fi
+        # Graceful first: the provider traps SIGTERM, cancels its
+        # context, and removes its own load balancer containers; then a
+        # bounded wait, then force.
+        for pid in $pids; do
+          kill -TERM "$pid" 2>/dev/null || true
+        done
+        waited=0
+        while [ "$waited" -lt 30 ]; do
+          pids="$(pgrep -x 'cloud-provider-(k|kind)' || true)"
+          [ -z "$pids" ] && break
+          sleep 1
+          waited=$((waited + 1))
+        done
+        if [ -n "$pids" ]; then
+          for pid in $pids; do
+            kill -KILL "$pid" 2>/dev/null || true
+          done
+          waited=0
+          while [ "$waited" -lt 30 ]; do
+            pids="$(pgrep -x 'cloud-provider-(k|kind)' || true)"
+            [ -z "$pids" ] && break
+            sleep 1
+            waited=$((waited + 1))
+          done
+          if [ -n "$pids" ]; then
+            echo "cloud-provider-kind did not exit after SIGTERM and SIGKILL" >&2
+            exit 1
+          fi
+        fi
+
+    - name: Clean up the load balancer containers
+      env:
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        provider_log="$provider_dir/provider.log"
+        # The captured provider log reaches the runner log only through
+        # the sanitizer: the provider is an untrusted output source like
+        # kind-ocp, and its diagnostics can quote cluster and node
+        # names from the daemon.
+        if [ -f "$provider_log" ]; then
+          echo "cloud-provider-kind log (sanitized):"
+          ko_neutralize_log <"$provider_log"
+        else
+          echo "no cloud-provider-kind log was captured"
+        fi
+        # The provider's load balancer containers (kindccm-*) carry its
+        # own cluster label; the label, not the name, is the removal
+        # scope, so nothing else on the daemon is touched. The provider
+        # removes them on a graceful shutdown; this pass guarantees the
+        # end state after a crash or a killed step. Docker failures here
+        # are machinery failures and fail the action.
+        ids="$(ko_capture_tool docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)"
+        for id in $ids; do
+          ko_run_tool docker rm -f "$id"
+        done
+        left="$(ko_capture_tool docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)"
+        if [ -n "$left" ]; then
+          echo "cloud-provider-kind load balancer containers remain after removal" >&2
+          exit 1
+        fi

@@ -154,6 +154,19 @@ a staggered move leaves one layer's live gate red.
   (the script's header lists its prerequisites), and dispatch the
   [self-test workflow](../.github/workflows/action-self-test.yaml)
   remotely and require green.
+- **consumer actions — the LoadBalancer pair's provider
+  (cloud-provider-kind)**: the version and the four per-asset
+  SHA256s live as reviewed data in the start action's install step
+  (linux and darwin, amd64 and arm64) — never as inputs, because
+  the release is mutable upstream. A bump is: pick the new release,
+  re-record the version in the download URL and the four digests in
+  the pin `case`, re-verifying each against the GitHub release API
+  digest for that asset (they must match the release's own
+  `checksums.txt`), update the provenance comment's date, then run
+  [tools/local-gate.sh](../tools/local-gate.sh) `lb` (the real
+  download and the full lifecycle) and `all`. The self-test does
+  not exercise the pair yet (hosted proof is wishlist item 3), so
+  the local gate is the pair's only automated regression.
 
 ## The self-build fallback (emergency path)
 
