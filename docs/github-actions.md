@@ -44,13 +44,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # No Go problem matcher is registered in this job on the
-          # release-binary path (neither action runs setup-go); the
-          # removal guards a future action ref that re-adds one —
-          # its regexp matches prefixed lines too, so cluster text
-          # could forge annotations. Removing an unregistered
-          # matcher is a no-op. Raw echo — never through sanitize.
-          echo "::remove-matcher owner=go::"
           # Tool output can carry cluster-controlled text; raw log
           # lines could forge workflow commands (::error::, ##[).
           # sanitize mirrors the actions' own lib.sh: CR becomes
@@ -87,11 +80,6 @@ jobs:
         shell: bash
         run: |
           set -u
-          # Same matcher removal as the consume step, kept for a
-          # future action ref that re-adds one; this step runs
-          # under if: always(). No-op when none is registered.
-          # Raw echo — never through sanitize.
-          echo "::remove-matcher owner=go::"
           # Tool output can carry cluster-controlled text; raw log
           # lines could forge workflow commands (::error::, ##[).
           # sanitize mirrors the actions' own lib.sh: CR becomes
@@ -145,7 +133,11 @@ path. The example above matches that install mode — the same
 checksum-verified `v0.4.4` binary — and pins the action code to
 the reviewed commit `e1c49a8`; the self-test never exercises the
 example's fixed ref, its remote `uses:` invocation, or its
-diagnostics. The default source install has hosted proof too:
+diagnostics. That install mode also keeps setup-go — and its
+job-wide Go problem matcher — out of both actions; a matcher's
+regexp would match even the sanitized `diag| `-prefixed lines,
+letting cluster-influenced probe errors forge annotations. The
+default source install has hosted proof too:
 until the input landed, the nightly ran the same `v0.4.4`-tag
 action code with a source-built `v0.4.4` CLI (run 50039723929,
 2026-12-17, HEAD `f33e0e6`) — with the same blind spots.

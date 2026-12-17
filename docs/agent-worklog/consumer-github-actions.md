@@ -6,39 +6,29 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — Copyable multi-cluster example, tested-together pair, ownership (draft PR #27)
 
-**Status:** Draft — PR #27 pending the round's gates; this round never merges itself.  **Commits:** `e308b2b`, `12d8562`, `b134c43`, `4f30f73`, `c362111`; rework pass: merge of `origin/main` plus that commit; re-gate pass: this commit. Draft PR: https://github.com/stackrox/kind-ocp/pull/27
+**Status:** Draft — pending the round's gates; this round never merges itself.  **Commits:** branch `wl4/multi-cluster-docs`, squash-merged as PR #27. Draft PR: https://github.com/stackrox/kind-ocp/pull/27
 
 ### What
-- docs/github-actions.md: a standalone `workflow_dispatch` example — create and delete pinned to reviewed commit `e1c49a8` (`kind_ocp_version: v0.4.4`, `use_release_binary: 'true'`; no release tag carries the input yet), strict consume probe, best-effort diagnostics before delete, delete reusing the early `prefix`/`state_root` outputs; "The tested-together pair" and "Ownership and support" sections. Docs-only round — no runtime, workflow, or `.github/` change.
-- Review fixes (`b134c43`): standalone trigger, 30s probe bounds, corrected shell claim.
-- Security-gate fix (`4f30f73`): both run scripts pipe tool output through an inline `sanitize` (CR→LF, `#` escaped, `diag| ` prefix — the `.github/actions/lib.sh` pattern); timeouts capped TERM 30s / KILL 35s; issues split from SECURITY.md's private reporting.
-- Rework pass (after main merged `use_release_binary` and the review/security gates failed):
-  - Tested-together section restated from the merged self-test: checkout action code plus the checksum-verified `v0.4.4` release binary (both steps set `use_release_binary: 'true'`); the example then pinned `@v0.4.4` source-build, which that pass called an untested combination — the re-gate pass below corrects both points.
-  - Caveats bullet keeps the core point the merge dropped: the `kind_ocp_version` input, not the action ref's tag, decides which kind-ocp runs.
-  - Both run scripts emit raw `echo "::remove-matcher owner=go::"` before any probe output (load-bearing while the example source-built: create's setup-go registers the job-wide Go matcher, whose regexp matches prefixed lines, so cluster text could forge annotations despite `sanitize`).
-  - Ownership states the P2 fact: no doc names a triage owner or SLA for ordinary consumer issues; CODEOWNERS (`@guzalv`, all paths) is the only standing assignment.
-  - Diagnostics extraction drops entries whose value is not an object, so a malformed `clusters` output degrades instead of aborting with jq's exit 5 (tester P3; unreachable through create's real output shape).
-- Re-gate pass (this commit; gates ran tester PASS, review FAIL, security FAIL):
-  - Security MEDIUM: both example steps pin `e1c49a8` and set `use_release_binary: 'true'`, so neither action runs setup-go (`if: inputs.use_release_binary != 'true'` in both merged manifests) and no Go problem matcher registers anywhere in the job — at `v0.4.4` the create/verify probes interpolate cluster-controlled Route condition messages into timeout errors and delete can propagate API errors, all matcher-annotatable. The `remove-matcher` echo stays as defense-in-depth for a future action ref that re-adds a matcher. A commit, not a tag: `git tag --contains 1c308e9` is empty; the doc says to prefer a release tag once one is cut.
-  - Review: "rejects" corrected in both spots — the v0.4.4 manifests do not support the input (their inputs end at `go_version`); the runner logs `Unexpected input(s)` as a warning and continues, and the action still builds from source.
-  - Review: the source-build pair is not untested — nightly run 50039723929 (2026-12-17, HEAD `f33e0e6`, `.github` identical to the `v0.4.4` tag, self-test predating the input) source-built CLI `v0.4.4` green. The doc keeps this as history; the remote `uses:` invocation and the example scripts were never exercised.
-  - Review P3: the diagnostics jq comment states exactly what the filter drops (non-object values; a missing `kubeconfig`/`context` still passes and fails its own guarded kubectl), and the strict consume filter gains `type == "object"` so mixed shapes hit the fixed error wording instead of jq's raw "Cannot index string" (tester note).
-  - Review P3: PLAN.md's wishlist-4 entry trimmed to outcome, tested pair, ownership, and history links.
+- docs/github-actions.md: a standalone `workflow_dispatch` example — create and delete pinned to reviewed commit `e1c49a8` (`kind_ocp_version: v0.4.4`, `use_release_binary: 'true'`), a strict consume probe over the `clusters` output, best-effort diagnostics before delete using the early `prefix`/`state_root` outputs — plus the tested-together-pair and ownership sections. docs/PLAN.md: the wishlist-4 increment checked off. Docs-only — no runtime, workflow, or `.github/` change.
 
 ### Why
-Wishlist #4: consumers lacked a copyable multi-cluster example, a statement of what the self-test actually proves runs together, and an ownership boundary. Gates: review (stale tested-together claim, ownership P2, worklog P3), security (matcher annotation hole), tester (acceptance held). Re-gates: tester PASS; review FAIL (rejects claim, untested claim, jq comment P3, PLAN trim P3); security FAIL (matcher-free pins MEDIUM, rejects LOW).
+Wishlist #4: consumers had no copyable multi-cluster example, no statement of what the self-test proves runs together, and no ownership boundary for consumer support.
 
 ### How
-- The consumer probe stays strict (validation fails the step on a bad clusters shape) and times out at 30s; diagnostics are guarded and best effort under GitHub's `bash -e`, never printing kubeconfig file contents. The sanitizer is inlined per step, not sourced from the repo: a consumer pinning the actions has no checkout of it.
-- Facts traced to the merged `.github/` files (read-only this round): the self-test invokes `./.github/actions/{create,delete}` with `use_release_binary: 'true'` and the `kind_ocp_version` default `v0.4.4`; both action manifests default `use_release_binary` to `'false'`; setup-go runs `if: inputs.use_release_binary != 'true'` (pinned `d8cbb80` v7.1.0).
+- Both run scripts inline a `sanitize` (CR→LF, `#` escaped, `diag| ` prefix — the actions' own `lib.sh` pattern; inlined because a consumer pinning the actions has no checkout of the repo) and cap every API call (TERM 30s, KILL 35s). They print paths and cluster state only, never kubeconfig file contents.
+- Consume is strict — a malformed `clusters` output fails the step with a fixed message. Diagnostics degrade — non-object entries drop, exit 0 — because they run `if: always()` and must never mask the delete.
+
+### Decisions & trade-offs
+- Pin a commit, not a tag: no release tag carries `use_release_binary` (`git tag --contains 1c308e9` is empty) and the `v0.4.4` manifests predate the input — the runner logs `Unexpected input(s)` and still builds from source. Prefer a release tag once one is cut.
+- No matcher handling in the example: on the release-binary path setup-go is gated out of both actions, so no Go problem matcher registers in the job. Keeping `remove-matcher` echoes as defense-in-depth was rejected — a future ref that source-builds registers the matcher inside the composite where the echoes cannot reach, and v0.4.4's probes interpolate cluster-controlled text into matcher-annotatable errors; the pin is the fix.
+- Ownership kept factual: no doc names a triage owner or SLA for ordinary consumer issues; CODEOWNERS (`@guzalv`, all paths) is the only standing assignment; SECURITY.md's private route is referenced, not restated.
 
 ### Testing / verification
-- Static only, per the round brief (docs-only; no clusters, Docker, or dispatch): actionlint on the example fence; `bash -n` + shellcheck on both extracted scripts; ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS, and the action metadata.
-- Forgery harness (stubs emitting `::error::`, `::add-mask::`, `##[error]`, CR-smuggled markers on stdout+stderr): every marker arrives prefixed and `#`-escaped, no line starts with `::`, no adjacent `##`, kubeconfig sentinel never printed.
-- Behavior matrix under GitHub's `bash --noprofile --norc -eo pipefail`: all-tools-fail, missing binaries, empty clusters, unparseable clusters → diagnostics exit 0; a probe failure fails the consume step; hanging API → exit 124 at 30.0s; a TERM-ignoring stub stops at 35s per call.
-- Re-gate pass: actionlint re-run on the re-pinned fence; `bash -n` + shellcheck re-run; the strict filter's mixed-shape case now emits the fixed error wording; every changed claim traced to the merged `.github` files, the `v0.4.4` tag, and run 50039723929 (`gh run view`: success, head `f33e0e6`).
+- Static, per the round brief (docs-only): actionlint on the example fence; `bash -n` + shellcheck on both extracted scripts; run under GitHub's `bash --noprofile --norc -eo pipefail` with stub `kubectl`/`kind-ocp` — per-cluster probes fire with the right kubeconfig/context, forged `::error::`/`##[`/CR-smuggled markers arrive prefixed and `#`-escaped, strict consume rejects bad shapes with the fixed messages, diagnostics exit 0 on malformed input, a probe failure fails the consume step, TERM-ignoring hangs stop at 35s.
+- Facts traced to the merged `.github` files (read-only this round), the `v0.4.4` tag, and run 50039723929 (`gh run view`: nightly, success, head `f33e0e6`, `.github` identical to the tag) — the hosted proof for the source-built pair. Ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS.
 
 ### Follow-ups
+- The self-test never exercises the example's fixed ref, its remote `uses:` invocation, or its diagnostics; record actual consumer experience there.
 - Per the merge protocol, any agent may mark PR #27 ready and squash-merge once all CI checks and the round's gates are green.
 
 ## 2026-12-15 — Nightly action-self-test red: the released binary's machine-config pin died upstream
