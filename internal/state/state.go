@@ -69,6 +69,15 @@ type Record struct {
 	// create refuses to establish it on reuse, the plain delete's proof
 	// refuses them, and --recover removes them.
 	ControlPlaneContainerID string `json:"controlPlaneContainerId,omitempty"`
+	// CreatorVersion is the kind-ocp version of the build that
+	// created this cluster (internal/version.Version at create),
+	// rewritten by every converging create run — a reuse re-applies
+	// the layers, so the cluster's composition is that run's. Empty
+	// on records that predate the field; "(unknown)" when the
+	// creating build recorded no version. Verify compares it with
+	// its own build's version and, on a recorded mismatch, names
+	// the skew ahead of the per-layer checks it explains.
+	CreatorVersion string `json:"creatorVersion,omitempty"`
 }
 
 // Record statuses.

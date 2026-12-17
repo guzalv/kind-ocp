@@ -64,6 +64,7 @@ import (
 	"github.com/stackrox/kind-ocp/internal/kube"
 	"github.com/stackrox/kind-ocp/internal/layers/openshiftapicrds"
 	"github.com/stackrox/kind-ocp/internal/shell"
+	"github.com/stackrox/kind-ocp/internal/version"
 	"github.com/stackrox/kind-ocp/layers"
 )
 
@@ -361,7 +362,8 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 		// Never, so whatever the node carries under it runs: a drifted
 		// reference is refused, not probed.
 		if image != want {
-			problems = append(problems, fmt.Sprintf("the controller image is %q, want exactly the locally built %q — the reference this binary's embedded controller source and builder pin derive: the probe runs whatever image the node carries under the reference it is given, and a drifted reference is not one this build put there", image, want))
+			problems = append(problems, fmt.Sprintf("the controller image is %q, want exactly the locally built %q — the reference this binary's embedded controller source and builder pin derive: the probe runs whatever image the node carries under the reference it is given, and a drifted reference is not one this build put there%s",
+				image, want, version.DriftHint(env.CreatorVersion, version.Version())))
 		}
 		if c.ImagePullPolicy != corev1.PullNever {
 			problems = append(problems, fmt.Sprintf("the controller imagePullPolicy is %q, want Never (the image exists only on the node)", c.ImagePullPolicy))

@@ -33,6 +33,7 @@ import (
 	"github.com/stackrox/kind-ocp/internal/builtin"
 	"github.com/stackrox/kind-ocp/internal/layers/olm"
 	"github.com/stackrox/kind-ocp/internal/state"
+	"github.com/stackrox/kind-ocp/internal/version"
 	"github.com/stackrox/kind-ocp/layers"
 	"github.com/stackrox/kind-ocp/provider"
 )
@@ -819,6 +820,10 @@ func TestCreateAppliesLayersInOrderAndWritesRecords(t *testing.T) {
 	if err != nil || !found || rec.Profile != "full" || rec.Status != state.StatusComplete {
 		t.Errorf("state record for p-2 = (%v, %v, %v)", rec, found, err)
 	}
+	// The record stamps the creating build's version.
+	if rec.CreatorVersion != version.Version() {
+		t.Errorf("record creatorVersion = %q, want the creating build's version %q", rec.CreatorVersion, version.Version())
+	}
 }
 
 // The per-cluster worker count is a create-only shape: it reaches the
@@ -1440,6 +1445,12 @@ func TestCreateReusesMatchingRecord(t *testing.T) {
 		t.Errorf("controlPlaneContainerID = %q, want the preserved binding %q",
 			rec.ControlPlaneContainerID, fakeControlPlaneID("p-1"))
 	}
+	// The reuse path rewrites the creator version with the converging
+	// run's: a reuse re-applies the layers, so the cluster's
+	// composition is that run's (the plan's D3 wording).
+	if rec.CreatorVersion != version.Version() {
+		t.Errorf("creatorVersion = %q, want the converging run's version %q", rec.CreatorVersion, version.Version())
+	}
 }
 
 // Create binds the record to both of the cluster's identities: the
@@ -1850,6 +1861,17 @@ func TestUnprovenCandidatesNeverTouchTheRecordedCache(t *testing.T) {
 		// staged kubeconfig can replace the cache.
 		client, prov, original := seedRecordedCluster(t, "p-1")
 		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		// Differing creator/verifier versions, yet the record is bound
+		// to a container this cluster does not run: no skew row.
+		rec, _, rerr := client.store.Record("p-1")
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		rec.CreatorVersion = "v0.0.0-creator"
+		if werr := client.store.WriteRecord(rec); werr != nil {
+			t.Fatal(werr)
+		}
+		client.verifierVersion = "v0.0.0-verifier"
 
 		results, err := client.Verify(context.Background(), nil)
 		if err != nil {
@@ -1864,6 +1886,9 @@ func TestUnprovenCandidatesNeverTouchTheRecordedCache(t *testing.T) {
 						t.Errorf("detail %q must name %q", r.Detail, want)
 					}
 				}
+			}
+			if r.Check == "version-skew" {
+				t.Errorf("version-skew row (%s): the record describes a different cluster, skew must not be reported", r.Detail)
 			}
 			if r.Check == "instance-id" && r.Status == StatusFail {
 				t.Errorf("instance-id FAIL (%s): the UID the candidate served matched the record", r.Detail)
@@ -4888,6 +4913,93 @@ func TestVerifyPendingRecordFails(t *testing.T) {
 	}
 }
 
+// A state record whose creator version differs from the verifying
+// build's (both recorded) adds one advisory version-skew WARN row,
+// ahead of the per-layer rows it explains — never a FAIL, so verify
+// keeps its exit code; matching versions, or a creator that recorded
+// no version, keep today's behavior (no row).
+func TestVerifyNamesCreatorVerifierVersionSkew(t *testing.T) {
+	write := func(creator string) *Client {
+		t.Helper()
+		cfg := testConfig(t, 1, "minimal")
+		prov := newFakeProvisioner("p-1")
+		reg := layers.NewRegistry()
+		l1 := &recordingLayer{name: "one"}
+		if err := reg.Register(l1); err != nil {
+			t.Fatal(err)
+		}
+		client := newTestClient(t, cfg, reg, prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		if err := client.store.WriteRecord(state.Record{
+			Name: "p-1", Context: "kind-p-1", Profile: "full",
+			Layers: []string{"one"}, Status: state.StatusComplete, InstanceID: testInstanceID,
+			CreatorVersion: creator,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+
+	// Skew: one WARN row, ahead of the layer rows, advisory only.
+	client := write("v0.0.0-creator")
+	client.verifierVersion = "v0.0.0-verifier"
+	results, err := client.Verify(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skewRows, firstSkewRow, firstLayer := 0, 0, 0
+	for i, r := range results {
+		if r.Status == StatusFail {
+			t.Errorf("the skew row must be advisory: unexpected FAIL %v", r)
+		}
+		if strings.HasPrefix(r.Check, "layer:") && firstLayer == 0 {
+			firstLayer = i + 1
+		}
+		if r.Check != "version-skew" {
+			continue
+		}
+		skewRows++
+		if skewRows > 1 {
+			t.Errorf("version-skew rows = %d, want exactly 1 (results: %v)", skewRows, results)
+			continue
+		}
+		firstSkewRow = i + 1
+		if r.Status != StatusWarn {
+			t.Errorf("version-skew row status = %s, want WARN", r.Status)
+		}
+		for _, want := range []string{"v0.0.0-creator", "v0.0.0-verifier"} {
+			if !strings.Contains(r.Detail, want) {
+				t.Errorf("version-skew detail %q must name %s", r.Detail, want)
+			}
+		}
+	}
+	if skewRows == 0 {
+		t.Fatalf("no version-skew WARN row in results: %v", results)
+	}
+	if firstLayer == 0 || firstSkewRow > firstLayer {
+		t.Errorf("version-skew row at %d, first layer row at %d — the skew row must lead the per-layer rows", firstSkewRow, firstLayer)
+	}
+
+	// Matching versions and unrecorded creators keep today's behavior.
+	for _, tc := range []struct{ creator, verifier string }{
+		{"v0.0.0-same", "v0.0.0-same"},
+		{"", "v0.0.0-verifier"},
+		{"(unknown)", "v0.0.0-verifier"},
+	} {
+		client := write(tc.creator)
+		client.verifierVersion = tc.verifier
+		results, err := client.Verify(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range results {
+			if r.Check == "version-skew" {
+				t.Errorf("creator %q, verifier %q: version-skew row %v, want none", tc.creator, tc.verifier, r)
+			}
+		}
+	}
+}
+
 // An unbound record cannot be verified against the live cluster:
 // instance-id FAILs and stops the layer checks, with delete and
 // re-create as the recovery.
@@ -5238,6 +5350,10 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		rec := seedRecord
 		rec.Profile = "full"
 		rec.Layers = []string{"one"}
+		// Differing versions, yet the record describes a different
+		// cluster: the skew row must not misdiagnose this one.
+		rec.CreatorVersion = "v0.0.0-creator"
+		client.verifierVersion = "v0.0.0-verifier"
 		if err := client.store.WriteRecord(rec); err != nil {
 			t.Fatal(err)
 		}
@@ -5246,10 +5362,13 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var instanceFail, layerChecks int
+		var instanceFail, layerChecks, skewRows int
 		for _, r := range results {
 			if r.Check == "instance-id" && r.Status == StatusFail {
 				instanceFail++
+			}
+			if r.Check == "version-skew" {
+				skewRows++
 			}
 			if strings.HasPrefix(r.Check, "layer:") {
 				layerChecks++
@@ -5257,6 +5376,9 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		}
 		if instanceFail != 1 {
 			t.Errorf("instance-id FAIL count = %d, want 1 (results: %v)", instanceFail, results)
+		}
+		if skewRows != 0 {
+			t.Errorf("version-skew rows = %d, want 0: the record describes a different cluster (results: %v)", skewRows, results)
 		}
 		if layerChecks != 0 {
 			t.Errorf("layer checks ran against the replacement cluster: %v", results)

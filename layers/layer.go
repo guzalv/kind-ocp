@@ -142,6 +142,14 @@ type Env struct {
 	// setting). Empty when the embedding applies layers without
 	// resolving a composition.
 	LayerNames []string
+
+	// CreatorVersion is the kind-ocp version the state record says
+	// created this cluster, set only on the verify path (create is
+	// the creator). Empty or "(unknown)" when the creating build
+	// recorded none; layers that derive expected image refs from the
+	// binary's embedded source name creator/verifier skew in their
+	// drift findings with it.
+	CreatorVersion string
 }
 
 // DecodeSettings decodes the config-file section for the named layer

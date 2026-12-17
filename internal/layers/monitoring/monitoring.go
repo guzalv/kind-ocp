@@ -78,6 +78,7 @@ import (
 	"github.com/stackrox/kind-ocp/internal/layers/monitoring/catalog"
 	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/stackrox/kind-ocp/internal/layers/olm"
+	"github.com/stackrox/kind-ocp/internal/version"
 	"github.com/stackrox/kind-ocp/layers"
 )
 
@@ -457,7 +458,8 @@ func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	} else if available, why := kube.DeploymentAvailable(exporter); !available {
 		problems = append(problems, fmt.Sprintf("the %s/%s Deployment is not Available: %s", exporterNamespace, exporterName, why))
 	} else if image := exporterContainerImage(exporter); image != imageRef() {
-		problems = append(problems, fmt.Sprintf("the exporter image is %q, want exactly the locally built %q — the reference this binary's embedded exporter source and builder pin derive", image, imageRef()))
+		problems = append(problems, fmt.Sprintf("the exporter image is %q, want exactly the locally built %q — the reference this binary's embedded exporter source and builder pin derive%s",
+			image, imageRef(), version.DriftHint(env.CreatorVersion, version.Version())))
 	}
 
 	// The Prometheus instance: present, with the pinned image and the

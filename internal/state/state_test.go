@@ -55,6 +55,7 @@ func TestRecordRoundtrip(t *testing.T) {
 		CreatedAt:               time.Now().UTC().Truncate(time.Second),
 		InstanceID:              "instance-42",
 		ControlPlaneContainerID: "container-42",
+		CreatorVersion:          "v0.4.2",
 	}
 	if err := store.WriteRecord(rec); err != nil {
 		t.Fatal(err)
@@ -73,9 +74,9 @@ func TestRecordRoundtrip(t *testing.T) {
 		t.Fatalf("Record() = (%v, %v, %v), want (rec, true, nil)", got, found, err)
 	}
 	if got.Name != rec.Name || got.Context != rec.Context || got.Profile != rec.Profile ||
-		len(got.Layers) != 1 || got.Layers[0] != "olm" || got.Status != StatusComplete ||
+		len(got.Layers) != 1 || got.Layers[0] != "olm" || got.Status != rec.Status ||
 		got.CreatedAt != rec.CreatedAt || got.InstanceID != "instance-42" ||
-		got.ControlPlaneContainerID != "container-42" {
+		got.ControlPlaneContainerID != "container-42" || got.CreatorVersion != "v0.4.2" {
 		t.Errorf("round-trip mismatch: %+v", got)
 	}
 
