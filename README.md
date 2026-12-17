@@ -65,6 +65,13 @@ time=2026-12-09T12:01:22.843+01:00 level=INFO msg="deleted kind cluster" cluster
 deleted kind-ocp-1
 ```
 
+Cluster kubeconfigs live under `~/.local/state/kind-ocp`.
+kind-ocp refuses a group- or world-writable directory anywhere in
+that path — another local user could substitute the credentials.
+If `~/.local/state` exists group-writable (common under
+`umask 0002`), fix it with `chmod g-w ~/.local/state`, or point
+`--state-root` at a private directory.
+
 In CI, do not pipe the fetch. A pipeline without `pipefail`
 reports only the last process's status, so a failed download can
 exit 0 with nothing installed — and a binary already on the runner
