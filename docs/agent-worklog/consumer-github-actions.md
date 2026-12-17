@@ -4,6 +4,33 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Copyable multi-cluster example, tested-together pair, ownership (draft PR #27)
+
+**Status:** Draft — pending the round's gates; this round never merges itself.  **Commits:** branch `wl4/multi-cluster-docs`, squash-merged as PR #27. Draft PR: https://github.com/stackrox/kind-ocp/pull/27
+
+### What
+- docs/github-actions.md: a standalone `workflow_dispatch` example — create and delete pinned to reviewed commit `e1c49a8` (`kind_ocp_version: v0.4.4`, `use_release_binary: 'true'`), a strict consume probe over the `clusters` output, best-effort diagnostics before delete using the early `prefix`/`state_root` outputs — plus the tested-together-pair and ownership sections. docs/PLAN.md: the wishlist-4 increment checked off. Docs-only — no runtime, workflow, or `.github/` change.
+
+### Why
+Wishlist #4: consumers had no copyable multi-cluster example, no statement of what the self-test proves runs together, and no ownership boundary for consumer support.
+
+### How
+- Both run scripts inline a `sanitize` (CR→LF, `#` escaped, `diag| ` prefix — the actions' own `lib.sh` pattern; inlined because a consumer pinning the actions has no checkout of the repo) and cap every API call (TERM 30s, KILL 35s). They print paths and cluster state only, never kubeconfig file contents.
+- Consume is strict — a malformed `clusters` output fails the step with a fixed message. Diagnostics degrade — non-object entries drop, exit 0 — because they run `if: always()` and must never mask the delete.
+
+### Decisions & trade-offs
+- Pin a commit, not a tag: no release tag carries `use_release_binary` (`git tag --contains 1c308e9` is empty) and the `v0.4.4` manifests predate the input — the runner logs `Unexpected input(s)` and still builds from source. Prefer a release tag once one is cut.
+- No matcher handling in the example: on the release-binary path setup-go is gated out of both actions, so no Go problem matcher registers in the job. Keeping `remove-matcher` echoes as defense-in-depth was rejected — a future ref that source-builds registers the matcher inside the composite where the echoes cannot reach, and v0.4.4's probes interpolate cluster-controlled text into matcher-annotatable errors; the pin is the fix.
+- Ownership kept factual: no doc names a triage owner or SLA for ordinary consumer issues; CODEOWNERS (`@guzalv`, all paths) is the only standing assignment; SECURITY.md's private route is referenced, not restated.
+
+### Testing / verification
+- Static, per the round brief (docs-only): actionlint on the example fence; `bash -n` + shellcheck on both extracted scripts; run under GitHub's `bash --noprofile --norc -eo pipefail` with stub `kubectl`/`kind-ocp` — per-cluster probes fire with the right kubeconfig/context, forged `::error::`/`##[`/CR-smuggled markers arrive prefixed and `#`-escaped, strict consume rejects bad shapes with the fixed messages, diagnostics exit 0 on malformed input, a probe failure fails the consume step, TERM-ignoring hangs stop at 35s.
+- Facts traced to the merged `.github` files (read-only this round), the `v0.4.4` tag, and run 50039723929 (`gh run view`: nightly, success, head `f33e0e6`, `.github` identical to the tag) — the hosted proof for the source-built pair. Ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS.
+
+### Follow-ups
+- The self-test never exercises the example's fixed ref, its remote `uses:` invocation, or its diagnostics; record actual consumer experience there.
+- Per the merge protocol, any agent may mark PR #27 ready and squash-merge once all CI checks and the round's gates are green.
+
 ## 2026-12-17 — Security rework: fixed-string diagnostics publication (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
 
 **Status:** Landed on the round branch  **Commits:** `ae6035a` (security rework) + `8fc08a9` (owner-session placement, pure `git mv -f`)
@@ -79,10 +106,17 @@ byte-identically. The guard tests assert the post-placement state.
 ### Follow-ups
 - LB-traffic legs stay blocked on the cloud-provider-kind companion
   action (wishlist item 2, still absent from main 2026-12-17).
+- Review P2/P3 on `66aeb5f`, open by choice (any code/test edit
+  invalidates the head's gate approvals; the merge-protocol
+  integration is docs-only): `TestSelfTestDiagnosticsScript` checks
+  selected forbidden fragments per branch — compare the complete
+  combined output instead; the capture comment in the placed
+  workflow and its guard mirror still imply the capture is
+  published after it is checked (it never is).
 
 ## 2026-12-17 — Main integration: #31's release-binary opt-in through the failure leg (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
 
-**Status:** Landed on the round branch  **Commits:** `d70ff41` (merge of main `1c308e9`), then the merge of main `e1c49a8` (#30, #29) in the same entry
+**Status:** Landed on the round branch  **Commits:** `d70ff41` (merge of main `1c308e9`), then the merges of main `e1c49a8` (#30, #29) and `d5a5c4b` (#27) in the same entry
 
 ### What
 - Review P1 fix: main advanced to `1c308e9` (#31, optional
@@ -111,6 +145,14 @@ byte-identically. The guard tests assert the post-placement state.
   50122829907 below stays the hosted proof — a re-dispatch would
   repeat a byte-identical experiment (the install steps pull the
   v0.4.4 module, never the local tree).
+- Main advanced a third time the same day (`d5a5c4b` #27, the
+  copyable multi-cluster example — docs-only: PLAN,
+  docs/github-actions.md, this worklog). Both conflicts were
+  docs-only — PLAN's completed-items list and this file — both
+  sides' entries kept, newest-first. No `.github` path, gate,
+  Makefile, or test/integration file changed; the placed workflow
+  blob stays `b6bedc13`, so the `66aeb5f` gate approvals and
+  hosted run 50140515463 transfer.
 
 ### Why
 The review's three-way preview: #31's input additions reach the
@@ -148,6 +190,11 @@ with #31's own header edit.
   `install.sh` (checksum-verified).
 - ci battery on `d70ff41` green (run 50117582524: shards 1-4,
   proofs, tls, lint-unit).
+- Third merge (`d5a5c4b`, docs-only): untagged `go test
+  ./test/integration/` and the tagged
+  `^TestSelfTest|^TestCIContract|^TestPlacedWorkflow` suite re-run
+  green; the placed workflow blob verified `b6bedc13` at the
+  integration head.
 
 
 ## 2026-12-17 — Review fixes (one placed-workflow reader, live-layout gate) + F3 forced-failure proof, local and hosted (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
