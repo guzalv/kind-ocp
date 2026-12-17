@@ -152,17 +152,20 @@ the provider.
   `/proc/<pid>/exe`, macOS `ps -ww -o comm=` — is exactly that
   recorded path, so a same-named or path-colliding unrelated
   process is never signaled. Container removal carries its own
-  recorded authority: start refuses to launch when the daemon
-  already carries a container with the provider's label (upstream's
-  own shutdown sweep deletes every one of them, whatever their
-  value), and records that established scope beside the launch
-  marker; stop removes labeled containers only while both records
-  exist, and a successful cleanup deletes them — a repeated stop
-  touches nothing that appeared in the meantime. It emits the
-  captured log sanitized and removes the provider's `kindccm-*`
-  containers, which the provider removes itself on a graceful
-  shutdown — stop guarantees the end state after a crash or a
-  killed step.
+  recorded authority, distinct from the marker's: start refuses to
+  launch when the daemon already carries a container with the
+  provider's label (upstream's own shutdown sweep deletes every one
+  of them, whatever their value), and records that established
+  scope beside the launch marker as the inspected daemon's Docker
+  server ID; stop removes labeled containers only while both
+  records exist and only from that same daemon — a changed
+  `DOCKER_HOST` cannot redirect the removal: a mismatched or
+  unidentifiable daemon deletes nothing and keeps the records, and
+  a successful cleanup deletes them — so a repeated stop touches
+  nothing that appeared in the meantime. It emits the captured log
+  sanitized and removes the provider's `kindccm-*` containers,
+  which the provider removes itself on a graceful shutdown — stop
+  guarantees the end state after a crash or a killed step.
 
 Caveats:
 

@@ -115,8 +115,9 @@
 #             where all share the truncated comm; then the
 #             lifecycle on one minimal cluster: create → start
 #             (with the exclusion label re-added gate-side so the
-#             removal runs for real; scope + marker recorded,
-#             content asserted) → a LoadBalancer Service gains a
+#             removal runs for real; scope + marker recorded, the
+#             scope naming the inspected daemon's Docker server ID)
+#             → a LoadBalancer Service gains a
 #             non-pending EXTERNAL-IP and a kindccm-* container →
 #             stop → no provider process, no kindccm-* container,
 #             the captured log emitted sanitized, the evidence
@@ -126,26 +127,32 @@
 #             untouched) and the launch step refuse again at its
 #             own gate → the macOS path-prefix collision leg
 #             (only the executable at the recorded path is
-#             signaled; the collider survives) → two
+#             signaled; the collider survives) →
 #             partial-failure legs on the same cluster: a provider
-#             SIGKILLed with its containers left behind (stop
-#             cleans them and retires its evidence), a repeated
-#             stop beside a planted labeled container (retired
-#             authority removes nothing), a full start beside that
-#             labeled container (the launch-step refusal: upstream's
-#             shutdown sweep cannot preserve foreign labeled
-#             objects), and a provider that dies at once (the
-#             launch step fails after recording both records; stop
-#             still succeeds, nothing signaled, the log emitted
-#             sanitized, evidence retired) → stop-without-start
-#             beside a live unrelated same-comm process and a
-#             pre-existing labeled container (both untouched), then
-#             the same plants beside a hand-written marker without
-#             the scope record (nothing signaled, nothing removed,
-#             the marker unconsumed), and beside a scope record
-#             without the marker (the interrupted-between-writes
-#             shape: nothing signaled, nothing removed, the record
-#             untouched) → delete, clean
+#             SIGKILLed with its containers left behind, then two
+#             daemon-binding refusals before the real cleanup (a
+#             stop run whose docker answers to a different daemon
+#             removes nothing, keeps its records, and fails — the
+#             identity lookup its only docker call; an
+#             unidentifiable daemon likewise), then the real stop
+#             (cleans the containers and retires its evidence), a
+#             repeated stop beside a planted labeled container
+#             (retired authority removes nothing), a full start
+#             beside that labeled container (the launch-step
+#             refusal: upstream's shutdown sweep cannot preserve
+#             foreign labeled objects), and a provider that dies at
+#             once (the launch step fails after recording both
+#             records; stop still succeeds, nothing signaled, the
+#             log emitted sanitized, evidence retired) →
+#             stop-without-start beside a live unrelated same-comm
+#             process and a pre-existing labeled container (both
+#             untouched), then the same plants beside a
+#             hand-written marker without the scope record (nothing
+#             signaled, nothing removed, the marker unconsumed),
+#             and beside a scope record without the marker (the
+#             interrupted-between-writes shape: nothing signaled,
+#             nothing removed, the record untouched) → delete,
+#             clean
 #
 # Needs on PATH: bash, go, docker, jq, yq (mikefarah), kubectl,
 # pgrep, ps, and curl (pin resolution only). The lb scenario additionally
@@ -1842,6 +1849,17 @@ gate_lb() {
     [ "$total" = "$recorded" ] && [ "$total" -gt 0 ] \
       || die "$yml: $total pgrep -x call(s) found, $recorded carrying the recorded pattern '$PROVIDER_PATTERN' — every provider process-name check must use exactly that pattern"
   done
+  # One signal site: the stop action's every kill must go through the
+  # helper that re-verifies executable identity immediately before
+  # each signal — review round three's P2: the force loop signaled a
+  # pid list captured before its final one-second sleep, and a
+  # provider exiting during that sleep can have its pid reused by an
+  # unrelated process. A second kill call site would reintroduce a
+  # stale-list signal path, so the count is asserted, not just the
+  # helper's presence.
+  total="$(grep -c 'kill -' "$STOP_YML" || true)"
+  [ "$total" -eq 1 ] \
+    || die "$STOP_YML: $total kill call site(s) found, expected exactly 1 — every signal must sit inside the re-verifying signal_owned helper"
   if ! docker run --rm -e PROVIDER_PATTERN="$PROVIDER_PATTERN" \
       ubuntu:24.04 bash -c '
         set -euo pipefail
@@ -2149,16 +2167,18 @@ FAKE_UNAME
   # installed executable's path — exactly what stop's ownership scan
   # verifies candidate processes against. The cleanup scope is
   # recorded beside it after the launch step proved the daemon
-  # carried no provider-labeled container — stop's removal is
-  # authorized only while both records exist.
+  # carried no provider-labeled container, and its payload is that
+  # daemon's Docker server ID — the binding review round three's P1
+  # asked for: stop removes labeled containers only from the daemon
+  # this ID names.
   [ -f "$sw/runner-temp/cloud-provider-kind/launched" ] \
     || die "the start action wrote no launch marker"
   [ "$(cat "$sw/runner-temp/cloud-provider-kind/launched")" = "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
     || die "the launch marker does not record the installed executable's path"
   [ -f "$sw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
     || die "the start action wrote no cleanup scope beside the launch marker"
-  [ "$(cat "$sw/runner-temp/cloud-provider-kind/cleanup-scope")" = "io.x-k8s.cloud-provider-kind.cluster" ] \
-    || die "the cleanup scope record does not name the provider's label key"
+  [ "$(cat "$sw/runner-temp/cloud-provider-kind/cleanup-scope")" = "$(docker info --format '{{.ID}}')" ] \
+    || die "the cleanup scope record does not name the Docker daemon the launch step inspected"
   [ ! -e "$sw/runner-temp/cloud-provider-kind/provider.pid" ] \
     || die "a pidfile exists although nothing reads one"
   gate_owned_provider_pid "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null \
@@ -2337,11 +2357,14 @@ LB_SERVICE
   #    step is now the idempotent no-op path), let the provider
   #    recreate the envoy container, then SIGKILL it — the killed-step
   #    shape: a dead provider, its launch marker still recorded,
-  #    containers left behind. Stop must clean them itself, retire
-  #    its evidence, and leave a planted post-stop labeled container
-  #    alone on a repeated run (the review's repeated-stop defect:
-  #    the marker used to persist, so a second stop removed whatever
-  #    had appeared in the meantime).
+  #    containers left behind. Two daemon-binding refusals (10a
+  #    below) run before the real cleanup: stop must refuse removal
+  #    against any daemon but the recorded one. The real stop must
+  #    then clean the containers itself, retire its evidence, and
+  #    leave a planted post-stop labeled container alone on a
+  #    repeated run (the review's repeated-stop defect: the marker
+  #    used to persist, so a second stop removed whatever had
+  #    appeared in the meantime).
   local sw2="$GATE_ROOT/lb-start2" provider_pid repeat_container="gate-lb-repeat-probe"
   [ -z "$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" ] \
     || die "labeled containers pre-exist the SIGKILL leg's start — the refusal probe below would never run"
@@ -2370,6 +2393,81 @@ LB_SERVICE
   done
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -n "$ccm" ] || die "no kindccm-* container survived the SIGKILLed provider — the cleanup probe has nothing to clean"
+
+  # 10a. Daemon-bound cleanup (review round three's P1): the
+  #      SIGKILLed provider's containers sit on the daemon the
+  #      launch step recorded — the real one. A stop run whose
+  #      docker CLI answers to a DIFFERENT daemon (a PATH shim
+  #      serving its own server ID and a pre-existing labeled
+  #      container, b7ea7b7ea7b7) must refuse removal: delete
+  #      nothing, keep both records for a retry, fail the job with
+  #      the fixed message — and the shim's call log must show the
+  #      identity lookup as the ONLY docker call, so no listing or
+  #      removal against B ever happened. The old code asked only
+  #      whether the scope FILE existed (its payload was a constant
+  #      label), so this exact fixture used to rm -f B's labeled
+  #      container and retire the records (reproduced against the
+  #      landed code before the fix, with two mock daemons). A stop
+  #      run whose daemon cannot be identified at all (the shim's
+  #      docker info fails) is the same refusal. The real stop run
+  #      below then cleans up on the recorded daemon — the retained
+  #      records kept it authorized.
+  local dbin="$GATE_ROOT/lb-daemon-b"
+  mkdir -p "$dbin"
+  cat >"$dbin/docker" <<'FAKE_DOCKER_B'
+#!/usr/bin/env bash
+# Daemon-B stand-in: a foreign Docker server with its own ID and a
+# pre-existing provider-labeled container (b7ea7b7ea7b7). Logs every
+# invocation so the leg can assert the identity refusal fires before
+# any listing or removal.
+printf '%s\n' "docker $*" >>./docker-calls.log
+case "$1" in
+  info) printf '%s\n' '11111111-2222-3333-4444-555555555555' ;;
+  ps)   printf '%s\n' 'b7ea7b7ea7b7' ;;
+  *)    exit 0 ;;
+esac
+FAKE_DOCKER_B
+  chmod +x "$dbin/docker"
+  : >"$sw2/docker-calls.log"
+  GATE_PATH_PREPEND="$dbin"
+  rc=0
+  run_stop_action "$sw2" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] || die "a stop run against a different daemon claimed success"
+  grep -q 'is not the one the launch step recorded' "$sw2/logs/"*Clean_up*.log \
+    || die "the daemon-mismatch refusal is missing its fixed message (see $sw2/logs)"
+  [ "$(cat "$sw2/docker-calls.log")" = "docker info --format {{.ID}}" ] \
+    || die "the mismatched stop made docker calls beyond the identity lookup: $(cat "$sw2/docker-calls.log")"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the mismatched stop retired the launch marker — the records must stay for a retry"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the mismatched stop retired the cleanup scope — the records must stay for a retry"
+  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  [ -n "$ccm" ] || die "the real daemon's kindccm-* containers vanished during the mismatched stop"
+  cat >"$dbin/docker" <<'FAKE_DOCKER_DOWN'
+#!/usr/bin/env bash
+# Unidentifiable-daemon stand-in: the identity lookup itself fails,
+# which must refuse removal exactly like a mismatch.
+printf '%s\n' "docker $*" >>./docker-calls.log
+exit 1
+FAKE_DOCKER_DOWN
+  chmod +x "$dbin/docker"
+  : >"$sw2/docker-calls.log"
+  GATE_PATH_PREPEND="$dbin"
+  rc=0
+  run_stop_action "$sw2" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] || die "a stop run that could not identify the daemon claimed success"
+  grep -q 'cannot identify the Docker daemon' "$sw2/logs/"*Clean_up*.log \
+    || die "the unidentifiable-daemon refusal is missing its fixed message (see $sw2/logs)"
+  [ "$(cat "$sw2/docker-calls.log")" = "docker info --format {{.ID}}" ] \
+    || die "the unidentifiable stop made docker calls beyond the identity lookup: $(cat "$sw2/docker-calls.log")"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/launched" ] && [ -f "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the unidentifiable stop retired the records — they must stay for a retry"
+  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  [ -n "$ccm" ] || die "the real daemon's kindccm-* containers vanished during the unidentifiable stop"
+  pass "cleanup authority is bound to the launch-inspected daemon: against a different daemon (or an unidentifiable one) stop removes nothing, keeps its records, and fails; the records kept the real daemon's cleanup authorized"
+
   run_stop_action "$sw2" || die "the stop action failed in the SIGKILL leg (see the step log above)"
   if gate_owned_provider_pid "$sw2/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null; then
     die "a provider process outlived the stop action"
@@ -2380,7 +2478,7 @@ LB_SERVICE
     || die "the SIGKILL leg's stop left its evidence behind — a repeated stop would still be authorized"
   pass "a SIGKILLed provider's leftovers (leftover containers) are fully cleaned by stop, and the evidence is retired"
 
-  # 10a. The repeated stop: a labeled container appears after the
+  # 10b. The repeated stop: a labeled container appears after the
   #      successful stop, and a second stop run must touch neither
   #      it nor anything else — the retired evidence authorizes
   #      nothing, whatever carries the label now.
@@ -2397,7 +2495,7 @@ LB_SERVICE
     || die "the repeated stop removed a labeled container that appeared after the first stop — retired authority must remove nothing"
   pass "a repeated stop is a full no-op: the post-stop labeled container survives and both steps report no launch"
 
-  # 10b. Start refuses beside provider-labeled containers: upstream's
+  # 10c. Start refuses beside provider-labeled containers: upstream's
   #      own shutdown sweep (v0.12.0 Controller.cleanup, verified in
   #      the design record) lists by the bare label key and deletes
   #      EVERY container carrying it, whatever its value — so this
@@ -2529,7 +2627,7 @@ FAKE_PROVIDER
   local sow="$GATE_ROOT/lb-scopeonly"
   fresh_work "$sow"
   mkdir -p "$sow/runner-temp/cloud-provider-kind"
-  printf 'io.x-k8s.cloud-provider-kind.cluster\n' >"$sow/runner-temp/cloud-provider-kind/cleanup-scope"
+  docker info --format '{{.ID}}' >"$sow/runner-temp/cloud-provider-kind/cleanup-scope"
   run_stop_action "$sow" || die "stop failed with a scope record but no marker (see the step log above)"
   grep -q 'no cloud-provider-kind launch by this action to stop' "$sow/logs/"*Stop_the_cloud_provider.log \
     || die "the scope-only stop is missing its no-launch note (see $sow/logs)"

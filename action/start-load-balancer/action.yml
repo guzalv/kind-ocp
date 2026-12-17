@@ -33,7 +33,9 @@
 #     (v0.12.0 Controller.cleanup) deletes every one of them, so
 #     another lifecycle's objects cannot be preserved. Ahead of the
 #     launch the step records the cleanup scope beside the launch
-#     evidence; stop's removal stays authorized only while both
+#     evidence — the inspected daemon's Docker server ID, binding
+#     stop's container removal to the same daemon this step
+#     verified; stop's removal stays authorized only while both
 #     records exist, and retires them after a successful cleanup.
 #   - The launch is recorded before it happens: the installed
 #     executable's path is written under RUNNER_TEMP before the
@@ -274,16 +276,25 @@ runs:
         # own removal and not through the provider's graceful
         # shutdown either. Refuse that setup before the launch —
         # those objects belong to another provider lifecycle — and
-        # record the established scope beside the launch marker:
-        # stop's removal is authorized only while this record
-        # exists, and retired once a cleanup has succeeded.
+        # bind the cleanup authority to THIS daemon: the scope
+        # record below carries the Docker server's ID as this step
+        # reads it, so stop deletes labeled containers only from
+        # the daemon this step verified, never from whatever
+        # daemon a later DOCKER_HOST points at. A daemon whose ID
+        # cannot be read is a launch refusal: without the record
+        # stop's cleanup would be unauthorized.
         existing="$(ko_capture_tool docker ps -aq --no-trunc \
           --filter label=io.x-k8s.cloud-provider-kind.cluster)"
         if [ -n "$existing" ]; then
           echo "the Docker daemon already carries cloud-provider-kind load balancer containers this pair did not create (upstream's shutdown sweep would delete them; remove them or run on an exclusive runner)" >&2
           exit 1
         fi
-        printf '%s\n' 'io.x-k8s.cloud-provider-kind.cluster' >"$provider_dir/cleanup-scope"
+        daemon_id=""
+        if ! daemon_id="$(ko_capture_tool docker info --format '{{.ID}}')" || [ -z "$daemon_id" ]; then
+          echo "cannot identify the Docker daemon for the cleanup scope" >&2
+          exit 1
+        fi
+        printf '%s\n' "$daemon_id" >"$provider_dir/cleanup-scope"
         # Record the launch evidence BEFORE launching, scope first
         # and marker last: the stop action signals a process only
         # when the marker proves this pair committed a launch, and

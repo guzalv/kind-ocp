@@ -18,7 +18,8 @@ every node of the passed clusters, downloads cloud-provider-kind
 v0.12.0 with its per-asset SHA256 verified against repo-carried pin
 data, refuses the launch when the daemon already carries a
 provider-labeled container, and otherwise runs the provider detached
-with its log captured under `RUNNER_TEMP` and the cleanup scope plus
+with its log captured under `RUNNER_TEMP` and the cleanup scope (the
+inspected daemon's Docker server ID) plus
 launch recorded before it happens; `stop` (its
 own action — composites cannot define `post:`) stops only the
 provider the pair launched (launch evidence plus per-candidate
@@ -144,6 +145,30 @@ CLI).
   the old args= compare on both platforms, and a marker alone
   removed a pre-existing labeled container — twice, for a
   container created after the first stop.
+- The review-round-three fix's gate run (2026-12-17, Docker
+  Desktop darwin/arm64, log:
+  /private/var/folders/yj/mxgnddj96p105pd5cnf5fc400000gn/T/opencode/gate-all-round3.log):
+  `tools/local-gate.sh all` ALL PASS, exit 0, 53 PASS lines — the
+  52→53 diff against the previous verified run is exactly the one
+  new daemon-binding PASS line (plus the failure scenario's
+  run-specific process-group pid); nothing removed or weakened,
+  create/delete/e2e/failure/spaced unchanged. The P1 was
+  reproduced against the landed code first with the review's
+  two-mock-daemon fixture (launch vs A wrote both records; the
+  stop run against B `docker rm -f`d B's pre-existing labeled
+  container and retired the records, exit 0), and the fixed
+  scripts refuse the same fixture (exit 1, the identity lookup
+  B's only docker call, records retained) and complete against A
+  (exit 0, retired). The gate's new sub-legs prove it on the real
+  daemon end to end: after a SIGKILLed provider leaves its
+  kindccm-* container behind, a stop run whose docker answers to
+  a foreign daemon removes nothing (its call log shows
+  `docker info` as the only call), keeps both records, and fails
+  with the fixed message; an unidentifiable daemon behaves the
+  same; the real stop run then — still authorized by the retained
+  records — cleans the containers and retires the evidence. The
+  lifecycle's scope-content assert now pins the scope to the
+  inspected daemon's Docker server ID.
 
 ### Decisions & trade-offs
 - **Stop touches only what the pair's own launch evidence
@@ -225,6 +250,38 @@ CLI).
   `pgrep -x` call in both action.yml files to the same recorded
   pattern the gate itself uses, so the actions and the gate cannot
   drift apart.
+- **Cleanup authority is bound to the launch-inspected daemon, and
+  every signal re-verifies ownership at signal time (review round
+  three, 2026-12-17).** The round-two fix made stop's removal
+  require the launch marker AND the cleanup scope — but the
+  scope's payload was a constant label, so the record proved a
+  scope had been established without naming WHICH daemon had been
+  inspected. The review reproduced the consequence with two mock
+  daemons, and the reproduction was repeated against the landed
+  code before the fix: a launch against an empty mock daemon A
+  (a die-at-once provider) recorded both evidence files, and a
+  stop pointed at a mock daemon B carrying a pre-existing
+  provider-labeled container listed it, `docker rm -f`d it, and
+  retired the records — exit 0, an authorized deletion on a daemon
+  the pair never verified. The landed scope payload is the
+  inspected daemon's Docker server ID (`docker info --format
+  '{{.ID}}'`, read in the launch step right after the
+  labeled-container check and refused if unreadable), and stop's
+  cleanup step re-reads the current daemon's ID before removing
+  anything: a mismatch or a lookup failure deletes nothing, keeps
+  both records for a retry against the right daemon, and fails the
+  step (the cleanup this action owes did not happen — a silent
+  no-op would hide the leak). The same round's P2s: the SIGKILL
+  escalation now signals only through one helper that re-verifies
+  the kernel executable record immediately before every kill (the
+  old force loop signaled a pid list captured before its final
+  one-second sleep — a provider exiting during that sleep could
+  have its pid reused, and the stale list would hit the reuse),
+  with a gate assert that the stop action holds exactly one kill
+  call site; and the stop header no longer claims "either record
+  missing means nothing is signaled" — the marker alone authorizes
+  signaling (it proves the launch), the scope adds removal
+  authority only, and the two are documented as distinct.
 - **The gate's `failure` scenario was re-pointed** (the one change
   outside the pair): it killed the create at cluster 2's container
   appearance and expected the plain delete to clean the half-created

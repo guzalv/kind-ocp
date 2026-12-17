@@ -54,18 +54,25 @@ local gate:
     carries a provider-labeled container and otherwise run it
     detached with its log appended to
     `<RUNNER_TEMP>/cloud-provider-kind/provider.log`, the cleanup
-    scope and the launch (the executable's path) recorded beside
-    the log BEFORE the provider starts.
+    scope (the inspected daemon's Docker server ID) and the launch
+    (the executable's path) recorded beside the log BEFORE the
+    provider starts.
   - `stop-load-balancer` — the `if: always()` half (composites
     cannot define `post:`): stop the provider the pair launched
     (SIGTERM, bounded wait, SIGKILL — a candidate process counts
     only when the kernel's own record of its executable is the
-    recorded path), emit the captured log through
+    recorded path, and every signal re-verifies that record
+    immediately before it fires), emit the captured log through
     `ko_neutralize_log`, and remove the containers the launch's
     recorded cleanup scope authorizes (the provider's own kindccm-*
-    envoy containers; a successful cleanup retires the evidence, a
-    failed one keeps it for a retry). Ordered before delete; with
-    either record missing it is a no-op that touches nothing.
+    envoy containers, only from the daemon whose Docker server ID
+    the scope carries; a successful cleanup retires the evidence, a
+    failed one keeps it for a retry, a mismatched or
+    unidentifiable daemon deletes nothing and keeps it too).
+    Ordered before delete; with the marker missing it is a no-op
+    that touches nothing (the scope alone authorizes nothing:
+    signaling needs the marker, removal needs the marker and the
+    scope).
 
 ## Decisions
 
@@ -209,27 +216,45 @@ local gate:
   refuses the launch outright when one exists, because upstream's
   own shutdown sweep deletes every such container, whatever its
   value, so another lifecycle's labeled objects cannot be
-  preserved through this pair). Both are written BEFORE the
-  provider starts, so the evidence survives an interrupted start
-  and a crashed provider alike; writing the scope first means an
-  interrupted start may leave a scope without a marker
-  (authorizing nothing) but never a marker without a scope. The
-  stop step treats a missing or empty marker as "nothing of ours":
-  no process is signaled. The cleanup step requires BOTH records:
-  without them no labeled container is removed — a pre-existing
-  labeled container is somebody else's. After a successful cleanup
-  both records are deleted (retiring the authority: a repeated
-  stop, or a stop beside a container that appeared in the
-  meantime, touches nothing); after a failed cleanup both remain,
-  so a repeated stop retries. (Review round one's P1: stop once
-  killed an unrelated process on Ubuntu 24.04 because both
-  executables share the truncated Linux comm, and requested
-  removal of a mocked pre-existing labeled container, with no
-  start state at all. Review round two's P1: a marker alone still
-  authorized removal — a fixture provider that never contacted
-  Docker got a pre-existing labeled container `docker rm -f`d —
-  and the marker persisted after success, so a repeat stop removed
-  a container created after the first stop.)
+  preserved through this pair — and after it captured that
+  daemon's Docker server ID through `docker info --format
+  '{{.ID}}'`, so the scope names the exact daemon the check ran
+  against; a daemon whose ID cannot be read is a launch refusal,
+  because the cleanup would be unauthorized). Both are written
+  BEFORE the provider starts, so the evidence survives an
+  interrupted start and a crashed provider alike; writing the
+  scope first means an interrupted start may leave a scope without
+  a marker (authorizing nothing) but never a marker without a
+  scope. The two records carry two distinct authorities, and the
+  stop steps honor the distinction: the signal step treats a
+  missing or empty marker as "nothing of ours" — no process is
+  signaled — while a marker alone still authorizes signaling (the
+  launch is proven; the executable record is its own proof of
+  which process is this pair's). The cleanup step requires BOTH
+  records AND the same daemon: it re-reads the current daemon's
+  server ID and compares it against the scope's; on a mismatch —
+  or a lookup failure — it deletes nothing and keeps both records,
+  so a stop against the right daemon can retry. Without the
+  records no labeled container is removed — a pre-existing labeled
+  container is somebody else's. After a successful cleanup both
+  records are deleted (retiring the authority: a repeated stop, or
+  a stop beside a container that appeared in the meantime, touches
+  nothing); after a failed cleanup both remain, so a repeated stop
+  retries. (Review round one's P1: stop once killed an unrelated
+  process on Ubuntu 24.04 because both executables share the
+  truncated Linux comm, and requested removal of a mocked
+  pre-existing labeled container, with no start state at all.
+  Review round two's P1: a marker alone still authorized removal —
+  a fixture provider that never contacted Docker got a
+  pre-existing labeled container `docker rm -f`d — and the marker
+  persisted after success, so a repeat stop removed a container
+  created after the first stop. Review round three's P1: the
+  scope's payload was a constant label, so the record proved
+  nothing about WHICH daemon had been inspected — a launch against
+  a mock daemon A and a stop pointed at a mock daemon B got B's
+  pre-existing labeled container `docker rm -f`d and the records
+  retired, exit 0; reproduced against the landed code with the
+  review's exact two-daemon fixture before the fix.)
 - With the marker present, ownership is proven per candidate
   through the kernel's own record of the executable, not from a
   name and not from the flattened command line:
@@ -263,10 +288,19 @@ local gate:
   kernel truth. A candidate whose executable cannot be read —
   another user's process — is simply not owned, so a stale marker
   cannot reach an innocent process; a recycled PID cannot
-  impersonate the launch either. The wait loops after
-  SIGTERM/SIGKILL rescan with the same proof, so a foreign
-  same-named process appearing mid-wait is neither awaited nor
-  forced. `pgrep -x` compares process names only, so a script's
+  impersonate the launch either. Every signal goes through one
+  helper that re-scans and re-verifies the kernel record
+  immediately before each `kill`: the wait loops after
+  SIGTERM/SIGKILL rescan once per second, so a pid list captured
+  before a loop's final sleep is stale by the time the loop exits
+  — a provider that exits during that sleep can have its pid
+  reused by an unrelated process, and signaling the stale list
+  would hit the reuse (review round three's P2: the force loop
+  used exactly that pre-sleep list). A same-named foreign process
+  appearing mid-wait is neither awaited nor forced, and the gate
+  asserts the stop action holds exactly one kill call site, so a
+  future edit cannot quietly re-add a stale-list signal path.
+  `pgrep -x` compares process names only, so a script's
   own `bash -c` text (which names the binary) can never match
   itself, which a `pgrep -f` pattern would. This keeps the
   one-provider-per-job refusal — start's own check, fired in its
@@ -303,17 +337,24 @@ local gate:
   (which only the provider's kindccm-* envoy containers carry —
   upstream applies it in one place, createLoadBalancer) selects the
   candidates, but removal runs only when the launch marker AND the
-  cleanup scope both exist, and the launch step writes the scope
-  only after it verified the daemon carried no labeled container
-  (refusing the launch otherwise). The provider removes its own
+  cleanup scope both exist AND the daemon stop sees is the one the
+  scope names — the launch step wrote the scope (the daemon's
+  Docker server ID) only after it verified that daemon carried no
+  labeled container (refusing the launch otherwise), so the
+  identity comparison binds removal to the exact daemon the
+  launch-time check ran against; a `DOCKER_HOST` change between
+  start and stop cannot redirect it. The provider removes its own
   containers on a graceful SIGTERM (verified: the provider traps
   SIGTERM, cancels its context, and deletes its kindccm-* containers
   within seconds); stop's own removal pass guarantees the end state
   after a SIGKILLed or crashed provider, then retires both records
-  on success so the authority is single-shot. Docker failures in
-  stop are machinery failures and fail the action; "nothing to
-  stop" is a no-op success, the same contract delete has for
-  absent clusters.
+  on success so the authority is single-shot. A daemon mismatch or
+  lookup failure at stop time is a refusal, not a no-op: nothing is
+  deleted, both records stay for a retry against the right daemon,
+  and the step fails — the cleanup this action owes did not
+  happen. Docker failures in stop are machinery failures and fail
+  the action; "nothing to stop" is a no-op success, the same
+  contract delete has for absent clusters.
 - The provider is an untrusted output source like kind-ocp: its
   stdout/stderr append to a deterministic log under `RUNNER_TEMP`,
   which only stop reads, and only through `ko_neutralize_log`.
@@ -342,6 +383,14 @@ local gate:
 - The provider discovers clusters and drives everything through
   the `docker` CLI, so it honors the gate's pinned `DOCKER_HOST`
   (verified against Docker Desktop's socket).
+- `docker info --format '{{.ID}}'` reports a per-daemon server ID
+  (a UUID on Docker Desktop) that stop can compare against the
+  scope record: stable for a running daemon, different for a
+  different daemon, and an unreadable one is a lookup failure —
+  the three outcomes the cleanup step distinguishes. Probed with
+  two mock daemons plus the real one: a launch against mock A
+  records A's ID; a stop against mock B refuses before any
+  listing; a stop against A completes and retires the records.
 - On SIGTERM the provider exits within ~2s and deletes every
   container carrying `io.x-k8s.cloud-provider-kind.cluster` — not
   only its own kindccm-* containers: verified against the v0.12.0
