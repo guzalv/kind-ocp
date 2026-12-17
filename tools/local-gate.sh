@@ -87,8 +87,8 @@
 #             still exposed prefix/state_root; the v0.4.4 delete
 #             contract refuses the half-created prefix (no state
 #             record, so no ownership proof: the refusal names the
-#             prefix, deletes nothing, offers --recover), and the
-#             documented --recover path cleans it
+#             prefix, deletes nothing, offers the scoped --recover
+#             command), and the documented --recover path cleans it
 #   spaced  D: a state root containing a space keeps the clusters
 #             JSON valid and usable
 #
@@ -1561,13 +1561,13 @@ gate_failure() {
     || die "the delete refusal does not offer the scoped --recover command for prefix $prefix and this state root"
   after="$(docker ps -a --format '{{.Names}}')" \
     || die "docker ps failed while proving the refused delete deleted nothing"
-  missing="$(comm -23 <(printf '%s\n' "$half") \
+  missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$half") \
     <(grep "^${prefix}-" <<<"$after" | LC_ALL=C sort))"
   [ -z "$missing" ] \
     || die "the refused delete removed half-created container(s):"$'\n'"$missing"
   [ -e "$work/runner-temp/kind-ocp/$prefix" ] \
     || die "the refused delete removed the half-created state dir"
-  pass "plain delete refused the half-created prefix (names it, offers --recover, deletes nothing)"
+  pass "plain delete refused the half-created prefix (names it, offers the scoped --recover command, deletes nothing)"
 
   # The documented recovery path: --recover waives the proof and
   # removes the half-created prefix. kind-ocp resolves through the

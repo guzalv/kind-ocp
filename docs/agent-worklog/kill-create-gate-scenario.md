@@ -36,6 +36,11 @@ records the change events.
   plain error that merely mentions `--recover` and the prefix — a
   wrong Docker context, a replaced target, the state boundary — can
   no longer send the recovery leg.
+- Review fix (P2, round review node): the survival comparison's
+  `comm` runs in the C locale, matching its two `LC_ALL=C`-sorted
+  inputs (review reproduced an unsorted-input error under
+  en_US.utf8). The scenario's pass line and the gate header now
+  name the scoped `--recover` command the assert requires.
 - `docs/PLAN.md` union-merged with main's `d5a5c4b` (the wishlist #4
   bullet) before ready+squash-merge.
 
@@ -91,6 +96,11 @@ deleted nothing.
   refusal passes it. Rerun of the `failure` scenario with the
   scoped assert: ALL PASS live (the refusal carried the scoped
   command; `--recover` cleaned; `assert_clean` held).
+- Final-head rerun (security fix + P2): `tools/local-gate.sh
+  failure` ALL PASS live, exit 0 — the refusal carried the scoped
+  command verbatim, `--recover` removed both half-created clusters,
+  `assert_clean` held; `bash -n` clean, header window intact,
+  daemon left at 0 containers.
 - `bash -n` clean; usage()'s `sed -n '2,100p'` window still ends
   exactly at the header's last line (body-only edits) — update the
   window if header lines ever change. `tools/local-gate.sh all`
