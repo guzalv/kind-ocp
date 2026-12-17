@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/stackrox/kind-ocp/config"
 	"github.com/stackrox/kind-ocp/internal/builtin"
 	"github.com/stackrox/kind-ocp/internal/digestcheck"
 	"github.com/stackrox/kind-ocp/internal/layers/machineconfig"
@@ -147,55 +148,42 @@ func TestCreateRefusesAnUnpullableDigest(t *testing.T) {
 	}
 }
 
-// The build and in-node pull policies differ on an anonymous denial.
-// The host's docker build pulls build inputs with its own credential
-// store, so a registry that gates anonymous reads does not refuse the
-// create — the build may still authenticate; kind nodes pull deployed
-// pins anonymously (previous test), so the same denial fails every
-// rollout and refuses. A confirmed missing digest refuses either way:
-// the pull cannot succeed with credentials or without them.
-func TestCreateTreatsAnAnonymousDenialAsAdvisoryOnlyForHostPulledInputs(t *testing.T) {
-	cfg := testConfig(t, 1, "full")
-	prov := newFakeProvisioner()
-	reg := layers.NewRegistry()
-	gated := "ghcr.io/example/private-builder@sha256:" + deadDigest
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: gated, HostPulled: true}}}); err != nil {
-		t.Fatal(err)
-	}
-	client := newTestClient(t, cfg, reg, prov)
-	client.resolveDigest = (&digestResolverFake{resolutions: map[string]digestcheck.Resolution{gated: digestcheck.Unpullable}}).resolve
-	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+// The build and in-node pull policies differ on both refusable
+// answers. The host's docker build pulls build inputs with its own
+// credential store, and BuildKit can use the exact digest the host
+// already holds when the remote lookup fails — so a registry that
+// gates anonymous reads, or garbage-collected the digest, does not
+// refuse the create over a host-only build input: the build may still
+// succeed. Kind nodes pull deployed pins anonymously (previous
+// tests), so the same answers refuse there.
+func TestCreateTreatsRefusableAnswersAsAdvisoryOnlyForHostPulledInputs(t *testing.T) {
+	for name, resolution := range map[string]digestcheck.Resolution{
+		"an anonymous denial": digestcheck.Unpullable,
+		"a missing digest":    digestcheck.Missing,
+	} {
+		t.Run(name+" is advisory for a host build input", func(t *testing.T) {
+			cfg := testConfig(t, 1, "full")
+			prov := newFakeProvisioner()
+			reg := layers.NewRegistry()
+			gated := "ghcr.io/example/private-builder@sha256:" + deadDigest
+			if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: gated, HostPulled: true}}}); err != nil {
+				t.Fatal(err)
+			}
+			client := newTestClient(t, cfg, reg, prov)
+			client.resolveDigest = (&digestResolverFake{resolutions: map[string]digestcheck.Resolution{gated: resolution}}).resolve
+			client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 
-	records, err := client.Create(context.Background())
-	if err != nil {
-		t.Fatalf("an anonymously gated host build input failed the create: %v", err)
-	}
-	if len(records) != 1 || records[0].Name != "p-1" {
-		t.Fatalf("records = %+v, want the one created cluster", records)
-	}
-	if created := prov.createdNames(); !slices.Equal(created, []string{"p-1"}) {
-		t.Errorf("created = %v, want [p-1]", created)
-	}
-
-	// The same digest, missing: actionable either way.
-	reg2 := layers.NewRegistry()
-	if err := reg2.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: gated, HostPulled: true}}}); err != nil {
-		t.Fatal(err)
-	}
-	prov2 := newFakeProvisioner()
-	client2 := newTestClient(t, cfg, reg2, prov2)
-	client2.resolveDigest = (&digestResolverFake{resolutions: map[string]digestcheck.Resolution{gated: digestcheck.Missing}}).resolve
-	_, err = client2.Create(context.Background())
-	if err == nil {
-		t.Fatal("the create with a missing host build input succeeded")
-	}
-	for _, want := range []string{"layer one", gated, "manifest is unknown"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the refusal does not name %q: %s", want, err)
-		}
-	}
-	if created := prov2.createdNames(); len(created) != 0 {
-		t.Errorf("the refused create provisioned %v", created)
+			records, err := client.Create(context.Background())
+			if err != nil {
+				t.Fatalf("a host build input with %s failed the create: %v", name, err)
+			}
+			if len(records) != 1 || records[0].Name != "p-1" {
+				t.Fatalf("records = %+v, want the one created cluster", records)
+			}
+			if created := prov.createdNames(); !slices.Equal(created, []string{"p-1"}) {
+				t.Errorf("created = %v, want [p-1]", created)
+			}
+		})
 	}
 }
 
@@ -484,13 +472,19 @@ func TestCreateFullProfileProbesTheBuiltinsPins(t *testing.T) {
 }
 
 // The release lookup a PinnedImages call performs — an OLM override's
-// manifest fetch — is resolved once per create, not once per cluster,
-// runs concurrently with the other layers' probes, and is cancelled
-// the moment the preflight refuses: the refusal does not wait behind
-// a stalled release host, and the stalled lookup does not outlive the
-// create that gave up on it.
+// manifest fetch — is resolved once per create even when the plans
+// carry different compositions (collection is once per selected layer
+// name, not once per composition), runs concurrently with the other
+// layers' probes, and is cancelled the moment the preflight refuses:
+// the refusal does not wait behind a stalled release host, and the
+// stalled lookup does not outlive the create that gave up on it.
 func TestCreateResolvesTheReleaseLookupOnceAndRefusesWithoutWaitingForIt(t *testing.T) {
 	cfg := testConfig(t, 2, "full")
+	// Two different compositions, both selecting the slow layer: p-1
+	// keeps the full composition, p-2 takes a narrower one. A
+	// per-composition collector would fetch the release twice.
+	cfg.Profiles["slowonly"] = config.Profile{Layers: []string{"slow"}}
+	cfg.Clusters["p-2"] = config.ClusterOverride{Profile: "slowonly"}
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
 	dead := "quay.io/example/dead-operator@sha256:" + deadDigest
@@ -546,7 +540,7 @@ func TestCreateResolvesTheReleaseLookupOnceAndRefusesWithoutWaitingForIt(t *test
 	}
 	<-lookedUp
 	if got := lookups.Load(); got != 1 {
-		t.Errorf("the release lookup ran %d times over two clusters, want once per create", got)
+		t.Errorf("the release lookup ran %d times over two different compositions, want once per create", got)
 	}
 	select {
 	case <-cancelled:
@@ -593,114 +587,144 @@ func waitForEntry(t *testing.T, entries chan string, want string) {
 
 // One canonical reference used both as a host build input and as a
 // deployed image resolves once, and the deployed use governs its
-// verdict regardless of which use the preflight sees first: an
-// anonymous denial warned as a host-pull advisory becomes the refusal
-// the deployed use earns the moment that use arrives, and a deployed
-// use seen first never softens to the advisory a later host-pulled
-// use would carry.
+// verdict for both refusable answers regardless of which use the
+// preflight sees first: the advisory a host-pulled use earned — an
+// anonymous denial or a missing digest — becomes the refusal the
+// deployed use earns the moment that use arrives, and a deployed use
+// seen first never softens to the advisory a later host-pulled use
+// would carry.
 func TestCreateGovernsASharedReferenceByItsDeployedUse(t *testing.T) {
-	shared := "quay.io/example/shared@sha256:" + strings.Repeat("7", 64)
+	for name, resolution := range map[string]digestcheck.Resolution{
+		"an anonymous denial": digestcheck.Unpullable,
+		"a missing digest":    digestcheck.Missing,
+	} {
+		t.Run(name, func(t *testing.T) {
+			shared := "quay.io/example/shared@sha256:" + strings.Repeat("7", 64)
 
-	// run drives one create over two layers that both pin shared: one
-	// host-pulls it (a build's FROM base), one deploys it. hostFirst
-	// releases the host-pulled use immediately and holds the deployed
-	// use until the advisory warning was logged — so the deployed use
-	// is provably the second one the preflight sees; otherwise the
-	// deployed use arrives first and the host-pulled one never
-	// arrives at all before the refusal. Returns the create's error
-	// and the references the resolver was asked about.
-	run := func(t *testing.T, hostFirst bool) ([]string, error) {
-		t.Helper()
-		cfg := testConfig(t, 1, "full")
-		prov := newFakeProvisioner()
-		reg := layers.NewRegistry()
-		logs := &captureHandler{entries: make(chan string, 64)}
-		client, err := New(Options{Config: cfg, Registry: reg, Provisioner: prov, Log: slog.New(logs)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{shared: digestcheck.Unpullable}}
-		client.resolveDigest = resolver.resolve
+			// run drives one create over two layers that both pin
+			// shared: one host-pulls it (a build's FROM base), one
+			// deploys it. hostFirst releases the host-pulled use
+			// immediately and holds the deployed use until the
+			// advisory warning was logged — so the deployed use is
+			// provably the second one the preflight sees; otherwise
+			// the deployed use arrives first and the host-pulled one
+			// never arrives at all before the refusal. Returns the
+			// create's error and the references the resolver was
+			// asked about.
+			run := func(t *testing.T, hostFirst bool) ([]string, error) {
+				t.Helper()
+				cfg := testConfig(t, 1, "full")
+				prov := newFakeProvisioner()
+				reg := layers.NewRegistry()
+				logs := &captureHandler{entries: make(chan string, 64)}
+				client, err := New(Options{Config: cfg, Registry: reg, Provisioner: prov, Log: slog.New(logs)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{shared: resolution}}
+				client.resolveDigest = resolver.resolve
 
-		hostGate, deployedGate := alwaysClosed(), alwaysClosed()
-		held := make(chan struct{})
-		if hostFirst {
-			deployedGate = held
-		} else {
-			hostGate = held
-		}
-		hostUse := &probeLayer{recordingLayer: recordingLayer{name: "hostbuild"}}
-		hostUse.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
-			select {
-			case <-hostGate:
-				return []layers.PinnedImage{{Ref: shared, HostPulled: true}}, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
+				hostGate, deployedGate := alwaysClosed(), alwaysClosed()
+				held := make(chan struct{})
+				if hostFirst {
+					deployedGate = held
+				} else {
+					hostGate = held
+				}
+				hostUse := &probeLayer{recordingLayer: recordingLayer{name: "hostbuild"}}
+				hostUse.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
+					select {
+					case <-hostGate:
+						return []layers.PinnedImage{{Ref: shared, HostPulled: true}}, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				deployedUse := &probeLayer{recordingLayer: recordingLayer{name: "deploys"}}
+				deployedUse.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
+					select {
+					case <-deployedGate:
+						return []layers.PinnedImage{{Ref: shared}}, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				if err := reg.Register(hostUse); err != nil {
+					t.Fatal(err)
+				}
+				if err := reg.Register(deployedUse); err != nil {
+					t.Fatal(err)
+				}
+
+				errCh := make(chan error, 1)
+				go func() {
+					_, err := client.Create(context.Background())
+					errCh <- err
+				}()
+				if hostFirst {
+					// The host-pulled use arrives, its advisory is
+					// warned — and only then does the deployed use
+					// arrive, after the warning was already logged.
+					waitForEntry(t, logs.entries, advisoryPrefix(resolution))
+					close(held)
+				}
+				select {
+				case err := <-errCh:
+					return resolver.resolved(), err
+				case <-time.After(10 * time.Second):
+					t.Fatal("the create never returned from the shared-reference probe")
+					return nil, nil
+				}
 			}
-		}
-		deployedUse := &probeLayer{recordingLayer: recordingLayer{name: "deploys"}}
-		deployedUse.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
-			select {
-			case <-deployedGate:
-				return []layers.PinnedImage{{Ref: shared}}, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		if err := reg.Register(hostUse); err != nil {
-			t.Fatal(err)
-		}
-		if err := reg.Register(deployedUse); err != nil {
-			t.Fatal(err)
-		}
 
-		errCh := make(chan error, 1)
-		go func() {
-			_, err := client.Create(context.Background())
-			errCh <- err
-		}()
-		if hostFirst {
-			// The host-pulled use arrives, its denial is warned —
-			// and only then does the deployed use arrive, after the
-			// advisory was already logged.
-			waitForEntry(t, logs.entries, "not anonymously pullable")
-			close(held)
-		}
-		select {
-		case err := <-errCh:
-			return resolver.resolved(), err
-		case <-time.After(10 * time.Second):
-			t.Fatal("the create never returned from the shared-reference probe")
-			return nil, nil
-		}
+			refusalWhy := refusalWhy(resolution)
+			t.Run("the host-pulled use is warned first", func(t *testing.T) {
+				resolved, err := run(t, true)
+				if err == nil {
+					t.Fatal("the create whose shared reference is deployed succeeded despite the deployed refusal")
+				}
+				for _, want := range append([]string{"layer deploys", shared}, refusalWhy) {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("the refusal does not name %q: %s", want, err)
+					}
+				}
+				if !slices.Equal(resolved, []string{shared}) {
+					t.Errorf("the probe resolved %v, want the shared reference exactly once", resolved)
+				}
+			})
+			t.Run("the deployed use is seen first", func(t *testing.T) {
+				resolved, err := run(t, false)
+				if err == nil {
+					t.Fatal("the create whose shared reference is deployed succeeded despite the deployed refusal")
+				}
+				if !strings.Contains(err.Error(), "layer deploys") {
+					t.Errorf("the refusal does not name the deployed layer: %s", err)
+				}
+				if !slices.Equal(resolved, []string{shared}) {
+					t.Errorf("the probe resolved %v, want the shared reference exactly once", resolved)
+				}
+			})
+		})
 	}
+}
 
-	t.Run("the host-pulled use is warned first", func(t *testing.T) {
-		resolved, err := run(t, true)
-		if err == nil {
-			t.Fatal("the create whose shared reference is deployed succeeded despite the deployed denial")
-		}
-		for _, want := range []string{"layer deploys", shared, "not anonymously pullable"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("the refusal does not name %q: %s", want, err)
-			}
-		}
-		if !slices.Equal(resolved, []string{shared}) {
-			t.Errorf("the probe resolved %v, want the shared reference exactly once", resolved)
-		}
-	})
-	t.Run("the deployed use is seen first", func(t *testing.T) {
-		resolved, err := run(t, false)
-		if err == nil {
-			t.Fatal("the create whose shared reference is deployed succeeded despite the deployed denial")
-		}
-		if !strings.Contains(err.Error(), "layer deploys") {
-			t.Errorf("the refusal does not name the deployed layer: %s", err)
-		}
-		if !slices.Equal(resolved, []string{shared}) {
-			t.Errorf("the probe resolved %v, want the shared reference exactly once", resolved)
-		}
-	})
+// advisoryPrefix is the log line the host-pulled advisory for one
+// resolution produces, so the shared-reference test can wait for the
+// warning before releasing the deployed use.
+func advisoryPrefix(resolution digestcheck.Resolution) string {
+	if resolution == digestcheck.Missing {
+		return "no longer resolves at its registry"
+	}
+	return "not anonymously pullable"
+}
+
+// refusalWhy is the refusal fragment a deployed use of one resolution
+// earns.
+func refusalWhy(resolution digestcheck.Resolution) string {
+	if resolution == digestcheck.Missing {
+		return "manifest is unknown"
+	}
+	return "not anonymously pullable"
 }
 
 // alwaysClosed returns a channel that reads without blocking, for a
@@ -816,6 +840,57 @@ func TestCreateProbesOnlyPlansThatProvisionAFreshCluster(t *testing.T) {
 		}
 	})
 }
+
+// A provider that cannot list its clusters refuses the create with
+// the listing error instead of guessing freshness: probing an unknown
+// cluster as fresh would refuse a healthy reconcile over pins it may
+// never pull, and skipping the probe would wave a dead pin through.
+// The error is the listing failure itself — not a probe verdict.
+func TestCreateRefusesWhenThePreflightCannotClassifyPlans(t *testing.T) {
+	dead := "quay.io/example/dead-operator@sha256:" + deadDigest
+	reg := layers.NewRegistry()
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: dead}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The cluster exists — the healthy-reconcile shape the guess would
+	// refuse — and a dead pin sits in the probe set, so a fail-closed
+	// "probe everything as fresh" would surface the dead-pin refusal
+	// instead of the listing error.
+	cfg := testConfig(t, 1, "full")
+	prov := newFakeProvisioner("p-1")
+	client := newTestClient(t, cfg, reg, &listErrProvisioner{fakeProvisioner: prov, err: errors.New("docker daemon stalled")})
+	resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{dead: digestcheck.Missing}}
+	client.resolveDigest = resolver.resolve
+
+	_, err := client.Create(context.Background())
+	if err == nil {
+		t.Fatal("the create whose freshness could not be classified succeeded")
+	}
+	for _, want := range []string{"could not list the provisioner's clusters", "docker daemon stalled"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %s", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), dead) {
+		t.Errorf("the refusal surfaced a probe verdict instead of the listing failure (it names the dead pin): %s", err)
+	}
+	if got := resolver.resolved(); len(got) != 0 {
+		t.Errorf("the unclassifiable run probed %v, want nothing", got)
+	}
+	if created := prov.createdNames(); len(created) != 0 {
+		t.Errorf("the refused create provisioned %v", created)
+	}
+}
+
+// listErrProvisioner is a fakeProvisioner whose List fails: the
+// preflight's freshness classification has no answer to read.
+type listErrProvisioner struct {
+	*fakeProvisioner
+	err error
+}
+
+func (p *listErrProvisioner) List(context.Context) ([]string, error) { return nil, p.err }
 
 // Cancellation during the network preflight is honored before the
 // state writes: the create returns the caller's error and leaves the

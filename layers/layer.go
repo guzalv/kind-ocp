@@ -68,17 +68,18 @@ type PinnedImage struct {
 // create; the host runtime pulls a build's FROM base with its own
 // credential store, so there an anonymous denial is advisory. create
 // asks once per invocation — for the plans that will provision a
-// fresh cluster, before the first cluster is provisioned — so a pin
-// whose bytes the registry garbage-collected refuses the create in
-// seconds naming the layer and the digest, instead of failing a
-// rollout many minutes in. The call receives the caller's context and
-// may run concurrently with other layers' calls: a layer that fetches
+// fresh cluster, before the first cluster is provisioned — collecting
+// once per selected layer name, with Env.LayerNames carrying the
+// union of the fresh plans' compositions: the returned pin set must
+// not vary by composition (no built-in layer's does), so a shared
+// layer's release fetch runs once however many clusters and profiles
+// select it. The call receives the caller's context and may run
+// concurrently with other layers' calls: a layer that fetches
 // bytes (an OLM override's release manifest) must honor cancellation,
-// and a stalled fetch never holds back another layer's refs. The Env
-// carries the same Settings and LayerNames inputs Apply decodes from;
-// cluster fields are unset, and implementations must not touch a
-// cluster. An out-of-tree layer that deploys registry images without
-// the marker silently skips the preflight for them.
+// and a stalled fetch never holds back another layer's refs. Cluster
+// fields are unset, and implementations must not touch a cluster. An
+// out-of-tree layer that deploys registry images without the marker
+// silently skips the preflight for them.
 type PinnedImageLayer interface {
 	// PinnedImages returns the layer's resolved digest-pinned image
 	// references with their pull policies.

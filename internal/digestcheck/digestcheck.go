@@ -172,10 +172,13 @@ func PinnedDigestURL(ref string) (manifestURL, repository string, auth *Auth, er
 
 // parsePinned splits one pinned reference into its normalized host,
 // repository path, and digest hex. The host rule is the pullers': the
-// first path segment is a registry only when it carries a dot or a
-// port or is localhost — anything else is a docker.io repository, and
-// a docker.io repository with a single segment is an official image
-// under library/.
+// first path segment is a registry only when a slash separates it from
+// a repository and it carries a dot or a port or is localhost —
+// anything else is a docker.io repository (a bare dotted name like
+// example.builder included, which docker reads as
+// docker.io/library/example.builder, never as a registry with no
+// repository), and a docker.io repository with a single segment is an
+// official image under library/.
 func parsePinned(ref string) (host, path, hex string, err error) {
 	name, digestPart, found := strings.Cut(ref, "@")
 	if !found {
@@ -192,11 +195,8 @@ func parsePinned(ref string) (host, path, hex string, err error) {
 		name = name[:i]
 	}
 	first, rest, hasRest := strings.Cut(name, "/")
-	if !hasRest && (strings.ContainsAny(first, ".:") || first == "localhost") {
-		return "", "", "", fmt.Errorf("the pinned image reference %q carries no repository path", ref)
-	}
 	switch {
-	case strings.ContainsAny(first, ".:") || first == "localhost":
+	case hasRest && (strings.ContainsAny(first, ".:") || first == "localhost"):
 		host, path = first, rest
 	default:
 		// No host: the pullers read docker.io, and a single-segment

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"sigs.k8s.io/kind/pkg/apis/config/v1alpha4"
 	"sigs.k8s.io/kind/pkg/cluster"
@@ -350,15 +351,46 @@ func pinnedDockerRunner(run dockerRunner, pin []string) dockerRunner {
 	}
 }
 
-// List implements provider.Provisioner.
+// listDeadline bounds the cluster listing. kind's own ListClusters
+// runs `docker ps -a` with no context, so a daemon that stalls would
+// hold every List caller open with no cancellation; a healthy
+// listing is sub-second, and ten seconds is a floor no reachable
+// daemon needs.
+const listDeadline = 10 * time.Second
+
+// List implements provider.Provisioner. It does not go through kind's
+// ListClusters — that path ignores its context, so a stalled daemon
+// would block the caller indefinitely. Instead one context-aware
+// `docker ps` performs kind's own selection (every node container by
+// the cluster label, stopped ones included, the cluster name read
+// from the label) under a short deadline beside the caller's context,
+// and the names are deduplicated and sorted the way kind deduplicates
+// them. Callers that classify create plans by this list get a fast
+// listing error instead of a hang or a guess.
 func (p *Provisioner) List(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	names, err := p.prov.List()
+	listCtx, cancel := context.WithTimeout(ctx, listDeadline)
+	defer cancel()
+	run := p.dockerRun()
+	out, err := run(listCtx, "ps", "-a",
+		"--filter", "label="+kindClusterLabel,
+		"--format", fmt.Sprintf("{{.Label %q}}", kindClusterLabel))
 	if err != nil {
 		return nil, fmt.Errorf("listing kind clusters: %w", err)
 	}
+	seen := make(map[string]bool)
+	var names []string
+	for _, line := range strings.Split(string(out), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	slices.Sort(names)
 	return names, nil
 }
 

@@ -356,46 +356,33 @@ type probeVerdict struct {
 	err        error
 }
 
-// pinnedUse is one pinned reference a collector forwards to the
-// merge.
-type pinnedUse struct {
-	layer string
-	image layers.PinnedImage
+// pinnedResult is one selected layer's collection outcome: its
+// pinned images, or the error that stopped the lookup.
+type pinnedResult struct {
+	layer  string
+	images []layers.PinnedImage
+	err    error
 }
 
-// pinnedCall is one PinnedImages invocation the preflight makes: the
-// layer to ask and the composition to hand it.
-type pinnedCall struct {
-	layer      string
-	layerNames []string
-}
-
-// pinnedCallKey identifies one call: the joined composition and the
-// layer. Slices are not map keys, so the key carries the composition
-// as its string form.
-type pinnedCallKey struct {
-	composition string
-	layer       string
-}
-
-// probeCalls dedups the plans' (composition, layer) pairs into the
-// capability calls the preflight makes: N clusters sharing a profile
-// ask each selected layer once, so an OLM override's release fetch
-// runs once per create, not once per cluster.
-func probeCalls(plans []clusterPlan) []pinnedCall {
-	seen := make(map[pinnedCallKey]bool)
-	var calls []pinnedCall
+// selectedLayers returns the fresh plans' selected layer names, each
+// name once, in first-selection order: the preflight collects once
+// per selected layer, not once per (composition, layer) pair — no
+// built-in pin set varies by composition (scc-admission reads the
+// composition for watched namespaces only; OLM reads global
+// settings), so the union composition stands in for every plan's.
+func selectedLayers(plans []clusterPlan) []string {
+	seen := make(map[string]bool)
+	var names []string
 	for _, plan := range plans {
-		composition := strings.Join(plan.layerNames, ",")
 		for _, name := range plan.layerNames {
-			if seen[pinnedCallKey{composition, name}] {
+			if seen[name] {
 				continue
 			}
-			seen[pinnedCallKey{composition, name}] = true
-			calls = append(calls, pinnedCall{layer: name, layerNames: plan.layerNames})
+			seen[name] = true
+			names = append(names, name)
 		}
 	}
-	return calls
+	return names
 }
 
 // probePinnedImages is the create-time digest preflight: every
@@ -414,40 +401,40 @@ func probeCalls(plans []clusterPlan) []pinnedCall {
 // already hold (the service-ca operator runs IfNotPresent), and a
 // registry refusal alone is not proof that a reconcile can converge —
 // those plans are not probed at all. A provider that cannot list its
-// clusters fails closed: every plan is probed as a fresh create. The
-// list and the provider's own existence check inside Create are two
-// reads of the same daemon; a cluster that vanishes between them
-// provisions fresh under an unprobed pin set — the same drift §3.4
-// documents for the cache guard.
+// clusters returns the listing error: freshness is never guessed, and
+// treating an unknown cluster as fresh would refuse a healthy
+// reconcile over pins it may never pull. The list and the provider's
+// own existence check inside Create are two reads of the same daemon;
+// a cluster that vanishes between them provisions fresh under an
+// unprobed pin set — the same drift §3.4 documents for the cache
+// guard.
 //
-// The capability calls run concurrently with the probes they feed —
-// one goroutine per (composition, layer) pair, each cancellable
-// through the caller's context — so a stalled OLM override's release
-// fetch never holds back another layer's pins, its own images are
-// probed the moment it answers, and its fetch runs once however many
-// clusters select it. The union is deduplicated on the canonical
-// reference (digestcheck.CanonicalRef): two spellings of one image —
-// docker.io/library/golang and bare golang — are one probe, and where
-// one canonical ref is both host-pulled and deployed, the deployed
-// use governs regardless of arrival order — the same registry fact
-// then refuses instead of warning, and the deployed layer names the
-// refusal.
+// Collection runs concurrently with the probes it feeds — one
+// goroutine per selected layer name, each cancellable through the
+// caller's context — so a stalled OLM override's release fetch never
+// holds back another layer's pins, and its fetch runs once however
+// many clusters and profiles select it. The union is deduplicated on
+// the canonical reference (digestcheck.CanonicalRef): two spellings
+// of one image — docker.io/library/golang and bare golang — are one
+// probe, and where one canonical ref is both host-pulled and
+// deployed, the deployed use governs regardless of arrival order —
+// the same registry fact then refuses instead of warning, and the
+// deployed layer names the refusal.
 //
 // Unknown (outage, 5xx, network) is not a refusal: the probe never
 // fails a create whose pins resolve. The first conclusive refusal —
-// a missing digest, or a deployed pin the registry will not serve
-// anonymously — returns immediately and cancels every probe and
-// lookup still running.
+// a missing digest or an anonymous denial on a deployed pin — returns
+// immediately and cancels every probe and lookup still running.
 func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) error {
 	if len(plans) == 0 {
 		return nil
 	}
 	existing, err := c.prov.List(ctx)
 	if err != nil {
-		// Fail closed: without a list no plan is known to be a
-		// reuse, so every plan is probed as a fresh create.
-		c.log.Warn("could not list the provisioner's clusters before the digest preflight; probing every plan as a fresh create", "reason", err.Error())
-		existing = nil
+		// Freshness cannot be determined: guessing would either probe
+		// a healthy reconcile as fresh (refusing it over pins it may
+		// never pull) or skip the probe for a genuinely fresh create.
+		return fmt.Errorf("could not list the provisioner's clusters to classify the digest preflight's plans: %w", err)
 	}
 	reuse := make(map[string]bool, len(existing))
 	for _, name := range existing {
@@ -463,81 +450,102 @@ func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) err
 		c.log.Info("digest preflight skipped: every planned cluster already exists (a reconcile's pulls follow its pods' own image pull policies)", "clusters", len(plans))
 		return nil
 	}
-	calls := probeCalls(fresh)
-	if len(calls) == 0 {
+	selected := selectedLayers(fresh)
+	if len(selected) == 0 {
 		return nil
 	}
 
 	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	uses := make(chan pinnedUse)
+	// One env for every collector: LayerNames is the union of the
+	// fresh plans' compositions (see selectedLayers), and no collector
+	// may mutate it.
+	env := layers.Env{Settings: c.cfg.Layers, LayerNames: selected, Log: c.log}
+	results := make(chan pinnedResult, len(selected))
 	verdicts := make(chan probeVerdict)
-	collectDone := make(chan error, len(calls))
 	states := make(map[string]*probeTarget)
-	pending, inFlight := len(calls), 0
+	pending, inFlight := 0, 0
 
-	for _, call := range calls {
-		go func(call pinnedCall) {
+	for _, name := range selected {
+		l, ok := c.reg.Get(name)
+		if !ok {
+			// planClusters already validated this; guard anyway.
+			return fmt.Errorf("layer %s is not registered", name)
+		}
+		prober, ok := l.(layers.PinnedImageLayer)
+		if !ok {
+			continue
+		}
+		pending++
+		go func(prober layers.PinnedImageLayer, name string) {
+			images, err := prober.PinnedImages(probeCtx, env)
+			if err != nil {
+				err = fmt.Errorf("layer %s: resolving its pinned images: %w", name, err)
+			}
 			// Buffered, so a collector that finishes after an early
 			// return still reports and exits.
-			collectDone <- c.collectPinnedUses(probeCtx, call, uses)
-		}(call)
+			results <- pinnedResult{layer: name, images: images, err: err}
+		}(prober, name)
+	}
+	if pending == 0 {
+		return nil
 	}
 	for pending > 0 || inFlight > 0 {
 		select {
-		case use := <-uses:
-			canonical, err := digestcheck.CanonicalRef(use.image.Ref)
-			if err != nil {
-				// A malformed reference the settings validation did
-				// not already refuse: a layer bug, not an upstream
-				// state.
-				return fmt.Errorf("layer %s: %w", use.layer, err)
+		case res := <-results:
+			pending--
+			if res.err != nil {
+				return res.err
 			}
-			if t, ok := states[canonical]; ok {
-				// Several uses, one canonical ref: the strictest use
-				// governs regardless of arrival order. A deployed
-				// use upgrades a host-pulled target and keeps the
-				// deployed layer's name for the refusal; a
-				// host-pulled use never downgrades a deployed one.
-				if t.hostPulled && !use.image.HostPulled {
-					t.hostPulled = false
-					t.layer = use.layer
-					t.ref = use.image.Ref
-					if t.decided && t.resolution == digestcheck.Unpullable {
-						// The advisory verdict the host-pulled use
-						// earned is not the verdict a deployed use
-						// gets: the recorded denial now refuses.
-						return c.refuseDeadPin(*t, "which is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously")
+			for _, img := range res.images {
+				canonical, err := digestcheck.CanonicalRef(img.Ref)
+				if err != nil {
+					// A malformed reference the settings validation did
+					// not already refuse: a layer bug, not an upstream
+					// state.
+					return fmt.Errorf("layer %s: %w", res.layer, err)
+				}
+				if t, ok := states[canonical]; ok {
+					// Several uses, one canonical ref: the strictest use
+					// governs regardless of arrival order. A deployed
+					// use upgrades a host-pulled target and keeps the
+					// deployed layer's name for the refusal; a
+					// host-pulled use never downgrades a deployed one.
+					if t.hostPulled && !img.HostPulled {
+						t.hostPulled = false
+						t.layer = res.layer
+						t.ref = img.Ref
+						if t.decided && (t.resolution == digestcheck.Missing || t.resolution == digestcheck.Unpullable) {
+							// The advisory verdict the host-pulled use
+							// earned is not the verdict a deployed use
+							// gets: the recorded answer now refuses.
+							return c.verdictFor(t)
+						}
 					}
+					continue
 				}
-				continue
+				t := &probeTarget{layer: res.layer, ref: img.Ref, hostPulled: img.HostPulled}
+				states[canonical] = t
+				inFlight++
+				go func(t *probeTarget, ref string) {
+					resolution, reason, err := c.resolveDigest(probeCtx, ref)
+					// The send yields to cancellation: after an early
+					// return nobody reads this channel, and the deferred
+					// cancel must release this goroutine. The ref is
+					// captured by value — the merge may rewrite the
+					// target's spelling while the probe runs.
+					select {
+					case verdicts <- probeVerdict{target: t, resolution: resolution, reason: reason, err: err}:
+					case <-probeCtx.Done():
+					}
+				}(t, img.Ref)
 			}
-			t := &probeTarget{layer: use.layer, ref: use.image.Ref, hostPulled: use.image.HostPulled}
-			states[canonical] = t
-			inFlight++
-			go func(t *probeTarget, ref string) {
-				resolution, reason, err := c.resolveDigest(probeCtx, ref)
-				// The send yields to cancellation: after an early
-				// return nobody reads this channel, and the deferred
-				// cancel must release this goroutine. The ref is
-				// captured by value — the merge may rewrite the
-				// target's spelling while the probe runs.
-				select {
-				case verdicts <- probeVerdict{target: t, resolution: resolution, reason: reason, err: err}:
-				case <-probeCtx.Done():
-				}
-			}(t, use.image.Ref)
 		case v := <-verdicts:
 			inFlight--
 			v.target.decided = true
 			v.target.resolution, v.target.reason, v.target.err = v.resolution, v.reason, v.err
 			if err := c.verdictFor(v.target); err != nil {
-				return err
-			}
-		case err := <-collectDone:
-			pending--
-			if err != nil {
 				return err
 			}
 		case <-probeCtx.Done():
@@ -550,11 +558,16 @@ func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) err
 }
 
 // verdictFor applies the target's pull policy to its recorded probe
-// answer: Missing refuses for every use (no credential pulls dead
-// bytes); Unpullable refuses for deployed pins — the kind nodes pull
-// anonymously — and stays advisory for host-pulled ones (the host
-// build may authenticate); Unknown never refuses. nil means the run
-// proceeds.
+// answer. Deployed pins are conclusive on both refusable answers: the
+// kind nodes pull anonymously, so no credential pulls bytes the
+// registry reports missing, and no node completes a pull the registry
+// refuses anonymously. A host-pulled build input is the host's own
+// business: the build's pull may authenticate where the probe's
+// anonymous read cannot, and BuildKit can use the exact digest the
+// host already holds when the remote lookup fails, so both answers
+// stay advisory there — the refusal returns only if a deployed use of
+// the same reference arrives (the merge re-runs this verdict).
+// Unknown never refuses. nil means the run proceeds.
 func (c *Client) verdictFor(t *probeTarget) error {
 	if t.err != nil {
 		// CanonicalRef already refused a malformed reference at
@@ -563,6 +576,11 @@ func (c *Client) verdictFor(t *probeTarget) error {
 	}
 	switch t.resolution {
 	case digestcheck.Missing:
+		if t.hostPulled {
+			c.log.Warn("a pinned build input no longer resolves at its registry; the host build may still hold or authenticate the exact digest — continuing",
+				"layer", t.layer, "ref", t.ref)
+			return nil
+		}
 		return c.refuseDeadPin(*t, "which no longer resolves — the registry answers that the manifest is unknown (404)")
 	case digestcheck.Unpullable:
 		if t.hostPulled {
@@ -573,37 +591,6 @@ func (c *Client) verdictFor(t *probeTarget) error {
 		return c.refuseDeadPin(*t, "which is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously")
 	case digestcheck.Unknown:
 		c.log.Warn("could not classify a pinned image digest; continuing (an outage is not a refusal)", "layer", t.layer, "ref", t.ref, "reason", t.reason)
-	}
-	return nil
-}
-
-// collectPinnedUses makes one pinnedCall's PinnedImages invocation and
-// hands each returned reference to the merge, so the probes start
-// while other calls are still resolving — a stalled call (an OLM
-// override's release fetch) never holds back the references that
-// already arrived. An error aborts the preflight; cancellation aborts
-// silently, because the caller is already returning.
-func (c *Client) collectPinnedUses(ctx context.Context, call pinnedCall, uses chan<- pinnedUse) error {
-	l, ok := c.reg.Get(call.layer)
-	if !ok {
-		// planClusters already validated this; guard anyway.
-		return fmt.Errorf("layer %s is not registered", call.layer)
-	}
-	prober, ok := l.(layers.PinnedImageLayer)
-	if !ok {
-		return nil
-	}
-	env := layers.Env{Settings: c.cfg.Layers, LayerNames: call.layerNames, Log: c.log}
-	images, err := prober.PinnedImages(ctx, env)
-	if err != nil {
-		return fmt.Errorf("layer %s: resolving its pinned images: %w", call.layer, err)
-	}
-	for _, img := range images {
-		select {
-		case uses <- pinnedUse{layer: call.layer, image: img}:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
 	}
 	return nil
 }

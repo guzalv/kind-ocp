@@ -276,6 +276,48 @@ func TestResolveNormalizesDockerHubAliases(t *testing.T) {
 	}
 }
 
+// A dotted name with no slash is a docker.io repository, not a
+// registry prefix: docker reads example.builder@sha256:… as
+// docker.io/library/example.builder@sha256:… (the shape the scc
+// builder validator accepts), so the resolution must query Docker
+// Hub's library namespace instead of refusing the reference as a
+// registry with no repository.
+func TestResolveDottedBareNameIsADockerIORepository(t *testing.T) {
+	ref := "example.builder@sha256:" + fixtureDigestC
+	canonicalManifest := "https://registry-1.docker.io/v2/library/example.builder/manifests/sha256:" + fixtureDigestC
+	canonicalToken := "https://auth.docker.io/token?scope=repository%3Alibrary%2Fexample.builder%3Apull&service=registry.docker.io"
+	tr := &fakeTransport{
+		queues: map[string][]fakeResponse{
+			canonicalManifest: {
+				{status: 401, body: `{}`},
+				{status: 200, body: manifestWithLayers()},
+			},
+		},
+		files: map[string]fakeResponse{
+			canonicalToken: {status: 200, body: tokenJSON("anon")},
+		},
+	}
+	resolution, _, err := Resolve(context.Background(), fetcherOver(tr), ref)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resolution != Resolvable {
+		t.Fatalf("resolution = %v, want Resolvable", resolution)
+	}
+	for i, request := range tr.requestsSnapshot() {
+		if request != canonicalManifest && request != canonicalToken {
+			t.Errorf("request %d went to %q, not one of the canonical docker.io URLs", i, request)
+		}
+	}
+	canonical, err := CanonicalRef(ref)
+	if err != nil {
+		t.Fatalf("CanonicalRef: %v", err)
+	}
+	if want := "docker.io/library/example.builder@sha256:" + fixtureDigestC; canonical != want {
+		t.Errorf("CanonicalRef = %q, want %q", canonical, want)
+	}
+}
+
 // The public-repository fast path: quay.io serves some repositories'
 // manifests without a token, and a direct 200 resolves without any
 // handshake.
@@ -438,7 +480,7 @@ func TestResolveBrokenAuthEndpointIsUnknown(t *testing.T) {
 }
 
 // A malformed reference is an error, never a classification: no
-// digest, a bad digest, no repository path, and a traversal segment
+// digest, a bad digest, an empty repository, and a traversal segment
 // all fail before any request exists to issue.
 func TestResolveRefusesMalformedRefs(t *testing.T) {
 	cases := []struct {
@@ -448,7 +490,7 @@ func TestResolveRefusesMalformedRefs(t *testing.T) {
 		{"quay.io/repo/image:tag", "carries no @sha256 digest"},
 		{"quay.io/repo/image@sha256:zz", "not sha256:<64 hex characters>"},
 		{"quay.io/repo/image@md5:abc", "not sha256:<64 hex characters>"},
-		{"quay.io@sha256:" + fixtureDigestA, "carries no repository path"},
+		{"quay.io/@sha256:" + fixtureDigestA, `path segment ""`},
 		{"quay.io/repo/../image@sha256:" + fixtureDigestA, `path segment ".."`},
 	}
 	for _, tc := range cases {

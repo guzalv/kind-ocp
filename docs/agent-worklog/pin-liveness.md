@@ -7,6 +7,94 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 review rework, round 4: bounded listing, host-only advisories, docker.io bare names, once-per-layer collection (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The review gate's four P1 findings on 6ed5908:
+
+- The preflight's daemon read is bounded and honest: the kind
+  provider's `List` no longer goes through kind's ListClusters (which
+  ignores its context — a stalled daemon held the preflight open with
+  no cancellation); it is one context-aware `docker ps` performing
+  kind's own selection (the cluster label, stopped containers
+  included) under a 10s deadline. A listing that cannot answer refuses
+  the create with the listing error instead of treating unknown
+  clusters as fresh — the old fail-closed would have refused a healthy
+  reconcile over pins it may never pull.
+- A host-only 404 is advisory too: BuildKit's default resolver can use
+  the exact digest already stored locally when the remote lookup
+  fails, so both Missing and Unpullable stay advisory for host-pulled
+  build inputs. Both stay conclusive for a deployed use of the same
+  reference, regardless of which use the preflight sees first — the
+  merge's reclassification covers both answers by re-running the
+  verdict policy on the upgraded target.
+- A dotted bare name (`example.builder@sha256:…`) reads as
+  `docker.io/library/example.builder` — the pullers' rule — instead of
+  being refused as a registry with no repository. Only a slash makes
+  the first segment a registry; `quay.io/@sha256:…` still fails, as an
+  empty path segment.
+- Collection is once per selected layer name, not once per
+  (composition, layer) pair: one slice-plus-error result per collector
+  and a verdict channel (two channels; the per-image streaming, call
+  keys, and composition-keyed call types are gone). No built-in pin
+  set varies by composition (scc-admission reads the composition for
+  watched namespaces only; OLM reads global settings), so the union
+  composition stands in for every plan's and a shared OLM override
+  fetch runs once across clusters and profiles alike. The
+  `PinnedImageLayer` contract now states the union-Env rule.
+
+### Why
+A remote daemon that stalls after the initial Docker check blocked
+even a reachable registry's dead-pin verdict; treating an unlistable
+daemon's clusters as fresh refused healthy reconciles; the host
+builder could build fine from a locally-held digest the anonymous
+read reports dead; a valid one-component Docker name hard-failed
+before the correct registry was ever consulted; and the
+composition-keyed streaming carried call types and state no current
+layer needed.
+
+### Testing / verification
+- `go test ./...` green (46 packages); `go vet` clean; `make lint`
+  0 issues; TestCIContractHolds passes (no new integration tests, no
+  SHARD_N_TESTS/goTestTargets changes); `-race` green ×5 on kindocp,
+  digestcheck, provider/kind, olm. `git diff --check 6ed9e59` clean.
+- New hermetic discriminators: provider-level `TestList` (argv mirrors
+  kind's selection; a stalled listing cut by its own short deadline;
+  caller cancellation; a cancelled context runs nothing); the kindocp
+  listing refusal (a daemon that cannot list refuses with the listing
+  error while a dead pin sits in the probe set, proving no probe
+  verdict surfaces and nothing is probed); the dotted-bare-name
+  resolution test (canonical manifest/token URLs under
+  docker.io/library/); the two-composition shared-lookup test (p-1
+  full, p-2 narrow — one release fetch; the per-composition code this
+  round replaces fetched twice). The host-pull advisory test now
+  covers both refusable answers; the shared-reference test
+  parameterizes both arrival orders × both answers.
+- Operator incident: an owner-side probe reset this worktree to
+  6ed5908 mid-verification; the edits were re-applied from session
+  context and the whole battery re-run from the restored tree
+  (TestCIContractHolds confirms the restored ci.yaml).
+- Live bounded listing: a docker shim that answers `docker info` /
+  `buildx version` and stalls on `ps` — create refuses in exactly
+  **10s** with the listing error ("could not list the provisioner's
+  clusters … signal: killed"), zero containers, no state root.
+- Live regression: full-profile create green in **4m16s** through the
+  reworked preflight (bounded List, once-per-layer collection, 9 refs
+  all resolvable); the reuse re-run logs `digest preflight skipped`
+  and reconciles in **31s**; verify all-PASS (10 layers + the expected
+  single-cluster SKIP); delete clean, zero containers.
+- Live dead deployed pin: `images.operator` overridden to a dead
+  digest under the v0.4.2 pin's `7e136f52` prefix refuses in **<1s**
+  naming layer, digest, 404, remedy — zero containers, no state root.
+- Live dotted bare name: `builderImage: example.builder@sha256:<64hex>`
+  — the preflight warns and proceeds, and Docker's own build resolves
+  the identical form (BuildKit: "failed to resolve source metadata
+  for docker.io/library/example.builder@sha256:…"); at 6ed5908 this
+  create died at the preflight as a malformed reference.
+- `make check-pins` exits 0 (**27s**).
+
 ## 2026-12-17 — Increment 1 review rework, round 3: fresh-only gating, one pull-policy capability, collection off the serial path (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

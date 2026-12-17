@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stackrox/kind-ocp/internal/fscheck"
 	"github.com/stackrox/kind-ocp/provider"
@@ -440,6 +441,91 @@ func TestControlPlaneContainerID(t *testing.T) {
 		p := &Provisioner{log: slog.Default(), docker: rec.run}
 		if _, err := p.ControlPlaneContainerID(ctx, "c1"); err == nil {
 			t.Fatal("ControlPlaneContainerID with a cancelled context = nil, want the context error")
+		}
+		if calls := rec.recorded(); len(calls) != 0 {
+			t.Errorf("docker calls = %v, want none under a cancelled context", calls)
+		}
+	})
+}
+
+// TestList pins the preflight's cluster listing: one context-aware
+// `docker ps` performing kind's own selection (the cluster label,
+// stopped containers included, names read from the label), deduped
+// and sorted — never kind's own ListClusters, which ignores its
+// context, so a stalled daemon would block every caller indefinitely.
+func TestList(t *testing.T) {
+	t.Run("one ps by kind's labels, names deduped and sorted", func(t *testing.T) {
+		rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
+			if args[0] != "ps" {
+				return nil, fmt.Errorf("unexpected docker call %v", args)
+			}
+			return []byte("c2\nc1\nc2\n\n  c1  \n"), nil
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		names, err := p.List(context.Background())
+		if err != nil {
+			t.Fatalf("List = %v, want success", err)
+		}
+		if want := []string{"c1", "c2"}; !reflect.DeepEqual(names, want) {
+			t.Errorf("names = %v, want %v", names, want)
+		}
+		wantPS := []string{
+			"ps",
+			"-a",
+			"--filter", "label=io.x-k8s.kind.cluster",
+			"--format", `{{.Label "io.x-k8s.kind.cluster"}}`,
+		}
+		calls := rec.recorded()
+		if len(calls) != 1 || !reflect.DeepEqual(calls[0], wantPS) {
+			t.Fatalf("docker calls = %v, want exactly %v", calls, wantPS)
+		}
+	})
+	t.Run("a stalled listing is cut by its own short deadline", func(t *testing.T) {
+		// The parent's shorter deadline wins: the listing must return
+		// well inside listDeadline, not hang behind a stalled daemon.
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		rec := &dockerRecorder{respond: func(ctx context.Context, _ []string) ([]byte, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		started := time.Now()
+		_, err := p.List(ctx)
+		if elapsed := time.Since(started); elapsed > 5*time.Second {
+			t.Fatalf("List returned after %v behind a stalled daemon, want the short deadline to cut it", elapsed)
+		}
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("List behind a stalled daemon = %v, want the wrapped deadline error", err)
+		}
+	})
+	t.Run("caller cancellation cuts the listing", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		rec := &dockerRecorder{respond: func(ctx context.Context, _ []string) ([]byte, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+		started := time.Now()
+		_, err := p.List(ctx)
+		if elapsed := time.Since(started); elapsed > 5*time.Second {
+			t.Fatalf("List returned after %v, want cancellation to cut it promptly", elapsed)
+		}
+		if err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("List under a cancelled caller = %v, want the wrapped cancellation", err)
+		}
+	})
+	t.Run("a cancelled context starts no listing", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := &dockerRecorder{}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		if _, err := p.List(ctx); err == nil {
+			t.Fatal("List with a cancelled context = nil, want the context error")
 		}
 		if calls := rec.recorded(); len(calls) != 0 {
 			t.Errorf("docker calls = %v, want none under a cancelled context", calls)
