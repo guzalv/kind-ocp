@@ -55,6 +55,38 @@ jobs:
             context="$(jq -r '.context' <<<"$entry")"
             kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes
           done <<<"$entries"
+      - name: Collect diagnostics before deletion
+        # Same scope guard as delete: without the prefix output,
+        # create never resolved a scope, so there is nothing to
+        # diagnose.
+        if: always() && steps.kindocp.outputs.prefix != ''
+        env:
+          CLUSTERS: ${{ steps.kindocp.outputs.clusters }}
+          PREFIX: ${{ steps.kindocp.outputs.prefix }}
+          STATE_ROOT: ${{ steps.kindocp.outputs.state_root }}
+        shell: bash
+        run: |
+          set -u
+          # Best effort by design: diagnostics observe a failing
+          # job, they never fail it or delay the delete below. No
+          # -e, and `|| true` on each read. kind-ocp can be missing
+          # from PATH (create can die before its install step) and
+          # the clusters output can be empty (create died
+          # mid-setup): the loop then has nothing to read. Paths
+          # and cluster state only, never kubeconfig file contents.
+          echo "== kind-ocp list (prefix: ${PREFIX}, state root: ${STATE_ROOT})"
+          kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" || true
+          entries="$(jq -c 'to_entries[]' <<<"$CLUSTERS")" || entries=''
+          while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            name="$(jq -r '.key' <<<"$entry")"
+            kubeconfig="$(jq -r '.value.kubeconfig' <<<"$entry")"
+            context="$(jq -r '.value.context' <<<"$entry")"
+            echo "== ${name}: nodes"
+            kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes -o wide || true
+            echo "== ${name}: pods"
+            kubectl --kubeconfig "$kubeconfig" --context "$context" get pods -A || true
+          done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
         uses: stackrox/kind-ocp/.github/actions/delete@v0.4.4
@@ -63,6 +95,21 @@ jobs:
           state_root: ${{ steps.kindocp.outputs.state_root }}
           kind_ocp_version: v0.4.4
 ```
+
+## The tested-together pair
+
+The [action self-test](../.github/workflows/action-self-test.yaml)
+is the hosted proof of this pair, and it fixes what runs with what.
+It invokes the actions from its own checkout
+(`uses: ./.github/actions/create`), never a released action ref:
+the nightly schedule runs the default branch's HEAD, a dispatch
+runs the selected ref. It sets no `kind_ocp_version`, so the CLI
+is built from the input default — `v0.4.4` in both actions at the
+time of writing. The tested-together pair is therefore: the action
+code at the checkout commit, plus the CLI built from the
+`kind_ocp_version` default. It never runs a released action ref —
+the `@v0.4.4` pin in the example is a consumer-side choice, not
+something the self-test proves.
 
 ## Caveats
 
@@ -90,3 +137,19 @@ jobs:
   runner can collide.
 - Do not cache the state root: it holds cluster-admin kubeconfigs,
   which a cache step would persist beyond the job.
+
+## Ownership and support
+
+The actions ship in this repository — there is no separate
+action-release pipeline. A consumer pins the action code with a
+repo ref in `uses:` and the CLI with the `kind_ocp_version` input.
+The repo maintainers cut kind-ocp releases per
+[docs/maintenance.md](maintenance.md), which also fixes the
+consumer-actions bump procedure: defaults kept aligned between
+create and delete, the local gate, and a green dispatched
+self-test. Consumer issues go to this repository's maintainers —
+[SECURITY.md](../SECURITY.md) routes security reports to them,
+with maintainer triage and no SLA yet. The support boundary is the
+actions' documented inputs and outputs (the two `action.yml`
+files) and the released kind-ocp tags they install. The repo's
+docs name no individual owners; none are invented here.
