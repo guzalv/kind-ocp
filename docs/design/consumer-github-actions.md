@@ -41,6 +41,54 @@ local gate:
   cannot silently never run. Scenarios: `yaml`, `smoke`, `e2e`,
   `failure`, `spaced`. Not used by CI.
 
+### Failure-cleanup leg
+
+After the green-path asserts, the self-test proves the failure path
+(the local gate's e2e sabotage model runs on macOS only; this leg is
+the hosted-Linux proof):
+
+- Sabotage: drop `node-role.kubernetes.io/master` from the first
+  cluster's first node. The node-labels verify check FAILs on
+  exactly that deviation, so the failure is deterministic and its
+  row identifiable.
+- Real failure, green job: the verify step runs `kind-ocp verify`
+  over the prefix and fails with the tool's own exit status
+  (pipefail holds it through `tee`), under `continue-on-error: true`.
+  GitHub records the failed step outcome ahead of the delete step;
+  the nightly stays green. `tee` carries the rows to the step log
+  (the FAIL row is the diagnostic) and to RUNNER_TEMP for the
+  diagnostics assert.
+- Diagnostics assert (runs only on
+  `steps.sabotage-verify.outcome == 'failure'` — GitHub's own
+  record, not an inverted rc assert): the captured output carries
+  the `layer:node-labels` FAIL row naming the sabotaged cluster and
+  the missing master label, and no credential-looking content (the
+  green-path assert's grep patterns).
+- Fail-closed (runs only on `sabotage.outcome == 'success'` and a
+  non-failure verify outcome): a sabotage that fails to fail verify
+  reddens the job — the one unacceptable outcome is a false green.
+  A failed or skipped sabotage never reaches it; the job is already
+  red and the delete step still cleans.
+- Teardown: the delete step and the deletion asserts are unchanged
+  and run under `if: always()` after the failed step. Cost: ~2–5
+  runner-minutes per nightly run (same job, same clusters; a second
+  job would double creation cost for no extra coverage). No artifact
+  steps — the failure output stays in the step log — no new `uses:`
+  steps, triggers unchanged.
+
+Guard: `test/integration/selftest_contract_test.go` pins the
+contract fail-closed (trigger set and permissions; the pinned step
+sequence with verbatim outcome conditions; `continue-on-error` on
+the sabotage-verify step alone; the `upload-artifact` and
+`pull_request_target` bans; every `steps.<id>.` reference resolving
+to a declared id; `bash -n` over every run: body), over the staged
+copy at `tools/ci/action-self-test-staging.yaml` while one exists
+(`tools/ci/workflow-staging.yaml` is ci.yaml's reserved slot, never
+this file's) and the placed file after the placement `git mv`; the
+placement commit flips the guard to the placed file alone, exactly
+as ci.yaml's did (docs/design/ci-sharding.md). The local gate's yaml
+scenario resolves the same staged-wins way.
+
 ## Decisions
 
 - Input names use underscores (`state_root`): the step `env:`

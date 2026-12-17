@@ -4,6 +4,68 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Self-test failure-cleanup leg: staged workflow + fail-closed guard (round run_00mxrn7oy1_3e1b65ff704d, F1)
+
+**Status:** Landed on the round branch (F2 placement and F3 hosted dispatch follow; resumed round — every gate re-run here before landing)  **Commits:** `<sha>` (F1, branch `wl3/hosted-self-test`)
+
+### What
+The action self-test gains a forced verification-failure scenario,
+staged at `tools/ci/action-self-test-staging.yaml` (`.github` is
+owner-session-only): after the green-path asserts, the job drops
+`node-role.kubernetes.io/master` from one node, `kind-ocp verify`
+genuinely fails (GitHub-recorded failed step outcome under
+`continue-on-error:`, job stays green), the FAIL row and the
+no-credential posture of the failure output are asserted, a sabotage
+that fails to fail verify reddens the job, and the `if: always()`
+delete still cleans containers and state. A new untagged guard
+(`test/integration/selftest_contract_test.go`, three tests in
+SHARD_1_TESTS) pins the contract fail-closed; the local gate's yaml
+scenario resolves the staged copy while it exists.
+
+### Why
+Wishlist item 3's failure-cleanup leg: the local gate proves
+verify-failure propagation only on macOS + Docker Desktop; only the
+hosted runner can prove the failure path's diagnostics and the
+`if: always()` teardown on Linux. The no-kubeconfig-upload posture
+stays standing and becomes fail-closed (artifact ban in the guard).
+
+### How
+Same-job additive leg (reusing the green path's clusters costs ~2–5
+runner-minutes; a second job would double creation cost for no extra
+coverage). Real-failure mechanism: the verify step pipes through
+`tee` under pipefail, so the step fails with the tool's exit status;
+the two assert steps' `if:` conditions consume `steps.<id>.outcome`
+(GitHub's own record), making the run's skip/run pattern itself the
+evidence. The guard pins the step sequence and the outcome conditions
+verbatim, refuses `continue-on-error` anywhere but the verify step,
+cross-validates every `steps.<id>.` reference against declared ids,
+and runs `bash -n` over every run: body — a typo'd leg fails
+`make test`, not the nightly. Mutation cases per the ci-sharding
+precedent. Actions and lib.sh byte-identical; no new `uses:` steps;
+triggers unchanged; `check-pins` inventory unchanged.
+
+### Testing / verification
+- `make test` green (includes the new guard); `make lint` clean;
+  `TestCIContractHolds` green with the three new tests in
+  SHARD_1_TESTS (union assertion).
+- `tools/local-gate.sh yaml` ALL PASS over the staged copy
+  (xtrace shows the resolution serving
+  `tools/ci/action-self-test-staging.yaml`). yq (mikefarah) was
+  missing on this VM; v4.55.1 installed to `~/go/bin` for the gate
+  run.
+
+### Follow-ups
+- F2: owner-session placement `git mv` (byte-identical) + guard flip
+  to the placed file alone; F3: pre-dispatch local sabotage proof on
+  this VM (prefix `hs-`, node-labels profile), then one
+  `workflow_dispatch` from the PR branch recording the run URL, the
+  FAIL row, the failed step outcome, and clean teardown asserts
+  here.
+- Named followup (out of scope, blocked): hosted LB-traffic proof
+  (runner→LB Service, cross-cluster pod→LB Service) — needs the
+  cloud-provider-kind companion action on main (wishlist item 2; its
+  round's commits were still unpushed 2026-12-17).
+
 ## 2026-12-15 — Nightly action-self-test red: the released binary's machine-config pin died upstream
 
 **Status:** Skipped (fix is a new release cut, an owner decision; not cut)  **Commits:** none

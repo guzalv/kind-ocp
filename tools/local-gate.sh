@@ -109,6 +109,16 @@ if [ ! -d "$ACTIONS_DIR/create" ]; then
   ACTIONS_DIR="$REPO/.github/actions"
   SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
 fi
+# A round's self-test change stages under tools/ci/ (.github is
+# owner-session-only); while that copy exists it is the self-test
+# under review, so it wins over the operative file — the same
+# staged-wins resolution test/integration's self-test contract guard
+# applies. The placement git mv removes it and the operative file
+# serves again.
+SELF_TEST_STAGED_YML="$REPO/tools/ci/action-self-test-staging.yaml"
+if [ -f "$SELF_TEST_STAGED_YML" ]; then
+  SELF_TEST_YML="$SELF_TEST_STAGED_YML"
+fi
 CREATE_YML="$ACTIONS_DIR/create/action.yml"
 DELETE_YML="$ACTIONS_DIR/delete/action.yml"
 
