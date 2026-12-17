@@ -59,11 +59,17 @@ jobs:
         # Runs only when create succeeded (the default condition);
         # every later step is responsible for its own if: always().
         env:
-          CLUSTERS: ${{ steps.create.outputs.clusters }}
+          # The clusters JSON never crosses a runner-visible env:
+          # value: the runner prints resolved env: values before the
+          # script runs, which would log the JSON before the
+          # credential grep below could refuse it. The script reads
+          # the file create's clusters_file output points to.
+          CLUSTERS_FILE: ${{ steps.create.outputs.clusters_file }}
           PREFIX: ${{ steps.create.outputs.prefix }}
           STATE_ROOT: ${{ steps.create.outputs.state_root }}
         run: |
           set -euo pipefail
+          CLUSTERS="$(<"$CLUSTERS_FILE")"
           # The output parses as JSON and carries exactly two clusters.
           test "$(jq 'length' <<<"$CLUSTERS")" -eq 2
           # Values are paths and contexts, never credential content:
