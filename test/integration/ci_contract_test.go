@@ -12,7 +12,7 @@ package integration
 // nodes cannot edit .github — the session protection refuses it)
 // until a normal session moved it into place with a git mv that
 // removed the staging copy. A staging copy that exists — left over
-// or reintroduced — is a readCIWorkflow refusal naming both paths:
+// or reintroduced — is a readPlacedWorkflow refusal naming both paths:
 // never a silent shadow of the file GitHub runs.
 //
 // The Makefile side is not parsed by hand: the guard expands each
@@ -888,19 +888,21 @@ func knownIntegrationTests(t *testing.T) map[string]bool {
 	return known
 }
 
-// readCIWorkflow returns the CI workflow bytes the contract guards:
-// the placed file, .github/workflows/ci.yaml — the one GitHub runs.
-// Any entry at the pre-placement authoring path — a file, a
-// directory, even a dangling symlink, which a read would report as
-// absence — is a refusal naming both paths, whether the placed file
-// exists or not: the placement git mv removed the staging copy, so
-// an entry there now is a leftover or a reappearance that must never
-// silently shadow the live workflow. The probe is os.Lstat, so only
-// a clean ErrNotExist falls through; any other lookup error is the
-// same refusal, also naming both paths. Neither file present is an
-// error naming both paths: the guard must never pass vacuously on a
-// missing workflow. The staged body is never returned.
-func readCIWorkflow(staged, placed string) ([]byte, error) {
+// readPlacedWorkflow returns the workflow bytes a contract guard
+// validates: the placed file, the one GitHub runs. Any entry at the
+// pre-placement authoring path — a file, a directory, even a
+// dangling symlink, which a read would report as absence — is a
+// refusal naming both paths, whether the placed file exists or not:
+// the placement git mv removed the staging copy, so an entry there
+// now is a leftover or a reappearance that must never silently
+// shadow the live workflow. The probe is os.Lstat, so only a clean
+// ErrNotExist falls through; any other lookup error is the same
+// refusal, also naming both paths. Neither file present is an error
+// naming both paths: the guard must never pass vacuously on a
+// missing workflow. The staged body is never returned. Both workflow
+// guards — ci.yaml's and the self-test's — resolve through this one
+// reader; there is no per-file copy to drift.
+func readPlacedWorkflow(staged, placed string) ([]byte, error) {
 	if _, err := os.Lstat(staged); err == nil {
 		return nil, fmt.Errorf("an entry exists at the staging path %s — the placement removed that path, and an entry there must never shadow the placed workflow %s", staged, placed)
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -911,7 +913,7 @@ func readCIWorkflow(staged, placed string) ([]byte, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("reading %s: %v", placed, err)
 	}
-	return nil, fmt.Errorf("no CI workflow to guard: neither the staged %s nor the placed %s exists — the placed file must", staged, placed)
+	return nil, fmt.Errorf("no workflow to guard: neither the staged %s nor the placed %s exists — the placed file must", staged, placed)
 }
 
 // requireMake fails closed when make is missing: the guard expands the
@@ -926,12 +928,12 @@ func requireMake(t *testing.T) {
 }
 
 // TestCIContractHolds pins the CI configuration — the placed workflow
-// readCIWorkflow returns and the real Makefile, expanded by make
+// readPlacedWorkflow returns and the real Makefile, expanded by make
 // itself — to the deadline hierarchy, the proof split, and the
 // state-root upload ban.
 func TestCIContractHolds(t *testing.T) {
 	requireMake(t)
-	ciBody, err := readCIWorkflow(stagedWorkflowPath, placedWorkflowPath)
+	ciBody, err := readPlacedWorkflow(stagedWorkflowPath, placedWorkflowPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -940,21 +942,23 @@ func TestCIContractHolds(t *testing.T) {
 	}
 }
 
-// TestReadCIWorkflowPaths pins the placed-file-only resolution against
-// temp directories instead of the repository's real files: a staging
-// copy is a refusal naming both paths whether the placed file exists
-// (the shadow shape) or not, the placed file alone serves, and neither
-// present fails the same way. The staging probe is pinned beyond a
-// plain file: a dangling symlink (a read would report absence) and a
-// directory are refusals too — only a missing entry falls through.
-func TestReadCIWorkflowPaths(t *testing.T) {
+// TestPlacedWorkflowResolutionPaths pins the placed-file-only
+// resolution — readPlacedWorkflow, shared by both workflow guards —
+// against temp directories instead of the repository's real files: a
+// staging copy is a refusal naming both paths whether the placed
+// file exists (the shadow shape) or not, the placed file alone
+// serves, and neither present fails the same way. The staging probe
+// is pinned beyond a plain file: a dangling symlink (a read would
+// report absence) and a directory are refusals too — only a missing
+// entry falls through.
+func TestPlacedWorkflowResolutionPaths(t *testing.T) {
 	dir := t.TempDir()
 	staged := filepath.Join(dir, "workflow-staging.yaml")
 	placed := filepath.Join(dir, "ci.yaml")
 
 	refusalMustNameBoth := func(state string) {
 		t.Helper()
-		body, err := readCIWorkflow(staged, placed)
+		body, err := readPlacedWorkflow(staged, placed)
 		if err == nil {
 			t.Fatalf("%s: the resolution served a body — it must refuse: body=%q", state, body)
 		}
@@ -997,7 +1001,7 @@ func TestReadCIWorkflowPaths(t *testing.T) {
 	if err := os.Remove(staged); err != nil {
 		t.Fatal(err)
 	}
-	body, err := readCIWorkflow(staged, placed)
+	body, err := readPlacedWorkflow(staged, placed)
 	if err != nil || string(body) != "placed body\n" {
 		t.Fatalf("with the staging copy gone the placed file must serve: body=%q err=%v", body, err)
 	}

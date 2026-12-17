@@ -101,6 +101,12 @@ deleted nothing.
   command verbatim, `--recover` removed both half-created clusters,
   `assert_clean` held; `bash -n` clean, header window intact,
   daemon left at 0 containers.
+- Merged main `33a428a` (wl3's hosted self-test): the gate
+  auto-merged — the placed-only action layout and the staging-copy
+  refusal land in the body, the failure-C scenario and its
+  scoped-refusal assert are untouched, PLAN.md keeps both roadmap
+  bullets. `failure` scenario rerun on the merged tree: ALL PASS
+  live, exit 0; `bash -n` and the usage window re-checked.
 - `bash -n` clean; usage()'s `sed -n '2,100p'` window still ends
   exactly at the header's last line (body-only edits) — update the
   window if header lines ever change. `tools/local-gate.sh all`
