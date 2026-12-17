@@ -189,15 +189,22 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-# The create companion output and the self-test workflow's
-# clusters_file migration are staged under action/ until their
-# authorized placement. The established actions and shared library
-# stay operative under .github/actions/ throughout this pass; the
-# create action's own location, and the self-test copy the gate
-# holds to the post-placement wiring, are resolved below, after the
-# pair's — which decides both.
+# The MOVE.md handoff landed: the actions and the self-test live in
+# the live tree, and nothing remains under action/. The gate checks
+# exactly the files GitHub runs; a leftover action/create directory
+# must not flip it onto a layout GitHub no longer runs.
 ACTIONS_DIR="$REPO/.github/actions"
 SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
+# The self-test change was staged under tools/ci/ while .github was
+# owner-session-only; the placement git mv removed that copy, so the
+# placed file resolved above is the one this gate checks. Any entry
+# at the staging path — a leftover or a reappearance — must never
+# shadow it; the check after GATE_ROOT dies naming both paths, the
+# same placed-file-only refusal test/integration's self-test contract
+# guard applies.
+SELF_TEST_STAGED_YML="$REPO/tools/ci/action-self-test-staging.yaml"
+CREATE_YML="$ACTIONS_DIR/create/action.yml"
+DELETE_YML="$ACTIONS_DIR/delete/action.yml"
 
 die() {
   echo "FAIL: $*" >&2
@@ -213,59 +220,21 @@ GATE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kind-ocp-gate.XXXXXXXX")"
 mkdir -p "$GATE_ROOT/ambient-gobin"
 RUN_ID="$$${RANDOM}"
 
-# The LoadBalancer pair's location: staged under action/ during the
-# round, operative under .github/actions/ after the STAGING.md
-# placement. Both existing at once is a placement bug — a leftover
-# staging copy would silently shadow the operative tree — and fails
-# here naming both.
-LB_ACTIONS_DIR="$REPO/action"
-if [ -d "$LB_ACTIONS_DIR/start-load-balancer" ]; then
-  if [ -d "$REPO/.github/actions/start-load-balancer" ]; then
-    die "the start-load-balancer action exists both staged (action/) and operative (.github/actions/) — remove the staging copy"
-  fi
-elif [ -d "$REPO/.github/actions/start-load-balancer" ]; then
-  LB_ACTIONS_DIR="$REPO/.github/actions"
-else
-  die "the start-load-balancer action exists neither staged (action/) nor operative (.github/actions/)"
-fi
-START_YML="$LB_ACTIONS_DIR/start-load-balancer/action.yml"
-STOP_YML="$LB_ACTIONS_DIR/stop-load-balancer/action.yml"
+# The LoadBalancer pair is operative under .github/actions/ after
+# the STAGING.md placement; nothing remains staged, and the gate
+# checks exactly the files GitHub runs.
+START_YML="$ACTIONS_DIR/start-load-balancer/action.yml"
+STOP_YML="$ACTIONS_DIR/stop-load-balancer/action.yml"
+[ -f "$START_YML" ] || die "the start-load-balancer action is missing operative ($START_YML)"
+[ -f "$STOP_YML" ] || die "the stop-load-balancer action is missing operative ($STOP_YML)"
 
-# The create action follows the pair's location: staged beside the
-# pair during this pass, operative after the placement. Once the
-# pair is operative, a create action still staged under action/ is a
-# placement bug: preferring the leftover staged copy would silently
-# shadow the operative one and hide a missed create placement from
-# the gate.
-if [ "$LB_ACTIONS_DIR" = "$REPO/action" ]; then
-  CREATE_ACTIONS_DIR="$REPO/action"
-elif [ -f "$REPO/action/create/action.yml" ]; then
-  die "the create action exists both staged (action/create/action.yml) and operative (.github/actions/create/action.yml) — remove the staging copy"
-else
-  CREATE_ACTIONS_DIR="$ACTIONS_DIR"
+# Fail fast, before any scenario runs: a staging copy beside the
+# placed workflow would make the gate check a file GitHub never runs.
+# -L beside -e so a dangling symlink (which -e misses) refuses too.
+if [ -e "$SELF_TEST_STAGED_YML" ] || [ -L "$SELF_TEST_STAGED_YML" ]; then
+  die "an entry exists at the staging path $SELF_TEST_STAGED_YML — the placement removed that path, and an entry there must never shadow the placed workflow $SELF_TEST_YML"
 fi
-CREATE_YML="$CREATE_ACTIONS_DIR/create/action.yml"
-[ -f "$CREATE_YML" ] || die "the create action is missing beside the pair (expected $CREATE_YML)"
-DELETE_YML="$ACTIONS_DIR/delete/action.yml"
-
-# The self-test workflow follows the pair's location like the create
-# action: while the pair is staged, the staged copy under
-# action/workflows/ is the workflow the placement makes operative —
-# it carries the clusters_file migration — so every workflow
-# invariant below (including the runner-banner guard) holds THAT
-# copy, never the pre-placement operative file, which still wires
-# the raw clusters JSON through env: until the placement replaces
-# it. After the placement the operative workflow is the copy, and a
-# staged copy left behind is a placement bug (like the create
-# action's): preferring it would hide a missed workflow migration.
-if [ "$LB_ACTIONS_DIR" = "$REPO/action" ]; then
-  SELF_TEST_YML="$REPO/action/workflows/action-self-test.yaml"
-  [ -f "$SELF_TEST_YML" ] \
-    || die "the self-test workflow is not staged beside the pair (expected $SELF_TEST_YML)"
-elif [ -f "$REPO/action/workflows/action-self-test.yaml" ]; then
-  die "the self-test workflow exists both staged (action/workflows/) and operative (.github/workflows/) — remove the staging copy"
-fi
-
+pass "no self-test staging copy shadows the placed workflow"
 # The PATH every step starts from: the tools the steps themselves
 # need, and deliberately NOT $(go env GOPATH)/bin — an install
 # step's GITHUB_PATH write is the only thing that puts kind-ocp on
@@ -586,16 +555,11 @@ $got"
 # ------------------------------------------------------------ execution
 
 # action_yml_dir ACTION — the directory the named action's action.yml
-# lives in: the LoadBalancer pair resolves to its own staging root
-# (staged during the round, operative after placement), the create and
-# delete actions to the create/delete tree the gate already resolves
-# (which also carries the shared lib.sh both trees source).
+# lives in: the whole action tree is operative under .github/actions/
+# after the placement, so every action resolves there (the create and
+# delete tree also carries the shared lib.sh all of them source).
 action_yml_dir() {
-  case "$1" in
-    start-load-balancer | stop-load-balancer) printf '%s\n' "$LB_ACTIONS_DIR" ;;
-    create) printf '%s\n' "$CREATE_ACTIONS_DIR" ;;
-    *) printf '%s\n' "$ACTIONS_DIR" ;;
-  esac
+  printf '%s\n' "$ACTIONS_DIR"
 }
 
 # github_output_get FILE KEY — prints KEY's value from a
