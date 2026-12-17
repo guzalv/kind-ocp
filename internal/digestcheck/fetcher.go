@@ -82,9 +82,6 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("fetching %s: unexpected status %d", e.URL, e.Status)
 }
 
-// StatusCode implements StatusCoder.
-func (e *StatusError) StatusCode() int { return e.Status }
-
 // NewStatusError builds the status failure both fetchers return —
 // this package's own fetcher below and check-pins' bounded client —
 // so the shared resolution reads one error shape whatever the

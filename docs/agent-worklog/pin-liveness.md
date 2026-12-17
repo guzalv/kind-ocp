@@ -7,6 +7,61 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Review rework on PR #30: pin-table pairs covered, per-pin impact reported (round run_00mxrn7osr_be3db47604d2)
+
+**Status:** Landed on the round branch  **Commits:** this rework's commit
+
+### What
+The review gate's findings on 4089b92, plus its P2s:
+
+- **P1 — the release scan now reads the pin tables' Floating/Digest
+  pairs** (monitoring's and compliance's ImagePin) on top of complete
+  literals: v0.4.4's deployed prometheus-operator and
+  config-reloader pins were invisible to the literal-only scan while
+  the main-tree existence gate checked them. The pair renders exactly
+  the way the tag's own DigestRef deploys it (floating tag cut,
+  digest appended); broken shapes — a digest that is not a full
+  sha256, a Digest with no pending Floating, var/const identifier
+  forms — stay out, and the render must still be the full
+  host/repo@sha256:<64hex> shape or it is not a pin. No historical Go
+  runs and no evaluator.
+- **P1 — the missing/unpullable detail names the creates that deploy
+  the dead pin**, not the tag as a whole: v0.4.2's built-in minimal
+  profile selects no layers, so its dead machine-config digest never
+  reaches such a create.
+- The standing-red records corrected everywhere they claimed a new
+  release clears the nightly (maintenance.md, PLAN's increment-2
+  record, the report's bump line, this file's earlier entries): a new
+  release lets consumers migrate; the scan keeps reading every tag,
+  so the red clears only by an owner tag-retirement decision.
+- Simplicity: the phase fetches, resolves, and reports each tag in
+  one loop (the taggedPins intermediate is gone), and digestcheck
+  matches the concrete `*StatusError` once per classification site —
+  the StatusCoder interface and the StatusCode method are deleted;
+  both fetchers return the one type.
+- P2s: the extraction caps decompressed bytes (256 MiB — the 16 MiB
+  HTTP cap does not bound gzip expansion) and honors the run context
+  between tar entries; the red-override integration test requires
+  `os.IsNotExist` for the absent state root.
+
+### Testing / verification
+- `go test -count=1 ./...` green (47 pkgs), `make lint` 0 issues,
+  vet/gofmt clean, `go vet -tags integration` clean,
+  TestCIContractHolds green (an existing integration test modified,
+  none added or renamed).
+- New regression: TestRunFailsWhenAReleasedTagPairDigestIsMissing —
+  a tag whose only pin is a pair fails run() naming tag, pin-table
+  file, and the rendered reference, with the floating tag absent; the
+  extraction test pins the pair boundary and the cancelled-context
+  walk.
+- Live `make check-pins` (38.6s): the same 6 dead locations across
+  v0.3.0–v0.4.2 / 5 unique digests, now carrying the per-pin impact
+  wording; v0.4.4's entry grows 18 → 24 pins, gaining the
+  prometheus-operator and config-reloader pairs plus the four
+  compliance-table pairs, all resolving; the main-tree existence
+  entry stays current (22/22). Evidence:
+  /tmp/opencode/wl1-rework-checkpins.log (VM, kept).
+
 ## 2026-12-17 — Round close: the red-override fixture died upstream; the test proves the preflight live (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit
@@ -48,9 +103,10 @@ and check-pins reports every supported release tag's pin set.
 - maintenance.md ("Defaults and pins") records the release-tag
   coverage: what it scans, the fail-loud rule identical to the
   checked-out tree's, the standing-red consequence (the nightly
-  stays red until the owner acts — a new release or a tag-retirement
-  decision, never an edit to a tag), and the advisory unknown rule
-  for uncheckable tags.
+  stays red until the owner acts; a new release lets consumers
+  migrate, and the red clears only by a tag-retirement decision,
+  never an edit to a tag), and the advisory unknown rule for
+  uncheckable tags.
 - docs/design/consumer-github-actions.md: the failure-mode paragraph
   gains the preflight (a fast refusal naming layer, reference, and
   remedy on builds that carry it) and the nightly as the standing
@@ -126,9 +182,10 @@ and check-pins reports every supported release tag's pin set.
   pins-stale job now exits non-zero every night while any covered
   tag carries a dead digest — that standing red is the gap-(a)
   signal working as designed, not a new incident; it clears only by
-  a new kind-ocp release and/or an owner decision on tag
-  retirement. PR-required checks are unaffected: check-pins runs
-  only in the nightly job.
+  an owner decision on tag retirement (a new kind-ocp release lets
+  consumers migrate; the scan keeps reading every tag).
+  PR-required checks are unaffected: check-pins runs only in the
+  nightly job.
 
 ### Follow-ups
 - Increment 3 (this round): maintenance.md and the consumer design

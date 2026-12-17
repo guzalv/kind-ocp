@@ -87,16 +87,6 @@ const (
 	Unknown
 )
 
-// StatusCoder is a request's final non-200 status, as the fetcher's
-// error type: a deterministic answer from the registry (a 404: the
-// thing is not there) rather than an outage, which the resolution
-// classifies differently. Both fetchers return *StatusError; anything
-// else reads as an outage.
-type StatusCoder interface {
-	error
-	StatusCode() int
-}
-
 // Fetcher performs the registry API reads the resolution needs: one
 // GET with an optional Accept header and an optional Authorization
 // header (the anonymous token handshake's second half). No consulted
@@ -308,7 +298,7 @@ func parsePinned(ref string) (host, path, hex string, err error) {
 // never judged the read, so the verdict is advisory whatever the
 // status says.
 func isThrottle(err error) bool {
-	var throttled interface{ Throttled() bool }
+	var throttled *StatusError
 	return errors.As(err, &throttled) && throttled.Throttled()
 }
 
@@ -355,21 +345,22 @@ func Resolve(ctx context.Context, f Fetcher, ref string) (Resolution, string, er
 		// whole probe, and a challenge reads unknown, not unpullable —
 		// the pullers complete handshakes the probe cannot, and a
 		// refusal would fail a create whose images pull fine.
-		var status StatusCoder
-		if errors.As(err, &status) && (status.StatusCode() == http.StatusUnauthorized || status.StatusCode() == http.StatusForbidden) {
+		var status *StatusError
+		if errors.As(err, &status) && (status.Status == http.StatusUnauthorized || status.Status == http.StatusForbidden) {
 			return Unknown, "the registry challenged the anonymous read, and the probe holds no handshake constants for it", nil
 		}
 	}
-	var status StatusCoder
+	var status *StatusError
+	isStatus := errors.As(err, &status)
 	switch {
-	case errors.As(err, &status) && status.StatusCode() == http.StatusNotFound:
+	case isStatus && status.Status == http.StatusNotFound:
 		return Missing, "", nil
 	case isThrottle(err):
 		// A rate limit is not a verdict on the digest: the registry
 		// never answered the read, so a throttled 403 must not refuse
 		// a create whose images would pull fine.
 		return Unknown, "the registry rate-limited the read (a 429 or a 403 carrying a rate-limit signal); the digest was not judged", nil
-	case errors.As(err, &status) && (status.StatusCode() == http.StatusUnauthorized || status.StatusCode() == http.StatusForbidden):
+	case isStatus && (status.Status == http.StatusUnauthorized || status.Status == http.StatusForbidden):
 		return Unpullable, "", nil
 	default:
 		return Unknown, err.Error(), nil
@@ -397,8 +388,8 @@ func ReadWithHandshake(ctx context.Context, f Fetcher, manifestURL, repository s
 		// the handshake's token request faces the same limit.
 		return nil, err
 	}
-	var status StatusCoder
-	if !errors.As(err, &status) || (status.StatusCode() != http.StatusUnauthorized && status.StatusCode() != http.StatusForbidden) {
+	var status *StatusError
+	if !errors.As(err, &status) || (status.Status != http.StatusUnauthorized && status.Status != http.StatusForbidden) {
 		return nil, err
 	}
 	token, terr := AnonymousToken(ctx, f, auth, repository)

@@ -364,8 +364,8 @@ func TestImageOverridesRedMachineConfigOperatorCreate(t *testing.T) {
 		// the override rode is covered by the refusal's remedy
 		// sentence. The override-wiring-reached-the-workload proof
 		// rides the green override tests below.
-		if _, serr := os.Stat(filepath.Join(stateRoot, prefix)); serr == nil {
-			t.Errorf("the preflight refusal left a state root behind at %s", filepath.Join(stateRoot, prefix))
+		if _, serr := os.Stat(filepath.Join(stateRoot, prefix)); !os.IsNotExist(serr) {
+			t.Errorf("the preflight refusal left a state root behind at %s (%v)", filepath.Join(stateRoot, prefix), serr)
 		}
 		if elapsed := time.Since(start); elapsed > 2*time.Minute {
 			t.Errorf("the refusal took %s: the preflight converts a dead-digest create into a fast refusal, not a rollout wait", elapsed)

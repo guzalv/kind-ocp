@@ -27,18 +27,23 @@ import (
 // dead tag got hard create failures with no warning. This phase
 // discovers every release tag from the GitHub API at run time (the
 // daily job's checkout is shallow and tagless), extracts each tag's
-// full host/repo@sha256:<64hex> references from the tag's own
-// non-test Go source, resolves them through the shared
-// internal/digestcheck resolution deduplicated across tags, and
-// reports one entry per tag naming tag, source file, and digest.
+// digest-pinned image references from the tag's own non-test Go
+// source, resolves them through the shared internal/digestcheck
+// resolution deduplicated across tags, and reports one entry per tag
+// naming tag, source file, and digest.
 //
 // The scan is a string-literal scan — the same boundary the main-tree
 // gate holds: go/scanner yields string literals and skips comments,
 // and the pattern requires a registry host, so bare names (the kind
 // node image, which kind itself fails fast on), bare provenance
-// digests, and references in comments or test files stay out. Both
-// module eras are covered uniformly: the scan reads literals, never
-// the module path.
+// digests, and references in comments or test files stay out. Two
+// shapes are read: the complete host/repo@sha256:<64hex> literal, and
+// the pin tables' Floating/Digest pair (monitoring's and compliance's
+// ImagePin), whose floating tag and digest split across two literals
+// the literal pattern cannot see — the pair is rendered exactly the
+// way the pin table's own DigestRef renders it. Nothing else is
+// evaluated, and both module eras are covered uniformly: the scan
+// reads literals, never the module path.
 //
 // Missing and not-anonymously-pullable in any tag fail the run
 // (main.go's fail-loud pass), exactly like the checked-out tree's
@@ -98,23 +103,15 @@ var releaseTagHosts = []string{"api.github.com", "codeload.github.com", "quay.io
 // releaseTagEnforcing and releaseTagBump are the report lines every
 // per-tag entry shares: where the pin set comes from, and the only
 // remedy a released tag's dead digest has.
-const releaseTagEnforcing = "the tag's own source tree — api.github.com names the release tags (stackrox/kind-ocp, the canonical home), codeload.github.com serves each tag's tarball, and every full host/repo@sha256:<64hex> string literal in the tag's non-test Go source is resolved by digest at its registry through internal/digestcheck, deduplicated across tags"
+const releaseTagEnforcing = "the tag's own source tree — api.github.com names the release tags (stackrox/kind-ocp, the canonical home), codeload.github.com serves each tag's tarball, and every full host/repo@sha256:<64hex> string literal and Floating/Digest pin-table pair in the tag's non-test Go source is resolved by digest at its registry through internal/digestcheck, deduplicated across tags"
 
-const releaseTagBump = "no bump procedure: a dead digest in a released tag is repaired by publishing a new kind-ocp release (docs/design/consumer-github-actions.md) — released tags never move, and the checked-out tree's own pins stay under the internal/ existence entry"
+const releaseTagBump = "no bump procedure: released tags never move (ruleset 29674398) — consumers migrate off a dead pin by adopting a newer kind-ocp release (docs/design/consumer-github-actions.md), and the nightly's standing red clears only by an owner decision on tag retirement; the checked-out tree's own pins stay under the internal/ existence entry"
 
 // pinnedRefLocation is one extracted pin: the repository-relative
 // file whose source holds it, and the reference as written.
 type pinnedRefLocation struct {
 	file string
 	ref  string
-}
-
-// taggedPins is one tag's extracted pin set, or the reason the set
-// could not be read.
-type taggedPins struct {
-	tag  string
-	pins []pinnedRefLocation // sorted by file, then reference
-	err  error               // set when the tarball could not be read
 }
 
 // checkReleaseTagPins runs the release-tag coverage and returns one
@@ -131,17 +128,13 @@ func checkReleaseTagPins(ctx context.Context, transport http.RoundTripper) []ent
 	if len(tags) == 0 {
 		return []entry{releaseTagUncheckable("the GitHub API names no release tags, so no tag's pin set is covered")}
 	}
-	tagged := make([]taggedPins, 0, len(tags))
-	for _, tag := range tags {
-		pins, err := extractTagPins(ctx, c, tag)
-		tagged = append(tagged, taggedPins{tag: tag, pins: pins, err: err})
-	}
 	// One resolution per unique reference across all tags, keyed by
 	// the canonical spelling so a riding tag cannot double-read.
 	verdicts := make(map[string]refVerdict)
-	entries := make([]entry, 0, len(tagged))
-	for _, tp := range tagged {
-		entries = append(entries, releaseTagEntry(ctx, c, tp, verdicts))
+	entries := make([]entry, 0, len(tags))
+	for _, tag := range tags {
+		pins, err := extractTagPins(ctx, c, tag)
+		entries = append(entries, releaseTagEntry(ctx, c, tag, pins, err, verdicts))
 	}
 	return entries
 }
@@ -171,28 +164,28 @@ func resolveRef(ctx context.Context, c *boundedClient, ref string, verdicts map[
 }
 
 // releaseTagEntry aggregates one tag's pin set into its report entry.
-func releaseTagEntry(ctx context.Context, c *boundedClient, tp taggedPins, verdicts map[string]refVerdict) entry {
+func releaseTagEntry(ctx context.Context, c *boundedClient, tag string, pins []pinnedRefLocation, readErr error, verdicts map[string]refVerdict) entry {
 	e := entry{
-		name:      "pinned image digest existence (released tag " + tp.tag + ")",
+		name:      "pinned image digest existence (released tag " + tag + ")",
 		enforcing: releaseTagEnforcing,
 		bump:      releaseTagBump,
 	}
-	if tp.err != nil {
+	if readErr != nil {
 		e.pins = []string{"the tag's pin set was not read"}
-		e.outcome = result{state: stateUnknown, reason: "the tag's source tarball could not be read: " + tp.err.Error()}
+		e.outcome = result{state: stateUnknown, reason: "the tag's source tarball could not be read: " + readErr.Error()}
 		return e
 	}
-	e.pins = make([]string, 0, len(tp.pins))
-	for _, loc := range tp.pins {
+	e.pins = make([]string, 0, len(pins))
+	for _, loc := range pins {
 		e.pins = append(e.pins, fmt.Sprintf("%s (%s)", loc.ref, loc.file))
 	}
-	if len(tp.pins) == 0 {
-		e.pins = []string{"none found — the scan covers full host/repo@sha256:<64hex> string literals in the tag's non-test Go source"}
+	if len(pins) == 0 {
+		e.pins = []string{"none found — the scan covers full host/repo@sha256:<64hex> string literals and Floating/Digest pin-table pairs in the tag's non-test Go source"}
 	}
 	var missing, unpullable, unknowns []driftDetail
 	resolved := 0
-	for _, loc := range tp.pins {
-		what := fmt.Sprintf("released tag %s, %s", tp.tag, loc.file)
+	for _, loc := range pins {
+		what := fmt.Sprintf("released tag %s, %s", tag, loc.file)
 		v := resolveRef(ctx, c, loc.ref, verdicts)
 		switch {
 		case v.err != nil:
@@ -202,16 +195,16 @@ func releaseTagEntry(ctx context.Context, c *boundedClient, tp taggedPins, verdi
 			// tree is.
 			unknowns = append(unknowns, driftDetail{kind: driftUnreachableDigest, text: fmt.Sprintf("%s: %s could not be classified: %v", what, loc.ref, v.err)})
 		case v.resolution == digestcheck.Missing:
-			missing = append(missing, driftDetail{kind: driftMissingDigest, text: fmt.Sprintf("%s: %s no longer resolves — the registry answers that the manifest is unknown (404): every create pinned to %s via kind_ocp_version fails at rollout", what, loc.ref, tp.tag)})
+			missing = append(missing, driftDetail{kind: driftMissingDigest, text: fmt.Sprintf("%s: %s no longer resolves — the registry answers that the manifest is unknown (404): every create pinned to %s via kind_ocp_version that deploys this pin fails at rollout", what, loc.ref, tag)})
 		case v.resolution == digestcheck.Unpullable:
-			unpullable = append(unpullable, driftDetail{kind: driftUnpullableDigest, text: fmt.Sprintf("%s: %s is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously: every create pinned to %s via kind_ocp_version fails at rollout", what, loc.ref, tp.tag)})
+			unpullable = append(unpullable, driftDetail{kind: driftUnpullableDigest, text: fmt.Sprintf("%s: %s is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously: every create pinned to %s via kind_ocp_version that deploys this pin fails at rollout", what, loc.ref, tag)})
 		case v.resolution == digestcheck.Unknown:
 			unknowns = append(unknowns, driftDetail{kind: driftUnreachableDigest, text: fmt.Sprintf("%s: %s could not be classified: %s", what, loc.ref, v.reason)})
 		default:
 			resolved++
 		}
 	}
-	switch total := len(tp.pins); {
+	switch total := len(pins); {
 	case len(missing) > 0 || len(unpullable) > 0:
 		state, reason := releaseTagFailureState(missing, unpullable, unknowns, resolved, total)
 		e.outcome = result{state: state, reason: reason, details: append(append(missing, unpullable...), unknowns...)}
@@ -292,22 +285,41 @@ func extractTagPins(ctx context.Context, c *boundedClient, tag string) ([]pinned
 	if err != nil {
 		return nil, err
 	}
-	return extractPinnedRefs(body)
+	return extractPinnedRefs(ctx, body)
 }
+
+// releaseTagDecompressLimit bounds the decompressed bytes one
+// tarball may expand to: the HTTP cap bounds only the compressed
+// body, so a gzip stream that expands past this limit is refused as
+// unreadable and the tag reports unknown.
+const releaseTagDecompressLimit = 256 << 20
 
 // extractPinnedRefs scans one gzipped source tarball for full
 // digest-pinned image references in its non-test Go source. The
 // result is sorted by file, then reference, and deduplicated per
 // (file, reference) — the same reference in two files is two report
-// lines; the same reference twice in one file is one.
-func extractPinnedRefs(tarball []byte) ([]pinnedRefLocation, error) {
+// lines; the same reference twice in one file is one. The walk
+// honors ctx between entries.
+func extractPinnedRefs(ctx context.Context, tarball []byte) ([]pinnedRefLocation, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(tarball))
 	if err != nil {
 		return nil, fmt.Errorf("the tarball is not gzip data: %w", err)
 	}
-	tr := tar.NewReader(gz)
+	// The HTTP cap does not bound gzip expansion, so the whole
+	// stream is read through a hard limit before the walk.
+	decompressed, err := io.ReadAll(io.LimitReader(gz, releaseTagDecompressLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("the tarball did not decompress: %w", err)
+	}
+	if len(decompressed) > releaseTagDecompressLimit {
+		return nil, fmt.Errorf("the tarball expands past %d MiB", releaseTagDecompressLimit>>20)
+	}
+	tr := tar.NewReader(bytes.NewReader(decompressed))
 	found := make(map[pinnedRefLocation]bool)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
@@ -346,30 +358,83 @@ func extractPinnedRefs(tarball []byte) ([]pinnedRefLocation, error) {
 	return out, nil
 }
 
+// pairDigestValue matches the Digest field's value in the pin
+// tables' Floating/Digest pair: a bare full sha256 digest.
+var pairDigestValue = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
 // pinnedRefsInSource extracts every full digest-pinned image
-// reference from one Go source file's string literals. go/scanner
-// yields string literals as tokens and skips comments (mode 0), so a
-// reference in a comment can never reach the pattern, and a released
-// tag's source tokenizes — the scan is extraction, not compilation,
-// and the scanner recovers past lexical errors on its own.
+// reference from one Go source file. Two shapes: the complete
+// host/repo@sha256:<64hex> string literal, and the pin tables'
+// Floating/Digest pair (monitoring's and compliance's ImagePin), whose
+// floating tag and digest split across two literals the literal
+// pattern cannot see. go/scanner yields string literals as tokens and
+// skips comments (mode 0), so a reference in a comment can never
+// reach the pattern, and a released tag's source tokenizes — the scan
+// is extraction, not compilation, and the scanner recovers past
+// lexical errors on its own.
 func pinnedRefsInSource(src []byte) []string {
 	fset := token.NewFileSet()
 	file := fset.AddFile("", -1, len(src))
 	var s scanner.Scanner
 	s.Init(file, src, nil, 0)
 	var refs []string
+	// expectField is the pin-table field key whose value the next
+	// string literal holds; any token but the key-value colon clears
+	// it, so only a Floating or Digest field key can open a slot.
+	var expectField string
+	// floating is the pending Floating value of an unterminated pair.
+	var floating string
 	for {
 		_, tok, lit := s.Scan()
 		if tok == token.EOF {
 			return refs
 		}
-		if tok != token.STRING {
-			continue
+		switch tok {
+		case token.IDENT:
+			expectField = ""
+			if lit == "Floating" || lit == "Digest" {
+				expectField = lit
+			}
+		case token.COLON:
+			// the separator between a pin-table field key and its
+			// value: the opened slot stays open
+		case token.STRING:
+			field := expectField
+			expectField = ""
+			value, err := strconv.Unquote(lit)
+			if err != nil {
+				continue
+			}
+			switch field {
+			case "Floating":
+				floating = value
+			case "Digest":
+				if ref, ok := pairRef(floating, value); ok {
+					refs = append(refs, ref)
+				}
+				floating = ""
+			default:
+				refs = append(refs, pinnedRefLiteral.FindAllString(value, -1)...)
+			}
+		default:
+			expectField = ""
 		}
-		value, err := strconv.Unquote(lit)
-		if err != nil {
-			continue
-		}
-		refs = append(refs, pinnedRefLiteral.FindAllString(value, -1)...)
 	}
+}
+
+// pairRef renders one pin-table pair as the immutable reference the
+// released tag's own DigestRef deploys: the floating tag cut, the
+// digest appended. ok is false when no Floating value is pending, the
+// digest is not a full sha256, or the rendered reference is not the
+// full host/repo@sha256:<64hex> shape the literal scan itself
+// requires — so a stray pair-shaped struct or a malformed historical
+// pin cannot steer a probe.
+func pairRef(floating, digest string) (string, bool) {
+	if floating == "" || !pairDigestValue.MatchString(digest) {
+		return "", false
+	}
+	rest, _, _ := strings.Cut(floating, "@")
+	rest, _, _ = strings.Cut(rest, ":")
+	ref := rest + "@" + digest
+	return ref, pinnedRefLiteral.FindString(ref) == ref
 }

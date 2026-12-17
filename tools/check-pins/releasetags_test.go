@@ -65,10 +65,11 @@ func tagGoSource(ref string, comment string) string {
 }
 
 // TestExtractPinnedRefs pins the extraction boundary: only full
-// host/repo@sha256:<64hex> string literals in non-test Go source are
-// pins — comments, test files, bare provenance digests, bare names,
-// and non-Go files stay out — with one line per (file, reference),
-// sorted, and deduplicated within a file.
+// host/repo@sha256:<64hex> string literals and Floating/Digest
+// pin-table pairs in non-test Go source are pins — comments, test
+// files, bare provenance digests, bare names, non-Go files, and
+// pair-shaped fragments stay out — with one line per (file,
+// reference), sorted, and deduplicated within a file.
 func TestExtractPinnedRefs(t *testing.T) {
 	refQuoted := "quay.io/fixture/quoted@sha256:" + strings.Repeat("1", 64)
 	refBackquoted := "quay.io/fixture/backquoted@sha256:" + strings.Repeat("2", 64)
@@ -76,6 +77,8 @@ func TestExtractPinnedRefs(t *testing.T) {
 	refOtherFile := "quay.io/fixture/other-file@sha256:" + strings.Repeat("4", 64)
 	refInComment := "quay.io/fixture/comment@sha256:" + strings.Repeat("5", 64)
 	refInTest := "quay.io/fixture/test-file@sha256:" + strings.Repeat("6", 64)
+	pairFloating := "quay.io/fixture/pair:v9.9.9"
+	pairRendered := "quay.io/fixture/pair@sha256:" + strings.Repeat("9", 64)
 	pins := map[string]string{
 		"internal/layers/machineconfig/pins.go": "package machineconfig\n\n" +
 			"// OperatorImage is pinned: " + refInComment + "\n" +
@@ -87,9 +90,24 @@ func TestExtractPinnedRefs(t *testing.T) {
 		"internal/layers/machineconfig/pins_test.go": fmt.Sprintf("package machineconfig\n\nconst Fixture = %q\n", refInTest),
 		"config/defaults.go":                         fmt.Sprintf("package config\n\nconst DefaultBuilder = %q\n", refRidingTag),
 		"internal/other/pins.go":                     fmt.Sprintf("package other\n\nconst Pinned = %q\n", refOtherFile),
-		"assets/webhook.yaml":                        "image: " + refInComment + "\n",
+		// The pin tables' Floating/Digest pair: rendered with the
+		// floating tag cut, exactly the way the released tag's own
+		// DigestRef deploys it. The broken shapes stay out — a
+		// digest that is not a full sha256, a Digest with no pending
+		// Floating, and the var/const forms whose identifier is not
+		// a composite-literal field key.
+		"internal/layers/monitoring/monitoringpins/pins.go": "package monitoringpins\n\n" +
+			"type ImagePin struct{ Floating, Digest string }\n\n" +
+			"var ImagePins = []ImagePin{\n" +
+			fmt.Sprintf("\t{Floating: %q, Digest: %q},\n", pairFloating, "sha256:"+strings.Repeat("9", 64)) +
+			fmt.Sprintf("\t{Floating: %q, Digest: %q},\n", "quay.io/fixture/short-digest:v1", "sha256:deadbeef") +
+			fmt.Sprintf("\t{Digest: %q},\n", "sha256:"+strings.Repeat("a", 64)) +
+			"}\n\n" +
+			fmt.Sprintf("var Floating = %q\n", "quay.io/fixture/orphan:v1") +
+			fmt.Sprintf("const Digest = %q\n", "sha256:"+strings.Repeat("b", 64)),
+		"assets/webhook.yaml": "image: " + refInComment + "\n",
 	}
-	got, err := extractPinnedRefs([]byte(tagTarball("v9.9.9", pins)))
+	got, err := extractPinnedRefs(context.Background(), []byte(tagTarball("v9.9.9", pins)))
 	if err != nil {
 		t.Fatalf("extractPinnedRefs: %v", err)
 	}
@@ -97,6 +115,7 @@ func TestExtractPinnedRefs(t *testing.T) {
 		{file: "config/defaults.go", ref: refRidingTag},
 		{file: "internal/layers/machineconfig/pins.go", ref: refBackquoted},
 		{file: "internal/layers/machineconfig/pins.go", ref: refQuoted},
+		{file: "internal/layers/monitoring/monitoringpins/pins.go", ref: pairRendered},
 		{file: "internal/other/pins.go", ref: refOtherFile},
 	}
 	if len(got) != len(want) {
@@ -107,8 +126,13 @@ func TestExtractPinnedRefs(t *testing.T) {
 			t.Errorf("pin %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
-	if _, err := extractPinnedRefs([]byte("not gzip data")); err == nil {
+	if _, err := extractPinnedRefs(context.Background(), []byte("not gzip data")); err == nil {
 		t.Error("a non-gzip tarball extracted, want the read error")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := extractPinnedRefs(ctx, []byte(tagTarball("v9.9.9", pins))); err == nil {
+		t.Error("a cancelled context still extracted, want the context error")
 	}
 }
 
@@ -203,7 +227,7 @@ func TestCheckReleaseTagPinsClassifiesPerTag(t *testing.T) {
 	for _, want := range []string{
 		"released tag v9.9.9, internal/layers/olm/olm.go: " + releaseTagFixtureRefB,
 		"no longer resolves — the registry answers that the manifest is unknown (404)",
-		"every create pinned to v9.9.9 via kind_ocp_version fails at rollout",
+		"every create pinned to v9.9.9 via kind_ocp_version that deploys this pin fails at rollout",
 	} {
 		if !strings.Contains(missing.outcome.details[0].text, want) {
 			t.Errorf("the missing detail is missing %q: %s", want, missing.outcome.details[0].text)
@@ -375,7 +399,7 @@ func TestRunFailsWhenAReleasedTagDigestIsMissing(t *testing.T) {
 		"released tag v9.9.9",
 		"internal/layers/machineconfig/pins.go",
 		releaseTagFixtureRefA,
-		"via kind_ocp_version fails at rollout",
+		"via kind_ocp_version that deploys this pin fails at rollout",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not name %q:\n%s", want, err)
@@ -389,6 +413,55 @@ func TestRunFailsWhenAReleasedTagDigestIsMissing(t *testing.T) {
 	}
 	if !strings.Contains(got, "2 missing") {
 		t.Errorf("the summary does not count both tags' missing digests; got:\n%s", firstLines(got))
+	}
+}
+
+// TestRunFailsWhenAReleasedTagPairDigestIsMissing pins the
+// review-found coverage hole: a released tag's deployed pin can live
+// as a Floating/Digest pair in a pin table (v0.4.4's monitoring
+// ImagePins), not a complete literal. A pair whose digest resolves
+// missing fails run() naming the tag, the pin-table file, and the
+// rendered immutable reference — the floating tag never appears.
+func TestRunFailsWhenAReleasedTagPairDigestIsMissing(t *testing.T) {
+	tr := cannedSourcesTransport(t)
+	pairFloating := "quay.io/fixture/pin-table:v9.9.9"
+	pairRendered := "quay.io/fixture/pin-table@sha256:" + strings.Repeat("f", 64)
+	manifestURL, _, _, err := digestcheck.PinnedDigestURL(pairRendered)
+	if err != nil {
+		t.Fatalf("the rendered pair ref does not parse: %v", err)
+	}
+	tr.files[manifestURL] = fakeResponse{status: 404, body: `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`}
+	tr.files[fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1)] = fakeResponse{status: 200, body: tagsPage("v9.9.9")}
+	tr.files[kindOCPTarballURL+"v9.9.9"] = fakeResponse{status: 200, body: tagTarball("v9.9.9", map[string]string{
+		"internal/layers/monitoring/monitoringpins/pins.go": "package monitoringpins\n\n" +
+			"type ImagePin struct{ Floating, Digest string }\n\n" +
+			"var OperatorImagePin = ImagePin{\n" +
+			fmt.Sprintf("\tFloating: %q,\n", pairFloating) +
+			fmt.Sprintf("\tDigest:   %q,\n", "sha256:"+strings.Repeat("f", 64)) +
+			"}\n",
+	})}
+
+	var b strings.Builder
+	err = run(context.Background(), &b, nil, realRepoFiles(), tr)
+	if err == nil {
+		t.Fatal("run exited nil with a dead released-tag pair digest, want the fail-loud refusal")
+	}
+	for _, want := range []string{
+		"pinned image digest(s) no longer resolve",
+		"released tag v9.9.9",
+		"internal/layers/monitoring/monitoringpins/pins.go",
+		pairRendered,
+		"via kind_ocp_version that deploys this pin fails at rollout",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q:\n%s", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), pairFloating) {
+		t.Errorf("the refusal carries the floating tag, want the rendered immutable reference:\n%s", err)
+	}
+	if got := b.String(); !strings.Contains(got, pairRendered+" (internal/layers/monitoring/monitoringpins/pins.go)") {
+		t.Errorf("the report does not carry the pair's pin line; got:\n%s", firstLines(got))
 	}
 }
 
