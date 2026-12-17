@@ -4,6 +4,33 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Copyable multi-cluster example, tested-together pair, ownership (draft PR #27)
+
+**Status:** Draft — pending the round's gates; this round never merges itself.  **Commits:** branch `wl4/multi-cluster-docs`, squash-merged as PR #27. Draft PR: https://github.com/stackrox/kind-ocp/pull/27
+
+### What
+- docs/github-actions.md: a standalone `workflow_dispatch` example — create and delete pinned to reviewed commit `e1c49a8` (`kind_ocp_version: v0.4.4`, `use_release_binary: 'true'`), a strict consume probe over the `clusters` output, best-effort diagnostics before delete using the early `prefix`/`state_root` outputs — plus the tested-together-pair and ownership sections. docs/PLAN.md: the wishlist-4 increment checked off. Docs-only — no runtime, workflow, or `.github/` change.
+
+### Why
+Wishlist #4: consumers had no copyable multi-cluster example, no statement of what the self-test proves runs together, and no ownership boundary for consumer support.
+
+### How
+- Both run scripts inline a `sanitize` (CR→LF, `#` escaped, `diag| ` prefix — the actions' own `lib.sh` pattern; inlined because a consumer pinning the actions has no checkout of the repo) and cap every API call (TERM 30s, KILL 35s). They print paths and cluster state only, never kubeconfig file contents.
+- Consume is strict — a malformed `clusters` output fails the step with a fixed message. Diagnostics degrade — non-object entries drop, exit 0 — because they run `if: always()` and must never mask the delete.
+
+### Decisions & trade-offs
+- Pin a commit, not a tag: no release tag carries `use_release_binary` (`git tag --contains 1c308e9` is empty) and the `v0.4.4` manifests predate the input — the runner logs `Unexpected input(s)` and still builds from source. Prefer a release tag once one is cut.
+- No matcher handling in the example: on the release-binary path setup-go is gated out of both actions, so no Go problem matcher registers in the job. Keeping `remove-matcher` echoes as defense-in-depth was rejected — a future ref that source-builds registers the matcher inside the composite where the echoes cannot reach, and v0.4.4's probes interpolate cluster-controlled text into matcher-annotatable errors; the pin is the fix.
+- Ownership kept factual: no doc names a triage owner or SLA for ordinary consumer issues; CODEOWNERS (`@guzalv`, all paths) is the only standing assignment; SECURITY.md's private route is referenced, not restated.
+
+### Testing / verification
+- Static, per the round brief (docs-only): actionlint on the example fence; `bash -n` + shellcheck on both extracted scripts; run under GitHub's `bash --noprofile --norc -eo pipefail` with stub `kubectl`/`kind-ocp` — per-cluster probes fire with the right kubeconfig/context, forged `::error::`/`##[`/CR-smuggled markers arrive prefixed and `#`-escaped, strict consume rejects bad shapes with the fixed messages, diagnostics exit 0 on malformed input, a probe failure fails the consume step, TERM-ignoring hangs stop at 35s.
+- Facts traced to the merged `.github` files (read-only this round), the `v0.4.4` tag, and run 50039723929 (`gh run view`: nightly, success, head `f33e0e6`, `.github` identical to the tag) — the hosted proof for the source-built pair. Ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS.
+
+### Follow-ups
+- The self-test never exercises the example's fixed ref, its remote `uses:` invocation, or its diagnostics; record actual consumer experience there.
+- Per the merge protocol, any agent may mark PR #27 ready and squash-merge once all CI checks and the round's gates are green.
+
 ## 2026-12-15 — Nightly action-self-test red: the released binary's machine-config pin died upstream
 
 **Status:** Skipped (fix is a new release cut, an owner decision; not cut)  **Commits:** none
