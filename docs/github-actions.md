@@ -41,6 +41,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Tool output can carry cluster-controlled text; raw log
+          # lines could forge workflow commands (::error::, ##[).
+          # sanitize mirrors the actions' own lib.sh: CR becomes
+          # LF, every # is escaped, every line gets a prefix.
+          sanitize() { tr '\r' '\n' | sed -e 's/#/\\#/g' -e 's/^/diag| /'; }
           # the clusters output must be exactly one JSON document of
           # non-empty {kubeconfig, context} strings, or the step fails
           # before the loop runs
@@ -55,7 +60,9 @@ jobs:
           while IFS= read -r entry; do
             kubeconfig="$(jq -r '.kubeconfig' <<<"$entry")"
             context="$(jq -r '.context' <<<"$entry")"
-            timeout 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes
+            # strict: pipefail carries a probe failure through the
+            # sanitizer, so the step still fails
+            timeout -k 5s 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes 2>&1 | sanitize
           done <<<"$entries"
       - name: Collect diagnostics before deletion
         # Same scope guard as delete: without the prefix output,
@@ -69,14 +76,20 @@ jobs:
         shell: bash
         run: |
           set -u
-          # Best effort by design: diagnostics observe a failing
-          # Best effort: GitHub runs this shell with -e, so API
-          # commands are guarded and capped at 30 seconds. jq reads
-          # parse entries emitted below; empty or invalid output leaves
-          # no entries. Paths and cluster state only, never kubeconfig
-          # file contents.
+          # Tool output can carry cluster-controlled text; raw log
+          # lines could forge workflow commands (::error::, ##[).
+          # sanitize mirrors the actions' own lib.sh: CR becomes
+          # LF, every # is escaped, every line gets a prefix.
+          sanitize() { tr '\r' '\n' | sed -e 's/#/\\#/g' -e 's/^/diag| /'; }
+          # Best effort: GitHub runs this shell with -e, so the API
+          # commands are guarded and capped (TERM at 30s, KILL at
+          # 35s). The per-field jq reads are unguarded under -e;
+          # they are safe only because create's output shape makes
+          # the guarded extraction emit well-formed entries (empty
+          # or unparseable output yields none). Paths and cluster
+          # state only, never kubeconfig file contents.
           echo "== kind-ocp list (prefix: ${PREFIX}, state root: ${STATE_ROOT})"
-          timeout 30s kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" || true
+          { timeout -k 5s 30s kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" 2>&1 || true; } | sanitize
           entries="$(jq -c 'to_entries[]' <<<"$CLUSTERS")" || entries=''
           while IFS= read -r entry; do
             [ -n "$entry" ] || continue
@@ -84,9 +97,9 @@ jobs:
             kubeconfig="$(jq -r '.value.kubeconfig' <<<"$entry")"
             context="$(jq -r '.value.context' <<<"$entry")"
             echo "== ${name}: nodes"
-            timeout 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes -o wide || true
+            { timeout -k 5s 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes -o wide 2>&1 || true; } | sanitize
             echo "== ${name}: pods"
-            timeout 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get pods -A || true
+            { timeout -k 5s 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get pods -A 2>&1 || true; } | sanitize
           done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
@@ -148,9 +161,11 @@ The repo maintainers cut kind-ocp releases per
 [docs/maintenance.md](maintenance.md), which also fixes the
 consumer-actions bump procedure: defaults kept aligned between
 create and delete, the local gate, and a green dispatched
-self-test. Consumer issues go to this repository's maintainers —
-[SECURITY.md](../SECURITY.md) routes security reports to them,
-with maintainer triage and no SLA yet. The support boundary is the
+self-test. Ordinary consumer issues go to this repository's
+GitHub issues. Security reports are not issues:
+[SECURITY.md](../SECURITY.md) routes them through GitHub's
+private vulnerability reporting — never a public issue, maintainer
+triage, no SLA yet. The support boundary is the
 actions' documented inputs and outputs (the two `action.yml`
 files) and the released kind-ocp tags they install. The
 repository's [CODEOWNERS](../CODEOWNERS) names the maintainer for
