@@ -59,11 +59,16 @@ records the change events.
   line must too. The scope-step assert stays literal: that step
   echoes its state root raw (action.yml), only the CLI cleans.
 - Review fix (round review, third pass): the expected hint line is
-  built raw (the state root `cli_path`-cleaned), then run through
-  the SAME transformation the step log passed through (lib.sh
-  `ko_neutralize_log`: CR splits, `#` escapes, fixed prefix) before
-  the whole-line match — a `#` in the state root (found live under
-  a `#`-bearing TMPDIR) no longer breaks the byte-match.
+  built raw — the validated prefix bare, the state root
+  `cli_path`-cleaned and POSIX-quoted — then sent through the SAME
+  `ko_neutralize_log` that sanitized the step's log (lib.sh sourced
+  in a subshell, so the sanitizer can never diverge from the copy
+  the log went through) before the whole-line match; a `#` in the
+  state root (found live under a `#`-bearing TMPDIR) no longer
+  breaks the byte-match. `cli_path` is now Bash's logical
+  `cd -L`/`pwd -L` on the existing state root (a leading `//`,
+  which bash retains but Go's filepath.Abs collapses, stripped to
+  one slash), replacing the hand-rolled component walker.
 - `docs/PLAN.md` union-merged with main's `d5a5c4b` (the wishlist #4
   bullet) before ready+squash-merge.
 
@@ -107,7 +112,11 @@ deleted nothing.
   `/usr/libexec/docker/cli-plugins/docker-buildx`; and the default
   umask 0002 makes the gate's work dirs group-writable, which the
   state-root safety check refuses — run under `umask 022` (same
-  environmental note as the mcd-rollout-race round).
+  environmental note as the mcd-rollout-race round). The safety
+  check also refuses a group-writable ANCESTOR, so a pre-made
+  TMPDIR and every parent of it must be 0755 (`chmod g-w`), or the
+  create step exits before any cluster exists and the scenario
+  waits out its full 900s bound.
 - Review-fix teeth: offline, the exact superset expression passes
   the untouched set and a late arrival, and fails 2→1 and all-gone
   naming the missing. Live, a locally injected `docker rm` of one
@@ -130,68 +139,46 @@ deleted nothing.
   rejecting the bare form, and still rejects the target-replaced
   diagnostic. `failure` scenario rerun on the whole-line assert:
   ALL PASS live.
-- Sanitized-expected teeth: `cli_path` collapses the doubled slash
-  and absolutizes; a `#`-bearing root's sanitized log line (escaped
-  `\#`, quoted root) matches through the sanitizer-piped expected
-  line while the old raw pattern fails on it (the review's live
-  finding, reproduced offline); extended-root and target-replaced
-  stay rejected. Live under `TMPDIR=/tmp/opencode/kc#gate` (after
-  `chmod g-w` — the made dir inherited umask 0002 and the
-  state-root check refused it, the same environmental note as
-  above): `failure` scenario ALL PASS, the refusal hint matched
-  with the escaped, quoted root verbatim in the log.
-- Final-head rerun (security fix + P2): `tools/local-gate.sh
-  failure` ALL PASS live, exit 0 — the refusal carried the scoped
-  command verbatim, `--recover` removed both half-created clusters,
-  `assert_clean` held; `bash -n` clean, header window intact,
-  daemon left at 0 containers.
-- Merged main `33a428a` (wl3's hosted self-test): the gate
-  auto-merged — the placed-only action layout and the staging-copy
-  refusal land in the body, the failure-C scenario and its
-  scoped-refusal assert are untouched, PLAN.md keeps both roadmap
-  bullets. `failure` scenario rerun on the merged tree: ALL PASS
-  live, exit 0; `bash -n` and the usage window re-checked.
-- `bash -n` clean; usage()'s `sed -n '2,100p'` window still ends
-  exactly at the header's last line (body-only edits) — update the
-  window if header lines ever change. `tools/local-gate.sh all`
-  PASS live on the final code head (7517e07, wrappers above, daemon
-  left clean; only this worklog followed): all five scenarios in
-  one run — the failure leg observed
-  the v0.4.4 refusal verbatim (names cluster and prefix, "nothing
-  was deleted", offers `--recover`), asserted the untouched
-  containers + state, then `--recover` removed both half-created
-  clusters and `assert_clean` held; e2e/spaced exercised the delete
-  success mode through the same `run_delete_action` branch.
-- Cleaned-root teeth (`/tmp/opencode/kc-impl4/teeth3.sh`): the
-  synthetic hint lines were dumped by the repo's own
-  `scopeFlags`+`filepath.Abs` (throwaway go test, package cli), so
-  the predicate ran against real kind-ocp rendering. The completed
-  guard accepts the genuine kept refusal line and the cleaned root
-  under a `//` work path; the e00dca0 guard (no `cli_path`) rejects
-  that same line — the gap, reproduced; a spaced root matches only
-  its quoted form (bare rejected); a root extended with `-extra`
-  is rejected whole-line; the target-replaced diagnostic stays
-  rejected. `cli_path` unit-checked (identity, `//`, `..`, `.`,
-  `/`, trailing slash, relative) and `posix_word` byte-checked
-  (bare, empty, spaced, embedded quote).
-- Live falsification of an over-broad model: a first live rerun
-  under `TMPDIR=/tmp/opencode/` died at the scope assert — that
-  run had also `cli_path`-cleaned the scope assert's expected
-  side, but the scope step echoes its state root RAW (kept root
-  `/tmp/opencode//kind-ocp-gate.B6stZl0a`, scope output carries
-  the `//`), so raw==raw is the correct comparison there. The
-  over-clean was reverted; `cli_path` applies to the guard only.
-  The failed run's leftover half-created prefix was removed
-  through the documented `kind-ocp delete --recover` (exit 0,
-  daemon back to 0).
-- Final live rerun under `TMPDIR=/tmp/opencode/` (trailing slash,
-  so the doubled slash in `$work` is real): `tools/local-gate.sh
-  failure` ALL PASS, exit 0 — the refusal's hint line printed the
-  CLEANED single-slash state root while the gate's paths carried
-  `//`, the whole-line assert matched it byte-exact, `--recover`
-  removed both half-created clusters, `assert_clean` held; `bash
-  -n` clean, usage window intact, daemon left at 0 containers.
-  This run also live-validates the e00dca0 whole-line assert
-  itself (earlier claimed, now observed). Evidence:
-  `/tmp/opencode/kc-impl4/` (teeth3.sh, the go-dump, both live
-  logs).
+- Third-pass teeth (`/tmp/opencode/kc-impl5/teeth.sh`, 27 checks,
+  fails 0): the guard's literal extracted expressions driven
+  against hint lines dumped by the repo's own
+  `config.Resolve`+`scopeFlags` (throwaway go test, kept as
+  teeth-dump-test.go) and sanitized through lib.sh's own
+  `ko_neutralize_log` (scratch copy, cmp-proven byte-identical to
+  the function). The `#`-root line matches the completed guard and
+  the 0d950e7 guard rejects it — the P1 gap, reproduced on the
+  synthetic line AND the kept live 22:29 refusal line; the
+  UNESCAPED `#` form is rejected too (the escape is load-bearing);
+  normal, spaced (quoted; bare rejected), and `//`-work (cleaned)
+  roots are accepted; a `-extra` root, a foreign prefix, and the
+  target-replaced diagnostic are rejected whole-line; the scope
+  assert stays raw under every exotic root; `cli_path` unit-checked
+  (identity, mid and leading `//`, `.`, `..`, trailing `/`, symlink
+  spelling preserved, missing dir refused) and `posix_word`
+  byte-checked (bare, empty, spaced, embedded quote, `#` quoted).
+- Live reruns, one scenario per invocation under the wrapper above:
+  `failure` ALL PASS exit 0 at each landed head — on the
+  security+P2 head, after the main merge (`33a428a`), under
+  `TMPDIR=/tmp/opencode/` (the doubled slash real in `$work`, hint
+  printed cleaned, matched byte-exact), and under `#`-bearing
+  TMPDIRs at both the intermediate head (22:29, the run-session
+  inline-sanitizer form) and the final head
+  (`/tmp/opencode/kc-impl5/kc#live`): the refusal names the
+  prefix, deletes nothing, offers the scoped command with the
+  escaped, quoted root; `--recover` removes both half-created
+  clusters; `assert_clean` holds; daemon left at 0. `all` PASS
+  live on head 7517e07 (e2e/spaced exercise the delete success
+  mode through the same `run_delete_action` branch). `bash -n`
+  clean; usage()'s `sed -n '2,100p'` window still ends exactly at
+  the header's last line (body-only edits) — update the window if
+  header lines ever change.
+- Live falsification of an over-broad model (kept for the record):
+  a first trailing-slash run died at the scope assert — that run
+  had also cleaned the scope assert's expected side, but the scope
+  step echoes its state root RAW (action.yml), only the CLI cleans,
+  so raw==raw is the correct comparison there; `cli_path` applies
+  to the recovery-hint guard only. That run's leftover prefix was
+  removed through the documented `kind-ocp delete --recover`.
+  Earlier-pass teeth and both live logs:
+  `/tmp/opencode/kc-impl4/`; third-pass teeth, the go-dump, and the
+  live `#`-TMPDIR logs: `/tmp/opencode/kc-impl5/`.

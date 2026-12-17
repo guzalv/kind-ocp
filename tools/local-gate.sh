@@ -475,27 +475,18 @@ posix_word() {
 }
 
 # cli_path PATH — PATH the way kind-ocp prints a state root: the
-# absolute, lexically cleaned form of Go's filepath.Abs. A TMPDIR
-# ending in / leaves a doubled slash in the gate's mktemp root,
-# which the CLI collapses when it prints the root — the gate must
-# collapse it too, or byte-matching a printed line breaks.
+# absolute, lexically cleaned form of Go's filepath.Abs. The
+# directory exists by the time the guard runs (the create resolved
+# it), so Bash's logical cd/pwd does the cleaning — a TMPDIR ending
+# in / leaves a doubled slash in the gate's mktemp root, which the
+# CLI collapses when it prints the root, and pwd -L keeps symlink
+# spelling like Go's lexical Abs. Bash retains a leading '//' that
+# Go collapses, so that run is stripped to one slash too.
 cli_path() {
-  local p="$1" out="" part
-  case "$p" in
-    /*) ;;
-    *) p="$PWD/$p" ;;
-  esac
-  local IFS='/'
-  local -a parts=()
-  read -r -a parts <<<"$p"
-  for part in "${parts[@]}"; do
-    case "$part" in
-      ""|".") ;;
-      "..") out="${out%/*}" ;;
-      *) out="$out/$part" ;;
-    esac
-  done
-  printf '%s\n' "${out:-/}"
+  local p slashes
+  p="$(cd -L -- "$1" && pwd -L)" || die "cli_path: '$1' does not exist"
+  slashes="${p%%[!/]*}"
+  printf '%s\n' "/${p#"$slashes"}"
 }
 
 # run_step ACTION NAME WORK TAG ENV... — runs ONE named run step's
@@ -1604,16 +1595,19 @@ gate_failure() {
   # context, a replaced target, the state boundary — mention --recover
   # and the prefix without ever authorizing a name-only cleanup for
   # this scope, and must not send the recovery leg. The RAW line the
-  # CLI prints is built first (the state root cli_path-cleaned — the
-  # CLI prints filepath.Abs of it, so a doubled slash in the gate's
-  # $work must not reach the pattern), then run through the SAME
-  # transformation the step log passed through (lib.sh
-  # ko_neutralize_log: CR splits, '#' escapes, fixed prefix), so a
-  # '#' in the state root cannot break the byte-match. Matched whole
-  # (-x). Matched, never executed.
+  # CLI prints is built first — the prefix is shape-checked above and
+  # printed bare, the state root keeps its POSIX word form plus
+  # cli_path cleaning (the CLI prints filepath.Abs of it, so a
+  # doubled slash in the gate's $work must not reach the pattern) —
+  # then sent through the SAME ko_neutralize_log that sanitized the
+  # step's log (lib.sh sourced in a subshell): a '#' in the state
+  # root arrives escaped on both sides of the match, and the
+  # sanitizer can never diverge from the copy the log went through.
+  # Matched whole (-x). Matched, never executed.
   expected_hint="$(printf '%s\n' \
-    "  kind-ocp delete --recover --config '' --prefix $(posix_word "$prefix") --state-root $(posix_word "$(cli_path "$work/runner-temp/kind-ocp")")" \
-    | tr '\r' '\n' | sed -e 's/#/\\#/g' -e 's/^/kind-ocp| /')"
+    "  kind-ocp delete --recover --config '' --prefix $prefix --state-root $(posix_word "$(cli_path "$work/runner-temp/kind-ocp")")" \
+    | (source "$ACTIONS_DIR/lib.sh" && ko_neutralize_log))" \
+    || die "cannot render the expected recovery hint through the lib's sanitizer"
   grep -qxF "$expected_hint" "$refusal_log" \
     || die "the delete refusal does not offer the scoped --recover command for prefix $prefix and this state root"
   after="$(docker ps -a --format '{{.Names}}')" \
