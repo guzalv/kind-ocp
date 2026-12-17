@@ -36,7 +36,7 @@ explicit host, so it does not test hostless admission.
 | 1 | `config-openshift` | the 13 `config.openshift.io` CRDs as placeholders (superseded by the real schemas in `openshift-api-crds`) and the APIServer, Infrastructure, and ClusterVersion singletons | `Infrastructure/cluster` readable with `status.platformStatus` |
 | 2 | `node-labels` | `node-role.kubernetes.io/master=""` on control-plane nodes (the value OLM's CSV nodeSelectors match) | every control-plane node carries the label |
 | 3 | `olm` | upstream OLM: the release's two manifests, verified against reviewed SHA-256 digests — the compiled table for the default release, the `crdManifestsDigest`/`olmManifestsDigest` settings a non-default version must carry; the catalog-operator's registry image pinned, the release's community CatalogSource dropped | both deployments Available; `operators.coreos.com/v1alpha1` served |
-| 4 | `openshift-api-crds` | the real OpenShift CRDs, fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached under the prefix's state directory | every CRD Established and carrying the real schema's shape — properties defined, no unknown fields preserved — not the placeholder's; the served schema is the check, not the pinned bytes |
+| 4 | `openshift-api-crds` | the real OpenShift CRDs — the 33 manifests of the `config.openshift.io`, `machineconfiguration.openshift.io`, `operator.openshift.io`, `security.openshift.io`, and `route.openshift.io` groups — fetched at create time over HTTPS from the `openshift/api` commit go.mod pins, digest-verified, cached under the prefix's state directory | every CRD Established and carrying the real schema's shape — properties defined, no unknown fields preserved — not the placeholder's; the served schema is the check, not the pinned bytes |
 | 5 | `platform-objects` | platform singletons and the standard SCC set, regenerated from pinned upstream commits | the SCC set, the control-plane ConfigMaps, populated singleton status |
 | 6 | `scc-admission` | a Go mutating webhook emulating SCC UID injection (see below) | a probe pod in a watched namespace runs with the injected UID |
 | 7 | `service-ca` | the OKD payload's service-ca-operator, installed without the CVO | deployments Available; the ClusterOperator Available=True, Degraded=False; the published CA valid; the serving-cert annotation contract live — an annotated Service's minted secret chains to the published CA, and an annotated ConfigMap's injected bundle is that CA and anchors the certificate |
@@ -94,6 +94,17 @@ explicit host, so it does not test hostless admission.
   probes from one unrelated workload; another policy can allow
   ingress for other sources without changing either result, so
   restrict who can write NetworkPolicies in `openshift-monitoring`.
+- **Operator-delivered API groups.** The table above is the map of
+  platform APIs a kind-ocp layer serves. A group a consumer's
+  operator ships — `compliance.openshift.io`, the ScanSetting
+  surface of Sensor role discovery — is served by the operator the
+  consumer installs through the `olm` layer, not by a kind-ocp
+  layer: OLM installs the operator's CSV, and the CRDs the CSV owns
+  serve the group. This repo's reference install is the CO proof's
+  committed, digest-pinned catalog (`internal/verify/compliance`;
+  the bundle image and every operand image in its `pins.go`), and
+  `make check-pins` reports those pins like every other pin
+  ([maintenance](maintenance.md#defaults-and-pins)).
 - **route-shim** boundaries are under
   [Scope and limitations](#scope-and-limitations).
 
@@ -327,6 +338,9 @@ bump procedure, are inventoried by `make check-pins` — see
   go.mod), not through the kind CLI.
 - `kubectl get scc` does not work — see
   [troubleshooting](troubleshooting.md#kubectl-get-scc-does-not-work).
+
+A product suite that runs its presubmit on kind-ocp is judged
+against these limits — see [qualification](qualification.md).
 
 ## Building from source
 

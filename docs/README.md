@@ -9,6 +9,9 @@
 - `agent-worklog/<topic>.md` — traceability: one dated entry per
   landed change.
 - `reference.md` — user-facing configuration reference.
+- `qualification.md` — the contract a downstream product test must
+  satisfy to move its presubmit from OCP to kind-ocp; the parity
+  protocol and the periodic OCP lane.
 - `maintenance.md` — maintainer procedures (releases, pin bumps).
 - `troubleshooting.md`, `comparisons.md`, `github-actions.md` — as named.
 
