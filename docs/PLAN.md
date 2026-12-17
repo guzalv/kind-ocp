@@ -1122,7 +1122,7 @@ standing design lives in docs/design/, the change history in
 docs/agent-worklog/ (rules: docs/README.md).
 
 - [x] **Consumer GitHub Actions.** Design: docs/design/consumer-github-actions.md; history: docs/agent-worklog/consumer-github-actions.md.
-- [ ] **Optional checksum-verified release binaries for consumer actions.** Default remains `go install`; the opt-in path passed the owner's 32-second threshold on v0.4.4 and reuses the repository's `install.sh`, staged under `action/` pending placement under `.github/actions/` and a green hosted opt-in self-test. Design: docs/design/consumer-github-actions.md; evidence: docs/agent-worklog/optional-release-binaries.md.
+- [x] **Optional checksum-verified release binaries for consumer actions.** Design: docs/design/consumer-github-actions.md; history: docs/agent-worklog/optional-release-binaries.md.
 - [x] **Released-payload pins — provenance, existence gate, newer-payload detector.** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
 - [x] **OKD/SCOS stream as tracked provenance (check-pins).** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
 - [x] **The coupled service-ca + machine-config re-pin (§17 branch (d)).** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.

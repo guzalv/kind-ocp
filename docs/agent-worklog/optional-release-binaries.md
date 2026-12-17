@@ -58,3 +58,10 @@ that the input needs an action ref that carries it (the v0.4.4
 manifests predate the input). The three untracked round-8 leftovers
 under `action/` (`install-release.sh`, `test-install-release.py`,
 `__pycache__/`) stay untracked and out of the PR.
+
+Hosted proof on 2026-12-17: `action-self-test` run 50110364222 on
+branch `wishlist5-release-binaries` (PR #31) succeeded in 5m54s —
+the create and delete steps both installed the v0.4.4 release
+binary through the checksum-verified path, the clusters output
+carried exactly two Ready-node clusters, and the deletion left no
+containers, list rows, or state directory. Roadmap box checked.
