@@ -295,7 +295,8 @@ const maxResponseBytes = 16 << 20
 
 // Do performs one authenticated JSON request. body may be nil. A
 // non-200 answer is returned as an *APIError so callers can branch on
-// the status.
+// the status, and a 200 answer with no body to parse as an
+// *EmptyAnswerError — never as a silent zero value.
 func (a *API) Do(ctx context.Context, method, path string, body any, out any) error {
 	var reader io.Reader
 	if body != nil {
@@ -336,6 +337,15 @@ func (a *API) Do(ctx context.Context, method, path string, body any, out any) er
 	if out == nil {
 		return nil
 	}
+	// Central answers some calls with 200 and an empty body while the
+	// data is not there yet (the compliance integration's profiles
+	// before it reports). json.Unmarshal reports that as the bare
+	// "unexpected end of JSON input", which reads as Central never
+	// answering; the typed error names what the answer was, and the
+	// one poll that may treat it as a not-yet state branches on it.
+	if len(bytes.TrimSpace(b)) == 0 {
+		return &EmptyAnswerError{method: method, path: path}
+	}
 	return json.Unmarshal(b, out)
 }
 
@@ -363,6 +373,27 @@ func IsUnauthorized(err error) bool {
 func IsConflict(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.status == http.StatusConflict
+}
+
+// EmptyAnswerError is a 200 answer whose body is empty (or whitespace
+// only): the request reached Central and Central accepted it, but no
+// payload came back to parse. The stackrox proof's profiles poll reads
+// this as the compliance integration not having reported yet; every
+// other caller fails on it.
+type EmptyAnswerError struct {
+	method string
+	path   string
+}
+
+func (e *EmptyAnswerError) Error() string {
+	return fmt.Sprintf("%s %s: the 200 answer carries no body", e.method, e.path)
+}
+
+// IsEmptyAnswer reports whether err is Central answering 200 with no
+// body to parse.
+func IsEmptyAnswer(err error) bool {
+	var empty *EmptyAnswerError
+	return errors.As(err, &empty)
 }
 
 func truncateForError(s string) string {
