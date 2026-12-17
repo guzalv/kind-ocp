@@ -22,8 +22,8 @@ registry: missing (the registry answers 404 — a released-payload
 digest should never, which is why one that does is the emergency
 path below) or not-anonymously-pullable (401/403 even
 after the anonymous token handshake; kind nodes pull anonymously, so
-a pin only an authenticated pull can read fails every create at
-rollout). The failing pin, its layer, and the failure mode are named
+a pin only an authenticated pull can read fails every workload that
+must pull it). The failing pin, its layer, and the failure mode are named
 on stderr and in the report; an upstream outage reports the entry as
 unknown, never as drift and never a failed run.
 
@@ -32,10 +32,14 @@ The same report covers every released tag a consumer can pin through
 `v<major>.<minor>.<patch>` tag is discovered from the GitHub API at
 run time — the job's own checkout is shallow and tagless — and its
 own non-test Go source is scanned for digest-pinned image references
-(complete `host/repo@sha256:<64hex>` literals and the pin tables'
-Floating/Digest pairs, rendered the way the tag's own DigestRef
-deploys them), reported as one entry per tag naming tag, source
-file, and digest, resolved through the same shared resolution and
+(complete `host/repo@sha256:<64hex>` literals; the pin tables'
+Floating/Digest pairs in either spelling — the oldest tags' catalog
+tool spelled them lowercase — rendered the way the tag's own DigestRef
+deploys them; and the OLM release's reviewed `olm.yaml` digest, mapped
+to the operator image those verified bytes deploy because the tag's
+source never names that image as a literal), reported as one entry per
+tag naming tag, source file, and digest, resolved through the same
+shared resolution and
 deduplicated across tags. The fail-loud rule is identical there: a
 dead digest in any released tag fails the nightly run, and the job
 then stays red every night until the owner acts. A new kind-ocp

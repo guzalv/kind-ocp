@@ -38,13 +38,13 @@ const (
 	stateExcluded
 	// stateMissing: a pinned image digest no longer resolves at its
 	// registry (the existence gate; 404 / manifest unknown) — not
-	// staleness but breakage: every create using the pin fails at
-	// rollout, so the run fails loudly.
+	// staleness but breakage: every workload that must pull it fails,
+	// so the run fails loudly.
 	stateMissing
 	// stateUnpullable: a pinned image digest is served only to
 	// authenticated pulls (the existence gate; 401/403 even with the
-	// anonymous token) — kind nodes pull anonymously, so every create
-	// using the pin fails at rollout and the run fails loudly.
+	// anonymous token) — kind nodes pull anonymously, so every
+	// workload that must pull it fails and the run fails loudly.
 	stateUnpullable
 )
 
@@ -74,7 +74,7 @@ const (
 	driftUnboundImage driftKind = "unbound deployed image"
 	// The existence gate's detail kinds label resolution failures, not
 	// staleness: the pinned bytes are gone or unreadable, so every
-	// create using the pin fails at rollout.
+	// workload that must pull them fails.
 	driftMissingDigest     driftKind = "missing digest"
 	driftUnpullableDigest  driftKind = "not anonymously pullable"
 	driftUnreachableDigest driftKind = "unreachable"

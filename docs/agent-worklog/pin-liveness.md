@@ -7,6 +7,61 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Second review rework on PR #30: OLM operator image attributed per tag, lowercase pairs read, phantom pairs closed (round run_00mxrn7osr_be3db47604d2)
+
+**Status:** Landed on the round branch  **Commits:** this rework's commit
+
+### What
+The review gate's findings on 80973b0:
+
+- **P1 — the OLM operator image is attributed to every tag.** All 11
+  tags pin OLM v0.46.0 by reviewed manifest digests; the image those
+  bytes deploy (`quay.io/operator-framework/olm@sha256:4404599e…`)
+  never appears as a tag literal, so a dead operator digest named no
+  tag. The scan maps the reviewed `olm.yaml` digest it recognizes in a
+  tag's source to `olm.DefaultOperatorImage` — the compiled mirror the
+  current tree verified against those exact bytes, which the OLM
+  source check re-verifies every run. No URL from tag source is
+  fetched and no historical code runs. When `DefaultVersion` moves,
+  the superseded digest→image pair must be carried along (the
+  `shortcut:` comment at the map).
+- **P1 — the oldest tags' lowercase pair spelling is read.** v0.1.0–
+  v0.1.2's catalog tool (`tools/pin-compliance-catalog`) spells the
+  pair fields `floating`/`digest`; the scan now opens the same slot
+  for both spellings, so those tags' four compliance pairs are
+  covered (their CSV deploys them; the catalog manifests are embedded
+  YAML the scan rightly skips).
+- **P2 — pairs form only inside one composite literal** (the brace
+  clears the pending Floating, so an unclosed literal can no longer
+  pair with a later Digest-bearing struct — the phantom-pin probe the
+  verify gate reported), **and complete literals are always scanned**
+  (a full reference under a Floating/Digest field name is still a
+  pin).
+- **P2 — the fail-loud wording states the registry result and the risk
+  to workloads that must pull** (main.go's summary, the report header,
+  and every missing/unpullable detail), replacing the unconditional
+  "every create … fails at rollout" claim — the report also checks
+  build and provenance inputs no create deploys; the per-tag details
+  keep the kind_ocp_version attribution ("a create pinned to <tag> via
+  kind_ocp_version that deploys this pin pulls it").
+
+### Testing / verification
+- `go test -count=1 ./...` green (47 pkgs), `make lint` 0 issues,
+  vet/gofmt clean, `go vet -tags integration` clean.
+- New regressions: TestCheckReleaseTagPinsOLMOperatorImage (a tagged
+  fixture carrying the reviewed manifest digest reports the dead
+  operator image under the tag and the OLM layer's file); the
+  extraction test pins the lowercase pair, the cross-literal phantom
+  staying out, and complete literals under pair field names.
+- Live `make check-pins` (39s): the same 6 dead locations across
+  v0.3.0–v0.4.2 / 5 unique digests — no new dead digests from the
+  wider coverage; every tag's entry carries the OLM operator image
+  (v0.4.4 at 25 pins), v0.1.0–v0.1.2 gain their four lowercase
+  compliance pairs (9 pins each, all resolving, including the
+  reviewer-named `compliance-operator-dev@sha256:db7d5554…`); the
+  main-tree existence entry stays current (22/22). Evidence:
+  /tmp/opencode/wl1-review2-checkpins.log (VM, kept).
+
 ## 2026-12-17 — Review rework on PR #30: pin-table pairs covered, per-pin impact reported (round run_00mxrn7osr_be3db47604d2)
 
 **Status:** Landed on the round branch  **Commits:** this rework's commit

@@ -182,7 +182,7 @@ func TestCheckImageDigestsMissingFailsNamingThePin(t *testing.T) {
 	if missing.kind != driftMissingDigest || unpullable.kind != driftUnpullableDigest {
 		t.Fatalf("the detail kinds are %q and %q, want missing then not-anonymously-pullable", missing.kind, unpullable.kind)
 	}
-	for _, want := range []string{urls[0].target.what, urls[0].target.ref, "no longer resolves", "every create using it fails at rollout"} {
+	for _, want := range []string{urls[0].target.what, urls[0].target.ref, "no longer resolves", "every workload that must pull it fails"} {
 		if !strings.Contains(missing.text, want) {
 			t.Errorf("the missing detail does not name %q: %s", want, missing.text)
 		}
@@ -431,7 +431,7 @@ func TestRunFailsWhenAPinnedDigestIsMissing(t *testing.T) {
 	for _, want := range []string{
 		"pinned image digest(s) no longer resolve",
 		"internal/layers/serviceca (OperatorImage)",
-		"every create using them fails at rollout",
+		"every workload that must pull one fails",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not name %q:\n%s", want, err)

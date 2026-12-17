@@ -133,7 +133,7 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 		}
 	}
 	if len(unresolvable) > 0 {
-		return fmt.Errorf("%d pinned image digest(s) no longer resolve at their registry — every create using them fails at rollout (the full report is above):\n%s",
+		return fmt.Errorf("%d pinned image digest(s) no longer resolve at their registry — every workload that must pull one fails (the full report is above):\n%s",
 			len(unresolvable), strings.Join(unresolvable, "\n"))
 	}
 	return nil

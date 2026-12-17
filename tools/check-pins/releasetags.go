@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/stackrox/kind-ocp/internal/digestcheck"
+	"github.com/stackrox/kind-ocp/internal/layers/olm"
 )
 
 // The release-tag digest coverage (wishlist item 1, gap a): consumers
@@ -36,12 +37,16 @@ import (
 // gate holds: go/scanner yields string literals and skips comments,
 // and the pattern requires a registry host, so bare names (the kind
 // node image, which kind itself fails fast on), bare provenance
-// digests, and references in comments or test files stay out. Two
-// shapes are read: the complete host/repo@sha256:<64hex> literal, and
-// the pin tables' Floating/Digest pair (monitoring's and compliance's
-// ImagePin), whose floating tag and digest split across two literals
-// the literal pattern cannot see — the pair is rendered exactly the
-// way the pin table's own DigestRef renders it. Nothing else is
+// digests, and references in comments or test files stay out. Three
+// shapes are read: the complete host/repo@sha256:<64hex> literal; the
+// pin tables' floating/digest pair (monitoring's and compliance's
+// ImagePin, capitalized or the lowercase spelling the oldest tags'
+// catalog tool used), whose floating tag and digest split across two
+// literals the literal pattern cannot see — the pair is rendered
+// exactly the way the pin table's own DigestRef renders it; and the
+// OLM release's reviewed olm.yaml digest, which the tag's source
+// freezes without ever naming the image its bytes deploy — mapped to
+// that image as olmManifestImagePins records it. Nothing else is
 // evaluated, and both module eras are covered uniformly: the scan
 // reads literals, never the module path.
 //
@@ -103,7 +108,7 @@ var releaseTagHosts = []string{"api.github.com", "codeload.github.com", "quay.io
 // releaseTagEnforcing and releaseTagBump are the report lines every
 // per-tag entry shares: where the pin set comes from, and the only
 // remedy a released tag's dead digest has.
-const releaseTagEnforcing = "the tag's own source tree — api.github.com names the release tags (stackrox/kind-ocp, the canonical home), codeload.github.com serves each tag's tarball, and every full host/repo@sha256:<64hex> string literal and Floating/Digest pin-table pair in the tag's non-test Go source is resolved by digest at its registry through internal/digestcheck, deduplicated across tags"
+const releaseTagEnforcing = "the tag's own source tree — api.github.com names the release tags (stackrox/kind-ocp, the canonical home), codeload.github.com serves each tag's tarball, and every full host/repo@sha256:<64hex> string literal, Floating/Digest (or lowercase floating/digest) pin-table pair, and reviewed OLM manifest digest mapped to its verified operator image in the tag's non-test Go source is resolved by digest at its registry through internal/digestcheck, deduplicated across tags"
 
 const releaseTagBump = "no bump procedure: released tags never move (ruleset 29674398) — consumers migrate off a dead pin by adopting a newer kind-ocp release (docs/design/consumer-github-actions.md), and the nightly's standing red clears only by an owner decision on tag retirement; the checked-out tree's own pins stay under the internal/ existence entry"
 
@@ -180,7 +185,7 @@ func releaseTagEntry(ctx context.Context, c *boundedClient, tag string, pins []p
 		e.pins = append(e.pins, fmt.Sprintf("%s (%s)", loc.ref, loc.file))
 	}
 	if len(pins) == 0 {
-		e.pins = []string{"none found — the scan covers full host/repo@sha256:<64hex> string literals and Floating/Digest pin-table pairs in the tag's non-test Go source"}
+		e.pins = []string{"none found — the scan covers full host/repo@sha256:<64hex> string literals, Floating/Digest pin-table pairs, and the reviewed OLM manifest digest in the tag's non-test Go source"}
 	}
 	var missing, unpullable, unknowns []driftDetail
 	resolved := 0
@@ -195,9 +200,9 @@ func releaseTagEntry(ctx context.Context, c *boundedClient, tag string, pins []p
 			// tree is.
 			unknowns = append(unknowns, driftDetail{kind: driftUnreachableDigest, text: fmt.Sprintf("%s: %s could not be classified: %v", what, loc.ref, v.err)})
 		case v.resolution == digestcheck.Missing:
-			missing = append(missing, driftDetail{kind: driftMissingDigest, text: fmt.Sprintf("%s: %s no longer resolves — the registry answers that the manifest is unknown (404): every create pinned to %s via kind_ocp_version that deploys this pin fails at rollout", what, loc.ref, tag)})
+			missing = append(missing, driftDetail{kind: driftMissingDigest, text: fmt.Sprintf("%s: %s no longer resolves — the registry answers that the manifest is unknown (404): every workload that must pull it fails, and a create pinned to %s via kind_ocp_version that deploys this pin pulls it", what, loc.ref, tag)})
 		case v.resolution == digestcheck.Unpullable:
-			unpullable = append(unpullable, driftDetail{kind: driftUnpullableDigest, text: fmt.Sprintf("%s: %s is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously: every create pinned to %s via kind_ocp_version that deploys this pin fails at rollout", what, loc.ref, tag)})
+			unpullable = append(unpullable, driftDetail{kind: driftUnpullableDigest, text: fmt.Sprintf("%s: %s is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously: every workload that must pull it fails, and a create pinned to %s via kind_ocp_version that deploys this pin pulls it", what, loc.ref, tag)})
 		case v.resolution == digestcheck.Unknown:
 			unknowns = append(unknowns, driftDetail{kind: driftUnreachableDigest, text: fmt.Sprintf("%s: %s could not be classified: %s", what, loc.ref, v.reason)})
 		default:
@@ -362,16 +367,36 @@ func extractPinnedRefs(ctx context.Context, tarball []byte) ([]pinnedRefLocation
 // tables' Floating/Digest pair: a bare full sha256 digest.
 var pairDigestValue = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
+// olmManifestImagePins maps the reviewed olm.yaml digest a released
+// tag's olm layer freezes to the operator image those verified bytes
+// deploy. The tag's Go source pins the release by manifest digests
+// alone — the image its Deployments run never appears as a literal —
+// so the literal scan cannot see it. The current tree mirrors that
+// image as olm.DefaultOperatorImage, and the OLM source check
+// verifies the manifest still hashes to the reviewed digest in the
+// same run: a tag freezing the same digest deploys the same image.
+// Nothing is fetched from the tag's bytes beyond its tarball, and no
+// historical code runs.
+//
+// shortcut: only the default release's olm.yaml digest is mapped; when
+// DefaultVersion moves, carry the superseded digest→image pair here so
+// tags pinning the old release keep their coverage.
+var olmManifestImagePins = map[string]string{
+	olm.ReviewedReleaseDigests()[olmOlmFile]: olm.DefaultOperatorImage,
+}
+
 // pinnedRefsInSource extracts every full digest-pinned image
-// reference from one Go source file. Two shapes: the complete
-// host/repo@sha256:<64hex> string literal, and the pin tables'
-// Floating/Digest pair (monitoring's and compliance's ImagePin), whose
+// reference from one Go source file. Three shapes: the complete
+// host/repo@sha256:<64hex> string literal; the pin tables'
+// Floating/Digest pair (monitoring's and compliance's ImagePin, or
+// the lowercase spelling the oldest tags' catalog tool used), whose
 // floating tag and digest split across two literals the literal
-// pattern cannot see. go/scanner yields string literals as tokens and
-// skips comments (mode 0), so a reference in a comment can never
-// reach the pattern, and a released tag's source tokenizes — the scan
-// is extraction, not compilation, and the scanner recovers past
-// lexical errors on its own.
+// pattern cannot see; and the reviewed OLM manifest digest mapped to
+// its verified operator image. go/scanner yields string literals as
+// tokens and skips comments (mode 0), so a reference in a comment can
+// never reach the pattern, and a released tag's source tokenizes —
+// the scan is extraction, not compilation, and the scanner recovers
+// past lexical errors on its own.
 func pinnedRefsInSource(src []byte) []string {
 	fset := token.NewFileSet()
 	file := fset.AddFile("", -1, len(src))
@@ -380,9 +405,11 @@ func pinnedRefsInSource(src []byte) []string {
 	var refs []string
 	// expectField is the pin-table field key whose value the next
 	// string literal holds; any token but the key-value colon clears
-	// it, so only a Floating or Digest field key can open a slot.
+	// it, so only a floating or digest field key can open a slot.
 	var expectField string
-	// floating is the pending Floating value of an unterminated pair.
+	// floating is the pending Floating value of an unterminated pair,
+	// cleared at every composite literal's opening brace so a pair can
+	// only form inside the single literal that holds both fields.
 	var floating string
 	for {
 		_, tok, lit := s.Scan()
@@ -392,18 +419,34 @@ func pinnedRefsInSource(src []byte) []string {
 		switch tok {
 		case token.IDENT:
 			expectField = ""
-			if lit == "Floating" || lit == "Digest" {
-				expectField = lit
+			// Both spellings of the pair fields open the same slot: the
+			// tables are capitalized today, the oldest tags' catalog
+			// tool spelled them lowercase.
+			switch lit {
+			case "Floating", "floating":
+				expectField = "Floating"
+			case "Digest", "digest":
+				expectField = "Digest"
 			}
 		case token.COLON:
 			// the separator between a pin-table field key and its
 			// value: the opened slot stays open
+		case token.LBRACE:
+			expectField = ""
+			floating = ""
 		case token.STRING:
 			field := expectField
 			expectField = ""
 			value, err := strconv.Unquote(lit)
 			if err != nil {
 				continue
+			}
+			// A complete literal is scanned whatever field key
+			// precedes it: a full reference under a floating or
+			// digest key is still a pin.
+			refs = append(refs, pinnedRefLiteral.FindAllString(value, -1)...)
+			if image, ok := olmManifestImagePins[value]; ok {
+				refs = append(refs, image)
 			}
 			switch field {
 			case "Floating":
@@ -413,8 +456,6 @@ func pinnedRefsInSource(src []byte) []string {
 					refs = append(refs, ref)
 				}
 				floating = ""
-			default:
-				refs = append(refs, pinnedRefLiteral.FindAllString(value, -1)...)
 			}
 		default:
 			expectField = ""

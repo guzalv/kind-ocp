@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stackrox/kind-ocp/internal/digestcheck"
+	"github.com/stackrox/kind-ocp/internal/layers/olm"
 )
 
 // The release-tag coverage's hermetic suite: tag discovery and its
@@ -65,11 +66,13 @@ func tagGoSource(ref string, comment string) string {
 }
 
 // TestExtractPinnedRefs pins the extraction boundary: only full
-// host/repo@sha256:<64hex> string literals and Floating/Digest
-// pin-table pairs in non-test Go source are pins — comments, test
-// files, bare provenance digests, bare names, non-Go files, and
-// pair-shaped fragments stay out — with one line per (file,
-// reference), sorted, and deduplicated within a file.
+// host/repo@sha256:<64hex> string literals, Floating/Digest
+// pin-table pairs (either spelling), and the reviewed OLM manifest
+// digest in non-test Go source are pins — comments, test files,
+// bare provenance digests, bare names, non-Go files, and
+// pair-shaped fragments stay out, and a pair forms only inside the
+// single composite literal that holds both fields — with one line
+// per (file, reference), sorted, and deduplicated within a file.
 func TestExtractPinnedRefs(t *testing.T) {
 	refQuoted := "quay.io/fixture/quoted@sha256:" + strings.Repeat("1", 64)
 	refBackquoted := "quay.io/fixture/backquoted@sha256:" + strings.Repeat("2", 64)
@@ -79,6 +82,10 @@ func TestExtractPinnedRefs(t *testing.T) {
 	refInTest := "quay.io/fixture/test-file@sha256:" + strings.Repeat("6", 64)
 	pairFloating := "quay.io/fixture/pair:v9.9.9"
 	pairRendered := "quay.io/fixture/pair@sha256:" + strings.Repeat("9", 64)
+	lowerPairFloating := "quay.io/fixture/lower-pair:v0.1.0"
+	lowerPairRendered := "quay.io/fixture/lower-pair@sha256:" + strings.Repeat("d", 64)
+	refUnderFloatingField := "quay.io/fixture/under-floating@sha256:" + strings.Repeat("c", 64)
+	refUnderDigestField := "quay.io/fixture/under-digest@sha256:" + strings.Repeat("f", 64)
 	pins := map[string]string{
 		"internal/layers/machineconfig/pins.go": "package machineconfig\n\n" +
 			"// OperatorImage is pinned: " + refInComment + "\n" +
@@ -105,6 +112,21 @@ func TestExtractPinnedRefs(t *testing.T) {
 			"}\n\n" +
 			fmt.Sprintf("var Floating = %q\n", "quay.io/fixture/orphan:v1") +
 			fmt.Sprintf("const Digest = %q\n", "sha256:"+strings.Repeat("b", 64)),
+		// The oldest tags' catalog tool spelled the pair fields
+		// lowercase (v0.1.0's imagePin); the pair renders the same
+		// way. The unclosed floating value and the digest in the
+		// next literal stay unpaired — the brace clears the slot —
+		// and a complete reference under a pair field name is still
+		// scanned as a literal.
+		"tools/pin-compliance-catalog/main.go": "package main\n\n" +
+			"type imagePin struct{ floating, digest string }\n\n" +
+			"var imagePins = []imagePin{\n" +
+			fmt.Sprintf("\t{floating: %q, digest: %q},\n", lowerPairFloating, "sha256:"+strings.Repeat("d", 64)) +
+			fmt.Sprintf("\t{floating: %q},\n", "quay.io/fixture/unclosed:v1") +
+			fmt.Sprintf("\t{digest: %q},\n", "sha256:"+strings.Repeat("e", 64)) +
+			fmt.Sprintf("\t{floating: %q},\n", refUnderFloatingField) +
+			fmt.Sprintf("\t{digest: %q},\n", refUnderDigestField) +
+			"}\n",
 		"assets/webhook.yaml": "image: " + refInComment + "\n",
 	}
 	got, err := extractPinnedRefs(context.Background(), []byte(tagTarball("v9.9.9", pins)))
@@ -117,6 +139,9 @@ func TestExtractPinnedRefs(t *testing.T) {
 		{file: "internal/layers/machineconfig/pins.go", ref: refQuoted},
 		{file: "internal/layers/monitoring/monitoringpins/pins.go", ref: pairRendered},
 		{file: "internal/other/pins.go", ref: refOtherFile},
+		{file: "tools/pin-compliance-catalog/main.go", ref: lowerPairRendered},
+		{file: "tools/pin-compliance-catalog/main.go", ref: refUnderDigestField},
+		{file: "tools/pin-compliance-catalog/main.go", ref: refUnderFloatingField},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("extracted %d pins, want %d: %+v", len(got), len(want), got)
@@ -124,6 +149,11 @@ func TestExtractPinnedRefs(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Errorf("pin %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	for _, ref := range got {
+		if strings.Contains(ref.ref, "unclosed") {
+			t.Errorf("a pair formed across composite literals: %+v", ref)
 		}
 	}
 	if _, err := extractPinnedRefs(context.Background(), []byte("not gzip data")); err == nil {
@@ -227,7 +257,8 @@ func TestCheckReleaseTagPinsClassifiesPerTag(t *testing.T) {
 	for _, want := range []string{
 		"released tag v9.9.9, internal/layers/olm/olm.go: " + releaseTagFixtureRefB,
 		"no longer resolves — the registry answers that the manifest is unknown (404)",
-		"every create pinned to v9.9.9 via kind_ocp_version that deploys this pin fails at rollout",
+		"every workload that must pull it fails",
+		"a create pinned to v9.9.9 via kind_ocp_version that deploys this pin pulls it",
 	} {
 		if !strings.Contains(missing.outcome.details[0].text, want) {
 			t.Errorf("the missing detail is missing %q: %s", want, missing.outcome.details[0].text)
@@ -399,7 +430,7 @@ func TestRunFailsWhenAReleasedTagDigestIsMissing(t *testing.T) {
 		"released tag v9.9.9",
 		"internal/layers/machineconfig/pins.go",
 		releaseTagFixtureRefA,
-		"via kind_ocp_version that deploys this pin fails at rollout",
+		"via kind_ocp_version that deploys this pin pulls it",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not name %q:\n%s", want, err)
@@ -451,7 +482,7 @@ func TestRunFailsWhenAReleasedTagPairDigestIsMissing(t *testing.T) {
 		"released tag v9.9.9",
 		"internal/layers/monitoring/monitoringpins/pins.go",
 		pairRendered,
-		"via kind_ocp_version that deploys this pin fails at rollout",
+		"via kind_ocp_version that deploys this pin pulls it",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not name %q:\n%s", want, err)
@@ -462,6 +493,57 @@ func TestRunFailsWhenAReleasedTagPairDigestIsMissing(t *testing.T) {
 	}
 	if got := b.String(); !strings.Contains(got, pairRendered+" (internal/layers/monitoring/monitoringpins/pins.go)") {
 		t.Errorf("the report does not carry the pair's pin line; got:\n%s", firstLines(got))
+	}
+}
+
+// TestCheckReleaseTagPinsOLMOperatorImage pins the OLM mapping (the
+// review's P1): a released tag pins its OLM release by reviewed
+// manifest digests alone — the operator image the release's olm.yaml
+// deploys never appears as a string literal — so the scan maps the
+// reviewed digest it recognizes in the tag's source to the image the
+// current tree verified against those bytes. A dead operator digest
+// fails the tag's entry naming the tag and the OLM layer's own file,
+// and no URL the tag's source names is ever fetched.
+func TestCheckReleaseTagPinsOLMOperatorImage(t *testing.T) {
+	operatorURL, _, _, err := digestcheck.PinnedDigestURL(olm.DefaultOperatorImage)
+	if err != nil {
+		t.Fatalf("the operator image pin does not parse: %v", err)
+	}
+	files := map[string]fakeResponse{
+		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1): {status: 200, body: tagsPage("v9.8.7")},
+		kindOCPTarballURL + "v9.8.7": {status: 200, body: tagTarball("v9.8.7", map[string]string{
+			// The tags' own spelling: the reviewed olm.yaml digest
+			// as a bare hex literal in the olm layer's table.
+			"internal/layers/olm/olm.go": "package olm\n\n" +
+				"var reviewedReleaseDigests = map[string]string{\n" +
+				fmt.Sprintf("\tolmManifest: %q,\n", olm.ReviewedReleaseDigests()[olmOlmFile]) +
+				"}\n",
+		})},
+		operatorURL: {status: 404, body: `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`},
+	}
+	tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: files}
+	entries := checkReleaseTagPins(context.Background(), tr)
+	if len(entries) != 1 {
+		t.Fatalf("the phase returned %d entries, want one", len(entries))
+	}
+	e := entries[0]
+	if e.outcome.state != stateMissing {
+		t.Fatalf("the tag is %v, want missing: %s", e.outcome.state, e.outcome.reason)
+	}
+	if len(e.outcome.details) != 1 {
+		t.Fatalf("the entry carries %d details, want the mapped operator image alone", len(e.outcome.details))
+	}
+	for _, want := range []string{
+		"released tag v9.8.7, internal/layers/olm/olm.go",
+		olm.DefaultOperatorImage,
+		"no longer resolves — the registry answers that the manifest is unknown (404)",
+	} {
+		if !strings.Contains(e.outcome.details[0].text, want) {
+			t.Errorf("the missing detail is missing %q: %s", want, e.outcome.details[0].text)
+		}
+	}
+	if got, want := e.pins[0], olm.DefaultOperatorImage+" (internal/layers/olm/olm.go)"; got != want {
+		t.Errorf("the pin line is %q, want %q", got, want)
 	}
 }
 

@@ -19,8 +19,8 @@ import (
 // The digest-existence gate (review P1-1): every registry image
 // digest pinned under internal/ must resolve, by digest, against its
 // registry in the same run — a pin whose bytes are gone is not a
-// staleness signal but breakage: every create using it fails at
-// rollout, exactly the way the origin CI tag garbage-collections of
+// staleness signal but breakage: every workload that must pull it
+// fails, exactly the way the origin CI tag garbage-collections of
 // 2026-12 killed creates between daily runs. The states and the
 // classification are internal/digestcheck's — the same resolution
 // create's preflight runs, so the gate and the probe cannot disagree
@@ -140,9 +140,9 @@ func checkImageDigestsAgainst(ctx context.Context, c *boundedClient, targets []p
 		case digestcheck.Resolvable:
 			resolved++
 		case digestcheck.Missing:
-			missing = append(missing, driftDetail{kind: driftMissingDigest, text: fmt.Sprintf("%s: %s no longer resolves — the registry answers that the manifest is unknown (404): every create using it fails at rollout", target.what, target.ref)})
+			missing = append(missing, driftDetail{kind: driftMissingDigest, text: fmt.Sprintf("%s: %s no longer resolves — the registry answers that the manifest is unknown (404): every workload that must pull it fails", target.what, target.ref)})
 		case digestcheck.Unpullable:
-			unpullable = append(unpullable, driftDetail{kind: driftUnpullableDigest, text: fmt.Sprintf("%s: %s is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously: every create using it fails at rollout", target.what, target.ref)})
+			unpullable = append(unpullable, driftDetail{kind: driftUnpullableDigest, text: fmt.Sprintf("%s: %s is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously: every workload that must pull it fails", target.what, target.ref)})
 		case digestcheck.Unknown:
 			unknowns = append(unknowns, driftDetail{kind: driftUnreachableDigest, text: fmt.Sprintf("%s: %s could not be classified: %s", target.what, target.ref, reason)})
 		}
