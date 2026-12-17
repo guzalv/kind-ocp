@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — Security rework: fixed-string diagnostics publication (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
 
-**Status:** Landed on the round branch  **Commits:** security rework (this entry's change set) + owner-session `git mv` placement
+**Status:** Landed on the round branch  **Commits:** `ae6035a` (security rework) + `8fc08a9` (owner-session placement, pure `git mv -f`)
 
 ### What
 - The security gate (medium, on head 3250a77): the diagnostics
@@ -57,16 +57,26 @@ byte-identically. The guard tests assert the post-placement state.
   Kubernetes API error (no blocked marker) on both the success and
   mismatch branches, and forbids `kind-ocp|` outright — the old
   replay-the-capture shape fails the new forbids.
-- The staged window behaves as designed: with the staging entry
-  present, TestSelfTestContractHolds and the gate refuse naming both
-  paths; the refusal clears with the placement.
-- Hosted re-proof pending the placement: one `workflow_dispatch`
-  after the owner move re-records the failure-leg evidence (the
-  published diagnostic is now the fixed line).
+- The staged window behaved as designed: with the staging entry
+  present, TestSelfTestContractHolds and the gate refused naming
+  both paths; the refusal cleared with the placement.
+- Placed head `8fc08a9` (byte-identity verified against the staged
+  copy before the move landed): `local-gate.sh yaml` + `smoke` ALL
+  PASS, untagged and tagged contract suites green, actionlint
+  clean, `make lint` 0 issues, gofmt/vet clean.
+- Hosted proof, run
+  [50140515463](https://github.com/stackrox/kind-ocp/actions/runs/50140515463)
+  on `wl3/hosted-self-test` at `8fc08a9`, job green in 7m55s (30m
+  budget): the sabotage-verify step carries GitHub's failure
+  annotation (exit 1) with an EMPTY step log; the diagnostics
+  assert's only output line is the fixed diagnostic binding
+  `ko-50140515463-6d49476b455a526c-1`, `layer:node-labels`, and the
+  missing master label — no row text, no node name, no
+  `kind-ocp|` prefix; the fail-closed step stayed skipped; the
+  `if: always()` delete and "Assert the deletion" ended success;
+  exactly one failure annotation in the whole log, zero artifacts.
 
 ### Follow-ups
-- Hosted dispatch on the placed security-rework head, recording the
-  fixed-line diagnostic, before PR #28 leaves draft.
 - LB-traffic legs stay blocked on the cloud-provider-kind companion
   action (wishlist item 2, still absent from main 2026-12-17).
 
