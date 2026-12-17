@@ -1122,6 +1122,7 @@ standing design lives in docs/design/, the change history in
 docs/agent-worklog/ (rules: docs/README.md).
 
 - [x] **Consumer GitHub Actions.** Design: docs/design/consumer-github-actions.md; history: docs/agent-worklog/consumer-github-actions.md.
+- [x] **Optional checksum-verified release binaries for consumer actions.** Design: docs/design/consumer-github-actions.md; history: docs/agent-worklog/optional-release-binaries.md.
 - [x] **Released-payload pins — provenance, existence gate, newer-payload detector.** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
 - [x] **OKD/SCOS stream as tracked provenance (check-pins).** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.
 - [x] **The coupled service-ca + machine-config re-pin (§17 branch (d)).** Design: docs/design/released-payload-pins.md; history: docs/agent-worklog/released-payload-pins.md.

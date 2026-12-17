@@ -4,6 +4,53 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Main integration: #31's release-binary opt-in through the failure leg (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
+
+**Status:** Landed on the round branch  **Commits:** the merge of main `1c308e9` into the round branch (sha recorded in the entry update below)
+
+### What
+- Review P1 fix: main advanced to `1c308e9` (#31, optional
+  checksum-verified release binaries) and PR #28 turned dirty. The
+  placed workflow merged clean — its create and delete steps gain
+  `use_release_binary: 'true'`, so the hosted self-test now also
+  proofs the release-binary install path (setup-go skipped,
+  `install.sh` against `kind_ocp_version`'s release assets), not
+  just the default source install.
+- `tools/local-gate.sh` conflicted only in the layout header: the
+  merged gate keeps the F2 placed-only resolution and staging-path
+  refusal verbatim and takes #31's `use_release_binary` /
+  `ACTION_INSTALLER` wiring, shape checks, and install-branch
+  probes unchanged (all layout-independent: the installer maps to
+  `$REPO/install.sh` in the live layout too).
+- `test/integration/selftest_contract_test.go`: the pinned create
+  and delete `with` maps gain `"use_release_binary": "true"` — the
+  two new entries are pinned, the exact comparison is not loosened.
+
+### Why
+The review's three-way preview: #31's input additions reach the
+combined workflow's create/delete `with` blocks, so the contract's
+exact `with` comparison would reject both steps after integration —
+and the gate's legacy-layout fallback (deleted here in F2) conflicted
+with #31's own header edit.
+
+### Testing / verification
+- `tools/local-gate.sh yaml` ALL PASS (staging refusal plus #31's
+  opt-in shape checks) and `smoke` ALL PASS — including the
+  install-branch contract probe: default invokes only `go`, the
+  opt-in only `install.sh` with tag and bin dir pinned and the
+  ambient base cleared, and a corrupted asset fails without go
+  fallback or a GITHUB_PATH write.
+- Untagged `go test ./test/integration/` and the tagged
+  `^TestSelfTest|^TestCIContract|^TestPlacedWorkflow` suite green;
+  `make test`; `make lint` 0 issues; gofmt/go vet clean; actionlint
+  clean on the placed workflow.
+
+### Follow-ups
+- Hosted failure/teardown dispatch on the integrated head — the
+  run URL, FAIL row, failed-step outcome, and teardown asserts get
+  recorded here once it completes.
+
+
 ## 2026-12-17 — Review fixes (one placed-workflow reader, live-layout gate) + F3 forced-failure proof, local and hosted (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
 
 **Status:** Landed on the round branch  **Commits:** `6a4110a` (review fixes; the F3 evidence this entry records needed no code change)

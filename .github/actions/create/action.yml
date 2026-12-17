@@ -11,10 +11,10 @@
 #     mapping (`INPUT_<NAME>: ${{ inputs.<name> }}`) and every value
 #     resolved by an earlier step through `env:` as well: input bytes
 #     are environment values, never script language, and the scripts
-#     quote every expansion. ACTION_LIB is the one non-input mapping:
-#     the runner-resolved path of this action's own bundled lib.sh,
-#     which the scripts source for the shared helpers instead of
-#     inlining one copy per step.
+#     quote every expansion. ACTION_LIB and ACTION_INSTALLER are
+#     non-input mappings: the shared helpers beside the action
+#     directories, and the repository's root install.sh (three
+#     directory levels up) the opt-in path reuses.
 #   - Every `run:` script sets `euo pipefail`; kind-ocp's and the
 #     tools' exit codes propagate through the log wrappers
 #     (lib.sh's ko_run_tool / ko_capture_tool return the tool's own
@@ -102,17 +102,25 @@ inputs:
     default: ''
   kind_ocp_version:
     description: >-
-      Released kind-ocp version the action installs with go install.
+      Released kind-ocp version installed from source by default, or
+      from its verified release asset when use_release_binary is true.
       Must be a single token of letters, digits, and
-      . _ ~ ^ + < > / = - (CR/LF and every workflow-command byte
+      . _ ~ ^ + < > / = - that is also one URL path: no '.', '..',
+      or empty path segments (CR/LF and every workflow-command byte
       refused).
     default: 'v0.4.4'
   go_version:
     description: >-
-      Go toolchain for the install; must satisfy the pinned release's
-      go.mod minimum. Same single-token rule as kind_ocp_version:
+      Go toolchain for the default source install; must satisfy the
+      pinned release's go.mod minimum. Same single-token rule as kind_ocp_version:
       setup-go logs the spec verbatim in its own step.
     default: '1.27.4'
+  use_release_binary:
+    description: >-
+      Install the checksum-verified binary attached to kind_ocp_version
+      instead of building that release from source with go install.
+      Defaults to false.
+    default: 'false'
 
 outputs:
   prefix:
@@ -137,6 +145,7 @@ runs:
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_KIND_OCP_VERSION: ${{ inputs.kind_ocp_version }}
         INPUT_GO_VERSION: ${{ inputs.go_version }}
+        INPUT_USE_RELEASE_BINARY: ${{ inputs.use_release_binary }}
         ACTION_LIB: ${{ github.action_path }}/../lib.sh
       shell: bash
       run: |
@@ -159,6 +168,11 @@ runs:
         # unquoted). Fixed refusals, never the raw value.
         ko_require_version_token go_version "${INPUT_GO_VERSION:?go_version input is empty}"
         ko_require_version_token kind_ocp_version "${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
+        # The opt-in path interpolates the tag into install.sh's
+        # download URL, so the tag must also be one URL path — the
+        # token rule above allows '/'. Fixed refusal, never the value.
+        ko_require_release_tag kind_ocp_version "${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
+        ko_require_boolean use_release_binary "${INPUT_USE_RELEASE_BINARY:-false}"
 
     - name: Resolve the scope
       id: scope
@@ -250,6 +264,7 @@ runs:
         } >> "$GITHUB_OUTPUT"
 
     - name: Set up Go
+      if: inputs.use_release_binary != 'true'
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: ${{ inputs.go_version }}
@@ -262,20 +277,36 @@ runs:
     - name: Install kind-ocp
       env:
         INPUT_KIND_OCP_VERSION: ${{ inputs.kind_ocp_version }}
+        INPUT_USE_RELEASE_BINARY: ${{ inputs.use_release_binary }}
         ACTION_LIB: ${{ github.action_path }}/../lib.sh
+        ACTION_INSTALLER: ${{ github.action_path }}/../../../install.sh
       shell: bash
       run: |
         set -euo pipefail
         source "${ACTION_LIB:?ACTION_LIB is not set}"
-        # GOBIN pinned to a runner-local directory, and that same
-        # directory published below: an ambient GOBIN (a calling
-        # workflow's, or the runner's) must not decide where the
-        # binary lands or which one runs. go's diagnostics (the raw
-        # module@version operand) reach the log only through the
-        # sanitizer; go's exit status is ko_run_tool's return value.
+        # Keep source installation as the default. The opt-in path
+        # reuses the repository's own install.sh — the same
+        # checksum-verifying installer the README quickstart pipes to
+        # bash — pinned to the exact tag and a runner-local bin
+        # directory, so a verification failure fails the step and no
+        # branch can fall back to go install.
         install_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-bin"
-        mkdir -p "$install_dir"
-        ko_run_tool env GOBIN="$install_dir" go install "github.com/stackrox/kind-ocp/cmd/kind-ocp@${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
+        if [ "${INPUT_USE_RELEASE_BINARY:-false}" = true ]; then
+          # install.sh reads KIND_OCP_INSTALL_BASE as a documented
+          # fixture hook; an ambient value from the calling workflow
+          # must not redirect this action's download, so the base
+          # falls back to install.sh's own github.com default.
+          unset KIND_OCP_INSTALL_BASE
+          ko_run_tool sh "${ACTION_INSTALLER:?ACTION_INSTALLER is not set}" \
+            --version "${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}" \
+            --bin-dir "$install_dir"
+        else
+          mkdir -p "$install_dir"
+          # GOBIN pinned to this runner-local directory, and that
+          # directory is the one published below. go diagnostics are
+          # sanitized and its exit status is preserved.
+          ko_run_tool env GOBIN="$install_dir" go install "github.com/stackrox/kind-ocp/cmd/kind-ocp@${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
+        fi
         printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
 
     - name: Create the clusters

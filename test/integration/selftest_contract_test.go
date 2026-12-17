@@ -130,7 +130,10 @@ var selfTestSteps = []selfTestStepSpec{
 		// count 2 full profile: the cost decision the leg rides on —
 		// reusing the green path's clusters costs ~2–5 runner-minutes,
 		// a second job would double the nightly's creation cost.
-		with: map[string]any{"count": "2", "profile": "full"},
+		// use_release_binary: the hosted run must also proof the
+		// opt-in release-binary install path (#31), not just the
+		// default source install.
+		with: map[string]any{"count": "2", "profile": "full", "use_release_binary": "true"},
 	},
 	{name: "Assert the create output"},
 	{name: "Sabotage one node's master role label", id: "sabotage"},
@@ -155,6 +158,9 @@ var selfTestSteps = []selfTestStepSpec{
 		with: map[string]any{
 			"prefix":     "${{ steps.create.outputs.prefix }}",
 			"state_root": "${{ steps.create.outputs.state_root }}",
+			// Matching the create step: the delete action's own
+			// opt-in install path is part of what the run proofs.
+			"use_release_binary": "true",
 		},
 	},
 	{
