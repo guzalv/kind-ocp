@@ -23,11 +23,12 @@ records the change events.
 - The gate header comment (usage text) and the scenario echo now
   state the v0.4.4 contract expectation.
 - Review fix (P1, round review node): the "deletes nothing" assert
-  compares the full container set before/after the refusal
-  (LC_ALL=C sorted, per-prefix), so a partial delete fails the gate
-  instead of passing on one survivor; the refused step's log is
-  referenced directly (fresh work dir = one log), dropping the
-  tag+glob indirection.
+  requires every baseline container to survive the refusal: a
+  per-prefix superset check (LC_ALL=C sorted; late arrivals
+  allowed), not a survivor grep — a partial delete fails naming the
+  removed container. The refused step's log is referenced directly
+  (fresh work dir = one log), dropping the tag+glob indirection;
+  the delete step branch finishes normally (no early return).
 - `docs/PLAN.md` union-merged with main's `d5a5c4b` (the wishlist #4
   bullet) before ready+squash-merge.
 
@@ -90,10 +91,12 @@ deleted nothing.
   wrapper, shared daemon idle): all five scenarios in one run,
   including `e2e` — the delete success mode on full-profile clusters
   through the modified branch.
-- Review-fix teeth, asserted offline (the review node confirmed the
-  old `grep -q` passed on 2→1 containers): the before/after set
-  comparison catches a partial delete (2→1), passes the untouched
-  set, and catches an unexpected extra container. Rerun of the fixed
-  `failure` scenario PASS live — refusal asserted with the direct
-  log path, full-set comparison green, `--recover` cleaned, ALL
-  PASS.
+- Review-fix teeth: offline, the exact superset expression passes
+  the untouched set and a late arrival, and fails 2→1 and all-gone
+  naming the missing. Live, a locally injected `docker rm` of one
+  baseline container (never committed) failed the `failure`
+  scenario before recovery, naming the removed container; the
+  leftover was cleaned through `kind-ocp delete --recover` (the
+  documented path). Full `tools/local-gate.sh all` PASS live on the
+  final head (7517e07): all five scenarios, refusal + `--recover`
+  + assert_clean included.
