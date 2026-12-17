@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -208,11 +209,12 @@ func TestResolveHandshakeSequence(t *testing.T) {
 	}
 }
 
-// The Docker Hub aliases the pullers accept all read one canonical
+// The Docker Hub spellings the pullers rewrite all read one canonical
 // URL: a name with no host, the library/ namespace spelled or implied,
-// the registry aliases (index.docker.io, registry-1.docker.io), and a
-// riding tag — each resolves the same manifest through the same
-// handshake, and each canonicalizes to one deduplication key.
+// the legacy alias index.docker.io, and a riding tag — each resolves
+// the same manifest through the same handshake, and each canonicalizes
+// to one deduplication key. The API host registry-1.docker.io is no
+// alias: the pullers keep its spelling and its path (next test).
 func TestResolveNormalizesDockerHubAliases(t *testing.T) {
 	refs := []string{
 		"golang@sha256:" + fixtureDigestC,
@@ -220,7 +222,6 @@ func TestResolveNormalizesDockerHubAliases(t *testing.T) {
 		"docker.io/golang@sha256:" + fixtureDigestC,
 		"docker.io/library/golang:1.27.4-alpine@sha256:" + fixtureDigestC,
 		"index.docker.io/library/golang@sha256:" + fixtureDigestC,
-		"registry-1.docker.io/library/golang@sha256:" + fixtureDigestC,
 	}
 	canonicalManifest := "https://registry-1.docker.io/v2/library/golang/manifests/sha256:" + fixtureDigestC
 	canonicalToken := "https://auth.docker.io/token?scope=repository%3Alibrary%2Fgolang%3Apull&service=registry.docker.io"
@@ -261,19 +262,91 @@ func TestResolveNormalizesDockerHubAliases(t *testing.T) {
 			}
 		})
 	}
-	// A namespaced (non-official) repository gains no library/ prefix.
-	for _, ref := range []string{
-		"myorg/myimage@sha256:" + fixtureDigestA,
-		"docker.io/myorg/myimage@sha256:" + fixtureDigestA,
+	// A namespaced (non-official) repository gains no library/ prefix,
+	// and the API host spelling keeps both its host and its path — the
+	// pullers rewrite neither.
+	for ref, want := range map[string]string{
+		"myorg/myimage@sha256:" + fixtureDigestA:                       "docker.io/myorg/myimage@sha256:" + fixtureDigestA,
+		"docker.io/myorg/myimage@sha256:" + fixtureDigestA:             "docker.io/myorg/myimage@sha256:" + fixtureDigestA,
+		"registry-1.docker.io/library/golang@sha256:" + fixtureDigestC: "registry-1.docker.io/library/golang@sha256:" + fixtureDigestC,
 	} {
 		canonical, err := CanonicalRef(ref)
 		if err != nil {
 			t.Fatalf("CanonicalRef(%q): %v", ref, err)
 		}
-		if want := "docker.io/myorg/myimage@sha256:" + fixtureDigestA; canonical != want {
+		if canonical != want {
 			t.Errorf("CanonicalRef(%q) = %q, want %q", ref, canonical, want)
 		}
 	}
+}
+
+// The probe queries the repository the node will pull, never a
+// friendlier one. The pullers' host rule reads an uppercase first
+// segment as a registry host, so Registry/service-ca-operator pulls
+// from the host Registry — rerouting it to Docker Hub turned a valid
+// override into a hard refusal. A pin spelled with Docker Hub's API
+// host keeps its repository untouched: registry-1.docker.io/golang is
+// not docker.io/library/golang, and only the latter exists. Each form
+// resolves at its own request URL and dedupes under its own canonical
+// key.
+func TestResolveProbesTheRepositoryTheNodePulls(t *testing.T) {
+	t.Run("an uppercase first segment is a registry host", func(t *testing.T) {
+		ref := "Registry/service-ca-operator@sha256:" + fixtureDigestA
+		manifestURL := "https://Registry/v2/service-ca-operator/manifests/sha256:" + fixtureDigestA
+		tr := &fakeTransport{files: map[string]fakeResponse{
+			manifestURL: {status: 200, body: manifestWithLayers()},
+		}}
+		resolution, _, err := Resolve(context.Background(), fetcherOver(tr), ref)
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if resolution != Resolvable {
+			t.Fatalf("resolution = %v, want Resolvable", resolution)
+		}
+		if got := tr.requestsSnapshot(); !slices.Equal(got, []string{manifestURL}) {
+			t.Fatalf("requests = %v, want the direct read of the host the pin names alone — no Docker Hub routing, no handshake", got)
+		}
+		canonical, err := CanonicalRef(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "Registry/service-ca-operator@sha256:" + fixtureDigestA; canonical != want {
+			t.Errorf("CanonicalRef = %q, want %q", canonical, want)
+		}
+	})
+	t.Run("the API host spelling keeps its repository", func(t *testing.T) {
+		ref := "registry-1.docker.io/golang@sha256:" + fixtureDigestC
+		manifestURL := "https://registry-1.docker.io/v2/golang/manifests/sha256:" + fixtureDigestC
+		tokenURL := "https://auth.docker.io/token?scope=repository%3Agolang%3Apull&service=registry.docker.io"
+		tr := &fakeTransport{
+			queues: map[string][]fakeResponse{
+				manifestURL: {
+					{status: 401, body: `{}`},
+					{status: 404, body: `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`},
+				},
+			},
+			files: map[string]fakeResponse{
+				tokenURL: {status: 200, body: tokenJSON("anon")},
+			},
+		}
+		resolution, _, err := Resolve(context.Background(), fetcherOver(tr), ref)
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if resolution != Missing {
+			t.Fatalf("resolution = %v, want Missing", resolution)
+		}
+		if got, want := tr.requestsSnapshot(), []string{manifestURL, tokenURL, manifestURL}; !slices.Equal(got, want) {
+			t.Fatalf("requests = %v, want the challenge, the handshake, and the authorized read of the unchanged repository %v", got, want)
+		}
+		canonical, err := CanonicalRef(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "registry-1.docker.io/golang@sha256:" + fixtureDigestC; canonical != want {
+			t.Errorf("CanonicalRef = %q, want %q", canonical, want)
+		}
+	})
 }
 
 // A dotted name with no slash is a docker.io repository, not a

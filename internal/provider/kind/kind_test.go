@@ -454,11 +454,13 @@ func TestControlPlaneContainerID(t *testing.T) {
 // and sorted — never kind's own ListClusters, which ignores its
 // context, so a stalled daemon would block every caller indefinitely.
 func TestList(t *testing.T) {
-	t.Run("one ps by kind's labels, names deduped and sorted", func(t *testing.T) {
+	t.Run("one ps by kind's labels, names deduped and sorted verbatim", func(t *testing.T) {
 		rec := &dockerRecorder{respond: func(_ context.Context, args []string) ([]byte, error) {
 			if args[0] != "ps" {
 				return nil, fmt.Errorf("unexpected docker call %v", args)
 			}
+			// A label value carrying whitespace is a distinct cluster
+			// name to kind's own exists; it must survive verbatim.
 			return []byte("c2\nc1\nc2\n\n  c1  \n"), nil
 		}}
 		p := &Provisioner{log: slog.Default(), docker: rec.run}
@@ -466,8 +468,8 @@ func TestList(t *testing.T) {
 		if err != nil {
 			t.Fatalf("List = %v, want success", err)
 		}
-		if want := []string{"c1", "c2"}; !reflect.DeepEqual(names, want) {
-			t.Errorf("names = %v, want %v", names, want)
+		if want := []string{"  c1  ", "c1", "c2"}; !reflect.DeepEqual(names, want) {
+			t.Errorf("names = %v, want %v (label values kept verbatim)", names, want)
 		}
 		wantPS := []string{
 			"ps",
@@ -480,9 +482,10 @@ func TestList(t *testing.T) {
 			t.Fatalf("docker calls = %v, want exactly %v", calls, wantPS)
 		}
 	})
-	t.Run("a stalled listing is cut by its own short deadline", func(t *testing.T) {
-		// The parent's shorter deadline wins: the listing must return
-		// well inside listDeadline, not hang behind a stalled daemon.
+	t.Run("a shorter caller deadline cuts the listing", func(t *testing.T) {
+		// This exercises the caller's bound flowing through; the
+		// listing's own bound is asserted next under a background
+		// parent.
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		defer cancel()
 		rec := &dockerRecorder{respond: func(ctx context.Context, _ []string) ([]byte, error) {
@@ -497,6 +500,27 @@ func TestList(t *testing.T) {
 		}
 		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("List behind a stalled daemon = %v, want the wrapped deadline error", err)
+		}
+	})
+	t.Run("the runner receives the listing's own deadline under a background parent", func(t *testing.T) {
+		// A background caller bounds nothing: the listing must hand
+		// the runner its own short deadline, or a stalled daemon
+		// would hang every caller that has no deadline of its own.
+		var deadline time.Time
+		var bounded bool
+		rec := &dockerRecorder{respond: func(ctx context.Context, _ []string) ([]byte, error) {
+			deadline, bounded = ctx.Deadline()
+			return []byte("c1\n"), nil
+		}}
+		p := &Provisioner{log: slog.Default(), docker: rec.run}
+		if _, err := p.List(context.Background()); err != nil {
+			t.Fatalf("List = %v, want success", err)
+		}
+		if !bounded {
+			t.Fatal("the listing runner received no deadline under a background parent")
+		}
+		if remaining := time.Until(deadline); remaining <= 0 || remaining > listDeadline || remaining < listDeadline-time.Second {
+			t.Fatalf("the runner's deadline has %v left, want the listing's own %v bound", remaining, listDeadline)
 		}
 	})
 	t.Run("caller cancellation cuts the listing", func(t *testing.T) {

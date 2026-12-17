@@ -19,8 +19,9 @@
 //     never fails a staleness run.
 //
 // The three registries the repo's pins carry (quay.io, ghcr.io,
-// docker.io) get the full anonymous token handshake their 401
-// challenges resolve through. Any other host — a layer setting's
+// docker.io — the last also pinned by its API host spelling,
+// registry-1.docker.io) get the full anonymous token handshake their
+// 401 challenges resolve through. Any other host — a layer setting's
 // mirror override — is read directly and anonymously; a challenge
 // there reads unknown, because the probe holds no handshake constants
 // for registries outside the table and a refusal would fail a create
@@ -29,10 +30,16 @@
 // References are normalized the way the image pullers read them,
 // before the request URL and before any deduplication: a name with no
 // host means docker.io, a docker.io repository with a single path
-// segment is an official image under library/, and docker.io's
-// registry aliases (index.docker.io, registry-1.docker.io) are one
-// registry — so golang, docker.io/golang and
-// index.docker.io/library/golang all read the same manifest URL.
+// segment is an official image under library/, and the pullers' host
+// rule (docker's splitDockerDomain) decides what is a host — a first
+// segment carrying a dot, a port, localhost, or any uppercase
+// character — so Registry/app pulls from the host Registry, never
+// from Docker Hub. docker.io's legacy alias index.docker.io is one
+// registry with docker.io; a pin spelled with the API host
+// registry-1.docker.io keeps its spelling and its path untouched
+// (registry-1.docker.io/golang is a different repository from
+// docker.io/library/golang, whatever the shared API endpoint
+// answers).
 //
 // Reads go through the Fetcher interface: check-pins passes its
 // bounded client, create passes this package's own bounded fetcher
@@ -118,10 +125,14 @@ type registry struct {
 // and handshake. docker.io's API is served on registry-1.docker.io
 // and its tokens come from auth.docker.io; the other two serve both
 // on their own host. All endpoints are fixed, documented locations.
+// registry-1.docker.io appears as its own key because a pin spelled
+// with the API host keeps that host (the pullers do not rewrite it):
+// its challenge resolves through the same docker.io handshake.
 var registries = map[string]registry{
-	"quay.io":   {api: "https://quay.io", auth: Auth{Endpoint: "https://quay.io/v2/auth", Service: "quay.io"}},
-	"ghcr.io":   {api: "https://ghcr.io", auth: Auth{Endpoint: "https://ghcr.io/token", Service: "ghcr.io"}},
-	"docker.io": {api: "https://registry-1.docker.io", auth: Auth{Endpoint: "https://auth.docker.io/token", Service: "registry.docker.io"}},
+	"quay.io":              {api: "https://quay.io", auth: Auth{Endpoint: "https://quay.io/v2/auth", Service: "quay.io"}},
+	"ghcr.io":              {api: "https://ghcr.io", auth: Auth{Endpoint: "https://ghcr.io/token", Service: "ghcr.io"}},
+	"docker.io":            {api: "https://registry-1.docker.io", auth: Auth{Endpoint: "https://auth.docker.io/token", Service: "registry.docker.io"}},
+	"registry-1.docker.io": {api: "https://registry-1.docker.io", auth: Auth{Endpoint: "https://auth.docker.io/token", Service: "registry.docker.io"}},
 }
 
 // AuthFor returns the anonymous handshake for one registry host, and
@@ -171,14 +182,17 @@ func PinnedDigestURL(ref string) (manifestURL, repository string, auth *Auth, er
 }
 
 // parsePinned splits one pinned reference into its normalized host,
-// repository path, and digest hex. The host rule is the pullers': the
-// first path segment is a registry only when a slash separates it from
-// a repository and it carries a dot or a port or is localhost —
+// repository path, and digest hex. The host rule is the pullers'
+// (docker's splitDockerDomain): the first path segment is a registry
+// only when a slash separates it from a repository and it carries a
+// dot or a port, is localhost, or holds an uppercase character —
 // anything else is a docker.io repository (a bare dotted name like
 // example.builder included, which docker reads as
 // docker.io/library/example.builder, never as a registry with no
-// repository), and a docker.io repository with a single segment is an
-// official image under library/.
+// repository). docker.io's legacy alias index.docker.io becomes
+// docker.io, and a docker.io repository with a single segment is an
+// official image under library/ — registry-1.docker.io is no alias:
+// the pullers keep its spelling and its path untouched.
 func parsePinned(ref string) (host, path, hex string, err error) {
 	name, digestPart, found := strings.Cut(ref, "@")
 	if !found {
@@ -196,17 +210,21 @@ func parsePinned(ref string) (host, path, hex string, err error) {
 	}
 	first, rest, hasRest := strings.Cut(name, "/")
 	switch {
-	case hasRest && (strings.ContainsAny(first, ".:") || first == "localhost"):
+	case hasRest && (strings.ContainsAny(first, ".:") || first == "localhost" || strings.ToLower(first) != first):
+		// The pullers read a mixed-case first segment as a host even
+		// without a dot (splitDockerDomain), so the probe must ask
+		// that host, not reroute the repository to Docker Hub.
 		host, path = first, rest
 	default:
 		// No host: the pullers read docker.io, and a single-segment
 		// repository is an official image under library/.
 		host, path = "docker.io", name
 	}
-	// docker.io's aliases are one registry, and its official images
-	// live under library/ whatever spelling the pin carried.
+	// docker.io's legacy alias is one registry, and its official images
+	// live under library/ whatever spelling the pin carried;
+	// registry-1.docker.io keeps its own spelling and path.
 	switch host {
-	case "docker.io", "index.docker.io", "registry-1.docker.io":
+	case "docker.io", "index.docker.io":
 		host = "docker.io"
 		if !strings.Contains(path, "/") {
 			path = "library/" + path

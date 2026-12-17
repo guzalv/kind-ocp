@@ -7,6 +7,80 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 review rework, round 5: verbatim cluster labels, puller-true repository rule, custom-node-image advisories (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The review gate's three P1 findings on 671d61e, plus its P2:
+
+- The bounded listing keeps cluster-label values verbatim: a label
+  `p-1 ` is the cluster `p-1 `, exactly the string kind's own
+  `exists` compares, so the preflight's freshness classification and
+  the live-cache guard see the same name the provider's create path
+  sees (trimming let a same-inventory drift skip a probe and then
+  provision the cluster). The P2 companion test now asserts the
+  runner receives the listing's own 10s deadline under a background
+  parent, not just that a shorter caller deadline cuts it.
+- The probe queries the repository the node will pull, per the
+  pullers' splitDockerDomain: a first segment carrying any uppercase
+  character is a registry host (`Registry/service-ca-operator` reads
+  the host `Registry` directly — previously it was misrouted to
+  Docker Hub, whose 401→token→401 became a hard refusal of a valid
+  override), and a pin spelled with `registry-1.docker.io` keeps its
+  host and path (`registry-1.docker.io/golang` is not
+  `docker.io/library/golang`; the puller fails the former). Only
+  `docker.io` and its legacy alias `index.docker.io` gain `library/`;
+  the API endpoint mapping stays separate (registry-1.docker.io is a
+  fourth table key sharing docker.io's handshake).
+- Refusable answers stay advisory when the fresh clusters provision a
+  custom kind node image: a custom image can carry preloaded images
+  and the layers' pods pull IfNotPresent, so a fresh node may start a
+  Deployment from its own image cache after the registry removed the
+  digest — the probe cannot see a node image's contents. The stock
+  node image keeps the fast hard refusal. No new flag: the policy is
+  `cfg.kindNodeImage != DefaultKindNodeImage` (one setting for every
+  cluster, so the policy is the whole preflight's), and each advisory
+  logs its own reason (host build input vs custom node image).
+
+### Why
+The preflight must not invent cluster names the daemon never had, must
+not refuse a create over a repository the node never pulls from, and
+must not refuse a create whose nodes can start the pin from their own
+image cache — each was a false refusal of a working create.
+
+### Testing / verification
+- `go test ./...` green (46 packages); `go vet` clean; `gofmt` clean;
+  `make lint` 0 issues; TestCIContractHolds passes (no new
+  integration tests, no SHARD_N_TESTS/goTestTargets changes, no
+  `.github/` writes); `-race -count=2` green on kindocp, digestcheck,
+  provider/kind; `git diff --check 6ed9e59` clean.
+- New discriminators: `TestResolveProbesTheRepositoryTheNodePulls`
+  (both forms assert the exact request sequences and canonical keys —
+  the uppercase host reads directly with no handshake, the
+  registry-1 spelling keeps repo `golang` through its own handshake);
+  `TestCreateGovernsRefusableAnswersByTheFreshNodeImage` (the same
+  missing deployed pin × both resolutions: stock node image refuses
+  with nothing provisioned, custom node image proceeds with the pin
+  probed and the cluster created); `TestList`'s verbatim fixture and
+  the background-parent deadline subtest.
+- Live, real Docker Hub at the current `library/golang` digest
+  (`69a66737…`): `docker.io/library/golang@…` Resolvable;
+  `registry-1.docker.io/library/golang@…` Resolvable (canonical key
+  keeps the API host);
+  `registry-1.docker.io/golang@…` **Unpullable** — the repository the
+  puller would fail;
+  `Registry/service-ca-operator@…` **Unknown**, reason showing the
+  direct read of `https://Registry/v2/…` — no Docker Hub routing, no
+  handshake, advisory (the misrouted request answered Unpullable
+  before).
+- Live, real docker 29.1.3: a container labeled `io.x-k8s.kind.cluster=p-1 `
+  — `docker ps --format {{.Label …}}` prints `p-1 ` verbatim, and the
+  fixed provider `List` returns `["p-1 "]` (trimmed at 671d61e it
+  would have reported `p-1`, a name kind's exists does not
+  recognize). Scratch probe files ran via `go test -overlay` and
+  never entered the tree; the container was removed.
+
 ## 2026-12-17 — Increment 1 review rework, round 4: bounded listing, host-only advisories, docker.io bare names, once-per-layer collection (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

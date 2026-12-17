@@ -395,13 +395,15 @@ func selectedLayers(plans []clusterPlan) []string {
 //
 // The probe holds a verdict only on plans that will provision a fresh
 // cluster, classified by one provider List: a fresh cluster's nodes
-// must pull every planned pin anonymously at rollout, so a dead pin
-// there is a certain failure the probe converts into a fast refusal;
-// an existing cluster's layers re-apply over images its nodes may
-// already hold (the service-ca operator runs IfNotPresent), and a
-// registry refusal alone is not proof that a reconcile can converge —
-// those plans are not probed at all. A provider that cannot list its
-// clusters returns the listing error: freshness is never guessed, and
+// must pull every planned pin anonymously at rollout — unless they
+// provision a custom kind node image, whose preloaded images the
+// verdict treats as advisory (verdictFor) — so a dead pin there is a
+// certain failure the probe converts into a fast refusal; an existing
+// cluster's layers re-apply over images its nodes may already hold
+// (the service-ca operator runs IfNotPresent), and a registry refusal
+// alone is not proof that a reconcile can converge — those plans are
+// not probed at all. A provider that cannot list its clusters
+// returns the listing error: freshness is never guessed, and
 // treating an unknown cluster as fresh would refuse a healthy
 // reconcile over pins it may never pull. The list and the provider's
 // own existence check inside Create are two reads of the same daemon;
@@ -561,13 +563,18 @@ func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) err
 // answer. Deployed pins are conclusive on both refusable answers: the
 // kind nodes pull anonymously, so no credential pulls bytes the
 // registry reports missing, and no node completes a pull the registry
-// refuses anonymously. A host-pulled build input is the host's own
-// business: the build's pull may authenticate where the probe's
-// anonymous read cannot, and BuildKit can use the exact digest the
-// host already holds when the remote lookup fails, so both answers
-// stay advisory there — the refusal returns only if a deployed use of
-// the same reference arrives (the merge re-runs this verdict).
-// Unknown never refuses. nil means the run proceeds.
+// refuses anonymously — unless the fresh clusters provision a custom
+// kind node image (customNodeImage): a custom image can carry
+// preloaded images, and the layers' pods pull IfNotPresent, so a node
+// may start its Deployment from its own image cache after the
+// registry removed the digest. A host-pulled build input is the
+// host's own business: the build's pull may authenticate where the
+// probe's anonymous read cannot, and BuildKit can use the exact
+// digest the host already holds when the remote lookup fails, so both
+// answers stay advisory there — the refusal returns only if a
+// deployed use of the same reference arrives on stock nodes (the
+// merge re-runs this verdict). Unknown never refuses. nil means the
+// run proceeds.
 func (c *Client) verdictFor(t *probeTarget) error {
 	if t.err != nil {
 		// CanonicalRef already refused a malformed reference at
@@ -581,10 +588,20 @@ func (c *Client) verdictFor(t *probeTarget) error {
 				"layer", t.layer, "ref", t.ref)
 			return nil
 		}
+		if c.customNodeImage() {
+			c.log.Warn("a pinned image no longer resolves at its registry; the fresh clusters' custom kind node image may already carry the exact digest — continuing",
+				"layer", t.layer, "ref", t.ref)
+			return nil
+		}
 		return c.refuseDeadPin(*t, "which no longer resolves — the registry answers that the manifest is unknown (404)")
 	case digestcheck.Unpullable:
 		if t.hostPulled {
 			c.log.Warn("a pinned build input is not anonymously pullable; the host build may still authenticate — continuing",
+				"layer", t.layer, "ref", t.ref)
+			return nil
+		}
+		if c.customNodeImage() {
+			c.log.Warn("a pinned image is not anonymously pullable; the fresh clusters' custom kind node image may already carry the exact digest — continuing",
 				"layer", t.layer, "ref", t.ref)
 			return nil
 		}
@@ -593,6 +610,18 @@ func (c *Client) verdictFor(t *probeTarget) error {
 		c.log.Warn("could not classify a pinned image digest; continuing (an outage is not a refusal)", "layer", t.layer, "ref", t.ref, "reason", t.reason)
 	}
 	return nil
+}
+
+// customNodeImage reports whether the fresh clusters provision a kind
+// node image other than the pinned stock one. A custom image can
+// carry preloaded images and the layers' pods pull IfNotPresent, so a
+// fresh node may start a Deployment from its own image cache after
+// the registry removed the digest — the probe cannot see a node
+// image's contents, so its refusable answers stay advisory there.
+// kindNodeImage is one setting for every cluster, so the policy is
+// the whole preflight's.
+func (c *Client) customNodeImage() bool {
+	return c.cfg.KindNodeImage != config.DefaultKindNodeImage
 }
 
 // refuseDeadPin renders the preflight's one conclusive refusal: the

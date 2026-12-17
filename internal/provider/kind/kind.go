@@ -365,8 +365,11 @@ const listDeadline = 10 * time.Second
 // the cluster label, stopped ones included, the cluster name read
 // from the label) under a short deadline beside the caller's context,
 // and the names are deduplicated and sorted the way kind deduplicates
-// them. Callers that classify create plans by this list get a fast
-// listing error instead of a hang or a guess.
+// them. The label value is the cluster name verbatim: kind's own
+// existence check compares it untrimmed, and every consumer of this
+// list must see the same name kind's create path sees. Callers that
+// classify create plans by this list get a fast listing error instead
+// of a hang or a guess.
 func (p *Provisioner) List(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -383,12 +386,16 @@ func (p *Provisioner) List(ctx context.Context) ([]string, error) {
 	seen := make(map[string]bool)
 	var names []string
 	for _, line := range strings.Split(string(out), "\n") {
-		name := strings.TrimSpace(line)
-		if name == "" || seen[name] {
+		// No trimming: a name with whitespace is a different cluster
+		// name to kind's own exists, and reporting it under a spelling
+		// it never had would let callers skip a cluster the provider
+		// then provisions. Empty lines are docker's trailing newline
+		// and label values no kind cluster carries.
+		if line == "" || seen[line] {
 			continue
 		}
-		seen[name] = true
-		names = append(names, name)
+		seen[line] = true
+		names = append(names, line)
 	}
 	slices.Sort(names)
 	return names, nil

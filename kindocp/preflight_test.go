@@ -148,6 +148,70 @@ func TestCreateRefusesAnUnpullableDigest(t *testing.T) {
 	}
 }
 
+// The fresh clusters' kind node image governs whether a refusable
+// verdict is conclusive: the stock image's nodes must pull every
+// deployed pin anonymously at rollout, so a dead pin there is a
+// certain failure and refuses fast (previous tests); a custom image
+// can carry preloaded images and the layers' pods pull IfNotPresent,
+// so the same dead pin may start from the node's own image cache —
+// the probe cannot see a node image's contents, so the same answers
+// stay advisory there. Both policies run over the same missing
+// deployed pin.
+func TestCreateGovernsRefusableAnswersByTheFreshNodeImage(t *testing.T) {
+	for name, resolution := range map[string]digestcheck.Resolution{
+		"an anonymous denial": digestcheck.Unpullable,
+		"a missing digest":    digestcheck.Missing,
+	} {
+		for _, policy := range []struct {
+			nodeImage string
+			refuses   bool
+		}{
+			{config.DefaultKindNodeImage, true},
+			{"kindest/node:custom-preload", false},
+		} {
+			t.Run(name+" over "+map[bool]string{true: "the stock node image", false: "a custom node image"}[policy.refuses], func(t *testing.T) {
+				cfg := testConfig(t, 1, "full")
+				cfg.KindNodeImage = policy.nodeImage
+				prov := newFakeProvisioner()
+				reg := layers.NewRegistry()
+				dead := "quay.io/example/dead-operator@sha256:" + deadDigest
+				if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: dead}}}); err != nil {
+					t.Fatal(err)
+				}
+				client := newTestClient(t, cfg, reg, prov)
+				resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{dead: resolution}}
+				client.resolveDigest = resolver.resolve
+				client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+
+				_, err := client.Create(context.Background())
+				if policy.refuses {
+					if err == nil {
+						t.Fatal("the create with a dead deployed pin over the stock node image succeeded")
+					}
+					for _, want := range []string{"layer one", dead, refusalWhy(resolution)} {
+						if !strings.Contains(err.Error(), want) {
+							t.Errorf("the refusal does not name %q: %s", want, err)
+						}
+					}
+					if created := prov.createdNames(); len(created) != 0 {
+						t.Errorf("the refused create provisioned %v", created)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("a dead deployed pin over a custom node image failed the create: %v", err)
+				}
+				if got := resolver.resolved(); !slices.Equal(got, []string{dead}) {
+					t.Errorf("the probe resolved %v, want the dead pin probed and answered, not skipped", got)
+				}
+				if created := prov.createdNames(); !slices.Equal(created, []string{"p-1"}) {
+					t.Errorf("created = %v, want [p-1]", created)
+				}
+			})
+		}
+	}
+}
+
 // The build and in-node pull policies differ on both refusable
 // answers. The host's docker build pulls build inputs with its own
 // credential store, and BuildKit can use the exact digest the host
@@ -745,7 +809,7 @@ func seedReuseRecord(t *testing.T, client *Client, name string, layers []string)
 		Name:                    name,
 		Context:                 "kind-" + name,
 		Profile:                 "full",
-		KindNodeImage:           "kindest/node:test",
+		KindNodeImage:           config.DefaultKindNodeImage,
 		Status:                  state.StatusComplete,
 		CreatedAt:               createdAt,
 		InstanceID:              testInstanceID,
