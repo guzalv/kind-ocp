@@ -644,9 +644,9 @@ run_delete_action() {
         if [ -n "$expect_refusal" ]; then
           [ "$rc" -ne 0 ] \
             || die "the delete step succeeded where the v0.4.4 contract refuses: a half-created prefix carries no ownership proof"
-          return 0
+        else
+          [ "$rc" -eq 0 ] || die "the delete action failed at '$step' (see the step log above)"
         fi
-        [ "$rc" -eq 0 ] || die "the delete action failed at '$step' (see the step log above)"
         ;;
       *)
         die "delete step '$step' has no driver branch — the gate's recorded call sequence is stale"
@@ -1538,8 +1538,11 @@ gate_failure() {
   # state record, so no ownership proof — deleting nothing.
   # The baseline container set is captured before the delete runs:
   # the refusal is all-or-nothing, so proving "nothing was deleted"
-  # requires every one of these to survive, not just any.
-  local dwork="$GATE_ROOT/failure-delete" half after refusal_log
+  # requires every one of these to survive, not just any. A superset,
+  # not set equality: a late arrival under the prefix (a create the
+  # kill never reached, still finishing in the daemon) is none of the
+  # delete's doing.
+  local dwork="$GATE_ROOT/failure-delete" half after refusal_log missing
   half="$(grep "^${prefix}-" <<<"$names" | LC_ALL=C sort)"
   run_delete_action "$dwork" "$prefix" "$work/runner-temp/kind-ocp" expect-refusal
   # run_step's log name: the step name with ' ' mangled to '_'; the
@@ -1552,8 +1555,10 @@ gate_failure() {
     || die "the delete refusal does not name the prefix $prefix"
   after="$(docker ps -a --format '{{.Names}}')" \
     || die "docker ps failed while proving the refused delete deleted nothing"
-  [ "$(grep "^${prefix}-" <<<"$after" | LC_ALL=C sort)" = "$half" ] \
-    || die "the refused delete changed the half-created container set (every container must survive: all-or-nothing)"
+  missing="$(comm -23 <(printf '%s\n' "$half") \
+    <(grep "^${prefix}-" <<<"$after" | LC_ALL=C sort))"
+  [ -z "$missing" ] \
+    || die "the refused delete removed half-created container(s):"$'\n'"$missing"
   [ -e "$work/runner-temp/kind-ocp/$prefix" ] \
     || die "the refused delete removed the half-created state dir"
   pass "plain delete refused the half-created prefix (names it, offers --recover, deletes nothing)"
