@@ -82,13 +82,15 @@ the hosted-Linux proof):
   no new `uses:` steps, triggers unchanged.
 
 Guard: `test/integration/selftest_contract_test.go` pins the
-contract fail-closed over the staged copy at
-`tools/ci/action-self-test-staging.yaml` while one exists
+contract fail-closed over the placed file alone,
+`.github/workflows/action-self-test.yaml` — the failure-cleanup
+content was authored at `tools/ci/action-self-test-staging.yaml`
 (`tools/ci/workflow-staging.yaml` is ci.yaml's reserved slot, never
-this file's) and the placed file after the placement `git mv`; the
-placement commit flips the guard to the placed file alone, exactly
-as ci.yaml's did (docs/design/ci-sharding.md). The local gate's yaml
-scenario resolves the same staged-wins way. One ordered step
+this file's) until the placement `git mv` removed that copy, and any
+entry there now, left over or reintroduced, is a refusal naming
+both paths, exactly as ci.yaml's guard does
+(docs/design/ci-sharding.md). The local gate resolves the same
+placed-file-only way and dies on a staging entry. One ordered step
 projection pins names, ids, action references, conditions,
 continue-on-error, and with blocks — no separate scans duplicate
 those cases; around it the guard pins the trigger set and the

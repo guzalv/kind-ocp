@@ -4,6 +4,50 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — F2 placement landed + the readSelfTestWorkflow flip to the placed file (round run_00mxrn7oy1_3e1b65ff704d, F2)
+
+**Status:** Landed on the round branch (draft PR #28)  **Commits:** placement `bc5c0ea` (owner session, pure `git mv -f`), flip on top
+
+### What
+- Placement (`bc5c0ea`, pushed by the owner session after the chait
+  request): `git mv -f tools/ci/action-self-test-staging.yaml
+  .github/workflows/action-self-test.yaml` — a pure move, nothing
+  else in the commit. Byte-identity verified on the pulled tree: the
+  placed file's blob is `57e788a9`, exactly the staged copy's blob at
+  `a41a051`, and the staging path no longer exists.
+- `test/integration/selftest_contract_test.go`:
+  `readSelfTestWorkflow` serves the placed file alone. Any entry at
+  the staging path — a file, a directory, even a dangling symlink,
+  which a read would report as absence (the Lstat probe, the lesson
+  from readCIWorkflow's review) — is a refusal naming both paths,
+  whether the placed file exists or not; the staged body is never
+  returned. `TestSelfTestResolutionPaths` pins all the shapes:
+  staging alone, staging beside placed, dangling symlink, directory,
+  placed alone (serves), neither.
+- `tools/local-gate.sh`: the staged-wins resolution is gone; the gate
+  resolves the placed workflow and dies at setup if any entry (a
+  symlink included) exists at the staging path — the same
+  placed-file-only refusal.
+- Docs: the design record's guard paragraph drops the stale
+  staged-wins wording; PLAN.md checks F2.
+
+### Testing / verification
+- Expected-red before the pull (staging copy still present):
+  `TestSelfTestContractHolds` refused naming both paths, and
+  `tools/local-gate.sh yaml` died at setup with the same refusal —
+  the flip bites on the exact leftover shape it exists to refuse.
+- Green after the pull, against the real placed state:
+  `go test ./test/integration/` untagged and the tagged
+  `TestSelfTest|TestCIContractHolds` suite; `make test`;
+  `make lint` (0 issues); gofmt/go vet clean; `actionlint` clean on
+  the placed workflow; `tools/local-gate.sh yaml` ALL PASS.
+
+### Follow-ups
+- F3: pre-dispatch local `hs-` sabotage proof, then one hosted
+  `workflow_dispatch` from the PR branch recording the run URL, the
+  FAIL row, the failed step's outcome, and clean teardown asserts
+  here.
+
 ## 2026-12-17 — Review rework 2: job-level continue-on-error ban, behavioral verify-step confinement (round run_00mxrn7oy1_3e1b65ff704d, F1)
 
 **Status:** Landed on the round branch (draft PR #28)  **Commits:** `cd5adbd` (review-fix change set)

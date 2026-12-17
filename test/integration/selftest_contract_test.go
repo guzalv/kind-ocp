@@ -6,18 +6,16 @@ package integration
 // same way ci_contract_test.go guards ci.yaml: a break fails lint-unit
 // in seconds, not the 04:41 nightly after two full-profile clusters.
 //
-// Round staging: workflow files under .github are owner-session-only
-// (session protection), so a round authors its self-test change at
-// tools/ci/action-self-test-staging.yaml — never
+// The workflow it guards is the placed file alone:
+// .github/workflows/action-self-test.yaml, the one GitHub runs. The
+// failure-cleanup content was authored at an unprotected staging
+// path, tools/ci/action-self-test-staging.yaml — never
 // tools/ci/workflow-staging.yaml, ci.yaml's reserved slot, which
-// readCIWorkflow refuses any entry at. While the staging copy exists
-// it is the file this guard validates; the operative file below it
-// is the pre-round content and never a silent shadow. The placement —
-// a byte-identical git mv performed by the owner session — removes
-// the staging copy, and the follow-up commit on the branch flips this
-// guard to the placed file alone, exactly as readCIWorkflow was
-// flipped for ci.yaml (docs/design/ci-sharding.md): from then on any
-// entry at the staging path is a refusal naming both paths.
+// readCIWorkflow refuses any entry at — until the owner session
+// moved it into place with a git mv that removed the staging copy.
+// A staging copy that exists — left over or reintroduced — is a
+// readSelfTestWorkflow refusal naming both paths: never a silent
+// shadow of the file GitHub runs.
 //
 // The contract itself, fail-closed. One ordered projection
 // (selfTestSteps) pins the step sequence — exact names, ids, action
@@ -201,26 +199,30 @@ type selfTestShape struct {
 }
 
 // readSelfTestWorkflow returns the self-test workflow bytes the guard
-// validates: the staged copy while it exists — .github is protected,
-// so a round authors its change at the staging path and the operative
-// file below it stays the pre-round content — else the placed file.
-// Neither is an error naming both paths: the guard must never pass
-// vacuously on a missing workflow. The staged body is returned in
-// preference to the placed one, never merged with it. (The placement
-// commit flips this to the placed file alone, refusing any staging
-// entry, as readCIWorkflow does for ci.yaml.)
+// validates: the placed file, .github/workflows/action-self-test.yaml
+// — the one GitHub runs. Any entry at the pre-placement authoring
+// path — a file, a directory, even a dangling symlink, which a read
+// would report as absence — is a refusal naming both paths, whether
+// the placed file exists or not: the placement git mv removed the
+// staging copy, so an entry there now is a leftover or a
+// reappearance that must never silently shadow the live workflow.
+// The probe is os.Lstat, so only a clean ErrNotExist falls through;
+// any other lookup error is the same refusal, also naming both
+// paths. Neither file present is an error naming both paths: the
+// guard must never pass vacuously on a missing workflow. The staged
+// body is never returned.
 func readSelfTestWorkflow(staged, placed string) ([]byte, error) {
-	if body, err := os.ReadFile(staged); err == nil {
-		return body, nil
+	if _, err := os.Lstat(staged); err == nil {
+		return nil, fmt.Errorf("an entry exists at the staging path %s — the placement removed that path, and an entry there must never shadow the placed workflow %s", staged, placed)
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("reading %s: %v", staged, err)
+		return nil, fmt.Errorf("checking the staging path %s: %v — refusing to guard the placed workflow %s while the check fails", staged, err, placed)
 	}
 	if body, err := os.ReadFile(placed); err == nil {
 		return body, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("reading %s: %v", placed, err)
 	}
-	return nil, fmt.Errorf("no self-test workflow to guard: neither the staged %s nor the placed %s exists — one of them must", staged, placed)
+	return nil, fmt.Errorf("no self-test workflow to guard: neither the staged %s nor the placed %s exists — the placed file must", staged, placed)
 }
 
 // bashSyntaxError parses one run: script through `bash -n` and
@@ -245,7 +247,7 @@ func bashSyntaxError(script string) string {
 // checkSelfTestContract asserts the whole contract and returns every
 // violation it finds. It takes the workflow's bytes so the mutation
 // test can feed deliberate breaks; the real-files test passes the
-// staged copy readSelfTestWorkflow resolves.
+// placed workflow readSelfTestWorkflow resolves.
 func checkSelfTestContract(body string) []string {
 	var violations []string
 	addf := func(format string, args ...any) {
@@ -382,9 +384,9 @@ func checkSelfTestContract(body string) []string {
 	return violations
 }
 
-// TestSelfTestContractHolds pins the self-test workflow — the staged
-// copy readSelfTestWorkflow resolves while one exists, the placed
-// file after the placement — to the failure-cleanup contract.
+// TestSelfTestContractHolds pins the self-test workflow — the placed
+// file readSelfTestWorkflow resolves — to the failure-cleanup
+// contract.
 func TestSelfTestContractHolds(t *testing.T) {
 	body, err := readSelfTestWorkflow(selfTestStagedPath, selfTestPlacedPath)
 	if err != nil {
@@ -395,63 +397,73 @@ func TestSelfTestContractHolds(t *testing.T) {
 	}
 }
 
-// TestSelfTestResolutionPaths pins the staged-wins resolution against
-// temp directories instead of the repository's real files: with both
-// present (the round state — the operative file is protected, the
-// staged copy is the change) the staged body serves, staged alone
-// serves, placed alone serves once the staging copy is gone, and
-// neither present fails naming both paths — never a vacuous pass.
-// The placement commit flips these semantics; that flip rewrites
-// this test the way readCIWorkflow's flip rewrote its paths test.
+// TestSelfTestResolutionPaths pins the placed-file-only resolution
+// against temp directories instead of the repository's real files: a
+// staging copy is a refusal naming both paths whether the placed
+// file exists (the shadow shape) or not, the placed file alone
+// serves, and neither present fails the same way. The staging probe
+// is pinned beyond a plain file: a dangling symlink (a read would
+// report absence) and a directory are refusals too — only a missing
+// entry falls through.
 func TestSelfTestResolutionPaths(t *testing.T) {
 	dir := t.TempDir()
 	staged := filepath.Join(dir, "action-self-test-staging.yaml")
 	placed := filepath.Join(dir, "action-self-test.yaml")
 
-	mustServe := func(state, want string) {
+	refusalMustNameBoth := func(state string) {
 		t.Helper()
 		body, err := readSelfTestWorkflow(staged, placed)
-		if err != nil || string(body) != want {
-			t.Fatalf("%s: the resolution must serve %q: body=%q err=%v", state, want, body, err)
+		if err == nil {
+			t.Fatalf("%s: the resolution served a body — it must refuse: body=%q", state, body)
+		}
+		if len(body) != 0 {
+			t.Errorf("%s: a refusal must return no body: body=%q", state, body)
+		}
+		for _, path := range []string{staged, placed} {
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("%s: the refusal must name %s: %v", state, path, err)
+			}
 		}
 	}
 
 	if err := os.WriteFile(staged, []byte("staged body\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	refusalMustNameBoth("with the staging copy alone")
+
 	if err := os.WriteFile(placed, []byte("placed body\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mustServe("with both the staged copy and the placed workflow (the round state)", "staged body\n")
-
-	if err := os.Remove(placed); err != nil {
-		t.Fatal(err)
-	}
-	mustServe("with the staged copy alone", "staged body\n")
+	refusalMustNameBoth("with a staging copy beside the placed workflow")
 
 	if err := os.Remove(staged); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(placed, []byte("placed body\n"), 0o600); err != nil {
+	if err := os.Symlink(filepath.Join(dir, "nothing-at-this-target"), staged); err != nil {
 		t.Fatal(err)
 	}
-	mustServe("with the placed workflow alone (the placed state)", "placed body\n")
+	refusalMustNameBoth("with a dangling staging symlink beside the placed workflow")
+
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(staged, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	refusalMustNameBoth("with a directory at the staging path")
+
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	body, err := readSelfTestWorkflow(staged, placed)
+	if err != nil || string(body) != "placed body\n" {
+		t.Fatalf("with the staging copy gone the placed file must serve: body=%q err=%v", body, err)
+	}
 
 	if err := os.Remove(placed); err != nil {
 		t.Fatal(err)
 	}
-	body, err := readSelfTestWorkflow(staged, placed)
-	if err == nil {
-		t.Fatalf("with neither file: the resolution served a body — it must refuse: body=%q", body)
-	}
-	if len(body) != 0 {
-		t.Errorf("with neither file: a refusal must return no body: body=%q", body)
-	}
-	for _, path := range []string{staged, placed} {
-		if !strings.Contains(err.Error(), path) {
-			t.Errorf("with neither file: the refusal must name %s: %v", path, err)
-		}
-	}
+	refusalMustNameBoth("with neither file")
 }
 
 // TestSelfTestContractMutations proves every invariant the contract
