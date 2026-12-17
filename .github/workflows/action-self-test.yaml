@@ -31,12 +31,14 @@
 # after a mid-job failure. No artifact steps: the raw failure output
 # never leaves the runner.
 #
-# Staged copy: .github is owner-session-only, so a round authors its
-# change here and an owner session moves this file to
-# .github/workflows/action-self-test.yaml with a byte-identical
-# git mv (tools/ci/workflow-staging.yaml is ci.yaml's reserved slot,
-# never this file's). The local gate and test/integration's
-# self-test contract guard both prefer this copy while it exists.
+# Placed workflow: .github is owner-session-only, so rounds stage
+# changes under tools/ci/ and an owner session moves them here
+# byte-identical (tools/ci/workflow-staging.yaml is ci.yaml's
+# reserved slot, never this file's). The local gate and
+# test/integration's self-test contract guard read this placed file
+# alone: any entry at the staging path (file, directory, or symlink)
+# is a refusal naming both paths — a staged copy never shadows this
+# one.
 
 name: action-self-test
 
