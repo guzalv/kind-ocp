@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — Self-test failure-cleanup leg: staged workflow + fail-closed guard (round run_00mxrn7oy1_3e1b65ff704d, F1)
 
-**Status:** Landed on the round branch (F2 placement and F3 hosted dispatch follow; resumed round — every gate re-run here before landing)  **Commits:** `<sha>` (F1, branch `wl3/hosted-self-test`)
+**Status:** Landed on the round branch (F2 placement and F3 hosted dispatch follow; resumed round — every gate re-run here before landing)  **Commits:** `a01cbcd` (F1, draft PR #28)
 
 ### What
 The action self-test gains a forced verification-failure scenario,
