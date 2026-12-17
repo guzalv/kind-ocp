@@ -41,6 +41,15 @@ records the change events.
   inputs (review reproduced an unsorted-input error under
   en_US.utf8). The scenario's pass line and the gate header now
   name the scoped `--recover` command the assert requires.
+- Review fix (round review, second pass): the scoped-command assert
+  matches the COMPLETE sanitized hint line (`grep -qxF`, the
+  sanitizer's `kind-ocp| ` prefix included), with the prefix and
+  state root rendered the way kind-ocp renders them — the gate's
+  new `posix_word` mirrors internal/shell (safe words bare,
+  anything else POSIX-single-quoted). The previous substring match
+  both rejected valid paths needing quotes (a spaced state root
+  renders quoted) and accepted wrong paths extending the expected
+  one. The line is matched, never executed.
 - `docs/PLAN.md` union-merged with main's `d5a5c4b` (the wishlist #4
   bullet) before ready+squash-merge.
 
@@ -59,9 +68,11 @@ deleted nothing.
 ### How
 - The refusal leg runs through the delete action's own scripts — the
   consumer's `if: always()` view of the contract — with
-  `expect-refusal` passed to `run_delete_action`; the scenario greps
-  the refused step's sanitized log for the scoped recovery command
-  (the CLI prints it only on `ErrUnproven`).
+  `expect-refusal` passed to `run_delete_action`; the scenario
+  matches the refused step's sanitized log against the complete
+  scoped recovery command line, byte-exact (`grep -qxF` with the
+  gate's `posix_word` rendering — the CLI prints it only on
+  `ErrUnproven`).
 - The recovery leg runs `kind-ocp delete --recover` resolved through
   the refused run's installed binary (`gate_path`), the same
   resolution `assert_clean` uses for `kind-ocp list`; the action has
@@ -96,6 +107,14 @@ deleted nothing.
   refusal passes it. Rerun of the `failure` scenario with the
   scoped assert: ALL PASS live (the refusal carried the scoped
   command; `--recover` cleaned; `assert_clean` held).
+- Whole-line-fix teeth: `posix_word` verified byte-faithful against
+  internal/shell's rule (bare safe words, quoted spaced paths,
+  `'\''`-escaped embedded quotes); the `grep -qxF` match passes the
+  real refusal line, rejects a root or prefix extending the
+  expected bytes, matches a spaced root in its quoted form while
+  rejecting the bare form, and still rejects the target-replaced
+  diagnostic. `failure` scenario rerun on the whole-line assert:
+  ALL PASS live.
 - Final-head rerun (security fix + P2): `tools/local-gate.sh
   failure` ALL PASS live, exit 0 — the refusal carried the scoped
   command verbatim, `--recover` removed both half-created clusters,

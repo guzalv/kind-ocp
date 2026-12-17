@@ -460,6 +460,20 @@ with_input() {
   declared_default "$yml" "$name"
 }
 
+# posix_word VALUE — VALUE rendered as the single POSIX shell word
+# kind-ocp prints inside its paste-safe command hints (internal/
+# shell: shell-safe words bare, anything else single-quoted with
+# embedded quotes escaped). For byte-matching a rendered line,
+# never for executing one.
+posix_word() {
+  case "$1" in
+    ''|*[!A-Za-z0-9_@%+=:,./-]*)
+      printf "'%s'" "${1//\'/\'\\\'\'}" ;;
+    *)
+      printf '%s' "$1" ;;
+  esac
+}
+
 # run_step ACTION NAME WORK TAG ENV... — runs ONE named run step's
 # own script under the gate's step environment. check_step's static
 # assertions run first; the script then runs with exactly the
@@ -1562,12 +1576,16 @@ gate_failure() {
   [ -f "$refusal_log" ] || die "no refused delete step log at $refusal_log"
   # The refusal must offer the SCOPED recovery command for this
   # prefix and state root: the CLI prints that line only on the
-  # ownership refusal (ErrUnproven). The plain errors — a wrong
-  # Docker context, a replaced target, the state boundary — mention
-  # --recover and the prefix without ever authorizing a name-only
-  # cleanup for this scope, and must not send the recovery leg.
-  grep -qF \
-    "kind-ocp delete --recover --config '' --prefix $prefix --state-root $work/runner-temp/kind-ocp" \
+  # ownership refusal (ErrUnproven). The plain errors — a wrong Docker
+  # context, a replaced target, the state boundary — mention --recover
+  # and the prefix without ever authorizing a name-only cleanup for
+  # this scope, and must not send the recovery leg. The line is
+  # matched whole (-x, the sanitizer's prefix included): a longer or
+  # wrongly quoted path cannot pass as the right one, and a valid
+  # path that needs quotes matches its quoted form. Matched, never
+  # executed.
+  grep -qxF \
+    "kind-ocp|   kind-ocp delete --recover --config '' --prefix $(posix_word "$prefix") --state-root $(posix_word "$work/runner-temp/kind-ocp")" \
     "$refusal_log" \
     || die "the delete refusal does not offer the scoped --recover command for prefix $prefix and this state root"
   after="$(docker ps -a --format '{{.Names}}')" \
