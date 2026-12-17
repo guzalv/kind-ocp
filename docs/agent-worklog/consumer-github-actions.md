@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — Security-gate fix: neutralize tool output in the example (draft PR #27)
 
-**Status:** Draft — gate fix on PR #27  **Commits:** `df40c0f`
+**Status:** Draft — gate fix on PR #27  **Commits:** `4f30f73`
 
 ### What
 - docs/github-actions.md: both example run scripts pipe every tool's stdout+stderr through a `sanitize` function (CR to LF, every `#` escaped, fixed `diag| ` prefix — the `.github/actions/lib.sh` pattern) before anything reaches the runner log; timeouts gain `-k 5s` (TERM at 30s, KILL at 35s); the dangling comment and the wrong jq-extraction explanation are fixed; the ownership section splits ordinary GitHub issues from SECURITY.md's private vulnerability reporting. docs/PLAN.md's wishlist #4 entry updated to match.
