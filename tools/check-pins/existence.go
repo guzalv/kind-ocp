@@ -161,7 +161,7 @@ func checkImageDigestsAgainst(ctx context.Context, c *boundedClient, targets []p
 	case len(unknowns) > 0:
 		return result{
 			state:   stateUnknown,
-			reason:  fmt.Sprintf("%d of %d pinned image digests resolve; %d could not be classified (registry unreachable or serving 5xx)", resolved, total, len(unknowns)),
+			reason:  fmt.Sprintf("%d of %d pinned image digests resolve; %d could not be classified (registry unreachable, serving 5xx, or rate-limiting the read)", resolved, total, len(unknowns)),
 			details: unknowns,
 		}, nil
 	}

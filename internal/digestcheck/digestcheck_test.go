@@ -72,6 +72,7 @@ type fakeTransport struct {
 // transport error.
 type fakeResponse struct {
 	status int
+	header http.Header
 	body   string
 	err    error
 }
@@ -106,10 +107,14 @@ func (f *fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (r fakeResponse) respond(req *http.Request) *http.Response {
+	header := r.header
+	if header == nil {
+		header = http.Header{}
+	}
 	return &http.Response{
 		StatusCode: r.status,
 		Status:     fmt.Sprintf("%d %s", r.status, http.StatusText(r.status)),
-		Header:     http.Header{},
+		Header:     header,
 		Body:       io.NopCloser(strings.NewReader(r.body)),
 		Request:    req,
 	}
@@ -138,6 +143,17 @@ func fixtureRef(host, repo, digest string) string {
 // sends.
 func fetcherOver(tr http.RoundTripper) Fetcher {
 	return &preflightFetcher{transport: tr}
+}
+
+// header builds an http.Header with canonicalized keys (Set), the way
+// a real response's headers arrive; a map literal would carry the raw
+// key spelling and Header.Get could miss it.
+func header(pairs ...string) http.Header {
+	h := http.Header{}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		h.Set(pairs[i], pairs[i+1])
+	}
+	return h
 }
 
 // All three pinned registries challenge anonymous reads and serve the
@@ -440,27 +456,103 @@ func TestResolveMissing(t *testing.T) {
 
 // A challenge that persists after the anonymous token is Unpullable:
 // the token was already tried, so what the registry still refuses an
-// anonymous pull cannot read.
+// anonymous pull cannot read. A plain 403 — no rate-limit signal — is
+// the denial shape too.
 func TestResolveUnpullableAfterTheHandshake(t *testing.T) {
-	ref := fixtureRef("ghcr.io", "complianceascode/compliance-operator-catalog", fixtureDigestB)
-	manifestURL, repo, auth, err := PinnedDigestURL(ref)
-	if err != nil {
-		t.Fatal(err)
+	for name, finalStatus := range map[string]int{"a persistent 401": 401, "a plain 403": 403} {
+		t.Run(name, func(t *testing.T) {
+			ref := fixtureRef("ghcr.io", "complianceascode/compliance-operator-catalog", fixtureDigestB)
+			manifestURL, repo, auth, err := PinnedDigestURL(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := &fakeTransport{
+				queues: map[string][]fakeResponse{
+					manifestURL: {{status: 401}, {status: finalStatus}},
+				},
+				files: map[string]fakeResponse{
+					AnonymousTokenURL(*auth, repo): {status: 200, body: tokenJSON("grants-nothing")},
+				},
+			}
+			resolution, _, err := Resolve(context.Background(), fetcherOver(tr), ref)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if resolution != Unpullable {
+				t.Fatalf("resolution = %v, want Unpullable", resolution)
+			}
+		})
 	}
-	tr := &fakeTransport{
-		queues: map[string][]fakeResponse{
-			manifestURL: {{status: 401}, {status: 401}},
+}
+
+// A refusal carrying a rate-limit signal is not a denial: the registry
+// throttled the read (a 429, or a 403 carrying Retry-After or the
+// GitHub-style X-RateLimit pair), so the digest was never judged —
+// Unknown, never Unpullable, and a rate-limited registry cannot
+// refuse a healthy create. The post-token cases are the security
+// finding's exact shape: a successful token request followed by a
+// throttled 403.
+func TestResolveThrottledRefusalIsUnknown(t *testing.T) {
+	cases := []struct {
+		name          string
+		manifestQueue []fakeResponse
+		wantRequests  []string
+	}{
+		{
+			name:          "post-token 403 with Retry-After",
+			manifestQueue: []fakeResponse{{status: 401}, {status: 403, header: header("Retry-After", "120")}},
+			wantRequests:  []string{"manifest", "token", "manifest"},
 		},
-		files: map[string]fakeResponse{
-			AnonymousTokenURL(*auth, repo): {status: 200, body: tokenJSON("grants-nothing")},
+		{
+			name:          "post-token 403 with the X-RateLimit pair",
+			manifestQueue: []fakeResponse{{status: 401}, {status: 403, header: header("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1795780830")}},
+			wantRequests:  []string{"manifest", "token", "manifest"},
+		},
+		{
+			name:          "a direct 429",
+			manifestQueue: []fakeResponse{{status: 429, header: header("Retry-After", "60")}},
+			wantRequests:  []string{"manifest"},
 		},
 	}
-	resolution, _, err := Resolve(context.Background(), fetcherOver(tr), ref)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-	if resolution != Unpullable {
-		t.Fatalf("resolution = %v, want Unpullable", resolution)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := fixtureRef("ghcr.io", "complianceascode/compliance-operator-catalog", fixtureDigestB)
+			manifestURL, repo, auth, err := PinnedDigestURL(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tokenURL := AnonymousTokenURL(*auth, repo)
+			tr := &fakeTransport{
+				queues: map[string][]fakeResponse{
+					manifestURL: tc.manifestQueue,
+				},
+				files: map[string]fakeResponse{
+					tokenURL: {status: 200, body: tokenJSON("throttled-anyway")},
+				},
+			}
+			resolution, reason, err := Resolve(context.Background(), fetcherOver(tr), ref)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if resolution != Unknown {
+				t.Fatalf("resolution = %v, want Unknown", resolution)
+			}
+			if !strings.Contains(reason, "rate-limited") {
+				t.Errorf("reason %q does not name the throttle", reason)
+			}
+			want := make([]string, 0, len(tc.wantRequests))
+			for _, r := range tc.wantRequests {
+				switch r {
+				case "manifest":
+					want = append(want, manifestURL)
+				case "token":
+					want = append(want, tokenURL)
+				}
+			}
+			if got := tr.requestsSnapshot(); !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
 	}
 }
 

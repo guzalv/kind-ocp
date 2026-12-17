@@ -14,9 +14,11 @@
 //   - Unpullable: 401/403 even after the anonymous token handshake —
 //     the token grants no pull action, and kind nodes pull
 //     anonymously, so the pin fails every create anyway;
-//   - Unknown: the registry could not be consulted (network, 5xx,
-//     429) — advisory everywhere: unknown never refuses a create and
-//     never fails a staleness run.
+//   - Unknown: the registry could not be consulted (network, 5xx) or
+//     rate-limited the read (a 429, or a 403 carrying a rate-limit
+//     signal — ThrottleSignal) — advisory everywhere: unknown never
+//     refuses a create and never fails a staleness run, and a
+//     throttle is not a verdict on the digest.
 //
 // The three registries the repo's pins carry (quay.io, ghcr.io,
 // docker.io — the last also pinned by its API host spelling,
@@ -307,7 +309,9 @@ func parsePinned(ref string) (host, path, hex string, err error) {
 // registries — the registry's anonymous token handshake and one
 // authorized retry. The final status classifies: 200 (proven a
 // manifest) Resolvable, 404 Missing, 401/403 after the token
-// Unpullable, anything else Unknown. reason is set only for Unknown.
+// Unpullable, a refusal carrying a rate-limit signal (ThrottleSignal)
+// Unknown — a throttle is not a verdict on the digest — anything else
+// Unknown. reason is set only for Unknown.
 // A challenge from a registry outside the table reads Unknown, not
 // Unpullable: the pullers complete handshakes the probe cannot, and a
 // refusal would fail a create whose images pull fine. A failure of
@@ -349,9 +353,15 @@ func Resolve(ctx context.Context, f Fetcher, ref string) (Resolution, string, er
 		}
 	}
 	var status StatusCoder
+	var throttled interface{ Throttled() bool }
 	switch {
 	case errors.As(err, &status) && status.StatusCode() == http.StatusNotFound:
 		return Missing, "", nil
+	case errors.As(err, &throttled) && throttled.Throttled():
+		// A rate limit is not a verdict on the digest: the registry
+		// never answered the read, so a throttled 403 must not refuse
+		// a create whose images would pull fine.
+		return Unknown, "the registry rate-limited the read (a 429 or a 403 carrying a rate-limit signal); the digest was not judged", nil
 	case errors.As(err, &status) && (status.StatusCode() == http.StatusUnauthorized || status.StatusCode() == http.StatusForbidden):
 		return Unpullable, "", nil
 	default:

@@ -60,12 +60,23 @@ type preflightFetcher struct {
 // retries. It is a type — not just text — so Resolve can tell a
 // deterministic answer from the registry (a 404: the thing is not
 // there) from an outage, which the resolution classifies differently.
-// The body is deliberately absent: an error page can echo the request
-// URI it was served.
+// Throttled marks a response that carried a rate-limit signal
+// (ThrottleSignal): a throttled refusal classifies Unknown, never
+// Unpullable, so a rate-limited registry cannot refuse a healthy
+// create. The body is deliberately absent: an error page can echo the
+// request URI it was served.
 type StatusError struct {
 	URL    string
 	Status int
+	// throttled marks a response that carried a rate-limit signal
+	// (ThrottleSignal); Throttled() is how Resolve reads it.
+	throttled bool
 }
+
+// Throttled reports whether the refusing response carried a
+// rate-limit signal — the optional seam Resolve reads, so a fetcher's
+// throttle distinction survives into the classification.
+func (e *StatusError) Throttled() bool { return e.throttled }
 
 func (e *StatusError) Error() string {
 	return fmt.Sprintf("fetching %s: unexpected status %d", e.URL, e.Status)
@@ -132,9 +143,12 @@ func (f *preflightFetcher) Get(ctx context.Context, rawURL, accept, authorizatio
 	}
 	// A non-200 answer from the registry: the body is discarded
 	// unread (an error page can echo the request URI it was
-	// served) and the failure names the URL and the status alone.
+	// served), the failure names the URL and the status alone, and
+	// a rate-limit signal survives with the status — a throttle
+	// must not read as a denial at classification time.
+	throttled := ThrottleSignal(resp.StatusCode, resp.Header, time.Now())
 	_ = resp.Body.Close()
-	return nil, &StatusError{URL: rawURL, Status: resp.StatusCode}
+	return nil, &StatusError{URL: rawURL, Status: resp.StatusCode, throttled: throttled}
 }
 
 // requestFailureReason renders one failed request as a fixed safe

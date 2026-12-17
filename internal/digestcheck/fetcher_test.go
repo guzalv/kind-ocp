@@ -59,17 +59,39 @@ func TestFetcherSendsTheHeadersAndNoReferer(t *testing.T) {
 // A non-200 answer is a *StatusError carrying the status, so Resolve
 // can classify a deterministic 404 or 401 by identity — and every
 // status is final on the first response: the preflight holds no
-// retry machinery to defer the verdict with.
+// retry machinery to defer the verdict with. A response's rate-limit
+// signal (a 429, or a 403 carrying one) survives into the error's
+// Throttled identity, while a plain denial carries none.
 func TestFetcherReturnsStatusErrors(t *testing.T) {
-	for _, status := range []int{404, 401, 429, 500} {
-		t.Run(fmt.Sprintf("status %d", status), func(t *testing.T) {
+	cases := []struct {
+		status    int
+		setHeader func(w http.ResponseWriter)
+		throttled bool
+	}{
+		{status: 404},
+		{status: 401},
+		{status: 429, throttled: true},
+		{status: 500},
+		{status: 403},
+		{status: 403, setHeader: func(w http.ResponseWriter) { w.Header().Set("Retry-After", "30") }, throttled: true},
+		{status: 403, setHeader: func(w http.ResponseWriter) { w.Header().Set("X-RateLimit-Remaining", "0") }, throttled: true},
+	}
+	for _, tc := range cases {
+		name := fmt.Sprintf("status %d", tc.status)
+		if tc.setHeader != nil {
+			name += " with a rate-limit signal"
+		}
+		t.Run(name, func(t *testing.T) {
 			var calls int32
 			var mu sync.Mutex
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				mu.Lock()
 				calls++
 				mu.Unlock()
-				w.WriteHeader(status)
+				if tc.setHeader != nil {
+					tc.setHeader(w)
+				}
+				w.WriteHeader(tc.status)
 			}))
 			defer srv.Close()
 			f := newTestFetcher(srv.Client().Transport)
@@ -78,8 +100,11 @@ func TestFetcherReturnsStatusErrors(t *testing.T) {
 			if !errors.As(err, &statusErr) {
 				t.Fatalf("err = %v, want a *StatusError", err)
 			}
-			if statusErr.Status != status {
-				t.Errorf("status = %d, want %d", statusErr.Status, status)
+			if statusErr.Status != tc.status {
+				t.Errorf("status = %d, want %d", statusErr.Status, tc.status)
+			}
+			if statusErr.Throttled() != tc.throttled {
+				t.Errorf("Throttled = %v, want %v", statusErr.Throttled(), tc.throttled)
 			}
 			mu.Lock()
 			defer mu.Unlock()

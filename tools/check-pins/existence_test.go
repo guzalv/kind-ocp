@@ -227,6 +227,49 @@ func TestCheckImageDigestsUnpullableAfterTheHandshake(t *testing.T) {
 	}
 }
 
+// A throttled 403 that outlasts the client's retries is advisory, not
+// a denial: the target classifies unknown — a rate-limited registry
+// must not report a live pin as not-anonymously-pullable and fail the
+// run. The handshake shape is the security finding's: a successful
+// token request followed by a throttled 403.
+func TestCheckImageDigestsThrottled403IsAdvisory(t *testing.T) {
+	urls := fixtureManifestURLs(t)
+	files := map[string]fakeResponse{}
+	queues := map[string][]fakeResponse{}
+	for i, p := range urls {
+		if i == 0 {
+			// Direct 401, token granted, then the authorized read is
+			// throttled on every attempt: the post-token 403 carries
+			// Retry-After, so the client retries and exhausts.
+			queues[p.url] = []fakeResponse{{status: 401}}
+			for range 4 {
+				queues[p.url] = append(queues[p.url], fakeResponse{status: 403, header: header("Retry-After", "1"), body: "slow down"})
+			}
+			files[digestcheck.AnonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("throttled-anyway")}
+			continue
+		}
+		files[p.url] = fakeResponse{status: 200, body: manifestWithLayers(fixtureManifestBody)}
+	}
+	tr := &fakeTransport{queues: queues, files: files}
+	c, sleeper := existenceTestClient(tr)
+	res, err := checkImageDigestsAgainst(context.Background(), c, fixtureTargets())
+	if err != nil {
+		t.Fatalf("checkImageDigestsAgainst: %v", err)
+	}
+	if res.state != stateUnknown {
+		t.Fatalf("state = %v, want unknown; reason %q, details %+v", res.state, res.reason, res.details)
+	}
+	if len(res.details) != 1 || res.details[0].kind != driftUnreachableDigest {
+		t.Fatalf("the result carries details %+v, want one unreachable detail", res.details)
+	}
+	if !strings.Contains(res.details[0].text, "rate-limited") {
+		t.Errorf("the unknown detail does not name the throttle: %s", res.details[0].text)
+	}
+	if waits := sleeper.recorded(); len(waits) != 3 {
+		t.Errorf("the throttled read recorded %d waits, want 3 (one per retry)", len(waits))
+	}
+}
+
 // The unknown state stays advisory: a 5xx the bounded retries cannot
 // clear, and a 200 body that is not a manifest, classify the target
 // unknown — the entry reports unknown, and neither fails the run.

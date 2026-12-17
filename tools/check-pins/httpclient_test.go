@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -447,7 +448,10 @@ func TestGetDoesNotRetryClientErrors(t *testing.T) {
 // The 403 half of the retry rule: GitHub serves its rate limits as
 // 403 as well as 429, so a 403 carrying a rate-limit signal is
 // retried with the header-derived wait — an ordinary 403 stays
-// terminal.
+// terminal. A throttle that outlasts the retries keeps its identity
+// in the returned error, and the ordinary 403 carries none, so the
+// shared resolution reads one as unknown and the other as the denial
+// it is.
 func TestGetRetries403OnlyOnARateLimitSignal(t *testing.T) {
 	t.Run("403 with the X-RateLimit pair recovers", func(t *testing.T) {
 		c, _, sleeper, _ := testClient(map[string][]fakeResponse{
@@ -488,11 +492,40 @@ func TestGetRetries403OnlyOnARateLimitSignal(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "403") {
 			t.Fatalf("an ordinary 403 returned %v, want the status error", err)
 		}
+		var throttled interface{ Throttled() bool }
+		if !errors.As(err, &throttled) || throttled.Throttled() {
+			t.Fatalf("an ordinary 403 carried a throttle identity: %v", err)
+		}
 		if got := tr.requestCount(); got != 1 {
 			t.Errorf("an ordinary 403 was retried: %d attempts, want 1", got)
 		}
 		if waits := sleeper.recorded(); len(waits) != 0 {
 			t.Errorf("an ordinary 403 waited %v, want none", waits)
+		}
+	})
+	t.Run("a throttled 403 that outlasts the retries keeps its identity", func(t *testing.T) {
+		c, tr, sleeper, _ := testClient(map[string][]fakeResponse{
+			"https://api.example.test/graph": {
+				{status: 403, header: header("Retry-After", "1"), body: "slow down"},
+				{status: 403, header: header("Retry-After", "1"), body: "slow down"},
+				{status: 403, header: header("Retry-After", "1"), body: "slow down"},
+				{status: 403, header: header("Retry-After", "1"), body: "slow down"},
+				{status: 200, body: "must not be served"},
+			},
+		}, "api.example.test")
+		_, err := c.get(context.Background(), "https://api.example.test/graph")
+		if err == nil || !strings.Contains(err.Error(), "403") {
+			t.Fatalf("a throttled 403 returned %v, want the status error", err)
+		}
+		var throttled interface{ Throttled() bool }
+		if !errors.As(err, &throttled) || !throttled.Throttled() {
+			t.Fatalf("a throttled 403 lost its throttle identity: %v", err)
+		}
+		if got := tr.requestCount(); got != 4 {
+			t.Errorf("a throttled 403 was attempted %d times, want 4 (one per retry)", got)
+		}
+		if waits := sleeper.recorded(); len(waits) != 3 {
+			t.Errorf("a throttled 403 recorded %d waits, want 3", len(waits))
 		}
 	})
 }

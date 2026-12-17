@@ -267,6 +267,13 @@ func TestCreateReturnsTheFirstConclusiveRefusalWithoutWaitingBehindAStalledProbe
 	client := newTestClient(t, cfg, reg, prov)
 	started := make(chan struct{})
 	release := make(chan struct{})
+	// A fatal assertion below must not strand the gated resolver's
+	// goroutine: the cleanup unblocks it whatever path the test ends
+	// on, and the once keeps the explicit release at the bottom from
+	// double-closing.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	client.resolveDigest = func(_ context.Context, ref string) (digestcheck.Resolution, string, error) {
 		if ref == stalled {
 			// The stalled probe announces itself, then holds: the
@@ -308,7 +315,7 @@ func TestCreateReturnsTheFirstConclusiveRefusalWithoutWaitingBehindAStalledProbe
 	case <-time.After(10 * time.Second):
 		t.Fatal("the stalled ref was never attempted: a stalled registry consumed the other probes' opportunity")
 	}
-	close(release)
+	unblock()
 }
 
 // Unknown is not a refusal: an outage never fails a create whose pins
@@ -645,7 +652,11 @@ func TestCreateResolvesTheReleaseLookupOnceAndRefusesWithoutWaitingForIt(t *test
 	if created := prov.createdNames(); len(created) != 0 {
 		t.Errorf("the refused create provisioned %v", created)
 	}
-	<-lookedUp
+	select {
+	case <-lookedUp:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the release lookup never ran: a regression starved the collector")
+	}
 	if got := lookups.Load(); got != 1 {
 		t.Errorf("the release lookup ran %d times over two different compositions, want once per create", got)
 	}

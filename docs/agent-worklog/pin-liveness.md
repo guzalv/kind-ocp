@@ -7,6 +7,55 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 security rework: a throttled refusal is Unknown, never Unpullable (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The security gate's medium finding on d72f953: a rate-limited 403
+was classified as an authorization denial, so a throttled registry
+could abort a healthy fresh create (create preflight) and report a
+live pin dead (existence gate).
+
+- **Shared throttle detection** (`digestcheck.ThrottleSignal`, plus
+  `digestcheck.RetryAfter` moved from check-pins so one parser
+  serves the retry rule and the classification): a 429, or a 403
+  carrying Retry-After or X-RateLimit-Remaining "0". A plain 403
+  stays the anonymous-pull denial; a 5xx stays an outage.
+- **Both fetchers keep the identity**: `digestcheck.StatusError` and
+  check-pins' `fetchStatusError` carry `Throttled()` — the preflight
+  fetcher reads it off the response before discarding the body, the
+  checker keeps it past exhausted retries (its retriable rule now
+  reads the same signal) — and `Resolve` classifies a throttled
+  refusal Unknown with a fixed reason. The unknown-state reason in
+  the existence gate names rate limiting.
+- **P2 test hygiene** (review + verify): the stalled-probe test's
+  gate is released by `t.Cleanup` (once-guarded) so a failing
+  assertion cannot strand the fake; the once-per-create lookup wait
+  is bounded at 10s instead of hanging to the suite timeout.
+
+### Testing / verification
+- New regressions: digestcheck
+  `TestResolveThrottledRefusalIsUnknown` (token 200 → throttled 403
+  with either signal, and a direct 429; request sequences pinned),
+  `TestResolveUnpullableAfterTheHandshake` gains the plain-403
+  denial case, the fetcher status-error test asserts the Throttled
+  identity; check-pins keeps a throttled 403's identity past
+  exhausted retries (the ordinary 403 carries none) and the existence
+  gate reports the throttled target unknown, not unpullable.
+- Battery: `go test -count=1 ./...` 46 packages green; vet/gofmt
+  clean; `make lint` 0 issues; `-race -count=2` green on digestcheck,
+  kindocp, config; TestCIContractHolds green; no SHARD_N_TESTS or
+  goTestTargets touched.
+
+### Follow-ups
+- No live throttling run (a real throttle cannot be scheduled on
+  demand); the fix is pinned by the transport fakes above.
+- Increment 3's docs pass still carries the review P2 (reference.md
+  193-204: preflight covers selected layers on fresh plans; a
+  manifest read proves response shape, not rollout success) and the
+  override-on-unselected-layer note.
+
 ## 2026-12-17 — Increment 1 review rework, round 7: mirror probing removed, the riding tag validated before stripping (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit
