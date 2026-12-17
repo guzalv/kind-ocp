@@ -2,6 +2,25 @@
 
 Retroactive backfill (2026-12-15): reconstructed from git history, design records, and the ledger; not written at implementation time.
 
+## 2026-12-17 — the profiles wait reads an empty body as not-yet-reported (run_00mxr0kkhh)
+
+**Status:** Landed  **Commits:** `0086b1f`, review revisions `69707d3`, `941e1c8`
+
+### What
+The profiles poll's empty answer reads as what it is. `centralapi.Do` returns an error wrapping one sentinel, `ErrEmptyAnswer`, for a 200 answer with no body to parse (whitespace-only joins it; the wrapper keeps the call's method and path), instead of json.Unmarshal's bare "unexpected end of JSON input" — the byte-identical final observation behind the 12-10..12-14 red nightlies, which read as Central never answering. The profiles wait, `waitProfilesReported`, matches the sentinel with `errors.Is` and returns the not-yet observation ("the compliance integration has not reported the cluster's profiles yet"), polling on it inside the same single `kube.WaitForCondition` call, same 10m bound, same cadence, extracted so the hermetic regression drives the production wait. Every other Central call — `clusters()`, `clusterID()`, `createScanConfig`, the example's — still errors on an empty answer, never a silent zero value. A body that never populates still fails at the same bound, now naming the real condition: the notMet text plus the not-yet observation.
+
+### Why
+Owner decision 2026-12-17: an empty profiles body is a not-yet state — the integration has not reported — not a protocol failure. This round closes the misread the reds' error text left behind. It does not fix a live red: the read-cap fix (`d03f9ba`, 12-15) un-reded the proof, and nightly 49831339557 (12-16) ran `integration proofs` green.
+
+### How
+One wrapped sentinel in `Do`, matched with `errors.Is` in the wait, the wait extracted for the regression. The first cut carried a typed `*EmptyAnswerError` plus a predicate, translated in `clusterProfiles` into a second error whose identity nobody checked; the review's simplicity gate collapsed both into the one sentinel (`69707d3`). A second simplicity pass collapsed the regression's TLS fixture the same way: the minted CA, its separately signed serving leaf, and three fixture helpers became one self-signed certificate carrying Central's chart DNS name, serving the test peer and anchoring `centralapi.New` (`941e1c8`). Non-goals held: no new waits or loosened bounds anywhere (the 10m wait, the cadence, the proofs' 150m/155m deadline hierarchy, ci.yaml, the Makefile, and the ci contract test are untouched); no re-pin and no Sensor/Central build change; the proof's shape unchanged; the single `/v1/clusters` read stays single-shot; no tag edits — the commits land after v0.4.4 and ride the next release.
+
+### Testing / verification
+The hermetic regression (`internal/verify/stackrox/profiles_test.go`, Dockerless, untagged) drives the production wait through a TLS test server whose one self-signed certificate — carrying Central's chart DNS name — serves the peer and anchors `centralapi.New`: two empty answers then the populated list carrying `ocp4-cis-node` completes the wait with at least one empty answer asserted; a body that stays empty fails a short-bound run carrying the notMet text, "within <bound>", and the not-yet observation; `{"profiles":[]}` keeps the distinct "central knows 0 profiles" reading. Mutation-checked: dropping the wait's sentinel match fails the timeout-shape test naming the missing reading (re-checked after the fixture collapse, the mutant built outside the module through `go test -overlay` — an in-module mutant trips the proof-boundary test). `internal/centralapi`'s unit test pins `Do`'s sentinel (zero-byte, whitespace-only) and that a non-empty unparseable answer stays a parse error. Gates re-run on the revised tree: `make test` (the full hermetic suite) ok; `make lint` 0 issues; `go vet` and `gofmt` clean tagged and untagged; `-race` on both changed packages ok; the untagged ci contract test green unmodified.
+
+### Follow-ups
+- Closes the 12-14 entry's open line below.
+
 ## 2026-12-14 — profile-loss diagnosis refuted: no upstream bug, root cause host-disk-full (58533f2)
 
 **Status:** Landed  **Commits:** `58533f2`
@@ -20,7 +39,7 @@ Owner-mandated investigations refuted the 12-12 record before the reversal round
 Clean repros delivered profiles same-second in both shapes; the disk-full repro reproduced the 15+ minute zero-profile symptom; a 16G-free rerun was fully green.
 
 ### Follow-ups
-- **Open, awaiting the owner:** `TestStackRoxSensorRoleDiscovery` still fails on public runners — it has NEVER passed in CI (failed all three completed nightlies since landing 12-09: 48629949824@`2048a0a`, 48872517268@`e5f43bd`, 49388413302@`c358dde`, byte-identical final observation: HTTP 200 with a zero-byte body on `/v2/compliance/profiles`). The CI-investigation round (run_00mxofld85, branch `ci-investigation`, worktree `~/sw/kind-ocp-invest`) holds the single falsifiable hypothesis — runner resource exhaustion: a public ubuntu-latest runner has 4 vCPU/16 GB RAM against the suite's peak load (2 kind clusters + Central + central-db + 2 Prometheus stacks + CO + Sensor), while the local 8-core/31 GB VM passes identical pinned bytes. The decision on the fix is the owner's, pending.
+- **Closed 2026-12-17** (was open, awaiting the owner): `TestStackRoxSensorRoleDiscovery`'s public-runner reds (all three completed nightlies since landing 12-09: 48629949824@`2048a0a`, 48872517268@`e5f43bd`, 49388413302@`c358dde`, byte-identical final observation on `/v2/compliance/profiles`) are root-caused as the 1 MiB read cap cutting the ~1.5 MiB profile list mid-JSON (`d03f9ba`, 12-15): the first post-fix nightly, 49831339557 (12-16), ran `integration proofs` green, so "NEVER passed in CI" stopped holding the day the cap fix landed. The CI-investigation round's resource-exhaustion hypothesis (run_00mxofld85, branch `ci-investigation`, worktree `~/sw/kind-ocp-invest`: a 4 vCPU/16 GB public runner against the suite's peak load) was never confirmed and is superseded by the cap root cause plus the green post-fix nightly. The owner's pending decision — what Central's genuinely empty 200 answer means — landed 2026-12-17: a not-yet state the same bounded wait polls on (see the 2026-12-17 entry).
 - Secondary, same round, also owner-decided: `action-self-test` fails because released v0.4.1's MCO pin is dead (GC'd); the fix is a v0.4.2 release cut — not cut in that round.
 - Central-side silent profile loss under DB distress remains a candidate upstream observability ticket — the owner's call, not kind-ocp scope.
 
