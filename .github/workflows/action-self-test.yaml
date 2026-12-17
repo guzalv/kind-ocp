@@ -22,14 +22,16 @@
 # label, re-runs kind-ocp verify — which must genuinely fail; the
 # failed step outcome is GitHub's own record while continue-on-error
 # keeps the nightly green. kind-ocp verify's output lands in a
-# runner-local file, never the step log: the next step checks that
-# file (no credential-looking content; one FAIL row binding the
-# sabotaged cluster, the node-labels check, and the missing label)
-# before any of its text — the matched row, neutralized through
-# lib.sh — reaches a log, and refuses a sabotage that failed to
-# fail. The delete step below still runs under if: always(): teardown
-# after a mid-job failure. No artifact steps: the raw failure output
-# never leaves the runner.
+# runner-local file and never crosses to a step log, on any branch:
+# the detail is free-form tool output (it can quote Kubernetes API
+# errors verbatim), so the diagnostics step publishes only fixed
+# strings over the validated prefix and the known check and label —
+# one FAIL row must bind the sabotaged cluster, the node-labels
+# check, and the missing label, and a three-literal credential scan
+# fails the step closed first (a canary on the product, never a
+# redaction and never a publication gate). The delete step below
+# still runs under if: always(): teardown after a mid-job failure.
+# No artifact steps: the raw failure output never leaves the runner.
 #
 # Placed workflow: .github is owner-session-only, so rounds stage
 # changes under tools/ci/ and an owner session moves them here
@@ -165,21 +167,19 @@ jobs:
         if: always() && steps.sabotage-verify.outcome == 'failure'
         env:
           PREFIX: ${{ steps.create.outputs.prefix }}
-          ACTION_LIB: ${{ github.workspace }}/.github/actions/lib.sh
         run: |
           set -euo pipefail
-          # ACTION_LIB is an env mapping (the checked-out lib.sh
-          # path), so shellcheck cannot follow the source;
-          # TestSelfTestDiagnosticsScript executes this script
-          # against the real lib.
-          # shellcheck disable=SC1090
-          source "${ACTION_LIB:?ACTION_LIB is not set}"
           log="${RUNNER_TEMP:?RUNNER_TEMP is not set}/sabotage-verify.log"
           test -s "$log" || { echo "the failed verify step left no output" >&2; exit 1; }
-          # Nothing from the file reaches this step's log before it
-          # has passed the credential check — the refusal echoes a
-          # fixed message, never the file (the same refusal the
-          # green-path assert applies to the clusters output).
+          # The capture never crosses to this step's log, on any
+          # branch: verify's detail is free-form tool output (it can
+          # quote Kubernetes API errors verbatim), and a three-literal
+          # scan is not redaction. Every line this step prints is a
+          # fixed string over PREFIX (validated [a-z0-9-]+ by the
+          # create action) and the known check and label. The
+          # credential scan stays a fail-closed canary on the
+          # product: its refusal echoes a fixed message, never the
+          # file.
           if grep -Eq 'client-certificate-data|client-key-data|token:' "$log"; then
             echo "the verify failure output carries credential-looking content" >&2
             exit 1
@@ -191,16 +191,11 @@ jobs:
           # metacharacters; a FAIL row for the cluster with any
           # other detail, or the missing-label text on any other
           # row, does not match.
-          row="$(grep -E "^${PREFIX}-1[[:space:]]+layer:node-labels[[:space:]]+FAIL[[:space:]].*node-role\.kubernetes\.io/master label missing" "$log" || true)"
-          if [ -z "$row" ]; then
-            echo "no FAIL row binds cluster ${PREFIX}-1, the layer:node-labels check, and the missing master label; the checked verify output follows:" >&2
-            ko_neutralize_log <"$log" >&2
+          if ! grep -Eq "^${PREFIX}-1[[:space:]]+layer:node-labels[[:space:]]+FAIL[[:space:]].*node-role\.kubernetes\.io/master label missing" "$log"; then
+            echo "no FAIL row binds cluster ${PREFIX}-1, the layer:node-labels check, and the missing master label — either verify's FAIL row contract changed or the sabotage missed; the raw verify output stays on the runner" >&2
             exit 1
           fi
-          # The matched row is the diagnostic; it is tool output, so
-          # it crosses the neutralizer on its way to the runner log.
-          printf '%s\n' "$row" | ko_neutralize_log
-          echo "failure diagnostics hold: the FAIL row binds the sabotage to cluster ${PREFIX}-1 and the checked output carries no credentials"
+          echo "failure diagnostics hold: one FAIL row binds cluster ${PREFIX}-1, the layer:node-labels check, and the missing master label; the capture stays on the runner"
 
       - name: Refuse a sabotage that failed to fail verify
         # Fail-closed: this step runs only in the false-green shape —
