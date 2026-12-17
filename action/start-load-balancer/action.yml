@@ -16,27 +16,29 @@
 #   - Every `run:` script sets `euo pipefail`; tool exit statuses
 #     propagate through the log wrappers (lib.sh's ko_run_tool /
 #     ko_capture_tool).
-#   - Inputs are validated once, in the first run step, before any tool
-#     runs: the clusters_file input must be a single line and refer to
-#     a readable file. The file is read exactly once, into a private
-#     snapshot (one mktemp allocation, mode 600, under RUNNER_TEMP):
-#     the raw-byte credential scan, the JSON validation, and the
-#     unexclude step's kubectl drive all read the snapshot, so a file
-#     changing after validation cannot supply kubeconfig or context
-#     values that never passed it. Only the snapshot's path crosses
-#     between the steps, through the validated step's output — the
-#     JSON itself never crosses a runner-visible with: or env: value.
-#     The contents must not carry credential-looking content, and must
-#     be exactly one JSON document — the object the create action
-#     emits — whose kubeconfig/context values carry no control
-#     characters (JSON escapes decode a single-line input into
-#     embedded CR/LF/NUL, and a decoded newline-only value would reach
-#     kubectl as an empty argument). The credential scan accepts only
-#     grep's no-match status: a match is the credential refusal, and
-#     any scan error fails closed with a fixed diagnostic — quiet mode
-#     suppresses matches, not errors. Refusals use fixed messages that
-#     never echo the raw value — the runner parses workflow commands
-#     from stderr too.
+#   - Validation and node-unexclusion share the first run step. The
+#     clusters_file input must be a single line and refer to a
+#     readable file (checked before any tool runs). The file is read
+#     exactly once, into a private snapshot (one mktemp allocation,
+#     mode 600, under RUNNER_TEMP): the raw-byte credential scan, the
+#     JSON validation, and this step's kubectl drive all read the
+#     snapshot, so a file changing after the copy cannot supply
+#     kubeconfig or context values that never passed validation. The
+#     validation pass produces the entries the drive consumes — no
+#     second parse, no cross-step handoff — so nothing about the
+#     clusters ever crosses a runner-visible with: or env: value, not
+#     even a path between this action's own steps. The contents must
+#     not carry credential-looking content, and must be exactly one
+#     JSON document — the object the create action emits — whose
+#     kubeconfig/context values carry no control characters (JSON
+#     escapes decode a single-line input into embedded CR/LF/NUL, and
+#     a decoded newline-only value would reach kubectl as an empty
+#     argument). The credential scan accepts only grep's no-match
+#     status: a match is the credential refusal, and any scan error
+#     fails closed with a fixed diagnostic — quiet mode suppresses
+#     matches, not errors. Refusals use fixed messages that never
+#     echo the raw value — the runner parses workflow commands from
+#     stderr too.
 #   - The one-provider-per-job refusal fires in the first run step,
 #     before any cluster mutation or binary replacement, and again
 #     at the launch itself: a provider could appear between the two.
@@ -85,8 +87,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Validate the inputs
-      id: validated
+    - name: Validate the inputs and unexclude the cluster nodes
       env:
         # Composite run steps get no automatic INPUT_* variables;
         # the env mapping is the wiring that carries each input in.
@@ -102,13 +103,13 @@ runs:
           exit 1
         fi
         # The caller's file is read exactly once, into a private
-        # snapshot: everything below — and the unexclude step's
-        # kubectl drive — reads the snapshot, so a file changing
-        # after validation cannot supply values that never passed
-        # it. mktemp's O_EXCL allocation is private (mode 600); a
-        # failed allocation or copy refuses with a fixed message,
-        # discarding the tool's own stderr (which names paths), and
-        # publishes nothing.
+        # snapshot: everything below — the credential scan, the JSON
+        # validation, and this step's kubectl drive — reads the
+        # snapshot, so a file changing after the copy cannot supply
+        # values that never passed validation. mktemp's O_EXCL
+        # allocation is private (mode 600); a failed allocation or
+        # copy refuses with a fixed message, discarding the tool's
+        # own stderr (which names paths).
         if ! snapshot="$(mktemp "${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-lb-clusters.XXXXXXXX" 2>/dev/null)"; then
           echo "internal error: could not create the clusters snapshot" >&2
           exit 1
@@ -151,9 +152,13 @@ runs:
         # substitution. Slurping rejects multiple JSON documents; a
         # valid document after an invalid one must not pass, since
         # jq without -s applies its filter per document and -e
-        # reports only the last. The returned status is a fixed
-        # word, never the file content.
-        if ! validation="$(ko_capture_tool jq -r -s '
+        # reports only the last. ONE pass validates the document and
+        # produces the entries the drive below consumes — no second
+        # parse of the snapshot exists. A failed validation is a
+        # fixed word, never file content; a valid document emits one
+        # compact JSON object per entry, so the failure words below
+        # can never collide with entry lines.
+        if ! entries="$(ko_capture_tool jq -r -c -s '
              def valid_clusters:
                type == "object" and length > 0
                and (to_entries
@@ -172,19 +177,21 @@ runs:
                .[0] as $clusters
                | if ($clusters | valid_clusters) then
                    if ($clusters | tojson | test("client-certificate-data|client-key-data|token:"))
-                   then "credentials" else "valid" end
+                   then "credentials"
+                   else $clusters | to_entries[]
+                     | {kubeconfig: .value.kubeconfig, context: .value.context}
+                   end
                  else "invalid" end
              end
             ' -- "$snapshot")"; then
           echo "clusters file content is not the create action's clusters output (expected exactly one JSON document: a non-empty object of {kubeconfig, context} pairs of non-empty control-free strings)" >&2
           exit 1
         fi
-        case "$validation" in
-          valid) ;;
+        case "$entries" in
           credentials)
             echo "clusters input must carry kubeconfig paths and contexts, never credential content" >&2
             exit 1 ;;
-          *)
+          invalid)
             echo "clusters file content is not the create action's clusters output (expected exactly one JSON document: a non-empty object of {kubeconfig, context} pairs of non-empty control-free strings)" >&2
             exit 1 ;;
         esac
@@ -207,24 +214,6 @@ runs:
           echo "a cloud-provider-kind provider is already running for this job (the provider watches every kind cluster on the daemon; only one provider per job)" >&2
           exit 1
         fi
-        # The snapshot's path — never its content — is what crosses
-        # to the unexclude step, through this step's output. Published
-        # only after every check above passed, so a refusal
-        # publishes nothing.
-        printf 'clusters_snapshot=%s\n' "$snapshot" >> "$GITHUB_OUTPUT"
-
-    - name: Unexclude the cluster nodes
-      env:
-        # The validation step's own output: the private snapshot's
-        # path. A path crosses runner surfaces; the JSON it points
-        # at never does.
-        CLUSTERS_SNAPSHOT: ${{ steps.validated.outputs.clusters_snapshot }}
-        ACTION_LIB: ${{ github.action_path }}/../lib.sh
-      shell: bash
-      run: |
-        set -euo pipefail
-        source "${ACTION_LIB:?ACTION_LIB is not set}"
-        snapshot="${CLUSTERS_SNAPSHOT:?the validated clusters snapshot is required}"
         # kubeadm labels control-plane nodes with
         # node.kubernetes.io/exclude-from-external-load-balancers, and
         # the provider honors the label: an excluded node is not a
@@ -233,10 +222,9 @@ runs:
         # so this covers the worker-bearing shapes and is a no-op
         # otherwise; removing an absent label is not an error (kubectl
         # exits 0 and the command is idempotent).
-        # The snapshot is exactly what the validation step checked:
-        # the entries below come from it, never from the caller's
-        # file, so nothing can change between validation and use.
-        entries="$(ko_capture_tool jq -c 'to_entries[] | {kubeconfig: .value.kubeconfig, context: .value.context}' -- "$snapshot")"
+        # The entries come from the snapshot — exactly what passed
+        # validation above — never from the caller's file, so nothing
+        # can change between validation and use.
         while IFS= read -r entry; do
           [ -n "$entry" ] || continue
           kubeconfig="$(jq -r '.kubeconfig' <<<"$entry")"
@@ -329,7 +317,7 @@ runs:
         provider_log="$provider_dir/provider.log"
         # One provider per job: it watches every kind cluster on the
         # Docker daemon, so a second process would fight the first.
-        # The validation step already refused this shape ahead of
+        # The first step already refused this shape ahead of
         # every mutation; the check repeats here because a provider
         # could appear between the two, and this is the last gate
         # before the launch. The pattern matches the provider's

@@ -205,16 +205,17 @@ local gate:
   per-job. The path crosses through `with:` and each action step's
   `env:` mapping. Do not pass the compatibility `clusters` JSON
   output through either surface: GitHub runner banners may log
-  those values before action validation. The validation step reads
+  those values before action validation. Start's first step reads
   the caller's file exactly once, into a private snapshot (one
   mktemp allocation, mode 600, under RUNNER_TEMP); the raw-byte
-  credential scan, the jq validation, and the unexclude step's
-  kubectl drive all read the snapshot, so a file changing after
-  validation cannot supply kubeconfig or context values that never
-  passed it. Only the snapshot's path crosses between the steps,
-  through the validation step's output — the unexclude step maps
-  `steps.validated.outputs.clusters_snapshot` — so the JSON itself
-  never crosses a runner-visible value. The action reads the
+  credential scan, the jq validation, and the step's own kubectl
+  drive all read the snapshot, so a file changing after the copy
+  cannot supply kubeconfig or context values that never passed
+  validation. Validation and unexclusion share that one step: the
+  validation pass produces the entries the drive consumes — no
+  second parse, no cross-step handoff — so nothing about the
+  clusters ever crosses a runner-visible value, not even a path
+  between the action's own steps. The step reads the
   snapshot directly with jq, so shell command substitution cannot
   alter literal NUL bytes. jq slurps the content and requires
   exactly one JSON document, a non-empty object of non-empty
@@ -333,7 +334,7 @@ local gate:
   own `bash -c` text (which names the binary) can never match
   itself, which a `pgrep -f` pattern would. This keeps the
   one-provider-per-job refusal — start's own check, fired in its
-  validation step ahead of any mutation and again at the launch —
+  first step ahead of any mutation and again at the launch —
   separate from stop's permission to stop. No PID file exists:
   nothing at runtime reads one.
 - The provider runs with `--gateway-channel disabled`: the feature

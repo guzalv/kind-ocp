@@ -190,7 +190,7 @@ Caveats:
   outputs among them.
 - One provider per job. The provider watches every kind cluster on
   the Docker daemon, so `start-load-balancer` refuses a second
-  concurrent one — before it touches anything (its validation step
+  concurrent one — before it touches anything (its first step
   checks, ahead of any label removal or binary replacement). And
   `stop-load-balancer` stops only the provider the pair itself
   launched; when the pair launched nothing (start skipped, or its

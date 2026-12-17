@@ -4,6 +4,75 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — one step validates and un-excludes; byte-exact TOCTOU probe (LoadBalancer continuation, round run_00mxroi9yz_977eea737572)
+
+**Status:** Landed  **Commits:** this round's commits on main
+
+### What
+`start-load-balancer`'s first run step now validates the
+`clusters_file` input and un-excludes the cluster nodes in one
+script. The private snapshot (one `mktemp` allocation, mode 600,
+under `RUNNER_TEMP`) and the fail-closed raw credential scan are
+unchanged; the caller's file is still read exactly once and every
+check plus the kubectl drive still consumes only the snapshot. The
+removed pieces: the `validated` step id, the `clusters_snapshot`
+output, the `CLUSTERS_SNAPSHOT` env mapping, and the second jq
+parse of the snapshot — the validation pass itself now emits the
+entries the drive consumes (a failed validation is a fixed word;
+a valid document emits one compact JSON object per entry, so the
+failure words cannot collide with entry lines). Nothing about the
+clusters crosses a runner-visible `with:` or `env:` value anymore,
+not even a path between the action's own steps.
+
+### Why
+Review's blocking simplicity finding: the cross-step handoff was an
+interface no requirement needs — no runner-visible boundary exists
+between validation and label removal. And a P2 in the gate's TOCTOU
+probe: the negative check passed the recorded trace as a grep file
+operand instead of input, so the rejection branch read grep's
+status 2 (cannot open) as success — a trace carrying both the
+validated and the changed entries passed the probe.
+
+### How
+One step, checks in the old order: single-line and readable-file
+refusals, snapshot allocation and copy, raw scan, one slurping jq
+pass that validates and emits the entries, the one-provider-per-job
+pgrep refusal (still ahead of every mutation — the label removal now
+sits in the same step), then the kubectl drive over the emitted
+entries. The gate's recorded wiring shrinks with the action: the
+step arrays, the `expected_step_env` entries, and the
+`run_start_action` driver lose the handoff; the marker probe runs
+the one real step instead of validation-then-unexclude. The TOCTOU
+probe now proves the property inside the single step: a `cat`
+stand-in delegates the snapshot copy to the real cat and then
+rewrites the caller's file (every later reopen sees the changed
+entries), a recording kubectl stand-in writes each call's complete
+argv to its own file, and the probe compares that trace byte-exact
+against the expected validated get-nodes call and asserts the step
+log stays empty — separately, so neither assertion can mask the
+other. The snapshot's privacy stays pinned by template glob (mode
+600, validated bytes) now that the step no longer publishes its
+path. Docs follow: the action header, the §8 design record, and
+github-actions.md's one-provider bullet ("its first step checks").
+
+### Testing / verification
+- Bite-proof for the rewritten probe, standalone: the real script
+  through the probe harness records byte-exact the validated call
+  (probe passes); a defect variant whose entry parse reopens the
+  caller's file records the changed entries (probe dies); a
+  synthetic trace holding both calls also fails the compare. The
+  old check passed all three.
+- `tools/local-gate.sh yaml`, `smoke`, `failure`, `spaced`, `lb`
+  ALL PASS on Docker Desktop darwin/arm64 beside the parallel
+  round's two active clusters (2026-12-17): lb exit 0, 26 PASS
+  lines — the rewritten TOCTOU, scan-fault, snapshot-alloc, and
+  marker probes among them — and the live lifecycle: create
+  emitted the mode-600 `clusters_file`, start removed the re-added
+  exclusion label, a LoadBalancer Service reached EXTERNAL-IP
+  172.18.0.5 through kindccm-b295547993dd, stop left no provider
+  process and no kindccm container. All runs exited 0 and removed
+  their scratch roots.
+
 ## 2026-12-17 — start validates and consumes one private clusters snapshot; fail-closed scan (LoadBalancer continuation, round run_00mxroi9yz_977eea737572)
 
 **Status:** Landed  **Commits:** this round's commits on main
