@@ -1,9 +1,14 @@
-# CodeRabbit config-as-code; the app install itself is deferred to P4
-# (org-side, post-transfer), so this file is inert until then.
+# CodeRabbit config-as-code. The app is installed on this repo (first
+# bot comment 2026-12-17, PR #23). Auto-reviews stay dormant while the
+# repo has fewer than 10 stars (CodeRabbit free-tier gate): trigger a
+# review per-PR via the checkbox on the bot's skip comment until then.
 language: "en-US"
 reviews:
   auto_review:
     enabled: true
+    # Draft PRs are the default workflow here (drafts-first policy),
+    # so review them too; CodeRabbit skips drafts unless this is true.
+    drafts: true
   path_filters:
     # Automation-written churn, not human review material: the round
     # conductor rewrites PLAN increment checkboxes, and every change
