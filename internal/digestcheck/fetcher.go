@@ -24,8 +24,9 @@ import (
 // is deleted, and bodies are size-capped. One bounded attempt per
 // request, no retries: a transient failure classifies Unknown, which
 // never refuses a create, so waiting behind a retry only defers the
-// verdict — the caller bounds the whole preflight's elapsed time
-// instead (kindocp's preflight budget).
+// verdict — each probe's own request bounds are the ceiling a
+// stalled registry can hold it for, and kindocp runs the probes
+// concurrently so no shared budget exists for one registry to exhaust.
 //
 // shortcut: a transient registry blip reads Unknown and the create
 // proceeds; when the failure tax of a rollout-time pull failure must

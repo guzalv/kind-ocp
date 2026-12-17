@@ -124,11 +124,12 @@ func (Layer) Prerequisites() []string {
 // buildx plugin only for layers that build.
 func (Layer) BuildsImages() {}
 
-// RegistryImages returns the layer's resolved registry images for
-// create's digest preflight: the controller build's pinned builder.
-// The builder is the layer's own digest pin, not a setting, so the
-// probe always reads the compiled constant.
-func (Layer) RegistryImages(layers.Env) ([]string, error) {
+// HostPulledImages returns the controller build's pinned builder for
+// create's digest preflight — pulled by the host's `docker build`,
+// whose credential store may authenticate where the probe's anonymous
+// read cannot. The builder is the layer's own digest pin, not a
+// setting, so the probe always reads the compiled constant.
+func (Layer) HostPulledImages(layers.Env) ([]string, error) {
 	return []string{DefaultBuilderImage}, nil
 }
 

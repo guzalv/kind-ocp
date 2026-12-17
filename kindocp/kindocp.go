@@ -326,13 +326,15 @@ func (c *Client) checkBuildPrereq(ctx context.Context, plans []clusterPlan) erro
 	return nil
 }
 
-// preflightBudget bounds the whole digest preflight's wall-clock time.
-// A healthy probe set resolves in single-digit seconds; a stalled
-// registry can hold one request for fetchTimeout and a confirmed dead
-// pin waits behind every remaining probe, so the probe as a whole gets
-// one deadline: references the budget runs out on classify Unknown
-// (advisory, never a refusal) instead of stretching the create.
-const preflightBudget = 60 * time.Second
+// probeTarget is one reference the preflight resolves: the layer that
+// pins it, the reference, and whether the host's runtime (not the
+// cluster's nodes) pulls it — a build's FROM base, whose credential
+// store may authenticate a pull the probe's anonymous read cannot.
+type probeTarget struct {
+	layer      string
+	ref        string
+	hostPulled bool
+}
 
 // probePinnedImages is the create-time digest preflight: every
 // digest-pinned registry image the planned layers deploy or build
@@ -341,76 +343,137 @@ const preflightBudget = 60 * time.Second
 // refuses the create in seconds — naming the layer and the digest —
 // instead of failing a rollout 15-20 minutes in. The kind node image
 // stays outside: kind itself fails fast on it. Unknown (outage, 5xx,
-// network, an exhausted budget) is not a refusal: the probe never
-// fails a create whose pins resolve. The plans are unioned across
-// clusters, like every other planClusters-validated input, so a dead
-// pin fails the run before any cluster exists. The union is
-// deduplicated on the canonical reference (digestcheck.CanonicalRef),
-// so two spellings of one image — docker.io/library/golang and bare
-// golang — are one probe.
+// network) is not a refusal: the probe never fails a create whose
+// pins resolve. The plans are unioned across clusters, like every
+// other planClusters-validated input, so a dead pin fails the run
+// before any cluster exists. The union is deduplicated on the
+// canonical reference (digestcheck.CanonicalRef), so two spellings of
+// one image — docker.io/library/golang and bare golang — are one
+// probe; where one ref is both deployed and host-pulled (none is
+// today), the stricter deployed verdict governs.
+//
+// The probes run concurrently, each bounded by its own fetch
+// timeouts: a stalled registry holds only its own probe, every
+// planned ref is attempted whatever any other registry does, and the
+// first conclusive refusal — a missing digest, or a deployed pin the
+// registry will not serve anonymously — returns immediately and
+// cancels the rest, so a confirmed failure never waits behind
+// unrelated reads. A host-pulled ref treats an anonymous denial as
+// advisory for the same reason the fetch bounds are: the host pull
+// may carry credentials the probe holds none of.
 func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) error {
-	type target struct {
-		layer string
-		ref   string
+	targets, err := c.collectProbeTargets(plans)
+	if err != nil {
+		return err
 	}
-	var targets []target
+	if len(targets) == 0 {
+		return nil
+	}
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type verdict struct {
+		target     probeTarget
+		resolution digestcheck.Resolution
+		reason     string
+		err        error
+	}
+	verdicts := make(chan verdict, len(targets))
+	for _, t := range targets {
+		go func(t probeTarget) {
+			resolution, reason, err := c.resolveDigest(probeCtx, t.ref)
+			// Buffered, so a probe that outlives an early return
+			// still sends and exits; the cancel above aborts its
+			// in-flight requests.
+			verdicts <- verdict{target: t, resolution: resolution, reason: reason, err: err}
+		}(t)
+	}
+	for range targets {
+		v := <-verdicts
+		if v.err != nil {
+			// CanonicalRef already refused a malformed reference at
+			// collection; this guard holds the seam's contract.
+			return fmt.Errorf("layer %s: %w", v.target.layer, v.err)
+		}
+		switch v.resolution {
+		case digestcheck.Missing:
+			return c.refuseDeadPin(v.target, "which no longer resolves — the registry answers that the manifest is unknown (404)")
+		case digestcheck.Unpullable:
+			if v.target.hostPulled {
+				c.log.Warn("a pinned build input is not anonymously pullable; the host build may still authenticate — continuing",
+					"layer", v.target.layer, "ref", v.target.ref)
+				continue
+			}
+			return c.refuseDeadPin(v.target, "which is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously")
+		case digestcheck.Unknown:
+			c.log.Warn("could not classify a pinned image digest; continuing (an outage is not a refusal)", "layer", v.target.layer, "ref", v.target.ref, "reason", v.reason)
+		}
+	}
+	return nil
+}
+
+// refuseDeadPin renders the preflight's one conclusive refusal: the
+// layer, the reference, why it failed, and the remedy. One refusal, not
+// an aggregate: a confirmed failure returns without waiting for the
+// remaining probes.
+func (c *Client) refuseDeadPin(t probeTarget, why string) error {
+	return fmt.Errorf("layer %s pins %s, %s. Every create using this pin fails at rollout, and this preflight caught it before anything was provisioned. Re-pin the image on main (docs/maintenance.md); a released kind-ocp's pins are frozen, so consumers upgrade to a newer release",
+		t.layer, t.ref, why)
+}
+
+// collectProbeTargets resolves every planned layer's probe set into
+// the deduplicated target list: the deployed pins first (their
+// anonymous verdict is the stricter one), then the host-pulled build
+// inputs. The Env carries the same Settings and LayerNames inputs
+// Apply decodes from, plus the client's logger for advisory skips.
+func (c *Client) collectProbeTargets(plans []clusterPlan) ([]probeTarget, error) {
+	var targets []probeTarget
 	seen := make(map[string]bool)
+	add := func(layerName string, refs []string, hostPulled bool) error {
+		for _, ref := range refs {
+			canonical, err := digestcheck.CanonicalRef(ref)
+			if err != nil {
+				// A malformed reference the settings validation did
+				// not already refuse: a layer bug, not an upstream
+				// state.
+				return fmt.Errorf("layer %s: %w", layerName, err)
+			}
+			if seen[canonical] {
+				continue
+			}
+			seen[canonical] = true
+			targets = append(targets, probeTarget{layer: layerName, ref: ref, hostPulled: hostPulled})
+		}
+		return nil
+	}
 	for _, plan := range plans {
-		env := layers.Env{Settings: c.cfg.Layers, LayerNames: plan.layerNames}
+		env := layers.Env{Settings: c.cfg.Layers, LayerNames: plan.layerNames, Log: c.log}
 		for _, name := range plan.layerNames {
 			l, ok := c.reg.Get(name)
 			if !ok {
 				// planClusters already validated this; guard anyway.
-				return fmt.Errorf("layer %s is not registered", name)
+				return nil, fmt.Errorf("layer %s is not registered", name)
 			}
-			prober, ok := l.(layers.RegistryImageLayer)
-			if !ok {
-				continue
-			}
-			refs, err := prober.RegistryImages(env)
-			if err != nil {
-				return fmt.Errorf("layer %s: resolving its pinned images: %w", name, err)
-			}
-			for _, ref := range refs {
-				canonical, err := digestcheck.CanonicalRef(ref)
+			if prober, ok := l.(layers.RegistryImageLayer); ok {
+				refs, err := prober.RegistryImages(env)
 				if err != nil {
-					// A malformed reference the settings validation did
-					// not already refuse: a layer bug, not an upstream
-					// state.
-					return fmt.Errorf("layer %s: %w", name, err)
+					return nil, fmt.Errorf("layer %s: resolving its pinned images: %w", name, err)
 				}
-				if seen[canonical] {
-					continue
+				if err := add(name, refs, false); err != nil {
+					return nil, err
 				}
-				seen[canonical] = true
-				targets = append(targets, target{layer: name, ref: ref})
+			}
+			if prober, ok := l.(layers.HostPulledImageLayer); ok {
+				refs, err := prober.HostPulledImages(env)
+				if err != nil {
+					return nil, fmt.Errorf("layer %s: resolving its host-pulled images: %w", name, err)
+				}
+				if err := add(name, refs, true); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, preflightBudget)
-	defer cancel()
-	var dead []string
-	for _, t := range targets {
-		resolution, reason, err := c.resolveDigest(probeCtx, t.ref)
-		if err != nil {
-			// CanonicalRef already refused a malformed reference at
-			// collection; this guard holds the seam's contract.
-			return fmt.Errorf("layer %s: %w", t.layer, err)
-		}
-		switch resolution {
-		case digestcheck.Missing:
-			dead = append(dead, fmt.Sprintf("layer %s pins %s, which no longer resolves — the registry answers that the manifest is unknown (404)", t.layer, t.ref))
-		case digestcheck.Unpullable:
-			dead = append(dead, fmt.Sprintf("layer %s pins %s, which is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously", t.layer, t.ref))
-		case digestcheck.Unknown:
-			c.log.Warn("could not classify a pinned image digest; continuing (an outage is not a refusal)", "layer", t.layer, "ref", t.ref, "reason", reason)
-		}
-	}
-	if len(dead) > 0 {
-		return fmt.Errorf("%d pinned image digest(s) the planned layers deploy no longer resolve at their registry — every create using them fails at rollout, and this preflight caught it before anything was provisioned. Re-pin the image on main (docs/maintenance.md); a released kind-ocp's pins are frozen, so consumers upgrade to a newer release:\n%s",
-			len(dead), strings.Join(dead, "\n"))
-	}
-	return nil
+	return targets, nil
 }
 
 // planClusters validates the create-only configuration and resolves every

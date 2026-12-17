@@ -161,11 +161,14 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
-// RegistryImages returns the layer's resolved registry images for
-// create's digest preflight: the webhook build's pinned builder — the
-// image's only pinned external input; the webhook itself is built
-// locally from scratch and never pulled.
-func (Layer) RegistryImages(env layers.Env) ([]string, error) {
+// HostPulledImages returns the webhook build's pinned builder for
+// create's digest preflight — the image's only pinned external input,
+// pulled by the host's `docker build`, whose credential store may
+// authenticate where the probe's anonymous read cannot, so a registry
+// that gates anonymous reads does not refuse the create. The webhook
+// itself is built locally from scratch and never pulled, so the layer
+// deploys no registry image.
+func (Layer) HostPulledImages(env layers.Env) ([]string, error) {
 	s, err := decodeSettings(env)
 	if err != nil {
 		return nil, err

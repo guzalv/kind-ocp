@@ -51,21 +51,38 @@ type ImageBuildingLayer interface {
 }
 
 // RegistryImageLayer is an optional capability of Layer: the
-// digest-pinned registry image references the layer's Apply pulls
-// from a registry — images it deploys onto the cluster or builds
-// from — after settings resolution. create probes them once per
+// digest-pinned registry image references the layer's Apply deploys
+// onto the cluster — pulled anonymously by the kind nodes at rollout
+// — after settings resolution. create probes them once per
 // invocation, before the first cluster is provisioned, so a pin whose
 // bytes the registry garbage-collected refuses the create in seconds
 // naming the layer and the digest, instead of failing a rollout many
 // minutes in. The Env carries the same Settings and LayerNames
 // inputs Apply decodes from; cluster fields are unset, and
 // implementations must not touch a cluster. An out-of-tree layer that
-// pulls registry images without the marker silently skips the
-// preflight for them.
+// deploys registry images without the marker silently skips the
+// preflight for them. Images the host runtime pulls instead (a
+// build's FROM base) belong to HostPulledImageLayer, whose denial
+// policy differs.
 type RegistryImageLayer interface {
 	// RegistryImages returns the layer's resolved digest-pinned image
 	// references.
 	RegistryImages(env Env) ([]string, error)
+}
+
+// HostPulledImageLayer is an optional capability of Layer: the
+// digest-pinned image references the layer's Apply pulls through the
+// host container runtime (a build's FROM base), never through the
+// cluster's nodes. The host's own tooling may authenticate with its
+// configured registry credentials, so create's preflight — which
+// reads anonymously — treats an anonymous denial for these as
+// advisory: the host pull may still succeed where the probe's
+// handshake cannot. A confirmed-missing digest still refuses the
+// create. The Env contract matches RegistryImageLayer's.
+type HostPulledImageLayer interface {
+	// HostPulledImages returns the layer's resolved digest-pinned
+	// image references pulled by the host runtime.
+	HostPulledImages(env Env) ([]string, error)
 }
 
 // SettingsValidatingLayer is an optional capability of Layer: the

@@ -7,6 +7,71 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 review rework, round 2: override fetch, host-pull policy, concurrent probes (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The review gate's three P1 findings on fdcf511:
+
+- An `olm.version` override contributes its real probe targets now:
+  the preflight fetches the override's own olm.yaml through Apply's
+  bounded retry (`preflightFetchWindow`, 30s), verifies it against
+  the settings' reviewed digest, and reads the Deployment images out
+  (`overrideReleaseImages` / `deploymentImages` — containers and
+  initContainers, digest-pinned refs only). A fetch failure is
+  advisory (no verdict on unread bytes; Apply refetches with its own
+  bounds); a digest mismatch or decode failure of verified bytes
+  refuses. The compiled mirror stays the default release's target
+  alone.
+- Builders moved to a new `layers.HostPulledImageLayer` capability:
+  the host's `docker build` pulls them with its own credential store,
+  so an anonymous Unpullable is advisory there (WARN, create
+  proceeds) while deployed pins keep the refusal — kind nodes pull
+  anonymously. Missing refuses for both. scc-admission (its
+  RegistryImages is gone — it deploys no registry image), route-shim,
+  and monitoring's exporter builder moved; the full-profile probe set
+  is unchanged (9 unique refs).
+- The probes run concurrently with no shared budget: each is bounded
+  by its own per-request timeouts, a stalled registry holds only its
+  own probe, and the first conclusive refusal returns immediately
+  (one error naming layer, ref, and remedy) cancelling the rest — no
+  aggregate, so a confirmed failure never waits behind unrelated
+  reads. `preflightBudget` is gone.
+
+### Why
+v0.45.0's manifest deploys a different operator digest than the
+compiled mirror; skipping overrides left exactly that image
+unchecked. A private builder pinned by digest is denied anonymously
+but builds fine with the host's credentials — refusing it failed
+healthy creates. And four stalled serial reads could exhaust the 60s
+budget before later refs were ever requested, hiding a reachable
+registry's dead pin behind an unrelated outage.
+
+### Testing / verification
+- `go test ./...` green; `go vet` clean; `make lint` 0 issues;
+  TestCIContractHolds passes (no new integration tests). `-race`
+  green on kindocp, olm, sccadmission, routeshim, monitoring.
+- Hermetic boundary: the override-fixture test pins extraction
+  (dedupe across the release's three Deployments, initContainers in,
+  floating tag / configmap-registry arg / CatalogSource out,
+  olm.yaml-only fetch); collection-boundary test pins the 9-ref set
+  and the host-pulled flags; policy tests pin build-vs-node
+  Unpullable separately; the stalled-first-ref test pins
+  refusal-without-waiting and all-refs-attempted.
+- Live, the reviewer's scenario: the real v0.45.0 override's preflight
+  extracted `quay.io/operator-framework/olm@sha256:f228c7a6…` in 77ms
+  and the production resolver classifies it Resolvable; create with
+  the override installed OLM v0.45.0 (45s, 2 layers), verify all-PASS,
+  delete clean.
+- Live refusals: an override whose olmManifestsDigest does not match
+  the fetched bytes refuses in **0.175s** (fetch+verify moved ahead of
+  provisioning); a dead deploy pin (service-ca override) refuses in
+  **0.513s** naming layer, digest, 404, remedy — zero containers, no
+  state root on both.
+- Live regression: full-profile create **3m33s** (10 layers), verify
+  all-PASS, delete clean; `make check-pins` exits 0 (23.6s).
+
 ## 2026-12-17 — Increment 1 review rework: puller-true references, OLM's deployed image, no retry engine (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

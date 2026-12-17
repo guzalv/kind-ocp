@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 	"k8s.io/client-go/kubernetes"
@@ -27,15 +28,20 @@ import (
 
 // probeLayer is a fake layer carrying digest-pinned registry images
 // for the preflight; images, when set, is what RegistryImages
-// returns.
+// returns, hostImages what HostPulledImages returns.
 type probeLayer struct {
 	recordingLayer
-	images    []string
-	imagesErr error
+	images     []string
+	hostImages []string
+	imagesErr  error
 }
 
 func (l *probeLayer) RegistryImages(layers.Env) ([]string, error) {
 	return l.images, l.imagesErr
+}
+
+func (l *probeLayer) HostPulledImages(layers.Env) ([]string, error) {
+	return l.hostImages, l.imagesErr
 }
 
 // digestResolverFake records every resolved reference and answers the
@@ -136,6 +142,119 @@ func TestCreateRefusesAnUnpullableDigest(t *testing.T) {
 	if created := prov.createdNames(); len(created) != 0 {
 		t.Errorf("the refused create provisioned %v", created)
 	}
+}
+
+// The build and in-node pull policies differ on an anonymous denial.
+// The host's docker build pulls build inputs with its own credential
+// store, so a registry that gates anonymous reads does not refuse the
+// create — the build may still authenticate; kind nodes pull deployed
+// pins anonymously (previous test), so the same denial fails every
+// rollout and refuses. A confirmed missing digest refuses either way:
+// the pull cannot succeed with credentials or without them.
+func TestCreateTreatsAnAnonymousDenialAsAdvisoryOnlyForHostPulledInputs(t *testing.T) {
+	cfg := testConfig(t, 1, "full")
+	prov := newFakeProvisioner()
+	reg := layers.NewRegistry()
+	gated := "ghcr.io/example/private-builder@sha256:" + deadDigest
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, hostImages: []string{gated}}); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, cfg, reg, prov)
+	client.resolveDigest = (&digestResolverFake{resolutions: map[string]digestcheck.Resolution{gated: digestcheck.Unpullable}}).resolve
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+
+	records, err := client.Create(context.Background())
+	if err != nil {
+		t.Fatalf("an anonymously gated host build input failed the create: %v", err)
+	}
+	if len(records) != 1 || records[0].Name != "p-1" {
+		t.Fatalf("records = %+v, want the one created cluster", records)
+	}
+	if created := prov.createdNames(); !slices.Equal(created, []string{"p-1"}) {
+		t.Errorf("created = %v, want [p-1]", created)
+	}
+
+	// The same digest, missing: actionable either way.
+	missing := &probeLayer{recordingLayer: recordingLayer{name: "one"}, hostImages: []string{gated}}
+	reg2 := layers.NewRegistry()
+	if err := reg2.Register(missing); err != nil {
+		t.Fatal(err)
+	}
+	prov2 := newFakeProvisioner()
+	client2 := newTestClient(t, cfg, reg2, prov2)
+	client2.resolveDigest = (&digestResolverFake{resolutions: map[string]digestcheck.Resolution{gated: digestcheck.Missing}}).resolve
+	_, err = client2.Create(context.Background())
+	if err == nil {
+		t.Fatal("the create with a missing host build input succeeded")
+	}
+	for _, want := range []string{"layer one", gated, "manifest is unknown"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %s", want, err)
+		}
+	}
+	if created := prov2.createdNames(); len(created) != 0 {
+		t.Errorf("the refused create provisioned %v", created)
+	}
+}
+
+// The probes are independent: a stalled first ref holds only its own
+// probe, the later dead pin's refusal returns without waiting behind
+// it, and every planned ref is attempted — a stalled registry cannot
+// consume the others' opportunity to answer.
+func TestCreateReturnsTheFirstConclusiveRefusalWithoutWaitingBehindAStalledProbe(t *testing.T) {
+	cfg := testConfig(t, 1, "full")
+	prov := newFakeProvisioner()
+	reg := layers.NewRegistry()
+	stalled := "quay.io/example/stalled-registry@sha256:" + strings.Repeat("e", 64)
+	dead := "quay.io/example/dead-operator@sha256:" + deadDigest
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{stalled, dead}}); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, cfg, reg, prov)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	client.resolveDigest = func(_ context.Context, ref string) (digestcheck.Resolution, string, error) {
+		if ref == stalled {
+			// The stalled probe announces itself, then holds: the
+			// refusal must not wait for it, and nothing may cancel
+			// its attempt.
+			close(started)
+			<-release
+			return digestcheck.Resolvable, "", nil
+		}
+		return digestcheck.Missing, "seeded", nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.Create(context.Background())
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("the create with a dead pin behind a stalled one succeeded")
+		}
+		for _, want := range []string{dead, "manifest is unknown"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal does not name %q: %s", want, err)
+			}
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refusal waited behind the stalled probe: the probes are not independent")
+	}
+	if created := prov.createdNames(); len(created) != 0 {
+		t.Errorf("the refused create provisioned %v", created)
+	}
+	// Every planned ref is attempted whatever any other registry
+	// does: the stalled probe runs to its hold independently of the
+	// dead one's verdict.
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stalled ref was never attempted: a stalled registry consumed the other probes' opportunity")
+	}
+	close(release)
 }
 
 // Unknown is not a refusal: an outage never fails a create whose pins
@@ -265,8 +384,10 @@ func TestCreateProbesTheDeduplicatedUnion(t *testing.T) {
 }
 
 // The built-in layers' full-profile probe set: the union of every
-// RegistryImages the eight built-ins return, pinned as the preflight's
-// boundary — the deployed pins and the three builders, plus the OLM
+// RegistryImages and HostPulledImages the eight built-ins return,
+// pinned as the preflight's collection boundary — the deployed pins
+// and the three builders (host-pulled: the builders feed a host
+// docker build, whose anonymous denial is advisory), plus the OLM
 // operator image the release's Deployments run, never the kind node
 // image (kind fails fast on it), never the monitoring bundle (create
 // never pulls it), and never the OLM configmap-registry image (no
@@ -274,22 +395,22 @@ func TestCreateProbesTheDeduplicatedUnion(t *testing.T) {
 func TestCreateFullProfileProbesTheBuiltinsPins(t *testing.T) {
 	cfg := testConfig(t, 1, "full")
 	client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
-	// One seeded dead pin refuses the run right after the probe, so
-	// the test observes the probe set without provisioning anything.
-	// The three builder pins (scc-admission, route-shim, monitoring)
-	// carry the same digest today and the probe deduplicates on the
-	// canonical reference, so the union holds 9 unique refs from 11
-	// pins — the count grows on its own the day the builders diverge.
-	resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{
-		monitoringpins.BuilderImage: digestcheck.Missing,
-	}}
-	client.resolveDigest = resolver.resolve
-
-	_, err := client.Create(context.Background())
-	if err == nil {
-		t.Fatal("the seeded dead pin did not refuse the create")
+	plans, err := client.planClusters()
+	if err != nil {
+		t.Fatal(err)
 	}
-	got := resolver.resolved()
+	targets, err := client.collectProbeTargets(plans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(targets))
+	var hostPulled []string
+	for _, tgt := range targets {
+		got = append(got, tgt.ref)
+		if tgt.hostPulled {
+			hostPulled = append(hostPulled, tgt.ref)
+		}
+	}
 	slices.Sort(got)
 	want := []string{
 		olm.DefaultOperatorImage,
@@ -308,6 +429,12 @@ func TestCreateFullProfileProbesTheBuiltinsPins(t *testing.T) {
 	}
 	if len(got) != 9 {
 		t.Errorf("the full-profile probe set carries %d unique refs; update this pin list and the design record when the boundary changes", len(got))
+	}
+	// The three builders share one digest today, so exactly one
+	// host-pulled target exists: the docker build's golang base. Every
+	// deployed pin must carry the stricter anonymous verdict.
+	if !slices.Equal(hostPulled, []string{monitoringpins.BuilderImage}) {
+		t.Errorf("the host-pulled targets = %v, want the builder pin alone", hostPulled)
 	}
 }
 

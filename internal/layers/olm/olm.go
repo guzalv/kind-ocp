@@ -30,6 +30,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -225,25 +226,107 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
+// preflightFetchWindow bounds the preflight's fetch of an overridden
+// release's manifest. Shorter than Apply's fetchRetryWindow: a preflight
+// that cannot read the release is advisory (the image probe is skipped
+// and Apply refetches with its own bounds), while a healthy fetch is
+// single-digit seconds.
+const preflightFetchWindow = 30 * time.Second
+
 // RegistryImages returns the layer's resolved registry images for
 // create's digest preflight: the operator image the release's
-// Deployments run. The default release's image is the compiled mirror
-// (DefaultOperatorImage); an overridden release's image rides its own
-// digest-verified manifests, which nothing can read at plan time, so
-// an override contributes nothing — the verified bytes guard the
-// content, and a dead image surfaces at rollout. The
-// configmap-registry image stays out: no built-in target creates a
-// ConfigMap-based CatalogSource, so a create never pulls it (the
-// staleness gate still resolves the pin).
+// Deployments run, which every rollout waits on. The default
+// release's image is the compiled mirror (DefaultOperatorImage); a
+// non-default release's images ride its own bytes, so the release's
+// olm.yaml — the manifest that carries the Deployments — is fetched
+// through the same bounded retry Apply uses and verified against the
+// settings' reviewed digest before the Deployment images are read out
+// (overrideReleaseImages). The configmap-registry image stays out: no
+// built-in target creates a ConfigMap-based CatalogSource, so a create
+// never pulls it (the staleness gate still resolves the pin).
 func (Layer) RegistryImages(env layers.Env) ([]string, error) {
 	s, err := decodeSettings(env)
 	if err != nil {
 		return nil, err
 	}
-	if s.Version != DefaultVersion {
+	if s.Version == DefaultVersion {
+		return []string{DefaultOperatorImage}, nil
+	}
+	return overrideReleaseImages(env.Log, http.DefaultTransport, s)
+}
+
+// overrideReleaseImages reads the selected non-default release's
+// Deployment images out of its own verified olm.yaml — the compiled
+// mirror belongs to the default release alone, so probing it here
+// would refuse healthy creates when the default's image dies. The
+// fetch runs through fetchManifestWithRetry (bounded by
+// preflightFetchWindow) and the bytes are verified against the
+// settings' reviewed digest before anything is decoded, exactly like
+// Apply. A fetch failure is advisory — the probe holds no verdict on
+// bytes it could not read, and Apply refetches with its own bounds —
+// so it logs and returns no targets; a digest mismatch or a decode
+// failure of verified bytes is a deterministic settings mistake and
+// refuses the create. transport is the injection point the unit tests
+// replay fixtures through.
+func overrideReleaseImages(log *slog.Logger, transport http.RoundTripper, s settings) ([]string, error) {
+	url, err := releaseManifestURL(s.Version, olmManifest)
+	if err != nil {
+		// decodeSettings already validated the version; guard anyway.
+		return nil, err
+	}
+	body, err := fetchManifestWithRetry(context.Background(), transport, url, preflightFetchWindow, fetchRetryInterval)
+	if err != nil {
+		if log != nil {
+			log.Warn("could not read the selected OLM release's manifest at preflight; skipping its image probe (Apply refetches with its own bounds)",
+				"version", s.Version, "reason", err.Error())
+		}
 		return nil, nil
 	}
-	return []string{DefaultOperatorImage}, nil
+	if err := verifyReviewedDigest(s.manifestDigests(), s.Version, olmManifest, body); err != nil {
+		return nil, err
+	}
+	objs, err := kube.DecodeManifests(bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("manifest %s: %w", url, err)
+	}
+	return deploymentImages(objs), nil
+}
+
+// deploymentImages reads the digest-pinned container images the
+// release's Deployment pods pull at rollout — the refs kind nodes
+// pull anonymously. Images without a sha256 digest are skipped: they
+// are not pins, and the probe resolves pins only. The configmap-registry
+// reference never appears: it rides the catalog-operator's args, not a
+// container image, and Apply pins it separately. Duplicates (the
+// release's three Deployments share one image) collapse to one ref,
+// first occurrence kept.
+func deploymentImages(objs []*unstructured.Unstructured) []string {
+	var refs []string
+	seen := make(map[string]bool)
+	for _, obj := range objs {
+		if obj.GetKind() != "Deployment" {
+			continue
+		}
+		for _, field := range []string{"containers", "initContainers"} {
+			raw, _, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", field)
+			if err != nil {
+				continue
+			}
+			for _, c := range raw {
+				container, ok := c.(map[string]any)
+				if !ok {
+					continue
+				}
+				image, _, err := unstructured.NestedString(container, "image")
+				if err != nil || image == "" || !strings.Contains(image, "@sha256:") || seen[image] {
+					continue
+				}
+				seen[image] = true
+				refs = append(refs, image)
+			}
+		}
+	}
+	return refs
 }
 
 // Apply converges the cluster to the pinned OLM release: fetch both
