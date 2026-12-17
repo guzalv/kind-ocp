@@ -145,6 +145,22 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return decodeSettings(env)
 }
 
+// RegistryImages returns the layer's resolved registry images for
+// create's digest preflight: the catalog server and Prometheus the
+// layer deploys, the operator and reloader digests the committed CSV
+// carries, and the exporter build's pinned builder. BundleImage — the
+// content source the committed catalog was extracted from — stays
+// outside: create never pulls it.
+func (Layer) RegistryImages(layers.Env) ([]string, error) {
+	return []string{
+		monitoringpins.CatalogServerImage,
+		monitoringpins.PrometheusImage,
+		monitoringpins.OperatorImagePin.DigestRef(),
+		monitoringpins.ReloaderImagePin.DigestRef(),
+		monitoringpins.BuilderImage,
+	}, nil
+}
+
 // Prerequisites names the layers Apply assumes: the operator installs
 // through OLM (CatalogSource, OperatorGroup, Subscription).
 func (Layer) Prerequisites() []string {

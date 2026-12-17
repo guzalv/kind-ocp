@@ -215,6 +215,20 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
+// RegistryImages returns the layer's resolved registry images for
+// create's digest preflight: the one pinned image the release's
+// manifests leave floating. The release's own operator images ride
+// its digest-verified manifests and stay outside the preflight: they
+// are verified content, not layer settings, and their bytes arrive
+// checked.
+func (Layer) RegistryImages(env layers.Env) ([]string, error) {
+	s, err := decodeSettings(env)
+	if err != nil {
+		return nil, err
+	}
+	return []string{s.ConfigmapRegistryImage}, nil
+}
+
 // Apply converges the cluster to the pinned OLM release: fetch both
 // release manifests, close the release's floating image references,
 // server-side apply the CRDs, wait for them to be Established, apply

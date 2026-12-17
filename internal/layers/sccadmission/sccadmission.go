@@ -161,6 +161,18 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
+// RegistryImages returns the layer's resolved registry images for
+// create's digest preflight: the webhook build's pinned builder — the
+// image's only pinned external input; the webhook itself is built
+// locally from scratch and never pulled.
+func (Layer) RegistryImages(env layers.Env) ([]string, error) {
+	s, err := decodeSettings(env)
+	if err != nil {
+		return nil, err
+	}
+	return []string{s.BuilderImage}, nil
+}
+
 // Apply builds the webhook image from the embedded source
 // (digest-pinned builder), loads it into the cluster, then converges
 // the cluster side: namespaces, TLS secret, Deployment, Service, and

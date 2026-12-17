@@ -124,6 +124,14 @@ func (Layer) Prerequisites() []string {
 // buildx plugin only for layers that build.
 func (Layer) BuildsImages() {}
 
+// RegistryImages returns the layer's resolved registry images for
+// create's digest preflight: the controller build's pinned builder.
+// The builder is the layer's own digest pin, not a setting, so the
+// probe always reads the compiled constant.
+func (Layer) RegistryImages(layers.Env) ([]string, error) {
+	return []string{DefaultBuilderImage}, nil
+}
+
 // Apply builds the controller image from the embedded source
 // (digest-pinned builder), loads it into the cluster, then converges
 // the cluster side: namespaces, the ServiceAccount, the scoped RBAC,

@@ -377,6 +377,18 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
+// RegistryImages returns the layer's resolved registry images for
+// create's digest preflight: the effective operator image and its
+// kube-rbac-proxy sidecar — the compiled pins or the configured
+// images.operator and images.kubeRbacProxy overrides.
+func (Layer) RegistryImages(env layers.Env) ([]string, error) {
+	s, err := decodeSettings(env)
+	if err != nil {
+		return nil, err
+	}
+	return []string{s.Images.Operator, s.Images.KubeRbacProxy}, nil
+}
+
 // Prerequisites names the layers Apply assumes: the config and
 // machineconfiguration CRDs, the master node label the operand's node
 // controller needs, and the service-ca signer that mints the

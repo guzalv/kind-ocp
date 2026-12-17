@@ -199,6 +199,18 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
+// RegistryImages returns the layer's resolved registry images for
+// create's digest preflight: the effective operator image — the
+// compiled pin or the configured images.operator override — which the
+// operator Deployment and its operand both run.
+func (Layer) RegistryImages(env layers.Env) ([]string, error) {
+	s, err := decodeSettings(env)
+	if err != nil {
+		return nil, err
+	}
+	return []string{s.Images.Operator}, nil
+}
+
 // Prerequisites names the layers Apply assumes: the servicecas and
 // config CRDs its objects are, and the SCC UID injection its operand
 // pods need at admission (a webhook that arrives after the pod was

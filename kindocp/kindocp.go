@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/stackrox/kind-ocp/config"
 	"github.com/stackrox/kind-ocp/internal/builtin"
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
 	"github.com/stackrox/kind-ocp/internal/kube"
 	kindprov "github.com/stackrox/kind-ocp/internal/provider/kind"
 	"github.com/stackrox/kind-ocp/internal/state"
@@ -72,6 +74,14 @@ type Client struct {
 	// force a creator/verifier skew; production callers get
 	// internal/version.Version().
 	verifierVersion string
+
+	// resolveDigest classifies one digest-pinned image reference for
+	// create's preflight (probePinnedImages). A field so tests
+	// substitute fakes; production gets internal/digestcheck's
+	// resolution over its bounded fetcher — the same resolution
+	// tools/check-pins' existence gate reads, so the gate and the
+	// probe cannot disagree.
+	resolveDigest func(ctx context.Context, ref string) (digestcheck.Resolution, string, error)
 }
 
 // New builds a Client and opens the per-prefix state store. The prefix is
@@ -111,6 +121,9 @@ func New(opts Options) (*Client, error) {
 		clientset:       kube.NewClientset,
 		proofClientset:  kube.NewRestrictedClientset,
 		verifierVersion: version.Version(),
+		resolveDigest: func(ctx context.Context, ref string) (digestcheck.Resolution, string, error) {
+			return digestcheck.Resolve(ctx, digestcheck.NewFetcher(http.DefaultTransport), ref)
+		},
 	}, nil
 }
 
@@ -185,6 +198,15 @@ func (c *Client) Create(ctx context.Context) ([]Record, error) {
 	// selected layer builds images; pure-reuse runs are probed too, since
 	// layers rebuild their images on every apply.
 	if err := c.checkBuildPrereq(ctx, plans); err != nil {
+		return nil, err
+	}
+	// The digest preflight: every digest-pinned registry image the
+	// planned layers deploy or build from is resolved once, here, so
+	// a pin whose bytes the registry garbage-collected refuses the
+	// create in seconds instead of failing a rollout many minutes in.
+	// Pure-reuse runs are probed too, for the same reason the build
+	// prerequisite is: layers redeploy their images on every apply.
+	if err := c.probePinnedImages(ctx, plans); err != nil {
 		return nil, err
 	}
 	// The store root is ensured — and the boundary verified — once before
@@ -293,6 +315,73 @@ func (c *Client) checkBuildPrereq(ctx context.Context, plans []clusterPlan) erro
 		// escape.
 		return fmt.Errorf("the selected layer(s) %s build images: %w — otherwise use a profile that builds nothing (for example minimal)",
 			strings.Join(building, ", "), err)
+	}
+	return nil
+}
+
+// probePinnedImages is the create-time digest preflight: every
+// digest-pinned registry image the planned layers deploy or build
+// from is resolved once per invocation, before the first cluster is
+// provisioned, so a pin whose bytes the registry garbage-collected
+// refuses the create in seconds — naming the layer and the digest —
+// instead of failing a rollout 15-20 minutes in. The kind node image
+// stays outside: kind itself fails fast on it. Unknown (outage, 5xx,
+// network) is not a refusal: the probe never fails a create whose
+// pins resolve. The plans are unioned across clusters, like every
+// other planClusters-validated input, so a dead pin fails the run
+// before any cluster exists.
+func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) error {
+	type target struct {
+		layer string
+		ref   string
+	}
+	var targets []target
+	seen := make(map[string]bool)
+	for _, plan := range plans {
+		env := layers.Env{Settings: c.cfg.Layers, LayerNames: plan.layerNames}
+		for _, name := range plan.layerNames {
+			l, ok := c.reg.Get(name)
+			if !ok {
+				// planClusters already validated this; guard anyway.
+				return fmt.Errorf("layer %s is not registered", name)
+			}
+			prober, ok := l.(layers.RegistryImageLayer)
+			if !ok {
+				continue
+			}
+			refs, err := prober.RegistryImages(env)
+			if err != nil {
+				return fmt.Errorf("layer %s: resolving its pinned images: %w", name, err)
+			}
+			for _, ref := range refs {
+				if seen[ref] {
+					continue
+				}
+				seen[ref] = true
+				targets = append(targets, target{layer: name, ref: ref})
+			}
+		}
+	}
+	var dead []string
+	for _, t := range targets {
+		resolution, reason, err := c.resolveDigest(ctx, t.ref)
+		if err != nil {
+			// A malformed reference the settings validation did not
+			// already refuse: a layer bug, not an upstream state.
+			return fmt.Errorf("layer %s: %w", t.layer, err)
+		}
+		switch resolution {
+		case digestcheck.Missing:
+			dead = append(dead, fmt.Sprintf("layer %s pins %s, which no longer resolves — the registry answers that the manifest is unknown (404)", t.layer, t.ref))
+		case digestcheck.Unpullable:
+			dead = append(dead, fmt.Sprintf("layer %s pins %s, which is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously", t.layer, t.ref))
+		case digestcheck.Unknown:
+			c.log.Warn("could not classify a pinned image digest; continuing (an outage is not a refusal)", "layer", t.layer, "ref", t.ref, "reason", reason)
+		}
+	}
+	if len(dead) > 0 {
+		return fmt.Errorf("%d pinned image digest(s) the planned layers deploy no longer resolve at their registry — every create using them fails at rollout, and this preflight caught it before anything was provisioned. Re-pin the image on main (docs/maintenance.md); a released kind-ocp's pins are frozen, so consumers upgrade to a newer release:\n%s",
+			len(dead), strings.Join(dead, "\n"))
 	}
 	return nil
 }

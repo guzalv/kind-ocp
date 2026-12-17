@@ -50,6 +50,24 @@ type ImageBuildingLayer interface {
 	BuildsImages()
 }
 
+// RegistryImageLayer is an optional capability of Layer: the
+// digest-pinned registry image references the layer's Apply pulls
+// from a registry — images it deploys onto the cluster or builds
+// from — after settings resolution. create probes them once per
+// invocation, before the first cluster is provisioned, so a pin whose
+// bytes the registry garbage-collected refuses the create in seconds
+// naming the layer and the digest, instead of failing a rollout many
+// minutes in. The Env carries the same Settings and LayerNames
+// inputs Apply decodes from; cluster fields are unset, and
+// implementations must not touch a cluster. An out-of-tree layer that
+// pulls registry images without the marker silently skips the
+// preflight for them.
+type RegistryImageLayer interface {
+	// RegistryImages returns the layer's resolved digest-pinned image
+	// references.
+	RegistryImages(env Env) ([]string, error)
+}
+
 // SettingsValidatingLayer is an optional capability of Layer: the
 // layer's config-file section, validated before anything is
 // provisioned. create calls ValidateSettings for every selected layer

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
+
 	"context"
 	"strings"
 	"testing"
@@ -43,7 +45,7 @@ const fixtureManifestBody = "canned existence fixture body"
 type fixtureProbe struct {
 	url    string
 	repo   string
-	auth   registryAuth
+	auth   digestcheck.Auth
 	target pinnedImage
 }
 
@@ -52,11 +54,14 @@ func fixtureManifestURLs(t *testing.T) []fixtureProbe {
 	targets := fixtureTargets()
 	out := make([]fixtureProbe, 0, len(targets))
 	for _, target := range targets {
-		url, repo, reg, err := pinnedDigestURL(target.ref)
+		url, repo, auth, err := digestcheck.PinnedDigestURL(target.ref)
 		if err != nil {
 			t.Fatalf("the fixture pin %q does not parse: %v", target.ref, err)
 		}
-		out = append(out, fixtureProbe{url: url, repo: repo, auth: reg.auth, target: target})
+		if auth == nil {
+			t.Fatalf("the fixture pin %q carries no handshake", target.ref)
+		}
+		out = append(out, fixtureProbe{url: url, repo: repo, auth: *auth, target: target})
 	}
 	return out
 }
@@ -73,7 +78,7 @@ func TestCheckImageDigestsHandshakeSequence(t *testing.T) {
 			{status: 401, body: `{"errors":[{"code":"UNAUTHORIZED"}]}`},
 			{status: 200, body: manifestWithLayers(fixtureManifestBody + " " + p.repo)},
 		}
-		files[anonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("fixture-anonymous-token")}
+		files[digestcheck.AnonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("fixture-anonymous-token")}
 	}
 	tr := &fakeTransport{queues: queues, files: files}
 	c, _ := existenceTestClient(tr)
@@ -108,7 +113,7 @@ func TestCheckImageDigestsHandshakeSequence(t *testing.T) {
 	// Every registry's token request went to its own endpoint with the
 	// repository's pull scope.
 	for _, p := range fixtureManifestURLs(t) {
-		if !tr.requested(anonymousTokenURL(p.auth, p.repo)) {
+		if !tr.requested(digestcheck.AnonymousTokenURL(p.auth, p.repo)) {
 			t.Errorf("the %s read never requested its registry's anonymous token", p.target.what)
 		}
 	}
@@ -159,7 +164,7 @@ func TestCheckImageDigestsMissingFailsNamingThePin(t *testing.T) {
 		},
 	}
 	files := map[string]fakeResponse{
-		anonymousTokenURL(urls[1].auth, urls[1].repo): {status: 200, body: quayTokenJSON("t")},
+		digestcheck.AnonymousTokenURL(urls[1].auth, urls[1].repo): {status: 200, body: quayTokenJSON("t")},
 	}
 	tr := &fakeTransport{queues: queues, files: files}
 	c, _ := existenceTestClient(tr)
@@ -203,7 +208,7 @@ func TestCheckImageDigestsUnpullableAfterTheHandshake(t *testing.T) {
 			// The challenged target: direct 401, token granted, retry
 			// still 401 — the token carries no pull action.
 			queues[p.url] = []fakeResponse{{status: 401}, {status: 401}}
-			files[anonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("grants-nothing")}
+			files[digestcheck.AnonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("grants-nothing")}
 			continue
 		}
 		files[p.url] = fakeResponse{status: 200, body: manifestWithLayers(fixtureManifestBody)}
@@ -267,7 +272,7 @@ func TestCheckImageDigestsBrokenAuthEndpointIsUnknown(t *testing.T) {
 		urls[0].url: {{status: 401}},
 	}
 	files := map[string]fakeResponse{
-		anonymousTokenURL(urls[0].auth, urls[0].repo): {status: 503, body: "down"},
+		digestcheck.AnonymousTokenURL(urls[0].auth, urls[0].repo): {status: 503, body: "down"},
 	}
 	tr := &fakeTransport{queues: queues, files: files}
 	c, sleeper := existenceTestClient(tr)
@@ -344,7 +349,7 @@ func TestExistenceTargetsParse(t *testing.T) {
 		t.Fatalf("the production table carries %d targets, want at least the 15 singly-named constants (the ImagePins tables append more)", len(targets))
 	}
 	for _, target := range existenceTargets() {
-		if _, _, _, err := pinnedDigestURL(target.ref); err != nil {
+		if _, _, _, err := digestcheck.PinnedDigestURL(target.ref); err != nil {
 			t.Errorf("the production pin %q does not parse: %v", target.ref, err)
 		}
 	}
@@ -362,7 +367,7 @@ func TestRunFailsWhenAPinnedDigestIsMissing(t *testing.T) {
 	var flipped string
 	for _, target := range existenceTargets() {
 		if target.what == "internal/layers/serviceca (OperatorImage)" {
-			url, _, _, err := pinnedDigestURL(target.ref)
+			url, _, _, err := digestcheck.PinnedDigestURL(target.ref)
 			if err != nil {
 				t.Fatalf("the real pin %q does not parse: %v", target.ref, err)
 			}

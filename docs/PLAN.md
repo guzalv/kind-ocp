@@ -46,6 +46,7 @@ provider/                public Provisioner interface (future runtimes plug in h
 internal/provider/kind/  kind-as-library implementation
 internal/state/          per-prefix state root, permissions, cluster records (internal: create results surface through kindocp.Record)
 internal/kube/           k8s helpers: REST config, SSA apply, CRD/deployment waits, node readiness, cluster instance ID
+internal/digestcheck/    the four-state digest resolution create's preflight and check-pins' existence gate share
 internal/shell/          POSIX shell quoting for printed command lines
 internal/layers/<name>/  the builtin layer implementations
 internal/builtin/        builtin.go — registers builtin layers (the ONLY file touched when adding a layer)
@@ -732,7 +733,18 @@ concurrency-safe by design (an already-exists creation error is
 tolerated), and the Docker daemon deduplicates concurrent pulls of the
 same digest, so a sequential first cluster would shield nothing — and
 a failure in any cluster, cluster 1 included, stops nothing. Before
-the fan-out, create checks cancellation, then ensures the state root once
+the fan-out, create checks cancellation, then runs the digest
+preflight (`internal/digestcheck`, the same four-state resolution the
+staleness job's existence gate reads): every digest-pinned registry
+image the planned layers deploy or build from — read through the
+optional `layers.RegistryImageLayer` capability, after settings
+resolution, so a mirror override is what gets probed — is resolved
+once per invocation. Missing or not-anonymously-pullable refuses the
+create naming the layer and the digest, before anything is
+provisioned; an unclassifiable registry (outage, 5xx) is a logged
+warning, never a refusal — the probe never fails a create whose pins
+resolve. The kind node image stays outside the probe (kind itself
+fails fast on it). create then ensures the state root once
 (the discipline `state.walk` prescribes for concurrent creation — and
 the boundary check the host tune runs behind, so a run whose state
 root is refused never changed host settings on its way to failing),
@@ -1183,6 +1195,10 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **Validate the requested feature set before provisioning (review must-3).** Done — history: docs/agent-worklog/review-findings-hardening.md.
 - [x] **Reproducible explicitly-selected inputs (review should-7).** Done — standing behavior: reference.md's Configuration; history: docs/agent-worklog/review-findings-hardening.md.
 - [x] **Atomic record.json writes (review should-8).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [ ] **Consumer-action wishlist item 1: release-tag pin coverage + create-time digest preflight.** Consumers pin released tags through `kind_ocp_version`, but `make check-pins` resolves only the checked-out tree: v0.4.2's dead machine-config digest stayed invisible while the v0.4.3-defaults self-test ran green, and a dead digest otherwise surfaces as a 15-20m rollout timeout. History: docs/agent-worklog/pin-liveness.md.
+  - [x] Increment 1 — shared digest resolution + create preflight (gap b): `internal/digestcheck` owns the one four-state resolution (resolvable / missing / not-anonymously-pullable / unknown) over quay.io, ghcr.io, docker.io, moved out of tools/check-pins so the gate and the probe cannot disagree; the `layers.RegistryImageLayer` capability (the ImageBuildingLayer pattern) exposes each selected layer's resolved digest-pinned registry images, and create probes their union once per invocation before the first cluster is provisioned — missing or not-anonymously-pullable refuses the create naming layer and digest, unknown logs and proceeds. Kind node image stays outside (kind fails fast on it); monitoring's BundleImage stays outside (create never pulls it). AC: fakes cover the four states and the handshake; a fake-provisioner test proves the refusal happens with zero provisioning; a live create with a dead-digest override refuses in seconds; healthy-path probe cost measured, single-digit seconds. Done 2026-12-17: 11 pins / 9 unique refs on a full-profile create (the three builders share one digest), refusal observed at 1.2s live, healthy probe 1.86s live; history: docs/agent-worklog/pin-liveness.md.
+  - [ ] Increment 2 — release-tag pin coverage in check-pins (gap a): auto-discover every v* tag from the GitHub API at run time (the daily job's checkout is shallow and tagless; both module eras covered uniformly), extract each tag's full host/repo@sha256:<64hex> refs from its own non-test Go source (tarball + string-literal scan — comments and bare provenance digests stay out, the main-tree gate's boundary), resolve them through the shared `internal/digestcheck` resolution deduped across tags, and report one entry per tag naming tag, source file, digest; missing or unpullable in any tag fails the run fail-loud, an uncheckable tag reports unknown with the reason. AC: fake-transport tests for discovery, extraction, fail-loud; the live `make check-pins` exits non-zero naming v0.4.2's origin-machine-config-operator digest while main's entries stay current; the whole run stays inside the 15-minute budget.
+  - [ ] Increment 3 — standing docs: maintenance.md's check-pins section records the per-tag coverage; the consumer design record's failure-mode paragraph gains the preflight (the remedy for a released tag's dead pin is a new kind-ocp release, never an action change) and its stale v0.4.2 open item closes. AC: docs-only, no behavior change.
 - [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
 - [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.
 - [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** Done — history: docs/agent-worklog/review-findings-hardening.md.

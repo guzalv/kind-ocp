@@ -120,6 +120,13 @@ func (c *boundedClient) get(ctx context.Context, rawURL string) ([]byte, error) 
 	return c.getWith(ctx, rawURL, "")
 }
 
+// Get makes boundedClient satisfy internal/digestcheck's Fetcher: the
+// same bounded read the source checks run, with the Accept and
+// Authorization headers the registry handshake passes back.
+func (c *boundedClient) Get(ctx context.Context, rawURL, accept, authorization string) ([]byte, error) {
+	return c.getAuthorized(ctx, rawURL, accept, authorization)
+}
+
 // getWith is get with one optional Accept header — the registry API
 // asks clients to name the manifest types they understand, so the
 // registry cannot pick a schema the caller does not parse.
@@ -310,6 +317,12 @@ type fetchStatusError struct {
 func (e *fetchStatusError) Error() string {
 	return fmt.Sprintf("fetching %s: unexpected status %d", e.url, e.status)
 }
+
+// StatusCode implements internal/digestcheck's StatusCoder, so the
+// shared resolution can tell a deterministic registry answer (404,
+// 401) from an outage and classify it — the same classification
+// create's preflight runs.
+func (e *fetchStatusError) StatusCode() int { return e.status }
 
 // wait sleeps for one retry's backoff; a cancelled context ends the
 // retry loop with the caller's own error, not the last fetch's.
