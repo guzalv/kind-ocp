@@ -16,9 +16,10 @@ import (
 // every create, so its bounds are the create's: fast failures,
 // nothing a registry serves can park the create, no credential, no
 // upstream text in diagnostics. The discipline mirrors the staleness
-// client: every destination is absolute https without userinfo (a
-// mirror override names its own host; the probe adds nothing the
-// create's own image pulls do not already reach), redirects are
+// client: every destination is absolute https without userinfo (the
+// destinations are the reviewed registries' fixed endpoints; the
+// probe adds nothing the create's own image pulls do not already
+// reach), redirects are
 // refused outright — manifest reads never redirect, so a redirecting
 // answer reads unknown, never existence — the Referer net/http derives
 // is deleted, and bodies are size-capped. One bounded attempt per

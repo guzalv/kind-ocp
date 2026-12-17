@@ -22,13 +22,12 @@
 // docker.io — the last also pinned by its API host spelling,
 // registry-1.docker.io) get the full anonymous token handshake their
 // 401 challenges resolve through. They are also the reviewed hosts:
-// kindocp's create preflight reads a reference on any other host — a
-// layer setting's mirror override — only when its config opts in
-// (ReviewedRefHost); check-pins keeps reading every host, because the
-// tree's own pins are reviewed by being committed. A challenge from a
-// host outside the table reads unknown, because the probe holds no
-// handshake constants for it and a refusal would fail a create whose
-// images pull fine.
+// kindocp's create preflight reads no reference on any other host
+// (ReviewedRefHost), while check-pins keeps reading every host,
+// because the tree's own pins are reviewed by being committed. A
+// challenge from a host outside the table reads unknown, because the
+// probe holds no handshake constants for it and a refusal would fail
+// a create whose images pull fine.
 //
 // References are normalized the way the image pullers read them,
 // before the request URL and before any deduplication: a name with no
@@ -44,10 +43,11 @@
 // docker.io/library/golang, whatever the shared API endpoint
 // answers). Before any request URL is built, the split name is
 // validated against the pullers' reference grammar (hostPattern,
-// pathComponentPattern): a name that could steer the request's path
-// or query — a "?", a "#", an uppercase repository, a malformed port
-// — is a broken repo-side pin or a settings mistake and comes back as
-// an error, never a classification, exactly like a missing digest.
+// pathComponentPattern, tagPattern): a name that could steer the
+// request's path or query — a "?", a "#", an uppercase repository, a
+// malformed port, an empty tag — is a broken repo-side pin or a
+// settings mistake and comes back as an error, never a
+// classification, exactly like a missing digest.
 //
 // Reads go through the Fetcher interface: check-pins passes its
 // bounded client, create passes this package's own bounded fetcher
@@ -131,6 +131,10 @@ const (
 var (
 	hostPattern          = regexp.MustCompile(`^(?:\[[0-9A-Fa-f:.]+\]|` + hostLabel + `(?:\.` + hostLabel + `)*)(?::[0-9]+)?$`)
 	pathComponentPattern = regexp.MustCompile(`^` + pathComponentAlt + `$`)
+	// tagPattern is the pullers' tag grammar: one word of word
+	// characters, periods, and hyphens, at most 128 characters. An
+	// empty tag matches nothing, so `repo:@sha256:…` is refused.
+	tagPattern = regexp.MustCompile(`^\w[\w.-]{0,127}$`)
 )
 
 // Auth is one registry's anonymous-read shape: the endpoint and
@@ -176,9 +180,8 @@ func AuthFor(host string) (Auth, bool) {
 // one of the reviewed registries — the hosts whose handshake
 // constants this package carries, the only hosts create's preflight
 // may read automatically. A reference on any other host is a layer
-// setting's mirror override: kindocp probes it only when the config
-// opts in (probeMirrorRegistries), because a configured name must not
-// direct HTTPS requests from the CLI machine to an arbitrary host,
+// setting's mirror override, and kindocp never probes it: the same
+// config file that names the reference would be its only approval,
 // and a verdict from the CLI's network path is not authoritative for
 // the nodes' own pulls. Malformed references error, per parsePinned.
 func ReviewedRefHost(ref string) (bool, error) {
@@ -253,7 +256,14 @@ func parsePinned(ref string) (host, path, hex string, err error) {
 	// A tag riding along in the pin is display provenance; the digest
 	// addresses the content. Tags only appear after the repository's
 	// last path segment, and none of the pinned hosts carries a port.
+	// The tag is validated before it is stripped: an unpullable
+	// spelling (`repo:@sha256:…`) must not be probed as the different,
+	// valid reference the strip would leave, green-lighting a form the
+	// rollout then refuses.
 	if i := strings.LastIndex(name, ":"); i >= 0 && !strings.Contains(name[i:], "/") {
+		if !tagPattern.MatchString(name[i+1:]) {
+			return "", "", "", fmt.Errorf("the pinned image reference %q is not a pullable image name: %q is not a valid tag (a word of alphanumerics, underscores, periods, and hyphens)", ref, name[i+1:])
+		}
 		name = name[:i]
 	}
 	first, rest, hasRest := strings.Cut(name, "/")

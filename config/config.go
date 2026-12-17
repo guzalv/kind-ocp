@@ -33,15 +33,6 @@ type File struct {
 	Clusters      map[string]ClusterOverride `yaml:"clusters"`
 	Profiles      map[string]Profile         `yaml:"profiles"`
 	Layers        map[string]yaml.Node       `yaml:"layers"`
-	// ProbeMirrorRegistries opts create's digest preflight in to read
-	// image overrides hosted outside the reviewed registries (quay.io,
-	// ghcr.io, docker.io) — and to trust what it reads there. A mirror
-	// is the consumer's trust decision: without the opt-in the
-	// preflight issues no request to it and treats its pins as
-	// advisory. Config-file only, deliberately: an opt-in that changes
-	// what kind-ocp will refuse a create over belongs to the reviewed
-	// file, not to a transient environment value.
-	ProbeMirrorRegistries bool `yaml:"probeMirrorRegistries"`
 }
 
 // Timeouts carries wait timeouts. Durations are YAML strings ("5m") to
@@ -78,8 +69,6 @@ type Config struct {
 	Clusters      map[string]ClusterOverride
 	Profiles      map[string]Profile
 	Layers        map[string]yaml.Node
-	// ProbeMirrorRegistries carries File's opt-in; see there.
-	ProbeMirrorRegistries bool
 }
 
 // TimeoutsConfig is the resolved form of Timeouts.

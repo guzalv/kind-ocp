@@ -114,7 +114,6 @@ count: 2
 profile: full               # full | minimal | a custom profile below
 kindNodeImage: ""           # default: the pinned node image in config/defaults.go
 stateRoot: ""               # default: ${XDG_STATE_HOME:-~/.local/state}/kind-ocp
-probeMirrorRegistries: false  # opt the digest preflight into reading mirror-hosted image overrides
 timeouts:
   nodeReady: 5m
 clusters:                   # per-cluster overrides, keyed by full cluster name
@@ -195,16 +194,14 @@ and a non-pullable override fails the rollout naming it.
 its registry before anything is provisioned, converting a dead-digest
 rollout failure into a fast refusal naming the layer, the reference,
 and the remedy. The preflight reads the reviewed registries only —
-quay.io, ghcr.io, and Docker Hub — plus every reference the compiled
-pins name. An override on any other host (your own registry, a
-mirror) is not read unless the config opts in with
-`probeMirrorRegistries: true`: the preflight issues no request to a
-host nobody reviewed, and its verdict for that pin stays advisory
-(a warning, never a refusal), because the machine running kind-ocp
-may reach a registry the kind nodes cannot, and the reverse. With
-the opt-in the mirror is probed and its verdict is authoritative.
-Every override must be a pullable image name — the pullers'
-reference grammar — or the create refuses it before any request.
+quay.io, ghcr.io, and Docker Hub. An override on any other host (your
+own registry, a mirror) is never read: the config file that names it
+is not a review of its host, so no request leaves the machine, and
+the pin stays advisory — a warning, never a refusal — because the
+machine running kind-ocp may reach a registry the kind nodes cannot,
+and the reverse. Every override must be a pullable image name — the
+pullers' reference grammar — or the create refuses it before any
+request.
 
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles

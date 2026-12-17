@@ -687,34 +687,3 @@ func TestResolveTimeouts(t *testing.T) {
 		t.Fatal("expected an error for an invalid duration")
 	}
 }
-
-// The mirror-probe opt-in is config-file only and never defaulted on:
-// absent stays false, an explicit true carries into the resolved
-// Config (and into the Clone kindocp snapshots), and a typo'd key is
-// refused by strict decoding.
-func TestResolveProbeMirrorRegistries(t *testing.T) {
-	cfg, err := Resolve(Flags{}, Env{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ProbeMirrorRegistries {
-		t.Error("the default config probes mirror registries; the opt-in must default off")
-	}
-
-	file := writeConfig(t, "probeMirrorRegistries: true\n")
-	cfg, err = Resolve(Flags{ConfigPath: strPtr(file)}, Env{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.ProbeMirrorRegistries {
-		t.Error("an explicit probeMirrorRegistries: true did not reach the resolved config")
-	}
-	if !cfg.Clone().ProbeMirrorRegistries {
-		t.Error("Clone dropped the opt-in")
-	}
-
-	file = writeConfig(t, "probeMirrorRegistries: yes-please\n")
-	if _, err := Resolve(Flags{ConfigPath: strPtr(file)}, Env{}); err == nil {
-		t.Fatal("expected an error for a non-boolean probeMirrorRegistries")
-	}
-}

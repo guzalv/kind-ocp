@@ -401,8 +401,8 @@ func selectedLayers(plans []clusterPlan) []string {
 // certain failure the probe converts into a fast refusal; an existing
 // cluster's layers re-apply over images its nodes may already hold
 // (the service-ca operator runs IfNotPresent), and a registry refusal
-// alone is not proof that a reconcile can converge — those plans are
-// not probed at all. A provider that cannot list its clusters
+// alone is not proof that a reconcile cannot converge — those plans
+// are not probed at all. A provider that cannot list its clusters
 // returns the listing error: freshness is never guessed, and
 // treating an unknown cluster as fresh would refuse a healthy
 // reconcile over pins it may never pull. The list and the provider's
@@ -421,13 +421,13 @@ func selectedLayers(plans []clusterPlan) []string {
 // probe, and where one canonical ref is both host-pulled and
 // deployed, the deployed use governs regardless of arrival order —
 // the same registry fact then refuses instead of warning, and the
-// deployed layer names the refusal. The probe reads a reference on
-// any host outside the reviewed registries (quay.io, ghcr.io,
-// docker.io — digestcheck.ReviewedRefHost) only when the config opts
-// in (ProbeMirrorRegistries): without the opt-in such a reference —
-// a layer setting's mirror override — is never read, and its pin
-// stays advisory (a configured name must not direct CLI egress, and
-// a verdict from the CLI's network path is not the nodes').
+// deployed layer names the refusal. The probe never reads a
+// reference on a host outside the reviewed registries (quay.io,
+// ghcr.io, docker.io — digestcheck.ReviewedRefHost): such a
+// reference — a layer setting's mirror override — stays advisory
+// whatever its pull policy (the config file that names it is not a
+// review of its host, a configured name must not direct CLI egress,
+// and a verdict from the CLI's network path is not the nodes').
 //
 // Unknown (outage, 5xx, network) is not a refusal: the probe never
 // fails a create whose pins resolve. The first conclusive refusal —
@@ -547,17 +547,17 @@ func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) err
 					// contract.
 					return fmt.Errorf("layer %s: %w", res.layer, err)
 				}
-				if !reviewed && !c.cfg.ProbeMirrorRegistries {
-					// A configured reference must not direct HTTPS
-					// requests from this machine to a host nobody
-					// reviewed, and a verdict read over the CLI's
-					// network path is not authoritative for the
-					// nodes' own pulls — so the preflight issues no
-					// request and holds no verdict: the target stays
-					// advisory whatever its pull policy.
+				if !reviewed {
+					// The config file that names a mirror override is
+					// not a review of its host: a configured reference
+					// must not direct HTTPS requests from this machine,
+					// and a verdict read over the CLI's network path is
+					// not authoritative for the nodes' own pulls — so
+					// the preflight issues no request and holds no
+					// verdict: the target stays advisory whatever its
+					// pull policy.
 					c.log.Warn("a pinned image lives on a registry host outside the reviewed set (quay.io, ghcr.io, docker.io); the preflight did not read it — continuing",
-						"layer", res.layer, "ref", img.Ref,
-						"optIn", "probeMirrorRegistries: true in the config file lets the preflight read mirror hosts and trust their verdicts")
+						"layer", res.layer, "ref", img.Ref)
 					t.decided = true
 					t.resolution = digestcheck.Unknown
 					continue
@@ -658,11 +658,12 @@ func (c *Client) customNodeImage() bool {
 }
 
 // refuseDeadPin renders the preflight's one conclusive refusal: the
-// layer, the reference, why it failed, and the remedy. One refusal, not
-// an aggregate: a confirmed failure returns without waiting for the
-// remaining probes.
+// layer, the reference, why it failed, and the remedy — the override
+// remedy first, because an upgrade never clears a configured
+// override. One refusal, not an aggregate: a confirmed failure
+// returns without waiting for the remaining probes.
 func (c *Client) refuseDeadPin(t probeTarget, why string) error {
-	return fmt.Errorf("layer %s pins %s, %s. Every create using this pin fails at rollout, and this preflight caught it before anything was provisioned. Re-pin the image on main (docs/maintenance.md); a released kind-ocp's pins are frozen, so consumers upgrade to a newer release",
+	return fmt.Errorf("layer %s pins %s, %s. Every create using this pin fails at rollout, and this preflight caught it before anything was provisioned. If the reference is a configured override, replace it with a live digest or drop the setting so the compiled pin applies — an upgrade never clears an override. A compiled pin is re-pinned on main (docs/maintenance.md); a released kind-ocp's pins are frozen, so consumers upgrade to a newer release",
 		t.layer, t.ref, why)
 }
 

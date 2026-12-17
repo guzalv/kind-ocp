@@ -7,6 +7,70 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 review rework, round 7: mirror probing removed, the riding tag validated before stripping (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The review's two P1s on 02aa436, plus its P2s:
+
+- **Mirror probing removed** (`probeMirrorRegistries` is gone —
+  config.File, config.Config, resolve, kindocp, reference.md, PLAN
+  §3.5, the PinnedImageLayer comment): the same YAML file supplies a
+  mirror override and grants its probe, which is no separation, and a
+  CLI-side verdict could block a create whose nodes pull from a
+  different endpoint. A reference on a host outside the reviewed set
+  (digestcheck.ReviewedRefHost) is always skipped: one warning naming
+  layer and ref, no request, the pin advisory whatever its pull
+  policy. The key was branch-only (never released), so its removal
+  breaks no consumer config; strict decoding now refuses a stale
+  `probeMirrorRegistries:` key like any other unknown field.
+- **The riding tag is validated before it is stripped**
+  (digestcheck.parsePinned): `repo:@sha256:<valid>` passed the
+  settings regex, the preflight stripped the empty tag and probed the
+  different, valid reference, and the configured spelling reached
+  rollout to fail as docker's "invalid reference format". The tag
+  must now match the pullers' grammar (`\w[\w.-]{0,127}`) or the
+  reference is an error before any request — the empty tag included;
+  valid `repo:tag@sha256:…` forms and port hosts keep working.
+- **P2s:** the dead-pin refusal names the override remedy first
+  (replace or drop the override — an upgrade never clears it) before
+  the re-pin-on-main / newer-release remedy; the reconcile comment's
+  inversion fixed ("not proof that a reconcile cannot converge",
+  matching PLAN §3.5); the advisory-merge preflight test runs under a
+  cancellable context so a failing assertion releases its fake
+  collectors.
+
+### Testing / verification
+- digestcheck: empty-tag and invalid-tag cases run over the
+  rejecting transport (a request would classify Unknown and fail the
+  error assertion); the existing alias tests keep proving valid
+  `tag@sha256` forms and port hosts.
+- kindocp: `TestCreateProbesTheResolvedSettings` probes a reviewed
+  registry's dead override (the refusal path with no opt-in
+  involved); `TestCreateSkipsAMirrorOverride` (renamed) keeps the
+  zero-resolver-calls proof.
+- Battery: `go test ./...` 46 packages green; vet/gofmt clean;
+  `make lint` 0 issues; `-race -count=2` green on kindocp,
+  digestcheck, config; no SHARD_N_TESTS/goTestTargets touched
+  (unit-only rename, TestCIContractHolds green).
+- Live (docker 29.1.3): a config with `probeMirrorRegistries: true`
+  fails at load ("field probeMirrorRegistries not found"); an
+  empty-tag service-ca override refuses the create naming the tag
+  error, 0 containers; a dead quay.io override refuses in 0.79s with
+  the override remedy first, 0 containers; a mirror-hosted dead
+  override logs the skip warning (no opt-in hint) and the create
+  proceeds into provisioning (control-plane container Up; run killed,
+  plain delete refused the unbound record as designed, `delete
+  --recover` clean, 0 containers after). `make check-pins` exits 0:
+  28 entries, 0 missing, 0 unpullable, 0 unknown.
+
+### Follow-ups
+- The security rework's "Increment 3's docs pass should note the
+  opt-in" follow-up is moot: there is no opt-in. Increment 3 records
+  the never-read-mirror behavior in the consumer design record's
+  failure-mode paragraph.
+
 ## 2026-12-17 — Increment 1 security rework: reviewed-host egress, reference grammar, classified preflight logs (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

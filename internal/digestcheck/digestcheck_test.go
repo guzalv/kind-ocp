@@ -575,6 +575,11 @@ func TestResolveRefusesMalformedRefs(t *testing.T) {
 		{"mirror.example.com/repo?steered=query@sha256:" + fixtureDigestA, "is not a pullable image name"},
 		{"quay.io/repo/ImaGe@sha256:" + fixtureDigestA, "is not a pullable image name"},
 		{"quay.io/repo/-image@sha256:" + fixtureDigestA, "is not a pullable image name"},
+		// The empty and invalid tags: stripping them would probe a
+		// different, valid reference while the configured spelling
+		// fails the pullers' own parse at rollout.
+		{"quay.io/openshift/origin-service-ca-operator:@sha256:" + fixtureDigestA, "is not a valid tag"},
+		{"quay.io/repo/image:with space@sha256:" + fixtureDigestA, "is not a valid tag"},
 		{"mirror.example.com/internal/repo@sha256:" + fixtureDigestA + "?x=1", "not sha256:<64 hex characters>"},
 		{"mirror.example.com:443x/internal/repo@sha256:" + fixtureDigestA, "is not a registry host"},
 		{"[::1/intl/repo@sha256:" + fixtureDigestA, "is not a registry host"},

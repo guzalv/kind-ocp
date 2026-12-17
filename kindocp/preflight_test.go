@@ -340,13 +340,12 @@ func TestCreateProceedsWhenTheProbeCannotClassify(t *testing.T) {
 
 // The probe reads the resolved configuration: a layer's override
 // replaces the compiled pin in the probe set, and the refusal names
-// the override the run would deploy. The override lives on a mirror
-// host, so reading it — and trusting its verdict — requires the
-// config's probeMirrorRegistries opt-in.
+// the override the run would deploy. The override lives on a
+// reviewed registry, so the preflight reads it — mirror-hosted
+// overrides are never read (next test).
 func TestCreateProbesTheResolvedSettings(t *testing.T) {
 	cfg := testConfig(t, 1, "full")
-	cfg.ProbeMirrorRegistries = true
-	override := "mirror.example.com/corp/service-ca-operator@sha256:" + deadDigest
+	override := "quay.io/corp/service-ca-operator@sha256:" + deadDigest
 	var node yaml.Node
 	if err := yaml.Unmarshal([]byte(fmt.Sprintf("images:\n  operator: %s\n", override)), &node); err != nil {
 		t.Fatal(err)
@@ -373,13 +372,13 @@ func TestCreateProbesTheResolvedSettings(t *testing.T) {
 	}
 }
 
-// Without the probeMirrorRegistries opt-in a mirror-hosted override is
-// never read: no request leaves the machine (the resolver fake is the
-// proof — it records every ref the preflight would resolve), the pin
-// stays advisory whatever its pull policy, and the create proceeds.
-// A configured reference must not direct CLI egress to an unreviewed
-// host, and a verdict from the CLI's network path is not the nodes'.
-func TestCreateSkipsAMirrorOverrideWithoutTheProbeOptIn(t *testing.T) {
+// A mirror-hosted override is never read: no request leaves the
+// machine (the resolver fake is the proof — it records every ref the
+// preflight would resolve), the pin stays advisory whatever its pull
+// policy, and the create proceeds. A configured reference must not
+// direct CLI egress to an unreviewed host, and a verdict from the
+// CLI's network path is not the nodes'.
+func TestCreateSkipsAMirrorOverride(t *testing.T) {
 	cfg := testConfig(t, 1, "full")
 	override := "mirror.example.com/corp/service-ca-operator@sha256:" + deadDigest
 	var node yaml.Node
@@ -403,13 +402,13 @@ func TestCreateSkipsAMirrorOverrideWithoutTheProbeOptIn(t *testing.T) {
 
 	records, err := client.Create(context.Background())
 	if err != nil {
-		t.Fatalf("the create with a dead mirror-hosted override failed without the opt-in: %v", err)
+		t.Fatalf("the create with a dead mirror-hosted override failed: %v", err)
 	}
 	if len(records) != 1 || records[0].Name != "p-1" {
 		t.Fatalf("records = %+v, want the one created cluster", records)
 	}
 	if got := resolver.resolved(); len(got) != 0 {
-		t.Errorf("the preflight resolved %v, want no request for a mirror host without the opt-in", got)
+		t.Errorf("the preflight resolved %v, want no request for a mirror host", got)
 	}
 	waitForEntry(t, logs.entries, "outside the reviewed set")
 }
@@ -874,9 +873,14 @@ func TestCreateWaitsForRemainingCollectorsAfterAnAdvisoryMerge(t *testing.T) {
 				}
 			}
 
+			// The create runs under a cancellable context so a
+			// failing assertion releases the gated collectors
+			// (they honor ctx.Done) instead of leaking them.
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			errCh := make(chan error, 1)
 			go func() {
-				_, err := client.Create(context.Background())
+				_, err := client.Create(ctx)
 				errCh <- err
 			}()
 			// The host-pulled use arrives first and earns its advisory.
