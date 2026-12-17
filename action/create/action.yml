@@ -355,8 +355,9 @@ runs:
         # never places the JSON in a with: or env: banner. Fixed
         # message on failure, like the scope step's reservation: a
         # failed allocation publishes nothing (both outputs stay
-        # empty), and mktemp's own stderr never reaches the log.
-        if ! clusters_file="$(mktemp "${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-clusters.XXXXXXXX")"; then
+        # empty), and mktemp's own stderr is discarded (2>/dev/null) —
+        # the failure log carries the fixed message only.
+        if ! clusters_file="$(mktemp "${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-clusters.XXXXXXXX" 2>/dev/null)"; then
           echo "internal error: could not create the clusters file" >&2
           exit 1
         fi

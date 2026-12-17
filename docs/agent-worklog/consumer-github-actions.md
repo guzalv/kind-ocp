@@ -4,6 +4,87 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — the self-test reads `clusters_file` from disk; Emit-step mktemp stderr (LoadBalancer continuation, round run_00mxroi9yz_977eea737572)
+
+**Status:** Landed  **Commits:** this round's commits on main
+
+### What
+The staged bundle gained a third piece:
+`action/workflows/action-self-test.yaml`, a staged replacement for
+the operative self-test whose create-output assertion reads the
+clusters JSON from the `clusters_file` path on disk
+(`CLUSTERS="$(<"$CLUSTERS_FILE")"`) instead of receiving the raw
+JSON through an `env:` value. The Emit step's clusters-file
+allocation now discards mktemp's own stderr (`2>/dev/null` inside
+the substitution), so its failure log carries the fixed message
+only. The step's assertions, the workflow's steps, and its
+triggers are byte-identical otherwise.
+
+### Why
+Review P1: the GitHub runner (v2.338.2) prints resolved `env:`
+values before a step's script runs, so the old wiring logged the
+compatibility JSON before the step's own credential grep could
+refuse it. A wiring migration, not self-test expansion. Review P2
+(tester-confirmed): the Emit step's comment claimed mktemp's
+stderr never reaches the log; it does — the mkstemp diagnostic
+lands beside the fixed message. The wrapper now makes the claim
+true instead of weakening it.
+
+### How
+The gate resolves the self-test workflow from the pair's location,
+like the create action: the staged copy is scanned while the pair
+is staged (every yaml invariant — parse, no `${{` in run:, pin
+shape and resolution — plus the runner-banner guard), the
+operative file after the placement; a staged copy missing beside
+the staged pair dies, and a copy left behind after the placement
+dies naming both locations. The banner guard runs over the
+resolved workflow, so a placement that moves the pair but misses
+the workflow migration fails the gate, not the nightly log; a
+positive grep pins the `CLUSTERS_FILE` env wiring. STAGING.md now
+maps the three-piece placement and lands the create and workflow
+copies in ONE commit — the migrated assertion reads the
+`clusters_file` output only the replaced create emits, so a
+nightly between two commits fails that step loudly. The smoke
+scenario gained an Emit-step allocator-failure probe whose mktemp
+stand-in is realistic — it writes the path diagnostic to stderr
+like the real one — asserting the fixed message, no mktemp stderr
+in the log, and no published directive. The stand-in delegates
+non-clusters-template calls to the real binary: the first probe
+version intercepted the lib's own stderr-capture `mktemp` and
+killed the step before its allocation, which is exactly the kind
+of imprecision the probe exists to catch.
+
+### Testing / verification
+- `tools/local-gate.sh yaml`, `smoke`, `lb` ALL PASS on Docker
+  Desktop darwin/arm64 beside a parallel round's clusters
+  (2026-12-17; lb log:
+  /private/var/folders/yj/mxgnddj96p105pd5cnf5fc400000gn/T/opencode/gate-lb-selftest-migration.log):
+  lb exit 0, 23 PASS lines, the runner-banner-guard line now
+  covering the self-test workflow; the live create leg emitted
+  `clusters_file` under `RUNNER_TEMP` at mode 600 with content
+  equal to the compatibility output, and a LoadBalancer Service
+  gained the non-pending EXTERNAL-IP 172.18.0.5 before a clean
+  stop/delete.
+- The missed-migration shape is proven against the real operative
+  file: the guard regex flags `.github/workflows/action-self-test.yaml`
+  (which still carries the old wiring until the placement) and
+  passes the staged copy — post-placement the same check runs over
+  the operative file.
+- The staged-file diff is confined to the `env:` mapping (plus its
+  comment) and the one read line; the extracted migrated step
+  script parses (`bash -n`) and fails loudly with a path-only
+  diagnostic when the clusters_file is absent.
+- Die-probe: with the staged workflow moved aside, `yaml` dies
+  with "the self-test workflow is not staged beside the pair". The
+  post-placement shapes (operative-pair scan, leftover-staged-copy
+  refusal) are blocked by this node's `.github`-write denial and
+  were verified by code read; the placement's mandated `all`
+  exercises them for real.
+- `tools/local-gate.sh all` still not rerun: the daemon carries a
+  parallel round's clusters and the e2e/failure/spaced legs need
+  more VM memory than free. Standing pre-release item: run `all`
+  on an idle daemon after the placement.
+
 ## 2026-12-17 — `clusters_file`: the pair's path-based handoff (LoadBalancer continuation, round run_00mxroi9yz_977eea737572)
 
 **Status:** Landed  **Commits:** this round's commits on main

@@ -12,7 +12,9 @@ local gate:
 - `.github/actions/create/action.yml` — validate the inputs →
   resolve the scope → set up Go → `go install` the pinned release
   → `kind-ocp create` → emit the clusters output →
-  `kind-ocp verify`.
+  `kind-ocp verify`. (This round stages its replacement under
+  `action/create/` — the `clusters_file` path output — until the
+  placement copies it over.)
 - `.github/actions/delete/action.yml` — self-sufficient (its own
   setup and install steps), idempotent `kind-ocp delete --config
   '' --prefix <p> --state-root <r>`. The `prefix` input is
@@ -27,7 +29,10 @@ local gate:
   `if: always()`, assert cleanup). The local gate runs on macOS +
   Docker Desktop, so only this workflow proves hosted-Linux
   behavior. Dispatch + nightly only, never `pull_request` or
-  `pull_request_target`.
+  `pull_request_target`. (This round stages its migration under
+  `action/workflows/` — the create-output assertion reads the JSON
+  from the `clusters_file` path — until the placement copies it
+  over.)
 - `tools/local-gate.sh` — the local gate. It runs the actions'
   own `run:` scripts with test values supplied explicitly; it
   never resolves a `${{ }}` expression (not a runner emulator).
@@ -43,8 +48,9 @@ local gate:
 - `action/{start,stop}-load-balancer/` (staged; `.github/actions/`
   after placement) — the opt-in LoadBalancer pair, one companion
   to create/delete per §7's roadmap entry:
-  - `start-load-balancer` — validate the `clusters` input (exactly
-    one JSON document of the create output's shape, values free of
+  - `start-load-balancer` — validate the `clusters_file` input (a
+    path to exactly one JSON document of the create output's
+    shape, values free of
     control characters) → remove
     `node.kubernetes.io/exclude-from-external-load-balancers` from
     every node of every passed cluster → download
@@ -211,7 +217,12 @@ local gate:
   visible only to the raw scan, while a marker that appears only
   after JSON escape decoding is visible only to the reserialized
   check. The consumer-side loop in
-  docs/github-actions.md asserts the same one-document shape.
+  docs/github-actions.md asserts the same one-document shape. The
+  hosted self-test consumes the path the same way: its
+  create-output assertion reads the file from disk (staged under
+  `action/workflows/` until the placement), so the raw JSON never
+  appears in its `env:` mapping, and the gate's runner-banner guard
+  holds the resolved workflow to that.
 - Stop signals and deletes only what start's own pre-launch
   records authorize, and start refuses to establish either record
   when it cannot do so safely. Start writes TWO records in its
@@ -368,11 +379,18 @@ local gate:
   and fails the step if it died (the log stays for stop to emit).
 - The pair is staged under `action/` with a placement map
   (`action/STAGING.md`), location-independent by construction. The
-  gate resolves the pair's location independently of create/delete
-  (staged first, operative after placement, both at once refused),
-  because the pair's staging tree must never contain
-  `action/create/` — its presence would flip the gate's
-  create/delete resolution onto a tree with no create action.
+  round's owner decision staged two more pieces beside it: the
+  create action replacement (`action/create/`) and the self-test
+  workflow migration (`action/workflows/`) — staged replacements
+  for operative files, placed by a copy plus staging removal rather
+  than a move. The gate resolves all three from the pair's location
+  (staged first, operative after placement, both at once refused):
+  while the pair is staged, the invariants — the runner-banner
+  guard included — hold the staged copies, and after the placement
+  they hold the operative files, so a leftover staging copy dies
+  naming both paths instead of silently shadowing the operative
+  tree, and a placement that misses the workflow migration fails
+  the banner guard.
 
 ## Empirical findings — cloud-provider-kind v0.12.0 (2026-12-17)
 
@@ -468,8 +486,11 @@ local gate:
 - `.github/` is authorized-session-only for the automated sessions
   that develop this repo. A file staged outside `.github/` for
   those sessions must be location-independent by construction —
-  nothing in it names its own location — so the authorized move is
-  a pure `git mv` with no content edit.
+  nothing in it names its own location — so the authorized
+  placement is a pure move or copy with no content edit: `git mv`
+  for the pair, a copy over the operative file plus staging
+  removal for the create action and the self-test workflow, both
+  in one placement commit.
 
 ## Procedures
 

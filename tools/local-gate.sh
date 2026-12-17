@@ -66,7 +66,9 @@
 #             the published 16-hex component; a failing allocator
 #             (mktemp PATH-shimmed, so the failure is scripted,
 #             not awaited) fails with a fixed message and
-#             publishes nothing; a CR/LF state_root, a
+#             publishes nothing; the Emit step's clusters-file
+#             allocation fails the same fixed-message way with
+#             mktemp's own stderr discarded; a CR/LF state_root, a
 #             multiline prefix, a multiline config path, a
 #             multiline or marker-carrying kind-ocp/go version,
 #             and a multiline delete-side prefix or state_root are
@@ -96,7 +98,9 @@
 #             JSON valid and usable
 #   lb      E: the opt-in LoadBalancer pair. Static wiring of both
 #             staged actions; the runner-banner guard pinned by
-#             fixtures in every expression form; clusters_file
+#             fixtures in every expression form and applied to the
+#             docs and the post-placement self-test workflow;
+#             clusters_file
 #             path/content refusals (empty, multiline, malformed,
 #             wrong shape, credential-looking in raw bytes AND in
 #             decoded values — a duplicate key jq would discard
@@ -172,11 +176,13 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-# The create companion output is staged under action/ until its
+# The create companion output and the self-test workflow's
+# clusters_file migration are staged under action/ until their
 # authorized placement. The established actions and shared library
 # stay operative under .github/actions/ throughout this pass; the
-# create action's own location is resolved below, after the pair's —
-# which decides it.
+# create action's own location, and the self-test copy the gate
+# holds to the post-placement wiring, are resolved below, after the
+# pair's — which decides both.
 ACTIONS_DIR="$REPO/.github/actions"
 SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
 
@@ -228,6 +234,24 @@ fi
 CREATE_YML="$CREATE_ACTIONS_DIR/create/action.yml"
 [ -f "$CREATE_YML" ] || die "the create action is missing beside the pair (expected $CREATE_YML)"
 DELETE_YML="$ACTIONS_DIR/delete/action.yml"
+
+# The self-test workflow follows the pair's location like the create
+# action: while the pair is staged, the staged copy under
+# action/workflows/ is the workflow the placement makes operative —
+# it carries the clusters_file migration — so every workflow
+# invariant below (including the runner-banner guard) holds THAT
+# copy, never the pre-placement operative file, which still wires
+# the raw clusters JSON through env: until the placement replaces
+# it. After the placement the operative workflow is the copy, and a
+# staged copy left behind is a placement bug (like the create
+# action's): preferring it would hide a missed workflow migration.
+if [ "$LB_ACTIONS_DIR" = "$REPO/action" ]; then
+  SELF_TEST_YML="$REPO/action/workflows/action-self-test.yaml"
+  [ -f "$SELF_TEST_YML" ] \
+    || die "the self-test workflow is not staged beside the pair (expected $SELF_TEST_YML)"
+elif [ -f "$REPO/action/workflows/action-self-test.yaml" ]; then
+  die "the self-test workflow exists both staged (action/workflows/) and operative (.github/workflows/) — remove the staging copy"
+fi
 
 # The PATH every step starts from: the tools the steps themselves
 # need, and deliberately NOT $(go env GOPATH)/bin — an install
@@ -1017,9 +1041,11 @@ gate_yaml() {
   fi
   pass "the shared lib is present, parses, and holds the no-\${{ }} invariant"
   # The trigger and pin checks below run over the four actions and
-  # the self-test EXPLICITLY: a directory scan would lose the
-  # self-test (it lives under .github/workflows/ once placed) or the
-  # staged pair (it lives under action/ during a round).
+  # the self-test EXPLICITLY: a directory scan would lose the staged
+  # pair (it lives under action/ during a round) or the self-test
+  # (staged under action/workflows/ during the round, operative
+  # under .github/workflows/ after the placement) — SELF_TEST_YML
+  # resolves to whichever copy the tree holds.
   for f in "$CREATE_YML" "$DELETE_YML" "$START_YML" "$STOP_YML" "$SELF_TEST_YML"; do
     if grep -v '^[[:space:]]*#' "$f" | grep -q 'pull_request_target'; then
       die "pull_request_target in $f"
@@ -1494,7 +1520,61 @@ FAKE_KO
     || die "the create step reported exit $rc for a tool exiting 3 — the sanitizer pipe swallowed the status"
   pass "a tool's non-zero exit survives the sanitizer (step exit 3 for a tool exiting 3)"
 
-  # 13. delete enforces its required prefix through its own mapping.
+  # 13. Negative: the Emit step's clusters-file allocation fails the
+  #     same fixed-message way, and its mktemp stand-in is REALISTIC:
+  #     the real mktemp writes a path diagnostic to stderr before
+  #     exiting non-zero, and the step must DISCARD that stderr
+  #     (2>/dev/null in the action), so the log carries the fixed
+  #     message only. A kind-ocp stand-in lists nothing, so the step
+  #     reaches the allocation with json='{}' and the failure
+  #     publishes no directive.
+  local ew="$GATE_ROOT/smoke-emit-allocfail" ebin
+  fresh_work "$ew"
+  CURRENT_RUN_ID="$rid"
+  ebin="$ew/fakebin"
+  mkdir -p "$ebin"
+  cat >"$ebin/kind-ocp" <<'FAKE_KO_LIST'
+#!/usr/bin/env bash
+# Emit-step kind-ocp stand-in: list prints the table header only.
+printf 'NAME READY STATUS\n'
+FAKE_KO_LIST
+  cat >"$ebin/mktemp" <<'FAKE_MKTEMP_EMIT'
+#!/usr/bin/env bash
+# Realistic mktemp stand-in: only the clusters-file allocation
+# fails — with the path diagnostic the real mktemp writes to stderr
+# before exiting non-zero — while every other mktemp call (the
+# lib's stderr-capture files) delegates to the real binary, so the
+# probe fails the step exactly where the action's own allocation
+# sits.
+case "${1:-}" in
+  *kind-ocp-clusters*)
+    echo "mktemp: mkstemp failed on $1: Permission denied" >&2
+    exit 1
+    ;;
+esac
+exec "${KO_REAL_MKTEMP:?KO_REAL_MKTEMP is not set}" "$@"
+FAKE_MKTEMP_EMIT
+  chmod +x "$ebin/kind-ocp" "$ebin/mktemp"
+  rc=0
+  KO_REAL_MKTEMP="$(command -v mktemp)"
+  export KO_REAL_MKTEMP
+  GATE_PATH_PREPEND="$ebin"
+  run_step create "Emit the clusters output" "$ew" "-emitalloc" \
+    "INPUT_CONFIG=" \
+    "KIND_OCP_ACTION_PREFIX=emitalloc" \
+    "KIND_OCP_ACTION_STATE_ROOT=$ew/runner-temp/kind-ocp" || rc=$?
+  unset GATE_PATH_PREPEND KO_REAL_MKTEMP
+  [ "$rc" -ne 0 ] || die "the Emit step survived a failing clusters-file allocator"
+  grep -q 'internal error: could not create the clusters file' "$ew/logs/"*emitalloc*Emit*.log \
+    || die "the Emit-step allocation failure failed without the fixed message (see $ew/logs)"
+  if grep -q 'mkstemp failed' "$ew/logs/"*emitalloc*Emit*.log; then
+    die "mktemp's own stderr reached the Emit step's log — the step must discard it (see $ew/logs)"
+  fi
+  [ ! -s "$ew/step-outputs/clusters.output" ] \
+    || die "the failed Emit step still published output directives:"$'\n'"$(cat "$ew/step-outputs/clusters.output")"
+  pass "a failing clusters-file allocator fails the Emit step with the fixed message; mktemp's own stderr is discarded; nothing published"
+
+  # 14. delete enforces its required prefix through its own mapping.
   local dlw="$GATE_ROOT/smoke-delete"
   fresh_work "$dlw"
   CURRENT_RUN_ID="$rid"
@@ -1889,7 +1969,20 @@ gate_lb() {
     || die "the companion-action example does not pass create's clusters_file output through with:"
   grep -Fq 'CLUSTERS_FILE: ${{ steps.kindocp.outputs.clusters_file }}' "$REPO/docs/github-actions.md" \
     || die "the consumer example does not pass create's clusters_file output through env:"
-  pass "the runner-banner guard detects raw clusters JSON wiring in every expression form on both with: and env:; the clusters_file path wiring and the checked-in examples pass"
+  # The same guard over the workflow the placement makes operative
+  # (SELF_TEST_YML resolves to the staged copy while the pair is
+  # staged, the operative file after the placement): the runner
+  # prints resolved with:/env: values before a step's own checks
+  # run, so a self-test that still wires the raw clusters JSON
+  # through either surface would log it before the step's own
+  # credential grep could refuse it — a missed migration fails
+  # here, not in a nightly log.
+  if raw_clusters_output_wiring "$SELF_TEST_YML"; then
+    die "$SELF_TEST_YML wires raw clusters JSON through a runner-visible with: or env: value — the clusters_file migration is missing"
+  fi
+  grep -Fq 'CLUSTERS_FILE: ${{ steps.create.outputs.clusters_file }}' "$SELF_TEST_YML" \
+    || die "the self-test's create-output assertion does not consume create's clusters_file output through env:"
+  pass "the runner-banner guard detects raw clusters JSON wiring in every expression form on both with: and env:; the clusters_file path wiring, the checked-in examples, and the self-test workflow pass"
 
   # 2. The provider process-name pattern and the ownership
   #    verification: static consistency plus a Linux proof. Every
