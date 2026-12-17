@@ -4,6 +4,71 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Review fixes (one placed-workflow reader, live-layout gate) + F3 forced-failure proof, local and hosted (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
+
+**Status:** Landed on the round branch  **Commits:** `6a4110a` (review fixes; the F3 evidence this entry records needed no code change)
+
+### What
+- Review fixes on F2's gate output: `tools/local-gate.sh` drops the
+  obsolete staged-layout fallback (a leftover `action/create`
+  directory could flip the gate onto `action/self-test.yaml`, a file
+  GitHub never runs); the gate now resolves the live actions dir and
+  live self-test workflow unconditionally, staging-path refusal
+  unchanged. One shared `readPlacedWorkflow` (renamed from
+  `readCIWorkflow`) serves both workflow guards;
+  `readSelfTestWorkflow` and `TestSelfTestResolutionPaths` are deleted;
+  the surviving path-matrix test is `TestPlacedWorkflowResolutionPaths`;
+  SHARD_1_TESTS follows in the same commit.
+- F3 local sabotage proof (prefix `hs-`): a one-layer `node-labels`
+  profile cluster `hs-f3-1`; control verify green (`layer:node-labels`
+  PASS, exit 0); after dropping `node-role.kubernetes.io/master` from
+  the control-plane node, `kind-ocp verify` exits 1 with
+  `hs-f3-1  layer:node-labels  FAIL  … (node-role.kubernetes.io/master label missing)`
+  — the row matches the workflow's own diagnostics grep — and delete
+  leaves no `hs-f3-*` containers, 0 list rows, no state dir, empty
+  daemon.
+- F3 hosted evidence: `workflow_dispatch` run
+  [50107636126](https://github.com/stackrox/kind-ocp/actions/runs/50107636126)
+  on `wl3/hosted-self-test` at `6a4110a`, job green in 8m41s (30m
+  budget — no pressure, the pin stays). The sabotage-verify step
+  carries GitHub's own failure record (failure-level annotation
+  "Process completed with exit code 1."); the diagnostics assert
+  passed and published the neutralized FAIL row binding
+  `ko-50107636126-765673767a49394e-1` to `layer:node-labels` and the
+  missing master label; the fail-closed step stayed skipped (the
+  sabotage did fail verify); the `if: always()` delete and "Assert the
+  deletion" (no containers, no list rows, no state dir) both ended
+  success.
+
+### Why
+The F2 review refused the duplicate resolver and the gate's legacy
+layout fallback; F3 is the increment's acceptance — prove the failure
+path's diagnostics and teardown, not just the green path.
+
+### How
+The local proof used a custom one-layer `node-labels` profile so the
+sabotaged check is verified without paying for a full-profile cluster;
+the hosted proof is the placed workflow itself, dispatched once from
+the PR branch.
+
+### Testing / verification
+- Untagged `go test ./test/integration/` and the tagged
+  `^TestSelfTest|^TestCIContract|^TestPlacedWorkflow` suite green;
+  `make test`; `make lint` 0 issues; gofmt/go vet clean; actionlint
+  clean on the placed workflow; `tools/local-gate.sh yaml` ALL PASS —
+  including with a planted legacy `action/create` layout, which no
+  longer changes what the gate checks.
+- Hosted: self-test run 50107636126 green (above); ci battery on the
+  round head green (see PR #28 checks).
+
+### Follow-ups
+- Named followup (PLAN): the placed workflow's stale `# Staged copy:`
+  header comment needs a comment-only owner-session fix (`.github` is
+  protected; no guard pins move).
+- LB-traffic legs stay blocked on the cloud-provider-kind companion
+  action (wishlist item 2, unpushed 2026-12-17).
+
+
 ## 2026-12-17 — F2 placement landed + the readSelfTestWorkflow flip to the placed file (round run_00mxrn7oy1_3e1b65ff704d, F2)
 
 **Status:** Landed on the round branch (draft PR #28)  **Commits:** placement `bc5c0ea` (owner session, pure `git mv -f`), flip `3d0b1a8`
