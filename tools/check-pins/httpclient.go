@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
 )
 
 // The bounded HTTP client every upstream source check speaks through.
@@ -33,7 +34,10 @@ import (
 //     its own: transport errors, 429 or 5xx, a 403 signaling a rate
 //     limit (GitHub serves rate limits as 403 as well as 429), or a
 //     transient failure reading a 200's body. A body past the size
-//     cap is deterministic and never retried.
+//     cap is deterministic and never retried. A throttle that
+//     outlasts the retries keeps its identity in the returned status
+//     error, so the shared resolution classifies the read unknown,
+//     never a denial.
 //   - size-capped bodies: read stops at the bound, never at the
 //     server's leisure.
 //   - no Referer is ever sent: net/http derives one from the previous
@@ -120,6 +124,13 @@ func (c *boundedClient) get(ctx context.Context, rawURL string) ([]byte, error) 
 	return c.getWith(ctx, rawURL, "")
 }
 
+// Get makes boundedClient satisfy internal/digestcheck's Fetcher: the
+// same bounded read the source checks run, with the Accept and
+// Authorization headers the registry handshake passes back.
+func (c *boundedClient) Get(ctx context.Context, rawURL, accept, authorization string) ([]byte, error) {
+	return c.getAuthorized(ctx, rawURL, accept, authorization)
+}
+
 // getWith is get with one optional Accept header — the registry API
 // asks clients to name the manifest types they understand, so the
 // registry cannot pick a schema the caller does not parse.
@@ -198,10 +209,15 @@ func (c *boundedClient) getAuthorized(ctx context.Context, rawURL, accept, autho
 		// A non-200 answer from the reviewed source: the body is
 		// discarded unread (an error page can echo the request URI it
 		// was served, signed query values included), and the failure
-		// names the reviewed URL and the status alone.
+		// names the reviewed URL and the status alone. The rate-limit
+		// signal is read once per response — the same read decides the
+		// retry and rides the error's throttle identity, so the
+		// shared resolution classifies the read unknown, never a
+		// denial.
 		_ = resp.Body.Close()
-		if !retriableResponse(resp, c.now) || attempt >= c.retries {
-			return nil, &fetchStatusError{url: rawURL, status: resp.StatusCode}
+		throttled := digestcheck.ThrottleSignal(resp.StatusCode, resp.Header, c.now())
+		if !retriableResponse(resp.StatusCode, throttled) || attempt >= c.retries {
+			return nil, digestcheck.NewStatusError(rawURL, resp.StatusCode, throttled)
 		}
 		if werr := c.wait(ctx, rawURL, resp, attempt); werr != nil {
 			return nil, werr
@@ -297,20 +313,6 @@ func readFailureReason(err error) string {
 	return "reading the response body failed"
 }
 
-// fetchStatusError is one request's final status failure after its
-// retries. It is a type — not just text — so a checker can tell a
-// deterministic answer from the reviewed source (a 404: the thing is
-// not there) from an outage, which the report classifies differently.
-// The body is deliberately absent (see the package bounds above).
-type fetchStatusError struct {
-	url    string
-	status int
-}
-
-func (e *fetchStatusError) Error() string {
-	return fmt.Sprintf("fetching %s: unexpected status %d", e.url, e.status)
-}
-
 // wait sleeps for one retry's backoff; a cancelled context ends the
 // retry loop with the caller's own error, not the last fetch's.
 func (c *boundedClient) wait(ctx context.Context, rawURL string, resp *http.Response, attempt int) error {
@@ -373,20 +375,14 @@ func hostAllowed(host string, allowedHosts []string) bool {
 // retriableResponse reports whether one failed response deserves
 // another attempt: rate limiting and server-side failures may clear,
 // and a 403 carrying a rate-limit signal is a rate limit too — GitHub
-// serves its rate limits as 403 as well as 429. Every other 4xx will
-// not clear, and retrying it only burns the budget.
-func retriableResponse(resp *http.Response, now func() time.Time) bool {
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return true
-	}
-	if resp.StatusCode != http.StatusForbidden {
-		return false
-	}
-	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
-		return true
-	}
-	_, hasRetryAfter := retryAfter(resp.Header, now())
-	return hasRetryAfter
+// serves its rate limits as 403 as well as 429. throttled is the
+// response's rate-limit signal, read once by the caller through
+// digestcheck.ThrottleSignal — the same one the classification reads,
+// so the retry rule and the verdict cannot disagree on what a
+// throttle is. Every other 4xx will not clear, and retrying it only
+// burns the budget.
+func retriableResponse(status int, throttled bool) bool {
+	return status >= 500 || throttled
 }
 
 // retryWait computes one retry's wait from the response's rate-limit
@@ -401,7 +397,7 @@ func retriableResponse(resp *http.Response, now func() time.Time) bool {
 // past date, a huge reset) can only shrink or saturate the wait.
 func retryWait(resp *http.Response, attempt int, now func() time.Time) time.Duration {
 	if resp != nil {
-		if d, ok := retryAfter(resp.Header, now()); ok {
+		if d, ok := digestcheck.RetryAfter(resp.Header, now()); ok {
 			return clampWait(d, maxRetryWait)
 		}
 		if d, ok := rateLimitReset(resp.Header, now()); ok {
@@ -413,32 +409,6 @@ func retryWait(resp *http.Response, attempt int, now func() time.Time) time.Dura
 		d *= 2
 	}
 	return clampWait(d, maxRetryWait)
-}
-
-// retryAfter parses one Retry-After header value: delay-seconds or
-// HTTP-date. ok is false for an absent or unparseable value. Huge
-// delay-seconds saturate before the unit multiplication, so no value
-// can overflow time.Duration and wrap negative. The seconds stay
-// int64 throughout: converting the saturation bound to int would
-// refuse to compile on a 32-bit platform.
-func retryAfter(h http.Header, now time.Time) (time.Duration, bool) {
-	value := h.Get("Retry-After")
-	if value == "" {
-		return 0, false
-	}
-	if secs, err := strconv.ParseInt(value, 10, 64); err == nil {
-		if secs < 0 {
-			secs = 0
-		}
-		if maxSecs := math.MaxInt64 / int64(time.Second); secs > maxSecs {
-			secs = maxSecs
-		}
-		return time.Duration(secs) * time.Second, true
-	}
-	if date, err := http.ParseTime(value); err == nil {
-		return date.Sub(now), true
-	}
-	return 0, false
 }
 
 // rateLimitReset parses the GitHub-style X-RateLimit pair: a remaining

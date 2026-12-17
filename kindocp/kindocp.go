@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/stackrox/kind-ocp/config"
 	"github.com/stackrox/kind-ocp/internal/builtin"
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
 	"github.com/stackrox/kind-ocp/internal/kube"
 	kindprov "github.com/stackrox/kind-ocp/internal/provider/kind"
 	"github.com/stackrox/kind-ocp/internal/state"
@@ -72,6 +74,14 @@ type Client struct {
 	// force a creator/verifier skew; production callers get
 	// internal/version.Version().
 	verifierVersion string
+
+	// resolveDigest classifies one digest-pinned image reference for
+	// create's preflight (probePinnedImages). A field so tests
+	// substitute fakes; production gets internal/digestcheck's
+	// resolution over its bounded fetcher — the same resolution
+	// tools/check-pins' existence gate reads, so the gate and the
+	// probe cannot disagree.
+	resolveDigest func(ctx context.Context, ref string) (digestcheck.Resolution, string, error)
 }
 
 // New builds a Client and opens the per-prefix state store. The prefix is
@@ -111,6 +121,9 @@ func New(opts Options) (*Client, error) {
 		clientset:       kube.NewClientset,
 		proofClientset:  kube.NewRestrictedClientset,
 		verifierVersion: version.Version(),
+		resolveDigest: func(ctx context.Context, ref string) (digestcheck.Resolution, string, error) {
+			return digestcheck.Resolve(ctx, digestcheck.NewFetcher(http.DefaultTransport), ref)
+		},
 	}, nil
 }
 
@@ -185,6 +198,26 @@ func (c *Client) Create(ctx context.Context) ([]Record, error) {
 	// selected layer builds images; pure-reuse runs are probed too, since
 	// layers rebuild their images on every apply.
 	if err := c.checkBuildPrereq(ctx, plans); err != nil {
+		return nil, err
+	}
+	// The digest preflight: every digest-pinned registry image the
+	// planned layers deploy or build from is resolved once, here —
+	// for the plans that will provision a fresh cluster, whose nodes
+	// must pull every planned pin anonymously at rollout — so a pin
+	// whose bytes the registry garbage-collected refuses the create
+	// in seconds instead of failing a rollout many minutes in.
+	// Plans that reuse an existing cluster are not probed: their
+	// layers re-apply over images the nodes may already hold, and a
+	// registry refusal alone is not proof that a reconcile cannot
+	// converge (probePinnedImages carries the policy).
+	if err := c.probePinnedImages(ctx, plans); err != nil {
+		return nil, err
+	}
+	// Cancellation is re-checked after the network preflight and
+	// before the state writes below: a cancelled run must not record
+	// an expectation for clusters it will never provision, which
+	// verify's whole-prefix assertion would then hold it to.
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	// The store root is ensured — and the boundary verified — once before
@@ -295,6 +328,343 @@ func (c *Client) checkBuildPrereq(ctx context.Context, plans []clusterPlan) erro
 			strings.Join(building, ", "), err)
 	}
 	return nil
+}
+
+// probeTarget is one reference the preflight resolves: the layer that
+// pins it, the reference, whether the host's runtime (not the
+// cluster's nodes) pulls it — a build's FROM base, whose credential
+// store may authenticate a pull the probe's anonymous read cannot —
+// and, once its probe answered, that answer.
+type probeTarget struct {
+	layer      string
+	ref        string
+	hostPulled bool
+
+	// decided marks a probe answer recorded in the fields below;
+	// exactly one answer per target, written by the verdict loop.
+	decided    bool
+	resolution digestcheck.Resolution
+	reason     string
+	err        error
+}
+
+// probeVerdict is one probe goroutine's answer for its target.
+type probeVerdict struct {
+	target     *probeTarget
+	resolution digestcheck.Resolution
+	reason     string
+	err        error
+}
+
+// pinnedResult is one selected layer's collection outcome: its
+// pinned images, or the error that stopped the lookup.
+type pinnedResult struct {
+	layer  string
+	images []layers.PinnedImage
+	err    error
+}
+
+// selectedLayers returns the fresh plans' selected layer names, each
+// name once, in first-selection order: the preflight collects once
+// per selected layer, not once per (composition, layer) pair — no
+// built-in pin set varies by composition (scc-admission reads the
+// composition for watched namespaces only; OLM reads global
+// settings), so the union composition stands in for every plan's.
+func selectedLayers(plans []clusterPlan) []string {
+	seen := make(map[string]bool)
+	var names []string
+	for _, plan := range plans {
+		for _, name := range plan.layerNames {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// probePinnedImages is the create-time digest preflight: every
+// digest-pinned registry image the planned layers deploy or build
+// from is resolved once per invocation, before the first cluster is
+// provisioned, so a pin whose bytes the registry garbage-collected
+// refuses the create in seconds — naming the layer and the digest —
+// instead of failing a rollout 15-20 minutes in. The kind node image
+// stays outside: kind itself fails fast on it.
+//
+// The probe holds a verdict only on plans that will provision a fresh
+// cluster, classified by one provider List: a fresh cluster's nodes
+// must pull every planned pin anonymously at rollout — unless they
+// provision a custom kind node image, whose preloaded images the
+// verdict treats as advisory (verdictFor) — so a dead pin there is a
+// certain failure the probe converts into a fast refusal; an existing
+// cluster's layers re-apply over images its nodes may already hold
+// (the service-ca operator runs IfNotPresent), and a registry refusal
+// alone is not proof that a reconcile cannot converge — those plans
+// are not probed at all. A provider that cannot list its clusters
+// returns the listing error: freshness is never guessed, and
+// treating an unknown cluster as fresh would refuse a healthy
+// reconcile over pins it may never pull. The list and the provider's
+// own existence check inside Create are two reads of the same daemon;
+// a cluster that vanishes between them provisions fresh under an
+// unprobed pin set — the same drift §3.4 documents for the cache
+// guard.
+//
+// Collection runs concurrently with the probes it feeds — one
+// goroutine per selected layer name, each cancellable through the
+// caller's context — so a stalled OLM override's release fetch never
+// holds back another layer's pins, and its fetch runs once however
+// many clusters and profiles select it. The union is deduplicated on
+// the canonical reference (digestcheck.CanonicalRef): two spellings
+// of one image — docker.io/library/golang and bare golang — are one
+// probe, and where one canonical ref is both host-pulled and
+// deployed, the deployed use governs regardless of arrival order —
+// the same registry fact then refuses instead of warning, and the
+// deployed layer names the refusal. The probe never reads a
+// reference on a host outside the reviewed registries (quay.io,
+// ghcr.io, docker.io — digestcheck.ReviewedRefHost): such a
+// reference — a layer setting's mirror override — stays advisory
+// whatever its pull policy (the config file that names it is not a
+// review of its host, a configured name must not direct CLI egress,
+// and a verdict from the CLI's network path is not the nodes').
+//
+// Unknown (outage, 5xx, network) is not a refusal: the probe never
+// fails a create whose pins resolve. The first conclusive refusal —
+// a missing digest or an anonymous denial on a deployed pin — returns
+// immediately and cancels every probe and lookup still running.
+func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) error {
+	if len(plans) == 0 {
+		return nil
+	}
+	existing, err := c.prov.List(ctx)
+	if err != nil {
+		// Freshness cannot be determined: guessing would either probe
+		// a healthy reconcile as fresh (refusing it over pins it may
+		// never pull) or skip the probe for a genuinely fresh create.
+		return fmt.Errorf("could not list the provisioner's clusters to classify the digest preflight's plans: %w", err)
+	}
+	reuse := make(map[string]bool, len(existing))
+	for _, name := range existing {
+		reuse[name] = true
+	}
+	fresh := make([]clusterPlan, 0, len(plans))
+	for _, plan := range plans {
+		if !reuse[plan.name] {
+			fresh = append(fresh, plan)
+		}
+	}
+	if len(fresh) == 0 {
+		c.log.Info("digest preflight skipped: every planned cluster already exists (a reconcile's pulls follow its pods' own image pull policies)", "clusters", len(plans))
+		return nil
+	}
+	selected := selectedLayers(fresh)
+	if len(selected) == 0 {
+		return nil
+	}
+
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// One env for every collector: LayerNames is the union of the
+	// fresh plans' compositions (see selectedLayers), and no collector
+	// may mutate it.
+	env := layers.Env{Settings: c.cfg.Layers, LayerNames: selected, Log: c.log}
+	results := make(chan pinnedResult, len(selected))
+	verdicts := make(chan probeVerdict)
+	states := make(map[string]*probeTarget)
+	pending, inFlight := 0, 0
+
+	for _, name := range selected {
+		l, ok := c.reg.Get(name)
+		if !ok {
+			// planClusters already validated this; guard anyway.
+			return fmt.Errorf("layer %s is not registered", name)
+		}
+		prober, ok := l.(layers.PinnedImageLayer)
+		if !ok {
+			continue
+		}
+		pending++
+		go func(prober layers.PinnedImageLayer, name string) {
+			images, err := prober.PinnedImages(probeCtx, env)
+			if err != nil {
+				err = fmt.Errorf("layer %s: resolving its pinned images: %w", name, err)
+			}
+			// Buffered, so a collector that finishes after an early
+			// return still reports and exits.
+			results <- pinnedResult{layer: name, images: images, err: err}
+		}(prober, name)
+	}
+	if pending == 0 {
+		return nil
+	}
+	for pending > 0 || inFlight > 0 {
+		select {
+		case res := <-results:
+			pending--
+			if res.err != nil {
+				return res.err
+			}
+			for _, img := range res.images {
+				canonical, err := digestcheck.CanonicalRef(img.Ref)
+				if err != nil {
+					// A malformed reference the settings validation did
+					// not already refuse: a layer bug, not an upstream
+					// state.
+					return fmt.Errorf("layer %s: %w", res.layer, err)
+				}
+				if t, ok := states[canonical]; ok {
+					// Several uses, one canonical ref: the strictest use
+					// governs regardless of arrival order. A deployed
+					// use upgrades a host-pulled target and keeps the
+					// deployed layer's name for the refusal; a
+					// host-pulled use never downgrades a deployed one.
+					if t.hostPulled && !img.HostPulled {
+						t.hostPulled = false
+						t.layer = res.layer
+						t.ref = img.Ref
+						if t.decided && (t.resolution == digestcheck.Missing || t.resolution == digestcheck.Unpullable) {
+							// The advisory verdict the host-pulled use
+							// earned is not the verdict a deployed use
+							// gets: the recorded answer now refuses — or
+							// stays advisory over a custom node image,
+							// and a nil here must not end the preflight:
+							// collectors still out may still refuse.
+							if err := c.verdictFor(t); err != nil {
+								return err
+							}
+						}
+					}
+					continue
+				}
+				t := &probeTarget{layer: res.layer, ref: img.Ref, hostPulled: img.HostPulled}
+				states[canonical] = t
+				reviewed, err := digestcheck.ReviewedRefHost(img.Ref)
+				if err != nil {
+					// CanonicalRef already refused malformed
+					// references; this guard holds the seam's
+					// contract.
+					return fmt.Errorf("layer %s: %w", res.layer, err)
+				}
+				if !reviewed {
+					// The config file that names a mirror override is
+					// not a review of its host: a configured reference
+					// must not direct HTTPS requests from this machine,
+					// and a verdict read over the CLI's network path is
+					// not authoritative for the nodes' own pulls — so
+					// the preflight issues no request and holds no
+					// verdict: the target stays advisory whatever its
+					// pull policy.
+					c.log.Warn("a pinned image lives on a registry host outside the reviewed set (quay.io, ghcr.io, docker.io); the preflight did not read it — continuing",
+						"layer", res.layer, "ref", img.Ref)
+					t.decided = true
+					t.resolution = digestcheck.Unknown
+					continue
+				}
+				inFlight++
+				go func(t *probeTarget, ref string) {
+					resolution, reason, err := c.resolveDigest(probeCtx, ref)
+					// The send yields to cancellation: after an early
+					// return nobody reads this channel, and the deferred
+					// cancel must release this goroutine. The ref is
+					// captured by value — the merge may rewrite the
+					// target's spelling while the probe runs.
+					select {
+					case verdicts <- probeVerdict{target: t, resolution: resolution, reason: reason, err: err}:
+					case <-probeCtx.Done():
+					}
+				}(t, img.Ref)
+			}
+		case v := <-verdicts:
+			inFlight--
+			v.target.decided = true
+			v.target.resolution, v.target.reason, v.target.err = v.resolution, v.reason, v.err
+			if err := c.verdictFor(v.target); err != nil {
+				return err
+			}
+		case <-probeCtx.Done():
+			// The caller gave up; the deferred cancel releases every
+			// goroutine still holding a send.
+			return probeCtx.Err()
+		}
+	}
+	return nil
+}
+
+// verdictFor applies the target's pull policy to its recorded probe
+// answer. Deployed pins are conclusive on both refusable answers: the
+// kind nodes pull anonymously, so no credential pulls bytes the
+// registry reports missing, and no node completes a pull the registry
+// refuses anonymously — unless the fresh clusters provision a custom
+// kind node image (customNodeImage): a custom image can carry
+// preloaded images, and the layers' pods pull IfNotPresent, so a node
+// may start its Deployment from its own image cache after the
+// registry removed the digest. A host-pulled build input is the
+// host's own business: the build's pull may authenticate where the
+// probe's anonymous read cannot, and BuildKit can use the exact
+// digest the host already holds when the remote lookup fails, so both
+// answers stay advisory there — the refusal returns only if a
+// deployed use of the same reference arrives on stock nodes (the
+// merge re-runs this verdict). Unknown never refuses. nil means the
+// run proceeds.
+func (c *Client) verdictFor(t *probeTarget) error {
+	if t.err != nil {
+		// CanonicalRef already refused a malformed reference at
+		// collection; this guard holds the seam's contract.
+		return fmt.Errorf("layer %s: %w", t.layer, t.err)
+	}
+	switch t.resolution {
+	case digestcheck.Missing:
+		if t.hostPulled {
+			c.log.Warn("a pinned build input no longer resolves at its registry; the host build may still hold or authenticate the exact digest — continuing",
+				"layer", t.layer, "ref", t.ref)
+			return nil
+		}
+		if c.customNodeImage() {
+			c.log.Warn("a pinned image no longer resolves at its registry; the fresh clusters' custom kind node image may already carry the exact digest — continuing",
+				"layer", t.layer, "ref", t.ref)
+			return nil
+		}
+		return c.refuseDeadPin(*t, "which no longer resolves — the registry answers that the manifest is unknown (404)")
+	case digestcheck.Unpullable:
+		if t.hostPulled {
+			c.log.Warn("a pinned build input is not anonymously pullable; the host build may still authenticate — continuing",
+				"layer", t.layer, "ref", t.ref)
+			return nil
+		}
+		if c.customNodeImage() {
+			c.log.Warn("a pinned image is not anonymously pullable; the fresh clusters' custom kind node image may already carry the exact digest — continuing",
+				"layer", t.layer, "ref", t.ref)
+			return nil
+		}
+		return c.refuseDeadPin(*t, "which is not anonymously pullable — the registry refuses the read even with the anonymous token, and kind nodes pull anonymously")
+	case digestcheck.Unknown:
+		c.log.Warn("could not classify a pinned image digest; continuing (an outage is not a refusal)", "layer", t.layer, "ref", t.ref, "reason", t.reason)
+	}
+	return nil
+}
+
+// customNodeImage reports whether the fresh clusters provision a kind
+// node image other than the pinned stock one. A custom image can
+// carry preloaded images and the layers' pods pull IfNotPresent, so a
+// fresh node may start a Deployment from its own image cache after
+// the registry removed the digest — the probe cannot see a node
+// image's contents, so its refusable answers stay advisory there.
+// kindNodeImage is one setting for every cluster, so the policy is
+// the whole preflight's.
+func (c *Client) customNodeImage() bool {
+	return c.cfg.KindNodeImage != config.DefaultKindNodeImage
+}
+
+// refuseDeadPin renders the preflight's one conclusive refusal: the
+// layer, the reference, why it failed, and the remedy — the override
+// remedy first, because an upgrade never clears a configured
+// override. One refusal, not an aggregate: a confirmed failure
+// returns without waiting for the remaining probes.
+func (c *Client) refuseDeadPin(t probeTarget, why string) error {
+	return fmt.Errorf("layer %s pins %s, %s. Every create using this pin fails at rollout, and this preflight caught it before anything was provisioned. If the reference is a configured override, replace it with a live digest or drop the setting so the compiled pin applies — an upgrade never clears an override. A compiled pin is re-pinned on main (docs/maintenance.md); a released kind-ocp's pins are frozen, so consumers upgrade to a newer release",
+		t.layer, t.ref, why)
 }
 
 // planClusters validates the create-only configuration and resolves every

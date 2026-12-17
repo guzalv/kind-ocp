@@ -1,6 +1,8 @@
 package main
 
 import (
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
+
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
@@ -170,18 +172,21 @@ func existenceCannedFiles(t *testing.T) (queues map[string][]fakeResponse, files
 	files = map[string]fakeResponse{}
 	body := manifestWithLayers("canned existence fixture body")
 	for _, target := range existenceTargets() {
-		manifestURL, repo, reg, err := pinnedDigestURL(target.ref)
+		manifestURL, repo, auth, err := digestcheck.PinnedDigestURL(target.ref)
 		if err != nil {
 			t.Fatalf("the real pin %q does not parse: %v", target.ref, err)
 		}
-		githubChallenges := reg.auth.service == "ghcr.io"
-		redhatChallenges := reg.auth.service == quayAuthService && strings.HasPrefix(repo, "redhat-user-workloads/")
+		if auth == nil {
+			t.Fatalf("the real pin %q is not on a registry the resolution reads", target.ref)
+		}
+		githubChallenges := auth.Service == "ghcr.io"
+		redhatChallenges := auth.Service == "quay.io" && strings.HasPrefix(repo, "redhat-user-workloads/")
 		if !githubChallenges && !redhatChallenges {
 			files[manifestURL] = fakeResponse{status: 200, body: body}
 			continue
 		}
 		queues[manifestURL] = []fakeResponse{{status: 401}, {status: 200, body: body}}
-		files[anonymousTokenURL(reg.auth, repo)] = fakeResponse{status: 200, body: quayTokenJSON("fixture-anonymous-token")}
+		files[digestcheck.AnonymousTokenURL(*auth, repo)] = fakeResponse{status: 200, body: quayTokenJSON("fixture-anonymous-token")}
 	}
 	return queues, files
 }
@@ -863,6 +868,7 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 			strimziOPMCannedFiles(t),
 			monitoringPrometheusCannedFiles(t),
 			existenceFiles,
+			releaseTagCannedFiles(t),
 		),
 	}
 }

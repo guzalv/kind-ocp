@@ -65,7 +65,7 @@ func TestReportRendering(t *testing.T) {
 				state:  stateMissing,
 				reason: "20 of 21 pinned image digests resolve; 1 missing, 0 not anonymously pullable, 0 unknown",
 				details: []driftDetail{
-					{kind: driftMissingDigest, text: "somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… no longer resolves — every create using it fails at rollout"},
+					{kind: driftMissingDigest, text: "somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… no longer resolves — every workload that must pull it fails"},
 				},
 			},
 		},
@@ -78,7 +78,7 @@ func TestReportRendering(t *testing.T) {
 				state:  stateUnpullable,
 				reason: "20 of 21 pinned image digests resolve; 0 missing, 1 not anonymously pullable, 0 unknown",
 				details: []driftDetail{
-					{kind: driftUnpullableDigest, text: "somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… is not anonymously pullable — kind nodes pull anonymously: every create using it fails at rollout"},
+					{kind: driftUnpullableDigest, text: "somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… is not anonymously pullable — kind nodes pull anonymously: every workload that must pull it fails"},
 				},
 			},
 		},
@@ -112,7 +112,7 @@ A same-tag digest change is also an integrity signal: the enforcing
 code refuses bytes that no longer match a reviewed digest.
 One exception is not advisory: a pinned image digest that no longer
 resolves (missing, or not anonymously pullable) fails the run — every
-create using it fails at rollout.
+workload that must pull one fails.
 
 8 entries: 2 current, 2 drifted, 1 missing, 1 not-anonymously-pullable, 1 unknown, 1 excluded
 
@@ -150,14 +150,14 @@ missing entry
   enforcing: somewhere.go (SomeConst)
   bump:      edit it, then make test
   status:    missing — 20 of 21 pinned image digests resolve; 1 missing, 0 not anonymously pullable, 0 unknown
-    - missing digest: somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… no longer resolves — every create using it fails at rollout
+    - missing digest: somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… no longer resolves — every workload that must pull it fails
 
 not-anonymously-pullable entry
   pinned:    pin
   enforcing: somewhere.go (SomeConst)
   bump:      edit it, then make test
   status:    not anonymously pullable — 20 of 21 pinned image digests resolve; 0 missing, 1 not anonymously pullable, 0 unknown
-    - not anonymously pullable: somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… is not anonymously pullable — kind nodes pull anonymously: every create using it fails at rollout
+    - not anonymously pullable: somewhere.go (SomeConst): quay.io/repo/image@sha256:aa… is not anonymously pullable — kind nodes pull anonymously: every workload that must pull it fails
 
 unknown entry
   pinned:    pin

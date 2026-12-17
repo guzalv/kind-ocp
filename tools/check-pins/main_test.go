@@ -85,6 +85,8 @@ func TestRunProducesACompleteReport(t *testing.T) {
 		"monitoring builder image",
 		"kind-ocp release (consumer actions)",
 		"consumer-action toolchain pins (setup-go, checkout, go_version)",
+		"pinned image digest existence (released tag v9.8.7)",
+		"pinned image digest existence (released tag v9.9.9)",
 	} {
 		if !strings.Contains(got, name+"\n  pinned:") {
 			t.Errorf("the report is missing the entry %q", name)
@@ -92,27 +94,34 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	}
 	// The landed checks ran and classified against the canned
 	// sources, the excluded entries carry their recorded exclusions,
-	// and the summary counts match: 11 current, 7 drifted, 1 unknown,
+	// and the summary counts match: 13 current, 7 drifted, 1 unknown,
 	// 9 excluded — a complete report classifies everything, and every
-	// pinned digest resolved (the existence gate's fail-loud pass did
-	// not fire). The deployed-image binding entry is the one unknown:
+	// pinned digest resolved, the checked-out tree's and the released
+	// tags' alike, so the existence gate's fail-loud pass did not
+	// fire. The deployed-image binding entry is the one unknown:
 	// the canned graph's tracked node carries the fixture payload,
 	// not the production recorded identity, and the cross-check
 	// refuses to compare a deployed pin against an unverified
 	// payload — the same synthetic-fixture limit that drifts OLM and
 	// the Quay pins, expressed as the refusal it is.
 	for _, want := range []string{
-		"28 entries: 11 current, 7 drifted, 0 missing, 0 not-anonymously-pullable, 1 unknown, 9 excluded",
+		"30 entries: 13 current, 7 drifted, 0 missing, 0 not-anonymously-pullable, 1 unknown, 9 excluded",
 		"status:    current — the kind ",
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",
 		"status:    current — no Strimzi release newer than ",
-		"status:    current — all 21 pinned image digests resolve",
+		"status:    current — all 22 pinned image digests resolve",
+		"status:    current — all 2 pinned image digests resolve at their registries (quay.io, ghcr.io, docker.io), each read anonymously by digest, deduplicated across tags",
 		"status:    excluded — no stable upstream tag exists",
+		releaseTagFixtureRefA + " (internal/layers/machineconfig/pins.go)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the report is missing %q", want)
 		}
+	}
+	// The listing's non-release names never became entries.
+	if strings.Contains(got, "released tag v9.9.9-rc1") || strings.Contains(got, "released tag weekly-drift") {
+		t.Error("a non-release tag name became a report entry")
 	}
 	if got := strings.Count(got, "status:    drifted\n"); got != 7 {
 		t.Errorf("the report carries %d plain drifted statuses, want 7 (OLM, the Quay pins, the tracked payload, the stackrox master-build family, the Strimzi catalog server image, and the monitoring catalog server and Prometheus operand images)", got)

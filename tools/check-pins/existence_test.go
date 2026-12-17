@@ -1,6 +1,8 @@
 package main
 
 import (
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
+
 	"context"
 	"strings"
 	"testing"
@@ -43,7 +45,7 @@ const fixtureManifestBody = "canned existence fixture body"
 type fixtureProbe struct {
 	url    string
 	repo   string
-	auth   registryAuth
+	auth   digestcheck.Auth
 	target pinnedImage
 }
 
@@ -52,11 +54,14 @@ func fixtureManifestURLs(t *testing.T) []fixtureProbe {
 	targets := fixtureTargets()
 	out := make([]fixtureProbe, 0, len(targets))
 	for _, target := range targets {
-		url, repo, reg, err := pinnedDigestURL(target.ref)
+		url, repo, auth, err := digestcheck.PinnedDigestURL(target.ref)
 		if err != nil {
 			t.Fatalf("the fixture pin %q does not parse: %v", target.ref, err)
 		}
-		out = append(out, fixtureProbe{url: url, repo: repo, auth: reg.auth, target: target})
+		if auth == nil {
+			t.Fatalf("the fixture pin %q carries no handshake", target.ref)
+		}
+		out = append(out, fixtureProbe{url: url, repo: repo, auth: *auth, target: target})
 	}
 	return out
 }
@@ -73,7 +78,7 @@ func TestCheckImageDigestsHandshakeSequence(t *testing.T) {
 			{status: 401, body: `{"errors":[{"code":"UNAUTHORIZED"}]}`},
 			{status: 200, body: manifestWithLayers(fixtureManifestBody + " " + p.repo)},
 		}
-		files[anonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("fixture-anonymous-token")}
+		files[digestcheck.AnonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("fixture-anonymous-token")}
 	}
 	tr := &fakeTransport{queues: queues, files: files}
 	c, _ := existenceTestClient(tr)
@@ -108,7 +113,7 @@ func TestCheckImageDigestsHandshakeSequence(t *testing.T) {
 	// Every registry's token request went to its own endpoint with the
 	// repository's pull scope.
 	for _, p := range fixtureManifestURLs(t) {
-		if !tr.requested(anonymousTokenURL(p.auth, p.repo)) {
+		if !tr.requested(digestcheck.AnonymousTokenURL(p.auth, p.repo)) {
 			t.Errorf("the %s read never requested its registry's anonymous token", p.target.what)
 		}
 	}
@@ -159,7 +164,7 @@ func TestCheckImageDigestsMissingFailsNamingThePin(t *testing.T) {
 		},
 	}
 	files := map[string]fakeResponse{
-		anonymousTokenURL(urls[1].auth, urls[1].repo): {status: 200, body: quayTokenJSON("t")},
+		digestcheck.AnonymousTokenURL(urls[1].auth, urls[1].repo): {status: 200, body: quayTokenJSON("t")},
 	}
 	tr := &fakeTransport{queues: queues, files: files}
 	c, _ := existenceTestClient(tr)
@@ -177,7 +182,7 @@ func TestCheckImageDigestsMissingFailsNamingThePin(t *testing.T) {
 	if missing.kind != driftMissingDigest || unpullable.kind != driftUnpullableDigest {
 		t.Fatalf("the detail kinds are %q and %q, want missing then not-anonymously-pullable", missing.kind, unpullable.kind)
 	}
-	for _, want := range []string{urls[0].target.what, urls[0].target.ref, "no longer resolves", "every create using it fails at rollout"} {
+	for _, want := range []string{urls[0].target.what, urls[0].target.ref, "no longer resolves", "every workload that must pull it fails"} {
 		if !strings.Contains(missing.text, want) {
 			t.Errorf("the missing detail does not name %q: %s", want, missing.text)
 		}
@@ -203,7 +208,7 @@ func TestCheckImageDigestsUnpullableAfterTheHandshake(t *testing.T) {
 			// The challenged target: direct 401, token granted, retry
 			// still 401 — the token carries no pull action.
 			queues[p.url] = []fakeResponse{{status: 401}, {status: 401}}
-			files[anonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("grants-nothing")}
+			files[digestcheck.AnonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("grants-nothing")}
 			continue
 		}
 		files[p.url] = fakeResponse{status: 200, body: manifestWithLayers(fixtureManifestBody)}
@@ -219,6 +224,49 @@ func TestCheckImageDigestsUnpullableAfterTheHandshake(t *testing.T) {
 	}
 	if len(res.details) != 1 || res.details[0].kind != driftUnpullableDigest {
 		t.Fatalf("the result carries details %+v, want one not-anonymously-pullable detail", res.details)
+	}
+}
+
+// A throttled 403 that outlasts the client's retries is advisory, not
+// a denial: the target classifies unknown — a rate-limited registry
+// must not report a live pin as not-anonymously-pullable and fail the
+// run. The handshake shape is the security finding's: a successful
+// token request followed by a throttled 403.
+func TestCheckImageDigestsThrottled403IsAdvisory(t *testing.T) {
+	urls := fixtureManifestURLs(t)
+	files := map[string]fakeResponse{}
+	queues := map[string][]fakeResponse{}
+	for i, p := range urls {
+		if i == 0 {
+			// Direct 401, token granted, then the authorized read is
+			// throttled on every attempt: the post-token 403 carries
+			// Retry-After, so the client retries and exhausts.
+			queues[p.url] = []fakeResponse{{status: 401}}
+			for range 4 {
+				queues[p.url] = append(queues[p.url], fakeResponse{status: 403, header: header("Retry-After", "1"), body: "slow down"})
+			}
+			files[digestcheck.AnonymousTokenURL(p.auth, p.repo)] = fakeResponse{status: 200, body: quayTokenJSON("throttled-anyway")}
+			continue
+		}
+		files[p.url] = fakeResponse{status: 200, body: manifestWithLayers(fixtureManifestBody)}
+	}
+	tr := &fakeTransport{queues: queues, files: files}
+	c, sleeper := existenceTestClient(tr)
+	res, err := checkImageDigestsAgainst(context.Background(), c, fixtureTargets())
+	if err != nil {
+		t.Fatalf("checkImageDigestsAgainst: %v", err)
+	}
+	if res.state != stateUnknown {
+		t.Fatalf("state = %v, want unknown; reason %q, details %+v", res.state, res.reason, res.details)
+	}
+	if len(res.details) != 1 || res.details[0].kind != driftUnreachableDigest {
+		t.Fatalf("the result carries details %+v, want one unreachable detail", res.details)
+	}
+	if !strings.Contains(res.details[0].text, "rate-limited") {
+		t.Errorf("the unknown detail does not name the throttle: %s", res.details[0].text)
+	}
+	if waits := sleeper.recorded(); len(waits) != 3 {
+		t.Errorf("the throttled read recorded %d waits, want 3 (one per retry)", len(waits))
 	}
 }
 
@@ -267,7 +315,7 @@ func TestCheckImageDigestsBrokenAuthEndpointIsUnknown(t *testing.T) {
 		urls[0].url: {{status: 401}},
 	}
 	files := map[string]fakeResponse{
-		anonymousTokenURL(urls[0].auth, urls[0].repo): {status: 503, body: "down"},
+		digestcheck.AnonymousTokenURL(urls[0].auth, urls[0].repo): {status: 503, body: "down"},
 	}
 	tr := &fakeTransport{queues: queues, files: files}
 	c, sleeper := existenceTestClient(tr)
@@ -344,7 +392,7 @@ func TestExistenceTargetsParse(t *testing.T) {
 		t.Fatalf("the production table carries %d targets, want at least the 15 singly-named constants (the ImagePins tables append more)", len(targets))
 	}
 	for _, target := range existenceTargets() {
-		if _, _, _, err := pinnedDigestURL(target.ref); err != nil {
+		if _, _, _, err := digestcheck.PinnedDigestURL(target.ref); err != nil {
 			t.Errorf("the production pin %q does not parse: %v", target.ref, err)
 		}
 	}
@@ -362,7 +410,7 @@ func TestRunFailsWhenAPinnedDigestIsMissing(t *testing.T) {
 	var flipped string
 	for _, target := range existenceTargets() {
 		if target.what == "internal/layers/serviceca (OperatorImage)" {
-			url, _, _, err := pinnedDigestURL(target.ref)
+			url, _, _, err := digestcheck.PinnedDigestURL(target.ref)
 			if err != nil {
 				t.Fatalf("the real pin %q does not parse: %v", target.ref, err)
 			}
@@ -383,7 +431,7 @@ func TestRunFailsWhenAPinnedDigestIsMissing(t *testing.T) {
 	for _, want := range []string{
 		"pinned image digest(s) no longer resolve",
 		"internal/layers/serviceca (OperatorImage)",
-		"every create using them fails at rollout",
+		"every workload that must pull one fails",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not name %q:\n%s", want, err)
@@ -392,19 +440,20 @@ func TestRunFailsWhenAPinnedDigestIsMissing(t *testing.T) {
 	// The report still rendered, and the entry's status line carries
 	// the state and the counts.
 	got := b.String()
-	if !strings.Contains(got, "status:    missing — 20 of 21") {
-		t.Errorf("the report does not carry the missing entry's status line; got:\n%s", firstLines(got, 8))
+	if !strings.Contains(got, "status:    missing — 21 of 22") {
+		t.Errorf("the report does not carry the missing entry's status line; got:\n%s", firstLines(got))
 	}
 	if !strings.Contains(got, "1 missing") {
-		t.Errorf("the summary does not count the missing digest; got:\n%s", firstLines(got, 8))
+		t.Errorf("the summary does not count the missing digest; got:\n%s", firstLines(got))
 	}
 }
 
-// firstLines returns the first n lines of s, for failure messages.
-func firstLines(s string, n int) string {
+// firstLines returns the first lines of s (the report header and
+// summary), for failure messages.
+func firstLines(s string) string {
 	lines := strings.Split(s, "\n")
-	if len(lines) > n {
-		lines = lines[:n]
+	if len(lines) > 8 {
+		lines = lines[:8]
 	}
 	return strings.Join(lines, "\n")
 }

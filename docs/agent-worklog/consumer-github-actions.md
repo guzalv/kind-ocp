@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — Main integration: #31's release-binary opt-in through the failure leg (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
 
-**Status:** Landed on the round branch  **Commits:** `d70ff41` (merge of main `1c308e9`)
+**Status:** Landed on the round branch  **Commits:** `d70ff41` (merge of main `1c308e9`), then the merge of main `e1c49a8` (#30, #29) in the same entry
 
 ### What
 - Review P1 fix: main advanced to `1c308e9` (#31, optional
@@ -25,6 +25,16 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 - `test/integration/selftest_contract_test.go`: the pinned create
   and delete `with` maps gain `"use_release_binary": "true"` — the
   two new entries are pinned, the exact comparison is not loosened.
+- Main advanced again the same day (`3f72cdc` #30 digest preflight
+  + release-tag pin coverage, `e1c49a8` #29 MCD rollout-race
+  bound). No `.github` path, no `tools/local-gate.sh`, no
+  `Makefile`, and no test/integration file this branch pins changed;
+  the one conflict was PLAN.md's completed-items list (both sides
+  appended an entry — both kept). The placed workflow and the
+  actions blobs are byte-identical to `d70ff41`, whose dispatch run
+  50122829907 below stays the hosted proof — a re-dispatch would
+  repeat a byte-identical experiment (the install steps pull the
+  v0.4.4 module, never the local tree).
 
 ### Why
 The review's three-way preview: #31's input additions reach the
@@ -41,9 +51,11 @@ with #31's own header edit.
   ambient base cleared, and a corrupted asset fails without go
   fallback or a GITHUB_PATH write.
 - Untagged `go test ./test/integration/` and the tagged
-  `^TestSelfTest|^TestCIContract|^TestPlacedWorkflow` suite green;
-  `make test`; `make lint` 0 issues; gofmt/go vet clean; actionlint
-  clean on the placed workflow.
+  `^TestSelfTest|^TestCIContract|^TestPlacedWorkflow` suite green
+  (re-run after the second merge, plus `./kindocp/` and
+  `./internal/digestcheck/` from main's #30); `make test`;
+  `make lint` 0 issues; gofmt/go vet clean; actionlint clean on
+  the placed workflow.
 - Hosted evidence on the integrated head: `workflow_dispatch` run
   [50122829907](https://github.com/stackrox/kind-ocp/actions/runs/50122829907)
   on `wl3/hosted-self-test` at `d70ff41`, job green in 8m03s (30m

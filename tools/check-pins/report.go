@@ -25,7 +25,7 @@ func render(w io.Writer, generated time.Time, entries []entry) error {
 	b.WriteString("code refuses bytes that no longer match a reviewed digest.\n")
 	b.WriteString("One exception is not advisory: a pinned image digest that no longer\n")
 	b.WriteString("resolves (missing, or not anonymously pullable) fails the run — every\n")
-	b.WriteString("create using it fails at rollout.\n\n")
+	b.WriteString("workload that must pull one fails.\n\n")
 
 	counts := make(map[state]int)
 	for _, e := range entries {
