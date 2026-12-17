@@ -120,71 +120,158 @@ func (f *fakeTransport) requestCount() int {
 	return len(f.requests)
 }
 
+// requestsSnapshot returns every request URL the transport saw.
+func (f *fakeTransport) requestsSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.requests...)
+}
+
 // fixtureRef builds one well-formed fixture reference on host.
 func fixtureRef(host, repo, digest string) string {
 	return host + "/" + repo + "@sha256:" + digest
 }
 
-// fetcherOver returns a Fetcher over tr whose retry sleeps are
-// skipped: the resolution tests run over the production fetcher, so
-// what they assert is what create sends.
+// fetcherOver returns a Fetcher over tr: the resolution tests run
+// over the production fetcher, so what they assert is what create
+// sends.
 func fetcherOver(tr http.RoundTripper) Fetcher {
-	return &preflightFetcher{transport: tr, sleep: noSleep}
+	return &preflightFetcher{transport: tr}
 }
 
 // All three pinned registries challenge anonymous reads and serve the
 // retry: Resolvable, with the handshake's exact request sequence —
 // per reference a refused read, a token request, an authorized retry,
-// and nothing else; only the retries carry the bearer token.
+// and nothing else; only the retries carry the bearer token. Every
+// fixture URL is spelled here, independently of the URL builder under
+// test, so a drift in the built URL fails as a missing canned
+// response, not as a silent pass.
 func TestResolveHandshakeSequence(t *testing.T) {
 	refs := []string{
 		fixtureRef("quay.io", "openshift/origin-service-ca-operator", fixtureDigestA),
 		fixtureRef("ghcr.io", "complianceascode/compliance-operator-catalog", fixtureDigestB),
 		fixtureRef("docker.io", "library/golang", fixtureDigestC),
 	}
-	queues := map[string][]fakeResponse{}
-	files := map[string]fakeResponse{}
+	manifestURLs := map[string]string{
+		refs[0]: "https://quay.io/v2/openshift/origin-service-ca-operator/manifests/sha256:" + fixtureDigestA,
+		refs[1]: "https://ghcr.io/v2/complianceascode/compliance-operator-catalog/manifests/sha256:" + fixtureDigestB,
+		refs[2]: "https://registry-1.docker.io/v2/library/golang/manifests/sha256:" + fixtureDigestC,
+	}
+	tokenURLs := map[string]string{
+		refs[0]: "https://quay.io/v2/auth?scope=repository%3Aopenshift%2Forigin-service-ca-operator%3Apull&service=quay.io",
+		refs[1]: "https://ghcr.io/token?scope=repository%3Acomplianceascode%2Fcompliance-operator-catalog%3Apull&service=ghcr.io",
+		refs[2]: "https://auth.docker.io/token?scope=repository%3Alibrary%2Fgolang%3Apull&service=registry.docker.io",
+	}
 	for _, ref := range refs {
-		manifestURL, repo, auth, err := PinnedDigestURL(ref)
+		t.Run(ref, func(t *testing.T) {
+			manifestURL, tokenURL := manifestURLs[ref], tokenURLs[ref]
+			tr := &fakeTransport{
+				queues: map[string][]fakeResponse{
+					manifestURL: {
+						{status: 401, body: `{"errors":[{"code":"UNAUTHORIZED"}]}`},
+						{status: 200, body: manifestWithLayers()},
+					},
+				},
+				files: map[string]fakeResponse{
+					tokenURL: {status: 200, body: tokenJSON("fixture-anonymous-token")},
+				},
+			}
+			resolution, reason, err := Resolve(context.Background(), fetcherOver(tr), ref)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if resolution != Resolvable || reason != "" {
+				t.Fatalf("resolution = %v, reason %q; want Resolvable", resolution, reason)
+			}
+			if got := tr.requestCount(); got != 3 {
+				t.Errorf("the resolution made %d requests, want 3 (a refused read, a token request, an authorized retry)", got)
+			}
+			authorized := 0
+			for _, auth := range tr.auths {
+				switch auth {
+				case "":
+				case "Bearer fixture-anonymous-token":
+					authorized++
+				default:
+					t.Errorf("a request carried an unexpected Authorization header: %q", auth)
+				}
+			}
+			if authorized != 1 {
+				t.Errorf("%d requests carried the bearer token, want 1 (the authorized retry alone)", authorized)
+			}
+			for _, referer := range tr.referers {
+				if referer != "" {
+					t.Errorf("a request carried a Referer: %q", referer)
+				}
+			}
+		})
+	}
+}
+
+// The Docker Hub aliases the pullers accept all read one canonical
+// URL: a name with no host, the library/ namespace spelled or implied,
+// the registry aliases (index.docker.io, registry-1.docker.io), and a
+// riding tag — each resolves the same manifest through the same
+// handshake, and each canonicalizes to one deduplication key.
+func TestResolveNormalizesDockerHubAliases(t *testing.T) {
+	refs := []string{
+		"golang@sha256:" + fixtureDigestC,
+		"golang:1.27.4-alpine@sha256:" + fixtureDigestC,
+		"docker.io/golang@sha256:" + fixtureDigestC,
+		"docker.io/library/golang:1.27.4-alpine@sha256:" + fixtureDigestC,
+		"index.docker.io/library/golang@sha256:" + fixtureDigestC,
+		"registry-1.docker.io/library/golang@sha256:" + fixtureDigestC,
+	}
+	canonicalManifest := "https://registry-1.docker.io/v2/library/golang/manifests/sha256:" + fixtureDigestC
+	canonicalToken := "https://auth.docker.io/token?scope=repository%3Alibrary%2Fgolang%3Apull&service=registry.docker.io"
+	for _, ref := range refs {
+		t.Run(ref, func(t *testing.T) {
+			tr := &fakeTransport{
+				queues: map[string][]fakeResponse{
+					canonicalManifest: {
+						{status: 401, body: `{}`},
+						{status: 200, body: manifestWithLayers()},
+					},
+				},
+				files: map[string]fakeResponse{
+					canonicalToken: {status: 200, body: tokenJSON("anon")},
+				},
+			}
+			resolution, _, err := Resolve(context.Background(), fetcherOver(tr), ref)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if resolution != Resolvable {
+				t.Fatalf("resolution = %v, want Resolvable", resolution)
+			}
+			if got := tr.requestCount(); got != 3 {
+				t.Fatalf("the resolution made %d requests, want 3 (all against the canonical URLs)", got)
+			}
+			for i, request := range tr.requestsSnapshot() {
+				if request != canonicalManifest && request != canonicalToken {
+					t.Errorf("request %d went to %q, not one of the canonical URLs", i, request)
+				}
+			}
+			canonical, err := CanonicalRef(ref)
+			if err != nil {
+				t.Fatalf("CanonicalRef: %v", err)
+			}
+			if want := "docker.io/library/golang@sha256:" + fixtureDigestC; canonical != want {
+				t.Errorf("CanonicalRef = %q, want %q", canonical, want)
+			}
+		})
+	}
+	// A namespaced (non-official) repository gains no library/ prefix.
+	for _, ref := range []string{
+		"myorg/myimage@sha256:" + fixtureDigestA,
+		"docker.io/myorg/myimage@sha256:" + fixtureDigestA,
+	} {
+		canonical, err := CanonicalRef(ref)
 		if err != nil {
-			t.Fatalf("the fixture ref %q does not parse: %v", ref, err)
+			t.Fatalf("CanonicalRef(%q): %v", ref, err)
 		}
-		if auth == nil {
-			t.Fatalf("the fixture ref %q carries no handshake", ref)
-		}
-		queues[manifestURL] = []fakeResponse{
-			{status: 401, body: `{"errors":[{"code":"UNAUTHORIZED"}]}`},
-			{status: 200, body: manifestWithLayers()},
-		}
-		files[AnonymousTokenURL(*auth, repo)] = fakeResponse{status: 200, body: tokenJSON("fixture-anonymous-token")}
-	}
-	tr := &fakeTransport{queues: queues, files: files}
-	resolution, reason, err := Resolve(context.Background(), fetcherOver(tr), refs[0])
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-	if resolution != Resolvable || reason != "" {
-		t.Fatalf("resolution = %v, reason %q; want Resolvable", resolution, reason)
-	}
-	if got := tr.requestCount(); got != 3 {
-		t.Errorf("the resolution made %d requests, want 3 (a refused read, a token request, an authorized retry)", got)
-	}
-	authorized := 0
-	for _, auth := range tr.auths {
-		switch auth {
-		case "":
-		case "Bearer fixture-anonymous-token":
-			authorized++
-		default:
-			t.Errorf("a request carried an unexpected Authorization header: %q", auth)
-		}
-	}
-	if authorized != 1 {
-		t.Errorf("%d requests carried the bearer token, want 1 (the authorized retry alone)", authorized)
-	}
-	for _, referer := range tr.referers {
-		if referer != "" {
-			t.Errorf("a request carried a Referer: %q", referer)
+		if want := "docker.io/myorg/myimage@sha256:" + fixtureDigestA; canonical != want {
+			t.Errorf("CanonicalRef(%q) = %q, want %q", ref, canonical, want)
 		}
 	}
 }
@@ -314,31 +401,39 @@ func TestResolveUnknownIsAdvisory(t *testing.T) {
 }
 
 // A broken token endpoint is an outage, not a pullability verdict:
-// the handshake could not run, so the reference is unknown — never
-// unpullable.
+// the handshake could not run, so no authorized manifest request was
+// ever made and the reference is unknown — whatever the auth endpoint
+// answered. A 404 from the token endpoint must not read as a missing
+// manifest, and a 401/403 must not read as an unpullable one; only a
+// refusal on the authorized manifest request itself (the test above)
+// is Unpullable.
 func TestResolveBrokenAuthEndpointIsUnknown(t *testing.T) {
 	ref := fixtureRef("docker.io", "library/golang", fixtureDigestC)
 	manifestURL, repo, auth, err := PinnedDigestURL(ref)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := &fakeTransport{
-		queues: map[string][]fakeResponse{
-			manifestURL: {{status: 401}},
-		},
-		files: map[string]fakeResponse{
-			AnonymousTokenURL(*auth, repo): {status: 503, body: "down"},
-		},
-	}
-	resolution, reason, err := Resolve(context.Background(), fetcherOver(tr), ref)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-	if resolution != Unknown {
-		t.Fatalf("resolution = %v, want Unknown", resolution)
-	}
-	if !strings.Contains(reason, "anonymous read token") {
-		t.Errorf("reason %q does not name the broken handshake", reason)
+	for _, status := range []int{404, 401, 403, 500} {
+		t.Run(fmt.Sprintf("token endpoint %d", status), func(t *testing.T) {
+			tr := &fakeTransport{
+				queues: map[string][]fakeResponse{
+					manifestURL: {{status: 401}},
+				},
+				files: map[string]fakeResponse{
+					AnonymousTokenURL(*auth, repo): {status: status, body: "down"},
+				},
+			}
+			resolution, reason, err := Resolve(context.Background(), fetcherOver(tr), ref)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if resolution != Unknown {
+				t.Fatalf("resolution = %v, want Unknown", resolution)
+			}
+			if !strings.Contains(reason, "anonymous read token") {
+				t.Errorf("reason %q does not name the broken handshake", reason)
+			}
+		})
 	}
 }
 

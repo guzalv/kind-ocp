@@ -7,6 +7,86 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 review rework: puller-true references, OLM's deployed image, no retry engine (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The review gate's five P1 findings on 3d665e6, plus its P2:
+
+- References normalize to the pullers' spelling before the request
+  URL and before deduplication (`digestcheck.CanonicalRef` /
+  `parsePinned`): a name with no host means docker.io, a
+  single-segment docker.io repository is an official image under
+  `library/`, and docker.io's aliases (index.docker.io,
+  registry-1.docker.io) are one registry. The preflight deduplicates
+  on the canonical form.
+- A failure of the anonymous token handshake itself classifies
+  Unknown (`digestcheck.AuthError`, deliberately non-wrapping):
+  before, a token-endpoint 404 read as Missing and a token-endpoint
+  401/403 as Unpullable — refusals no authorized manifest request
+  ever backed.
+- The create-only fetcher holds no retry machinery: one bounded
+  attempt per handshake step (transient failures are advisory, so a
+  retry only defers the verdict). One wall-clock budget
+  (`preflightBudget`, 60s) bounds the whole probe instead; refs the
+  budget exhausts classify Unknown and the create proceeds.
+- Cancellation during the probe is honored before the state writes:
+  `Create` re-checks the context after the preflight, before
+  `EnsureRoot`/`SetExpectedClusters`, so a cancelled run cannot
+  rewrite the expectation verify holds clusters to.
+- OLM's preflight set is what the release deploys: the operator
+  image every Deployment Apply waits on (compiled mirror
+  `DefaultOperatorImage`, bump-together with DefaultVersion and the
+  reviewed digests), not the configmap-registry image no built-in
+  target ever pulls (which stays in the staleness gate). An
+  overridden release's operator image rides its own digest-verified
+  manifests and contributes no probe target — nothing can read it at
+  plan time.
+- The staleness gate resolves the new operator pin like every other
+  tree pin (existence table: 22 targets).
+
+### Why
+The probe must neither refuse healthy creates nor wave dead ones
+through. A bare `golang:…@sha256:` builder override (valid Docker
+syntax) was refused as malformed; `docker.io/golang@sha256:` read
+unpullable because Docker Hub serves official images only under
+`library/` (401 for `/v2/golang`, 200 for `/v2/library/golang`).
+Token-endpoint outages manufactured refusals. Serial retries let one
+stalled registry defer a confirmed dead pin's verdict for minutes.
+And OLM probed an image creates never pull while the image every
+rollout waits on went unchecked.
+
+### How
+- `parsePinned` implements the Docker host rule (first segment is a
+  registry only with a dot, a port, or as localhost); quay.io/ghcr.io
+  refs are unchanged, foreign mirror hosts stay direct-only.
+- `AuthError` carries a fixed reason and no Unwrap, so the auth
+  endpoint's status can never masquerade as the manifest request's.
+- OLM: the default release's olm.yaml pins
+  `quay.io/operator-framework/olm@sha256:4404599e…` in olm-operator,
+  catalog-operator, and packageserver; the compiled mirror names it.
+- Test boundary pinned by `TestCreateFullProfileProbesTheBuiltinsPins`
+  (9 unique refs: configmap-registry out, operator in).
+
+### Testing / verification
+- `go test ./...` green, `make lint` 0 issues, `go vet` clean,
+  TestCIContractHolds passes (no new integration tests, so no
+  SHARD_N_TESTS / goTestTargets changes).
+- Live: bare `golang:1.27.4-alpine@sha256:70bd…`, `docker.io/golang@…`,
+  and the fully-qualified form all resolve Resolvable and share one
+  canonical form; the OLM operator pin resolves live; v0.4.2's dead
+  machine-config digest still classifies Missing.
+- Live refusal: dead-digest `images.operator` override exits 1 in
+  **2.06s** naming layer service-ca + digest + remedy, zero
+  containers, no state root; a dead digest under the bare `golang:`
+  alias exits 1 in **2.6s** naming scc-admission (previously the
+  malformed-refusal path).
+- Live end-to-end: full-profile create **3m49s** (10 layers, the
+  probed operator image pulled and rolled out), verify all-PASS,
+  delete clean, zero containers left.
+- Live `make check-pins` exits 0 with 22 pinned digests resolving.
+
 ## 2026-12-17 — Increment 1: shared digest resolution + create preflight (round run_00mxr0lbya_3f3fcc4eb955, draft PR pending)
 
 **Status:** Landed on the round branch  **Commits:** this increment's commit

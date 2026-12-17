@@ -69,6 +69,16 @@ const (
 	// kind-ocp targets uses ConfigMap-based CatalogSources.
 	DefaultConfigmapRegistryImage = "quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709eaadcb33651b7753399532cc636788394023383b54dffc166631627f54"
 
+	// DefaultOperatorImage is the operator image the default release's
+	// olm.yaml pins in every Deployment Apply waits on — olm-operator,
+	// catalog-operator, packageserver — so the image a create actually
+	// pulls and rolls out. It is a compiled mirror of the verified
+	// release's bytes: reviewedReleaseDigests freezes the manifests,
+	// and this pin must name the image those manifests carry — bump it
+	// together with DefaultVersion and the reviewed digests, and the
+	// staleness gate resolves it like every other tree pin.
+	DefaultOperatorImage = "quay.io/operator-framework/olm@sha256:4404599eb7b7736bdbd0f36260a60599f32acb6edeaf7d0c54bb10b36619e5fe"
+
 	crdsManifest = "crds.yaml"
 	olmManifest  = "olm.yaml"
 )
@@ -216,17 +226,24 @@ func (Layer) ValidateSettings(env layers.Env) error {
 }
 
 // RegistryImages returns the layer's resolved registry images for
-// create's digest preflight: the one pinned image the release's
-// manifests leave floating. The release's own operator images ride
-// its digest-verified manifests and stay outside the preflight: they
-// are verified content, not layer settings, and their bytes arrive
-// checked.
+// create's digest preflight: the operator image the release's
+// Deployments run. The default release's image is the compiled mirror
+// (DefaultOperatorImage); an overridden release's image rides its own
+// digest-verified manifests, which nothing can read at plan time, so
+// an override contributes nothing — the verified bytes guard the
+// content, and a dead image surfaces at rollout. The
+// configmap-registry image stays out: no built-in target creates a
+// ConfigMap-based CatalogSource, so a create never pulls it (the
+// staleness gate still resolves the pin).
 func (Layer) RegistryImages(env layers.Env) ([]string, error) {
 	s, err := decodeSettings(env)
 	if err != nil {
 		return nil, err
 	}
-	return []string{s.ConfigmapRegistryImage}, nil
+	if s.Version != DefaultVersion {
+		return nil, nil
+	}
+	return []string{DefaultOperatorImage}, nil
 }
 
 // Apply converges the cluster to the pinned OLM release: fetch both

@@ -107,7 +107,7 @@ func TestRunProducesACompleteReport(t *testing.T) {
 		"status:    current — both pinned chart digests match",
 		"status:    current — no go-containerregistry release newer than ",
 		"status:    current — no Strimzi release newer than ",
-		"status:    current — all 21 pinned image digests resolve",
+		"status:    current — all 22 pinned image digests resolve",
 		"status:    excluded — no stable upstream tag exists",
 	} {
 		if !strings.Contains(got, want) {

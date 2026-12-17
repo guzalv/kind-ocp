@@ -397,7 +397,7 @@ func TestRunFailsWhenAPinnedDigestIsMissing(t *testing.T) {
 	// The report still rendered, and the entry's status line carries
 	// the state and the counts.
 	got := b.String()
-	if !strings.Contains(got, "status:    missing — 20 of 21") {
+	if !strings.Contains(got, "status:    missing — 21 of 22") {
 		t.Errorf("the report does not carry the missing entry's status line; got:\n%s", firstLines(got, 8))
 	}
 	if !strings.Contains(got, "1 missing") {

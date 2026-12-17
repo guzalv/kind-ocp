@@ -209,6 +209,13 @@ func (c *Client) Create(ctx context.Context) ([]Record, error) {
 	if err := c.probePinnedImages(ctx, plans); err != nil {
 		return nil, err
 	}
+	// Cancellation is re-checked after the network preflight and
+	// before the state writes below: a cancelled run must not record
+	// an expectation for clusters it will never provision, which
+	// verify's whole-prefix assertion would then hold it to.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// The store root is ensured — and the boundary verified — once before
 	// the fan-out: per-cluster walks only find an already-marked root, and
 	// a refused root never reaches the host tune below.
@@ -319,6 +326,14 @@ func (c *Client) checkBuildPrereq(ctx context.Context, plans []clusterPlan) erro
 	return nil
 }
 
+// preflightBudget bounds the whole digest preflight's wall-clock time.
+// A healthy probe set resolves in single-digit seconds; a stalled
+// registry can hold one request for fetchTimeout and a confirmed dead
+// pin waits behind every remaining probe, so the probe as a whole gets
+// one deadline: references the budget runs out on classify Unknown
+// (advisory, never a refusal) instead of stretching the create.
+const preflightBudget = 60 * time.Second
+
 // probePinnedImages is the create-time digest preflight: every
 // digest-pinned registry image the planned layers deploy or build
 // from is resolved once per invocation, before the first cluster is
@@ -326,10 +341,13 @@ func (c *Client) checkBuildPrereq(ctx context.Context, plans []clusterPlan) erro
 // refuses the create in seconds — naming the layer and the digest —
 // instead of failing a rollout 15-20 minutes in. The kind node image
 // stays outside: kind itself fails fast on it. Unknown (outage, 5xx,
-// network) is not a refusal: the probe never fails a create whose
-// pins resolve. The plans are unioned across clusters, like every
-// other planClusters-validated input, so a dead pin fails the run
-// before any cluster exists.
+// network, an exhausted budget) is not a refusal: the probe never
+// fails a create whose pins resolve. The plans are unioned across
+// clusters, like every other planClusters-validated input, so a dead
+// pin fails the run before any cluster exists. The union is
+// deduplicated on the canonical reference (digestcheck.CanonicalRef),
+// so two spellings of one image — docker.io/library/golang and bare
+// golang — are one probe.
 func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) error {
 	type target struct {
 		layer string
@@ -354,20 +372,29 @@ func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) err
 				return fmt.Errorf("layer %s: resolving its pinned images: %w", name, err)
 			}
 			for _, ref := range refs {
-				if seen[ref] {
+				canonical, err := digestcheck.CanonicalRef(ref)
+				if err != nil {
+					// A malformed reference the settings validation did
+					// not already refuse: a layer bug, not an upstream
+					// state.
+					return fmt.Errorf("layer %s: %w", name, err)
+				}
+				if seen[canonical] {
 					continue
 				}
-				seen[ref] = true
+				seen[canonical] = true
 				targets = append(targets, target{layer: name, ref: ref})
 			}
 		}
 	}
+	probeCtx, cancel := context.WithTimeout(ctx, preflightBudget)
+	defer cancel()
 	var dead []string
 	for _, t := range targets {
-		resolution, reason, err := c.resolveDigest(ctx, t.ref)
+		resolution, reason, err := c.resolveDigest(probeCtx, t.ref)
 		if err != nil {
-			// A malformed reference the settings validation did not
-			// already refuse: a layer bug, not an upstream state.
+			// CanonicalRef already refused a malformed reference at
+			// collection; this guard holds the seam's contract.
 			return fmt.Errorf("layer %s: %w", t.layer, err)
 		}
 		switch resolution {

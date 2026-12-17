@@ -217,18 +217,21 @@ func (l *settingsEchoLayer) RegistryImages(env layers.Env) ([]string, error) {
 	return []string{s.Images.Operator}, nil
 }
 
-// The union is deduped: one reference shared by two layers and two
-// clusters is resolved once, and a minimal composition resolves
-// nothing at all.
+// The union is deduplicated on the canonical reference: one digest
+// shared by two layers, two clusters, and two spellings (the bare
+// golang alias and its fully-qualified form) is resolved once, and a
+// minimal composition resolves nothing at all.
 func TestCreateProbesTheDeduplicatedUnion(t *testing.T) {
 	shared := "docker.io/library/golang:1.27.4-alpine@sha256:" + strings.Repeat("9", 64)
+	sharedBare := "golang:1.27.4-alpine@sha256:" + strings.Repeat("9", 64)
+	other := "quay.io/example/other@sha256:" + deadDigest
 	cfg := testConfig(t, 2, "full")
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
 	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{shared}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "two"}, images: []string{shared, "quay.io/example/other@sha256:" + deadDigest}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "two"}, images: []string{sharedBare, other}}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
@@ -237,14 +240,14 @@ func TestCreateProbesTheDeduplicatedUnion(t *testing.T) {
 	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
 
 	if _, err := client.Create(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("Create: %v", err)
 	}
 	got := resolver.resolved()
 	slices.Sort(got)
-	want := []string{"quay.io/example/other@sha256:" + deadDigest, shared}
+	want := []string{other, shared}
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
-		t.Errorf("the probe resolved %v over two clusters, want the deduplicated %v", got, want)
+		t.Errorf("the probe resolved %v over two clusters, want the canonically deduplicated %v (the bare alias is one probe with the fully-qualified form)", got, want)
 	}
 
 	// A minimal composition selects no layers, so nothing is probed.
@@ -263,18 +266,20 @@ func TestCreateProbesTheDeduplicatedUnion(t *testing.T) {
 
 // The built-in layers' full-profile probe set: the union of every
 // RegistryImages the eight built-ins return, pinned as the preflight's
-// boundary — the deployed pins and the three builders, never the kind
-// node image (kind fails fast on it) and never the monitoring bundle
-// (create never pulls it).
+// boundary — the deployed pins and the three builders, plus the OLM
+// operator image the release's Deployments run, never the kind node
+// image (kind fails fast on it), never the monitoring bundle (create
+// never pulls it), and never the OLM configmap-registry image (no
+// built-in target creates a ConfigMap-based CatalogSource).
 func TestCreateFullProfileProbesTheBuiltinsPins(t *testing.T) {
 	cfg := testConfig(t, 1, "full")
 	client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
 	// One seeded dead pin refuses the run right after the probe, so
 	// the test observes the probe set without provisioning anything.
 	// The three builder pins (scc-admission, route-shim, monitoring)
-	// carry the same digest today and the probe deduplicates by
-	// reference, so the union holds 9 unique refs from 11 pins — the
-	// count grows on its own the day the builders diverge.
+	// carry the same digest today and the probe deduplicates on the
+	// canonical reference, so the union holds 9 unique refs from 11
+	// pins — the count grows on its own the day the builders diverge.
 	resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{
 		monitoringpins.BuilderImage: digestcheck.Missing,
 	}}
@@ -287,7 +292,7 @@ func TestCreateFullProfileProbesTheBuiltinsPins(t *testing.T) {
 	got := resolver.resolved()
 	slices.Sort(got)
 	want := []string{
-		olm.DefaultConfigmapRegistryImage,
+		olm.DefaultOperatorImage,
 		serviceca.OperatorImage,
 		machineconfig.OperatorImage,
 		machineconfig.KubeRbacProxyImage,
@@ -303,6 +308,40 @@ func TestCreateFullProfileProbesTheBuiltinsPins(t *testing.T) {
 	}
 	if len(got) != 9 {
 		t.Errorf("the full-profile probe set carries %d unique refs; update this pin list and the design record when the boundary changes", len(got))
+	}
+}
+
+// Cancellation during the network preflight is honored before the
+// state writes: the create returns the caller's error and leaves the
+// persisted cluster expectation — the one a later verify reads —
+// untouched, despite provisioning nothing.
+func TestCreateHonorsCancellationDuringTheProbe(t *testing.T) {
+	cfg := testConfig(t, 1, "full")
+	prov := newFakeProvisioner()
+	reg := layers.NewRegistry()
+	pinned := "quay.io/example/live-operator@sha256:" + deadDigest
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{pinned}}); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, cfg, reg, prov)
+	if err := client.store.SetExpectedClusters(3); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	client.resolveDigest = func(context.Context, string) (digestcheck.Resolution, string, error) {
+		cancel()
+		return digestcheck.Unknown, "cancelled mid-probe", nil
+	}
+
+	_, err := client.Create(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Create = %v, want the caller's cancellation", err)
+	}
+	if count, found, rerr := client.store.ExpectedClusters(); rerr != nil || !found || count != 3 {
+		t.Errorf("the cancelled run rewrote the expectation: (%d, %v, %v), want (3, true, nil)", count, found, rerr)
+	}
+	if created := prov.createdNames(); len(created) != 0 {
+		t.Errorf("the cancelled create provisioned %v", created)
 	}
 }
 

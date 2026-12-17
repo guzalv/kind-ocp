@@ -73,6 +73,7 @@ func existenceTargets() []pinnedImage {
 		{what: "internal/layers/machineconfig (OperatorImage)", ref: machineconfig.OperatorImage},
 		{what: "internal/layers/machineconfig (KubeRbacProxyImage)", ref: machineconfig.KubeRbacProxyImage},
 		{what: "internal/layers/olm (DefaultConfigmapRegistryImage)", ref: olm.DefaultConfigmapRegistryImage},
+		{what: "internal/layers/olm (DefaultOperatorImage)", ref: olm.DefaultOperatorImage},
 		{what: "internal/layers/monitoring (BundleImage)", ref: monitoringpins.BundleImage},
 		{what: "internal/layers/monitoring (CatalogServerImage)", ref: monitoringpins.CatalogServerImage},
 		{what: "internal/layers/monitoring (PrometheusImage)", ref: monitoringpins.PrometheusImage},

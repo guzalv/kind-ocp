@@ -9,45 +9,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // The bounded fetcher's own discipline: what it sends, what it
 // refuses, and how it fails — asserted against the requests it
-// actually made.
+// actually made. One bounded attempt per request: nothing here waits
+// on a retry, and a transient failure is final the first time.
 
-// noSleep returns immediately, recording nothing: the retry tests
-// below count waits through a recording sleeper instead.
-func noSleep(context.Context, time.Duration) error { return nil }
-
-// recordingSleeper records every wait and returns immediately.
-type recordingSleeper struct {
-	mu    sync.Mutex
-	wait  []time.Duration
-	sleep func(context.Context, time.Duration) error
-}
-
-func (r *recordingSleeper) do(ctx context.Context, d time.Duration) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.wait = append(r.wait, d)
-	if r.sleep != nil {
-		return r.sleep(ctx, d)
-	}
-	return nil
-}
-
-func (r *recordingSleeper) waits() []time.Duration {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]time.Duration(nil), r.wait...)
-}
-
-// newTestFetcher builds a fetcher over tr whose sleeps are recorded
-// and skipped.
-func newTestFetcher(tr http.RoundTripper) (*preflightFetcher, *recordingSleeper) {
-	sleeper := &recordingSleeper{}
-	return &preflightFetcher{transport: tr, sleep: sleeper.do}, sleeper
+// newTestFetcher builds a fetcher over tr.
+func newTestFetcher(tr http.RoundTripper) *preflightFetcher {
+	return &preflightFetcher{transport: tr}
 }
 
 // A 200 body comes back whole, with the Accept and Authorization
@@ -63,7 +34,7 @@ func TestFetcherSendsTheHeadersAndNoReferer(t *testing.T) {
 		_, _ = fmt.Fprint(w, manifestWithLayers())
 	}))
 	defer srv.Close()
-	f, _ := newTestFetcher(srv.Client().Transport)
+	f := newTestFetcher(srv.Client().Transport)
 	body, err := f.Get(context.Background(), srv.URL+"/v2/repo/manifests/sha256:"+fixtureDigestA, ManifestAccept, "Bearer t")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
@@ -85,47 +56,35 @@ func TestFetcherSendsTheHeadersAndNoReferer(t *testing.T) {
 	}
 }
 
-// A non-200 final answer is a *StatusError carrying the status, so
-// Resolve can classify a deterministic 404 or 401 by identity; a 404
-// and a 401 are never retried, while a 5xx gets the bounded retries
-// and then fails with the status intact.
+// A non-200 answer is a *StatusError carrying the status, so Resolve
+// can classify a deterministic 404 or 401 by identity — and every
+// status is final on the first response: the preflight holds no
+// retry machinery to defer the verdict with.
 func TestFetcherReturnsStatusErrors(t *testing.T) {
-	cases := []struct {
-		name     string
-		statuses []int
-		want     int
-		wantWait int
-	}{
-		{"a 404 is final", []int{404}, 404, 0},
-		{"a 401 is final", []int{401}, 401, 0},
-		{"a 5xx is retried then final", []int{500, 500, 500}, 500, 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, status := range []int{404, 401, 429, 500} {
+		t.Run(fmt.Sprintf("status %d", status), func(t *testing.T) {
+			var calls int32
 			var mu sync.Mutex
-			served := 0
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				mu.Lock()
-				defer mu.Unlock()
-				if served < len(tc.statuses) {
-					w.WriteHeader(tc.statuses[served])
-					served++
-					return
-				}
-				w.WriteHeader(tc.statuses[len(tc.statuses)-1])
+				calls++
+				mu.Unlock()
+				w.WriteHeader(status)
 			}))
 			defer srv.Close()
-			f, sleeper := newTestFetcher(srv.Client().Transport)
+			f := newTestFetcher(srv.Client().Transport)
 			_, err := f.Get(context.Background(), srv.URL+"/v2/repo/manifests/sha256:"+fixtureDigestA, "", "")
-			var status *StatusError
-			if !errors.As(err, &status) {
+			var statusErr *StatusError
+			if !errors.As(err, &statusErr) {
 				t.Fatalf("err = %v, want a *StatusError", err)
 			}
-			if status.Status != tc.want {
-				t.Errorf("status = %d, want %d", status.Status, tc.want)
+			if statusErr.Status != status {
+				t.Errorf("status = %d, want %d", statusErr.Status, status)
 			}
-			if waits := sleeper.waits(); len(waits) != tc.wantWait {
-				t.Errorf("the fetcher waited %d times, want %d", len(waits), tc.wantWait)
+			mu.Lock()
+			defer mu.Unlock()
+			if calls != 1 {
+				t.Errorf("the fetcher made %d attempts, want 1", calls)
 			}
 		})
 	}
@@ -143,7 +102,7 @@ func TestFetcherRefusesRedirects(t *testing.T) {
 		_, _ = fmt.Fprint(w, manifestWithLayers())
 	}))
 	defer srv.Close()
-	f, _ := newTestFetcher(srv.Client().Transport)
+	f := newTestFetcher(srv.Client().Transport)
 	_, err := f.Get(context.Background(), srv.URL+"/v2/repo/manifests/sha256:"+fixtureDigestA, "", "")
 	if err == nil {
 		t.Fatal("the redirecting read resolved")
@@ -161,7 +120,7 @@ func srvURL(req *http.Request, path string) string {
 // The destination rule: a non-https URL, an empty host, and userinfo
 // are refused before any transport is consulted.
 func TestFetcherRefusesBadDestinations(t *testing.T) {
-	f, _ := newTestFetcher(nil)
+	f := newTestFetcher(nil)
 	for _, url := range []string{
 		"http://quay.io/v2/repo/manifests/sha256:" + fixtureDigestA,
 		"https:///v2/repo/manifests/sha256:" + fixtureDigestA,
@@ -178,41 +137,45 @@ func TestFetcherRefusesBadDestinations(t *testing.T) {
 	}
 }
 
-// A body past the cap is deterministic and never retried.
+// A body past the cap is deterministic: refused whole, one attempt.
 func TestFetcherCapsBodies(t *testing.T) {
+	var calls int32
+	var mu sync.Mutex
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
 		_, _ = w.Write(make([]byte, fetchMaxBody+1))
 	}))
 	defer srv.Close()
-	f, sleeper := newTestFetcher(srv.Client().Transport)
+	f := newTestFetcher(srv.Client().Transport)
 	_, err := f.Get(context.Background(), srv.URL+"/v2/repo/manifests/sha256:"+fixtureDigestA, "", "")
 	if err == nil || !strings.Contains(err.Error(), "past the size cap") {
 		t.Fatalf("err = %v, want the size cap refusal", err)
 	}
-	if waits := sleeper.waits(); len(waits) != 0 {
-		t.Errorf("the oversized body was retried %d times; it is deterministic", len(waits))
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Errorf("the fetcher made %d attempts, want 1", calls)
 	}
 }
 
-// A transport failure is retried the bounded number of times and then
-// fails with a fixed reason that quotes no upstream text; a cancelled
-// context fails immediately with the caller's error.
-func TestFetcherRetriesTransportFailures(t *testing.T) {
+// A transport failure fails once with a fixed reason that quotes no
+// upstream text; a cancelled context fails immediately with the
+// caller's own error.
+func TestFetcherFailsATransportFailureOnce(t *testing.T) {
 	calls := 0
 	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls++
 		return nil, errors.New("connection refused by the fake")
 	})
-	f, sleeper := newTestFetcher(tr)
+	f := newTestFetcher(tr)
 	_, err := f.Get(context.Background(), "https://quay.io/v2/repo/manifests/sha256:"+fixtureDigestA, "", "")
 	if err == nil {
 		t.Fatal("the failing read resolved")
 	}
-	if calls != fetchRetries+1 {
-		t.Errorf("the fetcher made %d attempts, want %d", calls, fetchRetries+1)
-	}
-	if len(sleeper.waits()) != fetchRetries {
-		t.Errorf("the fetcher waited %d times, want %d", len(sleeper.waits()), fetchRetries)
+	if calls != 1 {
+		t.Errorf("the fetcher made %d attempts, want 1", calls)
 	}
 	if strings.Contains(err.Error(), "connection refused by the fake") {
 		t.Errorf("the failure quotes upstream text: %v", err)
@@ -228,16 +191,13 @@ func TestFetcherRetriesTransportFailures(t *testing.T) {
 		calls++
 		return nil, errors.New("unreachable")
 	})
-	f2, sleeper2 := newTestFetcher(tr2)
+	f2 := newTestFetcher(tr2)
 	_, err = f2.Get(ctx, "https://quay.io/v2/repo/manifests/sha256:"+fixtureDigestA, "", "")
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want the caller's cancellation", err)
 	}
 	if calls > 1 {
 		t.Errorf("a cancelled fetch issued %d requests", calls)
-	}
-	if len(sleeper2.waits()) != 0 {
-		t.Errorf("a cancelled fetch waited %d times", len(sleeper2.waits()))
 	}
 }
 

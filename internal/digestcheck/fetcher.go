@@ -12,31 +12,28 @@ import (
 
 // The bounded HTTP fetcher create's preflight reads registries
 // through. check-pins carries its own, richer client for a 15-minute
-// advisory job; the preflight runs inside every create, so its bounds
-// are the create's: fast failures, nothing a registry serves can park
-// the create, no credential, no upstream text in diagnostics. The
-// discipline mirrors the staleness client: every destination is
-// absolute https without userinfo (a mirror override names its own
-// host; the probe adds nothing the create's own image pulls do not
-// already reach), redirects are refused outright — manifest reads
-// never redirect, so a redirecting answer reads unknown, never
-// existence — the Referer net/http derives is deleted, bodies are
-// size-capped, and a failure is retried a bounded number of times
-// when it may clear on its own (transport errors, 429, 5xx; a 401 or
-// 404 is deterministic and never retried).
+// advisory job, with its own retry policy; the preflight runs inside
+// every create, so its bounds are the create's: fast failures,
+// nothing a registry serves can park the create, no credential, no
+// upstream text in diagnostics. The discipline mirrors the staleness
+// client: every destination is absolute https without userinfo (a
+// mirror override names its own host; the probe adds nothing the
+// create's own image pulls do not already reach), redirects are
+// refused outright — manifest reads never redirect, so a redirecting
+// answer reads unknown, never existence — the Referer net/http derives
+// is deleted, and bodies are size-capped. One bounded attempt per
+// request, no retries: a transient failure classifies Unknown, which
+// never refuses a create, so waiting behind a retry only defers the
+// verdict — the caller bounds the whole preflight's elapsed time
+// instead (kindocp's preflight budget).
+//
+// shortcut: a transient registry blip reads Unknown and the create
+// proceeds; when the failure tax of a rollout-time pull failure must
+// be avoided even for blips, add a bounded retry — not before.
 
 const (
-	// fetchTimeout bounds one attempt, body read included.
+	// fetchTimeout bounds one request, body read included.
 	fetchTimeout = 15 * time.Second
-
-	// fetchRetries bounds the retry count per request: a transient
-	// outage may clear, but the preflight must not stretch a create.
-	fetchRetries = 2
-
-	// fetchBackoff is the fixed wait between retries. Registry
-	// rate-limits and blips clear in seconds; honoring per-response
-	// headers is the staleness client's job, not a create's.
-	fetchBackoff = 1 * time.Second
 
 	// fetchMaxBody caps one response body. Manifests are a few KiB;
 	// 4 MiB is headroom while staying far from anything a confused
@@ -47,17 +44,14 @@ const (
 // NewFetcher returns the production Fetcher over transport (nil means
 // http.DefaultTransport): the bounds a create's preflight runs under.
 func NewFetcher(transport http.RoundTripper) Fetcher {
-	return &preflightFetcher{transport: transport, sleep: sleepContext}
+	return &preflightFetcher{transport: transport}
 }
 
 // preflightFetcher is the bounded fetcher; the zero value is not
 // usable — build one with NewFetcher, or a struct literal in tests
-// (sleep and transport are the injection points).
+// (transport is the injection point).
 type preflightFetcher struct {
 	transport http.RoundTripper
-	// sleep waits between retries; production sleeps for real, tests
-	// return immediately.
-	sleep func(context.Context, time.Duration) error
 }
 
 // StatusError is one request's final non-200 status after its
@@ -83,9 +77,9 @@ func (e *StatusError) StatusCode() int { return e.Status }
 // A fixed sentinel, not the refused target's bytes.
 var errRedirectRefused = errors.New("the registry redirected the read; the probe follows no redirects")
 
-// Get fetches url with the bounds above. A non-200 final answer is
-// returned as *StatusError; a failure that may clear on its own is
-// retried fetchRetries times with fetchBackoff between attempts.
+// Get fetches url with the bounds above: one bounded attempt. A
+// non-200 answer is returned as *StatusError; every other failure is
+// returned as a fixed safe reason, the caller's context error excepted.
 func (f *preflightFetcher) Get(ctx context.Context, rawURL, accept, authorization string) ([]byte, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -107,78 +101,38 @@ func (f *preflightFetcher) Get(ctx context.Context, rawURL, accept, authorizatio
 	if f.transport == nil {
 		client.Transport = http.DefaultTransport
 	}
-	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-		if err != nil {
-			// The URL was parsed and validated above; deterministic,
-			// never retried.
-			return nil, fmt.Errorf("fetching %s: building the request: %w", rawURL, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		// The URL was parsed and validated above; deterministic.
+		return nil, fmt.Errorf("fetching %s: building the request: %w", rawURL, err)
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		// A cancelled or expired context is the caller giving up.
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("fetching %s: %w", rawURL, ctx.Err())
 		}
-		if accept != "" {
-			req.Header.Set("Accept", accept)
-		}
-		if authorization != "" {
-			req.Header.Set("Authorization", authorization)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			// A cancelled or expired context is the caller giving up:
-			// every retry would fail the same way.
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("fetching %s: %w", rawURL, ctx.Err())
-			}
-			if attempt >= fetchRetries {
-				return nil, fmt.Errorf("fetching %s: %s", rawURL, requestFailureReason(err))
-			}
-			if werr := f.wait(ctx); werr != nil {
-				return nil, werr
-			}
-			continue
-		}
-		if resp.StatusCode == http.StatusOK {
-			body, rerr := readCapped(resp.Body, fetchMaxBody)
-			_ = resp.Body.Close()
-			if rerr != nil {
-				if errors.Is(rerr, errBodyTooLarge) || ctx.Err() != nil || attempt >= fetchRetries {
-					return nil, fmt.Errorf("fetching %s: %s", rawURL, readFailureReason(rerr))
-				}
-				if werr := f.wait(ctx); werr != nil {
-					return nil, werr
-				}
-				continue
-			}
-			return body, nil
-		}
-		// A non-200 answer from the registry: the body is discarded
-		// unread (an error page can echo the request URI it was
-		// served) and the failure names the URL and the status alone.
+		return nil, fmt.Errorf("fetching %s: %s", rawURL, requestFailureReason(err))
+	}
+	if resp.StatusCode == http.StatusOK {
+		body, rerr := readCapped(resp.Body, fetchMaxBody)
 		_ = resp.Body.Close()
-		if !retriableStatus(resp.StatusCode) || attempt >= fetchRetries {
-			return nil, &StatusError{URL: rawURL, Status: resp.StatusCode}
+		if rerr != nil {
+			return nil, fmt.Errorf("fetching %s: %s", rawURL, readFailureReason(rerr))
 		}
-		if werr := f.wait(ctx); werr != nil {
-			return nil, werr
-		}
+		return body, nil
 	}
-}
-
-// wait sleeps one retry's backoff; a cancelled context ends the retry
-// loop with the caller's own error, not the last fetch's.
-func (f *preflightFetcher) wait(ctx context.Context) error {
-	if f.sleep == nil {
-		return nil
-	}
-	if err := f.sleep(ctx, fetchBackoff); err != nil {
-		return fmt.Errorf("fetching: abandoned during retry backoff: %w", err)
-	}
-	return nil
-}
-
-// retriableStatus reports whether one failed status deserves another
-// attempt: rate limiting and server-side failures may clear. Every
-// other 4xx will not, and retrying it only burns the create's time.
-func retriableStatus(status int) bool {
-	return status == http.StatusTooManyRequests || status >= 500
+	// A non-200 answer from the registry: the body is discarded
+	// unread (an error page can echo the request URI it was
+	// served) and the failure names the URL and the status alone.
+	_ = resp.Body.Close()
+	return nil, &StatusError{URL: rawURL, Status: resp.StatusCode}
 }
 
 // requestFailureReason renders one failed request as a fixed safe
@@ -218,8 +172,7 @@ func readFailureReason(err error) string {
 	return "reading the response body failed"
 }
 
-// errBodyTooLarge marks a body past the size cap: deterministic, so
-// the retry loop never retries it.
+// errBodyTooLarge marks a body past the size cap: deterministic.
 var errBodyTooLarge = errors.New("body past the size cap")
 
 // readCapped reads r whole, but never more than max bytes: the read
@@ -230,7 +183,7 @@ func readCapped(r io.Reader, max int64) ([]byte, error) {
 	// The bound is checked before the read error: a valid io.Reader
 	// may return bytes and a non-EOF error in the same Read, so a
 	// body past the bound is deterministic whatever the read error
-	// says, while a read failure below the bound stays retriable.
+	// says, while a read failure below the bound stays one failure.
 	if int64(len(b)) > max {
 		return nil, fmt.Errorf("body exceeds %d bytes: %w", max, errBodyTooLarge)
 	}
@@ -238,19 +191,4 @@ func readCapped(r io.Reader, max int64) ([]byte, error) {
 		return nil, fmt.Errorf("reading body: %w", err)
 	}
 	return b, nil
-}
-
-// sleepContext sleeps for d, aborting on context cancellation.
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

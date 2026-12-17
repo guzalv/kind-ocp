@@ -26,6 +26,14 @@
 // for registries outside the table and a refusal would fail a create
 // whose images pull fine.
 //
+// References are normalized the way the image pullers read them,
+// before the request URL and before any deduplication: a name with no
+// host means docker.io, a docker.io repository with a single path
+// segment is an official image under library/, and docker.io's
+// registry aliases (index.docker.io, registry-1.docker.io) are one
+// registry — so golang, docker.io/golang and
+// index.docker.io/library/golang all read the same manifest URL.
+//
 // Reads go through the Fetcher interface: check-pins passes its
 // bounded client, create passes this package's own bounded fetcher
 // (fetcher.go). A malformed reference — no sha256:<64 hex> digest, or
@@ -123,37 +131,33 @@ func AuthFor(host string) (Auth, bool) {
 	return reg.auth, ok
 }
 
+// CanonicalRef renders one pinned reference in its canonical spelling:
+// an explicit registry host, the docker.io library/ namespace expanded,
+// and the digest alone — a riding tag is display provenance, so every
+// spelling of one image (golang, docker.io/golang,
+// index.docker.io/library/golang:tag) shares one canonical form. It is
+// the preflight's deduplication key; a malformed reference is an error.
+func CanonicalRef(ref string) (string, error) {
+	host, path, hex, err := parsePinned(ref)
+	if err != nil {
+		return "", err
+	}
+	return host + "/" + path + "@sha256:" + hex, nil
+}
+
 // PinnedDigestURL builds the registry API URL that resolves one
 // pinned image reference by digest, plus the repository path the
 // token scope names and the anonymous handshake a 401 challenge
 // resolves through (nil when the host is not one of the three pinned
-// registries: the reference is then read directly, anonymously). A
-// reference without a sha256:<64 hex> digest, without a repository
-// path, or carrying an empty, ".", or ".." path segment is malformed
-// and returns an error.
+// registries: the reference is then read directly, anonymously). The
+// reference is normalized first (see CanonicalRef). A reference
+// without a sha256:<64 hex> digest, without a repository path, or
+// carrying an empty, ".", or ".." path segment is malformed and
+// returns an error.
 func PinnedDigestURL(ref string) (manifestURL, repository string, auth *Auth, err error) {
-	name, digestPart, found := strings.Cut(ref, "@")
-	if !found {
-		return "", "", nil, fmt.Errorf("the pinned image reference %q carries no @sha256 digest", ref)
-	}
-	hex, ok := strings.CutPrefix(digestPart, "sha256:")
-	if !ok || !digestHex.MatchString(hex) {
-		return "", "", nil, fmt.Errorf("the pinned image reference %q carries digest %q, not sha256:<64 hex characters>", ref, digestPart)
-	}
-	// A tag riding along in the pin is display provenance; the digest
-	// addresses the content. Tags only appear after the repository's
-	// last path segment, and none of the pinned hosts carries a port.
-	if i := strings.LastIndex(name, ":"); i >= 0 && !strings.Contains(name[i:], "/") {
-		name = name[:i]
-	}
-	host, path, ok := strings.Cut(name, "/")
-	if !ok {
-		return "", "", nil, fmt.Errorf("the pinned image reference %q carries no repository path", ref)
-	}
-	for _, segment := range strings.Split(path, "/") {
-		if segment == "" || segment == "." || segment == ".." {
-			return "", "", nil, fmt.Errorf("the pinned image reference %q carries the path segment %q", ref, segment)
-		}
+	host, path, hex, err := parsePinned(ref)
+	if err != nil {
+		return "", "", nil, err
 	}
 	api := "https://" + host
 	var handshake *Auth
@@ -166,6 +170,56 @@ func PinnedDigestURL(ref string) (manifestURL, repository string, auth *Auth, er
 	return api + "/v2/" + path + "/manifests/sha256:" + hex, path, handshake, nil
 }
 
+// parsePinned splits one pinned reference into its normalized host,
+// repository path, and digest hex. The host rule is the pullers': the
+// first path segment is a registry only when it carries a dot or a
+// port or is localhost — anything else is a docker.io repository, and
+// a docker.io repository with a single segment is an official image
+// under library/.
+func parsePinned(ref string) (host, path, hex string, err error) {
+	name, digestPart, found := strings.Cut(ref, "@")
+	if !found {
+		return "", "", "", fmt.Errorf("the pinned image reference %q carries no @sha256 digest", ref)
+	}
+	hex, ok := strings.CutPrefix(digestPart, "sha256:")
+	if !ok || !digestHex.MatchString(hex) {
+		return "", "", "", fmt.Errorf("the pinned image reference %q carries digest %q, not sha256:<64 hex characters>", ref, digestPart)
+	}
+	// A tag riding along in the pin is display provenance; the digest
+	// addresses the content. Tags only appear after the repository's
+	// last path segment, and none of the pinned hosts carries a port.
+	if i := strings.LastIndex(name, ":"); i >= 0 && !strings.Contains(name[i:], "/") {
+		name = name[:i]
+	}
+	first, rest, hasRest := strings.Cut(name, "/")
+	if !hasRest && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		return "", "", "", fmt.Errorf("the pinned image reference %q carries no repository path", ref)
+	}
+	switch {
+	case strings.ContainsAny(first, ".:") || first == "localhost":
+		host, path = first, rest
+	default:
+		// No host: the pullers read docker.io, and a single-segment
+		// repository is an official image under library/.
+		host, path = "docker.io", name
+	}
+	// docker.io's aliases are one registry, and its official images
+	// live under library/ whatever spelling the pin carried.
+	switch host {
+	case "docker.io", "index.docker.io", "registry-1.docker.io":
+		host = "docker.io"
+		if !strings.Contains(path, "/") {
+			path = "library/" + path
+		}
+	}
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", "", "", fmt.Errorf("the pinned image reference %q carries the path segment %q", ref, segment)
+		}
+	}
+	return host, path, hex, nil
+}
+
 // Resolve classifies one pinned digest against its registry: a direct
 // read, then — on a 401/403 challenge from one of the three pinned
 // registries — the registry's anonymous token handshake and one
@@ -174,7 +228,10 @@ func PinnedDigestURL(ref string) (manifestURL, repository string, auth *Auth, er
 // Unpullable, anything else Unknown. reason is set only for Unknown.
 // A challenge from a registry outside the table reads Unknown, not
 // Unpullable: the pullers complete handshakes the probe cannot, and a
-// refusal would fail a create whose images pull fine.
+// refusal would fail a create whose images pull fine. A failure of
+// the token handshake itself (any status the auth endpoint answers)
+// reads Unknown too: no authorized manifest request ran, so no
+// manifest verdict exists.
 func Resolve(ctx context.Context, f Fetcher, ref string) (Resolution, string, error) {
 	manifestURL, repository, auth, err := PinnedDigestURL(ref)
 	if err != nil {
@@ -191,6 +248,13 @@ func Resolve(ctx context.Context, f Fetcher, ref string) (Resolution, string, er
 			return Unknown, fmt.Sprintf("the registry's answer is not a manifest: %v", verr), nil
 		}
 		return Resolvable, "", nil
+	}
+	// The handshake itself failed before any authorized manifest
+	// request ran: the auth endpoint's status is not a manifest
+	// verdict, whatever it answered.
+	var authErr *AuthError
+	if errors.As(err, &authErr) {
+		return Unknown, authErr.Error(), nil
 	}
 	if auth == nil {
 		// A registry the table does not carry: the direct read is the
@@ -218,7 +282,9 @@ func Resolve(ctx context.Context, f Fetcher, ref string) (Resolution, string, er
 // challenge: the challenge, one token request, one authorized retry.
 // It is the shared read shape of the digest resolution and the
 // same-tag registry checks: the direct read, and any error that is
-// not a challenge, return unchanged.
+// not a challenge, return unchanged. A failure of the token request
+// itself returns as *AuthError, so no caller can read the auth
+// endpoint's status as a manifest verdict.
 func ReadWithHandshake(ctx context.Context, f Fetcher, manifestURL, repository string, auth Auth) ([]byte, error) {
 	body, err := f.Get(ctx, manifestURL, ManifestAccept, "")
 	if err == nil {
@@ -230,12 +296,23 @@ func ReadWithHandshake(ctx context.Context, f Fetcher, manifestURL, repository s
 	}
 	token, terr := AnonymousToken(ctx, f, auth, repository)
 	if terr != nil {
-		// The handshake itself failed: the manifest's pullability is
-		// unknown, not refused — the auth endpoint being down must not
-		// read as an unpullable pin.
-		return nil, terr
+		return nil, &AuthError{Reason: terr.Error()}
 	}
 	return f.Get(ctx, manifestURL, ManifestAccept, "Bearer "+token)
+}
+
+// AuthError marks a failure of the anonymous token handshake itself:
+// the manifest was never read with authorization, so no manifest
+// verdict exists — the resolution classifies it Unknown, and a broken
+// or refusing auth endpoint must not read as a missing or unpullable
+// pin. It deliberately does not wrap its cause, so the auth
+// endpoint's status can never masquerade as the manifest request's.
+type AuthError struct {
+	Reason string
+}
+
+func (e *AuthError) Error() string {
+	return "obtaining the registry's anonymous read token: " + e.Reason
 }
 
 // AnonymousToken obtains one anonymous pull-scoped token from the
@@ -246,7 +323,7 @@ func ReadWithHandshake(ctx context.Context, f Fetcher, manifestURL, repository s
 func AnonymousToken(ctx context.Context, f Fetcher, auth Auth, repository string) (string, error) {
 	body, err := f.Get(ctx, AnonymousTokenURL(auth, repository), "", "")
 	if err != nil {
-		return "", fmt.Errorf("obtaining the registry's anonymous read token: %w", err)
+		return "", err
 	}
 	var token struct {
 		Token string `json:"token"`
