@@ -50,6 +50,14 @@ records the change events.
   both rejected valid paths needing quotes (a spaced state root
   renders quoted) and accepted wrong paths extending the expected
   one. The line is matched, never executed.
+- Review-fix completion (same finding, the cleaned-path case): the
+  hint's state root is compared as the CLI PRINTS it —
+  `filepath.Abs`, i.e. absolute and lexically cleaned. The gate's
+  new `cli_path` mirrors that cleaning, so a TMPDIR ending in `/`
+  (GNU mktemp keeps the doubled slash in `$work`) no longer breaks
+  the byte-match: the CLI collapses the slash, the gate's expected
+  line must too. The scope-step assert stays literal: that step
+  echoes its state root raw (action.yml), only the CLI cleans.
 - `docs/PLAN.md` union-merged with main's `d5a5c4b` (the wishlist #4
   bullet) before ready+squash-merge.
 
@@ -72,7 +80,8 @@ deleted nothing.
   matches the refused step's sanitized log against the complete
   scoped recovery command line, byte-exact (`grep -qxF` with the
   gate's `posix_word` rendering — the CLI prints it only on
-  `ErrUnproven`).
+  `ErrUnproven`), the state root `cli_path`-cleaned first because
+  the CLI prints `filepath.Abs` of it.
 - The recovery leg runs `kind-ocp delete --recover` resolved through
   the refused run's installed binary (`gate_path`), the same
   resolution `assert_clean` uses for `kind-ocp list`; the action has
@@ -137,3 +146,36 @@ deleted nothing.
   containers + state, then `--recover` removed both half-created
   clusters and `assert_clean` held; e2e/spaced exercised the delete
   success mode through the same `run_delete_action` branch.
+- Cleaned-root teeth (`/tmp/opencode/kc-impl4/teeth3.sh`): the
+  synthetic hint lines were dumped by the repo's own
+  `scopeFlags`+`filepath.Abs` (throwaway go test, package cli), so
+  the predicate ran against real kind-ocp rendering. The completed
+  guard accepts the genuine kept refusal line and the cleaned root
+  under a `//` work path; the e00dca0 guard (no `cli_path`) rejects
+  that same line — the gap, reproduced; a spaced root matches only
+  its quoted form (bare rejected); a root extended with `-extra`
+  is rejected whole-line; the target-replaced diagnostic stays
+  rejected. `cli_path` unit-checked (identity, `//`, `..`, `.`,
+  `/`, trailing slash, relative) and `posix_word` byte-checked
+  (bare, empty, spaced, embedded quote).
+- Live falsification of an over-broad model: a first live rerun
+  under `TMPDIR=/tmp/opencode/` died at the scope assert — that
+  run had also `cli_path`-cleaned the scope assert's expected
+  side, but the scope step echoes its state root RAW (kept root
+  `/tmp/opencode//kind-ocp-gate.B6stZl0a`, scope output carries
+  the `//`), so raw==raw is the correct comparison there. The
+  over-clean was reverted; `cli_path` applies to the guard only.
+  The failed run's leftover half-created prefix was removed
+  through the documented `kind-ocp delete --recover` (exit 0,
+  daemon back to 0).
+- Final live rerun under `TMPDIR=/tmp/opencode/` (trailing slash,
+  so the doubled slash in `$work` is real): `tools/local-gate.sh
+  failure` ALL PASS, exit 0 — the refusal's hint line printed the
+  CLEANED single-slash state root while the gate's paths carried
+  `//`, the whole-line assert matched it byte-exact, `--recover`
+  removed both half-created clusters, `assert_clean` held; `bash
+  -n` clean, usage window intact, daemon left at 0 containers.
+  This run also live-validates the e00dca0 whole-line assert
+  itself (earlier claimed, now observed). Evidence:
+  `/tmp/opencode/kc-impl4/` (teeth3.sh, the go-dump, both live
+  logs).

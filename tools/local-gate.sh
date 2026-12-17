@@ -474,6 +474,30 @@ posix_word() {
   esac
 }
 
+# cli_path PATH — PATH the way kind-ocp prints a state root: the
+# absolute, lexically cleaned form of Go's filepath.Abs. A TMPDIR
+# ending in / leaves a doubled slash in the gate's mktemp root,
+# which the CLI collapses when it prints the root — the gate must
+# collapse it too, or byte-matching a printed line breaks.
+cli_path() {
+  local p="$1" out="" part
+  case "$p" in
+    /*) ;;
+    *) p="$PWD/$p" ;;
+  esac
+  local IFS='/'
+  local -a parts=()
+  read -r -a parts <<<"$p"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      ""|".") ;;
+      "..") out="${out%/*}" ;;
+      *) out="$out/$part" ;;
+    esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+
 # run_step ACTION NAME WORK TAG ENV... — runs ONE named run step's
 # own script under the gate's step environment. check_step's static
 # assertions run first; the script then runs with exactly the
@@ -1582,10 +1606,12 @@ gate_failure() {
   # this scope, and must not send the recovery leg. The line is
   # matched whole (-x, the sanitizer's prefix included): a longer or
   # wrongly quoted path cannot pass as the right one, and a valid
-  # path that needs quotes matches its quoted form. Matched, never
-  # executed.
+  # path that needs quotes matches its quoted form. The state root
+  # is cli_path-cleaned first — the CLI prints filepath.Abs of it,
+  # so a doubled slash in the gate's $work must not reach the
+  # pattern. Matched, never executed.
   grep -qxF \
-    "kind-ocp|   kind-ocp delete --recover --config '' --prefix $(posix_word "$prefix") --state-root $(posix_word "$work/runner-temp/kind-ocp")" \
+    "kind-ocp|   kind-ocp delete --recover --config '' --prefix $(posix_word "$prefix") --state-root $(posix_word "$(cli_path "$work/runner-temp/kind-ocp")")" \
     "$refusal_log" \
     || die "the delete refusal does not offer the scoped --recover command for prefix $prefix and this state root"
   after="$(docker ps -a --format '{{.Names}}')" \
