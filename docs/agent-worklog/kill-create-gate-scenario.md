@@ -4,10 +4,10 @@ Standing behavior lives in docs/PLAN.md (the delete ownership-proof
 contract) and docs/design/consumer-github-actions.md; this file
 records the change events.
 
-## 2026-12-17 — the round: the scenario expects refuse-then-recover (branch fix/kill-create-scenario)
+## 2026-12-17 — the round: the scenario expects refuse-then-recover (run_00mxrxks6o_3aa8a403f3be, draft PR #33, branch fix/kill-create-scenario)
 
-**Status:** implemented; draft PR to open for this round's gates
-**Commits:** see the branch
+**Status:** implemented; draft PR #33 open for this round's gates and CI
+**Commits:** see the branch; draft PR: https://github.com/stackrox/kind-ocp/pull/33
 
 ### What
 - `tools/local-gate.sh` failure C now runs the delete action on the
@@ -54,7 +54,7 @@ deleted nothing.
 
 ### Testing / verification
 - `bash -n tools/local-gate.sh` clean; header/usage line range
-  updated for the two added header lines.
+  updated for the three added header lines.
 - Environment on the round VM (not product behavior): the gate's
   preflight needs the buildx CLI plugin discoverable — the Ubuntu
   package lives outside `$HOME/.docker`, so run with
@@ -77,6 +77,8 @@ deleted nothing.
 - `tools/local-gate.sh spaced` PASS live — the delete success mode
   through the modified `run_delete_action` branch (the e2e path's
   same code); `yaml` and `smoke` PASS (step wiring, input refusals,
-  sanitizer contract, install branch contract). `e2e` not run in
-  this round (full-profile cost); its delete path is the same
-  branch `spaced` covered.
+  sanitizer contract, install branch contract).
+- `tools/local-gate.sh all` PASS live (round VM, umask 022, buildx
+  wrapper, shared daemon idle): all five scenarios in one run,
+  including `e2e` — the delete success mode on full-profile clusters
+  through the modified branch.
