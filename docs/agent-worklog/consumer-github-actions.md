@@ -4,41 +4,32 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
-## 2026-12-17 — Security-gate fix: neutralize tool output in the example (draft PR #27)
+## 2026-12-17 — Copyable multi-cluster example, tested-together pair, ownership (draft PR #27)
 
-**Status:** Draft — gate fix on PR #27  **Commits:** `4f30f73`
+**Status:** Draft — PR #27 pending the round's gates; this round never merges itself.  **Commits:** `e308b2b`, `12d8562`, `b134c43`, `4f30f73`, `c362111`; rework pass: merge of `origin/main` plus this commit. Draft PR: https://github.com/stackrox/kind-ocp/pull/27
 
 ### What
-- docs/github-actions.md: both example run scripts pipe every tool's stdout+stderr through a `sanitize` function (CR to LF, every `#` escaped, fixed `diag| ` prefix — the `.github/actions/lib.sh` pattern) before anything reaches the runner log; timeouts gain `-k 5s` (TERM at 30s, KILL at 35s); the dangling comment and the wrong jq-extraction explanation are fixed; the ownership section splits ordinary GitHub issues from SECURITY.md's private vulnerability reporting. docs/PLAN.md's wishlist #4 entry updated to match.
+- docs/github-actions.md: a standalone `workflow_dispatch` example — create (`@v0.4.4`, `kind_ocp_version: v0.4.4`), strict consume probe, best-effort diagnostics before delete, delete reusing the early `prefix`/`state_root` outputs; "The tested-together pair" and "Ownership and support" sections. Docs-only round — no runtime, workflow, or `.github/` change.
+- Review fixes (`b134c43`): standalone trigger, 30s probe bounds, corrected shell claim.
+- Security-gate fix (`4f30f73`): both run scripts pipe tool output through an inline `sanitize` (CR→LF, `#` escaped, `diag| ` prefix — the `.github/actions/lib.sh` pattern); timeouts capped TERM 30s / KILL 35s; issues split from SECURITY.md's private reporting.
+- Rework pass (this commit, after main merged `use_release_binary` and the review/security gates failed):
+  - Tested-together section restated from the merged self-test: checkout action code plus the checksum-verified `v0.4.4` release binary (both steps set `use_release_binary: 'true'`); the example's own pin builds that release from source with `go install` — a distinct, untested combination.
+  - Caveats bullet keeps the core point the merge dropped: the `kind_ocp_version` input, not the action ref's tag, decides which kind-ocp runs.
+  - Both run scripts emit raw `echo "::remove-matcher owner=go::"` before any probe output: setup-go's job-wide Go matcher regexp matches prefixed lines, so cluster text could forge annotations despite `sanitize`; removal is a no-op when no matcher is registered.
+  - Ownership states the P2 fact: no doc names a triage owner or SLA for ordinary consumer issues; CODEOWNERS (`@guzalv`, all paths) is the only standing assignment.
+  - Diagnostics extraction drops entries whose value is not an object, so a malformed `clusters` output degrades instead of aborting with jq's exit 5 (tester P3; unreachable through create's real output shape).
 
 ### Why
-Security gate (medium, merge-blocking): a workload with pods/status update permission can print workflow-command markers into `kubectl get pods -A` output; raw tool output let cluster data forge CI annotations or mask log text. Review P2s (dangling comment, issue routing) and P3 (hard KILL cap) fixed in the same pass.
+Wishlist #4: consumers lacked a copyable multi-cluster example, a statement of what the self-test actually proves runs together, and an ownership boundary. Gates: review (stale tested-together claim, ownership P2, worklog P3), security (matcher annotation hole), tester (acceptance held).
 
 ### How
-- Diagnostics: `{ timeout -k 5s 30s <tool> 2>&1 || true; } | sanitize` — best effort preserved. Consumer probe: `timeout -k 5s 30s kubectl … 2>&1 | sanitize` — pipefail keeps probe failures failing the step. The sanitizer is inlined per step (one line), not sourced from the repo: a consumer pinning the actions has no checkout of it.
+- The consumer probe stays strict (validation fails the step on a bad clusters shape) and times out at 30s; diagnostics are guarded and best effort under GitHub's `bash -e`, never printing kubeconfig file contents. The sanitizer is inlined per step, not sourced from the repo: a consumer pinning the actions has no checkout of it.
+- Facts traced to the merged `.github/` files (read-only this round): the self-test invokes `./.github/actions/{create,delete}` with `use_release_binary: 'true'` and the `kind_ocp_version` default `v0.4.4`; both action manifests default `use_release_binary` to `'false'`; setup-go runs `if: inputs.use_release_binary != 'true'` (pinned `d8cbb80` v7.1.0).
 
 ### Testing / verification
-- actionlint on the workflow fence; `bash -n` + shellcheck on both extracted scripts — clean.
+- Static only, per the round brief (docs-only; no clusters, Docker, or dispatch): actionlint on the example fence; `bash -n` + shellcheck on both extracted scripts; ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS, and the action metadata.
 - Forgery harness (stubs emitting `::error::`, `::add-mask::`, `##[error]`, CR-smuggled markers on stdout+stderr): every marker arrives prefixed and `#`-escaped, no line starts with `::`, no adjacent `##`, kubeconfig sentinel never printed.
-- Behavior matrix under GitHub's `bash --noprofile --norc -eo pipefail`: all-tools-fail, missing binaries, empty clusters, unparseable clusters → diagnostics exit 0; a probe failure fails the consume step; hanging API → exit 124 at 30.0s; a TERM-ignoring stub stops at 35s per call, matching the documented TERM/KILL schedule.
-
-## 2026-12-17 — Copyable multi-cluster example, tested-together pair, ownership section (draft PR #27)
-
-**Status:** Draft — PR #27 open pending the round's gates; this round never merges itself  **Commits:** `e308b2b` plus the PLAN/worklog finishing commit; draft PR: https://github.com/stackrox/kind-ocp/pull/27
-
-### What
-- docs/github-actions.md: a best-effort diagnostics step between consume and delete in the example; a "The tested-together pair" section; an "Ownership and support" section. Docs-only round — no runtime, workflow, or `.github/` change.
-
-### Why
-Wishlist #4: consumers lacked a copyable multi-cluster example that collects diagnostics before deletion, a statement of what the self-test actually proves runs together, and an ownership boundary before broader adoption.
-
-### How
-- The standalone workflow has a `workflow_dispatch` trigger. The consumer probe stays strict and times out after 30 seconds. Diagnostics use the same cleanup guard, bound every external probe to 30 seconds, guard failures under GitHub's `bash -e`, and never print kubeconfig file contents.
-- The tested-together section states only verified facts from the self-test workflow: actions invoked from the checkout commit (nightly = default-branch HEAD, dispatch = selected ref), no `kind_ocp_version` set so the CLI comes from the input default (v0.4.4 in both actions at the time of writing); never a released action ref.
-- Ownership cites docs/maintenance.md (release cutting, consumer-actions bump procedure), SECURITY.md (maintainer triage, no SLA yet), and CODEOWNERS (maintainer for all paths). No invented owners or SLAs.
-
-### Testing / verification
-Static only, per the round brief (docs-only; no clusters, Docker, or self-test dispatch): actionlint, `bash -n`, and shellcheck passed. A harness with a simulated nonresponding API made diagnostics exit 0 promptly and the strict consumer fail promptly. Ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS, and the action metadata.
+- Behavior matrix under GitHub's `bash --noprofile --norc -eo pipefail`: all-tools-fail, missing binaries, empty clusters, unparseable clusters → diagnostics exit 0; a probe failure fails the consume step; hanging API → exit 124 at 30.0s; a TERM-ignoring stub stops at 35s per call.
 
 ### Follow-ups
 - Per the merge protocol, any agent may mark PR #27 ready and squash-merge once all CI checks and the round's gates are green.

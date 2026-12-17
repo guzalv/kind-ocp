@@ -41,6 +41,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # create's setup-go (this example's source-install path)
+          # registers the job-wide Go problem matcher; its regexp
+          # matches prefixed lines too, so cluster text could forge
+          # annotations. Removing an unregistered matcher is a
+          # no-op. Raw echo — never through sanitize.
+          echo "::remove-matcher owner=go::"
           # Tool output can carry cluster-controlled text; raw log
           # lines could forge workflow commands (::error::, ##[).
           # sanitize mirrors the actions' own lib.sh: CR becomes
@@ -76,6 +82,11 @@ jobs:
         shell: bash
         run: |
           set -u
+          # Same matcher removal as the consume step: create may
+          # have failed after its setup-go ran, and this step runs
+          # under if: always(). No-op when no matcher is
+          # registered. Raw echo — never through sanitize.
+          echo "::remove-matcher owner=go::"
           # Tool output can carry cluster-controlled text; raw log
           # lines could forge workflow commands (::error::, ##[).
           # sanitize mirrors the actions' own lib.sh: CR becomes
@@ -84,13 +95,13 @@ jobs:
           # Best effort: GitHub runs this shell with -e, so the API
           # commands are guarded and capped (TERM at 30s, KILL at
           # 35s). The per-field jq reads are unguarded under -e;
-          # they are safe only because create's output shape makes
-          # the guarded extraction emit well-formed entries (empty
-          # or unparseable output yields none). Paths and cluster
+          # they are safe because the extraction drops entries
+          # whose value is not an object, so a malformed clusters
+          # output yields none. Paths and cluster
           # state only, never kubeconfig file contents.
           echo "== kind-ocp list (prefix: ${PREFIX}, state root: ${STATE_ROOT})"
           { timeout -k 5s 30s kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" 2>&1 || true; } | sanitize
-          entries="$(jq -c 'to_entries[]' <<<"$CLUSTERS")" || entries=''
+          entries="$(jq -c 'to_entries[] | select(.value | type == "object")' <<<"$CLUSTERS")" || entries=''
           while IFS= read -r entry; do
             [ -n "$entry" ] || continue
             name="$(jq -r '.key' <<<"$entry")"
@@ -117,13 +128,18 @@ is the hosted proof of this pair, and it fixes what runs with what.
 It invokes the actions from its own checkout
 (`uses: ./.github/actions/create`), never a released action ref:
 the nightly schedule runs the default branch's HEAD, a dispatch
-runs the selected ref. It sets no `kind_ocp_version`, so the CLI
-is built from the input default — `v0.4.4` in both actions at the
-time of writing. The tested-together pair is therefore: the action
-code at the checkout commit, plus the CLI built from the
-`kind_ocp_version` default. It never runs a released action ref —
-the `@v0.4.4` pin in the example is a consumer-side choice, not
-something the self-test proves.
+runs the selected ref. Both the create and the delete step set
+`use_release_binary: 'true'` and keep the `kind_ocp_version`
+default, so each action installs the checksum-verified binary
+attached to that default — `v0.4.4` in both actions at the time of
+writing — instead of building it from source. The tested-together
+pair is therefore: the action code at the checkout commit, plus
+the `v0.4.4` release binary through the release-binary install
+path. The example above runs a different, untested combination:
+`uses: …@v0.4.4` with `kind_ocp_version: v0.4.4` builds that
+release from source with `go install`, because `use_release_binary`
+defaults to false (and the v0.4.4 action manifests reject the
+input anyway — see Caveats).
 
 ## Caveats
 
@@ -140,7 +156,9 @@ something the self-test proves.
   includes it: reference a commit or release tag carrying
   `use_release_binary`. Pinning `kind_ocp_version: v0.4.4` is not
   enough on its own — the v0.4.4 action manifests predate the input,
-  so `uses: …@v0.4.4` rejects it as unknown.
+  so `uses: …@v0.4.4` rejects it as unknown. In both modes the
+  `kind_ocp_version` input, not the action ref's tag, decides which
+  kind-ocp runs.
 - `count` and `profile` are passed as flags only when non-empty.
   `count` defaults to `2` in the action, so a config file governs it
   only when the caller sets the input empty. `profile` defaults
@@ -173,11 +191,12 @@ The repo maintainers cut kind-ocp releases per
 consumer-actions bump procedure: defaults kept aligned between
 create and delete, the local gate, and a green dispatched
 self-test. Ordinary consumer issues go to this repository's
-GitHub issues. Security reports are not issues:
+GitHub issues; no doc names a triage owner or SLA for them — the
+repository's [CODEOWNERS](../CODEOWNERS) (`@guzalv`, maintainer
+for all paths) is the only standing assignment. Security reports
+are not issues:
 [SECURITY.md](../SECURITY.md) routes them through GitHub's
 private vulnerability reporting — never a public issue, maintainer
 triage, no SLA yet. The support boundary is the
 actions' documented inputs and outputs (the two `action.yml`
-files) and the released kind-ocp tags they install. The
-repository's [CODEOWNERS](../CODEOWNERS) names the maintainer for
-all paths.
+files) and the released kind-ocp tags they install.
