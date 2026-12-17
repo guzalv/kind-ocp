@@ -18,10 +18,18 @@ records the change events.
   through the documented `kind-ocp delete --recover` path and
   asserts the prefix fully gone (containers, list rows, state).
 - `run_delete_action` gained an optional EXPECT_REFUSAL mode (the
-  delete step runs tagged `refused-` and must exit non-zero); the
-  success path (e2e, spaced scenarios) is unchanged.
+  delete step must exit non-zero); the success path (e2e, spaced
+  scenarios) is unchanged.
 - The gate header comment (usage text) and the scenario echo now
   state the v0.4.4 contract expectation.
+- Review fix (P1, round review node): the "deletes nothing" assert
+  compares the full container set before/after the refusal
+  (LC_ALL=C sorted, per-prefix), so a partial delete fails the gate
+  instead of passing on one survivor; the refused step's log is
+  referenced directly (fresh work dir = one log), dropping the
+  tag+glob indirection.
+- `docs/PLAN.md` union-merged with main's `d5a5c4b` (the wishlist #4
+  bullet) before ready+squash-merge.
 
 ### Why
 The old expectation — a plain self-sufficient delete cleans the
@@ -82,3 +90,10 @@ deleted nothing.
   wrapper, shared daemon idle): all five scenarios in one run,
   including `e2e` — the delete success mode on full-profile clusters
   through the modified branch.
+- Review-fix teeth, asserted offline (the review node confirmed the
+  old `grep -q` passed on 2→1 containers): the before/after set
+  comparison catches a partial delete (2→1), passes the untouched
+  set, and catches an unexpected extra container. Rerun of the fixed
+  `failure` scenario PASS live — refusal asserted with the direct
+  log path, full-set comparison green, `--recover` cleaned, ALL
+  PASS.

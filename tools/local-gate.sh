@@ -613,8 +613,8 @@ run_create_action() {
 # expectation: the v0.4.4 ownership contract makes "Delete the
 # clusters" fail on a half-created prefix (its containers match the
 # generated shape but carry no state record, so no ownership proof),
-# so the step runs tagged "refused-" and must exit non-zero — the
-# function dies when the step instead succeeds.
+# so the step must exit non-zero — the function dies when the step
+# instead succeeds.
 run_delete_action() {
   local work="$1" prefix="$2" state_root="$3" expect_refusal="${4:-}" \
     yml="$DELETE_YML" version go_version use_release_binary step
@@ -639,7 +639,7 @@ run_delete_action() {
         ;;
       "Delete the clusters")
         local rc=0
-        run_step delete "$step" "$work" "${expect_refusal:+refused-}" \
+        run_step delete "$step" "$work" "" \
           "INPUT_PREFIX=$prefix" "INPUT_STATE_ROOT=$state_root" || rc=$?
         if [ -n "$expect_refusal" ]; then
           [ "$rc" -ne 0 ] \
@@ -1536,21 +1536,24 @@ gate_failure() {
   # step. The v0.4.4 ownership contract refuses the half-created
   # prefix — its containers match the generated shape but carry no
   # state record, so no ownership proof — deleting nothing.
-  local dwork="$GATE_ROOT/failure-delete"
+  # The baseline container set is captured before the delete runs:
+  # the refusal is all-or-nothing, so proving "nothing was deleted"
+  # requires every one of these to survive, not just any.
+  local dwork="$GATE_ROOT/failure-delete" half after refusal_log
+  half="$(grep "^${prefix}-" <<<"$names" | LC_ALL=C sort)"
   run_delete_action "$dwork" "$prefix" "$work/runner-temp/kind-ocp" expect-refusal
-  # Array assignment is where bash pathname-expands the pattern (an
-  # ordinary assignment would keep it literal).
-  local refused=("$dwork/logs/"*refused*.log)
-  [ -f "${refused[0]}" ] \
-    || die "no refused delete step log under $dwork/logs (expected *refused*.log)"
-  grep -qF -- "--recover" "${refused[@]}" \
+  # run_step's log name: the step name with ' ' mangled to '_'; the
+  # fresh work dir holds exactly one such log.
+  refusal_log="$dwork/logs/Delete_the_clusters.log"
+  [ -f "$refusal_log" ] || die "no refused delete step log at $refusal_log"
+  grep -qF -- "--recover" "$refusal_log" \
     || die "the delete refusal does not offer --recover"
-  grep -qF "$prefix" "${refused[@]}" \
+  grep -qF "$prefix" "$refusal_log" \
     || die "the delete refusal does not name the prefix $prefix"
-  names="$(docker ps -a --format '{{.Names}}')" \
+  after="$(docker ps -a --format '{{.Names}}')" \
     || die "docker ps failed while proving the refused delete deleted nothing"
-  grep -q "^${prefix}-" <<<"$names" \
-    || die "the refused delete removed the half-created containers"
+  [ "$(grep "^${prefix}-" <<<"$after" | LC_ALL=C sort)" = "$half" ] \
+    || die "the refused delete changed the half-created container set (every container must survive: all-or-nothing)"
   [ -e "$work/runner-temp/kind-ocp/$prefix" ] \
     || die "the refused delete removed the half-created state dir"
   pass "plain delete refused the half-created prefix (names it, offers --recover, deletes nothing)"
