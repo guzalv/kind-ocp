@@ -36,6 +36,9 @@ and check-pins reports every supported release tag's pin set.
 - Live on the VM: the test refuses in 482ms and passes (1.19s), no
   state root left behind; `go vet -tags integration` clean; no
   SHARD_N_TESTS change (no test added or renamed).
+- Hosted CI on the fix commit (8a6504c, run 50086994680): the whole
+  battery green — shard 1 passes the fast-refusal path in 1m0s,
+  shards 2–4 in ~17–18m, the proofs in 14m34s, lint-unit green.
 
 ## 2026-12-17 — Increment 3: standing docs (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
 
