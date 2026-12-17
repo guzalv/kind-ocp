@@ -491,7 +491,10 @@ func TestResolveUnpullableAfterTheHandshake(t *testing.T) {
 // Unknown, never Unpullable, and a rate-limited registry cannot
 // refuse a healthy create. The post-token cases are the security
 // finding's exact shape: a successful token request followed by a
-// throttled 403.
+// throttled 403. The direct 403 cases pin the handshake
+// short-circuit: the throttle returns before any token is requested,
+// so a later denial can never replace the advisory verdict — one
+// manifest request, no token.
 func TestResolveThrottledRefusalIsUnknown(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -507,6 +510,16 @@ func TestResolveThrottledRefusalIsUnknown(t *testing.T) {
 			name:          "post-token 403 with the X-RateLimit pair",
 			manifestQueue: []fakeResponse{{status: 401}, {status: 403, header: header("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1795780830")}},
 			wantRequests:  []string{"manifest", "token", "manifest"},
+		},
+		{
+			name:          "a direct 403 with Retry-After",
+			manifestQueue: []fakeResponse{{status: 403, header: header("Retry-After", "120")}},
+			wantRequests:  []string{"manifest"},
+		},
+		{
+			name:          "a direct 403 with the X-RateLimit pair",
+			manifestQueue: []fakeResponse{{status: 403, header: header("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1795780830")}},
+			wantRequests:  []string{"manifest"},
 		},
 		{
 			name:          "a direct 429",

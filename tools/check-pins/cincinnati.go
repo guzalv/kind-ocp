@@ -752,8 +752,8 @@ func changedCRDs(ctx context.Context, c *boundedClient, commit string) ([]string
 		}
 		body, err := c.get(ctx, url)
 		if err != nil {
-			var status *fetchStatusError
-			if errors.As(err, &status) && status.status == 404 {
+			var status *digestcheck.StatusError
+			if errors.As(err, &status) && status.Status == 404 {
 				changed = append(changed, src.Name+" (absent at the payload's commit)")
 				continue
 			}

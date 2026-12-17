@@ -90,9 +90,8 @@ const (
 // StatusCoder is a request's final non-200 status, as the fetcher's
 // error type: a deterministic answer from the registry (a 404: the
 // thing is not there) rather than an outage, which the resolution
-// classifies differently. Fetchers return their own type carrying
-// StatusCode (this package's fetcher returns *StatusError);
-// everything else reads as an outage.
+// classifies differently. Both fetchers return *StatusError; anything
+// else reads as an outage.
 type StatusCoder interface {
 	error
 	StatusCode() int
@@ -304,6 +303,15 @@ func parsePinned(ref string) (host, path, hex string, err error) {
 	return host, path, hex, nil
 }
 
+// isThrottle reports whether err is a refusal the fetcher marked as
+// carrying a rate-limit signal (StatusError.Throttled): the registry
+// never judged the read, so the verdict is advisory whatever the
+// status says.
+func isThrottle(err error) bool {
+	var throttled interface{ Throttled() bool }
+	return errors.As(err, &throttled) && throttled.Throttled()
+}
+
 // Resolve classifies one pinned digest against its registry: a direct
 // read, then — on a 401/403 challenge from one of the three pinned
 // registries — the registry's anonymous token handshake and one
@@ -353,11 +361,10 @@ func Resolve(ctx context.Context, f Fetcher, ref string) (Resolution, string, er
 		}
 	}
 	var status StatusCoder
-	var throttled interface{ Throttled() bool }
 	switch {
 	case errors.As(err, &status) && status.StatusCode() == http.StatusNotFound:
 		return Missing, "", nil
-	case errors.As(err, &throttled) && throttled.Throttled():
+	case isThrottle(err):
 		// A rate limit is not a verdict on the digest: the registry
 		// never answered the read, so a throttled 403 must not refuse
 		// a create whose images would pull fine.
@@ -374,13 +381,21 @@ func Resolve(ctx context.Context, f Fetcher, ref string) (Resolution, string, er
 // challenge: the challenge, one token request, one authorized retry.
 // It is the shared read shape of the digest resolution and the
 // same-tag registry checks: the direct read, and any error that is
-// not a challenge, return unchanged. A failure of the token request
-// itself returns as *AuthError, so no caller can read the auth
-// endpoint's status as a manifest verdict.
+// not a challenge, return unchanged. A throttled refusal is not a
+// challenge — it returns before any token is requested, because a
+// token read against the same limit can only replace the advisory
+// throttle with a denial. A failure of the token request itself
+// returns as *AuthError, so no caller can read the auth endpoint's
+// status as a manifest verdict.
 func ReadWithHandshake(ctx context.Context, f Fetcher, manifestURL, repository string, auth Auth) ([]byte, error) {
 	body, err := f.Get(ctx, manifestURL, ManifestAccept, "")
 	if err == nil {
 		return body, nil
+	}
+	if isThrottle(err) {
+		// Not a challenge: the registry never judged the read, and
+		// the handshake's token request faces the same limit.
+		return nil, err
 	}
 	var status StatusCoder
 	if !errors.As(err, &status) || (status.StatusCode() != http.StatusUnauthorized && status.StatusCode() != http.StatusForbidden) {

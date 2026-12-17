@@ -7,6 +7,34 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 review rework on the security rework: one status-error shape, throttle short-circuit before the token request (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+- One shared status-error shape: `digestcheck.NewStatusError` builds
+  the `*StatusError` both fetchers return — the preflight's own fetcher
+  and check-pins' bounded client — so the shared resolution reads one
+  error type whatever the caller's retry policy is. check-pins' local
+  `fetchStatusError` (with its Error/StatusCode/Throttled trio) is
+  deleted; its `retriableResponse` takes the read-once throttle signal
+  as an argument instead of re-reading response headers.
+- `ReadWithHandshake` short-circuits a throttled refusal before any
+  token is requested: the token read faces the same limit, so it can
+  only replace the advisory throttle with a denial. A direct throttled
+  403 on the manifest read is one request, no token.
+- `isThrottle` reads the throttle identity beside `StatusCode` in one
+  helper shared by `Resolve` and `ReadWithHandshake`.
+
+### Testing / verification
+- `go test -count=1 ./...` green (46 pkgs), `make lint` 0 issues,
+  `go vet`/`gofmt` clean on both touched packages, TestCIContractHolds
+  green (unit-only change: no SHARD_N_TESTS / goTestTargets edits).
+- New pinned sequences in digestcheck
+  `TestResolveThrottledRefusalIsUnknown`: a direct 403 with
+  Retry-After, a direct 403 with the X-RateLimit pair, and a direct
+  429 — each wants exactly one manifest request and no token.
+
 ## 2026-12-17 — Increment 1 security rework: a throttled refusal is Unknown, never Unpullable (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

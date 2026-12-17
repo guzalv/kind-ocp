@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
 )
 
 // insecureTransport trusts the https test servers' self-signed
@@ -492,8 +494,8 @@ func TestGetRetries403OnlyOnARateLimitSignal(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "403") {
 			t.Fatalf("an ordinary 403 returned %v, want the status error", err)
 		}
-		var throttled interface{ Throttled() bool }
-		if !errors.As(err, &throttled) || throttled.Throttled() {
+		var status *digestcheck.StatusError
+		if !errors.As(err, &status) || status.Throttled() {
 			t.Fatalf("an ordinary 403 carried a throttle identity: %v", err)
 		}
 		if got := tr.requestCount(); got != 1 {
@@ -517,8 +519,8 @@ func TestGetRetries403OnlyOnARateLimitSignal(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "403") {
 			t.Fatalf("a throttled 403 returned %v, want the status error", err)
 		}
-		var throttled interface{ Throttled() bool }
-		if !errors.As(err, &throttled) || !throttled.Throttled() {
+		var status *digestcheck.StatusError
+		if !errors.As(err, &status) || !status.Throttled() {
 			t.Fatalf("a throttled 403 lost its throttle identity: %v", err)
 		}
 		if got := tr.requestCount(); got != 4 {

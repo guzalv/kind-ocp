@@ -85,6 +85,15 @@ func (e *StatusError) Error() string {
 // StatusCode implements StatusCoder.
 func (e *StatusError) StatusCode() int { return e.Status }
 
+// NewStatusError builds the status failure both fetchers return —
+// this package's own fetcher below and check-pins' bounded client —
+// so the shared resolution reads one error shape whatever the
+// caller's retry policy is. throttled is the response's rate-limit
+// signal (ThrottleSignal), read once before the body is discarded.
+func NewStatusError(rawURL string, status int, throttled bool) *StatusError {
+	return &StatusError{URL: rawURL, Status: status, throttled: throttled}
+}
+
 // errRedirectRefused is the redirect policy: manifest reads never
 // redirect, so every hop is refused and the read classifies unknown.
 // A fixed sentinel, not the refused target's bytes.
@@ -148,7 +157,7 @@ func (f *preflightFetcher) Get(ctx context.Context, rawURL, accept, authorizatio
 	// must not read as a denial at classification time.
 	throttled := ThrottleSignal(resp.StatusCode, resp.Header, time.Now())
 	_ = resp.Body.Close()
-	return nil, &StatusError{URL: rawURL, Status: resp.StatusCode, throttled: throttled}
+	return nil, NewStatusError(rawURL, resp.StatusCode, throttled)
 }
 
 // requestFailureReason renders one failed request as a fixed safe
