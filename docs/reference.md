@@ -190,6 +190,25 @@ overridden executable — the scan discipline in
 compiled defaults; an override is the consumer's trust decision,
 and a non-pullable override fails the rollout naming it.
 
+`create`'s digest preflight proves a pinned digest still resolves at
+its registry before anything is provisioned, converting a dead-digest
+rollout failure into a fast refusal naming the layer, the reference,
+and the remedy. The probe covers the layers selected on the plans
+that will provision a fresh cluster: an override set for a layer no
+selected plan includes is never read, because it cannot affect this
+create. The proof is a manifest read — it proves the registry serves
+a manifest for the exact digest, not that the rollout will succeed;
+a pull that fails after the manifest answers still fails at rollout.
+The preflight reads the reviewed registries only — quay.io, ghcr.io,
+and Docker Hub. An override on any other host (your own registry, a
+mirror) is never read: the config file that names it
+is not a review of its host, so no request leaves the machine, and
+the pin stays advisory — a warning, never a refusal — because the
+machine running kind-ocp may reach a registry the kind nodes cannot,
+and the reverse. Every override must be a pullable image name — the
+pullers' reference grammar — or the create refuses it before any
+request.
+
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles
 that shadow neither `full` nor `minimal`, layer lists that name only

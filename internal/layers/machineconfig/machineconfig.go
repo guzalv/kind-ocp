@@ -377,6 +377,22 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
+// PinnedImages returns the layer's resolved registry images for
+// create's digest preflight: the effective operator image and its
+// kube-rbac-proxy sidecar — the compiled pins or the configured
+// images.operator and images.kubeRbacProxy overrides. The kind nodes
+// pull both at rollout.
+func (Layer) PinnedImages(_ context.Context, env layers.Env) ([]layers.PinnedImage, error) {
+	s, err := decodeSettings(env)
+	if err != nil {
+		return nil, err
+	}
+	return []layers.PinnedImage{
+		{Ref: s.Images.Operator},
+		{Ref: s.Images.KubeRbacProxy},
+	}, nil
+}
+
 // Prerequisites names the layers Apply assumes: the config and
 // machineconfiguration CRDs, the master node label the operand's node
 // controller needs, and the service-ca signer that mints the

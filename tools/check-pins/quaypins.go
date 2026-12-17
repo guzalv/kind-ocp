@@ -3,61 +3,48 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"strings"
 
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
 	"github.com/stackrox/kind-ocp/internal/verify/compliance"
 )
 
 // The CO-proof workload image pins source: the quay.io registry API,
-// read through the same registry-manifest machinery the OLM checker
-// already has — the quay.io-only URL builder, the descriptor
-// validation before any digest comparison, and the same Accept set —
-// reused, not forked. The signal is same-tag digest change only: the
-// pins ride development feeds whose floating tag is :master, and a
-// floating development feed has no "newer release" concept — movement
-// is the digest change.
+// read through the same registry-manifest machinery the digest
+// resolution already has — the quay.io-only URL builder, the
+// descriptor validation before any digest comparison, the same Accept
+// set, and the anonymous token handshake — reused, not forked
+// (internal/digestcheck). The signal is same-tag digest change only:
+// the pins ride development feeds whose floating tag is :master, and
+// a floating development feed has no "newer release" concept —
+// movement is the digest change.
 //
-// One difference from the OLM checker's registry read: the
-// redhat-user-workloads namespace serves its manifests only against a
-// bearer token, so the checker performs the registry's anonymous
-// token handshake when the direct read is refused — fetch a token for
-// the repository's pull scope from quay.io's auth endpoint, then
-// re-read the manifest with it. The handshake is the one docker and
-// crane perform; it carries no credentials (the tool holds none), and
-// the token is sent only as the Authorization header of that
-// repository's own manifest read, over the same reviewed allowlist
-// every other request runs under.
+// The redhat-user-workloads namespace serves its manifests only
+// against a bearer token, so the read performs the registry's
+// anonymous token handshake when the direct read is refused; it
+// carries no credentials (the tool holds none), and the token is sent
+// only as the Authorization header of that repository's own manifest
+// read, over the same reviewed allowlist every other request runs
+// under.
 //
 // Every pin must be read and proven a manifest or manifest index
 // before any digest is compared: one unreadable pin makes the whole
 // entry unknown — an incomplete comparison never classifies — and a
 // 200 body that is not the tag's record (a registry error page) is
 // unknown too, never digest drift.
-const (
-	// quayAuthService and quayAuthEndpoint are the registry's
-	// anonymous token endpoint — the fixed, documented quay.io
-	// location the WWW-Authenticate challenge names. The scope is
-	// built per repository from the pin being read; quay.io's
-	// anonymous endpoint answers one scope per request.
-	quayAuthService  = "quay.io"
-	quayAuthEndpoint = "https://quay.io/v2/auth"
-)
 
-// registryAuth is one registry's anonymous-read shape: the endpoint
-// and service name its bearer-token handshake uses. The pinned-image
-// existence gate reads three registries through this shape
-// (existence.go); the tag reads use the quay entry.
-type registryAuth struct {
-	endpoint string
-	service  string
+// quayAuth is quay.io's anonymous handshake shape — the same fixed,
+// documented token endpoint the digest resolution reads.
+func quayAuth() digestcheck.Auth {
+	auth, ok := digestcheck.AuthFor("quay.io")
+	if !ok {
+		// The digestcheck table is compiled with the quay entry; a
+		// missing entry is a programming error, not an upstream state.
+		panic("digestcheck carries no quay.io handshake")
+	}
+	return auth
 }
-
-// quayRegistryAuth is quay.io's anonymous handshake.
-var quayRegistryAuth = registryAuth{endpoint: quayAuthEndpoint, service: quayAuthService}
 
 // quayPinsHosts lists exactly the hosts the Quay :master check
 // consults: the quay.io registry API — both the manifest reads and
@@ -144,67 +131,18 @@ func checkQuayPinsAgainst(ctx context.Context, c *boundedClient, pins []complian
 
 // fetchQuayManifest reads one manifest from quay.io, performing the
 // registry's anonymous bearer handshake when the direct read is
-// refused: a 401 is the challenge, and the retry carries the token
-// obtained for that repository's pull scope.
+// refused: the same read shape the digest resolution runs
+// (internal/digestcheck.ReadWithHandshake), so the tag read and the
+// existence gate cannot drift apart.
 func fetchQuayManifest(ctx context.Context, c *boundedClient, manifestURL, repository string) ([]byte, error) {
-	body, err := c.getWith(ctx, manifestURL, manifestAccept)
-	if err == nil {
-		return body, nil
-	}
-	var status *fetchStatusError
-	if !errors.As(err, &status) || status.status != http.StatusUnauthorized {
-		return nil, err
-	}
-	token, err := quayAnonymousToken(ctx, c, repository)
-	if err != nil {
-		return nil, err
-	}
-	return c.getAuthorized(ctx, manifestURL, manifestAccept, "Bearer "+token)
-}
-
-// quayAnonymousToken obtains one anonymous read token for a
-// repository's pull scope from the registry's auth endpoint — no
-// credentials, the handshake docker and crane perform. The token
-// value crosses only into the Authorization header of the retry; it
-// is never quoted in a diagnostic.
-func quayAnonymousToken(ctx context.Context, c *boundedClient, repository string) (string, error) {
-	return registryAnonymousToken(ctx, c, quayRegistryAuth, repository)
-}
-
-// registryAnonymousToken is quayAnonymousToken over any registry the
-// pinned-image table names: one anonymous pull-scoped token from the
-// registry's fixed token endpoint. The endpoint is a reviewed
-// constant per registry, not read from a WWW-Authenticate challenge —
-// the same fixed-endpoint discipline the quay handshake holds.
-func registryAnonymousToken(ctx context.Context, c *boundedClient, auth registryAuth, repository string) (string, error) {
-	body, err := c.get(ctx, anonymousTokenURL(auth, repository))
-	if err != nil {
-		return "", fmt.Errorf("obtaining the registry's anonymous read token: %w", err)
-	}
-	var token struct {
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(body, &token); err != nil || token.Token == "" {
-		return "", errors.New("the registry's auth endpoint did not answer a usable token")
-	}
-	return token.Token, nil
-}
-
-// anonymousTokenURL renders the anonymous token request URL for one
-// registry and repository.
-func anonymousTokenURL(auth registryAuth, repository string) string {
-	q := url.Values{
-		"service": {auth.service},
-		"scope":   {"repository:" + repository + ":pull"},
-	}
-	return auth.endpoint + "?" + q.Encode()
+	return digestcheck.ReadWithHandshake(ctx, c, manifestURL, repository, quayAuth())
 }
 
 // quayTokenURL renders the anonymous token request URL for one
 // repository — the checker's and the tests' one spelling of it, so a
 // fixture can never drift from the handshake.
 func quayTokenURL(repository string) string {
-	return anonymousTokenURL(quayRegistryAuth, repository)
+	return digestcheck.AnonymousTokenURL(quayAuth(), repository)
 }
 
 // splitFloatingImage splits a floating name:tag reference into its

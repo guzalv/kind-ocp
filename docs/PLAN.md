@@ -46,6 +46,7 @@ provider/                public Provisioner interface (future runtimes plug in h
 internal/provider/kind/  kind-as-library implementation
 internal/state/          per-prefix state root, permissions, cluster records (internal: create results surface through kindocp.Record)
 internal/kube/           k8s helpers: REST config, SSA apply, CRD/deployment waits, node readiness, cluster instance ID
+internal/digestcheck/    the four-state digest resolution create's preflight and check-pins' existence gate share
 internal/shell/          POSIX shell quoting for printed command lines
 internal/layers/<name>/  the builtin layer implementations
 internal/builtin/        builtin.go — registers builtin layers (the ONLY file touched when adding a layer)
@@ -732,7 +733,59 @@ concurrency-safe by design (an already-exists creation error is
 tolerated), and the Docker daemon deduplicates concurrent pulls of the
 same digest, so a sequential first cluster would shield nothing — and
 a failure in any cluster, cluster 1 included, stops nothing. Before
-the fan-out, create checks cancellation, then ensures the state root once
+the fan-out, create checks cancellation, then runs the digest
+preflight (`internal/digestcheck`, the same four-state resolution the
+staleness job's existence gate reads) — for the plans that will
+provision a fresh cluster only, classified by one provider List: a
+fresh cluster's nodes must pull every planned pin anonymously at
+rollout, so a dead pin there is a certain failure the probe converts
+into a fast refusal, while an existing cluster's layers re-apply over
+images its nodes may already hold (the service-ca operator runs
+IfNotPresent), and a registry refusal alone is not proof a reconcile
+cannot converge — reuse plans are not probed at all. A provider that
+cannot list its clusters refuses the create with the listing error —
+freshness is never guessed, because probing an unknown cluster as
+fresh would refuse a healthy reconcile over pins it may never pull —
+and the kind provider's List is one context-aware `docker ps`
+performing kind's own selection under a short deadline (kind's own
+ListClusters ignores its context, so a stalled daemon would otherwise
+hang the preflight). A cluster that vanishes between the list and the
+provider's own existence check provisions fresh under an unprobed pin
+set, the same daemon-set drift the cache guard's two reads already
+carry. Every digest-pinned registry image the fresh plans' layers
+deploy or build from — read through the optional
+`layers.PinnedImageLayer` capability, after settings resolution, so
+an override is what gets probed, with each reference's pull
+policy: the kind nodes pull deployed pins anonymously, the host
+runtime pulls a build's FROM base with its own credential store — is
+resolved once per invocation, one capability call per selected layer
+name (no built-in pin set varies by composition, so the union
+composition stands in for every plan's), and a shared OLM override's
+release fetch therefore runs once however many clusters and profiles
+select it. References are validated against the pullers' grammar
+before any request URL exists (`digestcheck`), so a malformed name can
+never steer a request's path or query; and a reference on a host
+outside the reviewed registries (quay.io, ghcr.io, docker.io) is
+never read: no request leaves the machine and the pin stays advisory
+whatever its pull policy — the config file that names a mirror
+override is not a review of its host, a configured name must not
+direct CLI egress, and a verdict from the CLI's network path is not
+the nodes'. The calls run concurrently with the probes and are
+cancellable through the caller's context: a stalled release fetch
+never holds back another layer's refusal, and where one canonical
+reference is both host-pulled and deployed, the deployed use governs
+regardless of arrival order. Both a missing digest and an anonymous
+denial refuse for deployed pins — the kind nodes pull anonymously, so
+no credential pulls dead bytes — and stay advisory for host-pulled
+ones (the host build may authenticate where the probe's anonymous
+read cannot, and BuildKit can use the exact digest the host already
+holds when the remote lookup fails); an unclassifiable registry
+(outage, 5xx) is a
+logged warning, never a refusal — the probe never fails a create
+whose pins resolve. The first conclusive refusal returns immediately,
+cancelling the rest, before anything is provisioned. The kind node
+image stays outside the probe (kind itself
+fails fast on it). create then ensures the state root once
 (the discipline `state.walk` prescribes for concurrent creation — and
 the boundary check the host tune runs behind, so a run whose state
 root is refused never changed host settings on its way to failing),
@@ -1184,6 +1237,10 @@ docs/agent-worklog/ (rules: docs/README.md).
 - [x] **Validate the requested feature set before provisioning (review must-3).** Done — history: docs/agent-worklog/review-findings-hardening.md.
 - [x] **Reproducible explicitly-selected inputs (review should-7).** Done — standing behavior: reference.md's Configuration; history: docs/agent-worklog/review-findings-hardening.md.
 - [x] **Atomic record.json writes (review should-8).** Done — history: docs/agent-worklog/review-findings-hardening.md.
+- [ ] **Consumer-action wishlist item 1: release-tag pin coverage + create-time digest preflight.** Consumers pin released tags through `kind_ocp_version`, but `make check-pins` resolves only the checked-out tree: v0.4.2's dead machine-config digest stayed invisible while the v0.4.3-defaults self-test ran green, and a dead digest otherwise surfaces as a 15-20m rollout timeout. History: docs/agent-worklog/pin-liveness.md.
+  - [x] Increment 1 — shared digest resolution + create preflight (gap b): `internal/digestcheck` owns the one four-state resolution (resolvable / missing / not-anonymously-pullable / unknown) over quay.io, ghcr.io, docker.io, moved out of tools/check-pins so the gate and the probe cannot disagree; one `layers` capability (`PinnedImageLayer`, cancellable through the caller's context) exposes each selected layer's resolved digest-pinned refs, each tagged with its pull policy — deployed pins the kind nodes pull anonymously (anonymous verdict authoritative), host-pulled build inputs the host runtime pulls with its own credential store (an anonymous denial advisory there) — and create probes the deduplicated union of the plans that will provision a fresh cluster (classified by one provider List — a listing failure refuses the create, freshness is never guessed, and the kind provider's List is one bounded context-aware `docker ps`, because kind's own ListClusters ignores its context, and its cluster names are the label values verbatim, because kind's own existence check compares them untrimmed; a reused cluster's reconcile is not probed — a registry refusal alone is not proof it cannot converge) once per invocation before the first cluster is provisioned, one capability call per selected layer name (no built-in pin set varies by composition, so the union composition stands in for every plan's) so a shared OLM override fetch runs once per create, concurrently with the probes; where one canonical ref is both host-pulled and deployed, the deployed use governs regardless of arrival order. Missing and unpullable both refuse for deployed pins — the kind nodes pull anonymously, so no credential pulls dead bytes — and stay advisory for host-pulled ones (the host build may authenticate, and BuildKit can use the exact digest the host already holds when the remote lookup fails) and for fresh clusters provisioning a custom kind node image (a custom image can preload the digest, the layers' pods pull IfNotPresent, and the probe cannot see a node image's contents; the stock node image keeps the fast hard refusal); unknown logs and proceeds. The probes run concurrently, each bounded by its own per-request timeouts — no shared budget a stalled registry can exhaust — and the first conclusive refusal returns immediately, cancelling the rest. References normalize to the pullers' spelling (bare names and docker.io aliases read docker.io/library/…; an uppercase first segment is a host, and a pin spelled with registry-1.docker.io keeps its host and path — only docker.io and its legacy index alias gain library/) before request and deduplication; a token-handshake failure classifies unknown; cancellation before the state writes leaves the stored expectation untouched. Kind node image stays outside (kind fails fast on it); monitoring's BundleImage stays outside (create never pulls it); OLM probes its default release's operator image (a compiled mirror of the verified release) and not its configmap-registry image (no built-in target pulls it), and a version override's images are read from the override's own digest-verified olm.yaml at preflight (fetch failure advisory; digest mismatch refuses). AC: fakes cover the four states and the handshake; a fake-provisioner test proves the refusal happens with zero provisioning; a live create with a dead-digest override refuses in seconds; healthy-path probe cost measured, single-digit seconds. Done 2026-12-17: 11 pins / 9 unique refs on a full-profile create (the three builders share one digest), refusal observed at 1.2s live, healthy probe 1.86s live; review rework landed and re-verified live the same day (refusal 2.0s, aliases resolving, full cycle green); second review rework (override fetch, host-pull policy, concurrent probes) landed and verified live the same day; third review rework (fresh-only gating by provider List, one pull-policy capability with context, once-per-composition collection concurrent with the probes, order-independent deployed-wins merge) landed and verified live the same day; fourth review rework (a bounded context-aware provider List that errors instead of guessing freshness, host-only missing advisory, docker.io reading for dotted bare names, once-per-selected-layer collection) landed and verified live the same day; fifth review rework (cluster-label names kept verbatim in the bounded listing, the pullers' host split — the uppercase-host rule and registry-1.docker.io kept distinct from docker.io — and custom-node-image advisories for refusable answers) landed and verified live the same day; sixth review rework (mirror-host probing removed — unreviewed hosts are never read and the config key is gone; the riding tag validated before it is stripped, so `repo:@sha256:…` refuses before any request) landed the same day; security rework (a refusal carrying a rate-limit signal — a 429, or a 403 carrying Retry-After or the GitHub-style X-RateLimit pair — classifies Unknown in both fetchers, so a throttled registry never refuses a create or reports a live pin dead) landed the same day; follow-up review rework (one shared *StatusError shape for both fetchers via digestcheck.NewStatusError — check-pins' local fetchStatusError deleted — and ReadWithHandshake returns a throttled refusal before any token is requested, so a token denial can never replace the advisory verdict, pinned by direct-403 one-manifest-request cases) landed the same day; history: docs/agent-worklog/pin-liveness.md.
+  - [x] Increment 2 — release-tag pin coverage in check-pins (gap a): auto-discover every v* tag from the GitHub API at run time (the daily job's checkout is shallow and tagless; both module eras covered uniformly), extract each tag's digest-pinned refs from its own non-test Go source (tarball + string-literal scan — complete host/repo@sha256:<64hex> literals, the pin tables' Floating/Digest pairs in either spelling rendered the way the tag's own DigestRef deploys them, and the OLM release's reviewed olm.yaml digest mapped to its verified operator image, which the tag's source never names as a literal; comments and bare provenance digests stay out, the main-tree gate's boundary), resolve them through the shared `internal/digestcheck` resolution deduped across tags, and report one entry per tag naming tag, source file, digest; missing or unpullable in any tag fails the run fail-loud — the detail names the creates that deploy the dead pin, not the tag as a whole (a minimal-profile create selects no layers) — and an uncheckable tag reports unknown with the reason. AC: fake-transport tests for discovery, extraction, fail-loud; the live `make check-pins` exits non-zero naming v0.4.2's origin-machine-config-operator digest while main's entries stay current; the whole run stays inside the 15-minute budget. Done 2026-12-17: all 11 tags covered, live run 41.5s; `make check-pins` exits non-zero naming v0.4.2's `origin-machine-config-operator@sha256:7e136f52…` plus 4 further dead digests across v0.3.0–v0.4.1 (5 unique — the day-one fact base for the owner); the checked-out tree's existence entry stays current (22/22); a throttled GitHub API, an unreadable tarball, an out-of-table registry, and a malformed historical ref all read unknown, advisory; the nightly pins-stale job now fails by design while any covered tag carries a dead digest — the standing red is the gap-(a) signal, cleared only by an owner tag-retirement decision (a new release lets consumers migrate; the scan keeps reading every tag), and PR-required checks are unaffected; second review rework (the OLM operator image attributed to every tag through its reviewed olm.yaml digest, the oldest tags' lowercase floating/digest pairs read, pairs form only inside one composite literal with complete literals always scanned, and the fail-loud wording states the registry result and the risk to workloads that must pull) landed the same day — live run 39s, the same 6 dead locations / 5 unique digests, no new dead digests from the wider coverage, v0.1.0–v0.1.2 at 9 pins each and every tag carrying the OLM operator image; history: docs/agent-worklog/pin-liveness.md.
+  - [x] Increment 3 — standing docs: maintenance.md's check-pins section records the per-tag coverage; the consumer design record's failure-mode paragraph gains the preflight (the remedy for a released tag's dead pin is a new kind-ocp release, never an action change) and its stale v0.4.2 open item closes. AC: docs-only, no behavior change. Done 2026-12-17: maintenance.md records the coverage, the fail-loud rule, the standing-red consequence, and the unknown rule; the consumer record's failure-mode paragraph names the preflight and the nightly signal, and its v0.4.2 item closes; reference.md's preflight paragraph carries the review P2s (selected layers on fresh plans, the manifest read's scope, unselected-layer overrides); history: docs/agent-worklog/pin-liveness.md.
 - [ ] **stackrox test portability (review should-10).** internal/verify/stackrox gets a TestMain wired to `testscratch.Main` (umask and TMPDIR chain), like the other testscratch packages; update testscratch's doc list. Production permission checks unchanged. Acceptance: `go test ./internal/verify/stackrox/` passes under umask 0002 with a non-sticky TMPDIR, observed.
 - [ ] **README: one copyable, low-cost recipe first (review should-6).** Lead with one cluster, the smallest profile that yields a useful product assertion (must pass must-3's plan-time validation), the assertion, verify, and delete; link the multi-cluster recipe second. CAUTION: the README install block is pinned fail-closed by tools/release/install_test.go — re-run `go test ./tools/release/` after any README edit; never weaken the fail-closed behavior.
 - [x] **Land the review-findings hardening round on main (review must-1/2/3 + should-7/8).** Done — history: docs/agent-worklog/review-findings-hardening.md.

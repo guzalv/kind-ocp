@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,12 @@ const maxManifestBytes = 64 << 20
 
 // maxRedirects bounds the redirect chain of one manifest fetch.
 const maxRedirects = 10
+
+// ErrRedirectRefused marks every redirect the policy refuses — a
+// non-https hop, a hop to a host the caller did not review, or the
+// chain bound — so a caller can classify the failure without quoting
+// the redirect target, whose URL can carry a signed query.
+var ErrRedirectRefused = errors.New("the manifest fetch refused a redirect hop")
 
 // StatusError is FetchManifest's refusal for a non-200 answer,
 // carrying the status code structurally so a caller can classify
@@ -41,11 +48,17 @@ func (e *StatusError) Error() string {
 // bytes). The URL — and every URL the fetch is redirected to — must
 // be absolute https: what comes back is applied with cluster-admin
 // credentials, so no hop may downgrade the transport to plain text.
-// Redirects to other https hosts are allowed (GitHub serves release
-// assets from release-assets.githubusercontent.com). The fetcher owns
+// Redirects are followed only to the initial host and to the hosts in
+// allowedRedirectHosts — the caller's reviewed set (the OLM release
+// fetch is redirected from github.com to
+// release-assets.githubusercontent.com, whose URLs carry a signed
+// query); a hop anywhere else is refused before its request exists.
+// The Referer net/http derives from the previous request's URL on
+// each hop is deleted before the hop goes out, so the signed first
+// URL never crosses to any host, reviewed or not. The fetcher owns
 // the http.Client, so the redirect policy is not a caller decision;
 // the timeout bounds the whole fetch and must be positive.
-func FetchManifest(ctx context.Context, transport http.RoundTripper, timeout time.Duration, rawURL string) ([]byte, error) {
+func FetchManifest(ctx context.Context, transport http.RoundTripper, timeout time.Duration, rawURL string, allowedRedirectHosts ...string) ([]byte, error) {
 	if timeout <= 0 {
 		return nil, fmt.Errorf("manifest fetch timeout must be positive, got %s", timeout)
 	}
@@ -63,10 +76,21 @@ func FetchManifest(ctx context.Context, transport http.RoundTripper, timeout tim
 	client := &http.Client{
 		Transport:     transport,
 		Timeout:       timeout,
-		CheckRedirect: httpsOnlyRedirect,
+		CheckRedirect: reviewedRedirect(u.Host, allowedRedirectHosts),
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, ErrRedirectRefused) {
+			// net/http wraps the policy's error in a *url.Error whose
+			// URL is the redirect target whole — a signed query on
+			// GitHub assets. The policy's own error (a fixed reason,
+			// at most the hop's host) is the whole diagnostic.
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				return nil, fmt.Errorf("fetching manifest %s: %w", rawURL, ue.Err)
+			}
+			return nil, fmt.Errorf("fetching manifest %s: %w", rawURL, ErrRedirectRefused)
+		}
 		return nil, fmt.Errorf("fetching manifest %s: %w", rawURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -88,17 +112,28 @@ func FetchManifest(ctx context.Context, transport http.RoundTripper, timeout tim
 	return body, nil
 }
 
-// httpsOnlyRedirect is the redirect policy of FetchManifest's client:
-// refuse a non-https hop before the redirected request is issued, and
-// bound the chain at maxRedirects.
-func httpsOnlyRedirect(req *http.Request, via []*http.Request) error {
-	if req.URL.Scheme != "https" {
-		return fmt.Errorf("refusing redirect to non-https URL %s", req.URL)
+// reviewedRedirect is the redirect policy of FetchManifest's client:
+// the initial host and the caller's reviewed hosts are the only
+// destinations, every hop must be https, the chain is bounded at
+// maxRedirects, and net/http's derived Referer — the previous
+// request's URL, a signed query on GitHub release assets — is deleted
+// on every hop before it goes out. A refusal names no redirect
+// target, only the fixed sentinel reason, so the refused Location
+// (upstream-controlled bytes) never reaches a diagnostic.
+func reviewedRedirect(initialHost string, allowed []string) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		req.Header.Del("Referer")
+		if req.URL.Scheme != "https" {
+			return fmt.Errorf("%w: a non-https hop", ErrRedirectRefused)
+		}
+		if req.URL.Host != initialHost && !slices.Contains(allowed, req.URL.Host) {
+			return fmt.Errorf("%w: the hop host %q is outside the reviewed set", ErrRedirectRefused, req.URL.Host)
+		}
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("%w: stopped after %d redirects", ErrRedirectRefused, maxRedirects)
+		}
+		return nil
 	}
-	if len(via) >= maxRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxRedirects)
-	}
-	return nil
 }
 
 // DecodeManifests decodes a multi-document YAML (or JSON) manifest into

@@ -161,6 +161,21 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
+// PinnedImages returns the webhook build's pinned builder for
+// create's digest preflight — the image's only pinned external input,
+// pulled by the host's `docker build`, whose credential store may
+// authenticate where the probe's anonymous read cannot, so a registry
+// that gates anonymous reads does not refuse the create. The webhook
+// itself is built locally from scratch and never pulled, so the layer
+// deploys no registry image.
+func (Layer) PinnedImages(_ context.Context, env layers.Env) ([]layers.PinnedImage, error) {
+	s, err := decodeSettings(env)
+	if err != nil {
+		return nil, err
+	}
+	return []layers.PinnedImage{{Ref: s.BuilderImage, HostPulled: true}}, nil
+}
+
 // Apply builds the webhook image from the embedded source
 // (digest-pinned builder), loads it into the cluster, then converges
 // the cluster side: namespaces, TLS secret, Deployment, Service, and

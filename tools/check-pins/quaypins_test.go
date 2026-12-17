@@ -301,7 +301,7 @@ func TestCheckQuayPinsUnknownOnUnexpectedShapes(t *testing.T) {
 				}
 				return resp
 			}),
-			reason: "the pinned tag's registry body does not carry schemaVersion 2",
+			reason: "the registry's body does not carry schemaVersion 2",
 		},
 	}
 	for _, tc := range cases {

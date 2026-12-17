@@ -5,13 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 
 	"golang.org/x/mod/modfile"
 
+	"github.com/stackrox/kind-ocp/internal/digestcheck"
 	"github.com/stackrox/kind-ocp/internal/kube"
 	"github.com/stackrox/kind-ocp/internal/layers/olm"
 )
@@ -240,83 +240,17 @@ func operatorRegistryVersion(gomod []byte) (string, error) {
 	return named, nil
 }
 
-// registryDescriptor is the descriptor subset the shape validation
-// reads: the mediaType, size, and digest every OCI descriptor
-// carries. Size is a pointer so its absence is detectable — a
-// missing size must not read as a zero-sized descriptor.
-type registryDescriptor struct {
-	MediaType string `json:"mediaType"`
-	Digest    string `json:"digest"`
-	Size      *int64 `json:"size"`
-}
-
-// registryManifestShape is the subset of a registry image manifest or
-// manifest index that the shape validation reads: the schema version,
-// the image manifest's config and layer descriptors, and the index's
-// manifest descriptors.
-type registryManifestShape struct {
-	SchemaVersion int                  `json:"schemaVersion"`
-	Manifests     []registryDescriptor `json:"manifests"`
-	Config        *registryDescriptor  `json:"config"`
-	Layers        []registryDescriptor `json:"layers"`
-}
-
-// validateRegistryManifest refuses a 200 body that is not a registry
-// image manifest or manifest index — the two shapes the same-tag
-// digest rule is defined on. A registry can answer 200 with an error
-// document or a maintenance page; hashing such a body would report a
-// same-tag digest change that is really an unknown, so the shape is
-// proven before the hash. Recognizable means valid descriptors: an
-// image manifest carries a config and at least one layer, an index
-// carries at least one manifest, and every descriptor carries a
-// mediaType, a full sha256 digest, and a size that is present and
-// not negative.
+// validateRegistryManifest and validDescriptorDigest are the registry
+// shape validation the digest resolution owns (internal/digestcheck),
+// aliased so the same-tag checks read the same rules — a 200 body
+// that is not a manifest or manifest index is unknown, never drift,
+// and the digest form is the one the enforcing pins carry.
 func validateRegistryManifest(body []byte) error {
-	var shape registryManifestShape
-	if err := json.Unmarshal(body, &shape); err != nil {
-		return fmt.Errorf("the pinned tag's registry body does not parse as JSON")
-	}
-	if shape.SchemaVersion != 2 {
-		return fmt.Errorf("the pinned tag's registry body does not carry schemaVersion 2")
-	}
-	switch {
-	case len(shape.Manifests) > 0:
-		for _, manifest := range shape.Manifests {
-			if !validDescriptor(manifest) {
-				return fmt.Errorf("the pinned tag's registry body is a manifest index with an invalid manifest descriptor")
-			}
-		}
-	case shape.Config != nil:
-		if !validDescriptor(*shape.Config) {
-			return fmt.Errorf("the pinned tag's registry body is an image manifest with an invalid config descriptor")
-		}
-		if len(shape.Layers) == 0 {
-			return fmt.Errorf("the pinned tag's registry body is an image manifest with no layer descriptors")
-		}
-		for _, layer := range shape.Layers {
-			if !validDescriptor(layer) {
-				return fmt.Errorf("the pinned tag's registry body is an image manifest with an invalid layer descriptor")
-			}
-		}
-	default:
-		return fmt.Errorf("the pinned tag's registry body is neither an image manifest nor a manifest index (no image config, no manifest list)")
-	}
-	return nil
+	return digestcheck.ValidateManifest(body)
 }
 
-// validDescriptor reports whether one descriptor carries every field
-// the OCI descriptor schema requires: a mediaType, a full sha256
-// digest, and a size that is present and not negative.
-func validDescriptor(d registryDescriptor) bool {
-	return d.MediaType != "" && validDescriptorDigest(d.Digest) && d.Size != nil && *d.Size >= 0
-}
-
-// validDescriptorDigest reports whether digest is a full sha256
-// digest — the digest form the enforcing pins and every descriptor
-// the checkers read carry.
 func validDescriptorDigest(digest string) bool {
-	hexRun, ok := strings.CutPrefix(digest, "sha256:")
-	return ok && digestHex.MatchString(hexRun)
+	return digestcheck.ValidDescriptorDigest(digest)
 }
 
 // registryManifestURL builds the registry API URL that reads the

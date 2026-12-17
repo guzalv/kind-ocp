@@ -50,6 +50,45 @@ type ImageBuildingLayer interface {
 	BuildsImages()
 }
 
+// PinnedImage is one digest-pinned registry reference create's
+// preflight resolves, tagged with the pull policy its use implies.
+type PinnedImage struct {
+	// Ref is the resolved digest-pinned reference.
+	Ref string
+	// HostPulled marks a reference the host container runtime pulls
+	// (a build's FROM base), never the cluster's nodes.
+	HostPulled bool
+}
+
+// PinnedImageLayer is an optional capability of Layer: the
+// digest-pinned registry image references the layer's resolved
+// settings produce, each tagged with the pull policy its use
+// implies. The kind nodes pull deployed pins anonymously at rollout,
+// so a registry that will not serve them anonymously fails every
+// create — unless the fresh clusters provision a custom kind node
+// image (its preloaded cache may satisfy the pull) or the reference
+// lives on a host outside the reviewed registries (a mirror override
+// the preflight never reads): both stay advisory. The host runtime pulls a build's FROM base with its own
+// credential store, so there an anonymous denial is advisory. create
+// asks once per invocation — for the plans that will provision a
+// fresh cluster, before the first cluster is provisioned — collecting
+// once per selected layer name, with Env.LayerNames carrying the
+// union of the fresh plans' compositions: the returned pin set must
+// not vary by composition (no built-in layer's does), so a shared
+// layer's release fetch runs once however many clusters and profiles
+// select it. The call receives the caller's context and may run
+// concurrently with other layers' calls: a layer that fetches
+// bytes (an OLM override's release manifest) must honor cancellation,
+// and a stalled fetch never holds back another layer's refs. Cluster
+// fields are unset, and implementations must not touch a cluster. An
+// out-of-tree layer that deploys registry images without the marker
+// silently skips the preflight for them.
+type PinnedImageLayer interface {
+	// PinnedImages returns the layer's resolved digest-pinned image
+	// references with their pull policies.
+	PinnedImages(ctx context.Context, env Env) ([]PinnedImage, error)
+}
+
 // SettingsValidatingLayer is an optional capability of Layer: the
 // layer's config-file section, validated before anything is
 // provisioned. create calls ValidateSettings for every selected layer

@@ -9,7 +9,10 @@
 // the code that enforces it — never duplicated here, so the report
 // cannot drift from the pins it reports on. Entries with no reviewed
 // source policy appear as excluded with the recorded reason; nothing
-// is silently absent.
+// is silently absent. After the inventory's own entries, the
+// release-tag coverage (releasetags.go) appends one entry per
+// released tag: the pin set a consumer pins through
+// kind_ocp_version, read from the tag's own source tree.
 //
 // Every checkable source reports exactly one of current, drifted, or
 // unknown. An outage is unknown with the reason, never drift, and
@@ -42,9 +45,11 @@ import (
 )
 
 // runBudget bounds the whole run: each request is individually bounded
-// and the count is fixed by the inventory, but a pathologically slow
-// source could stretch the sum; the cutoff is reported as unknown
-// results so the report still completes.
+// and the count is fixed by the inventory plus the release-tag
+// coverage's discovered tag set (per tag: one tarball read, and
+// resolutions deduplicated across tags), but a pathologically slow
+// source could still stretch the sum; the cutoff is reported as
+// unknown results so the report still completes.
 const runBudget = 15 * time.Minute
 
 func main() {
@@ -102,13 +107,23 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 		}
 		entries[i].outcome = res
 	}
+	// The release-tag coverage (wishlist item 1, gap a): one entry per
+	// discovered tag, appended after the checked-out tree's entries.
+	// The phase never fails the run by itself — its upstream trouble
+	// classifies unknown — and its dead digests flow into the
+	// fail-loud pass below like any other entry's.
+	entries = append(entries, checkReleaseTagPins(ctx, transport)...)
 	if err := render(w, time.Now().UTC(), entries); err != nil {
 		return err
 	}
 	// The report is complete; fail loudly over any pinned image
 	// digest that no longer resolves. The report itself stays
 	// advisory about drift and unknowns — this pass reads only the
-	// existence gate's two failing states.
+	// existence gate's two failing states. The details carry
+	// upstream-derived text (a released tag's source-file path) and
+	// land on stderr, outside render's escaping, so each is
+	// sanitized the same way; the newlines the join and the template
+	// add below are the formatter's own and stay literal.
 	var unresolvable []string
 	for _, e := range entries {
 		switch e.outcome.state {
@@ -116,13 +131,13 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 			for _, d := range e.outcome.details {
 				switch d.kind {
 				case driftMissingDigest, driftUnpullableDigest:
-					unresolvable = append(unresolvable, d.text)
+					unresolvable = append(unresolvable, sanitizeForReport(d.text))
 				}
 			}
 		}
 	}
 	if len(unresolvable) > 0 {
-		return fmt.Errorf("%d pinned image digest(s) no longer resolve at their registry — every create using them fails at rollout (the full report is above):\n%s",
+		return fmt.Errorf("%d pinned image digest(s) no longer resolve at their registry — every workload that must pull one fails (the full report is above):\n%s",
 			len(unresolvable), strings.Join(unresolvable, "\n"))
 	}
 	return nil
