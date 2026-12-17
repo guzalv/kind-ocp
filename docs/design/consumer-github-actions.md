@@ -145,7 +145,9 @@ local gate:
   clusters by the self-test). Adding `--json` to the CLI is a
   non-goal. It is emitted after create succeeds and before verify
   runs, so a failed verify still leaves it populated for
-  debugging steps.
+  debugging steps. The create action also writes the same JSON to a
+  mode-0600 file under `RUNNER_TEMP` and emits its path as
+  `clusters_file`.
 - Ambient `KIND_OCP_*` is unset in every script that invokes
   kind-ocp: the action's contract is its inputs, not the runner's
   environment. `--config ''` is passed whenever no config input is
@@ -189,23 +191,27 @@ local gate:
   (no `go install`, no mirror). This also keeps the pair free of
   third-party `uses:` and of a Go toolchain: kubectl, docker,
   curl, jq are preinstalled on hosted runners.
-- `clusters` (create's output JSON) is the pair's only input. It
-  carries exactly what the label removal needs (kubeconfig paths
-  and contexts), so the pair needs no kind-ocp install, no prefix,
-  and no state root. Stop needs no inputs at all: every path it
-  touches derives from `RUNNER_TEMP`, which is per-job. The input
-  is validated as exactly ONE JSON document (jq slurps the input
-  and `length == 1` must hold — jq without `-s` applies its filter
-  to every document on the line and `-e` reports only the last
-  output, so a valid document trailing an invalid one on the same
-  line passed the first landing's check, and the unexclude step
-  then selected pairs from both) whose `kubeconfig`/`context`
-  values are non-empty and free of control characters: JSON
-  escapes decode a single-line input into embedded CR/LF/NUL, and
-  a decoded newline-only value would reach kubectl as an empty
-  shell argument, selecting its default kubeconfig or context.
-  The consumer-side loop in docs/github-actions.md asserts the
-  same one-document shape.
+- `clusters_file` (the path output by create) is the pair's only
+  input. The file carries exactly what label removal needs
+  (kubeconfig paths and contexts), so the pair needs no kind-ocp
+  install, no prefix, and no state root. Stop needs no inputs at all:
+  every path it touches derives from `RUNNER_TEMP`, which is
+  per-job. The path crosses through `with:` and each action step's
+  `env:` mapping. Do not pass the compatibility `clusters` JSON
+  output through either surface: GitHub runner banners may log
+  those values before action validation. The action reads the file
+  directly with jq, so shell command substitution cannot alter
+  literal NUL bytes. jq slurps the content and requires exactly one
+  JSON document, a non-empty object of non-empty kubeconfig/context
+  strings without control characters. Credential-looking content is
+  refused by two layers: a silent raw-byte scan of the file before
+  jq parses anything, and a marker check over jq's reserialized
+  object. Both are load-bearing — jq keeps only one value per
+  duplicated key, so a marker hidden in a discarded duplicate is
+  visible only to the raw scan, while a marker that appears only
+  after JSON escape decoding is visible only to the reserialized
+  check. The consumer-side loop in
+  docs/github-actions.md asserts the same one-document shape.
 - Stop signals and deletes only what start's own pre-launch
   records authorize, and start refuses to establish either record
   when it cannot do so safely. Start writes TWO records in its

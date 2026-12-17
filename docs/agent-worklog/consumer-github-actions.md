@@ -4,6 +4,69 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — `clusters_file`: the pair's path-based handoff (LoadBalancer continuation, round run_00mxroi9yz_977eea737572)
+
+**Status:** Landed  **Commits:** this round's commits on main
+
+### What
+The staged create action gained a `clusters_file` output — the same
+single-line clusters JSON written to a mode-0600 `mktemp` file under
+`RUNNER_TEMP` — and `start-load-balancer` switched its input from the
+raw JSON `clusters` value to the `clusters_file` PATH. The
+compatibility `clusters` JSON output stays. `docs/github-actions.md`
+teaches the path form in both `with:` and `env:`.
+
+### Why
+Review found the GitHub runner logs resolved `with:`/`env:` values
+before action validation, so the raw clusters JSON crossed a
+runner-visible surface. Owner decision: emit a file path instead and
+preserve `clusters` for compatibility.
+
+### How
+Create's Emit step writes the JSON to `mktemp
+"${RUNNER_TEMP}/kind-ocp-clusters.XXXXXXXX"` (private by mktemp's own
+mode, fixed-message failure like the scope step's reservation) and
+emits only its path beside the unchanged `clusters` directive.
+Start's validation holds the path to the single-line and
+readable-file rules, then refuses credential-looking content through
+two layers: a silent raw-byte grep of the file BEFORE jq parses it —
+jq keeps one value per duplicated key, so a marker hidden in a
+discarded duplicate never reaches the reserialized test — and the
+reserialized marker test, which catches markers that only appear
+after JSON escape decoding in retained values. The gate's create
+action now follows the pair's location: staged beside the staged
+pair, operative once the pair is operative, refusing a leftover
+staged copy that would shadow a missed create placement. The
+runner-banner guard covers both GitHub expression forms (dot and
+bracket), pinned by unsafe and safe fixtures on both `with:` and
+`env:` — the self-grepped synthetic banner is gone.
+
+### Testing / verification
+- `tools/local-gate.sh yaml`, `smoke`, `lb` ALL PASS on Docker
+  Desktop darwin/arm64 (2026-12-17; the lb run beside a parallel
+  round's clusters on the same daemon; log:
+  /private/var/folders/yj/mxgnddj96p105pd5cnf5fc400000gn/T/opencode/gate-lb-final.log):
+  23 PASS lines, structurally identical to the pre-review-fix run.
+  The lb scenario now covers the duplicate-key and JSON-escaped-marker
+  refusals (both layers of the credential check), and the
+  banner-guard fixtures in every expression form; its lifecycle leg
+  ran the modified create live — `clusters_file` under `RUNNER_TEMP`
+  at mode 600, content equal to the `clusters` output, a
+  LoadBalancer Service gaining the non-pending EXTERNAL-IP 172.18.0.5.
+- Standalone probes (2026-12-17): the extracted validation step
+  refuses the duplicate-key document with the fixed message and no
+  marker in the log (jq 1.8.2 keeps the LAST duplicate value — the
+  pre-fix validator returned "valid" for it, reproducing the review's
+  P1); the create-selection block resolves all five tree shapes —
+  staged, placed, leftover staging copy → refusal, staged pair
+  without staged create → refusal, operative pair without create →
+  refusal.
+- `tools/local-gate.sh all` was NOT rerun this pass: the Docker
+  daemon carries an active parallel round's clusters, and the
+  e2e/failure/spaced legs would need more than the free VM memory.
+  STAGING.md already mandates `all` after the placement move; rerun
+  it on an idle daemon before release.
+
 ## 2026-12-17 — Opt-in LoadBalancer support: the start/stop companion pair (consumer-action wishlist item 2)
 
 **Status:** Landed  **Commits:** this round's commits on main

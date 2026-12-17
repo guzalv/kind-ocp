@@ -28,18 +28,18 @@ jobs:
     steps:
       - name: Create the kind-ocp clusters
         id: kindocp
-        uses: stackrox/kind-ocp/.github/actions/create@v0.4.4
+        uses: stackrox/kind-ocp/.github/actions/create@vX.Y.Z
         with:
           count: '2'
           profile: full
           kind_ocp_version: v0.4.4
       - name: Consume the clusters
         env:
-          CLUSTERS: ${{ steps.kindocp.outputs.clusters }}
+          CLUSTERS_FILE: ${{ steps.kindocp.outputs.clusters_file }}
         shell: bash
         run: |
           set -euo pipefail
-          # the clusters output must be exactly one JSON document of
+          # the clusters file must be exactly one JSON document of
           # non-empty {kubeconfig, context} strings, or the step fails
           # before the loop runs
           entries="$(jq -sce '
@@ -49,7 +49,7 @@ jobs:
                              and (.context | type == "string" and length > 0))
               then to_entries[] | {kubeconfig: .value.kubeconfig, context: .value.context}
               else error("clusters output is not a non-empty object of {kubeconfig, context}") end
-          ' <<<"$CLUSTERS")" || exit $?
+          ' -- "${CLUSTERS_FILE:?}")" || exit $?
           while IFS= read -r entry; do
             kubeconfig="$(jq -r '.kubeconfig' <<<"$entry")"
             context="$(jq -r '.context' <<<"$entry")"
@@ -57,7 +57,7 @@ jobs:
           done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
-        uses: stackrox/kind-ocp/.github/actions/delete@v0.4.4
+        uses: stackrox/kind-ocp/.github/actions/delete@vX.Y.Z
         with:
           prefix: ${{ steps.kindocp.outputs.prefix }}
           state_root: ${{ steps.kindocp.outputs.state_root }}
@@ -116,12 +116,12 @@ the provider.
 
 ```yaml
       - name: Start the load balancer provider
-        if: steps.kindocp.outputs.clusters != ''
+        if: steps.kindocp.outputs.clusters_file != ''
         # reference the FIRST kind-ocp release tag that carries these
         # actions — v0.4.4 predates them
         uses: stackrox/kind-ocp/.github/actions/start-load-balancer@vX.Y.Z
         with:
-          clusters: ${{ steps.kindocp.outputs.clusters }}
+          clusters_file: ${{ steps.kindocp.outputs.clusters_file }}
       # ... consumer steps that create or exercise LoadBalancer
       # Services ...
       - name: Stop the load balancer provider
@@ -131,8 +131,13 @@ the provider.
       # if: always(), comes AFTER the stop step
 ```
 
-- `start-load-balancer` takes create's `clusters` output — nothing
-  else; it needs no kind-ocp install. It removes the
+- `start-load-balancer` takes create's `clusters_file` output — a
+  path to the same JSON carried by the compatibility `clusters`
+  output — and no other input. Pass the path, not the JSON, because
+  GitHub runner banners can log values passed through `with:` or
+  `env:` before the action validates them. The file is securely
+  created under `RUNNER_TEMP`; the action needs no kind-ocp install.
+  It removes the
   `node.kubernetes.io/exclude-from-external-load-balancers` label
   from every node of the passed clusters (kubeadm puts it on
   control-plane nodes and the provider honors it — an excluded node
@@ -175,6 +180,9 @@ Caveats:
   checksums recorded in the repo and fails hard on mismatch, with no
   fallback. The bump procedure lives in
   [docs/maintenance.md](maintenance.md).
+- Create keeps its `clusters` JSON output for compatibility. New
+  consumers should use `clusters_file` in `with:` or `env:` instead,
+  so runner-visible banners carry only a path.
 - One provider per job. The provider watches every kind cluster on
   the Docker daemon, so `start-load-balancer` refuses a second
   concurrent one — before it touches anything (its validation step

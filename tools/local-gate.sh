@@ -95,10 +95,14 @@
 #   spaced  D: a state root containing a space keeps the clusters
 #             JSON valid and usable
 #   lb      E: the opt-in LoadBalancer pair. Static wiring of both
-#             staged actions; the clusters input refusals (empty,
-#             CR/LF, malformed, wrong shape, credential-looking,
-#             two same-line JSON documents, decoded control
-#             characters in the values) never echo the raw value;
+#             staged actions; the runner-banner guard pinned by
+#             fixtures in every expression form; clusters_file
+#             path/content refusals (empty, multiline, malformed,
+#             wrong shape, credential-looking in raw bytes AND in
+#             decoded values — a duplicate key jq would discard
+#             cannot hide it —, two same-line JSON documents,
+#             decoded control characters in the values) never echo
+#             the raw value;
 #             kubectl diagnostics stay inert through the real
 #             unexclude step (marker probe, byte-exact); a tampered
 #             download (curl PATH-shimmed) and an unsupported
@@ -168,19 +172,13 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-# The actions live under action/ while staged and under
-# .github/actions/ after the MOVE.md handoff; support both so this
-# gate survives the move unchanged.
-ACTIONS_DIR="$REPO/action"
-SELF_TEST_YML="$ACTIONS_DIR/self-test.yaml"
-if [ -d "$ACTIONS_DIR/create" ] && [ ! -f "$SELF_TEST_YML" ]; then
-  SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
-elif [ ! -d "$ACTIONS_DIR/create" ]; then
-  ACTIONS_DIR="$REPO/.github/actions"
-  SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
-fi
-CREATE_YML="$ACTIONS_DIR/create/action.yml"
-DELETE_YML="$ACTIONS_DIR/delete/action.yml"
+# The create companion output is staged under action/ until its
+# authorized placement. The established actions and shared library
+# stay operative under .github/actions/ throughout this pass; the
+# create action's own location is resolved below, after the pair's —
+# which decides it.
+ACTIONS_DIR="$REPO/.github/actions"
+SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
 
 die() {
   echo "FAIL: $*" >&2
@@ -213,6 +211,23 @@ else
 fi
 START_YML="$LB_ACTIONS_DIR/start-load-balancer/action.yml"
 STOP_YML="$LB_ACTIONS_DIR/stop-load-balancer/action.yml"
+
+# The create action follows the pair's location: staged beside the
+# pair during this pass, operative after the placement. Once the
+# pair is operative, a create action still staged under action/ is a
+# placement bug: preferring the leftover staged copy would silently
+# shadow the operative one and hide a missed create placement from
+# the gate.
+if [ "$LB_ACTIONS_DIR" = "$REPO/action" ]; then
+  CREATE_ACTIONS_DIR="$REPO/action"
+elif [ -f "$REPO/action/create/action.yml" ]; then
+  die "the create action exists both staged (action/create/action.yml) and operative (.github/actions/create/action.yml) — remove the staging copy"
+else
+  CREATE_ACTIONS_DIR="$ACTIONS_DIR"
+fi
+CREATE_YML="$CREATE_ACTIONS_DIR/create/action.yml"
+[ -f "$CREATE_YML" ] || die "the create action is missing beside the pair (expected $CREATE_YML)"
+DELETE_YML="$ACTIONS_DIR/delete/action.yml"
 
 # The PATH every step starts from: the tools the steps themselves
 # need, and deliberately NOT $(go env GOPATH)/bin — an install
@@ -372,7 +387,7 @@ expected_step_env() {
       ;;
     start-load-balancer/"Validate the inputs" | start-load-balancer/"Unexclude the cluster nodes")
       printf '%s\n' \
-        'INPUT_CLUSTERS=${{ inputs.clusters }}' \
+        'INPUT_CLUSTERS_FILE=${{ inputs.clusters_file }}' \
         'ACTION_LIB=${{ github.action_path }}/../lib.sh'
       ;;
     start-load-balancer/"Install the cloud provider" | \
@@ -412,7 +427,8 @@ expected_action_outputs() {
       printf '%s\n' \
         'prefix=${{ steps.scope.outputs.prefix }}' \
         'state_root=${{ steps.scope.outputs.state_root }}' \
-        'clusters=${{ steps.clusters.outputs.clusters }}'
+        'clusters=${{ steps.clusters.outputs.clusters }}' \
+        'clusters_file=${{ steps.clusters.outputs.clusters_file }}'
       ;;
     delete | start-load-balancer | stop-load-balancer) : ;;
   esac
@@ -541,6 +557,7 @@ $got"
 action_yml_dir() {
   case "$1" in
     start-load-balancer | stop-load-balancer) printf '%s\n' "$LB_ACTIONS_DIR" ;;
+    create) printf '%s\n' "$CREATE_ACTIONS_DIR" ;;
     *) printf '%s\n' "$ACTIONS_DIR" ;;
   esac
 }
@@ -809,20 +826,20 @@ run_delete_action() {
   done
 }
 
-# run_start_action WORK RUN_ID CLUSTERS — the start action's run steps,
+# run_start_action WORK RUN_ID CLUSTERS_FILE — the start action's run steps,
 # in START_RUN_STEPS order (the single source of the call sequence, as
-# with run_create_action). CLUSTERS is what the consumer's guarded
-# pattern feeds: the create action's clusters output. Returns the first
+# with run_create_action). CLUSTERS_FILE is what the consumer's guarded
+# pattern feeds: the create action's path output. Returns the first
 # failing step's exit status, or 0.
 run_start_action() {
-  local work="$1" clusters="$3" step
+  local work="$1" clusters_file="$3" step
   CURRENT_RUN_ID="$2"
   fresh_work "$work"
   for step in "${START_RUN_STEPS[@]}"; do
     case "$step" in
       "Validate the inputs" | "Unexclude the cluster nodes")
         run_step start-load-balancer "$step" "$work" "" \
-          "INPUT_CLUSTERS=$clusters" || return $?
+          "INPUT_CLUSTERS_FILE=$clusters_file" || return $?
         ;;
       "Install the cloud provider" | "Start the cloud provider")
         run_step start-load-balancer "$step" "$work" "" || return $?
@@ -832,6 +849,27 @@ run_start_action() {
         ;;
     esac
   done
+}
+
+# run_start_validation_probe WORK TAG CONTENT — put test content in a
+# file, then pass only its path through the action's env mapping. The
+# runner never sees the JSON bytes in a with: or env: value.
+run_start_validation_probe() {
+  local work="$1" tag="$2" content="$3" file="$1/$2.json"
+  printf '%s' "$content" >"$file"
+  run_step start-load-balancer "Validate the inputs" "$work" "-$tag" \
+    "INPUT_CLUSTERS_FILE=$file"
+}
+
+# raw_clusters_output_wiring FILE — true when a consumer-facing value
+# references create's raw clusters JSON output. GitHub can print `with:`
+# and `env:` values before validation, and both GitHub expression
+# forms count: the dot form (steps.x.outputs.clusters) and the bracket
+# form (steps.x.outputs['clusters']). The clusters_file path wiring
+# matches neither — the dot form requires a non-identifier byte after
+# the name, and the bracket form requires the quotes to close there.
+raw_clusters_output_wiring() {
+  grep -Eq "outputs\\.clusters([^[:alnum:]_]|$)|outputs\\[[[:space:]]*['\"]clusters['\"][[:space:]]*\\]" "$1"
 }
 
 # run_stop_action WORK — the stop action's run steps, in STOP_RUN_STEPS
@@ -1085,7 +1123,7 @@ gate_smoke() {
   #    exactly as recorded.
   local action yml n i
   for action in create delete; do
-    yml="$ACTIONS_DIR/$action/action.yml"
+    yml="$(action_yml_dir "$action")/$action/action.yml"
     n="$(yq '[.runs.steps[] | select(.run != null)] | length' "$yml")"
     for ((i = 0; i < n; i++)); do
       check_step "$action" "$(yq -o=json "[.runs.steps[] | select(.run != null)] | .[$i]" "$yml")" "$yml"
@@ -1818,6 +1856,41 @@ gate_lb() {
   done
   pass "every run step of the LoadBalancer pair carries exactly the recorded wiring; the outputs sections map exactly"
 
+  # GitHub runner banners can expose resolved `with:` and `env:`
+  # values before an action validates them, so raw clusters JSON
+  # must never cross either surface. These fixtures are what the
+  # guard itself is pinned on: unsafe wiring — create's raw clusters
+  # JSON in the dot and the bracket expression form — must be
+  # detected on both surfaces, and the clusters_file path wiring in
+  # both forms must pass.
+  local banner_probe="$GATE_ROOT/lb-runner-banners" f
+  mkdir -p "$banner_probe"
+  printf '%s\n' 'with:' '  clusters: ${{ steps.kindocp.outputs.clusters }}' >"$banner_probe/unsafe-with-dot.yml"
+  printf '%s\n' 'with:' "  clusters: \${{ steps.kindocp.outputs['clusters'] }}" >"$banner_probe/unsafe-with-bracket.yml"
+  printf '%s\n' 'env:' '  CLUSTERS: ${{ steps.kindocp.outputs.clusters }}' >"$banner_probe/unsafe-env-dot.yml"
+  printf '%s\n' 'env:' "  CLUSTERS: \${{ steps.kindocp.outputs['clusters'] }}" >"$banner_probe/unsafe-env-bracket.yml"
+  for f in "$banner_probe"/unsafe-*.yml; do
+    raw_clusters_output_wiring "$f" \
+      || die "the runner-banner guard no longer detects raw clusters JSON wiring in $f"
+  done
+  printf '%s\n' 'with:' '  clusters_file: ${{ steps.kindocp.outputs.clusters_file }}' >"$banner_probe/safe-with-dot.yml"
+  printf '%s\n' 'with:' "  clusters_file: \${{ steps.kindocp.outputs['clusters_file'] }}" >"$banner_probe/safe-with-bracket.yml"
+  printf '%s\n' 'env:' '  CLUSTERS_FILE: ${{ steps.kindocp.outputs.clusters_file }}' >"$banner_probe/safe-env-dot.yml"
+  printf '%s\n' 'env:' "  CLUSTERS_FILE: \${{ steps.kindocp.outputs['clusters_file'] }}" >"$banner_probe/safe-env-bracket.yml"
+  for f in "$banner_probe"/safe-*.yml; do
+    if raw_clusters_output_wiring "$f"; then
+      die "the runner-banner guard rejects a clusters_file path wiring in $f"
+    fi
+  done
+  if raw_clusters_output_wiring "$REPO/docs/github-actions.md"; then
+    die "docs/github-actions.md wires raw clusters JSON through a runner-visible with: or env: value"
+  fi
+  grep -Fq 'clusters_file: ${{ steps.kindocp.outputs.clusters_file }}' "$REPO/docs/github-actions.md" \
+    || die "the companion-action example does not pass create's clusters_file output through with:"
+  grep -Fq 'CLUSTERS_FILE: ${{ steps.kindocp.outputs.clusters_file }}' "$REPO/docs/github-actions.md" \
+    || die "the consumer example does not pass create's clusters_file output through env:"
+  pass "the runner-banner guard detects raw clusters JSON wiring in every expression form on both with: and env:; the clusters_file path wiring and the checked-in examples pass"
+
   # 2. The provider process-name pattern and the ownership
   #    verification: static consistency plus a Linux proof. Every
   #    pgrep -x call in both action.yml files must carry the gate's
@@ -1935,60 +2008,95 @@ gate_lb() {
   fi
   pass "the pair's every pgrep -x call carries the recorded pattern; on Linux it matches the comm with empty stderr, the old args= compare owned the spaced collider, and the /proc/exe ownership scan isolates the recorded executable (ubuntu:24.04, three planted executables)"
 
-  # 3. Input refusals at the validation step: empty, CR/LF-carrying,
-  #    malformed, wrong-shape, and credential-looking clusters values
-  #    are all refused with fixed messages, and the raw value never
-  #    reaches the log (workflow-command injection).
-  local vw="$GATE_ROOT/lb-validate"
+  # 3. Input refusals at the validation step: empty or multiline paths,
+  #    empty/malformed/wrong-shape file contents, and credential-looking
+  #    content are refused with fixed messages. Neither paths nor file
+  #    contents reach the log.
+  local vw="$GATE_ROOT/lb-validate" newline_path
   fresh_work "$vw"
   CURRENT_RUN_ID="$rid"
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-empty" "INPUT_CLUSTERS=" || rc=$?
-  [ "$rc" -ne 0 ] || die "the validation step accepted an empty clusters input"
-  grep -q 'clusters input is required' "$vw/logs/"*empty*Validate*.log \
+  run_step start-load-balancer "Validate the inputs" "$vw" "-empty" "INPUT_CLUSTERS_FILE=" || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted an empty clusters_file input"
+  grep -q 'clusters_file input is required' "$vw/logs/"*empty*Validate*.log \
     || die "the empty-clusters refusal is missing its fixed message (see $vw/logs)"
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-crlf" "INPUT_CLUSTERS=lb-inject
-::set-output::prefix=pwned" || rc=$?
-  [ "$rc" -ne 0 ] || die "the validation step accepted a clusters input containing a newline"
-  grep -q 'clusters must be a single line' "$vw/logs/"*crlf*Validate*.log \
-    || die "the CR/LF clusters refusal is missing its fixed message (see $vw/logs)"
-  if grep -q 'pwned' "$vw/logs/"*crlf*Validate*.log || grep -q 'lb-inject' "$vw/logs/"*crlf*Validate*.log; then
-    die "the refused clusters value was echoed to the log — a workflow-command injection surface"
+  newline_path="$vw/path
+::set-output::pwned"
+  mkdir -p "$vw/path"
+  printf '%s' '{}' >"$newline_path"
+  run_step start-load-balancer "Validate the inputs" "$vw" "-pathlf" "INPUT_CLUSTERS_FILE=$newline_path" || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted a clusters_file path containing a newline"
+  grep -q 'clusters_file must be a single line' "$vw/logs/"*pathlf*Validate*.log \
+    || die "the multiline clusters_file refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'pwned\|set-output' "$vw/logs/"*pathlf*Validate*.log; then
+    die "the refused clusters_file path was echoed to the log — a workflow-command injection surface"
   fi
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-malformed" 'INPUT_CLUSTERS={"truncated":' || rc=$?
-  [ "$rc" -ne 0 ] || die "the validation step accepted malformed JSON"
-  grep -q 'is not the create action.s clusters output' "$vw/logs/"*malformed*Validate*.log \
+  run_step start-load-balancer "Validate the inputs" "$vw" "-missing" "INPUT_CLUSTERS_FILE=$vw/missing.json" || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted a missing clusters file"
+  grep -q 'clusters_file must refer to a readable file' "$vw/logs/"*missing*Validate*.log \
+    || die "the missing-file refusal is missing its fixed message (see $vw/logs)"
+  rc=0
+  run_start_validation_probe "$vw" emptycontent '' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted an empty clusters file"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*emptycontent*Validate*.log \
+    || die "the empty-file refusal is missing its fixed message (see $vw/logs)"
+  rc=0
+  run_start_validation_probe "$vw" malformed '{"truncated":' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted malformed JSON file contents"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*malformed*Validate*.log \
     || die "the malformed-JSON refusal is missing its fixed message (see $vw/logs)"
   if grep -q 'truncated' "$vw/logs/"*malformed*Validate*.log; then
-    die "the malformed clusters value was echoed to the log — a workflow-command injection surface"
+    die "malformed clusters file content was echoed to the log"
   fi
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-shape" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": 1, "context": "x"}}' || rc=$?
-  [ "$rc" -ne 0 ] || die "the validation step accepted a wrong-shape clusters object"
-  grep -q 'is not the create action.s clusters output' "$vw/logs/"*shape*Validate*.log \
+  run_start_validation_probe "$vw" shape '{"lb-probe": {"kubeconfig": 1, "context": "x"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted a wrong-shape clusters file"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*shape*Validate*.log \
     || die "the wrong-shape refusal is missing its fixed message (see $vw/logs)"
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-emptyobj" 'INPUT_CLUSTERS={}' || rc=$?
-  [ "$rc" -ne 0 ] || die "the validation step accepted an empty clusters object"
+  run_start_validation_probe "$vw" emptyobj '{}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted an empty clusters object file"
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-creds" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "client-certificate-data: RED", "context": "kind-lb-probe"}}' || rc=$?
+  run_start_validation_probe "$vw" creds '{"lb-probe": {"kubeconfig": "client-certificate-data: RED", "context": "kind-lb-probe"}}' || rc=$?
   [ "$rc" -ne 0 ] || die "the validation step accepted credential-looking content"
   grep -q 'never credential content' "$vw/logs/"*creds*Validate*.log \
     || die "the credential-looking refusal is missing its fixed message (see $vw/logs)"
   if grep -q 'client-certificate-data' "$vw/logs/"*creds*Validate*.log; then
     die "the credential-looking clusters value was echoed to the log"
   fi
+  # A duplicated key: jq's object parsing keeps one value per key, so
+  # the marker-carrying first value is discarded before the
+  # reserialized credential test can see it — only a raw-byte scan of
+  # the file catches this shape. The refusal must stay fixed and the
+  # marker must never reach the log.
+  rc=0
+  run_start_validation_probe "$vw" dupkey '{"lb-probe": {"kubeconfig": "client-certificate-data: RED", "kubeconfig": "/kc", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted credential-looking content discarded by a duplicate key"
+  grep -q 'never credential content' "$vw/logs/"*dupkey*Validate*.log \
+    || die "the duplicate-key credential refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'client-certificate-data' "$vw/logs/"*dupkey*Validate*.log; then
+    die "the credential-looking value discarded by a duplicate key was echoed to the log"
+  fi
+  # The decoded form of the same marker, in a value jq RETAINS: the
+  # raw file carries no literal marker bytes, so only the
+  # reserialized check catches it — the two layers cover each other's
+  # blind spots.
+  rc=0
+  run_start_validation_probe "$vw" escmarker '{"lb-probe": {"kubeconfig": "clie\u006et-certificate-data: RED", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted JSON-escaped credential-looking content"
+  grep -q 'never credential content' "$vw/logs/"*escmarker*Validate*.log \
+    || die "the escaped-marker refusal is missing its fixed message (see $vw/logs)"
   # Two JSON documents on one line: each alone would be the right
   # shape, and jq without slurp applies its filter to both and
   # reports only the last — so this used to pass validation and
   # fed the unexclude step pairs from BOTH documents. The slurped
   # length == 1 check must refuse it.
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-twodocs" 'INPUT_CLUSTERS={"lb-probe-a": {"kubeconfig": "/kc-a", "context": "kind-lb-probe-a"}}{"lb-probe-b": {"kubeconfig": "/kc-b", "context": "kind-lb-probe-b"}}' || rc=$?
+  run_start_validation_probe "$vw" twodocs '{"lb-probe-a": {"kubeconfig": "/kc-a", "context": "kind-lb-probe-a"}}{"lb-probe-b": {"kubeconfig": "/kc-b", "context": "kind-lb-probe-b"}}' || rc=$?
   [ "$rc" -ne 0 ] || die "the validation step accepted two JSON documents on one line"
-  grep -q 'is not the create action.s clusters output' "$vw/logs/"*twodocs*Validate*.log \
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*twodocs*Validate*.log \
     || die "the two-documents refusal is missing its fixed message (see $vw/logs)"
   if grep -q 'lb-probe-a\|lb-probe-b\|kc-a\|kc-b' "$vw/logs/"*twodocs*Validate*.log; then
     die "the refused two-document value was echoed to the log — a workflow-command injection surface"
@@ -1996,9 +2104,9 @@ gate_lb() {
   # An invalid document ahead of a valid one on the same line: the
   # review's exact shape — the filter once saw only the valid tail.
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-taildoc" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": 1}}{"lb-probe-b": {"kubeconfig": "/kc-b", "context": "kind-lb-probe-b"}}' || rc=$?
+  run_start_validation_probe "$vw" taildoc '{"lb-probe": {"kubeconfig": 1}}{"lb-probe-b": {"kubeconfig": "/kc-b", "context": "kind-lb-probe-b"}}' || rc=$?
   [ "$rc" -ne 0 ] || die "the validation step accepted an invalid document ahead of a valid one on the same line"
-  grep -q 'is not the create action.s clusters output' "$vw/logs/"*taildoc*Validate*.log \
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*taildoc*Validate*.log \
     || die "the trailing-document refusal is missing its fixed message (see $vw/logs)"
   # Decoded control characters: each value below is a single
   # physical line (the raw input passes the single-line rule) but
@@ -2006,31 +2114,38 @@ gate_lb() {
   # newline-only value would reach kubectl as an empty shell
   # argument, selecting its default kubeconfig or context.
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-ctl" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "kc\nline2", "context": "kind-lb-probe"}}' || rc=$?
+  run_start_validation_probe "$vw" ctl '{"lb-probe": {"kubeconfig": "kc\nline2", "context": "kind-lb-probe"}}' || rc=$?
   [ "$rc" -ne 0 ] || die "the validation step accepted a decoded LF inside a value"
-  grep -q 'is not the create action.s clusters output' "$vw/logs/"*ctl*Validate*.log \
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*ctl*Validate*.log \
     || die "the decoded-control refusal is missing its fixed message (see $vw/logs)"
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-nlonly" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "\n", "context": "kind-lb-probe"}}' || rc=$?
+  run_start_validation_probe "$vw" nlonly '{"lb-probe": {"kubeconfig": "\n", "context": "kind-lb-probe"}}' || rc=$?
   [ "$rc" -ne 0 ] || die "the validation step accepted a newline-only kubeconfig value"
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-cr" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "/kc", "context": "kind-lb-probe\rline2"}}' || rc=$?
+  run_start_validation_probe "$vw" cr '{"lb-probe": {"kubeconfig": "/kc", "context": "kind-lb-probe\rline2"}}' || rc=$?
   [ "$rc" -ne 0 ] || die "the validation step accepted a decoded CR inside a value"
   rc=0
-  run_step start-load-balancer "Validate the inputs" "$vw" "-nul" 'INPUT_CLUSTERS={"lb-probe": {"kubeconfig": "kc\u0000x", "context": "kind-lb-probe"}}' || rc=$?
+  run_start_validation_probe "$vw" nul '{"lb-probe": {"kubeconfig": "kc\u0000x", "context": "kind-lb-probe"}}' || rc=$?
   [ "$rc" -ne 0 ] || die "the validation step accepted a decoded NUL inside a value"
-  grep -q 'is not the create action.s clusters output' "$vw/logs/"*nul*Validate*.log \
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*nul*Validate*.log \
     || die "the decoded-NUL refusal is missing its fixed message (see $vw/logs)"
+  printf '{"lb-probe": {"kubeconfig": "kc\0x", "context": "kind-lb-probe"}}' >"$vw/rawnul.json"
+  rc=0
+  run_step start-load-balancer "Validate the inputs" "$vw" "-rawnul" \
+    "INPUT_CLUSTERS_FILE=$vw/rawnul.json" || rc=$?
+  [ "$rc" -ne 0 ] || die "the validation step accepted literal NUL bytes in the clusters file"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*rawnul*Validate*.log \
+    || die "the literal-NUL refusal is missing its fixed message (see $vw/logs)"
   if grep -q 'line2\|lb-probe' "$vw/logs/"*-ctl*Validate*.log "$vw/logs/"*-nlonly*Validate*.log; then
     die "a refused control-carrying value was echoed to the log — a workflow-command injection surface"
   fi
-  pass "the clusters input refusals (empty, CR/LF, malformed, wrong shape, credential-looking, two same-line documents, decoded controls in the values) fire with fixed messages; the raw values never reach the log"
+  pass "clusters_file path/content refusals (empty, multiline, malformed, wrong shape, credential-looking in raw bytes and decoded values — including a duplicate key jq would discard —, multiple documents, decoded and literal controls) fire with fixed messages; neither paths nor contents reach the log"
 
   # 4. kubectl diagnostics stay inert through the real unexclude
   #    step: a fake kubectl emits the marker payload on stderr (the
   #    log-bound channel on both wrapper paths), and the step log is
   #    byte-exact the hand-authored neutralized payload.
-  local mw="$GATE_ROOT/lb-markers" payload="$GATE_ROOT/lb-marker-payload" expected="$GATE_ROOT/lb-marker-expected" mlog
+  local mw="$GATE_ROOT/lb-markers" payload="$GATE_ROOT/lb-marker-payload" expected="$GATE_ROOT/lb-marker-expected" mlog clusters_file
   write_marker_fixtures "$payload" "$expected"
   fresh_work "$mw"
   CURRENT_RUN_ID="$rid"
@@ -2049,8 +2164,10 @@ exit "${KO_FAKE_KUBECTL_EXIT:-0}"
 FAKE_KUBECTL
   chmod +x "$fakes/kubectl"
   GATE_PATH_PREPEND="$fakes"
+  clusters_file="$mw/marker.json"
+  printf '%s' '{"markerprobe": {"kubeconfig": "marker-kubeconfig", "context": "kind-markerprobe"}}' >"$clusters_file"
   run_step start-load-balancer "Unexclude the cluster nodes" "$mw" "-markers" \
-    "INPUT_CLUSTERS={\"markerprobe\": {\"kubeconfig\": \"marker-kubeconfig\", \"context\": \"kind-markerprobe\"}}" \
+    "INPUT_CLUSTERS_FILE=$clusters_file" \
     || die "the unexclude step failed while running the marker-emitting fake kubectl (see the step log above)"
   unset GATE_PATH_PREPEND
   mlog="$mw/logs/-markersUnexclude_the_cluster_nodes.log"
@@ -2141,11 +2258,24 @@ FAKE_UNAME
   local work="$GATE_ROOT/lb-lifecycle" sw="$GATE_ROOT/lb-start1"
   run_create_action "$work" "$rid" "count=1" "profile=minimal" \
     || die "the create action failed in the lb lifecycle (see the step log above)"
-  local prefix state_root clusters name kc ctx ip clog ccm waited
+  local prefix state_root clusters clusters_file name kc ctx ip clog ccm waited mode
   prefix="$(github_output_get "$work/step-outputs/scope.output" prefix)"
   state_root="$(github_output_get "$work/step-outputs/scope.output" state_root)"
   clusters="$(github_output_get "$work/step-outputs/clusters.output" clusters)"
+  clusters_file="$(github_output_get "$work/step-outputs/clusters.output" clusters_file)"
   jq -e . >/dev/null <<<"$clusters" || die "the clusters output is not valid JSON"
+  [ -f "$clusters_file" ] && [ -r "$clusters_file" ] \
+    || die "the clusters_file output does not point to a readable file"
+  [ "$(cat "$clusters_file")" = "$clusters" ] \
+    || die "the clusters_file content differs from the compatibility clusters output"
+  mode="$(ls -ld "$clusters_file" | cut -c1-10)"
+  [ "$mode" = -rw------- ] \
+    || die "the clusters_file permissions are $mode, expected mktemp's private mode 600"
+  case "$clusters_file" in
+    "$work/runner-temp/"*) ;;
+    *) die "the clusters_file output is outside the create action's RUNNER_TEMP" ;;
+  esac
+  pass "create emitted clusters_file under RUNNER_TEMP with mode 600; its content matches the compatible clusters JSON output"
   [ "$(jq 'length' <<<"$clusters")" = 1 ] || die "expected 1 cluster in the lb lifecycle"
   name="$(jq -r 'keys[0]' <<<"$clusters")"
   kc="$(jq -r --arg n "$name" '.[$n].kubeconfig' <<<"$clusters")"
@@ -2157,7 +2287,7 @@ FAKE_UNAME
     -o jsonpath='{.items[*].metadata.name}' | grep -q . \
     || die "the gate could not re-add the exclusion label gate-side — the removal probe cannot work"
 
-  run_start_action "$sw" "$rid" "$clusters" \
+  run_start_action "$sw" "$rid" "$clusters_file" \
     || die "the start action failed in the lb lifecycle (see the step log above)"
   kubectl --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
     -l node.kubernetes.io/exclude-from-external-load-balancers \
@@ -2271,7 +2401,7 @@ LB_SERVICE
     node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null
   local pwfull="$GATE_ROOT/lb-second-full"
   rc=0
-  run_start_action "$pwfull" "$rid" "$clusters" || rc=$?
+  run_start_action "$pwfull" "$rid" "$clusters_file" || rc=$?
   [ "$rc" -ne 0 ] || die "the full start action ran beside a live provider (the one-provider-per-job refusal did not fire)"
   grep -q 'only one provider per job' "$pwfull/logs/"*Validate*.log \
     || die "the pre-mutation second-provider refusal is missing from the validation step (see $pwfull/logs)"
@@ -2368,7 +2498,7 @@ LB_SERVICE
   local sw2="$GATE_ROOT/lb-start2" provider_pid repeat_container="gate-lb-repeat-probe"
   [ -z "$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" ] \
     || die "labeled containers pre-exist the SIGKILL leg's start — the refusal probe below would never run"
-  run_start_action "$sw2" "$rid" "$clusters" \
+  run_start_action "$sw2" "$rid" "$clusters_file" \
     || die "the start action failed in the SIGKILL leg (see the step log above)"
   [ -f "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
     || die "the SIGKILL leg's start wrote no cleanup scope"
@@ -2506,7 +2636,7 @@ FAKE_DOCKER_DOWN
   #      refusal message, plant untouched, no evidence, no provider.
   local rw="$GATE_ROOT/lb-refuse"
   rc=0
-  run_start_action "$rw" "$rid" "$clusters" || rc=$?
+  run_start_action "$rw" "$rid" "$clusters_file" || rc=$?
   [ "$rc" -ne 0 ] || die "the full start action ran although the daemon carried provider-labeled containers"
   grep -q 'already carries cloud-provider-kind load balancer containers' "$rw/logs/"*Start_the_cloud_provider.log \
     || die "the labeled-containers refusal is missing from the launch step (see $rw/logs)"

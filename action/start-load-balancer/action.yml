@@ -17,7 +17,8 @@
 #     propagate through the log wrappers (lib.sh's ko_run_tool /
 #     ko_capture_tool).
 #   - Inputs are validated once, in the first run step, before any tool
-#     runs: the clusters input must be a single line, must not carry
+#     runs: the clusters_file input must be a single line and refer to
+#     a readable file. Its contents must not carry
 #     credential-looking content, and must be exactly one JSON
 #     document — the object the create action emits — whose
 #     kubeconfig/context values carry no control characters (JSON
@@ -58,15 +59,16 @@ name: 'kind-ocp start-load-balancer'
 description: >-
   Opt-in: run a pinned cloud-provider-kind on the runner so LoadBalancer
   Services in the kind-ocp clusters get real EXTERNAL-IPs. Takes the
-  create action's clusters output. Pair with the stop-load-balancer
+  create action's clusters_file output. Pair with the stop-load-balancer
   action under `if: always()`, ordered before the delete action.
 
 inputs:
-  clusters:
+  clusters_file:
     description: >-
-      The create action's clusters output: single-line JSON keyed by
-      cluster name, each value a {kubeconfig, context} pair of non-empty
-      strings. Guarded consumers pass it only when it is non-empty.
+      Path to the create action's clusters_file output: a file containing
+      single-line JSON keyed by cluster name, each value a {kubeconfig,
+      context} pair of non-empty strings. Guarded consumers pass it only
+      when it is non-empty.
     required: true
 
 runs:
@@ -76,53 +78,71 @@ runs:
       env:
         # Composite run steps get no automatic INPUT_* variables;
         # the env mapping is the wiring that carries each input in.
-        INPUT_CLUSTERS: ${{ inputs.clusters }}
+        INPUT_CLUSTERS_FILE: ${{ inputs.clusters_file }}
         ACTION_LIB: ${{ github.action_path }}/../lib.sh
       shell: bash
       run: |
         set -euo pipefail
         source "${ACTION_LIB:?ACTION_LIB is not set}"
-        ko_require_single_line clusters "${INPUT_CLUSTERS:?clusters input is required}"
-        # Fixed refusal, never the raw value: the runner parses
-        # workflow commands from stderr too, and a rejected payload
-        # echoed back could inject one.
-        case "$INPUT_CLUSTERS" in
-          *client-certificate-data*|*client-key-data*|*token:*)
-            echo "clusters input must carry kubeconfig paths and contexts, never credential content" >&2
-            exit 1 ;;
-        esac
-        # Exactly one JSON document holding exactly the object the
-        # create action emits: jq slurps the whole input first, so
-        # length == 1 rejects a second document on the same line —
-        # jq without -s applies its filter to every document and -e
-        # reports only the last one, so a valid document following
-        # an invalid one used to pass. The two values must also be
-        # free of control characters: JSON escapes decode a
-        # single-line input into embedded CR/LF/NUL, and a decoded
-        # newline-only value would reach kubectl as an empty shell
-        # argument, selecting its default kubeconfig or context.
-        # jq's own diagnostics (which can quote input bytes) reach
-        # the log only sanitized through ko_capture_tool; a failed
-        # check is reported with this fixed message.
-        if ! ko_capture_tool jq -e -s '
-             length == 1
-             and (.[0]
-                  | (type == "object" and length > 0)
-                    and (to_entries
-                         | all((.key | type == "string" and length > 0)
-                               and (.value
-                                    | type == "object"
-                                      and ((keys | sort) == ["context", "kubeconfig"])
-                                      and (.kubeconfig
-                                           | type == "string" and length > 0
-                                             and (test("[[:cntrl:]]") | not))
-                                      and (.context
-                                           | type == "string" and length > 0
-                                             and (test("[[:cntrl:]]") | not))))))
-           ' <<<"$INPUT_CLUSTERS" >/dev/null; then
-          echo "clusters input is not the create action's clusters output (expected exactly one JSON document: a non-empty object of {kubeconfig, context} pairs of non-empty control-free strings)" >&2
+        ko_require_single_line clusters_file "${INPUT_CLUSTERS_FILE:?clusters_file input is required}"
+        if [ ! -f "$INPUT_CLUSTERS_FILE" ] || [ ! -r "$INPUT_CLUSTERS_FILE" ]; then
+          echo "clusters_file must refer to a readable file" >&2
           exit 1
         fi
+        # The credential scan runs on the RAW file bytes, before jq
+        # parses anything: jq's object parsing keeps only one value
+        # per duplicated key, so credential-looking text in a
+        # discarded duplicate would never reach the reserialized
+        # marker test below. grep reads the file directly (no command
+        # substitution can drop NUL bytes) and -q prints nothing, so
+        # no content byte can reach the log. The reserialized test
+        # below still catches markers that only appear in retained
+        # values after JSON escape decoding.
+        if grep -q -e 'client-certificate-data' -e 'client-key-data' -e 'token:' -- "$INPUT_CLUSTERS_FILE"; then
+          echo "clusters input must carry kubeconfig paths and contexts, never credential content" >&2
+          exit 1
+        fi
+        # jq reads the file directly so binary input (including NUL)
+        # cannot be silently changed by shell command substitution.
+        # Slurping rejects multiple JSON documents; a valid document
+        # after an invalid one must not pass, since jq without -s
+        # applies its filter per document and -e reports only the last.
+        # The returned status is a fixed word, never the file content.
+        if ! validation="$(ko_capture_tool jq -r -s '
+             def valid_clusters:
+               type == "object" and length > 0
+               and (to_entries
+                    | all((.key | type == "string" and length > 0)
+                          and (.value
+                               | type == "object"
+                                 and ((keys | sort) == ["context", "kubeconfig"])
+                                 and (.kubeconfig
+                                      | type == "string" and length > 0
+                                        and (test("[[:cntrl:]]") | not))
+                                 and (.context
+                                      | type == "string" and length > 0
+                                        and (test("[[:cntrl:]]") | not)))));
+             if length != 1 then "invalid"
+             else
+               .[0] as $clusters
+               | if ($clusters | valid_clusters) then
+                   if ($clusters | tojson | test("client-certificate-data|client-key-data|token:"))
+                   then "credentials" else "valid" end
+                 else "invalid" end
+             end
+            ' -- "$INPUT_CLUSTERS_FILE")"; then
+          echo "clusters file content is not the create action's clusters output (expected exactly one JSON document: a non-empty object of {kubeconfig, context} pairs of non-empty control-free strings)" >&2
+          exit 1
+        fi
+        case "$validation" in
+          valid) ;;
+          credentials)
+            echo "clusters input must carry kubeconfig paths and contexts, never credential content" >&2
+            exit 1 ;;
+          *)
+            echo "clusters file content is not the create action's clusters output (expected exactly one JSON document: a non-empty object of {kubeconfig, context} pairs of non-empty control-free strings)" >&2
+            exit 1 ;;
+        esac
         # One provider per job, refused before any mutation below:
         # the provider watches every kind cluster on the Docker
         # daemon, so a second process would fight the first, and
@@ -145,7 +165,7 @@ runs:
 
     - name: Unexclude the cluster nodes
       env:
-        INPUT_CLUSTERS: ${{ inputs.clusters }}
+        INPUT_CLUSTERS_FILE: ${{ inputs.clusters_file }}
         ACTION_LIB: ${{ github.action_path }}/../lib.sh
       shell: bash
       run: |
@@ -159,7 +179,7 @@ runs:
         # so this covers the worker-bearing shapes and is a no-op
         # otherwise; removing an absent label is not an error (kubectl
         # exits 0 and the command is idempotent).
-        entries="$(ko_capture_tool jq -c 'to_entries[] | {kubeconfig: .value.kubeconfig, context: .value.context}' <<<"$INPUT_CLUSTERS")"
+        entries="$(ko_capture_tool jq -c 'to_entries[] | {kubeconfig: .value.kubeconfig, context: .value.context}' -- "$INPUT_CLUSTERS_FILE")"
         while IFS= read -r entry; do
           [ -n "$entry" ] || continue
           kubeconfig="$(jq -r '.kubeconfig' <<<"$entry")"
