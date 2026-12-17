@@ -1581,23 +1581,6 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 		return results, vc
 	}
 
-	// Creator/verifier version skew, named ahead of the per-layer
-	// rows it explains: the image-building layers derive their
-	// expected image refs from each binary's embedded source, so the
-	// refs a different build produced may legitimately differ from
-	// this one's. Advisory only — the row never fails verify (the
-	// drift checks stay fail-closed on their own), and a creator
-	// version that was not recorded keeps today's behavior exactly.
-	if creator, verifier := rec.CreatorVersion, c.verifierVersion; version.Skew(creator, verifier) {
-		results = append(results, CheckResult{
-			Cluster: info.Name,
-			Check:   "version-skew",
-			Status:  StatusWarn,
-			Detail: fmt.Sprintf("cluster created by kind-ocp %s, verify runs %s — the image-building layers' image-ref checks compare refs derived from each binary's embedded source, so the refs may differ across versions",
-				creator, verifier),
-		})
-	}
-
 	recordResults, stop := c.checkRecordIdentity(ctx, info.Name, rec, staged)
 	results = append(results, recordResults...)
 	if stop {
@@ -1637,6 +1620,26 @@ func (c *Client) verifyCluster(ctx context.Context, info ClusterInfo) ([]CheckRe
 			return results, vc
 		}
 	}
+	// Creator/verifier version skew, named ahead of the per-layer
+	// rows it explains: the image-building layers derive their
+	// expected image refs from each binary's embedded source, so the
+	// refs a different build produced may legitimately differ from
+	// this one's. Advisory only — the row never fails verify (the
+	// drift checks stay fail-closed on their own), and a creator
+	// version that was not recorded keeps today's behavior exactly.
+	// Only past the identity checks above: a record that fails them
+	// describes a different cluster, and its creator version says
+	// nothing about this one.
+	if creator, verifier := rec.CreatorVersion, c.verifierVersion; version.Skew(creator, verifier) {
+		results = append(results, CheckResult{
+			Cluster: info.Name,
+			Check:   "version-skew",
+			Status:  StatusWarn,
+			Detail: fmt.Sprintf("cluster created by kind-ocp %s, verify runs %s — the image-building layers' image-ref checks compare refs derived from each binary's embedded source, so the refs may differ across versions",
+				creator, verifier),
+		})
+	}
+
 	// The legacy check is a check, not authorization to publish: its
 	// match is candidate-served data a same-named restore can pass, so
 	// a record without the container binding publishes the staged

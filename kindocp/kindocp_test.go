@@ -1861,6 +1861,17 @@ func TestUnprovenCandidatesNeverTouchTheRecordedCache(t *testing.T) {
 		// staged kubeconfig can replace the cache.
 		client, prov, original := seedRecordedCluster(t, "p-1")
 		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		// Differing creator/verifier versions, yet the record is bound
+		// to a container this cluster does not run: no skew row.
+		rec, _, rerr := client.store.Record("p-1")
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		rec.CreatorVersion = "v0.0.0-creator"
+		if werr := client.store.WriteRecord(rec); werr != nil {
+			t.Fatal(werr)
+		}
+		client.verifierVersion = "v0.0.0-verifier"
 
 		results, err := client.Verify(context.Background(), nil)
 		if err != nil {
@@ -1875,6 +1886,9 @@ func TestUnprovenCandidatesNeverTouchTheRecordedCache(t *testing.T) {
 						t.Errorf("detail %q must name %q", r.Detail, want)
 					}
 				}
+			}
+			if r.Check == "version-skew" {
+				t.Errorf("version-skew row (%s): the record describes a different cluster, skew must not be reported", r.Detail)
 			}
 			if r.Check == "instance-id" && r.Status == StatusFail {
 				t.Errorf("instance-id FAIL (%s): the UID the candidate served matched the record", r.Detail)
@@ -5336,6 +5350,10 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		rec := seedRecord
 		rec.Profile = "full"
 		rec.Layers = []string{"one"}
+		// Differing versions, yet the record describes a different
+		// cluster: the skew row must not misdiagnose this one.
+		rec.CreatorVersion = "v0.0.0-creator"
+		client.verifierVersion = "v0.0.0-verifier"
 		if err := client.store.WriteRecord(rec); err != nil {
 			t.Fatal(err)
 		}
@@ -5344,10 +5362,13 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var instanceFail, layerChecks int
+		var instanceFail, layerChecks, skewRows int
 		for _, r := range results {
 			if r.Check == "instance-id" && r.Status == StatusFail {
 				instanceFail++
+			}
+			if r.Check == "version-skew" {
+				skewRows++
 			}
 			if strings.HasPrefix(r.Check, "layer:") {
 				layerChecks++
@@ -5355,6 +5376,9 @@ func TestSameNameReplacementRejected(t *testing.T) {
 		}
 		if instanceFail != 1 {
 			t.Errorf("instance-id FAIL count = %d, want 1 (results: %v)", instanceFail, results)
+		}
+		if skewRows != 0 {
+			t.Errorf("version-skew rows = %d, want 0: the record describes a different cluster (results: %v)", skewRows, results)
 		}
 		if layerChecks != 0 {
 			t.Errorf("layer checks ran against the replacement cluster: %v", results)

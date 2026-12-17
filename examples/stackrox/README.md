@@ -67,15 +67,16 @@ go run -buildvcs=true ./examples/stackrox
 kindocp library from your checkout and runs it in-process, so the
 clusters are created by the checkout's build, not by an installed
 `kind-ocp` binary. `-buildvcs=true` stamps that build's version into
-each cluster's state record; `kind-ocp version` prints the version of
-any installed binary you later verify with. A verifier whose build
-recorded a version warns about creator/verifier version skew when the
-recorded versions differ; binaries that record none cannot, and
-differing versions may still ship identical image refs, so the row is
-advisory. To rule out skew when `verify` reports drift, re-run it
-with a build from the recipe checkout: the route-shim and monitoring
-layers each build their images from the binary's embedded source, so
-a different build expects different image refs.
+each cluster's state record; releases that stamp also carry
+`kind-ocp version`, which prints the version of any installed binary
+you later verify with. Such a verifier warns about creator/verifier
+version skew when the recorded versions differ; binaries that record
+no version cannot, and differing versions may still ship identical
+image refs, so the row is advisory. To rule out skew when `verify`
+reports drift, re-run it with a build from the recipe checkout: the
+route-shim and monitoring layers each build their images from the
+binary's embedded source, so a different build may expect different
+image refs.
 
 Flags mirror kind-ocp's own: `--prefix` (default `kind-ocp`), `--count`
 (default 2, minimum 2 — Central on 1, Sensor on 2..N), `--state-root`

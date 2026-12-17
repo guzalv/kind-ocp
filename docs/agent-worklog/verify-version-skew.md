@@ -138,3 +138,14 @@ which build created a cluster. Spec:
   promise (verifiers that record a version only; advisory) and
   recommends re-verifying from the recipe checkout to rule out skew.
   `make test` 46 packages ok, `make lint` 0 issues.
+- Review-gate fixes (2), 2026-12-17: the version-skew WARN moved below
+  verify's two identity checks (record instance, control-plane
+  container) — a record that fails them describes a different cluster,
+  and its creator version must not misdiagnose the live one. The
+  replacement-rejection and foreign-container tests now seed differing
+  creator/verifier versions and pin the absent row; each fails against
+  the pre-fix order (verified by stash-reverting kindocp.go and
+  re-running). The stackrox README qualifies `kind-ocp version` and
+  the WARN as features of releases that stamp versions, and says a
+  different build "may expect" different image refs. `make test` zero
+  FAIL/panic, `make lint` 0 issues.
