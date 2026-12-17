@@ -432,12 +432,11 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	}
 	// The node set read once at the layer's start is the create's own
 	// node shape, held for the whole apply: the worker count keys the
-	// pre-pull and the worker-bearing flag, and the node names are the
-	// expected daemon cohort the ControllerConfig wait's
-	// re-synchronization requires pod coverage of (the recovery runs
-	// only on a worker-bearing bootstrap). The create's readiness gate
-	// has already held the cluster open for the requested node count,
-	// so the list is the final node set.
+	// pre-pull, and the node names are the expected daemon cohort the
+	// ControllerConfig wait's re-synchronization requires pod coverage
+	// of, on every cluster shape. The create's readiness gate has
+	// already held the cluster open for the requested node count, so
+	// the list is the final node set.
 	workers, nodeNames, err := listBootstrapNodes(ctx, client)
 	if err != nil {
 		return err
@@ -482,7 +481,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	}
 	env.Log.Info("the machine-config-operator is running", "namespace", OperatorNamespace)
 
-	if err := waitForControllerConfig(ctx, client, env.Log, workers > 0, nodeNames); err != nil {
+	if err := waitForControllerConfig(ctx, client, env.Log, nodeNames); err != nil {
 		return fmt.Errorf("%w%s", err, s.operatorOverrideNote())
 	}
 	env.Log.Info("the operator rendered its ControllerConfig", "name", ControllerConfigName)
@@ -941,9 +940,9 @@ func caConfigMap(namespace, name, key string, ca []byte) *unstructured.Unstructu
 // existing ControllerConfig and refuses when none exists, so it
 // cannot bootstrap one).
 //
-// On a worker-bearing bootstrap the wait carries the daemon-pod
-// re-synchronization, because the operator's daemon rollout wait is a
-// race the chain can lose: the wait polls the daemon DaemonSet every
+// The wait carries the daemon-pod re-synchronization on every cluster
+// shape, because the operator's daemon rollout wait is a race the
+// chain can lose: the wait polls the daemon DaemonSet every
 // second for up to ten minutes and passes only while
 // status.numberUnavailable is zero. The daemon pods carry no
 // readiness probe (the pinned manifest has none), so a pod is Ready
@@ -971,13 +970,13 @@ func caConfigMap(namespace, name, key string, ca []byte) *unstructured.Unstructu
 // stage has passed, and the wait keeps waiting for the
 // ControllerConfig instead of restarting pods the chain has already
 // cleared.
-func waitForControllerConfig(ctx context.Context, client *kube.Client, log *slog.Logger, workerBearing bool, expectedNodes []string) error {
-	return waitForControllerConfigResync(ctx, client, log, workerBearing, expectedNodes, daemonResyncGrace, controllerConfigTimeout)
+func waitForControllerConfig(ctx context.Context, client *kube.Client, log *slog.Logger, expectedNodes []string) error {
+	return waitForControllerConfigResync(ctx, client, log, expectedNodes, daemonResyncGrace, controllerConfigTimeout)
 }
 
 // waitForControllerConfigResync is waitForControllerConfig with the
-// worker-bearing flag, the expected daemon cohort (the pre-bootstrap
-// node list's names), the re-synchronization grace, and the deadline
+// expected daemon cohort (the pre-bootstrap node list's names), the
+// re-synchronization grace, and the deadline
 // injectable for hermetic tests. It is one poll through the kube
 // package's shared bounded wait, so the deadline is real: every API
 // call runs under the poll's deadline context (a stalled call is
@@ -987,7 +986,7 @@ func waitForControllerConfig(ctx context.Context, client *kube.Client, log *slog
 // has passed: the deadline is re-checked before entering recovery
 // (an observation decoded after cancellation must not authorize it)
 // and immediately before every delete (see resyncStuckDaemonPods).
-func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log *slog.Logger, workerBearing bool, expectedNodes []string, grace, timeout time.Duration) error {
+func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log *slog.Logger, expectedNodes []string, grace, timeout time.Duration) error {
 	lastResync := time.Now()
 	return kube.WaitForCondition(ctx, timeout,
 		"the ControllerConfig "+ControllerConfigName,
@@ -1001,7 +1000,7 @@ func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log
 				return false, fmt.Sprintf("reading the ControllerConfig %s: %v", ControllerConfigName, err)
 			}
 			// NotFound: the ControllerConfig has not appeared yet.
-			if workerBearing && time.Since(lastResync) >= grace && !kube.PastDeadline(ctx) {
+			if time.Since(lastResync) >= grace && !kube.PastDeadline(ctx) {
 				// Re-arm before the attempt so a failing one retries at
 				// grace cadence, not every poll tick.
 				lastResync = time.Now()

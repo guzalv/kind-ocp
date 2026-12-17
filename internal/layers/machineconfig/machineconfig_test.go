@@ -574,7 +574,7 @@ func daemonPod(name, uid, node string, owner *metav1.OwnerReference) *corev1.Pod
 
 func daemonResyncWorld(t *testing.T, unavailable int32) (*kube.Client, *fake.Clientset) {
 	t.Helper()
-	cs := fake.NewSimpleClientset(
+	return daemonWorldClient(t,
 		&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{
 			Name: DaemonDaemonSet, Namespace: OperatorNamespace, UID: daemonDSUID},
 			Status: appsv1.DaemonSetStatus{NumberUnavailable: unavailable, DesiredNumberScheduled: 2}},
@@ -586,6 +586,14 @@ func daemonResyncWorld(t *testing.T, unavailable int32) (*kube.Client, *fake.Cli
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "operator-pod", Namespace: OperatorNamespace,
 			Labels: map[string]string{"name": OperatorDeployment}}},
 	)
+}
+
+// daemonWorldClient wires the fake clientset and dynamic client a
+// hermetic world needs: the ControllerConfig's kind is registered in
+// the dynamic fake's scheme, so a seeded ControllerConfig reads back.
+func daemonWorldClient(t *testing.T, objects ...runtime.Object) (*kube.Client, *fake.Clientset) {
+	t.Helper()
+	cs := fake.NewSimpleClientset(objects...)
 	scheme := runtime.NewScheme()
 	scheme.AddKnownTypeWithName(controllerConfigGVR().GroupVersion().WithKind("ControllerConfig"), &unstructured.Unstructured{})
 	dyn := dynamicfake.NewSimpleDynamicClient(scheme)
@@ -1028,17 +1036,16 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 }
 
 // The ControllerConfig wait with the re-synchronization: the stuck
-// worker-bearing chain recovers through the daemon pods' deletion —
-// here the ControllerConfig appears exactly when the daemon pods are
-// deleted, modeling the operator's wait catching the coinciding
-// window — the healthy chain (the ControllerConfig already present)
-// never deletes anything, a chain whose controller Deployment has
-// been applied waits out that Deployment's rollout instead of
-// re-synchronizing, a single-node chain never re-synchronizes at all
-// (the recovery is a worker-bearing mechanism), a chain that never
-// converges fails with the wait's recorded refusal, and the wait's
-// deadline is real: a stalled read is abandoned at it, its late
-// answer is refused, and no re-synchronization starts past it.
+// chain recovers through the daemon pods' deletion, on either cluster
+// shape — here the ControllerConfig appears exactly when the daemon
+// pods are deleted, modeling the operator's wait catching the
+// coinciding window — the healthy chain (the ControllerConfig already
+// present) never deletes anything, a chain whose controller
+// Deployment has been applied waits out that Deployment's rollout
+// instead of re-synchronizing, a chain that never converges fails
+// with the wait's recorded refusal, and the wait's deadline is real:
+// a stalled read is abandoned at it, its late answer is refused, and
+// no re-synchronization starts past it.
 func TestWaitForControllerConfigResync(t *testing.T) {
 	ctx := context.Background()
 
@@ -1069,7 +1076,7 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		if err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 10*time.Millisecond, 5*time.Second); err != nil {
+		if err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 10*time.Millisecond, 5*time.Second); err != nil {
 			t.Fatalf("waitForControllerConfigResync(stuck) = %v, want the re-synchronized chain to converge", err)
 		}
 		if deletes != 2 {
@@ -1084,7 +1091,7 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 			t.Errorf("a pod was deleted while the ControllerConfig was already present: %s", action)
 			return true, nil, nil
 		})
-		if err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 10*time.Millisecond, 5*time.Second); err != nil {
+		if err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 10*time.Millisecond, 5*time.Second); err != nil {
 			t.Fatalf("waitForControllerConfigResync(present) = %v, want nil", err)
 		}
 	})
@@ -1104,7 +1111,7 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 		client, cs := daemonResyncWorld(t, 2)
 		stageControllerDeployment(t, cs)
 		refusePodDeletes(t, cs)
-		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 10*time.Millisecond, 1500*time.Millisecond)
+		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 10*time.Millisecond, 1500*time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "never appeared") {
 			t.Fatalf("waitForControllerConfigResync(controller rollout in flight) = %v, want the timeout refusal", err)
 		}
@@ -1124,21 +1131,43 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 		}
 	})
 
-	t.Run("a single-node chain never re-synchronizes", func(t *testing.T) {
-		client, cs := daemonResyncWorld(t, 2)
+	t.Run("a stuck single-node chain recovers too", func(t *testing.T) {
+		// The single-node shape — the default — loses the same race
+		// with its one daemon pod: the ControllerConfig never appears,
+		// and the recovery deletes that pod so the operator's wait
+		// catches the fresh window. Desired 1, one owned
+		// crash-looping pod on the recorded node, controller
+		// Deployment absent.
+		client, cs := daemonWorldClient(t,
+			&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{
+				Name: DaemonDaemonSet, Namespace: OperatorNamespace, UID: daemonDSUID},
+				Status: appsv1.DaemonSetStatus{NumberUnavailable: 1, DesiredNumberScheduled: 1}},
+			daemonPod("daemon-a", "pod-a-uid", "control-plane-node", daemonControllerRef(DaemonDaemonSet, daemonDSUID)),
+		)
+		dyn := client.Dynamic.(*dynamicfake.FakeDynamicClient)
+		var deletes int
+		seeded := false
 		cs.PrependReactor("delete", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
-			t.Errorf("a pod was deleted on a single-node chain: %s", action)
-			return true, nil, nil
+			deletes++
+			// The operator's wait catches the window the synchronized
+			// restart creates: the ControllerConfig appears.
+			if !seeded {
+				seedControllerConfig(t, dyn)
+				seeded = true
+			}
+			return false, nil, nil
 		})
-		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), false, daemonWorldNodes, 10*time.Millisecond, 300*time.Millisecond)
-		if err == nil || !strings.Contains(err.Error(), "never appeared") {
-			t.Fatalf("waitForControllerConfigResync(single node) = %v, want the timeout refusal and no deletion", err)
+		if err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), []string{"control-plane-node"}, 10*time.Millisecond, 5*time.Second); err != nil {
+			t.Fatalf("waitForControllerConfigResync(single node) = %v, want the re-synchronized chain to converge", err)
+		}
+		if deletes != 1 {
+			t.Errorf("daemon pod deletes = %d, want exactly the single daemon pod", deletes)
 		}
 	})
 
 	t.Run("a chain that never converges fails with the recorded refusal", func(t *testing.T) {
 		client, _ := daemonResyncWorld(t, 2)
-		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 10*time.Millisecond, 300*time.Millisecond)
+		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 10*time.Millisecond, 300*time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "never appeared") ||
 			!strings.Contains(err.Error(), "read the operator pod's log") {
 			t.Fatalf("waitForControllerConfigResync(never) = %v, want the recorded refusal naming the operator's log", err)
@@ -1165,7 +1194,7 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 			return true, nil, nil
 		})
 		start := time.Now()
-		err = waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 10*time.Millisecond, 100*time.Millisecond)
+		err = waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 10*time.Millisecond, 100*time.Millisecond)
 		if err == nil {
 			t.Fatal("a ControllerConfig answer that arrives after the deadline must not produce success")
 		}
@@ -1186,7 +1215,7 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 		})
 		const timeout = 1500 * time.Millisecond
 		start := time.Now()
-		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 10*time.Millisecond, timeout)
+		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 10*time.Millisecond, timeout)
 		if err == nil || !strings.Contains(err.Error(), "never appeared") {
 			t.Fatalf("waitForControllerConfigResync(deadline) = %v, want the timeout refusal", err)
 		}
@@ -1229,7 +1258,7 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 		client, cs := daemonResyncWorld(t, 2)
 		client.Dynamic = dyn
 		start := time.Now()
-		err = waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 0, 100*time.Millisecond)
+		err = waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 0, 100*time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "never appeared") {
 			t.Fatalf("waitForControllerConfigResync(late NotFound) = %v, want the timeout refusal", err)
 		}
@@ -1259,7 +1288,7 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 			return false, nil, nil
 		})
 		refusePodDeletes(t, cs)
-		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 0, 100*time.Millisecond)
+		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 0, 100*time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "never appeared") {
 			t.Fatalf("waitForControllerConfigResync(late LIST) = %v, want the timeout refusal", err)
 		}
@@ -1284,7 +1313,7 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), true, daemonWorldNodes, 0, 100*time.Millisecond)
+		err := waitForControllerConfigResync(ctx, client, slog.New(slog.DiscardHandler), daemonWorldNodes, 0, 100*time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "never appeared") {
 			t.Fatalf("waitForControllerConfigResync(expiry between deletes) = %v, want the timeout refusal", err)
 		}
