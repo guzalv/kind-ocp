@@ -1591,7 +1591,7 @@ gate_failure() {
   # not set equality: a late arrival under the prefix (a create the
   # kill never reached, still finishing in the daemon) is none of the
   # delete's doing.
-  local dwork="$GATE_ROOT/failure-delete" half after refusal_log missing
+  local dwork="$GATE_ROOT/failure-delete" half after refusal_log missing expected_hint
   half="$(grep "^${prefix}-" <<<"$names" | LC_ALL=C sort)"
   run_delete_action "$dwork" "$prefix" "$work/runner-temp/kind-ocp" expect-refusal
   # run_step's log name: the step name with ' ' mangled to '_'; the
@@ -1603,16 +1603,18 @@ gate_failure() {
   # ownership refusal (ErrUnproven). The plain errors — a wrong Docker
   # context, a replaced target, the state boundary — mention --recover
   # and the prefix without ever authorizing a name-only cleanup for
-  # this scope, and must not send the recovery leg. The line is
-  # matched whole (-x, the sanitizer's prefix included): a longer or
-  # wrongly quoted path cannot pass as the right one, and a valid
-  # path that needs quotes matches its quoted form. The state root
-  # is cli_path-cleaned first — the CLI prints filepath.Abs of it,
-  # so a doubled slash in the gate's $work must not reach the
-  # pattern. Matched, never executed.
-  grep -qxF \
-    "kind-ocp|   kind-ocp delete --recover --config '' --prefix $(posix_word "$prefix") --state-root $(posix_word "$(cli_path "$work/runner-temp/kind-ocp")")" \
-    "$refusal_log" \
+  # this scope, and must not send the recovery leg. The RAW line the
+  # CLI prints is built first (the state root cli_path-cleaned — the
+  # CLI prints filepath.Abs of it, so a doubled slash in the gate's
+  # $work must not reach the pattern), then run through the SAME
+  # transformation the step log passed through (lib.sh
+  # ko_neutralize_log: CR splits, '#' escapes, fixed prefix), so a
+  # '#' in the state root cannot break the byte-match. Matched whole
+  # (-x). Matched, never executed.
+  expected_hint="$(printf '%s\n' \
+    "  kind-ocp delete --recover --config '' --prefix $(posix_word "$prefix") --state-root $(posix_word "$(cli_path "$work/runner-temp/kind-ocp")")" \
+    | tr '\r' '\n' | sed -e 's/#/\\#/g' -e 's/^/kind-ocp| /')"
+  grep -qxF "$expected_hint" "$refusal_log" \
     || die "the delete refusal does not offer the scoped --recover command for prefix $prefix and this state root"
   after="$(docker ps -a --format '{{.Names}}')" \
     || die "docker ps failed while proving the refused delete deleted nothing"

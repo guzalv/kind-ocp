@@ -58,6 +58,12 @@ records the change events.
   the byte-match: the CLI collapses the slash, the gate's expected
   line must too. The scope-step assert stays literal: that step
   echoes its state root raw (action.yml), only the CLI cleans.
+- Review fix (round review, third pass): the expected hint line is
+  built raw (the state root `cli_path`-cleaned), then run through
+  the SAME transformation the step log passed through (lib.sh
+  `ko_neutralize_log`: CR splits, `#` escapes, fixed prefix) before
+  the whole-line match — a `#` in the state root (found live under
+  a `#`-bearing TMPDIR) no longer breaks the byte-match.
 - `docs/PLAN.md` union-merged with main's `d5a5c4b` (the wishlist #4
   bullet) before ready+squash-merge.
 
@@ -124,6 +130,16 @@ deleted nothing.
   rejecting the bare form, and still rejects the target-replaced
   diagnostic. `failure` scenario rerun on the whole-line assert:
   ALL PASS live.
+- Sanitized-expected teeth: `cli_path` collapses the doubled slash
+  and absolutizes; a `#`-bearing root's sanitized log line (escaped
+  `\#`, quoted root) matches through the sanitizer-piped expected
+  line while the old raw pattern fails on it (the review's live
+  finding, reproduced offline); extended-root and target-replaced
+  stay rejected. Live under `TMPDIR=/tmp/opencode/kc#gate` (after
+  `chmod g-w` — the made dir inherited umask 0002 and the
+  state-root check refused it, the same environmental note as
+  above): `failure` scenario ALL PASS, the refusal hint matched
+  with the escaped, quoted root verbatim in the log.
 - Final-head rerun (security fix + P2): `tools/local-gate.sh
   failure` ALL PASS live, exit 0 — the refusal carried the scoped
   command verbatim, `--recover` removed both half-created clusters,
