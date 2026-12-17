@@ -1,38 +1,41 @@
 package olm
 
 import (
+	"context"
+	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stackrox/kind-ocp/layers"
 )
 
-// RegistryImages feeds create's digest preflight: the operator image
+// PinnedImages feeds create's digest preflight: the operator image
 // the release's Deployments actually pull — the compiled mirror for
 // the default release. The configmap-registry image never enters the
 // probe set: no built-in target creates a ConfigMap-based
 // CatalogSource, so a create never pulls it (the staleness gate still
 // resolves the pin).
-func TestRegistryImagesCarryTheDeployedOperatorImage(t *testing.T) {
-	refs, err := Layer{}.RegistryImages(envWithSettings(t, ""))
+func TestPinnedImagesCarryTheDeployedOperatorImage(t *testing.T) {
+	images, err := Layer{}.PinnedImages(context.Background(), envWithSettings(t, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(refs, []string{DefaultOperatorImage}) {
-		t.Errorf("RegistryImages = %v, want the compiled operator pin %q", refs, DefaultOperatorImage)
+	if !slices.Equal(images, []layers.PinnedImage{{Ref: DefaultOperatorImage}}) {
+		t.Errorf("PinnedImages = %v, want the compiled operator pin %q", images, DefaultOperatorImage)
 	}
 
 	// A configmap-registry override is not a probe target: the probe
 	// set stays the operator image alone.
 	const mirror = "quay.io/example/mirror-configmap-registry@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-	refs, err = Layer{}.RegistryImages(envWithSettings(t, "olm:\n  configmapRegistryImage: "+mirror+"\n"))
+	images, err = Layer{}.PinnedImages(context.Background(), envWithSettings(t, "olm:\n  configmapRegistryImage: "+mirror+"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(refs, []string{DefaultOperatorImage}) {
-		t.Errorf("RegistryImages = %v, want the operator pin alone (the configmap-registry override is never pulled)", refs)
-	}
-	if slices.Contains(refs, mirror) {
-		t.Errorf("RegistryImages carries the configmap-registry override %q, which create never pulls", mirror)
+	if !slices.Equal(images, []layers.PinnedImage{{Ref: DefaultOperatorImage}}) {
+		t.Errorf("PinnedImages = %v, want the operator pin alone (the configmap-registry override is never pulled)", images)
 	}
 }
 
@@ -46,7 +49,7 @@ func TestRegistryImagesCarryTheDeployedOperatorImage(t *testing.T) {
 // catalog-operator's --configmapServerImage arg (never an image
 // field; Apply pins it from the setting), and the CatalogSource Apply
 // drops (not a Deployment).
-func TestRegistryImagesCarryAnOverriddenReleaseDeploymentImages(t *testing.T) {
+func TestPinnedImagesCarryAnOverriddenReleaseDeploymentImages(t *testing.T) {
 	sharedImage := "quay.io/operator-framework/olm:v0.47.0@sha256:" + strings.Repeat("a", 64)
 	initImage := "quay.io/operator-framework/olm-init@sha256:" + strings.Repeat("b", 64)
 	olmBody := strings.Join([]string{
@@ -108,7 +111,7 @@ func TestRegistryImagesCarryAnOverriddenReleaseDeploymentImages(t *testing.T) {
 	}, "\n")
 	tr := &fileTransport{bodies: map[string]string{olmManifest: olmBody}}
 	s := overrideSettings(sha256Hex([]byte("crd bytes unused here")), sha256Hex([]byte(olmBody)))
-	refs, err := overrideReleaseImages(nil, tr, s)
+	refs, err := overrideReleaseImages(context.Background(), nil, tr, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +136,7 @@ func TestOverrideReleaseImagesFetchFailureIsAdvisoryAndMismatchRefuses(t *testin
 	// A permanent 404 from the release host: one attempt, then skip.
 	tr := &flakyTransport{answers: map[string][]cannedAnswer{}}
 	s := overrideSettings(strings.Repeat("c", 64), strings.Repeat("d", 64))
-	refs, err := overrideReleaseImages(nil, tr, s)
+	refs, err := overrideReleaseImages(context.Background(), nil, tr, s)
 	if err != nil {
 		t.Fatalf("an unreadable release refused the create: %v", err)
 	}
@@ -145,8 +148,57 @@ func TestOverrideReleaseImagesFetchFailureIsAdvisoryAndMismatchRefuses(t *testin
 	// wrong, and the preflight refuses before anything is provisioned.
 	body := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
 	ok := &fileTransport{bodies: map[string]string{olmManifest: body}}
-	_, err = overrideReleaseImages(nil, ok, overrideSettings(strings.Repeat("c", 64), sha256Hex([]byte("different bytes"))))
+	_, err = overrideReleaseImages(context.Background(), nil, ok, overrideSettings(strings.Repeat("c", 64), sha256Hex([]byte("different bytes"))))
 	if err == nil || !strings.Contains(err.Error(), "digest") {
 		t.Fatalf("overrideReleaseImages(unreviewed bytes) = %v, want a digest mismatch refusal", err)
 	}
+}
+
+// The preflight's release fetch honors the caller's context: a
+// cancelled create aborts the in-flight request instead of waiting
+// out the preflight window, and the abort is advisory like any other
+// fetch failure — no probe targets, no refusal. This pins the context
+// plumbing; a regression here puts an uncancellable fetch back on the
+// preflight's path.
+func TestOverrideReleaseImagesHonorsCancellation(t *testing.T) {
+	tr := &hangingTransport{started: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		s := overrideSettings(strings.Repeat("c", 64), strings.Repeat("d", 64))
+		refs, err := overrideReleaseImages(ctx, nil, tr, s)
+		if err != nil {
+			done <- err
+			return
+		}
+		if len(refs) != 0 {
+			done <- fmt.Errorf("the cancelled fetch contributed probe targets %v", refs)
+			return
+		}
+		done <- nil
+	}()
+	<-tr.started
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the cancelled preflight fetch: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cancelled preflight fetch did not return: the fetch ignores its context")
+	}
+}
+
+// hangingTransport never answers a request: it holds it until the
+// request's context is cancelled — the shape of a stalled release
+// host.
+type hangingTransport struct {
+	started chan struct{}
+}
+
+func (t *hangingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	close(t.started)
+	<-req.Context().Done()
+	return nil, req.Context().Err()
 }

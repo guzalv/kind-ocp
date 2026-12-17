@@ -227,32 +227,42 @@ func (Layer) ValidateSettings(env layers.Env) error {
 }
 
 // preflightFetchWindow bounds the preflight's fetch of an overridden
-// release's manifest. Shorter than Apply's fetchRetryWindow: a preflight
-// that cannot read the release is advisory (the image probe is skipped
-// and Apply refetches with its own bounds), while a healthy fetch is
-// single-digit seconds.
+// release's manifest, alongside the caller's context (cancellation
+// aborts it mid-flight). Shorter than Apply's fetchRetryWindow: a
+// preflight that cannot read the release is advisory (the image probe
+// is skipped and Apply refetches with its own bounds), while a healthy
+// fetch is single-digit seconds.
 const preflightFetchWindow = 30 * time.Second
 
-// RegistryImages returns the layer's resolved registry images for
+// PinnedImages returns the layer's resolved registry images for
 // create's digest preflight: the operator image the release's
 // Deployments run, which every rollout waits on. The default
 // release's image is the compiled mirror (DefaultOperatorImage); a
 // non-default release's images ride its own bytes, so the release's
 // olm.yaml — the manifest that carries the Deployments — is fetched
-// through the same bounded retry Apply uses and verified against the
-// settings' reviewed digest before the Deployment images are read out
-// (overrideReleaseImages). The configmap-registry image stays out: no
-// built-in target creates a ConfigMap-based CatalogSource, so a create
-// never pulls it (the staleness gate still resolves the pin).
-func (Layer) RegistryImages(env layers.Env) ([]string, error) {
+// through the caller's context and the same bounded retry Apply uses,
+// and verified against the settings' reviewed digest before the
+// Deployment images are read out (overrideReleaseImages). The
+// configmap-registry image stays out: no built-in target creates a
+// ConfigMap-based CatalogSource, so a create never pulls it (the
+// staleness gate still resolves the pin).
+func (Layer) PinnedImages(ctx context.Context, env layers.Env) ([]layers.PinnedImage, error) {
 	s, err := decodeSettings(env)
 	if err != nil {
 		return nil, err
 	}
 	if s.Version == DefaultVersion {
-		return []string{DefaultOperatorImage}, nil
+		return []layers.PinnedImage{{Ref: DefaultOperatorImage}}, nil
 	}
-	return overrideReleaseImages(env.Log, http.DefaultTransport, s)
+	refs, err := overrideReleaseImages(ctx, env.Log, http.DefaultTransport, s)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]layers.PinnedImage, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, layers.PinnedImage{Ref: ref})
+	}
+	return out, nil
 }
 
 // overrideReleaseImages reads the selected non-default release's
@@ -260,21 +270,22 @@ func (Layer) RegistryImages(env layers.Env) ([]string, error) {
 // mirror belongs to the default release alone, so probing it here
 // would refuse healthy creates when the default's image dies. The
 // fetch runs through fetchManifestWithRetry (bounded by
-// preflightFetchWindow) and the bytes are verified against the
-// settings' reviewed digest before anything is decoded, exactly like
-// Apply. A fetch failure is advisory — the probe holds no verdict on
-// bytes it could not read, and Apply refetches with its own bounds —
-// so it logs and returns no targets; a digest mismatch or a decode
-// failure of verified bytes is a deterministic settings mistake and
-// refuses the create. transport is the injection point the unit tests
-// replay fixtures through.
-func overrideReleaseImages(log *slog.Logger, transport http.RoundTripper, s settings) ([]string, error) {
+// preflightFetchWindow and the caller's context, so a cancelled create
+// stops it) and the bytes are verified against the settings' reviewed
+// digest before anything is decoded, exactly like Apply. A fetch
+// failure is advisory — the probe holds no verdict on bytes it could
+// not read, and Apply refetches with its own bounds — so it logs and
+// returns no targets; a digest mismatch or a decode failure of
+// verified bytes is a deterministic settings mistake and refuses the
+// create. transport is the injection point the unit tests replay
+// fixtures through.
+func overrideReleaseImages(ctx context.Context, log *slog.Logger, transport http.RoundTripper, s settings) ([]string, error) {
 	url, err := releaseManifestURL(s.Version, olmManifest)
 	if err != nil {
 		// decodeSettings already validated the version; guard anyway.
 		return nil, err
 	}
-	body, err := fetchManifestWithRetry(context.Background(), transport, url, preflightFetchWindow, fetchRetryInterval)
+	body, err := fetchManifestWithRetry(ctx, transport, url, preflightFetchWindow, fetchRetryInterval)
 	if err != nil {
 		if log != nil {
 			log.Warn("could not read the selected OLM release's manifest at preflight; skipping its image probe (Apply refetches with its own bounds)",

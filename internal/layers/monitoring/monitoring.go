@@ -145,27 +145,23 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return decodeSettings(env)
 }
 
-// RegistryImages returns the layer's resolved registry images for
+// PinnedImages returns the layer's resolved registry images for
 // create's digest preflight: the catalog server and Prometheus the
 // layer deploys, and the operator and reloader digests the committed
-// CSV carries. The exporter's pinned builder moved to HostPulledImages
-// (the host's docker build pulls it). BundleImage — the content source
-// the committed catalog was extracted from — stays outside: create
-// never pulls it.
-func (Layer) RegistryImages(layers.Env) ([]string, error) {
-	return []string{
-		monitoringpins.CatalogServerImage,
-		monitoringpins.PrometheusImage,
-		monitoringpins.OperatorImagePin.DigestRef(),
-		monitoringpins.ReloaderImagePin.DigestRef(),
+// CSV carries — all pulled by the kind nodes at rollout — plus the
+// exporter build's pinned builder, which the host's `docker build`
+// pulls with its own credential store (host-pulled: an anonymous
+// denial there is advisory). BundleImage — the content source the
+// committed catalog was extracted from — stays outside: create never
+// pulls it.
+func (Layer) PinnedImages(context.Context, layers.Env) ([]layers.PinnedImage, error) {
+	return []layers.PinnedImage{
+		{Ref: monitoringpins.CatalogServerImage},
+		{Ref: monitoringpins.PrometheusImage},
+		{Ref: monitoringpins.OperatorImagePin.DigestRef()},
+		{Ref: monitoringpins.ReloaderImagePin.DigestRef()},
+		{Ref: monitoringpins.BuilderImage, HostPulled: true},
 	}, nil
-}
-
-// HostPulledImages returns the exporter build's pinned builder —
-// pulled by the host's `docker build`, whose credential store may
-// authenticate where the probe's anonymous read cannot.
-func (Layer) HostPulledImages(layers.Env) ([]string, error) {
-	return []string{monitoringpins.BuilderImage}, nil
 }
 
 // Prerequisites names the layers Apply assumes: the operator installs

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,29 +21,30 @@ import (
 	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
 	"github.com/stackrox/kind-ocp/internal/layers/olm"
 	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/internal/state"
 	"github.com/stackrox/kind-ocp/layers"
 )
 
 // The create-time digest preflight: what it probes, when it refuses,
 // and what it must never do (provision anything before the verdict,
-// fail a create whose pins it could not classify).
+// fail a create whose pins it could not classify, block a reused
+// cluster's reconcile over a registry verdict alone).
 
 // probeLayer is a fake layer carrying digest-pinned registry images
-// for the preflight; images, when set, is what RegistryImages
-// returns, hostImages what HostPulledImages returns.
+// for the preflight; images, when set, is what PinnedImages returns
+// unless pinnedFunc replaces the whole call.
 type probeLayer struct {
 	recordingLayer
-	images     []string
-	hostImages []string
+	images     []layers.PinnedImage
 	imagesErr  error
+	pinnedFunc func(ctx context.Context, env layers.Env) ([]layers.PinnedImage, error)
 }
 
-func (l *probeLayer) RegistryImages(layers.Env) ([]string, error) {
+func (l *probeLayer) PinnedImages(ctx context.Context, env layers.Env) ([]layers.PinnedImage, error) {
+	if l.pinnedFunc != nil {
+		return l.pinnedFunc(ctx, env)
+	}
 	return l.images, l.imagesErr
-}
-
-func (l *probeLayer) HostPulledImages(layers.Env) ([]string, error) {
-	return l.hostImages, l.imagesErr
 }
 
 // digestResolverFake records every resolved reference and answers the
@@ -92,7 +95,7 @@ func TestCreateRefusesAMissingDigestBeforeProvisioning(t *testing.T) {
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
 	dead := "quay.io/example/dead-operator@sha256:" + deadDigest
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{dead}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: dead}}}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
@@ -124,7 +127,7 @@ func TestCreateRefusesAnUnpullableDigest(t *testing.T) {
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
 	gated := "ghcr.io/example/gated@sha256:" + deadDigest
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{gated}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: gated}}}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
@@ -156,7 +159,7 @@ func TestCreateTreatsAnAnonymousDenialAsAdvisoryOnlyForHostPulledInputs(t *testi
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
 	gated := "ghcr.io/example/private-builder@sha256:" + deadDigest
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, hostImages: []string{gated}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: gated, HostPulled: true}}}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
@@ -175,9 +178,8 @@ func TestCreateTreatsAnAnonymousDenialAsAdvisoryOnlyForHostPulledInputs(t *testi
 	}
 
 	// The same digest, missing: actionable either way.
-	missing := &probeLayer{recordingLayer: recordingLayer{name: "one"}, hostImages: []string{gated}}
 	reg2 := layers.NewRegistry()
-	if err := reg2.Register(missing); err != nil {
+	if err := reg2.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: gated, HostPulled: true}}}); err != nil {
 		t.Fatal(err)
 	}
 	prov2 := newFakeProvisioner()
@@ -207,7 +209,7 @@ func TestCreateReturnsTheFirstConclusiveRefusalWithoutWaitingBehindAStalledProbe
 	reg := layers.NewRegistry()
 	stalled := "quay.io/example/stalled-registry@sha256:" + strings.Repeat("e", 64)
 	dead := "quay.io/example/dead-operator@sha256:" + deadDigest
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{stalled, dead}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: stalled}, {Ref: dead}}}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
@@ -216,8 +218,8 @@ func TestCreateReturnsTheFirstConclusiveRefusalWithoutWaitingBehindAStalledProbe
 	client.resolveDigest = func(_ context.Context, ref string) (digestcheck.Resolution, string, error) {
 		if ref == stalled {
 			// The stalled probe announces itself, then holds: the
-			// refusal must not wait for it, and nothing may cancel
-			// its attempt.
+			// refusal must not wait for it, and nothing may keep it
+			// from being attempted.
 			close(started)
 			<-release
 			return digestcheck.Resolvable, "", nil
@@ -265,7 +267,7 @@ func TestCreateProceedsWhenTheProbeCannotClassify(t *testing.T) {
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
 	opaque := "quay.io/example/unreachable@sha256:" + deadDigest
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{opaque}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: opaque}}}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
@@ -323,7 +325,7 @@ type settingsEchoLayer struct {
 	recordingLayer
 }
 
-func (l *settingsEchoLayer) RegistryImages(env layers.Env) ([]string, error) {
+func (l *settingsEchoLayer) PinnedImages(_ context.Context, env layers.Env) ([]layers.PinnedImage, error) {
 	var s struct {
 		Images struct {
 			Operator string `yaml:"operator"`
@@ -333,7 +335,7 @@ func (l *settingsEchoLayer) RegistryImages(env layers.Env) ([]string, error) {
 	if err := env.DecodeSettings(l.name, &s); err != nil {
 		return nil, err
 	}
-	return []string{s.Images.Operator}, nil
+	return []layers.PinnedImage{{Ref: s.Images.Operator}}, nil
 }
 
 // The union is deduplicated on the canonical reference: one digest
@@ -347,10 +349,10 @@ func TestCreateProbesTheDeduplicatedUnion(t *testing.T) {
 	cfg := testConfig(t, 2, "full")
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{shared}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: shared}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "two"}, images: []string{sharedBare, other}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "two"}, images: []layers.PinnedImage{{Ref: sharedBare}, {Ref: other}}}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
@@ -361,12 +363,30 @@ func TestCreateProbesTheDeduplicatedUnion(t *testing.T) {
 	if _, err := client.Create(context.Background()); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	// The bare alias and its fully-qualified form are one probe; which
+	// spelling reaches the resolver depends on which layer's call
+	// answered first, so the assertion compares canonical forms.
 	got := resolver.resolved()
-	slices.Sort(got)
-	want := []string{other, shared}
+	canonical := make([]string, 0, len(got))
+	for _, ref := range got {
+		c, err := digestcheck.CanonicalRef(ref)
+		if err != nil {
+			t.Fatalf("the probe resolved the malformed %q: %v", ref, err)
+		}
+		canonical = append(canonical, c)
+	}
+	want := make([]string, 0, 2)
+	for _, ref := range []string{shared, other} {
+		c, err := digestcheck.CanonicalRef(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, c)
+	}
+	slices.Sort(canonical)
 	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		t.Errorf("the probe resolved %v over two clusters, want the canonically deduplicated %v (the bare alias is one probe with the fully-qualified form)", got, want)
+	if !slices.Equal(canonical, want) {
+		t.Errorf("the probe resolved %v over two clusters, want the canonically deduplicated %v (the bare alias is one probe with the fully-qualified form)", canonical, want)
 	}
 
 	// A minimal composition selects no layers, so nothing is probed.
@@ -376,42 +396,26 @@ func TestCreateProbesTheDeduplicatedUnion(t *testing.T) {
 	clientMinimal.resolveDigest = resolverMinimal.resolve
 	clientMinimal.clientset = client.clientset
 	if _, err := clientMinimal.Create(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("Create: %v", err)
 	}
 	if got := resolverMinimal.resolved(); len(got) != 0 {
 		t.Errorf("the minimal composition probed %v", got)
 	}
 }
 
-// The built-in layers' full-profile probe set: the union of every
-// RegistryImages and HostPulledImages the eight built-ins return,
-// pinned as the preflight's collection boundary — the deployed pins
-// and the three builders (host-pulled: the builders feed a host
-// docker build, whose anonymous denial is advisory), plus the OLM
-// operator image the release's Deployments run, never the kind node
-// image (kind fails fast on it), never the monitoring bundle (create
-// never pulls it), and never the OLM configmap-registry image (no
-// built-in target creates a ConfigMap-based CatalogSource).
+// The built-in layers' full-profile probe set through the production
+// pipeline: the union of every PinnedImages the eight built-ins
+// return, pinned as the preflight's collection boundary — the eight
+// deployed pins plus the three builders' shared digest (host-pulled:
+// the builders feed a host docker build, whose anonymous denial is
+// advisory), never the kind node image (kind fails fast on it), never
+// the monitoring bundle (create never pulls it), and never the OLM
+// configmap-registry image (no built-in target creates a
+// ConfigMap-based CatalogSource). The pull policies are asserted
+// behaviorally: a builder-only anonymous denial stays advisory, a
+// deployed pin's denial refuses naming it.
 func TestCreateFullProfileProbesTheBuiltinsPins(t *testing.T) {
 	cfg := testConfig(t, 1, "full")
-	client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
-	plans, err := client.planClusters()
-	if err != nil {
-		t.Fatal(err)
-	}
-	targets, err := client.collectProbeTargets(plans)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := make([]string, 0, len(targets))
-	var hostPulled []string
-	for _, tgt := range targets {
-		got = append(got, tgt.ref)
-		if tgt.hostPulled {
-			hostPulled = append(hostPulled, tgt.ref)
-		}
-	}
-	slices.Sort(got)
 	want := []string{
 		olm.DefaultOperatorImage,
 		serviceca.OperatorImage,
@@ -424,18 +428,393 @@ func TestCreateFullProfileProbesTheBuiltinsPins(t *testing.T) {
 		monitoringpins.BuilderImage,
 	}
 	slices.Sort(want)
+
+	client := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+	resolver := &digestResolverFake{}
+	client.resolveDigest = resolver.resolve
+	plans, err := client.planClusters()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.probePinnedImages(context.Background(), plans); err != nil {
+		t.Fatalf("the full-profile preflight refused a healthy create: %v", err)
+	}
+	got := resolver.resolved()
+	slices.Sort(got)
 	if !slices.Equal(got, want) {
 		t.Fatalf("the full-profile probe set = %v\nwant %v", got, want)
 	}
 	if len(got) != 9 {
 		t.Errorf("the full-profile probe set carries %d unique refs; update this pin list and the design record when the boundary changes", len(got))
 	}
-	// The three builders share one digest today, so exactly one
-	// host-pulled target exists: the docker build's golang base. Every
-	// deployed pin must carry the stricter anonymous verdict.
-	if !slices.Equal(hostPulled, []string{monitoringpins.BuilderImage}) {
-		t.Errorf("the host-pulled targets = %v, want the builder pin alone", hostPulled)
+
+	// The builder's anonymous denial is advisory: the host build may
+	// authenticate, so the probe alone refuses nothing.
+	builderDenied := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+	builderDenied.resolveDigest = (&digestResolverFake{resolutions: map[string]digestcheck.Resolution{
+		monitoringpins.BuilderImage: digestcheck.Unpullable,
+	}}).resolve
+	plans, err = builderDenied.planClusters()
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := builderDenied.probePinnedImages(context.Background(), plans); err != nil {
+		t.Fatalf("a builder-only anonymous denial refused the create: %v", err)
+	}
+
+	// A deployed pin's denial is conclusive and names the pin.
+	deployedDenied := newTestClient(t, cfg, builtin.NewRegistry(), newFakeProvisioner())
+	deployedDenied.resolveDigest = (&digestResolverFake{resolutions: map[string]digestcheck.Resolution{
+		monitoringpins.PrometheusImage: digestcheck.Unpullable,
+	}}).resolve
+	plans, err = deployedDenied.planClusters()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = deployedDenied.probePinnedImages(context.Background(), plans)
+	if err == nil {
+		t.Fatal("a deployed pin's anonymous denial did not refuse the create")
+	}
+	if !strings.Contains(err.Error(), monitoringpins.PrometheusImage) {
+		t.Errorf("the refusal does not name the denied deployed pin: %s", err)
+	}
+	if strings.Contains(err.Error(), monitoringpins.BuilderImage) {
+		t.Errorf("the refusal names the builder, whose denial is advisory: %s", err)
+	}
+}
+
+// The release lookup a PinnedImages call performs — an OLM override's
+// manifest fetch — is resolved once per create, not once per cluster,
+// runs concurrently with the other layers' probes, and is cancelled
+// the moment the preflight refuses: the refusal does not wait behind
+// a stalled release host, and the stalled lookup does not outlive the
+// create that gave up on it.
+func TestCreateResolvesTheReleaseLookupOnceAndRefusesWithoutWaitingForIt(t *testing.T) {
+	cfg := testConfig(t, 2, "full")
+	prov := newFakeProvisioner()
+	reg := layers.NewRegistry()
+	dead := "quay.io/example/dead-operator@sha256:" + deadDigest
+
+	lookedUp := make(chan struct{}, 4)
+	cancelled := make(chan struct{})
+	var cancelOnce sync.Once
+	var lookups atomic.Int32
+	slow := &probeLayer{recordingLayer: recordingLayer{name: "slow"}}
+	slow.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
+		lookups.Add(1)
+		lookedUp <- struct{}{}
+		// The stalled release fetch: it returns only when the
+		// preflight's cancellation reaches it.
+		<-ctx.Done()
+		cancelOnce.Do(func() { close(cancelled) })
+		return nil, ctx.Err()
+	}
+	if err := reg.Register(slow); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "dead"}, images: []layers.PinnedImage{{Ref: dead}}}); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, cfg, reg, prov)
+	client.resolveDigest = func(_ context.Context, ref string) (digestcheck.Resolution, string, error) {
+		if ref == dead {
+			return digestcheck.Missing, "seeded", nil
+		}
+		return digestcheck.Resolvable, "", nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.Create(context.Background())
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("the create with a dead pin behind a stalled release lookup succeeded")
+		}
+		for _, want := range []string{"layer dead", dead, "manifest is unknown"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal does not name %q: %s", want, err)
+			}
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refusal waited behind the stalled release lookup: the lookup is on the serial path to other verdicts")
+	}
+	if created := prov.createdNames(); len(created) != 0 {
+		t.Errorf("the refused create provisioned %v", created)
+	}
+	<-lookedUp
+	if got := lookups.Load(); got != 1 {
+		t.Errorf("the release lookup ran %d times over two clusters, want once per create", got)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stalled release lookup was never cancelled: it outlives the create that gave up on it")
+	}
+}
+
+// captureHandler records every log entry's message, so a test can
+// wait for a specific advisory warning to have been processed.
+type captureHandler struct {
+	entries chan string
+}
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	select {
+	case h.entries <- r.Message:
+	default:
+	}
+	return nil
+}
+
+func (h *captureHandler) WithAttrs(attrs []slog.Attr) slog.Handler { return h }
+func (h *captureHandler) WithGroup(name string) slog.Handler       { return h }
+
+// waitForEntry scans the captured log entries until one contains
+// want, proving the logging side ran.
+func waitForEntry(t *testing.T, entries chan string, want string) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case msg := <-entries:
+			if strings.Contains(msg, want) {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("the log entry containing %q never arrived", want)
+		}
+	}
+}
+
+// One canonical reference used both as a host build input and as a
+// deployed image resolves once, and the deployed use governs its
+// verdict regardless of which use the preflight sees first: an
+// anonymous denial warned as a host-pull advisory becomes the refusal
+// the deployed use earns the moment that use arrives, and a deployed
+// use seen first never softens to the advisory a later host-pulled
+// use would carry.
+func TestCreateGovernsASharedReferenceByItsDeployedUse(t *testing.T) {
+	shared := "quay.io/example/shared@sha256:" + strings.Repeat("7", 64)
+
+	// run drives one create over two layers that both pin shared: one
+	// host-pulls it (a build's FROM base), one deploys it. hostFirst
+	// releases the host-pulled use immediately and holds the deployed
+	// use until the advisory warning was logged — so the deployed use
+	// is provably the second one the preflight sees; otherwise the
+	// deployed use arrives first and the host-pulled one never
+	// arrives at all before the refusal. Returns the create's error
+	// and the references the resolver was asked about.
+	run := func(t *testing.T, hostFirst bool) ([]string, error) {
+		t.Helper()
+		cfg := testConfig(t, 1, "full")
+		prov := newFakeProvisioner()
+		reg := layers.NewRegistry()
+		logs := &captureHandler{entries: make(chan string, 64)}
+		client, err := New(Options{Config: cfg, Registry: reg, Provisioner: prov, Log: slog.New(logs)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{shared: digestcheck.Unpullable}}
+		client.resolveDigest = resolver.resolve
+
+		hostGate, deployedGate := alwaysClosed(), alwaysClosed()
+		held := make(chan struct{})
+		if hostFirst {
+			deployedGate = held
+		} else {
+			hostGate = held
+		}
+		hostUse := &probeLayer{recordingLayer: recordingLayer{name: "hostbuild"}}
+		hostUse.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
+			select {
+			case <-hostGate:
+				return []layers.PinnedImage{{Ref: shared, HostPulled: true}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		deployedUse := &probeLayer{recordingLayer: recordingLayer{name: "deploys"}}
+		deployedUse.pinnedFunc = func(ctx context.Context, _ layers.Env) ([]layers.PinnedImage, error) {
+			select {
+			case <-deployedGate:
+				return []layers.PinnedImage{{Ref: shared}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if err := reg.Register(hostUse); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Register(deployedUse); err != nil {
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client.Create(context.Background())
+			errCh <- err
+		}()
+		if hostFirst {
+			// The host-pulled use arrives, its denial is warned —
+			// and only then does the deployed use arrive, after the
+			// advisory was already logged.
+			waitForEntry(t, logs.entries, "not anonymously pullable")
+			close(held)
+		}
+		select {
+		case err := <-errCh:
+			return resolver.resolved(), err
+		case <-time.After(10 * time.Second):
+			t.Fatal("the create never returned from the shared-reference probe")
+			return nil, nil
+		}
+	}
+
+	t.Run("the host-pulled use is warned first", func(t *testing.T) {
+		resolved, err := run(t, true)
+		if err == nil {
+			t.Fatal("the create whose shared reference is deployed succeeded despite the deployed denial")
+		}
+		for _, want := range []string{"layer deploys", shared, "not anonymously pullable"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal does not name %q: %s", want, err)
+			}
+		}
+		if !slices.Equal(resolved, []string{shared}) {
+			t.Errorf("the probe resolved %v, want the shared reference exactly once", resolved)
+		}
+	})
+	t.Run("the deployed use is seen first", func(t *testing.T) {
+		resolved, err := run(t, false)
+		if err == nil {
+			t.Fatal("the create whose shared reference is deployed succeeded despite the deployed denial")
+		}
+		if !strings.Contains(err.Error(), "layer deploys") {
+			t.Errorf("the refusal does not name the deployed layer: %s", err)
+		}
+		if !slices.Equal(resolved, []string{shared}) {
+			t.Errorf("the probe resolved %v, want the shared reference exactly once", resolved)
+		}
+	})
+}
+
+// alwaysClosed returns a channel that reads without blocking, for a
+// fake call that must not gate.
+func alwaysClosed() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}
+
+// seedReuseRecord plants the record a finished create leaves behind,
+// bound to the live fake instance, so a re-run over the same request
+// takes the reuse path.
+func seedReuseRecord(t *testing.T, client *Client, name string, layers []string) {
+	t.Helper()
+	createdAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	if err := client.store.WriteRecord(state.Record{
+		Name:                    name,
+		Context:                 "kind-" + name,
+		Profile:                 "full",
+		KindNodeImage:           "kindest/node:test",
+		Status:                  state.StatusComplete,
+		CreatedAt:               createdAt,
+		InstanceID:              testInstanceID,
+		ControlPlaneContainerID: fakeControlPlaneID(name),
+		Layers:                  layers,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The preflight holds a verdict only on plans that provision a fresh
+// cluster: a fresh cluster's nodes must pull every planned pin
+// anonymously, so a dead pin refuses the create before anything is
+// provisioned, while a matching existing cluster's layers re-apply
+// over images its nodes may already hold — a registry refusal alone
+// is not proof a reconcile cannot converge, so the reuse run probes
+// nothing and the ownership checks (the reuse compatibility the
+// record and live instance must pass) still run unchanged.
+func TestCreateProbesOnlyPlansThatProvisionAFreshCluster(t *testing.T) {
+	dead := "quay.io/example/dead-operator@sha256:" + deadDigest
+	newReg := func(t *testing.T) *layers.Registry {
+		reg := layers.NewRegistry()
+		if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: dead}}}); err != nil {
+			t.Fatal(err)
+		}
+		return reg
+	}
+
+	t.Run("a matching existing cluster reconciles without the probe", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		prov := newFakeProvisioner("p-1")
+		client := newTestClient(t, cfg, newReg(t), prov)
+		client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+		seedReuseRecord(t, client, "p-1", []string{"one"})
+		resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{dead: digestcheck.Missing}}
+		client.resolveDigest = resolver.resolve
+
+		records, err := client.Create(context.Background())
+		if err != nil {
+			t.Fatalf("a matching existing cluster's reconcile was refused over a registry verdict alone: %v", err)
+		}
+		if got := resolver.resolved(); len(got) != 0 {
+			t.Errorf("the reuse run probed %v, want no probe at all", got)
+		}
+		if len(prov.created) != 0 {
+			t.Errorf("the reuse run provisioned %v", prov.created)
+		}
+		if len(records) != 1 || records[0].Name != "p-1" || records[0].Status != state.StatusComplete {
+			t.Errorf("records = %+v, want the reconciled cluster", records)
+		}
+	})
+
+	t.Run("the same verdict refuses a fresh request", func(t *testing.T) {
+		cfg := testConfig(t, 1, "full")
+		prov := newFakeProvisioner()
+		client := newTestClient(t, cfg, newReg(t), prov)
+		client.resolveDigest = (&digestResolverFake{resolutions: map[string]digestcheck.Resolution{dead: digestcheck.Missing}}).resolve
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("the fresh create with a dead pin succeeded")
+		}
+		for _, want := range []string{"layer one", dead, "manifest is unknown"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal does not name %q: %s", want, err)
+			}
+		}
+		if created := prov.createdNames(); len(created) != 0 {
+			t.Errorf("the refused create provisioned %v", created)
+		}
+	})
+
+	t.Run("a fresh sibling keeps the refusal for the whole run", func(t *testing.T) {
+		cfg := testConfig(t, 2, "full")
+		prov := newFakeProvisioner("p-1") // p-1 exists; p-2 is fresh
+		client := newTestClient(t, cfg, newReg(t), prov)
+		resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{dead: digestcheck.Missing}}
+		client.resolveDigest = resolver.resolve
+
+		_, err := client.Create(context.Background())
+		if err == nil {
+			t.Fatal("the run with a fresh cluster and a dead pin succeeded")
+		}
+		if !strings.Contains(err.Error(), dead) {
+			t.Errorf("the refusal does not name the dead pin: %s", err)
+		}
+		if got := resolver.resolved(); !slices.Equal(got, []string{dead}) {
+			t.Errorf("the probe resolved %v, want the fresh plan's pin alone", got)
+		}
+		if created := prov.createdNames(); len(created) != 0 {
+			t.Errorf("the refused create provisioned %v", created)
+		}
+	})
 }
 
 // Cancellation during the network preflight is honored before the
@@ -447,7 +826,7 @@ func TestCreateHonorsCancellationDuringTheProbe(t *testing.T) {
 	prov := newFakeProvisioner()
 	reg := layers.NewRegistry()
 	pinned := "quay.io/example/live-operator@sha256:" + deadDigest
-	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{pinned}}); err != nil {
+	if err := reg.Register(&probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: pinned}}}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, cfg, reg, prov)
@@ -472,7 +851,7 @@ func TestCreateHonorsCancellationDuringTheProbe(t *testing.T) {
 	}
 }
 
-// A layer whose RegistryImages fails, or returns a malformed
+// A layer whose PinnedImages fails, or returns a malformed
 // reference, fails the create before anything is provisioned — the
 // same refusal discipline plan-time validation holds.
 func TestCreateRefusesABrokenProbeSet(t *testing.T) {
@@ -488,7 +867,7 @@ func TestCreateRefusesABrokenProbeSet(t *testing.T) {
 		},
 		{
 			name:  "a reference without a digest",
-			layer: &probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []string{"quay.io/example/floating:tag"}},
+			layer: &probeLayer{recordingLayer: recordingLayer{name: "one"}, images: []layers.PinnedImage{{Ref: "quay.io/example/floating:tag"}}},
 			want:  "carries no @sha256 digest",
 		},
 	}

@@ -1,30 +1,32 @@
 package serviceca
 
 import (
+	"context"
 	"slices"
 	"testing"
 
 	"github.com/stackrox/kind-ocp/layers"
 )
 
-// RegistryImages feeds create's digest preflight: the effective
-// operator image — the compiled pin or the configured images.operator
-// override — which the operator Deployment and its operand both run.
-func TestRegistryImagesCarryTheEffectiveOperatorImage(t *testing.T) {
-	refs, err := Layer{}.RegistryImages(layers.Env{})
+// PinnedImages feeds create's digest preflight: the effective operator
+// image — the compiled pin or the configured images.operator override
+// — which the operator Deployment and its operand both run. The kind
+// nodes pull it at rollout, so it never carries HostPulled.
+func TestPinnedImagesCarryTheEffectiveOperatorImage(t *testing.T) {
+	images, err := Layer{}.PinnedImages(context.Background(), layers.Env{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(refs, []string{OperatorImage}) {
-		t.Errorf("RegistryImages = %v, want the compiled pin", refs)
+	if !slices.Equal(images, []layers.PinnedImage{{Ref: OperatorImage}}) {
+		t.Errorf("PinnedImages = %v, want the compiled pin", images)
 	}
 	env := layers.Env{Settings: settingsFor(t,
 		"service-ca:\n  images:\n    operator: "+operatorOverride+"\n")}
-	refs, err = Layer{}.RegistryImages(env)
+	images, err = Layer{}.PinnedImages(context.Background(), env)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(refs, []string{operatorOverride}) {
-		t.Errorf("RegistryImages = %v, want the configured override", refs)
+	if !slices.Equal(images, []layers.PinnedImage{{Ref: operatorOverride}}) {
+		t.Errorf("PinnedImages = %v, want the configured override", images)
 	}
 }

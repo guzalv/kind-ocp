@@ -7,6 +7,92 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 review rework, round 3: fresh-only gating, one pull-policy capability, collection off the serial path (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The review gate's three P1 findings on 23749b5, plus its P2:
+
+- The preflight holds a verdict only on plans that will provision a
+  fresh cluster, classified by one provider `List` before anything is
+  provisioned. A fresh cluster's nodes must pull every planned pin
+  anonymously at rollout, so a dead pin there is a certain failure the
+  probe converts into a fast refusal; an existing cluster's layers
+  re-apply over images its nodes may already hold (the service-ca
+  operator runs IfNotPresent), and a registry refusal alone is not
+  proof a reconcile cannot converge — reuse plans are not probed at
+  all (skipped with a log line). A provider that cannot list fails
+  closed: every plan is probed as fresh. The reuse path's ownership
+  checks are unchanged.
+- One capability, `layers.PinnedImageLayer`, replaces
+  `RegistryImageLayer` + `HostPulledImageLayer`: `PinnedImages(ctx,
+  env)` returns refs each tagged `HostPulled`, and carries the
+  caller's context. The merge keeps the strictest use per canonical
+  ref regardless of arrival order: a deployed use arriving after a
+  host-pulled use upgrades the target — the already-warned anonymous
+  denial then refuses, and the deployed layer names the refusal; a
+  host-pulled use never downgrades a deployed one. Exactly one probe
+  runs per canonical ref.
+- The capability calls run concurrently with the probes they feed: one
+  goroutine per distinct (profile composition, layer) pair, so a
+  shared profile's OLM override release fetch runs once per create
+  (not once per cluster, previously up to 64 serial 30s windows) and
+  is cancellable through the caller's context. A stalled release
+  fetch never holds back another layer's pins; the first conclusive
+  refusal returns immediately and cancels the lookup.
+- docs/PLAN.md §3.5 and the increment-1 record now describe the
+  single capability, the fresh-only policy, and the
+  once-per-composition collection (the P2: the standing design no
+  longer describes an unconditional refusal through two capabilities).
+
+### Why
+A pure-reuse create whose pods are Running with cached images
+converges after the registry garbage-collects the digest; the
+unconditional refusal broke that supported path. A first-seen
+host-build use could suppress a deployed-use refusal (order mattered).
+And a stalled GitHub/CDN release fetch sat on the serial path to
+every other verdict — 30s per cluster, uncancellable.
+
+### Testing / verification
+- `go test ./...` green (46 packages); `go vet` clean; `make lint`
+  0 issues; TestCIContractHolds passes (no new integration tests);
+  `-race` green on kindocp, olm, monitoring, sccadmission, routeshim,
+  serviceca, machineconfig, layers (kindocp ×5 runs).
+- New hermetic discriminators: the stalled-lookup test (two plans,
+  one lookup, prompt refusal, cancellation observed — a serial
+  implementation trips the timeout); the shared-ref both-orders test
+  (log-capture proves the advisory was warned before the deployed use
+  arrived, then the refusal; one probe either way); the fresh/reuse
+  test (matching existing cluster reconciles with zero probes, same
+  verdict refuses a fresh request, a fresh sibling keeps the refusal).
+- Live refusal: fresh create with a dead `service-ca` images.operator
+  digest exits 1 in **0.68s** naming layer, digest, 404, remedy —
+  zero containers, no state root created.
+- Live regression: default full-profile create green (**3m56s**, 10
+  layers), verify all-PASS, delete clean.
+- Live reuse (the new gating): re-running the same create takes the
+  reuse path, logs `digest preflight skipped: every planned cluster
+  already exists`, reconciles all 10 layers green in **32s** (no
+  probe, no pulls) — at 23749b5 this run probed all 9 refs and a dead
+  pin would have refused the healthy reconcile.
+- Live override: 2-cluster create with the v0.45.0 OLM override green
+  in **52s**; both clusters' three OLM Deployments run exactly the
+  override's `f228c7a6…` digest, verify all-PASS including
+  cross-cluster NodePort, delete clean. `make check-pins` exits 0
+  (27.5s).
+- Boundary found, not this round's scope: full profile + a
+  non-default OLM version fails at the monitoring layer — v0.45.0's
+  catalog-operator cannot dial the catalog server's ClusterIP
+  (`i/o timeout` on 50051; Service and Endpoints present), so the
+  Subscription never resolves a CSV within its 10m wait. Reproduced
+  single-clustered; the default OLM on the same binary is green, and
+  the preflight is a read-only registry probe that cannot affect
+  in-cluster networking. The combination was never live-tested before
+  (earlier override evidence used a 2-layer profile). Left for the
+  owner: decide whether non-default OLM versions are a supported
+  full-profile combination or carry a documented boundary.
+
 ## 2026-12-17 — Increment 1 review rework, round 2: override fetch, host-pull policy, concurrent probes (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

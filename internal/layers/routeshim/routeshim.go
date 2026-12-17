@@ -124,13 +124,13 @@ func (Layer) Prerequisites() []string {
 // buildx plugin only for layers that build.
 func (Layer) BuildsImages() {}
 
-// HostPulledImages returns the controller build's pinned builder for
+// PinnedImages returns the controller build's pinned builder for
 // create's digest preflight — pulled by the host's `docker build`,
 // whose credential store may authenticate where the probe's anonymous
 // read cannot. The builder is the layer's own digest pin, not a
 // setting, so the probe always reads the compiled constant.
-func (Layer) HostPulledImages(layers.Env) ([]string, error) {
-	return []string{DefaultBuilderImage}, nil
+func (Layer) PinnedImages(context.Context, layers.Env) ([]layers.PinnedImage, error) {
+	return []layers.PinnedImage{{Ref: DefaultBuilderImage, HostPulled: true}}, nil
 }
 
 // Apply builds the controller image from the embedded source
