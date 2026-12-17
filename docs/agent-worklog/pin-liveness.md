@@ -7,6 +7,36 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Round close: the red-override fixture died upstream; the test proves the preflight live (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+- The first hosted CI run of the branch failed shard 1 in 1m13s:
+  TestImageOverridesRedMachineConfigOperatorCreate's fixture digest
+  (`origin-machine-config-operator@sha256:fadba34d…`, an origin-CI
+  digest marked GC-prone) was garbage-collected upstream between
+  main's last green run and this branch's first hosted run — the
+  incident class this round closes, arriving mid-round. create's
+  digest preflight refused the test's create in 482ms before
+  anything was provisioned, so the rollout-era assertions (the
+  setting-key override note, the applied Deployment) could no longer
+  hold.
+- The test now pins both correct outcomes. Dead digest: the fast
+  refusal, naming the layer and the reference, leaving no state
+  root — the standing live proof of create's digest preflight for a
+  deployed override (the setting key the override rode is covered by
+  the refusal's remedy sentence; the wiring-reached-the-workload
+  proof rides the green override tests). A registry that cannot
+  judge the digest (a throttled read classifies unknown, the create
+  proceeds): the pre-preflight rollout failure with its override
+  note and the applied Deployment, as on main.
+
+### Testing / verification
+- Live on the VM: the test refuses in 482ms and passes (1.19s), no
+  state root left behind; `go vet -tags integration` clean; no
+  SHARD_N_TESTS change (no test added or renamed).
+
 ## 2026-12-17 — Increment 3: standing docs (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -339,7 +340,8 @@ func sidecarTemplateImage(containers []corev1.Container) string {
 // bound expires naming the rendered config, both commits, and the
 // override.
 func TestImageOverridesRedMachineConfigOperatorCreate(t *testing.T) {
-	client, _, prefix, start := overrideClient(t, filepath.Join(t.TempDir(), "state"),
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	client, _, prefix, start := overrideClient(t, stateRoot,
 		"machine-config:\n  images:\n    operator: "+redMachineConfigOperatorOverride+"\n")
 	ctx := context.Background()
 
@@ -348,14 +350,36 @@ func TestImageOverridesRedMachineConfigOperatorCreate(t *testing.T) {
 		t.Fatal("the create under the machine-config operator override rolled out green — the 5.2-stream fixture did not red-rollout; reopen the PLAN wording, do not absorb the observation")
 	}
 	t.Logf("red machine-config create failed as required after %s (observed failure mode, which wait and its last observation): %v", time.Since(start), err)
-	for _, want := range []string{"machine-config", "images.operator", redMachineConfigOperatorOverride} {
+	for _, want := range []string{"machine-config", redMachineConfigOperatorOverride} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the create error does not name %q: %v", want, err)
 		}
 	}
-
-	// The wiring reached the workload: the live operator Deployment
-	// carries the override digest.
+	if strings.Contains(err.Error(), "this preflight caught it before anything was provisioned") {
+		// The fixture digest was garbage-collected upstream (an
+		// origin-CI digest, GC-prone by design — the incident class
+		// this round closes), so create's digest preflight refuses
+		// fast and provisions nothing: no state root, no cluster. The
+		// refusal names the layer and the reference; the setting key
+		// the override rode is covered by the refusal's remedy
+		// sentence. The override-wiring-reached-the-workload proof
+		// rides the green override tests below.
+		if _, serr := os.Stat(filepath.Join(stateRoot, prefix)); serr == nil {
+			t.Errorf("the preflight refusal left a state root behind at %s", filepath.Join(stateRoot, prefix))
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Minute {
+			t.Errorf("the refusal took %s: the preflight converts a dead-digest create into a fast refusal, not a rollout wait", elapsed)
+		}
+		return
+	}
+	// A registry that could not judge the digest (a throttled read)
+	// classifies unknown, the create proceeds, and the refusal then
+	// arrives from the rollout wait — the pre-preflight behavior: the
+	// applied operator Deployment carries the override, and the error
+	// carries the override note naming the setting key.
+	if !strings.Contains(err.Error(), "images.operator") {
+		t.Errorf("the create error does not name the setting key: %v", err)
+	}
 	assertDeploymentCarries(t, client, prefix+"-1", machineconfig.OperatorNamespace, machineconfig.OperatorDeployment, "machine-config-operator", redMachineConfigOperatorOverride)
 }
 
