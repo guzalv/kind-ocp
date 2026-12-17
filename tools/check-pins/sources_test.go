@@ -868,6 +868,7 @@ func cannedSourcesTransport(t *testing.T) *fakeTransport {
 			strimziOPMCannedFiles(t),
 			monitoringPrometheusCannedFiles(t),
 			existenceFiles,
+			releaseTagCannedFiles(t),
 		),
 	}
 }

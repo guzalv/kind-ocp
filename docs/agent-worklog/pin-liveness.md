@@ -7,6 +7,68 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 2: release-tag pin coverage in check-pins (gap a) (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+- One new phase in check-pins (`tools/check-pins/releasetags.go`):
+  every `v<major>.<minor>.<patch>` tag is discovered from the GitHub
+  API at run time — api.github.com lists (pages of 100, a short page
+  ends the walk), codeload.github.com serves each tarball outside
+  the API's per-IP request budget, both addressing the canonical
+  stackrox/kind-ocp home. The daily job's shallow tagless checkout
+  is irrelevant; both module eras are covered uniformly.
+- Each tag's tarball is scanned for full `host/repo@sha256:<64hex>`
+  string literals in non-test Go source: go/scanner yields literals
+  and skips comments, so comments, test files, bare names (the kind
+  node image), bare provenance digests, and non-Go files stay out —
+  the main-tree gate's boundary. Refs resolve through
+  internal/digestcheck, deduplicated across tags by canonical
+  spelling (a riding tag is display provenance). One report entry
+  per tag, naming tag, source file, digest; run() appends the
+  entries after the inventory's own.
+- Missing and not-anonymously-pullable in any tag fail the run
+  through main.go's existing fail-loud pass. Everything uncheckable
+  is advisory unknown with the reason: a throttled GitHub API, an
+  unreadable tarball, a registry outside the reviewed three (the
+  allowlist refuses before any request), a malformed historical
+  ref. Check-only preserved: no self-update, no auto-PR, no
+  workflow edit, no new Makefile target, no SHARD_N_TESTS /
+  goTestTargets changes (unit tests only).
+- Fake-transport tests: discovery (filter, sort, pagination, a
+  throttled listing reads unknown), the extraction boundary, the
+  per-tag classification with cross-tag deduplication asserted by
+  request counts, and the run-level fail-loud — a dead released-tag
+  digest fails run() naming tag, file, and digest while the
+  checked-out tree stays current, the gap-a scenario end to end.
+
+### Testing / verification
+- `go test -count=1 ./...` green, `make lint` 0 issues, vet/gofmt
+  clean, TestCIContractHolds green.
+- Live day-one proof (2026-12-17 ~15:04Z): `make check-pins` exits
+  non-zero with **6 dead pin locations across v0.3.0–v0.4.2** —
+  v0.4.2's `origin-machine-config-operator@sha256:7e136f52…` among
+  them, exactly the incident digest — while the checked-out tree's
+  existence entry stays current (22/22 resolve) and the other 7
+  tags report current. Whole run **41.5s** wall, far inside the
+  15-minute budget (pins-stale.yaml keeps its 20-minute timeout).
+- Day-one dead-digest fact base for the owner — 5 unique digests:
+  `origin-service-ca-operator@9606cda7…` (v0.3.0);
+  `origin-machine-config-operator@fb094b35…` and
+  `origin-service-ca-operator@75533f05…` (v0.4.0); `@f4a234d9…` and
+  `@75533f05…` (v0.4.1); `@7e136f52…` (v0.4.2). The nightly
+  pins-stale job now exits non-zero every night while any covered
+  tag carries a dead digest — that standing red is the gap-(a)
+  signal working as designed, not a new incident; it clears only by
+  a new kind-ocp release and/or an owner decision on tag
+  retirement. PR-required checks are unaffected: check-pins runs
+  only in the nightly job.
+
+### Follow-ups
+- Increment 3 (this round): maintenance.md and the consumer design
+  record carry the standing rules and the remedy sentence.
+
 ## 2026-12-17 — Increment 1 review rework on the security rework: one status-error shape, throttle short-circuit before the token request (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

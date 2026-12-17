@@ -9,7 +9,10 @@
 // the code that enforces it — never duplicated here, so the report
 // cannot drift from the pins it reports on. Entries with no reviewed
 // source policy appear as excluded with the recorded reason; nothing
-// is silently absent.
+// is silently absent. After the inventory's own entries, the
+// release-tag coverage (releasetags.go) appends one entry per
+// released tag: the pin set a consumer pins through
+// kind_ocp_version, read from the tag's own source tree.
 //
 // Every checkable source reports exactly one of current, drifted, or
 // unknown. An outage is unknown with the reason, never drift, and
@@ -42,9 +45,11 @@ import (
 )
 
 // runBudget bounds the whole run: each request is individually bounded
-// and the count is fixed by the inventory, but a pathologically slow
-// source could stretch the sum; the cutoff is reported as unknown
-// results so the report still completes.
+// and the count is fixed by the inventory plus the release-tag
+// coverage's discovered tag set (per tag: one tarball read, and
+// resolutions deduplicated across tags), but a pathologically slow
+// source could still stretch the sum; the cutoff is reported as
+// unknown results so the report still completes.
 const runBudget = 15 * time.Minute
 
 func main() {
@@ -102,6 +107,12 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 		}
 		entries[i].outcome = res
 	}
+	// The release-tag coverage (wishlist item 1, gap a): one entry per
+	// discovered tag, appended after the checked-out tree's entries.
+	// The phase never fails the run by itself — its upstream trouble
+	// classifies unknown — and its dead digests flow into the
+	// fail-loud pass below like any other entry's.
+	entries = append(entries, checkReleaseTagPins(ctx, transport)...)
 	if err := render(w, time.Now().UTC(), entries); err != nil {
 		return err
 	}

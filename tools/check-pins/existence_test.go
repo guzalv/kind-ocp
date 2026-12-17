@@ -441,18 +441,19 @@ func TestRunFailsWhenAPinnedDigestIsMissing(t *testing.T) {
 	// the state and the counts.
 	got := b.String()
 	if !strings.Contains(got, "status:    missing — 21 of 22") {
-		t.Errorf("the report does not carry the missing entry's status line; got:\n%s", firstLines(got, 8))
+		t.Errorf("the report does not carry the missing entry's status line; got:\n%s", firstLines(got))
 	}
 	if !strings.Contains(got, "1 missing") {
-		t.Errorf("the summary does not count the missing digest; got:\n%s", firstLines(got, 8))
+		t.Errorf("the summary does not count the missing digest; got:\n%s", firstLines(got))
 	}
 }
 
-// firstLines returns the first n lines of s, for failure messages.
-func firstLines(s string, n int) string {
+// firstLines returns the first lines of s (the report header and
+// summary), for failure messages.
+func firstLines(s string) string {
 	lines := strings.Split(s, "\n")
-	if len(lines) > n {
-		lines = lines[:n]
+	if len(lines) > 8 {
+		lines = lines[:8]
 	}
 	return strings.Join(lines, "\n")
 }
