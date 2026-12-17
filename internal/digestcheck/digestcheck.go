@@ -21,11 +21,14 @@
 // The three registries the repo's pins carry (quay.io, ghcr.io,
 // docker.io — the last also pinned by its API host spelling,
 // registry-1.docker.io) get the full anonymous token handshake their
-// 401 challenges resolve through. Any other host — a layer setting's
-// mirror override — is read directly and anonymously; a challenge
-// there reads unknown, because the probe holds no handshake constants
-// for registries outside the table and a refusal would fail a create
-// whose images pull fine.
+// 401 challenges resolve through. They are also the reviewed hosts:
+// kindocp's create preflight reads a reference on any other host — a
+// layer setting's mirror override — only when its config opts in
+// (ReviewedRefHost); check-pins keeps reading every host, because the
+// tree's own pins are reviewed by being committed. A challenge from a
+// host outside the table reads unknown, because the probe holds no
+// handshake constants for it and a refusal would fail a create whose
+// images pull fine.
 //
 // References are normalized the way the image pullers read them,
 // before the request URL and before any deduplication: a name with no
@@ -39,14 +42,19 @@
 // registry-1.docker.io keeps its spelling and its path untouched
 // (registry-1.docker.io/golang is a different repository from
 // docker.io/library/golang, whatever the shared API endpoint
-// answers).
+// answers). Before any request URL is built, the split name is
+// validated against the pullers' reference grammar (hostPattern,
+// pathComponentPattern): a name that could steer the request's path
+// or query — a "?", a "#", an uppercase repository, a malformed port
+// — is a broken repo-side pin or a settings mistake and comes back as
+// an error, never a classification, exactly like a missing digest.
 //
 // Reads go through the Fetcher interface: check-pins passes its
 // bounded client, create passes this package's own bounded fetcher
 // (fetcher.go). A malformed reference — no sha256:<64 hex> digest, or
-// a path carrying empty, ".", or ".." segments — is a broken repo-side
-// pin or a settings mistake and comes back as an error, never a
-// classification: the caller fails the run or the create on it.
+// a name the reference grammar refuses — comes back as an error,
+// never a classification: the caller fails the run or the create on
+// it.
 package digestcheck
 
 import (
@@ -103,6 +111,28 @@ const ManifestAccept = "application/vnd.oci.image.manifest.v1+json, application/
 // digestHex matches a full 64-hex-character digest value.
 var digestHex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// The pullers' reference grammar, applied to the split name before
+// any request URL exists: a character the grammar refuses ("?", "#",
+// "%", an uppercase repository, a malformed port) is exactly a
+// character that could steer the request's path or query, so nothing
+// grammar-invalid may reach a URL. hostPattern is the domain grammar
+// — dot-separated labels of alphanumerics with inner hyphens, no
+// leading or trailing hyphen, an optional numeric port, a bracketed
+// IPv6 literal — with one allowance the pullers' host split forces: a
+// single label without a dot (Registry, localhost:5000), because
+// splitDockerDomain sends mixed-case bare names there. A path
+// component is the repository grammar: lowercase alphanumerics
+// separated by runs of ".", "_", "__", or "-".
+const (
+	hostLabel        = `[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?`
+	pathComponentAlt = `[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*`
+)
+
+var (
+	hostPattern          = regexp.MustCompile(`^(?:\[[0-9A-Fa-f:.]+\]|` + hostLabel + `(?:\.` + hostLabel + `)*)(?::[0-9]+)?$`)
+	pathComponentPattern = regexp.MustCompile(`^` + pathComponentAlt + `$`)
+)
+
 // Auth is one registry's anonymous-read shape: the endpoint and
 // service name its bearer-token handshake uses. The endpoint is a
 // fixed, documented location per registry, never read from a
@@ -140,6 +170,24 @@ var registries = map[string]registry{
 func AuthFor(host string) (Auth, bool) {
 	reg, ok := registries[host]
 	return reg.auth, ok
+}
+
+// ReviewedRefHost reports whether ref's normalized registry host is
+// one of the reviewed registries — the hosts whose handshake
+// constants this package carries, the only hosts create's preflight
+// may read automatically. A reference on any other host is a layer
+// setting's mirror override: kindocp probes it only when the config
+// opts in (probeMirrorRegistries), because a configured name must not
+// direct HTTPS requests from the CLI machine to an arbitrary host,
+// and a verdict from the CLI's network path is not authoritative for
+// the nodes' own pulls. Malformed references error, per parsePinned.
+func ReviewedRefHost(ref string) (bool, error) {
+	host, _, _, err := parsePinned(ref)
+	if err != nil {
+		return false, err
+	}
+	_, known := registries[host]
+	return known, nil
 }
 
 // CanonicalRef renders one pinned reference in its canonical spelling:
@@ -234,6 +282,12 @@ func parsePinned(ref string) (host, path, hex string, err error) {
 		if segment == "" || segment == "." || segment == ".." {
 			return "", "", "", fmt.Errorf("the pinned image reference %q carries the path segment %q", ref, segment)
 		}
+		if !pathComponentPattern.MatchString(segment) {
+			return "", "", "", fmt.Errorf("the pinned image reference %q is not a pullable image name: the path segment %q is not a lowercase-alphanumeric repository component", ref, segment)
+		}
+	}
+	if !hostPattern.MatchString(host) {
+		return "", "", "", fmt.Errorf("the pinned image reference %q is not a pullable image name: %q is not a registry host (domain name, optional numeric port, or [IPv6])", ref, host)
 	}
 	return host, path, hex, nil
 }

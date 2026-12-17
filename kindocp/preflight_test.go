@@ -340,9 +340,12 @@ func TestCreateProceedsWhenTheProbeCannotClassify(t *testing.T) {
 
 // The probe reads the resolved configuration: a layer's override
 // replaces the compiled pin in the probe set, and the refusal names
-// the override the run would deploy.
+// the override the run would deploy. The override lives on a mirror
+// host, so reading it — and trusting its verdict — requires the
+// config's probeMirrorRegistries opt-in.
 func TestCreateProbesTheResolvedSettings(t *testing.T) {
 	cfg := testConfig(t, 1, "full")
+	cfg.ProbeMirrorRegistries = true
 	override := "mirror.example.com/corp/service-ca-operator@sha256:" + deadDigest
 	var node yaml.Node
 	if err := yaml.Unmarshal([]byte(fmt.Sprintf("images:\n  operator: %s\n", override)), &node); err != nil {
@@ -368,6 +371,47 @@ func TestCreateProbesTheResolvedSettings(t *testing.T) {
 	if got := resolver.resolved(); !slices.Equal(got, []string{override}) {
 		t.Errorf("the probe resolved %v, want the override alone", got)
 	}
+}
+
+// Without the probeMirrorRegistries opt-in a mirror-hosted override is
+// never read: no request leaves the machine (the resolver fake is the
+// proof — it records every ref the preflight would resolve), the pin
+// stays advisory whatever its pull policy, and the create proceeds.
+// A configured reference must not direct CLI egress to an unreviewed
+// host, and a verdict from the CLI's network path is not the nodes'.
+func TestCreateSkipsAMirrorOverrideWithoutTheProbeOptIn(t *testing.T) {
+	cfg := testConfig(t, 1, "full")
+	override := "mirror.example.com/corp/service-ca-operator@sha256:" + deadDigest
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(fmt.Sprintf("images:\n  operator: %s\n", override)), &node); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Layers["one"] = node
+	prov := newFakeProvisioner()
+	reg := layers.NewRegistry()
+	if err := reg.Register(&settingsEchoLayer{name: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	logs := &captureHandler{entries: make(chan string, 64)}
+	client, err := New(Options{Config: cfg, Registry: reg, Provisioner: prov, Log: slog.New(logs)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := &digestResolverFake{resolutions: map[string]digestcheck.Resolution{override: digestcheck.Missing}}
+	client.resolveDigest = resolver.resolve
+	client.clientset = func(string) (kubernetes.Interface, error) { return readyClientset(), nil }
+
+	records, err := client.Create(context.Background())
+	if err != nil {
+		t.Fatalf("the create with a dead mirror-hosted override failed without the opt-in: %v", err)
+	}
+	if len(records) != 1 || records[0].Name != "p-1" {
+		t.Fatalf("records = %+v, want the one created cluster", records)
+	}
+	if got := resolver.resolved(); len(got) != 0 {
+		t.Errorf("the preflight resolved %v, want no request for a mirror host without the opt-in", got)
+	}
+	waitForEntry(t, logs.entries, "outside the reviewed set")
 }
 
 // settingsEchoLayer decodes an images.operator setting the way the

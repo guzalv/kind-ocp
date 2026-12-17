@@ -7,6 +7,79 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 1 security rework: reviewed-host egress, reference grammar, classified preflight logs (round run_00mxr0lbya_3f3fcc4eb955)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+The security gate's two findings on 8e2753a:
+
+- **Medium (probe egress):** `digestcheck.parsePinned` now validates
+  the split name against the pullers' reference grammar (domain-host
+  with optional port or bracketed IPv6 — single-label hosts included,
+  the splitDockerDomain rule round 5 pinned; lowercase-alphanumeric
+  repository components) before any request URL is built, so a
+  settings name carrying `?`, `#`, `%`, an uppercase repository, or a
+  malformed port is an error and never a steered request. The create
+  preflight reads a reference on any host outside the reviewed
+  registries (the `digestcheck` handshake table: quay.io, ghcr.io,
+  docker.io, registry-1.docker.io — every host the compiled pins use)
+  only when the config file opts in with the new
+  `probeMirrorRegistries: true`; without the opt-in no request leaves
+  the machine, the target stays advisory (one warning naming the
+  layer, ref, and the opt-in), and the create proceeds. Config-file
+  only, deliberately: an opt-in that changes what a create is refused
+  over belongs to the reviewed file.
+- **Low (preflight logs):** the OLM preflight's release-manifest
+  fetch failure logs a fixed class plus the numeric status
+  (`preflightFetchReason`), never the raw error — a non-200 body
+  excerpt or a refused redirect's Location (signed query) can no
+  longer reach a log line that runs before Apply ever does.
+  `kube.FetchManifest` redirects are confined to the initial host
+  plus the caller's reviewed hosts (OLM passes
+  release-assets.githubusercontent.com, observed live: github.com
+  serves the OLM release asset from there with a signed query), the
+  Referer net/http derives on each hop is deleted, and refusals carry
+  `kube.ErrRedirectRefused` without the redirect target's bytes.
+
+### Why
+A configured image reference is consumer input, not a reviewed
+destination: unreviewed, it must not direct HTTPS egress from the CLI
+machine, and a verdict read over the CLI's network path must not veto
+a create whose nodes pull over their own. The OLM preflight log is
+written on runs that never reach Apply, so it must hold the same
+no-upstream-text discipline the digest fetcher already had.
+
+### Testing / verification
+- digestcheck: grammar cases in the malformed-refusal suite run over
+  a rejecting transport (a request would classify Unknown and fail
+  the error assertion); `ReviewedRefHost` covers every table spelling
+  plus mirror/localhost:5000/[::1]:5000/uppercase-host cases.
+- kindocp: `TestCreateSkipsAMirrorOverrideWithoutTheProbeOptIn` proves
+  zero resolver calls (the fake records every ref), the create
+  proceeds, and the warning is logged;
+  `TestCreateProbesTheResolvedSettings` now sets the opt-in and keeps
+  proving the probe-and-refuse path through it.
+- kube: the redirect suite pins the reviewed-host refusal (unreviewed
+  hop never reaches the transport, refusal names the host but not the
+  Location's query) and the per-hop Referer deletion; olm: a
+  synthetic marker in a non-200 body and in a redirect Location never
+  reaches the captured preflight log, while the fixed class does.
+- Battery: `go test ./...` green; vet/gofmt clean; `make lint` 0
+  issues; TestCIContractHolds passes (unit-only change, no
+  SHARD_N_TESTS/goTestTargets entries touched); `-race -count=2`
+  green on kindocp, digestcheck, olm, kube, config; live
+  `make check-pins` exits 0 — all 22 pinned image digests still
+  resolve under the grammar (0 missing, 0 unpullable).
+
+### Follow-ups
+- GitHub serving a release asset from a host outside the reviewed
+  set is a loud refusal naming the host; the remedy is a one-line
+  `releaseAssetHosts` bump. Objects.githubusercontent.com is
+  deliberately absent: not observed serving these assets.
+- Increment 3's docs pass should note the opt-in in the consumer
+  design record's failure-mode paragraph alongside the preflight.
+
 ## 2026-12-17 — Increment 1 review rework, round 6: an advisory merge does not end the preflight (round run_00mxr0lbya_3f3fcc4eb955)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

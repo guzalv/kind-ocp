@@ -173,6 +173,11 @@ func overlayFile(cfg *Config, file *File) {
 	for k, v := range file.Layers {
 		cfg.Layers[k] = v
 	}
+	// An opt-in is never defaulted on: only an explicit true enables
+	// mirror probing.
+	if file.ProbeMirrorRegistries {
+		cfg.ProbeMirrorRegistries = true
+	}
 }
 
 // overlayEnv applies environment values that win over the file. Values

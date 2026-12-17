@@ -553,8 +553,12 @@ func TestResolveBrokenAuthEndpointIsUnknown(t *testing.T) {
 }
 
 // A malformed reference is an error, never a classification: no
-// digest, a bad digest, an empty repository, and a traversal segment
-// all fail before any request exists to issue.
+// digest, a bad digest, an empty repository, a traversal segment, and
+// a name the pullers' reference grammar refuses all fail before any
+// request exists to issue — the grammar cases are the steering
+// attempts ("?", "#", "%", an uppercase repository, a malformed port)
+// a settings mistake could otherwise turn into a request's path or
+// query.
 func TestResolveRefusesMalformedRefs(t *testing.T) {
 	cases := []struct {
 		ref  string
@@ -565,6 +569,16 @@ func TestResolveRefusesMalformedRefs(t *testing.T) {
 		{"quay.io/repo/image@md5:abc", "not sha256:<64 hex characters>"},
 		{"quay.io/@sha256:" + fixtureDigestA, `path segment ""`},
 		{"quay.io/repo/../image@sha256:" + fixtureDigestA, `path segment ".."`},
+		{"quay.io/repo/ima?ge@sha256:" + fixtureDigestA, "is not a pullable image name"},
+		{"quay.io/repo/ima#ge@sha256:" + fixtureDigestA, "is not a pullable image name"},
+		{"quay.io/repo/ima%2fge@sha256:" + fixtureDigestA, "is not a pullable image name"},
+		{"mirror.example.com/repo?steered=query@sha256:" + fixtureDigestA, "is not a pullable image name"},
+		{"quay.io/repo/ImaGe@sha256:" + fixtureDigestA, "is not a pullable image name"},
+		{"quay.io/repo/-image@sha256:" + fixtureDigestA, "is not a pullable image name"},
+		{"mirror.example.com/internal/repo@sha256:" + fixtureDigestA + "?x=1", "not sha256:<64 hex characters>"},
+		{"mirror.example.com:443x/internal/repo@sha256:" + fixtureDigestA, "is not a registry host"},
+		{"[::1/intl/repo@sha256:" + fixtureDigestA, "is not a registry host"},
+		{"_mirror.example.com/internal/repo@sha256:" + fixtureDigestA, "is not a registry host"},
 	}
 	for _, tc := range cases {
 		_, _, err := Resolve(context.Background(), fetcherOver(rejectingTransport{}), tc.ref)
@@ -575,6 +589,51 @@ func TestResolveRefusesMalformedRefs(t *testing.T) {
 		if !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("the error for %q = %q, want it to carry %q", tc.ref, err, tc.want)
 		}
+	}
+}
+
+// ReviewedRefHost classifies a reference by its normalized host: the
+// four table spellings — docker.io gained through every bare name,
+// index.docker.io alias, and explicit spelling — are reviewed; a
+// mirror override, a local registry, and an uppercase bare name
+// (the pullers' host split makes it a host) are not. A malformed
+// reference errors, per parsePinned.
+func TestReviewedRefHost(t *testing.T) {
+	for _, ref := range []string{
+		"quay.io/okd/scos-content@sha256:" + fixtureDigestA,
+		"ghcr.io/org/image@sha256:" + fixtureDigestA,
+		"golang@sha256:" + fixtureDigestC,
+		"index.docker.io/library/golang@sha256:" + fixtureDigestC,
+		"docker.io/library/golang@sha256:" + fixtureDigestC,
+		"registry-1.docker.io/library/golang@sha256:" + fixtureDigestC,
+		"example.builder@sha256:" + fixtureDigestC,
+	} {
+		reviewed, err := ReviewedRefHost(ref)
+		if err != nil {
+			t.Errorf("ReviewedRefHost(%q): %v", ref, err)
+			continue
+		}
+		if !reviewed {
+			t.Errorf("ReviewedRefHost(%q) = false, want the reviewed registry", ref)
+		}
+	}
+	for _, ref := range []string{
+		fixtureRef("mirror.example.com", "internal/service-ca-operator", fixtureDigestA),
+		"registry:5000/internal/repo@sha256:" + fixtureDigestA,
+		"[::1]:5000/internal/repo@sha256:" + fixtureDigestA,
+		"Registry/service-ca-operator@sha256:" + fixtureDigestA,
+	} {
+		reviewed, err := ReviewedRefHost(ref)
+		if err != nil {
+			t.Errorf("ReviewedRefHost(%q): %v", ref, err)
+			continue
+		}
+		if reviewed {
+			t.Errorf("ReviewedRefHost(%q) = true, want an unreviewed host", ref)
+		}
+	}
+	if _, err := ReviewedRefHost("quay.io/repo/ImaGe@sha256:" + fixtureDigestA); err == nil {
+		t.Error("ReviewedRefHost accepted a malformed reference")
 	}
 }
 

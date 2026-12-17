@@ -421,7 +421,13 @@ func selectedLayers(plans []clusterPlan) []string {
 // probe, and where one canonical ref is both host-pulled and
 // deployed, the deployed use governs regardless of arrival order —
 // the same registry fact then refuses instead of warning, and the
-// deployed layer names the refusal.
+// deployed layer names the refusal. The probe reads a reference on
+// any host outside the reviewed registries (quay.io, ghcr.io,
+// docker.io — digestcheck.ReviewedRefHost) only when the config opts
+// in (ProbeMirrorRegistries): without the opt-in such a reference —
+// a layer setting's mirror override — is never read, and its pin
+// stays advisory (a configured name must not direct CLI egress, and
+// a verdict from the CLI's network path is not the nodes').
 //
 // Unknown (outage, 5xx, network) is not a refusal: the probe never
 // fails a create whose pins resolve. The first conclusive refusal —
@@ -534,6 +540,28 @@ func (c *Client) probePinnedImages(ctx context.Context, plans []clusterPlan) err
 				}
 				t := &probeTarget{layer: res.layer, ref: img.Ref, hostPulled: img.HostPulled}
 				states[canonical] = t
+				reviewed, err := digestcheck.ReviewedRefHost(img.Ref)
+				if err != nil {
+					// CanonicalRef already refused malformed
+					// references; this guard holds the seam's
+					// contract.
+					return fmt.Errorf("layer %s: %w", res.layer, err)
+				}
+				if !reviewed && !c.cfg.ProbeMirrorRegistries {
+					// A configured reference must not direct HTTPS
+					// requests from this machine to a host nobody
+					// reviewed, and a verdict read over the CLI's
+					// network path is not authoritative for the
+					// nodes' own pulls — so the preflight issues no
+					// request and holds no verdict: the target stays
+					// advisory whatever its pull policy.
+					c.log.Warn("a pinned image lives on a registry host outside the reviewed set (quay.io, ghcr.io, docker.io); the preflight did not read it — continuing",
+						"layer", res.layer, "ref", img.Ref,
+						"optIn", "probeMirrorRegistries: true in the config file lets the preflight read mirror hosts and trust their verdicts")
+					t.decided = true
+					t.resolution = digestcheck.Unknown
+					continue
+				}
 				inFlight++
 				go func(t *probeTarget, ref string) {
 					resolution, reason, err := c.resolveDigest(probeCtx, ref)

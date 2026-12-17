@@ -754,15 +754,23 @@ provider's own existence check provisions fresh under an unprobed pin
 set, the same daemon-set drift the cache guard's two reads already
 carry. Every digest-pinned registry image the fresh plans' layers
 deploy or build from — read through the optional
-`layers.PinnedImageLayer` capability, after settings resolution, so a
-mirror override is what gets probed, with each reference's pull
+`layers.PinnedImageLayer` capability, after settings resolution, so
+an override is what gets probed, with each reference's pull
 policy: the kind nodes pull deployed pins anonymously, the host
 runtime pulls a build's FROM base with its own credential store — is
 resolved once per invocation, one capability call per selected layer
 name (no built-in pin set varies by composition, so the union
 composition stands in for every plan's), and a shared OLM override's
 release fetch therefore runs once however many clusters and profiles
-select it. The calls run concurrently with the probes and are
+select it. References are validated against the pullers' grammar
+before any request URL exists (`digestcheck`), so a malformed name can
+never steer a request's path or query; and the probe reads a reference
+on a host outside the reviewed registries (quay.io, ghcr.io, docker.io)
+only when the config opts in (`probeMirrorRegistries`): a mirror
+override is the consumer's trust decision, and without the opt-in no
+request leaves the machine and the pin stays advisory — a configured
+name must not direct CLI egress, and a verdict from the CLI's network
+path is not the nodes'. The calls run concurrently with the probes and are
 cancellable through the caller's context: a stalled release fetch
 never holds back another layer's refusal, and where one canonical
 reference is both host-pulled and deployed, the deployed use governs

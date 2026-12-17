@@ -34,6 +34,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -89,8 +90,15 @@ const (
 const defaultCatalogSource = "operatorhubio-catalog"
 
 // releaseBaseURL is the GitHub release-asset prefix every OLM manifest
-// is fetched from.
+// fetch starts from; the fetch is then redirected to a release asset
+// host, the only additional destination the redirect policy reviews.
 const releaseBaseURL = "https://github.com/operator-framework/operator-lifecycle-manager/releases/download"
+
+// releaseAssetHosts is the reviewed redirect set for the release
+// fetch: github.com serves the download URL's asset from
+// release-assets.githubusercontent.com, whose URLs carry a signed
+// query — a hop anywhere else is refused before its request exists.
+var releaseAssetHosts = []string{"release-assets.githubusercontent.com"}
 
 // The release's operator Deployments, in the olm namespace: facts of
 // the release, not configuration.
@@ -289,7 +297,7 @@ func overrideReleaseImages(ctx context.Context, log *slog.Logger, transport http
 	if err != nil {
 		if log != nil {
 			log.Warn("could not read the selected OLM release's manifest at preflight; skipping its image probe (Apply refetches with its own bounds)",
-				"version", s.Version, "reason", err.Error())
+				"version", s.Version, "reason", preflightFetchReason(err))
 		}
 		return nil, nil
 	}
@@ -301,6 +309,34 @@ func overrideReleaseImages(ctx context.Context, log *slog.Logger, transport http
 		return nil, fmt.Errorf("manifest %s: %w", url, err)
 	}
 	return deploymentImages(objs), nil
+}
+
+// preflightFetchReason renders one release-manifest fetch failure as a
+// fixed class plus the numeric status — never the raw error. The
+// shared downloader's failures quote upstream bytes: a non-200 answer
+// carries a body excerpt, a refused redirect carries the hop's URL
+// with its signed query, and the preflight logs even on runs that
+// never reach Apply. Apply keeps the full error (the excerpt is the
+// established diagnostic for a refused release fetch); the preflight's
+// advisory log must not relay upstream text.
+func preflightFetchReason(err error) string {
+	var status *kube.StatusError
+	if errors.As(err, &status) {
+		return fmt.Sprintf("http status %d", status.Code)
+	}
+	switch {
+	case errors.Is(err, kube.ErrRedirectRefused):
+		return "the fetch refused a redirect hop"
+	case errors.Is(err, context.Canceled):
+		return "the fetch was cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "the fetch timed out"
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Timeout() {
+		return "the fetch timed out"
+	}
+	return "the fetch could not read the release asset"
 }
 
 // deploymentImages reads the digest-pinned container images the
@@ -495,7 +531,7 @@ func fetchManifestWithRetry(ctx context.Context, transport http.RoundTripper, ur
 	retryCtx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
 	for {
-		body, err := kube.FetchManifest(retryCtx, transport, fetchTimeout, url)
+		body, err := kube.FetchManifest(retryCtx, transport, fetchTimeout, url, releaseAssetHosts...)
 		if err == nil {
 			return body, nil
 		}
