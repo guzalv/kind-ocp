@@ -1,6 +1,6 @@
 # kind-ocp in GitHub Actions
 
-Reference the actions at a release tag. `create` creates the
+Reference the actions at a commit or release tag. `create` creates the
 clusters, writes the clusters output — per-cluster kubeconfig paths
 and contexts, never credential content — then verifies them, so a
 failed verify still leaves the output populated for debugging steps
@@ -30,22 +30,26 @@ jobs:
     steps:
       - name: Create the kind-ocp clusters
         id: kindocp
-        uses: stackrox/kind-ocp/.github/actions/create@v0.4.4
+        # A commit, not a tag: no release tag carries
+        # use_release_binary yet. Prefer a tag once one is cut.
+        uses: stackrox/kind-ocp/.github/actions/create@e1c49a8d0b5c9ad909947b6cbe731b8cb528cad1
         with:
           count: '2'
           profile: full
           kind_ocp_version: v0.4.4
+          use_release_binary: 'true'
       - name: Consume the clusters
         env:
           CLUSTERS: ${{ steps.kindocp.outputs.clusters }}
         shell: bash
         run: |
           set -euo pipefail
-          # create's setup-go (this example's source-install path)
-          # registers the job-wide Go problem matcher; its regexp
-          # matches prefixed lines too, so cluster text could forge
-          # annotations. Removing an unregistered matcher is a
-          # no-op. Raw echo — never through sanitize.
+          # No Go problem matcher is registered in this job on the
+          # release-binary path (neither action runs setup-go); the
+          # removal guards a future action ref that re-adds one —
+          # its regexp matches prefixed lines too, so cluster text
+          # could forge annotations. Removing an unregistered
+          # matcher is a no-op. Raw echo — never through sanitize.
           echo "::remove-matcher owner=go::"
           # Tool output can carry cluster-controlled text; raw log
           # lines could forge workflow commands (::error::, ##[).
@@ -58,7 +62,8 @@ jobs:
           entries="$(jq -sce '
             if length != 1 then error("clusters output is not exactly one JSON document") else .[0] end
             | if type == "object" and length > 0
-                 and all(.[]; (.kubeconfig | type == "string" and length > 0)
+                 and all(.[]; type == "object"
+                             and (.kubeconfig | type == "string" and length > 0)
                              and (.context | type == "string" and length > 0))
               then to_entries[] | {kubeconfig: .value.kubeconfig, context: .value.context}
               else error("clusters output is not a non-empty object of {kubeconfig, context}") end
@@ -82,10 +87,10 @@ jobs:
         shell: bash
         run: |
           set -u
-          # Same matcher removal as the consume step: create may
-          # have failed after its setup-go ran, and this step runs
-          # under if: always(). No-op when no matcher is
-          # registered. Raw echo — never through sanitize.
+          # Same matcher removal as the consume step, kept for a
+          # future action ref that re-adds one; this step runs
+          # under if: always(). No-op when none is registered.
+          # Raw echo — never through sanitize.
           echo "::remove-matcher owner=go::"
           # Tool output can carry cluster-controlled text; raw log
           # lines could forge workflow commands (::error::, ##[).
@@ -95,10 +100,10 @@ jobs:
           # Best effort: GitHub runs this shell with -e, so the API
           # commands are guarded and capped (TERM at 30s, KILL at
           # 35s). The per-field jq reads are unguarded under -e;
-          # they are safe because the extraction drops entries
-          # whose value is not an object, so a malformed clusters
-          # output yields none. Paths and cluster
-          # state only, never kubeconfig file contents.
+          # the extraction drops only entries whose value is not
+          # an object — one missing kubeconfig or context still
+          # passes and fails its own guarded kubectl. Paths and
+          # cluster state only, never kubeconfig file contents.
           echo "== kind-ocp list (prefix: ${PREFIX}, state root: ${STATE_ROOT})"
           { timeout -k 5s 30s kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" 2>&1 || true; } | sanitize
           entries="$(jq -c 'to_entries[] | select(.value | type == "object")' <<<"$CLUSTERS")" || entries=''
@@ -114,11 +119,12 @@ jobs:
           done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
-        uses: stackrox/kind-ocp/.github/actions/delete@v0.4.4
+        uses: stackrox/kind-ocp/.github/actions/delete@e1c49a8d0b5c9ad909947b6cbe731b8cb528cad1
         with:
           prefix: ${{ steps.kindocp.outputs.prefix }}
           state_root: ${{ steps.kindocp.outputs.state_root }}
           kind_ocp_version: v0.4.4
+          use_release_binary: 'true'
 ```
 
 ## The tested-together pair
@@ -135,11 +141,14 @@ attached to that default — `v0.4.4` in both actions at the time of
 writing — instead of building it from source. The tested-together
 pair is therefore: the action code at the checkout commit, plus
 the `v0.4.4` release binary through the release-binary install
-path. The example above runs a different, untested combination:
-`uses: …@v0.4.4` with `kind_ocp_version: v0.4.4` builds that
-release from source with `go install`, because `use_release_binary`
-defaults to false (and the v0.4.4 action manifests reject the
-input anyway — see Caveats).
+path. The example above matches that install mode — the same
+checksum-verified `v0.4.4` binary — and pins the action code to
+the reviewed commit `e1c49a8`; the self-test never exercises the
+example's fixed ref, its remote `uses:` invocation, or its
+diagnostics. The default source install has hosted proof too:
+until the input landed, the nightly ran the same `v0.4.4`-tag
+action code with a source-built `v0.4.4` CLI (run 50039723929,
+2026-12-17, HEAD `f33e0e6`) — with the same blind spots.
 
 ## Caveats
 
@@ -155,8 +164,10 @@ input anyway — see Caveats).
   both modes. The input must come from an action ref that itself
   includes it: reference a commit or release tag carrying
   `use_release_binary`. Pinning `kind_ocp_version: v0.4.4` is not
-  enough on its own — the v0.4.4 action manifests predate the input,
-  so `uses: …@v0.4.4` rejects it as unknown. In both modes the
+  enough on its own — the v0.4.4 action manifests predate the
+  input: `uses: …@v0.4.4` does not support it, the runner logs an
+  `Unexpected input(s)` warning and continues, and the action
+  still builds from source. In both modes the
   `kind_ocp_version` input, not the action ref's tag, decides which
   kind-ocp runs.
 - `count` and `profile` are passed as flags only when non-empty.
@@ -173,8 +184,9 @@ input anyway — see Caveats).
 - Create, the consumers, and delete must run in one job: hosted
   jobs do not share the runner's Docker daemon or local kubeconfig
   files.
-- Keep `kind_ocp_version` and `go_version` aligned between create
-  and delete.
+- Keep `kind_ocp_version` aligned between create and delete. On
+  the release-binary path `go_version` is unused (setup-go is
+  gated out) but still token-validated, defaulting to `1.27.4`.
 - Ephemeral GitHub-hosted runners only. A name prefix is not
   isolation on a shared Docker daemon; two jobs on one self-hosted
   runner can collide.
