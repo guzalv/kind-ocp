@@ -159,9 +159,10 @@ func TestDoCoversCentralSizedAnswers(t *testing.T) {
 	})
 }
 
-// A 200 answer with no body to parse is a typed error, never a silent
-// zero value: the stackrox proof's profiles poll branches on it to
-// read the not-yet state, while every other caller keeps failing.
+// A 200 answer with no body to parse fails as an error wrapping the
+// ErrEmptyAnswer sentinel, never as a silent zero value: the stackrox
+// proof's profiles wait matches the sentinel to read the not-yet
+// state, while every other caller keeps failing.
 func TestDoNamesAnEmpty200Answer(t *testing.T) {
 	serve := func(body []byte) *API {
 		t.Helper()
@@ -183,8 +184,8 @@ func TestDoNamesAnEmpty200Answer(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := serve(body).Do(context.Background(), http.MethodGet, "/v2/compliance/profiles/cluster", nil, &out)
-			if !IsEmptyAnswer(err) {
-				t.Fatalf("Do on the empty 200 answer = %v, want the typed empty-answer error", err)
+			if !errors.Is(err, ErrEmptyAnswer) {
+				t.Fatalf("Do on the empty 200 answer = %v, want an error wrapping ErrEmptyAnswer", err)
 			}
 			if !contains(err.Error(), "200") || !contains(err.Error(), "no body") {
 				t.Errorf("the error %q does not name the empty 200 answer", err)
@@ -197,7 +198,7 @@ func TestDoNamesAnEmpty200Answer(t *testing.T) {
 
 	t.Run("a non-empty answer keeps the parse behavior", func(t *testing.T) {
 		err := serve([]byte("not json")).Do(context.Background(), http.MethodGet, "/v2/compliance/profiles/cluster", nil, &out)
-		if err == nil || IsEmptyAnswer(err) {
+		if err == nil || errors.Is(err, ErrEmptyAnswer) {
 			t.Fatalf("Do on an unparseable non-empty answer = %v, want the unparseable answer to stay a parse error, not the empty-answer reading", err)
 		}
 	})

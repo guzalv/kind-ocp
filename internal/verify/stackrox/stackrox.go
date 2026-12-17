@@ -256,9 +256,10 @@ func Prove(ctx context.Context, opts Options) error {
 // integration to report the scan profile to Central — the state the
 // scan configuration's creation validates against. Central answers
 // the profiles call with an empty body until the integration has
-// reported; the wait reads that answer as a not-yet observation and
-// keeps polling inside the same bound, so a deadline that fires names
-// the real condition. timeout is a parameter only so the hermetic
+// reported; the wait reads that answer (an error wrapping
+// centralapi.ErrEmptyAnswer) as a not-yet observation and keeps
+// polling inside the same bound, so a deadline that fires names the
+// real condition. timeout is a parameter only so the hermetic
 // regression can drive the same wait short; Prove always passes
 // integrationActiveTimeout.
 func waitProfilesReported(ctx context.Context, api *centralapi.API, clusterID, clusterName string, timeout time.Duration) error {
@@ -268,6 +269,9 @@ func waitProfilesReported(ctx context.Context, api *centralapi.API, clusterID, c
 		func(ctx context.Context) (bool, string) {
 			profiles, err := clusterProfiles(ctx, api, clusterID)
 			if err != nil {
+				if errors.Is(err, centralapi.ErrEmptyAnswer) {
+					return false, "central answered the profiles call with an empty body — the compliance integration has not reported the cluster's profiles yet"
+				}
 				return false, err.Error()
 			}
 			for _, profile := range profiles {

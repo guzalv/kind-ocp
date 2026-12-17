@@ -295,8 +295,8 @@ const maxResponseBytes = 16 << 20
 
 // Do performs one authenticated JSON request. body may be nil. A
 // non-200 answer is returned as an *APIError so callers can branch on
-// the status, and a 200 answer with no body to parse as an
-// *EmptyAnswerError — never as a silent zero value.
+// the status, and a 200 answer with no body to parse as an error
+// wrapping ErrEmptyAnswer — never as a silent zero value.
 func (a *API) Do(ctx context.Context, method, path string, body any, out any) error {
 	var reader io.Reader
 	if body != nil {
@@ -341,10 +341,10 @@ func (a *API) Do(ctx context.Context, method, path string, body any, out any) er
 	// data is not there yet (the compliance integration's profiles
 	// before it reports). json.Unmarshal reports that as the bare
 	// "unexpected end of JSON input", which reads as Central never
-	// answering; the typed error names what the answer was, and the
-	// one poll that may treat it as a not-yet state branches on it.
+	// answering; the sentinel names the answer, and the one consumer
+	// that treats it as a not-yet state matches it with errors.Is.
 	if len(bytes.TrimSpace(b)) == 0 {
-		return &EmptyAnswerError{method: method, path: path}
+		return fmt.Errorf("%s %s: %w", method, path, ErrEmptyAnswer)
 	}
 	return json.Unmarshal(b, out)
 }
@@ -375,26 +375,12 @@ func IsConflict(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.status == http.StatusConflict
 }
 
-// EmptyAnswerError is a 200 answer whose body is empty (or whitespace
-// only): the request reached Central and Central accepted it, but no
-// payload came back to parse. The stackrox proof's profiles poll reads
-// this as the compliance integration not having reported yet; every
-// other caller fails on it.
-type EmptyAnswerError struct {
-	method string
-	path   string
-}
-
-func (e *EmptyAnswerError) Error() string {
-	return fmt.Sprintf("%s %s: the 200 answer carries no body", e.method, e.path)
-}
-
-// IsEmptyAnswer reports whether err is Central answering 200 with no
-// body to parse.
-func IsEmptyAnswer(err error) bool {
-	var empty *EmptyAnswerError
-	return errors.As(err, &empty)
-}
+// ErrEmptyAnswer is Central answering 200 with no body to parse: the
+// request reached Central and Central accepted it, but no payload
+// came back. Do wraps it with the call's method and path. The stackrox
+// proof's profiles wait reads it as the compliance integration not
+// having reported yet; every other caller fails on it.
+var ErrEmptyAnswer = errors.New("the 200 answer carries no body to parse")
 
 func truncateForError(s string) string {
 	const cap = 400

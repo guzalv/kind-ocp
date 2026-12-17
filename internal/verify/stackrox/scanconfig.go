@@ -2,7 +2,6 @@ package stackrox
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/stackrox/kind-ocp/internal/centralapi"
@@ -55,12 +54,10 @@ func clusterID(ctx context.Context, a *centralapi.API, name string) (string, err
 // clusterProfiles lists the compliance profiles Central knows for one
 // cluster — the compliance integration's report of what the cluster's
 // Compliance Operator carries. Until the integration has reported,
-// Central answers this call with an empty body; that answer reads as
-// "no profiles reported yet" (errProfilesNotReported) so the profiles
-// wait polls on it inside its bound, never failing it as a JSON parse
-// error that reads like a protocol failure. A parsed answer with zero
-// profiles is a different state: Central answered with content, it
-// just knows none.
+// Central answers this call with an empty body, which Do fails as an
+// error wrapping centralapi.ErrEmptyAnswer; the profiles wait reads
+// that as the not-yet state. A parsed answer with zero profiles is a
+// different state: Central answered with content, it just knows none.
 func clusterProfiles(ctx context.Context, a *centralapi.API, clusterID string) ([]string, error) {
 	var resp struct {
 		Profiles []struct {
@@ -68,9 +65,6 @@ func clusterProfiles(ctx context.Context, a *centralapi.API, clusterID string) (
 		} `json:"profiles"`
 	}
 	if err := a.Do(ctx, "GET", "/v2/compliance/profiles/cluster?cluster_id="+clusterID, nil, &resp); err != nil {
-		if centralapi.IsEmptyAnswer(err) {
-			return nil, errProfilesNotReported
-		}
 		return nil, err
 	}
 	names := make([]string, 0, len(resp.Profiles))
@@ -79,13 +73,6 @@ func clusterProfiles(ctx context.Context, a *centralapi.API, clusterID string) (
 	}
 	return names, nil
 }
-
-// errProfilesNotReported is the profiles call's empty 200 answer:
-// Central accepted the request, but the compliance integration has
-// not reported the cluster's profiles yet. Only the profiles read may
-// treat an empty answer this way — every other Central call still
-// fails on one.
-var errProfilesNotReported = errors.New("central answered the profiles call with an empty body — the compliance integration has not reported the cluster's profiles yet")
 
 // scanConfigRequest is the create body of one compliance scan
 // configuration: Central's v2 API shape. The proof sets no explicit
