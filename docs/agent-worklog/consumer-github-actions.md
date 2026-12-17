@@ -15,12 +15,12 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 Wishlist #4: consumers lacked a copyable multi-cluster example that collects diagnostics before deletion, a statement of what the self-test actually proves runs together, and an ownership boundary before broader adoption.
 
 ### How
-- The diagnostics step mirrors delete's guard (`if: always() && steps.kindocp.outputs.prefix != ''`) and cannot fail the job: `set -u` without `-e`, `|| true` per read, tolerates a missing kind-ocp binary and an empty/unparseable clusters output, and never prints kubeconfig file contents.
+- The standalone workflow has a `workflow_dispatch` trigger. The consumer probe stays strict and times out after 30 seconds. Diagnostics use the same cleanup guard, bound every external probe to 30 seconds, guard failures under GitHub's `bash -e`, and never print kubeconfig file contents.
 - The tested-together section states only verified facts from the self-test workflow: actions invoked from the checkout commit (nightly = default-branch HEAD, dispatch = selected ref), no `kind_ocp_version` set so the CLI comes from the input default (v0.4.4 in both actions at the time of writing); never a released action ref.
 - Ownership cites docs/maintenance.md (release cutting, consumer-actions bump procedure), SECURITY.md (maintainer triage, no SLA yet), and CODEOWNERS (maintainer for all paths). No invented owners or SLAs.
 
 ### Testing / verification
-Static only, per the round brief (docs-only; no clusters, docker, or self-test dispatch): example YAML parsed; `bash -n` and shellcheck clean on both run scripts; a stubbed harness ran the diagnostics script against a valid two-cluster map, empty output, unparseable output, and a missing binary — exit 0 in every case, no kubeconfig content printed. Ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS, and the action metadata.
+Static only, per the round brief (docs-only; no clusters, Docker, or self-test dispatch): actionlint, `bash -n`, and shellcheck passed. A harness with a simulated nonresponding API made diagnostics exit 0 promptly and the strict consumer fail promptly. Ownership claims traced to maintenance.md, SECURITY.md, CODEOWNERS, and the action metadata.
 
 ### Follow-ups
 - Per the merge protocol, any agent may mark PR #27 ready and squash-merge once all CI checks and the round's gates are green.

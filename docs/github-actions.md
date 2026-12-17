@@ -19,6 +19,8 @@ asset in your own step instead of using the actions, see
 [Install](../README.md#quick-start) in the README.
 
 ```yaml
+on: workflow_dispatch
+
 jobs:
   e2e:
     runs-on: ubuntu-latest
@@ -53,7 +55,7 @@ jobs:
           while IFS= read -r entry; do
             kubeconfig="$(jq -r '.kubeconfig' <<<"$entry")"
             context="$(jq -r '.context' <<<"$entry")"
-            kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes
+            timeout 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes
           done <<<"$entries"
       - name: Collect diagnostics before deletion
         # Same scope guard as delete: without the prefix output,
@@ -68,14 +70,13 @@ jobs:
         run: |
           set -u
           # Best effort by design: diagnostics observe a failing
-          # job, they never fail it or delay the delete below. No
-          # -e, and `|| true` on each read. kind-ocp can be missing
-          # from PATH (create can die before its install step) and
-          # the clusters output can be empty (create died
-          # mid-setup): the loop then has nothing to read. Paths
-          # and cluster state only, never kubeconfig file contents.
+          # Best effort: GitHub runs this shell with -e, so API
+          # commands are guarded and capped at 30 seconds. jq reads
+          # parse entries emitted below; empty or invalid output leaves
+          # no entries. Paths and cluster state only, never kubeconfig
+          # file contents.
           echo "== kind-ocp list (prefix: ${PREFIX}, state root: ${STATE_ROOT})"
-          kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" || true
+          timeout 30s kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" || true
           entries="$(jq -c 'to_entries[]' <<<"$CLUSTERS")" || entries=''
           while IFS= read -r entry; do
             [ -n "$entry" ] || continue
@@ -83,9 +84,9 @@ jobs:
             kubeconfig="$(jq -r '.value.kubeconfig' <<<"$entry")"
             context="$(jq -r '.value.context' <<<"$entry")"
             echo "== ${name}: nodes"
-            kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes -o wide || true
+            timeout 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes -o wide || true
             echo "== ${name}: pods"
-            kubectl --kubeconfig "$kubeconfig" --context "$context" get pods -A || true
+            timeout 30s kubectl --kubeconfig "$kubeconfig" --context "$context" get pods -A || true
           done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
