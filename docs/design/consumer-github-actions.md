@@ -95,6 +95,17 @@ local gate:
   `<RUNNER_TEMP>/kind-ocp-bin` and publish that directory through
   GITHUB_PATH: an ambient GOBIN must not decide where the binary
   lands or which one runs.
+- `use_release_binary` defaults to `false`, preserving the source
+  install. When true, setup-go is skipped and the opt-in step reuses
+  the repository's root `install.sh` — the same checksum-verifying
+  installer the README quickstart pipes to bash — with an explicit
+  `--version` and a runner-local `--bin-dir`. Any download or
+  verification failure stops the action; there is no fallback to
+  `go install`. `kind_ocp_version` must be one URL path (no `.`,
+  `..`, or empty segments) because the tag is interpolated into
+  install.sh's download URL, and the step clears an ambient
+  `KIND_OCP_INSTALL_BASE` so a calling workflow cannot redirect the
+  download.
 - `clusters` is composed by the action (`jq -c`) from
   `kind-ocp list` and `kind-ocp kubeconfig`, with `context` =
   `kind-<name>` (kind's naming invariant, asserted against live
@@ -117,9 +128,9 @@ local gate:
   against api.github.com, so a typo'd or drifted pin fails gating
   locally. `setup-go` runs with `cache: false`: the caller need
   not be a Go project.
-- `kind_ocp_version` names a released kind-ocp tag. The actions
-  build it from source with `go install`, so the input pin, not
-  the action ref's tag, decides which kind-ocp runs. Keep
+- `kind_ocp_version` names a released kind-ocp tag. Both install paths
+  use the input pin, not the action ref's tag, to select the kind-ocp
+  version that runs. Keep
   `kind_ocp_version` and `go_version` aligned between create and
   delete. Failure mode: a release's own embedded image pins can be
   garbage-collected upstream, and every fresh create through the
