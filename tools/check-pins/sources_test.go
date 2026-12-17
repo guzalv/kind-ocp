@@ -18,16 +18,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
-	"github.com/guzalv/kind-ocp/internal/layers/olm"
-	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
-	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
-	"github.com/guzalv/kind-ocp/internal/payload"
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
-	stackroxFamily "github.com/guzalv/kind-ocp/internal/verify/stackrox"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/examples/stackrox/chartpins"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/internal/layers/olm"
+	"github.com/stackrox/kind-ocp/internal/layers/openshiftapicrds"
+	"github.com/stackrox/kind-ocp/internal/layers/platformobjects"
+	"github.com/stackrox/kind-ocp/internal/payload"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
+	stackroxFamily "github.com/stackrox/kind-ocp/internal/verify/stackrox"
 )
 
 // Shared fixtures for the source-checker tests: canned upstream

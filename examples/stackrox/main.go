@@ -30,8 +30,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/centralapi"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/centralapi"
 )
 
 // Phase timeouts: fixed budgets, so a stalled phase fails with a clear

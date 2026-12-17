@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/layers"
+	"github.com/stackrox/kind-ocp/layers"
 )
 
 // Registration order is the apply order for profile "full"; pinned so

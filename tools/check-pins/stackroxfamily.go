@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/internal/verify/stackrox"
+	"github.com/stackrox/kind-ocp/internal/verify/stackrox"
 )
 
 // The StackRox consumer proof's master-build family source: the

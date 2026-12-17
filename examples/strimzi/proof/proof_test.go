@@ -22,10 +22,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
-	"github.com/guzalv/kind-ocp/examples/strimzi/workload"
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/testscratch"
+	"github.com/stackrox/kind-ocp/examples/strimzi/olm"
+	"github.com/stackrox/kind-ocp/examples/strimzi/workload"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/testscratch"
 )
 
 // The proof tests sit over one fake execer and, separately, over real

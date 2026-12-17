@@ -15,8 +15,8 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/olm"
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/examples/strimzi/olm"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // The custom resources the workloads live in, as resource paths: the

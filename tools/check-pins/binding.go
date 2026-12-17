@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
-	"github.com/guzalv/kind-ocp/internal/payload"
+	"github.com/stackrox/kind-ocp/internal/layers/machineconfig"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/internal/payload"
 )
 
 // The deployed-image binding (docs/PLAN.md §17's branch (d), the sol

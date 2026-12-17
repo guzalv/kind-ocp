@@ -31,7 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	"github.com/guzalv/kind-ocp/examples/strimzi/strimizipins"
+	"github.com/stackrox/kind-ocp/examples/strimzi/strimizipins"
 )
 
 //go:embed manifests/*.yaml

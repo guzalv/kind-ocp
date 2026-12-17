@@ -159,6 +159,51 @@ func TestDoCoversCentralSizedAnswers(t *testing.T) {
 	})
 }
 
+// A 200 answer with no body to parse fails as an error wrapping the
+// ErrEmptyAnswer sentinel, never as a silent zero value: the stackrox
+// proof's profiles wait matches the sentinel to read the not-yet
+// state, while every other caller keeps failing.
+func TestDoNamesAnEmpty200Answer(t *testing.T) {
+	serve := func(body []byte) *API {
+		t.Helper()
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(body)
+		}))
+		t.Cleanup(server.Close)
+		return &API{base: server.URL, password: "pw", client: server.Client()}
+	}
+	var out struct {
+		Profiles []struct {
+			Name string `json:"name"`
+		} `json:"profiles"`
+	}
+
+	for name, body := range map[string][]byte{
+		"zero-byte":  {},
+		"whitespace": []byte(" \n\t"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := serve(body).Do(context.Background(), http.MethodGet, "/v2/compliance/profiles/cluster", nil, &out)
+			if !errors.Is(err, ErrEmptyAnswer) {
+				t.Fatalf("Do on the empty 200 answer = %v, want an error wrapping ErrEmptyAnswer", err)
+			}
+			if !contains(err.Error(), "200") || !contains(err.Error(), "no body") {
+				t.Errorf("the error %q does not name the empty 200 answer", err)
+			}
+			if IsUnauthorized(err) || IsConflict(err) {
+				t.Errorf("the empty-answer error %v misreads as an unauthorized or conflict answer", err)
+			}
+		})
+	}
+
+	t.Run("a non-empty answer keeps the parse behavior", func(t *testing.T) {
+		err := serve([]byte("not json")).Do(context.Background(), http.MethodGet, "/v2/compliance/profiles/cluster", nil, &out)
+		if err == nil || errors.Is(err, ErrEmptyAnswer) {
+			t.Fatalf("Do on an unparseable non-empty answer = %v, want the unparseable answer to stay a parse error, not the empty-answer reading", err)
+		}
+	})
+}
+
 // mintCA mints one CA certificate; a peer whose certificate it did
 // not sign is a peer the client must not trust.
 func mintCA(t *testing.T) (caPEM []byte, ca *x509.Certificate, caKey *ecdsa.PrivateKey) {

@@ -17,7 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/guzalv/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
 // The custom-pool lifecycle: the consumer contract's own words, driven

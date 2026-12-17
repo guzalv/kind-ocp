@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/fscheck"
+	"github.com/stackrox/kind-ocp/internal/fscheck"
 )
 
 // restoreEnv snapshots the scratch-related environment and restores it

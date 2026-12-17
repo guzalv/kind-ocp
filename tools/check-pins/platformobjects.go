@@ -10,9 +10,9 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/guzalv/kind-ocp/assets"
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/layers/platformobjects"
+	"github.com/stackrox/kind-ocp/assets"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/layers/platformobjects"
 )
 
 // The platform-objects source: the managed content — the two upstream

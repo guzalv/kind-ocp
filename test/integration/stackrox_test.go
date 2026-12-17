@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/verify/stackrox"
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/verify/stackrox"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 // TestStackRoxSensorRoleDiscovery is the MCO roadmap item's increment

@@ -28,11 +28,11 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/kindocp"
 )
 
 // monitoringProfileLayers is everything the monitoring layer builds

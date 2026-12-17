@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/layers/olm"
+	"github.com/stackrox/kind-ocp/internal/layers/olm"
 )
 
 // callerTable builds one reviewed-digest table over the synthetic

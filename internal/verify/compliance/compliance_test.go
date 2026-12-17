@@ -27,7 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
 )
 
 // fakeAPIServer is an in-memory apiserver carrying the API surface the

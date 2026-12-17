@@ -35,9 +35,9 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
-	"github.com/guzalv/kind-ocp/internal/centralapi"
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/internal/centralapi"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
 )
 
 // clientsetFor loads the Central cluster's kubeconfig once and builds
@@ -185,21 +185,7 @@ func Prove(ctx context.Context, opts Options) error {
 
 	// The compliance integration active: Central knows the cluster's
 	// profiles, which the scan configuration's creation validates.
-	if err := kube.WaitForCondition(apiCtx, integrationActiveTimeout,
-		fmt.Sprintf("central to know the %s profile for cluster %s", scanProfile, opts.SensorClusterName),
-		fmt.Sprintf("the compliance integration never reported the %s profile to Central — the scan configuration cannot be created against it", scanProfile),
-		func(ctx context.Context) (bool, string) {
-			profiles, err := clusterProfiles(ctx, api, clusterID)
-			if err != nil {
-				return false, err.Error()
-			}
-			for _, profile := range profiles {
-				if profile == scanProfile {
-					return true, ""
-				}
-			}
-			return false, fmt.Sprintf("central knows %d profiles for the cluster, not %s", len(profiles), scanProfile)
-		}); err != nil {
+	if err := waitProfilesReported(apiCtx, api, clusterID, opts.SensorClusterName, integrationActiveTimeout); err != nil {
 		return err
 	}
 	log.Info("the compliance integration is active", "profile", scanProfile)
@@ -264,6 +250,37 @@ func Prove(ctx context.Context, opts Options) error {
 
 	// The custom-pool lifecycle: add, role-key change, remove.
 	return lifecycle.run(ctx, log)
+}
+
+// waitProfilesReported runs the proof's wait for the compliance
+// integration to report the scan profile to Central — the state the
+// scan configuration's creation validates against. Central answers
+// the profiles call with an empty body until the integration has
+// reported; the wait reads that answer (an error wrapping
+// centralapi.ErrEmptyAnswer) as a not-yet observation and keeps
+// polling inside the same bound, so a deadline that fires names the
+// real condition. timeout is a parameter only so the hermetic
+// regression can drive the same wait short; Prove always passes
+// integrationActiveTimeout.
+func waitProfilesReported(ctx context.Context, api *centralapi.API, clusterID, clusterName string, timeout time.Duration) error {
+	return kube.WaitForCondition(ctx, timeout,
+		fmt.Sprintf("central to know the %s profile for cluster %s", scanProfile, clusterName),
+		fmt.Sprintf("the compliance integration never reported the %s profile to Central — the scan configuration cannot be created against it", scanProfile),
+		func(ctx context.Context) (bool, string) {
+			profiles, err := clusterProfiles(ctx, api, clusterID)
+			if err != nil {
+				if errors.Is(err, centralapi.ErrEmptyAnswer) {
+					return false, "central answered the profiles call with an empty body — the compliance integration has not reported the cluster's profiles yet"
+				}
+				return false, err.Error()
+			}
+			for _, profile := range profiles {
+				if profile == scanProfile {
+					return true, ""
+				}
+			}
+			return false, fmt.Sprintf("central knows %d profiles for the cluster, not %s", len(profiles), scanProfile)
+		})
 }
 
 // checkSensorPod proves the proof's two preconditions, read from the

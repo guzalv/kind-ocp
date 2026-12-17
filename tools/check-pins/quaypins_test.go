@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
 )
 
 // checkQuayResult runs checkQuayPinsAgainst over one transport and

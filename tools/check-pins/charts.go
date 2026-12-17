@@ -11,7 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/guzalv/kind-ocp/examples/stackrox/chartpins"
+	"github.com/stackrox/kind-ocp/examples/stackrox/chartpins"
 )
 
 // The StackRox charts source: the chart repository's own index — the

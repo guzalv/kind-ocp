@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/guzalv/kind-ocp/internal/centralapi"
+	"github.com/stackrox/kind-ocp/internal/centralapi"
 )
 
 // The Central REST calls the proof makes beyond deployment: reading
@@ -53,8 +53,11 @@ func clusterID(ctx context.Context, a *centralapi.API, name string) (string, err
 
 // clusterProfiles lists the compliance profiles Central knows for one
 // cluster — the compliance integration's report of what the cluster's
-// Compliance Operator carries. An empty list means the integration
-// has not reported yet.
+// Compliance Operator carries. Until the integration has reported,
+// Central answers this call with an empty body, which Do fails as an
+// error wrapping centralapi.ErrEmptyAnswer; the profiles wait reads
+// that as the not-yet state. A parsed answer with zero profiles is a
+// different state: Central answered with content, it just knows none.
 func clusterProfiles(ctx context.Context, a *centralapi.API, clusterID string) ([]string, error) {
 	var resp struct {
 		Profiles []struct {

@@ -12,7 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/guzalv/kind-ocp/internal/centralapi"
+	"github.com/stackrox/kind-ocp/internal/centralapi"
 )
 
 // centralAPI is the example's Central surface: the shared connection

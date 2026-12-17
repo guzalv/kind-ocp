@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/layers/openshiftapicrds"
-	"github.com/guzalv/kind-ocp/internal/payload"
+	"github.com/stackrox/kind-ocp/internal/layers/openshiftapicrds"
+	"github.com/stackrox/kind-ocp/internal/payload"
 )
 
 // TestStableChannelDiscipline pins the channel rule: only a

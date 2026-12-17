@@ -7,15 +7,15 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/internal/layers/machineconfig"
-	"github.com/guzalv/kind-ocp/internal/layers/monitoring/monitoringpins"
-	"github.com/guzalv/kind-ocp/internal/layers/olm"
-	"github.com/guzalv/kind-ocp/internal/layers/routeshim"
-	"github.com/guzalv/kind-ocp/internal/layers/sccadmission"
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
-	"github.com/guzalv/kind-ocp/internal/payload"
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
-	"github.com/guzalv/kind-ocp/internal/verify/stackrox"
+	"github.com/stackrox/kind-ocp/internal/layers/machineconfig"
+	"github.com/stackrox/kind-ocp/internal/layers/monitoring/monitoringpins"
+	"github.com/stackrox/kind-ocp/internal/layers/olm"
+	"github.com/stackrox/kind-ocp/internal/layers/routeshim"
+	"github.com/stackrox/kind-ocp/internal/layers/sccadmission"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/internal/payload"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/internal/verify/stackrox"
 )
 
 // The digest-existence gate (review P1-1): every registry image

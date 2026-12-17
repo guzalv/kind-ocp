@@ -19,7 +19,7 @@ import (
 // have to change this test — the boundary is a decision, and decisions
 // get reviewed.
 func TestNothingImportsTheProofOutsideItsConsumers(t *testing.T) {
-	const self = "github.com/guzalv/kind-ocp/internal/verify/stackrox"
+	const self = "github.com/stackrox/kind-ocp/internal/verify/stackrox"
 	const repoRoot = "../../.."
 
 	var violations []string

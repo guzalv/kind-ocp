@@ -19,8 +19,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/guzalv/kind-ocp/internal/kube"
-	"github.com/guzalv/kind-ocp/internal/layers/serviceca"
+	"github.com/stackrox/kind-ocp/internal/kube"
+	"github.com/stackrox/kind-ocp/internal/layers/serviceca"
 )
 
 // DefaultCatalogServerImage is the digest-pinned image the proof's

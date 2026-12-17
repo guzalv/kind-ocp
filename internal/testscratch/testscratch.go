@@ -22,7 +22,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/guzalv/kind-ocp/internal/fscheck"
+	"github.com/stackrox/kind-ocp/internal/fscheck"
 )
 
 // Main is the TestMain for a package whose tests must be hermetic

@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/guzalv/kind-ocp/internal/verify/compliance"
+	"github.com/stackrox/kind-ocp/internal/verify/compliance"
 )
 
 // The CO-proof workload image pins source: the quay.io registry API,

@@ -16,10 +16,10 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
-	"github.com/guzalv/kind-ocp/config"
-	"github.com/guzalv/kind-ocp/internal/centralapi"
-	"github.com/guzalv/kind-ocp/internal/fscheck"
-	"github.com/guzalv/kind-ocp/kindocp"
+	"github.com/stackrox/kind-ocp/config"
+	"github.com/stackrox/kind-ocp/internal/centralapi"
+	"github.com/stackrox/kind-ocp/internal/fscheck"
+	"github.com/stackrox/kind-ocp/kindocp"
 	"gopkg.in/yaml.v3"
 )
 
