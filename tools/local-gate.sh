@@ -100,15 +100,12 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-# The actions live under action/ while staged and under
-# .github/actions/ after the MOVE.md handoff; support both so this
-# gate survives the move unchanged.
-ACTIONS_DIR="$REPO/action"
-SELF_TEST_YML="$ACTIONS_DIR/self-test.yaml"
-if [ ! -d "$ACTIONS_DIR/create" ]; then
-  ACTIONS_DIR="$REPO/.github/actions"
-  SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
-fi
+# The MOVE.md handoff landed: the actions and the self-test live in
+# the live tree, and nothing remains under action/. The gate checks
+# exactly the files GitHub runs; a leftover action/create directory
+# must not flip it onto a layout GitHub no longer runs.
+ACTIONS_DIR="$REPO/.github/actions"
+SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
 # The self-test change was staged under tools/ci/ while .github was
 # owner-session-only; the placement git mv removed that copy, so the
 # placed file resolved above is the one this gate checks. Any entry

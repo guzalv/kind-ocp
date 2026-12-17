@@ -1196,6 +1196,7 @@ docs/agent-worklog/ (rules: docs/README.md).
   - [x] F2 — placement: owner-session `git mv` of the staged copy into `.github/workflows/action-self-test.yaml` (byte-identical), guard flipped to the placed file alone (a staging leftover or reappearance is a refusal naming both paths, as readCIWorkflow enforces for ci.yaml).
   - [ ] F3 — pre-dispatch local sabotage proof on this VM (prefix `hs-`, node-labels profile): drop the master label from one node, `kind-ocp verify` exits 1 with the node-labels FAIL row, delete leaves no containers, no list rows, no state dir — recorded in the worklog; then hosted evidence: one `workflow_dispatch` run from the PR branch, green, recording the run URL, the FAIL row, the failed step's outcome, and clean teardown asserts in the worklog; only if the hosted run shows budget pressure, retune `timeout-minutes` (a change moves the guard's pin in the same commit).
   - Named followup: Hosted LB-traffic proof (runner→LB Service, cross-cluster pod→LB Service) — blocked on the cloud-provider-kind companion action landing on main (wishlist item 2; its round's commits were still unpushed 2026-12-17).
+  - Named followup: the placed workflow's `# Staged copy:` header block still tells maintainers the gate and guard prefer the staging copy — stale (inverted) since the F2 flip. A comment-only owner-session fix (`.github` is protected; no guard pins move, no behavior change) closes it.
 
 ## 8. Consumer GitHub Actions — design record
 

@@ -11,11 +11,11 @@ package integration
 // failure-cleanup content was authored at an unprotected staging
 // path, tools/ci/action-self-test-staging.yaml — never
 // tools/ci/workflow-staging.yaml, ci.yaml's reserved slot, which
-// readCIWorkflow refuses any entry at — until the owner session
-// moved it into place with a git mv that removed the staging copy.
-// A staging copy that exists — left over or reintroduced — is a
-// readSelfTestWorkflow refusal naming both paths: never a silent
-// shadow of the file GitHub runs.
+// the shared readPlacedWorkflow reader refuses any entry at — until
+// the owner session moved it into place with a git mv that removed
+// the staging copy. A staging copy that exists — left over or
+// reintroduced — is a readPlacedWorkflow refusal naming both paths:
+// never a silent shadow of the file GitHub runs.
 //
 // The contract itself, fail-closed. One ordered projection
 // (selfTestSteps) pins the step sequence — exact names, ids, action
@@ -55,7 +55,6 @@ package integration
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -198,33 +197,6 @@ type selfTestShape struct {
 	Jobs        map[string]selfTestJobShape `yaml:"jobs"`
 }
 
-// readSelfTestWorkflow returns the self-test workflow bytes the guard
-// validates: the placed file, .github/workflows/action-self-test.yaml
-// — the one GitHub runs. Any entry at the pre-placement authoring
-// path — a file, a directory, even a dangling symlink, which a read
-// would report as absence — is a refusal naming both paths, whether
-// the placed file exists or not: the placement git mv removed the
-// staging copy, so an entry there now is a leftover or a
-// reappearance that must never silently shadow the live workflow.
-// The probe is os.Lstat, so only a clean ErrNotExist falls through;
-// any other lookup error is the same refusal, also naming both
-// paths. Neither file present is an error naming both paths: the
-// guard must never pass vacuously on a missing workflow. The staged
-// body is never returned.
-func readSelfTestWorkflow(staged, placed string) ([]byte, error) {
-	if _, err := os.Lstat(staged); err == nil {
-		return nil, fmt.Errorf("an entry exists at the staging path %s — the placement removed that path, and an entry there must never shadow the placed workflow %s", staged, placed)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("checking the staging path %s: %v — refusing to guard the placed workflow %s while the check fails", staged, err, placed)
-	}
-	if body, err := os.ReadFile(placed); err == nil {
-		return body, nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("reading %s: %v", placed, err)
-	}
-	return nil, fmt.Errorf("no self-test workflow to guard: neither the staged %s nor the placed %s exists — the placed file must", staged, placed)
-}
-
 // bashSyntaxError parses one run: script through `bash -n` and
 // returns "" when it parses. A missing bash is reported as an error —
 // fail closed, the stance requireMake takes for the Makefile
@@ -247,7 +219,7 @@ func bashSyntaxError(script string) string {
 // checkSelfTestContract asserts the whole contract and returns every
 // violation it finds. It takes the workflow's bytes so the mutation
 // test can feed deliberate breaks; the real-files test passes the
-// placed workflow readSelfTestWorkflow resolves.
+// placed workflow readPlacedWorkflow resolves.
 func checkSelfTestContract(body string) []string {
 	var violations []string
 	addf := func(format string, args ...any) {
@@ -385,10 +357,10 @@ func checkSelfTestContract(body string) []string {
 }
 
 // TestSelfTestContractHolds pins the self-test workflow — the placed
-// file readSelfTestWorkflow resolves — to the failure-cleanup
+// file readPlacedWorkflow resolves — to the failure-cleanup
 // contract.
 func TestSelfTestContractHolds(t *testing.T) {
-	body, err := readSelfTestWorkflow(selfTestStagedPath, selfTestPlacedPath)
+	body, err := readPlacedWorkflow(selfTestStagedPath, selfTestPlacedPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,84 +369,15 @@ func TestSelfTestContractHolds(t *testing.T) {
 	}
 }
 
-// TestSelfTestResolutionPaths pins the placed-file-only resolution
-// against temp directories instead of the repository's real files: a
-// staging copy is a refusal naming both paths whether the placed
-// file exists (the shadow shape) or not, the placed file alone
-// serves, and neither present fails the same way. The staging probe
-// is pinned beyond a plain file: a dangling symlink (a read would
-// report absence) and a directory are refusals too — only a missing
-// entry falls through.
-func TestSelfTestResolutionPaths(t *testing.T) {
-	dir := t.TempDir()
-	staged := filepath.Join(dir, "action-self-test-staging.yaml")
-	placed := filepath.Join(dir, "action-self-test.yaml")
-
-	refusalMustNameBoth := func(state string) {
-		t.Helper()
-		body, err := readSelfTestWorkflow(staged, placed)
-		if err == nil {
-			t.Fatalf("%s: the resolution served a body — it must refuse: body=%q", state, body)
-		}
-		if len(body) != 0 {
-			t.Errorf("%s: a refusal must return no body: body=%q", state, body)
-		}
-		for _, path := range []string{staged, placed} {
-			if !strings.Contains(err.Error(), path) {
-				t.Errorf("%s: the refusal must name %s: %v", state, path, err)
-			}
-		}
-	}
-
-	if err := os.WriteFile(staged, []byte("staged body\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	refusalMustNameBoth("with the staging copy alone")
-
-	if err := os.WriteFile(placed, []byte("placed body\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	refusalMustNameBoth("with a staging copy beside the placed workflow")
-
-	if err := os.Remove(staged); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(dir, "nothing-at-this-target"), staged); err != nil {
-		t.Fatal(err)
-	}
-	refusalMustNameBoth("with a dangling staging symlink beside the placed workflow")
-
-	if err := os.Remove(staged); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(staged, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	refusalMustNameBoth("with a directory at the staging path")
-
-	if err := os.Remove(staged); err != nil {
-		t.Fatal(err)
-	}
-	body, err := readSelfTestWorkflow(staged, placed)
-	if err != nil || string(body) != "placed body\n" {
-		t.Fatalf("with the staging copy gone the placed file must serve: body=%q err=%v", body, err)
-	}
-
-	if err := os.Remove(placed); err != nil {
-		t.Fatal(err)
-	}
-	refusalMustNameBoth("with neither file")
-}
-
 // TestSelfTestContractMutations proves every invariant the contract
 // check asserts actually bites: each case is a deliberate break of
-// the workflow readSelfTestWorkflow serves — the real file, not a
+// the workflow readPlacedWorkflow serves — the real file, not a
 // fixture, so the mutations cannot drift from what they guard — and
 // the check must refuse it naming the broken invariant. A case whose
 // anchors no longer match the file is caught too, so the table's
 // anchors cannot rot silently.
 func TestSelfTestContractMutations(t *testing.T) {
-	body, err := readSelfTestWorkflow(selfTestStagedPath, selfTestPlacedPath)
+	body, err := readPlacedWorkflow(selfTestStagedPath, selfTestPlacedPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,7 +437,7 @@ func TestSelfTestContractMutations(t *testing.T) {
 }
 
 // selfTestStepRun returns the run: script of the named step in the
-// workflow body readSelfTestWorkflow serves, decoded through the
+// workflow body readPlacedWorkflow serves, decoded through the
 // same projection the contract check uses (selfTestShape) — never a
 // second, drifting one.
 func selfTestStepRun(t *testing.T, body []byte, stepName string) string {
@@ -575,7 +478,7 @@ func selfTestStepRun(t *testing.T, body []byte, stepName string) string {
 // record the failed step outcome before the diagnostics step reads
 // it, and only the real two-step shape proves that.
 func TestSelfTestVerifyConfinement(t *testing.T) {
-	body, err := readSelfTestWorkflow(selfTestStagedPath, selfTestPlacedPath)
+	body, err := readPlacedWorkflow(selfTestStagedPath, selfTestPlacedPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -639,7 +542,7 @@ func TestSelfTestVerifyConfinement(t *testing.T) {
 }
 
 // TestSelfTestDiagnosticsScript runs the diagnostics step's actual
-// script — extracted from the workflow readSelfTestWorkflow serves —
+// script — extracted from the workflow readPlacedWorkflow serves —
 // against synthetic verify logs, so the publication contract is
 // proven, not just pinned:
 //   - the evidence binds to ONE FAIL row: the sabotaged cluster, the
@@ -652,7 +555,7 @@ func TestSelfTestVerifyConfinement(t *testing.T) {
 //   - on success only the matched row is published, neutralized
 //     through lib.sh's ko_neutralize_log (the kind-ocp| prefix).
 func TestSelfTestDiagnosticsScript(t *testing.T) {
-	body, err := readSelfTestWorkflow(selfTestStagedPath, selfTestPlacedPath)
+	body, err := readPlacedWorkflow(selfTestStagedPath, selfTestPlacedPath)
 	if err != nil {
 		t.Fatal(err)
 	}
