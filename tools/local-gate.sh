@@ -84,8 +84,11 @@
 #             through the create action's own scripts, the output
 #             contract, verify-failure propagation, delete, clean
 #   failure C: a create killed mid-run (its own process group only)
-#             still exposed prefix/state_root; a self-sufficient
-#             delete cleans the half-created prefix
+#             still exposed prefix/state_root; the v0.4.4 delete
+#             contract refuses the half-created prefix (no state
+#             record, so no ownership proof: the refusal names the
+#             prefix, deletes nothing, offers --recover), and the
+#             documented --recover path cleans it
 #   spaced  D: a state root containing a space keeps the clusters
 #             JSON valid and usable
 #
@@ -600,14 +603,21 @@ run_create_action() {
   done
 }
 
-# run_delete_action WORK PREFIX STATE_ROOT — the delete action's
-# run steps, in DELETE_RUN_STEPS order (the single source of the
-# call sequence, as with run_create_action), from a fresh step
-# context (empty GITHUB_PATH, so kind-ocp resolves only through
-# the delete action's own install step), fed like the consumer's
-# if: always() pattern: create's outputs as inputs.
+# run_delete_action WORK PREFIX STATE_ROOT [EXPECT_REFUSAL] — the
+# delete action's run steps, in DELETE_RUN_STEPS order (the single
+# source of the call sequence, as with run_create_action), from a
+# fresh step context (empty GITHUB_PATH, so kind-ocp resolves only
+# through the delete action's own install step), fed like the
+# consumer's if: always() pattern: create's outputs as inputs.
+# EXPECT_REFUSAL (any non-empty value) flips the last step's
+# expectation: the v0.4.4 ownership contract makes "Delete the
+# clusters" fail on a half-created prefix (its containers match the
+# generated shape but carry no state record, so no ownership proof),
+# so the step runs tagged "refused-" and must exit non-zero — the
+# function dies when the step instead succeeds.
 run_delete_action() {
-  local work="$1" prefix="$2" state_root="$3" yml="$DELETE_YML" version go_version use_release_binary step
+  local work="$1" prefix="$2" state_root="$3" expect_refusal="${4:-}" \
+    yml="$DELETE_YML" version go_version use_release_binary step
   CURRENT_RUN_ID="${RUN_ID}9"
   fresh_work "$work"
   version="$(declared_default "$yml" kind_ocp_version)" || return 1
@@ -628,9 +638,15 @@ run_delete_action() {
           || die "the delete action failed at '$step' (see the step log above)"
         ;;
       "Delete the clusters")
-        run_step delete "$step" "$work" "" \
-          "INPUT_PREFIX=$prefix" "INPUT_STATE_ROOT=$state_root" \
-          || die "the delete action failed at '$step' (see the step log above)"
+        local rc=0
+        run_step delete "$step" "$work" "${expect_refusal:+refused-}" \
+          "INPUT_PREFIX=$prefix" "INPUT_STATE_ROOT=$state_root" || rc=$?
+        if [ -n "$expect_refusal" ]; then
+          [ "$rc" -ne 0 ] \
+            || die "the delete step succeeded where the v0.4.4 contract refuses: a half-created prefix carries no ownership proof"
+          return 0
+        fi
+        [ "$rc" -eq 0 ] || die "the delete action failed at '$step' (see the step log above)"
         ;;
       *)
         die "delete step '$step' has no driver branch — the gate's recorded call sequence is stale"
@@ -1453,7 +1469,7 @@ gate_e2e() {
 
 gate_failure() {
   local work="$GATE_ROOT/failure" rid="${RUN_ID}2"
-  echo "=== failure: kill a create mid-run; a self-sufficient delete must clean the half-created prefix"
+  echo "=== failure: kill a create mid-run; delete must refuse the half-created prefix, then --recover must clean it"
   # Backgrounded in its own process group (set -m), so the kill
   # below reaches exactly the run this gate started — nothing else
   # on the daemon that happens to match a kind-ocp command line.
@@ -1515,9 +1531,37 @@ gate_failure() {
   [ -e "$work/runner-temp/kind-ocp/$prefix" ] || die "no half-created state dir to clean"
   pass "half-created prefix is real (containers + state) and scope outputs were exposed"
 
-  # Delete self-sufficiently: fresh step context, kind-ocp resolving
-  # only through the delete action's own install step.
-  run_delete_action "$GATE_ROOT/failure-delete" "$prefix" "$work/runner-temp/kind-ocp"
+  # Delete self-sufficiently through the delete action's own scripts:
+  # fresh step context, kind-ocp resolving only through its install
+  # step. The v0.4.4 ownership contract refuses the half-created
+  # prefix — its containers match the generated shape but carry no
+  # state record, so no ownership proof — deleting nothing.
+  local dwork="$GATE_ROOT/failure-delete"
+  run_delete_action "$dwork" "$prefix" "$work/runner-temp/kind-ocp" expect-refusal
+  # Array assignment is where bash pathname-expands the pattern (an
+  # ordinary assignment would keep it literal).
+  local refused=("$dwork/logs/"*refused*.log)
+  [ -f "${refused[0]}" ] \
+    || die "no refused delete step log under $dwork/logs (expected *refused*.log)"
+  grep -qF -- "--recover" "${refused[@]}" \
+    || die "the delete refusal does not offer --recover"
+  grep -qF "$prefix" "${refused[@]}" \
+    || die "the delete refusal does not name the prefix $prefix"
+  names="$(docker ps -a --format '{{.Names}}')" \
+    || die "docker ps failed while proving the refused delete deleted nothing"
+  grep -q "^${prefix}-" <<<"$names" \
+    || die "the refused delete removed the half-created containers"
+  [ -e "$work/runner-temp/kind-ocp/$prefix" ] \
+    || die "the refused delete removed the half-created state dir"
+  pass "plain delete refused the half-created prefix (names it, offers --recover, deletes nothing)"
+
+  # The documented recovery path: --recover waives the proof and
+  # removes the half-created prefix. kind-ocp resolves through the
+  # refused run's own install (the work's PATH), as assert_clean
+  # does.
+  PATH="$(gate_path "$dwork")" kind-ocp delete --recover --config '' \
+    --prefix "$prefix" --state-root "$work/runner-temp/kind-ocp" \
+    || die "kind-ocp delete --recover failed on the half-created prefix"
   assert_clean "$work" "$prefix" "$work/runner-temp/kind-ocp"
 }
 
@@ -1550,7 +1594,7 @@ gate_spaced() {
 }
 
 usage() {
-  sed -n '2,97p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,100p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-}" in
