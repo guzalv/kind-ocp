@@ -65,11 +65,14 @@ the hosted-Linux proof):
   cluster, the `layer:node-labels` check, the FAIL status, and the
   missing-master detail — a split match (the FAIL row from one
   cluster, the missing-label text from another's) does not satisfy
-  it. On success only the matched row is published, neutralized
-  through lib.sh's `ko_neutralize_log` (the step sources lib.sh
-  through an `ACTION_LIB` env mapping, like the actions' own run
-  steps); on a missing row the checked log is dumped, neutralized,
-  for actionable diagnostics.
+  it. The capture never crosses to a step log on any branch: verify
+  details are free-form tool output (they can quote Kubernetes API
+  errors verbatim), and the three-literal credential scan is a
+  fail-closed canary on the product, not a redaction — so the step
+  publishes only fixed strings over the validated prefix and the
+  known check and label, on success and on every refusal alike
+  (security review 2026-12-17; the earlier shape replayed the
+  capture, neutralized, on a missing row).
 - Fail-closed (runs only on `sabotage.outcome == 'success'` and a
   non-failure verify outcome): a sabotage that fails to fail verify
   reddens the job — the one unacceptable outcome is a false green.
@@ -105,8 +108,11 @@ survives to the step, the step's own log stays empty, and both
 streams land in the runner-local capture, so a tee or a
 failure-time replay of the capture fails it — and
 `TestSelfTestDiagnosticsScript` runs the diagnostics step against
-synthetic logs (single-row binding, check-before-publish,
-neutralized publication).
+synthetic logs (single-row binding, fixed-string publication — the
+capture never crosses to the step log on any branch, so a synthetic
+Kubernetes API error carrying none of the blocked markers stays
+private) and `TestSelfTestFalseGreenRefusal` proves the fail-closed
+step's exit status, which no hosted run reaches.
 
 ## Decisions
 

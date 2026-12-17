@@ -4,6 +4,72 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-17 — Security rework: fixed-string diagnostics publication (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
+
+**Status:** Landed on the round branch  **Commits:** security rework (this entry's change set) + owner-session `git mv` placement
+
+### What
+- The security gate (medium, on head 3250a77): the diagnostics
+  assert could publish free-form verify output to the job log — it
+  replayed the whole capture on a missing row and printed the
+  matched row on success; the three-literal credential scan is not
+  redaction, and v0.4.4's verify details quote Kubernetes API
+  errors verbatim.
+- The step now publishes only fixed strings over the validated
+  prefix and the known check and label, on every branch: success
+  echoes `failure diagnostics hold: one FAIL row binds cluster
+  <prefix>-1 …`; a missing row refuses with the fixed reason
+  (verify's FAIL-row contract changed, or the sabotage missed) and
+  never the capture; the credential scan stays as a fail-closed
+  canary on the product (fixed refusal message). The
+  `ko_neutralize_log` sourcing and the `ACTION_LIB` env mapping are
+  gone — nothing published needs neutralizing.
+- Review P2 folded in: `TestSelfTestFalseGreenRefusal` executes the
+  fail-closed step's script and proves its exit status (1) — the
+  one outcome no hosted run reaches (the sabotage genuinely fails
+  verify). Joined SHARD_1_TESTS in the same commit.
+- Review P3 + the room's citation nit folded in: PLAN drops the
+  stale-header named followup (3250a77 closed it) and F3's Done note
+  carries the re-proof run 50122829907.
+
+### Why
+Verify output is tool output at a trust boundary: its detail is
+free-form (Kubernetes API errors verbatim) and cannot be validated
+by a three-literal scan. GitHub job logs are the publication
+surface, so the step's contract is "nothing from the file reaches
+the log, ever" — fixed strings only. Teardown (`if: always()`
+delete + deletion asserts) and the artifact ban are untouched.
+
+### How
+`.github` stays owner-session-only: the fixed workflow content is
+staged at `tools/ci/action-self-test-staging.yaml` (the placement
+vehicle, exactly F1/bc5c0ea's mechanism; the guard and gate refuse
+a staging entry by design until the owner session's `git mv -f`
+removes it) and the owner session moves it over the placed file
+byte-identically. The guard tests assert the post-placement state.
+
+### Testing / verification
+- Probe tree (worktree at the security-rework commit with the staged
+  content placed): untagged `go test ./test/integration/`, the
+  tagged `^TestSelfTest|^TestCIContract|^TestPlacedWorkflow` suite,
+  `local-gate.sh yaml`, actionlint, `make lint`, gofmt, `go vet` —
+  all green. TestSelfTestDiagnosticsScript now forbids the synthetic
+  Kubernetes API error (no blocked marker) on both the success and
+  mismatch branches, and forbids `kind-ocp|` outright — the old
+  replay-the-capture shape fails the new forbids.
+- The staged window behaves as designed: with the staging entry
+  present, TestSelfTestContractHolds and the gate refuse naming both
+  paths; the refusal clears with the placement.
+- Hosted re-proof pending the placement: one `workflow_dispatch`
+  after the owner move re-records the failure-leg evidence (the
+  published diagnostic is now the fixed line).
+
+### Follow-ups
+- Hosted dispatch on the placed security-rework head, recording the
+  fixed-line diagnostic, before PR #28 leaves draft.
+- LB-traffic legs stay blocked on the cloud-provider-kind companion
+  action (wishlist item 2, still absent from main 2026-12-17).
+
 ## 2026-12-17 — Main integration: #31's release-binary opt-in through the failure leg (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
 
 **Status:** Landed on the round branch  **Commits:** `d70ff41` (merge of main `1c308e9`), then the merge of main `e1c49a8` (#30, #29) in the same entry

@@ -1,0 +1,249 @@
+# kind-ocp action self-test (docs/PLAN.md §7-§8): consumes the
+# create/delete composite actions end to end on an ephemeral
+# ubuntu-latest runner — the Linux-runner proof the local gate
+# (tools/local-gate.sh, macOS + Docker Desktop) cannot provide.
+# Dispatch and nightly only: it creates two full-profile clusters
+# (the scc-admission layer's webhook image build included) and costs
+# real runner minutes.
+#
+# Security posture, fixed by review and shared with ci.yaml:
+#   - Every action is SHA-pinned to the commit the version comment
+#     names; a floating tag cannot change what runs here.
+#   - Workflow-level permission grant is `contents: read` and no job
+#     grants more; the job holds no secrets and writes nothing.
+#   - Dispatch and schedule only — no pull_request (and never
+#     pull_request_target), so no untrusted code path reaches this
+#     workflow.
+#   - Runners are GitHub-hosted and therefore ephemeral; the job
+#     needs nothing from this repository beyond its code.
+#
+# Failure-cleanup leg (docs/design/consumer-github-actions.md): after
+# the green-path asserts the job sabotages one node's master role
+# label, re-runs kind-ocp verify — which must genuinely fail; the
+# failed step outcome is GitHub's own record while continue-on-error
+# keeps the nightly green. kind-ocp verify's output lands in a
+# runner-local file and never crosses to a step log, on any branch:
+# the detail is free-form tool output (it can quote Kubernetes API
+# errors verbatim), so the diagnostics step publishes only fixed
+# strings over the validated prefix and the known check and label —
+# one FAIL row must bind the sabotaged cluster, the node-labels
+# check, and the missing label, and a three-literal credential scan
+# fails the step closed first (a canary on the product, never a
+# redaction and never a publication gate). The delete step below
+# still runs under if: always(): teardown after a mid-job failure.
+# No artifact steps: the raw failure output never leaves the runner.
+#
+# Placed workflow: .github is owner-session-only, so rounds stage
+# changes under tools/ci/ and an owner session moves them here
+# byte-identical (tools/ci/workflow-staging.yaml is ci.yaml's
+# reserved slot, never this file's). The local gate and
+# test/integration's self-test contract guard read this placed file
+# alone: any entry at the staging path (file, directory, or symlink)
+# is a refusal naming both paths — a staged copy never shadows this
+# one.
+
+name: action-self-test
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Nightly at 04:41 UTC: a quiet, arbitrary minute offset from
+    # ci.yaml's 04:17 so the two never collide on a runner burst.
+    - cron: "41 4 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    name: action self-test (create, consume, delete)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing after the checkout needs the token; leaving it out
+          # keeps it off the runner and out of the job's git config.
+          persist-credentials: false
+
+      - name: Create the clusters
+        id: create
+        uses: ./.github/actions/create
+        with:
+          count: '2'
+          # full exercises the scc-admission webhook image build (the
+          # docker/buildx path) on top of the plain kind lifecycle.
+          profile: full
+          # The opt-in install path this workflow proofs: the binary
+          # attached to kind_ocp_version, checksum-verified against
+          # that release's SHA256SUMS, no go install fallback.
+          use_release_binary: 'true'
+
+      - name: Assert the create output
+        # Runs only when create succeeded (the default condition);
+        # every later step is responsible for its own if: always().
+        env:
+          CLUSTERS: ${{ steps.create.outputs.clusters }}
+          PREFIX: ${{ steps.create.outputs.prefix }}
+          STATE_ROOT: ${{ steps.create.outputs.state_root }}
+        run: |
+          set -euo pipefail
+          # The output parses as JSON and carries exactly two clusters.
+          test "$(jq 'length' <<<"$CLUSTERS")" -eq 2
+          # Values are paths and contexts, never credential content:
+          # exactly the two documented keys, and no kubeconfig fields.
+          # (An explicit failing branch, not `! grep`: with set -e a
+          # negated command never fails the step.)
+          jq -e 'to_entries | all(.value | (keys | sort) == ["context", "kubeconfig"])' <<<"$CLUSTERS" >/dev/null
+          if grep -Eq 'client-certificate-data|client-key-data|token:' <<<"$CLUSTERS"; then
+            echo "the clusters output carries credential-looking content" >&2
+            exit 1
+          fi
+          # Keys are exactly the clusters kind-ocp lists (kind-ocp is
+          # on PATH: the create action's GITHUB_PATH write).
+          listed="$(kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" | awk 'NR>1 {print $1}' | sort)"
+          test "$listed" = "$(jq -r 'keys[]' <<<"$CLUSTERS" | sort)"
+          # Every kubeconfig exists and serves its context with all
+          # nodes Ready. Names are [a-z0-9-]+, so word splitting over
+          # the keys is safe; paths and contexts stay quoted.
+          for name in $(jq -r 'keys[]' <<<"$CLUSTERS"); do
+            kubeconfig="$(jq -r --arg name "$name" '.[$name].kubeconfig' <<<"$CLUSTERS")"
+            context="$(jq -r --arg name "$name" '.[$name].context' <<<"$CLUSTERS")"
+            test -f "$kubeconfig"
+            nodes="$(kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes --no-headers)"
+            total="$(wc -l <<<"$nodes" | tr -d '[:space:]')"
+            ready="$(awk '$2 == "Ready"' <<<"$nodes" | wc -l | tr -d '[:space:]')"
+            test "$total" -gt 0
+            test "$ready" -eq "$total"
+          done
+
+      - name: Sabotage one node's master role label
+        id: sabotage
+        env:
+          CLUSTERS: ${{ steps.create.outputs.clusters }}
+        run: |
+          set -euo pipefail
+          # The local gate's e2e sabotage model, on the hosted runner:
+          # drop node-role.kubernetes.io/master from the first
+          # cluster's first node. The node-labels verify check fails
+          # on exactly this deviation, so the next step's failure is
+          # deterministic and its FAIL row identifiable.
+          name="$(jq -r 'keys[0]' <<<"$CLUSTERS")"
+          kubeconfig="$(jq -r --arg name "$name" '.[$name].kubeconfig' <<<"$CLUSTERS")"
+          context="$(jq -r --arg name "$name" '.[$name].context' <<<"$CLUSTERS")"
+          node="$(kubectl --kubeconfig "$kubeconfig" --context "$context" get nodes -o name | head -1 | cut -d/ -f2)"
+          kubectl --kubeconfig "$kubeconfig" --context "$context" label node "$node" node-role.kubernetes.io/master- >/dev/null
+          echo "dropped node-role.kubernetes.io/master from node $node of cluster $name"
+
+      - name: Verify the sabotaged prefix (expected to fail)
+        id: sabotage-verify
+        # The failure must be REAL: this step runs kind-ocp verify and
+        # fails with the tool's own exit status, so GitHub records a
+        # failed step outcome ahead of the delete step below.
+        # continue-on-error keeps that failure from reddening the
+        # nightly; the two steps after it turn the outcome into
+        # assertions. The output lands in a runner-local file, not
+        # the step log: nothing from it is published until the
+        # diagnostics step has checked it.
+        continue-on-error: true
+        env:
+          PREFIX: ${{ steps.create.outputs.prefix }}
+          STATE_ROOT: ${{ steps.create.outputs.state_root }}
+        run: |
+          set -euo pipefail
+          # kind-ocp is on PATH through the create action's
+          # GITHUB_PATH write; --config '' keeps the run independent
+          # of any ambient KIND_OCP_CONFIG. Under set -e the step
+          # fails with kind-ocp verify's own exit status; the
+          # redirect sends every row to the runner-local file the
+          # diagnostics step checks, so nothing reaches this step's
+          # log unchecked.
+          kind-ocp verify --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" >"${RUNNER_TEMP:?RUNNER_TEMP is not set}/sabotage-verify.log" 2>&1
+
+      - name: Assert the verify-failure diagnostics
+        # Runs only when the verify step genuinely failed — the
+        # outcome is GitHub's own record, not an inverted rc assert.
+        if: always() && steps.sabotage-verify.outcome == 'failure'
+        env:
+          PREFIX: ${{ steps.create.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:?RUNNER_TEMP is not set}/sabotage-verify.log"
+          test -s "$log" || { echo "the failed verify step left no output" >&2; exit 1; }
+          # The capture never crosses to this step's log, on any
+          # branch: verify's detail is free-form tool output (it can
+          # quote Kubernetes API errors verbatim), and a three-literal
+          # scan is not redaction. Every line this step prints is a
+          # fixed string over PREFIX (validated [a-z0-9-]+ by the
+          # create action) and the known check and label. The
+          # credential scan stays a fail-closed canary on the
+          # product: its refusal echoes a fixed message, never the
+          # file.
+          if grep -Eq 'client-certificate-data|client-key-data|token:' "$log"; then
+            echo "the verify failure output carries credential-looking content" >&2
+            exit 1
+          fi
+          # ONE row binds the evidence: the sabotaged cluster, the
+          # node-labels check, the FAIL status, and the missing
+          # master label. PREFIX is [a-z0-9-]+ (validated by the
+          # create action), so the anchor carries no regex
+          # metacharacters; a FAIL row for the cluster with any
+          # other detail, or the missing-label text on any other
+          # row, does not match.
+          if ! grep -Eq "^${PREFIX}-1[[:space:]]+layer:node-labels[[:space:]]+FAIL[[:space:]].*node-role\.kubernetes\.io/master label missing" "$log"; then
+            echo "no FAIL row binds cluster ${PREFIX}-1, the layer:node-labels check, and the missing master label — either verify's FAIL row contract changed or the sabotage missed; the raw verify output stays on the runner" >&2
+            exit 1
+          fi
+          echo "failure diagnostics hold: one FAIL row binds cluster ${PREFIX}-1, the layer:node-labels check, and the missing master label; the capture stays on the runner"
+
+      - name: Refuse a sabotage that failed to fail verify
+        # Fail-closed: this step runs only in the false-green shape —
+        # the sabotage succeeded but verify passed — and reddens the
+        # job. A failed or skipped sabotage never reaches it (the job
+        # is already red), and the delete step still cleans up.
+        if: always() && steps.sabotage.outcome == 'success' && steps.sabotage-verify.outcome != 'failure'
+        run: |
+          echo "kind-ocp verify passed after the master-label sabotage — the failure leg proved nothing: either the sabotage no longer breaks the node-labels check it targets, or verify's FAIL contract changed" >&2
+          exit 1
+
+      - name: Delete the clusters
+        id: delete
+        # always(): cleanup must run when the create or assert steps
+        # failed; the guard skips only the case where create never
+        # resolved a scope at all (nothing to clean).
+        if: always() && steps.create.outputs.prefix != ''
+        uses: ./.github/actions/delete
+        with:
+          prefix: ${{ steps.create.outputs.prefix }}
+          state_root: ${{ steps.create.outputs.state_root }}
+          # Match the create step: proof the delete action's own
+          # opt-in install path on the hosted Linux runner.
+          use_release_binary: 'true'
+
+      - name: Assert the deletion
+        # Runs only when the delete step itself succeeded: a failed
+        # delete is the job's failure, not this assertion's.
+        if: always() && steps.delete.outcome == 'success'
+        env:
+          PREFIX: ${{ steps.create.outputs.prefix }}
+          STATE_ROOT: ${{ steps.create.outputs.state_root }}
+        run: |
+          set -euo pipefail
+          # No <prefix>-* containers remain. The listing is captured
+          # first, so a Docker failure stays fatal (no pipe, no
+          # masking); PREFIX is validated [a-z0-9-]+ by the create
+          # action, so the anchor carries no regex metacharacters,
+          # and any name starting prefix-dash fails the step.
+          names="$(docker ps -a --format '{{.Names}}')"
+          leftovers="$(grep "^${PREFIX}-" <<<"$names" || true)"
+          if [ -n "$leftovers" ]; then
+            echo "::error::containers remain under prefix ${PREFIX}:"
+            printf '%s\n' "$leftovers"
+            exit 1
+          fi
+          # kind-ocp lists nothing under the prefix (header only).
+          rows="$(kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" | tail -n +2 | wc -l | tr -d '[:space:]')"
+          test "$rows" -eq 0
+          # The per-prefix state directory is gone.
+          test ! -e "$STATE_ROOT/$PREFIX"

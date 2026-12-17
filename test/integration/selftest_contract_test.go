@@ -40,7 +40,7 @@ package integration
 //     mappings, never script language);
 //   - every run: script parses under bash -n, so a typo'd leg fails
 //     here, not at the nightly's first dispatch.
-// Two steps' actual scripts are executed, never pinned as text:
+// Three steps' actual scripts are executed, never pinned as text:
 // TestSelfTestVerifyConfinement runs the sabotage-verify step against
 // a stub kind-ocp — the tool's exit status must survive to the step,
 // the step's own output must stay empty, and both of the tool's
@@ -48,9 +48,15 @@ package integration
 // leaks unchecked tool output (a tee, a failure-time replay of the
 // capture) fails the test where a fragment pin would pass.
 // TestSelfTestDiagnosticsScript runs the diagnostics assert against
-// synthetic logs: the evidence must bind to ONE FAIL row, the
-// credential check runs before anything from the file is published,
-// and only the checked, neutralized row is echoed.
+// synthetic logs: the evidence must bind to ONE FAIL row, and the
+// capture never crosses to the step log on any branch — only fixed
+// strings over the validated prefix and the known check and label
+// are printed, so unrelated free-form detail (a Kubernetes API error
+// quoted verbatim, carrying none of the three blocked markers) stays
+// private in the file. TestSelfTestFalseGreenRefusal runs the
+// fail-closed step's script and proves its exit status: a sabotage
+// that fails to fail verify must redden the job, and the hosted
+// proof never reaches that step.
 
 import (
 	"errors"
@@ -556,10 +562,14 @@ func TestSelfTestVerifyConfinement(t *testing.T) {
 //     master label on the same row — a FAIL row for the cluster with
 //     any other detail, or the missing-label text on another
 //     cluster's row, must not satisfy the assert (a split match);
-//   - the credential check runs BEFORE anything from the file is
-//     published: a refusal echoes a fixed message only;
-//   - on success only the matched row is published, neutralized
-//     through lib.sh's ko_neutralize_log (the kind-ocp| prefix).
+//   - the capture never crosses to the step's log on ANY branch:
+//     every line the script prints is a fixed string over the
+//     validated prefix and the known check and label, so unrelated
+//     free-form detail — a Kubernetes API error quoted verbatim,
+//     carrying none of the three blocked credential markers — stays
+//     in the file on the success branch and the refusal branches
+//     alike; a replay of the capture (neutralized or not) or a
+//     publish of the matched row fails the forbids.
 func TestSelfTestDiagnosticsScript(t *testing.T) {
 	body, err := readPlacedWorkflow(selfTestStagedPath, selfTestPlacedPath)
 	if err != nil {
@@ -567,17 +577,11 @@ func TestSelfTestDiagnosticsScript(t *testing.T) {
 	}
 	script := selfTestStepRun(t, body, "Assert the verify-failure diagnostics")
 
-	// The step sources lib.sh through ACTION_LIB exactly as the
-	// actions' own run steps do; the test points it at the same file.
-	lib, err := filepath.Abs(filepath.Join("..", "..", ".github", "actions", "lib.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(lib); err != nil {
-		t.Fatalf("the shared lib the diagnostics step sources: %v", err)
-	}
-
 	const prefix = "st3"
+	// Unrelated free-form detail the synthetic logs carry beside the
+	// rows: none of it holds a blocked credential marker, so only the
+	// never-publish contract keeps it off the step log.
+	const apiError = `Get "https://127.0.0.1:6443/api": context deadline exceeded`
 	runScript := func(t *testing.T, log string) (string, error) {
 		t.Helper()
 		dir := t.TempDir()
@@ -587,13 +591,13 @@ func TestSelfTestDiagnosticsScript(t *testing.T) {
 		var env []string
 		for _, kv := range os.Environ() {
 			switch {
-			case strings.HasPrefix(kv, "PREFIX="), strings.HasPrefix(kv, "RUNNER_TEMP="), strings.HasPrefix(kv, "ACTION_LIB="):
+			case strings.HasPrefix(kv, "PREFIX="), strings.HasPrefix(kv, "RUNNER_TEMP="):
 			default:
 				env = append(env, kv)
 			}
 		}
 		cmd := exec.Command("bash", "-c", script)
-		cmd.Env = append(env, "PREFIX="+prefix, "RUNNER_TEMP="+dir, "ACTION_LIB="+lib)
+		cmd.Env = append(env, "PREFIX="+prefix, "RUNNER_TEMP="+dir)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -611,23 +615,34 @@ func TestSelfTestDiagnosticsScript(t *testing.T) {
 				prefix + "-1  global:nodes-ready  PASS  1 of 1 node Ready\n" +
 				prefix + "-1  layer:node-labels  FAIL  " + prefix + "-1-control-plane (node-role.kubernetes.io/master label missing)\n" +
 				prefix + "-2  layer:node-labels  PASS  every node carries its role labels\n" +
+				"listing nodes: " + apiError + "\n" +
 				"verification failed\n",
-			want: "failure diagnostics hold: the FAIL row binds the sabotage to cluster " + prefix + "-1\nkind-ocp| " + prefix + "-1  layer:node-labels  FAIL",
-			// The success path publishes the matched row alone; the
-			// rest of the log stays in the file.
-			forbid: []string{prefix + "-2  layer:node-labels"},
+			want: "failure diagnostics hold: one FAIL row binds cluster " + prefix + "-1",
+			// The success branch prints its fixed line alone: the
+			// matched row, the other rows, and the API error quoted
+			// from the cluster all stay in the runner-local file —
+			// none of it carries a blocked credential marker.
+			forbid: []string{
+				prefix + "-1-control-plane",
+				prefix + "-2  layer:node-labels",
+				apiError,
+				"kind-ocp|", // the neutralizer never sees this step's output
+			},
 		},
 		{
 			// The old two-grep assert accepted this: a FAIL row for
 			// the cluster with an unrelated detail, and the missing
 			// label on ANOTHER cluster's row. One row must carry all
-			// the evidence or the assert refuses.
+			// the evidence or the assert refuses — with a fixed
+			// reason; the old branch replayed the whole capture
+			// here, publishing the API error below unchecked.
 			name: "a split match does not satisfy the assert",
 			log: "CLUSTER  CHECK  STATUS  DETAIL\n" +
-				prefix + "-1  layer:node-labels  FAIL  listing nodes: Get \"https://127.0.0.1:6443/api\": context deadline exceeded\n" +
+				prefix + "-1  layer:node-labels  FAIL  listing nodes: " + apiError + "\n" +
 				prefix + "-2  layer:node-labels  FAIL  " + prefix + "-2-control-plane (node-role.kubernetes.io/master label missing)\n",
 			wantFail: true,
 			want:     "no FAIL row binds cluster " + prefix + "-1",
+			forbid:   []string{apiError, prefix + "-2-control-plane", "kind-ocp|"},
 		},
 		{
 			name: "credential-looking content is refused before anything is published",
@@ -636,7 +651,7 @@ func TestSelfTestDiagnosticsScript(t *testing.T) {
 				"client-key-data: LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCg==\n",
 			wantFail: true,
 			want:     "the verify failure output carries credential-looking content",
-			forbid:   []string{"LS0t", prefix + "-1  layer:node-labels"},
+			forbid:   []string{"LS0t", prefix + "-1  layer:node-labels", "kind-ocp|"},
 		},
 		{
 			name:     "an empty capture is refused",
@@ -663,5 +678,28 @@ func TestSelfTestDiagnosticsScript(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestSelfTestFalseGreenRefusal executes the fail-closed step's
+// script: selfTestSteps pins its condition, but the step's whole
+// purpose is its exit status — a false green must redden the job —
+// and no hosted run ever reaches the step (the sabotage genuinely
+// fails verify), so the refusal is proven here: exit 1, with its
+// fixed diagnostic and nothing else on the log.
+func TestSelfTestFalseGreenRefusal(t *testing.T) {
+	body, err := readPlacedWorkflow(selfTestStagedPath, selfTestPlacedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := selfTestStepRun(t, body, "Refuse a sabotage that failed to fail verify")
+
+	out, err := exec.Command("bash", "-c", script).CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		t.Errorf("the fail-closed step must exit 1 — a false green reddens the job — err=%v, output:\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "the failure leg proved nothing") {
+		t.Errorf("the fail-closed step must say the failure leg proved nothing, output:\n%s", out)
 	}
 }
