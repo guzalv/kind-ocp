@@ -7,6 +7,38 @@ digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports every supported release tag's pin set.
 
+## 2026-12-17 — Increment 3: standing docs (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+- maintenance.md ("Defaults and pins") records the release-tag
+  coverage: what it scans, the fail-loud rule identical to the
+  checked-out tree's, the standing-red consequence (the nightly
+  stays red until the owner acts — a new release or a tag-retirement
+  decision, never an edit to a tag), and the advisory unknown rule
+  for uncheckable tags.
+- docs/design/consumer-github-actions.md: the failure-mode paragraph
+  gains the preflight (a fast refusal naming layer, reference, and
+  remedy on builds that carry it) and the nightly as the standing
+  signal that names a released tag's dead digest before a consumer
+  hits it; the stale v0.4.2 open item closes (the default is v0.4.4,
+  the coverage reported v0.4.2's dead digest on day one, and the
+  remedy stays a new kind-ocp release).
+- reference.md's preflight paragraph carries the review P2s: the
+  probe covers the layers selected on the plans provisioning a
+  fresh cluster (an override on an unselected layer is never read),
+  and a manifest read proves the registry's answer for the exact
+  digest, not that the rollout will succeed.
+
+### Testing / verification
+- Docs-only, no behavior change; the README install block is
+  untouched (tools/release tests not rerun). The check-pins package
+  suite re-ran green as a sanity pass.
+
+### Follow-ups
+- Round close-out: rebase onto origin/main, draft PR, chait post.
+
 ## 2026-12-17 — Increment 2: release-tag pin coverage in check-pins (gap a) (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
 
 **Status:** Landed on the round branch  **Commits:** this change's commit

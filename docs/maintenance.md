@@ -27,6 +27,25 @@ rollout). The failing pin, its layer, and the failure mode are named
 on stderr and in the report; an upstream outage reports the entry as
 unknown, never as drift and never a failed run.
 
+The same report covers every released tag a consumer can pin through
+`kind_ocp_version` (the release-tag coverage): each
+`v<major>.<minor>.<patch>` tag is discovered from the GitHub API at
+run time — the job's own checkout is shallow and tagless — and its
+own non-test Go source is scanned for full digest-pinned image
+references, reported as one entry per tag naming tag, source file,
+and digest, resolved through the same shared resolution and
+deduplicated across tags. The fail-loud rule is identical there: a
+dead digest in any released tag fails the nightly run, and the job
+then stays red every night until the owner acts — released tags
+never move (ruleset 29674398), so the remedy is a new kind-ocp
+release (and/or an owner decision on tag retirement), never an edit
+to the tag. That standing red is the coverage working, not an
+incident: it is how v0.4.2's dead machine-config digest became
+visible the day the coverage landed. An uncheckable tag is advisory
+unknown with the reason — a rate-limited GitHub API, a tarball that
+will not serve, a registry outside the reviewed three — and never a
+failed run by itself.
+
 The defaults live in [config/defaults.go](../config/defaults.go)
 (the globals), the layers' own constants, and the consumer actions'
 [create](../.github/actions/create/action.yml) and
