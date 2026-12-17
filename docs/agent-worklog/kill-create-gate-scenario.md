@@ -29,6 +29,13 @@ records the change events.
   removed container. The refused step's log is referenced directly
   (fresh work dir = one log), dropping the tag+glob indirection;
   the delete step branch finishes normally (no early return).
+- Security fix (round security node): the refusal assert requires
+  the CLI's scoped recovery command for this prefix and state root
+  (`kind-ocp delete --recover --config '' --prefix … --state-root
+  …`), printed only on the ownership refusal (`ErrUnproven`). A
+  plain error that merely mentions `--recover` and the prefix — a
+  wrong Docker context, a replaced target, the state boundary — can
+  no longer send the recovery leg.
 - `docs/PLAN.md` union-merged with main's `d5a5c4b` (the wishlist #4
   bullet) before ready+squash-merge.
 
@@ -48,8 +55,8 @@ deleted nothing.
 - The refusal leg runs through the delete action's own scripts — the
   consumer's `if: always()` view of the contract — with
   `expect-refusal` passed to `run_delete_action`; the scenario greps
-  the refused step's sanitized log for the prefix and `--recover`
-  (the CLI prints the hint only on `ErrUnproven`).
+  the refused step's sanitized log for the scoped recovery command
+  (the CLI prints it only on `ErrUnproven`).
 - The recovery leg runs `kind-ocp delete --recover` resolved through
   the refused run's installed binary (`gate_path`), the same
   resolution `assert_clean` uses for `kind-ocp list`; the action has
@@ -77,6 +84,13 @@ deleted nothing.
   scenario before recovery, naming the removed container; the
   leftover was cleaned through `kind-ocp delete --recover` (the
   documented path).
+- Security-fix teeth: offline, a target-replaced diagnostic (a
+  plain error mentioning `--recover` and the prefix, no scoped
+  command) passes the old loose greps — the gap the security node
+  found — and fails the new assert, while the real ownership
+  refusal passes it. Rerun of the `failure` scenario with the
+  scoped assert: ALL PASS live (the refusal carried the scoped
+  command; `--recover` cleaned; `assert_clean` held).
 - `bash -n` clean; usage()'s `sed -n '2,100p'` window still ends
   exactly at the header's last line (body-only edits) — update the
   window if header lines ever change. `tools/local-gate.sh all`

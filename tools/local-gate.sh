@@ -1549,10 +1549,16 @@ gate_failure() {
   # fresh work dir holds exactly one such log.
   refusal_log="$dwork/logs/Delete_the_clusters.log"
   [ -f "$refusal_log" ] || die "no refused delete step log at $refusal_log"
-  grep -qF -- "--recover" "$refusal_log" \
-    || die "the delete refusal does not offer --recover"
-  grep -qF "$prefix" "$refusal_log" \
-    || die "the delete refusal does not name the prefix $prefix"
+  # The refusal must offer the SCOPED recovery command for this
+  # prefix and state root: the CLI prints that line only on the
+  # ownership refusal (ErrUnproven). The plain errors — a wrong
+  # Docker context, a replaced target, the state boundary — mention
+  # --recover and the prefix without ever authorizing a name-only
+  # cleanup for this scope, and must not send the recovery leg.
+  grep -qF \
+    "kind-ocp delete --recover --config '' --prefix $prefix --state-root $work/runner-temp/kind-ocp" \
+    "$refusal_log" \
+    || die "the delete refusal does not offer the scoped --recover command for prefix $prefix and this state root"
   after="$(docker ps -a --format '{{.Names}}')" \
     || die "docker ps failed while proving the refused delete deleted nothing"
   missing="$(comm -23 <(printf '%s\n' "$half") \
