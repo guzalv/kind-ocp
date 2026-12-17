@@ -6,7 +6,7 @@ change events.
 
 ## 2026-12-17 — the round: version command, creator stamping, skew-named diagnosis (run_00mxrazk4j_1ec86f97933a, branch fix/verify-version-skew)
 
-**Status:** In progress — all increments implemented (D1 repro, D2 `kind-ocp version`, D3+D4+D5); empirical skew matrix below  **Commits:** see the branch; PR cited here when the draft opens
+**Status:** All increments implemented and empirically verified (D1 repro, D2 `kind-ocp version`, D3+D4+D5); draft PR opens once this increment passes its gates  **Commits:** see the branch; PR cited here when the draft opens
 
 ### What
 `kind-ocp version` (one version source shared by the CLI and the
@@ -103,5 +103,23 @@ which build created a cluster. Spec:
   acceptance: `go build -buildvcs=true ./examples/stackrox` records
   the same pseudo-version (build-info probe, no cluster needed — the
   recipe's create path is the same kindocp.Create that stamped the
-  CLI's). Raw logs: d3-create-gorun.log, d3-verify-same.log in the
-  evidence directory.
+  CLI's). Raw logs: d3-create-gorun.log, d3-verify-same.log,
+  d3-buildvcs-probes.log in the evidence directory.
+- D3 empirical matrix, 2026-12-17 (two fresh full-profile creates via
+  `go run -buildvcs=true`, verifiers built clean at dd735b4 and as
+  +dirty variants; true exit codes captured with pipefail — the
+  earlier tee pipelines masked them, the re-runs did not):
+  different recorded version, same embedded source → the WARN row
+  leads ("cluster created by kind-ocp …, verify runs …"), every check
+  still PASSes, exit 0 (d3-verify-clean.log) — advisory only, the
+  drift checks stay fail-closed on their own;
+  different embedded route-shim source → WARN row + a route-shim
+  drift FAIL whose error names both versions, exit 1
+  (d3-verify-drift.log); different embedded monitoring-exporter
+  source → the same cascade for monitoring with route-shim PASSing
+  beside it (d3-verify-drift-mon.log, exit 1) — the skew diagnosis is
+  per-layer accurate; the record's field absent (a pre-field binary's
+  shape) or `(unknown)` → no row, today's behavior exactly
+  (d3-verify-prefield.log, d3-verify-unknown.log). Both clusters and
+  their state trees deleted afterwards; the daemon carries no
+  vskewd3 containers.
