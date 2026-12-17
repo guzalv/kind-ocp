@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — Review rework 2: job-level continue-on-error ban, behavioral verify-step confinement (round run_00mxrn7oy1_3e1b65ff704d, F1)
 
-**Status:** Landed on the round branch (draft PR #28)  **Commits:** PR #28 review-fix change set
+**Status:** Landed on the round branch (draft PR #28)  **Commits:** `cd5adbd` (review-fix change set)
 
 ### What
 Two guard gaps from F1's second review, closed in
