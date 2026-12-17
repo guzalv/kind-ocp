@@ -61,6 +61,8 @@ The review gate's findings on 4089b92, plus its P2s:
   compliance-table pairs, all resolving; the main-tree existence
   entry stays current (22/22). Evidence:
   /tmp/opencode/wl1-rework-checkpins.log (VM, kept).
+- Hosted CI on the rework head (0aca5a2, run 50095825623): all four
+  shards (shard 1 in 51s), the proofs, tls, and lint-unit green.
 
 ## 2026-12-17 — Round close: the red-override fixture died upstream; the test proves the preflight live (rounds run_00mxr0lbya_3f3fcc4eb955 → run_00mxrn7osr_be3db47604d2)
 
