@@ -25,74 +25,9 @@ import (
 // call with HTTP 200 and a zero-byte body, and the wait must read
 // that as "no profiles reported yet" and keep polling inside its
 // bound, never fail it as a JSON parse error. The tests serve the
-// sequence through the real centralapi client (TLS verified against a
-// minted CA, the pattern internal/centralapi's own tests use) and
-// drive the production wait, waitProfilesReported, with a short bound;
-// Prove runs the same function with integrationActiveTimeout.
-
-// mintCA mints one CA certificate the test server serves under and
-// the client trusts.
-func mintCA(t *testing.T) (caPEM []byte, ca *x509.Certificate, caKey *ecdsa.PrivateKey) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "test-ca"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		IsCA:                  true,
-		KeyUsage:              x509.KeyUsageCertSign,
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parsed, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), parsed, key
-}
-
-// mintLeafUnder mints a serving certificate carrying the chart's
-// Central DNS name under the given CA, so centralapi.New's
-// verification accepts exactly this peer.
-func mintLeafUnder(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey) tls.Certificate {
-	t.Helper()
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leafTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "CENTRAL_SERVICE: Central"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		DNSNames:     []string{centralapi.TLSServerName},
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, ca, &leafKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
-}
-
-// startServerUnderCA serves h over TLS with a certificate the given
-// CA issued — a peer a client trusting that CA fully verifies.
-func startServerUnderCA(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, h http.Handler) string {
-	t.Helper()
-	server := httptest.NewUnstartedServer(h)
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{mintLeafUnder(t, ca, caKey)}}
-	server.StartTLS()
-	t.Cleanup(server.Close)
-	return server.URL
-}
+// sequence through the real centralapi client over verified TLS and
+// drive the production wait, waitProfilesReported, with a short
+// bound; Prove runs the same function with integrationActiveTimeout.
 
 // profilesCentral serves the profiles call through the real client:
 // answer decides the body each call gets, by its 1-based call number —
@@ -100,7 +35,27 @@ func startServerUnderCA(t *testing.T, ca *x509.Certificate, caKey *ecdsa.Private
 // many empty answers were served.
 func profilesCentral(t *testing.T, answer func(call int64) []byte) (*centralapi.API, *atomic.Int64) {
 	t.Helper()
-	caPEM, ca, caKey := mintCA(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "CENTRAL_SERVICE: Central"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{centralapi.TLSServerName},
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	// Self-signed on purpose: the same DER serves the test server and
+	// anchors centralapi.New, whose verifier checks Central's DNS name
+	// and accepts an explicitly trusted serving certificate.
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	var calls, emptyAnswers atomic.Int64
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v2/compliance/profiles/cluster", func(w http.ResponseWriter, r *http.Request) {
@@ -113,7 +68,16 @@ func profilesCentral(t *testing.T, answer func(call int64) []byte) (*centralapi.
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
 	})
-	api, err := centralapi.New(startServerUnderCA(t, ca, caKey, mux), "test-password", caPEM)
+	server := httptest.NewUnstartedServer(mux)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	api, err := centralapi.New(server.URL, "test-password",
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	if err != nil {
 		t.Fatal(err)
 	}
