@@ -9,11 +9,14 @@ change events.
 **Status:** In progress — D1 of 3 done  **Commits:** see the branch; PR cited here when the draft opens
 
 ### What
-`kind-ocp version` (one version source shared by the CLI and the kindocp
-library: release builds stamp the tag through the Makefile, every other
-build derives the checkout's commit SHA from Go's build info); create
-records the creating build's version in the state record; verify leads
-with a skew-naming FAIL line per cluster on mismatch; the routeshim and
+`kind-ocp version` (one version source shared by the CLI and the
+kindocp library: the main module's version in Go's build info — the
+tag at a release tag, which the release workflow's clean tag checkout
+already yields, a commit-naming pseudo-version on any other checkout);
+create
+records the creating build's version in the state record; verify emits
+an advisory skew-naming WARN row per cluster on mismatch; the
+routeshim and
 monitoring drift errors name creator/verifier skew as a possible cause;
 examples/stackrox/README.md ties the recipe's library link to the
 installed binary. Roadmap item and increment checklist: PLAN.md §7.
@@ -33,8 +36,10 @@ which build created a cluster. Spec:
   live refs are HEAD's sha256-a0e8e1afa7b98152 / sha256-b7851e6311f5f030,
   the expected ones v0.4.3's sha256-6106676bba772d96 /
   sha256-af041601a7793a54 — nothing names skew, the route-shim line
-  concatenates the probe-refusal sub-failure, every other check PASS,
-  exit 1. Control: the HEAD binary verifying the same cluster, all PASS,
+  concatenates the probe-refusal sub-failure, every other applicable
+  check PASS (cross-cluster-nodeport SKIPs by design with one
+  cluster, in both runs), exit 1. Control: the HEAD binary verifying
+  the same cluster, all PASS,
   exit 0. Cluster, volumes, and state tree removed afterwards (verified
   empty). Raw logs kept in the round's evidence directory
   (/tmp/opencode/verify-skew-evidence/), not in the repo.
