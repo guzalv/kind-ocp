@@ -22,10 +22,9 @@ import (
 
 // The profiles wait's empty-answer reading, pinned hermetically. Until
 // the compliance integration reports, Central answers the profiles
-// call with HTTP 200 and a zero-byte body — the not-yet state behind
-// the 12-10..12-14 red nightlies' final observation — and the wait
-// must read that as "no profiles reported yet" and keep polling inside
-// its bound, never fail it as a JSON parse error. The tests serve the
+// call with HTTP 200 and a zero-byte body, and the wait must read
+// that as "no profiles reported yet" and keep polling inside its
+// bound, never fail it as a JSON parse error. The tests serve the
 // sequence through the real centralapi client (TLS verified against a
 // minted CA, the pattern internal/centralapi's own tests use) and
 // drive the production wait, waitProfilesReported, with a short bound;
@@ -121,8 +120,9 @@ func profilesCentral(t *testing.T, answer func(call int64) []byte) (*centralapi.
 	return api, &emptyAnswers
 }
 
-// The nightly sequence: Central answers empty at least once, then the
-// integration reports and the wait completes on the populated answer.
+// The empty-then-populated sequence: Central answers empty at least
+// once, then the integration reports and the wait completes on the
+// populated answer.
 func TestProfilesWaitPollsThroughEmptyAnswersToTheReportedProfile(t *testing.T) {
 	populated := []byte(`{"profiles":[{"name":"ocp4-cis"},{"name":"` + scanProfile + `"}]}`)
 	api, emptyAnswers := profilesCentral(t, func(call int64) []byte {
@@ -144,7 +144,7 @@ func TestProfilesWaitPollsThroughEmptyAnswersToTheReportedProfile(t *testing.T) 
 
 // A body that never populates fails at the bound, and the failure
 // names the proof and the not-yet state — never json's bare parse
-// error that read as Central never answering.
+// error, which reads as Central never answering.
 func TestProfilesWaitTimeoutNamesTheNotYetState(t *testing.T) {
 	api, emptyAnswers := profilesCentral(t, func(int64) []byte { return nil })
 
