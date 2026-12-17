@@ -16,21 +16,30 @@ whose values carry no control characters), removes the
 `node.kubernetes.io/exclude-from-external-load-balancers` label from
 every node of the passed clusters, downloads cloud-provider-kind
 v0.12.0 with its per-asset SHA256 verified against repo-carried pin
-data, and runs the provider detached with its log captured under
-`RUNNER_TEMP` and its launch recorded before it happens; `stop` (its
+data, refuses the launch when the daemon already carries a
+provider-labeled container, and otherwise runs the provider detached
+with its log captured under `RUNNER_TEMP` and the cleanup scope plus
+launch recorded before it happens; `stop` (its
 own action — composites cannot define `post:`) stops only the
 provider the pair launched (launch evidence plus per-candidate
-command-line verification), emits the captured log sanitized, and
-removes the provider's `kindccm-*` containers, ordered before delete
+kernel-record verification of the executable), emits the captured log
+sanitized, and removes the provider's `kindccm-*` containers through
+the recorded cleanup scope — retiring both records on success —
+ordered before delete
 under `if: always()`. `tools/local-gate.sh` gained a `lb` scenario
 (recorded wiring, input refusals including two same-line JSON
 documents and decoded control characters, a Linux comm-shape and
-ownership container probe planting TWO same-named executables, a
+ownership container probe planting THREE executables — the recorded
+path, an unrelated same-named one, and the spaced path-collision
+fixture —, a
 tampered-download probe, an unsupported-platform probe, the
 lifecycle, a pre-mutation one-provider refusal plus the launch-gate
-re-check, a SIGKILLed provider, a dead-on-arrival provider, and
-stop-without-start beside a foreign same-comm process and a
-pre-existing labeled container) and dual-location resolution for the
+re-check, the macOS path-prefix collision leg, a SIGKILLed provider
+with a repeated stop, a full start beside a pre-existing labeled
+container, a dead-on-arrival provider, and
+stop-without-start beside a foreign same-comm process, a
+pre-existing labeled container, a marker without the scope, and a
+scope without the marker) and dual-location resolution for the
 staged pair. `create`, `delete`, and `lib.sh` untouched.
 
 ### Why
@@ -117,6 +126,24 @@ CLI).
   same-line JSON documents and decoded control characters (LF,
   CR, NUL, a newline-only value), all with fixed messages and no
   raw-value echo.
+- The review-round-two fix's gate run (2026-12-17, Docker Desktop
+  darwin/arm64, log:
+  /private/var/folders/yj/mxgnddj96p105pd5cnf5fc400000gn/T/opencode/gate-all-reviewfix2.log):
+  `tools/local-gate.sh all` ALL PASS, exit 0, 52 PASS lines — the
+  48→52 PASS-line diff against the previous verified run is
+  exactly the reversal of the hand-written-marker leg (the
+  planted labeled container now SURVIVES), the three new legs
+  (macOS path-prefix collision, repeated stop, start beside a
+  pre-existing labeled container, scope-without-marker), and the
+  strengthened SIGKILL/dead-on-arrival lines (evidence
+  retirement); every other line is byte-identical after run-id
+  normalization, and create/delete/e2e/failure/spaced are
+  unchanged. Both review defects were reproduced against the
+  landed code before the fix (standalone probes on macOS and in
+  ubuntu:24.04): the exact spaced-path fixture was SIGTERMed by
+  the old args= compare on both platforms, and a marker alone
+  removed a pre-existing labeled container — twice, for a
+  container created after the first stop.
 
 ### Decisions & trade-offs
 - **Stop touches only what the pair's own launch evidence
@@ -146,6 +173,39 @@ CLI).
   now slurps and requires `length == 1` — the same shape the docs
   example's consumer loop asserts — and rejects values carrying
   any control character.
+- **Ownership is the kernel's record of the executable, and
+  cleanup is a scope start establishes before the launch (review
+  round two P1s, 2026-12-17).** Round one's fix verified pgrep
+  candidates through `ps -p <pid> -o args=` — but args flattens
+  the executable and its arguments into one line, so a space
+  inside an executable path is indistinguishable from an argument
+  boundary: reproduced on macOS and in ubuntu:24.04 with the
+  review's exact fixture (a marker naming `<dir>/
+  cloud-provider-kind` while a second executable ran at `<dir>/
+  cloud-provider-kind isolated/cloud-provider-kind`), the old
+  prefix compare SIGTERMed both. The landed check compares the
+  kernel's own record — Linux `/proc/<pid>/exe` (with
+  " (deleted)" stripped, so a replaced-binary start still owns
+  its process) and macOS `ps -ww -o comm=` (the path as exec'd,
+  spaces included, argv[0]-derived and so spoofable only through
+  `exec -a` — outside the threat model, stated in the design
+  record) — against the recorded path and its canonical form.
+  The same round found the cleanup still unauthorized-but-active:
+  a marker alone (a fixture provider that never contacted Docker)
+  got a pre-existing labeled container `docker rm -f`d, and
+  because nothing retired the marker a repeat stop removed a
+  container created after the first stop. The landed design gives
+  cleanup its own record: the launch step refuses to launch when
+  the daemon already carries a container labeled
+  `io.x-k8s.cloud-provider-kind.cluster` — necessary because
+  upstream's own shutdown sweep (v0.12.0 `Controller.cleanup`,
+  verified in source: a bare-key `ListByLabel` presence filter,
+  any value) deletes every one of them, so a foreign lifecycle's
+  labeled objects cannot be preserved — writes the scope record
+  beside the launch marker (scope first, marker last, both before
+  the launch), and stop's cleanup runs only while BOTH records
+  exist, removing the labeled containers and deleting both
+  records on success (a failed cleanup keeps them for a retry).
 - **The provider pattern's Linux half is proven, not assumed.** The
   first landing matched the provider with
   `pgrep -x 'cloud-provider-(k|kind)'` and a comment claiming

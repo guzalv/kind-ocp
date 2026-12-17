@@ -148,13 +148,21 @@ the provider.
   stops only the provider its start step launched: start records
   the launch (the installed executable's path, under `RUNNER_TEMP`)
   before the provider starts, and stop signals a process only when
-  its own command line names that recorded executable — a
-  same-named unrelated process is never signaled, and with no
-  recorded launch stop touches no process and no container. It
-  emits the captured log sanitized and removes the provider's
-  `kindccm-*` containers, which the provider removes itself on a
-  graceful shutdown — stop guarantees the end state after a crash
-  or a killed step.
+  the kernel's own record of its executable — Linux
+  `/proc/<pid>/exe`, macOS `ps -ww -o comm=` — is exactly that
+  recorded path, so a same-named or path-colliding unrelated
+  process is never signaled. Container removal carries its own
+  recorded authority: start refuses to launch when the daemon
+  already carries a container with the provider's label (upstream's
+  own shutdown sweep deletes every one of them, whatever their
+  value), and records that established scope beside the launch
+  marker; stop removes labeled containers only while both records
+  exist, and a successful cleanup deletes them — a repeated stop
+  touches nothing that appeared in the meantime. It emits the
+  captured log sanitized and removes the provider's `kindccm-*`
+  containers, which the provider removes itself on a graceful
+  shutdown — stop guarantees the end state after a crash or a
+  killed step.
 
 Caveats:
 
@@ -173,9 +181,11 @@ Caveats:
   `if:` guard failed), stop touches no process and no container,
   whatever their names or labels.
 - Ephemeral GitHub-hosted runners only, like the create/delete pair:
-  stop's container removal is scoped to the provider's own label,
-  but the provider itself has no namespace concept on a shared
-  daemon.
+  start refuses to launch when the daemon already carries a
+  provider-labeled container (upstream's own shutdown sweep would
+  delete it), but a labeled container another actor creates while
+  the provider runs is indistinguishable from the provider's own —
+  the provider has no namespace concept on a shared daemon.
 - Hosted linux runners run the provider in upstream's default mode,
   where the assigned EXTERNAL-IP (an address on the `kind` Docker
   network) is directly reachable from the runner. The action selects

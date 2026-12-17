@@ -104,31 +104,48 @@
 #             download (curl PATH-shimmed) and an unsupported
 #             platform (uname PATH-shimmed) fail with fixed
 #             messages and start nothing; the pgrep pattern and the
-#             ownership verification (ps args= naming the recorded
-#             executable) are probed in an ubuntu:24.04 container
-#             with TWO same-named executables planted (the
-#             hosted-runner image, where both share the truncated
-#             comm); then the lifecycle on one minimal cluster:
-#             create → start (with the exclusion label re-added
-#             gate-side so the removal runs for real) → a
-#             LoadBalancer Service gains a non-pending EXTERNAL-IP
-#             and a kindccm-* container → stop → no provider
-#             process, no kindccm-* container, the captured log
-#             emitted sanitized → a live planted provider makes the
-#             FULL start action refuse at its validation step
-#             BEFORE any mutation (label intact, nothing installed,
-#             the plant untouched) and the launch step refuse again
-#             at its own gate → two partial-failure legs on the
-#             same cluster: a provider SIGKILLed with its
-#             containers left behind (stop cleans them), and a
-#             provider that dies at once (the launch step fails;
-#             stop still succeeds, nothing signaled, the log
-#             emitted sanitized) → stop-without-start beside a live
-#             unrelated same-comm process and a pre-existing
-#             labeled container (both untouched), then the same
-#             plants beside a hand-written marker (the foreign
-#             process still untouched; the marker authorizes the
-#             container's removal) → delete, clean
+#             ownership verification (the kernel's own record of
+#             the executable: /proc/<pid>/exe, " (deleted)"
+#             stripped) are probed in an ubuntu:24.04 container
+#             with THREE executables planted — the recorded path,
+#             an unrelated same-named one, and the spaced
+#             path-collision the review's P1 named (the old ps
+#             args= prefix compare is asserted to own the collider
+#             too, proving the fixture) — the hosted-runner image,
+#             where all share the truncated comm; then the
+#             lifecycle on one minimal cluster: create → start
+#             (with the exclusion label re-added gate-side so the
+#             removal runs for real; scope + marker recorded,
+#             content asserted) → a LoadBalancer Service gains a
+#             non-pending EXTERNAL-IP and a kindccm-* container →
+#             stop → no provider process, no kindccm-* container,
+#             the captured log emitted sanitized, the evidence
+#             retired → a live planted provider makes the FULL
+#             start action refuse at its validation step BEFORE any
+#             mutation (label intact, nothing installed, the plant
+#             untouched) and the launch step refuse again at its
+#             own gate → the macOS path-prefix collision leg
+#             (only the executable at the recorded path is
+#             signaled; the collider survives) → two
+#             partial-failure legs on the same cluster: a provider
+#             SIGKILLed with its containers left behind (stop
+#             cleans them and retires its evidence), a repeated
+#             stop beside a planted labeled container (retired
+#             authority removes nothing), a full start beside that
+#             labeled container (the launch-step refusal: upstream's
+#             shutdown sweep cannot preserve foreign labeled
+#             objects), and a provider that dies at once (the
+#             launch step fails after recording both records; stop
+#             still succeeds, nothing signaled, the log emitted
+#             sanitized, evidence retired) → stop-without-start
+#             beside a live unrelated same-comm process and a
+#             pre-existing labeled container (both untouched), then
+#             the same plants beside a hand-written marker without
+#             the scope record (nothing signaled, nothing removed,
+#             the marker unconsumed), and beside a scope record
+#             without the marker (the interrupted-between-writes
+#             shape: nothing signaled, nothing removed, the record
+#             untouched) → delete, clean
 #
 # Needs on PATH: bash, go, docker, jq, yq (mikefarah), kubectl,
 # pgrep, ps, and curl (pin resolution only). The lb scenario additionally
@@ -232,19 +249,27 @@ PROVIDER_PATTERN='cloud-provider-(k|kind)?'
 # The GITHUB_RUN_ID of the current action run.
 CURRENT_RUN_ID="$RUN_ID"
 
-# gate_owned_provider_pid EXE — the pid of the provider process whose
-# own command line names EXE ('' when none), mirroring the stop
-# action's ownership check: pgrep finds candidates by name, the
-# command line proves which candidate is the recorded executable. The
-# gate runs its own provider probes through it so the actions and the
-# gate cannot drift apart.
+# gate_owned_provider_pid EXE — the pid of the provider process
+# whose kernel-recorded executable is exactly EXE ('' when none),
+# mirroring the stop action's ownership check as it runs on this
+# macOS host: pgrep finds candidates by name, and ps -ww -o comm=
+# reports the path as exec'd, spaces included (the Linux
+# /proc/<pid>/exe half of the check is proven in-container by the
+# lb scenario's probe). The canonical form covers a symlinked work
+# dir. The gate runs its own provider probes through this helper so
+# the actions and the gate cannot drift apart.
 gate_owned_provider_pid() {
-  local pid args
+  local pid exe real d
+  real=""
+  if [ -e "$1" ]; then
+    d="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || d=""
+    if [ -n "$d" ]; then real="$d/$(basename "$1")"; fi
+  fi
   for pid in $(pgrep -x "$PROVIDER_PATTERN" || true); do
-    args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-    case "$args" in
-      "$1"|"$1 "*) printf '%s\n' "$pid"; return 0 ;;
-    esac
+    exe="$(ps -p "$pid" -ww -o comm= 2>/dev/null || true)"
+    if [ "$exe" = "$1" ] || { [ -n "$real" ] && [ "$exe" = "$real" ]; }; then
+      printf '%s\n' "$pid"; return 0
+    fi
   done
   return 1
 }
@@ -1795,14 +1820,20 @@ gate_lb() {
   #    so the provider's 19-character executable name never appears
   #    in /proc/<pid>/comm in full, and a pattern that only matches
   #    the macOS shape passes every host-side check. The probe goes
-  #    further, because a name is never ownership: TWO executables
-  #    named cloud-provider-kind are planted (one at the path a
-  #    launch would record, one unrelated), both reading the same
-  #    truncated comm — and the stop action's candidate scan
-  #    (pgrep by name, then ps args= first-word compare against the
-  #    recorded executable) must own exactly the recorded one, with
-  #    an empty stderr, because stop runs pgrep without redirecting
-  #    stderr and a procps warning would reach the runner log.
+  #    further, because a name is never ownership: THREE executables
+  #    are planted — one at the path a launch would record, one
+  #    unrelated same-named, and one whose PATH merely begins with
+  #    the recorded one (the review's spaced collision "<dir>/
+  #    cloud-provider-kind isolated/cloud-provider-kind") — all
+  #    reading the same truncated comm, and the stop action's
+  #    candidate scan (pgrep by name, then the kernel's own record
+  #    of the executable: /proc/<pid>/exe, " (deleted)" stripped)
+  #    must own exactly the recorded one, with an empty stderr,
+  #    because stop runs pgrep without redirecting stderr and a
+  #    procps warning would reach the runner log. The old ps args=
+  #    prefix compare is asserted to match the collider too — the
+  #    probe proves the fixture is the review's defect, not a
+  #    lookalike — and the unlinked-binary shape proves the strip.
   local total recorded llog="$GATE_ROOT/lb-linux-comm.log"
   for action in start-load-balancer stop-load-balancer; do
     yml="$(action_yml_dir "$action")/$action/action.yml"
@@ -1816,18 +1847,30 @@ gate_lb() {
         set -euo pipefail
         apt-get -qq update
         apt-get -qq install -y procps
-        mkdir -p /tmp/runner/cloud-provider-kind /tmp/unrelated
-        cp /bin/sleep /tmp/runner/cloud-provider-kind/cloud-provider-kind
+        mkdir -p /tmp/runner "/tmp/runner/cloud-provider-kind isolated" /tmp/unrelated
+        cp /bin/sleep /tmp/runner/cloud-provider-kind
+        cp /bin/sleep "/tmp/runner/cloud-provider-kind isolated/cloud-provider-kind"
         cp /bin/sleep /tmp/unrelated/cloud-provider-kind
-        chmod +x /tmp/runner/cloud-provider-kind/cloud-provider-kind /tmp/unrelated/cloud-provider-kind
-        /tmp/runner/cloud-provider-kind/cloud-provider-kind 30 & owned=$!
+        chmod +x /tmp/runner/cloud-provider-kind \
+          "/tmp/runner/cloud-provider-kind isolated/cloud-provider-kind" /tmp/unrelated/cloud-provider-kind
+        exe=/tmp/runner/cloud-provider-kind
+        "$exe" 30 & owned=$!
+        "/tmp/runner/cloud-provider-kind isolated/cloud-provider-kind" 30 & collider=$!
         /tmp/unrelated/cloud-provider-kind 30 & foreign=$!
         [ "$(cat /proc/$owned/comm)" = "cloud-provider-" ] || {
           echo "FAIL: owned comm is not the 15-char truncation: $(cat /proc/$owned/comm)"
           exit 1
         }
-        [ "$(cat /proc/$foreign/comm)" = "cloud-provider-" ] || {
-          echo "FAIL: foreign comm is not the 15-char truncation: $(cat /proc/$foreign/comm)"
+        [ "$(cat /proc/$collider/comm)" = "cloud-provider-" ] || {
+          echo "FAIL: collider comm is not the 15-char truncation: $(cat /proc/$collider/comm)"
+          exit 1
+        }
+        [ "$(readlink /proc/$owned/exe)" = "$exe" ] || {
+          echo "FAIL: owned /proc/exe is not the exact path: $(readlink /proc/$owned/exe)"
+          exit 1
+        }
+        [ "$(readlink /proc/$collider/exe)" = "/tmp/runner/cloud-provider-kind isolated/cloud-provider-kind" ] || {
+          echo "FAIL: collider /proc/exe lost the space: $(readlink /proc/$collider/exe)"
           exit 1
         }
         matched="$(pgrep -x "$PROVIDER_PATTERN" 2>/tmp/pgrep.err)" || {
@@ -1835,23 +1878,44 @@ gate_lb() {
           cat /tmp/pgrep.err
           exit 1
         }
-        [ "$(printf "%s\n" $matched | sort)" = "$(printf "%s\n" "$owned" "$foreign" | sort)" ] \
-          || { echo "FAIL: matched unexpected pid(s): $matched (wanted $owned $foreign)"; exit 1; }
+        [ "$(printf "%s\n" $matched | sort)" = "$(printf "%s\n" "$owned" "$collider" "$foreign" | sort)" ] \
+          || { echo "FAIL: matched unexpected pid(s): $matched (wanted $owned $collider $foreign)"; exit 1; }
         [ ! -s /tmp/pgrep.err ] || { echo "FAIL: pgrep warned on stderr:"; cat /tmp/pgrep.err; exit 1; }
-        exe=/tmp/runner/cloud-provider-kind/cloud-provider-kind
-        verified=""
+        old=""
         for pid in $matched; do
           args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
           case "$args" in
-            "$exe"|"$exe "*) verified+="$pid " ;;
+            "$exe"|"$exe "*) old+="$pid " ;;
           esac
         done
+        [ "$old" = "$owned $collider " ] || {
+          echo "FAIL: the old args= prefix compare returned [$old], wanted [$owned $collider ] — the fixture no longer reproduces the review defect"
+          exit 1
+        }
+        verified=""
+        for pid in $matched; do
+          link="$(readlink /proc/$pid/exe 2>/dev/null || true)"
+          link="${link% (deleted)}"
+          [ "$link" = "$exe" ] && verified+="$pid "
+        done
         [ "$verified" = "$owned " ] || { echo "FAIL: the ownership scan returned [$verified], wanted [$owned ]"; exit 1; }
-        echo "container probe ok: both comms cloud-provider-, pattern matched both pids with empty stderr, ownership isolated pid $owned"
+        cp /bin/sleep /tmp/unlinked
+        /tmp/unlinked 30 & unlinked=$!
+        link="$(readlink /proc/$unlinked/exe)"
+        unlink /tmp/unlinked
+        link="$(readlink /proc/$unlinked/exe)"
+        [ "$link" = "/tmp/unlinked (deleted)" ] || {
+          echo "FAIL: an unlinked binary reports [$link], not the (deleted) suffix"
+          exit 1
+        }
+        link="${link% (deleted)}"
+        [ "$link" = "/tmp/unlinked" ] || { echo "FAIL: stripping the suffix lost the path: [$link]"; exit 1; }
+        kill "$owned" "$collider" "$foreign" "$unlinked" 2>/dev/null || true
+        echo "container probe ok: three comms cloud-provider-, pattern matched all pids with empty stderr, the old args= compare owned the collider too, the /proc/exe scan owned only the recorded pid, and the unlinked shape strips to the recorded path"
       ' >"$llog" 2>&1; then
     die "the provider pattern/ownership probe failed the Linux comm-shape check (see $llog)"
   fi
-  pass "the pair's every pgrep -x call carries the recorded pattern; it matches the Linux comm with empty stderr, and the ownership scan isolates the recorded executable from a same-named foreign one (ubuntu:24.04, two planted executables)"
+  pass "the pair's every pgrep -x call carries the recorded pattern; on Linux it matches the comm with empty stderr, the old args= compare owned the spaced collider, and the /proc/exe ownership scan isolates the recorded executable (ubuntu:24.04, three planted executables)"
 
   # 3. Input refusals at the validation step: empty, CR/LF-carrying,
   #    malformed, wrong-shape, and credential-looking clusters values
@@ -2013,6 +2077,8 @@ FAKE_CURL
     || die "a binary exists despite the failed checksum"
   [ ! -e "$cw/runner-temp/cloud-provider-kind/launched" ] \
     || die "a launch marker exists despite the failed checksum"
+  [ ! -e "$cw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "a cleanup scope exists despite the failed checksum"
   pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process runs despite the failed checksum" || true
   pass "a tampered download fails the fixed checksum refusal; nothing is installed and nothing starts"
@@ -2081,11 +2147,18 @@ FAKE_UNAME
     && die "the start action left the exclusion label on the nodes" || true
   # The launch evidence: recorded before the launch, and recording the
   # installed executable's path — exactly what stop's ownership scan
-  # verifies candidate processes against.
+  # verifies candidate processes against. The cleanup scope is
+  # recorded beside it after the launch step proved the daemon
+  # carried no provider-labeled container — stop's removal is
+  # authorized only while both records exist.
   [ -f "$sw/runner-temp/cloud-provider-kind/launched" ] \
     || die "the start action wrote no launch marker"
   [ "$(cat "$sw/runner-temp/cloud-provider-kind/launched")" = "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
     || die "the launch marker does not record the installed executable's path"
+  [ -f "$sw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the start action wrote no cleanup scope beside the launch marker"
+  [ "$(cat "$sw/runner-temp/cloud-provider-kind/cleanup-scope")" = "io.x-k8s.cloud-provider-kind.cluster" ] \
+    || die "the cleanup scope record does not name the provider's label key"
   [ ! -e "$sw/runner-temp/cloud-provider-kind/provider.pid" ] \
     || die "a pidfile exists although nothing reads one"
   gate_owned_provider_pid "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null \
@@ -2128,6 +2201,12 @@ LB_SERVICE
   fi
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the stop action: $ccm"
+  [ -z "$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" ] \
+    || die "containers carrying the provider label remain after the stop action"
+  [ ! -e "$sw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "a successful stop left the launch marker behind — a repeated stop would still be authorized"
+  [ ! -e "$sw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "a successful stop left the cleanup scope behind — a repeated stop would still be authorized"
   clog="$sw/logs/Clean_up_the_load_balancer_containers.log"
   grep -q '^kind-ocp| ' "$clog" \
     || die "the stop step emitted no sanitized provider log lines (see $clog)"
@@ -2197,6 +2276,8 @@ LB_SERVICE
     || die "the launch-gate refusal is missing its fixed message (see $pwstep/logs)"
   [ ! -e "$pwstep/runner-temp/cloud-provider-kind/launched" ] \
     || die "the refused launch step still recorded a launch"
+  [ ! -e "$pwstep/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the refused launch step still recorded a cleanup scope"
   kill -0 "$plantedpid" 2>/dev/null \
     || die "the refused launch step signaled the planted provider — a refusal must never signal"
   kill "$plantedpid" 2>/dev/null || true
@@ -2205,14 +2286,69 @@ LB_SERVICE
     && die "a provider process outlived the probe" || true
   pass "the launch step's own gate refuses too, before recording a launch; nothing was launched"
 
+  # 9.5 Executable identity, the path-prefix collision (the review
+  #     P1): the marker names a file path P, and beside the owned
+  #     provider at exactly P runs a second copy of the binary whose
+  #     executable PATH merely begins with P plus a space
+  #     ("<P> isolated/cloud-provider-kind" — a directory whose name
+  #     is the recorded path plus " isolated"). The old args= prefix
+  #     compare flattened argv and matched BOTH (reproduced in the
+  #     design record); the kernel-identity compare (Darwin ps -ww
+  #     -o comm=) must signal ONLY the owned one — and must still
+  #     kill it.
+  local colw="$GATE_ROOT/lb-collide" colbin ownedpid colliderpid
+  fresh_work "$colw"
+  colbin="$colw/runner-temp/prefix-dir/cloud-provider-kind"
+  mkdir -p "$colw/runner-temp/cloud-provider-kind" "$colw/runner-temp/prefix-dir/cloud-provider-kind isolated"
+  cp "$GATE_ROOT/lb-provider-bin/cloud-provider-kind" "$colbin"
+  cp "$GATE_ROOT/lb-provider-bin/cloud-provider-kind" "$colw/runner-temp/prefix-dir/cloud-provider-kind isolated/cloud-provider-kind"
+  printf '%s\n' "$colbin" >"$colw/runner-temp/cloud-provider-kind/launched"
+  KIND_EXPERIMENTAL_PROVIDER=podman "$colbin" \
+    --gateway-channel disabled --enable-lb-port-mapping \
+    >>"$colw/owned.log" 2>&1 &
+  ownedpid=$!
+  KIND_EXPERIMENTAL_PROVIDER=podman \
+    "$colw/runner-temp/prefix-dir/cloud-provider-kind isolated/cloud-provider-kind" \
+    --gateway-channel disabled --enable-lb-port-mapping \
+    >>"$colw/collider.log" 2>&1 &
+  colliderpid=$!
+  sleep 2
+  kill -0 "$ownedpid" 2>/dev/null \
+    || die "the owned provider died before the collision probe (log: $colw/owned.log)"
+  kill -0 "$colliderpid" 2>/dev/null \
+    || die "the collider died before the collision probe (log: $colw/collider.log)"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    || die "neither plant is discoverable by the provider pattern — the probe cannot work"
+  run_stop_action "$colw" || die "stop failed in the collision probe (see the step log above)"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$colw/logs/"*Clean_up*.log \
+    || die "the collision probe's cleanup ran without a scope record (see $colw/logs)"
+  kill -0 "$ownedpid" 2>/dev/null \
+    && die "stop failed to signal the provider at the recorded path"
+  kill -0 "$colliderpid" 2>/dev/null \
+    || die "stop signaled the collider — its executable path only begins with the recorded one"
+  wait "$ownedpid" 2>/dev/null || true
+  kill "$colliderpid" 2>/dev/null || true
+  wait "$colliderpid" 2>/dev/null || true
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "a provider process outlived the collision probe" || true
+  pass "the path-prefix collision is rejected: only the executable at the recorded path is signaled; the spaced-path collider survives"
+
   # 10. Partial failure, SIGKILLed provider: start again (the label
   #    step is now the idempotent no-op path), let the provider
   #    recreate the envoy container, then SIGKILL it — the killed-step
   #    shape: a dead provider, its launch marker still recorded,
-  #    containers left behind. Stop must clean them itself.
-  local sw2="$GATE_ROOT/lb-start2" provider_pid
+  #    containers left behind. Stop must clean them itself, retire
+  #    its evidence, and leave a planted post-stop labeled container
+  #    alone on a repeated run (the review's repeated-stop defect:
+  #    the marker used to persist, so a second stop removed whatever
+  #    had appeared in the meantime).
+  local sw2="$GATE_ROOT/lb-start2" provider_pid repeat_container="gate-lb-repeat-probe"
+  [ -z "$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" ] \
+    || die "labeled containers pre-exist the SIGKILL leg's start — the refusal probe below would never run"
   run_start_action "$sw2" "$rid" "$clusters" \
     || die "the start action failed in the SIGKILL leg (see the step log above)"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the SIGKILL leg's start wrote no cleanup scope"
   waited=0
   while :; do
     ccm="$(docker ps --format '{{.Names}}' | grep '^kindccm-' || true)"
@@ -2240,7 +2376,53 @@ LB_SERVICE
   fi
   ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the SIGKILL leg's stop: $ccm"
-  pass "a SIGKILLed provider's leftovers (live launch marker, leftover containers) are fully cleaned by stop"
+  [ ! -e "$sw2/runner-temp/cloud-provider-kind/launched" ] && [ ! -e "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the SIGKILL leg's stop left its evidence behind — a repeated stop would still be authorized"
+  pass "a SIGKILLed provider's leftovers (leftover containers) are fully cleaned by stop, and the evidence is retired"
+
+  # 10a. The repeated stop: a labeled container appears after the
+  #      successful stop, and a second stop run must touch neither
+  #      it nor anything else — the retired evidence authorizes
+  #      nothing, whatever carries the label now.
+  docker run -d --name "$repeat_container" \
+    --label io.x-k8s.cloud-provider-kind.cluster=repeat-probe \
+    ubuntu:24.04 sleep 300 >/dev/null \
+    || die "could not plant the post-stop labeled container"
+  run_stop_action "$sw2" || die "the repeated stop failed (see the step log above)"
+  grep -q 'no cloud-provider-kind launch by this action to stop' "$sw2/logs/"*Stop_the_cloud_provider.log \
+    || die "the repeated stop's signaling step is missing its no-launch note"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$sw2/logs/"*Clean_up*.log \
+    || die "the repeated stop's cleanup step is missing its no-launch note"
+  [ -n "$(docker ps -aq --filter "name=$repeat_container")" ] \
+    || die "the repeated stop removed a labeled container that appeared after the first stop — retired authority must remove nothing"
+  pass "a repeated stop is a full no-op: the post-stop labeled container survives and both steps report no launch"
+
+  # 10b. Start refuses beside provider-labeled containers: upstream's
+  #      own shutdown sweep (v0.12.0 Controller.cleanup, verified in
+  #      the design record) lists by the bare label key and deletes
+  #      EVERY container carrying it, whatever its value — so this
+  #      pair cannot preserve another lifecycle's labeled objects,
+  #      and the launch step must refuse that setup BEFORE it writes
+  #      any evidence or launches anything. The full action runs
+  #      against the repeated-stop plant still on the daemon: fixed
+  #      refusal message, plant untouched, no evidence, no provider.
+  local rw="$GATE_ROOT/lb-refuse"
+  rc=0
+  run_start_action "$rw" "$rid" "$clusters" || rc=$?
+  [ "$rc" -ne 0 ] || die "the full start action ran although the daemon carried provider-labeled containers"
+  grep -q 'already carries cloud-provider-kind load balancer containers' "$rw/logs/"*Start_the_cloud_provider.log \
+    || die "the labeled-containers refusal is missing from the launch step (see $rw/logs)"
+  [ ! -e "$rw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused launch still recorded a launch"
+  [ ! -e "$rw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the refused launch still recorded a cleanup scope"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "the refused launch still started a provider" || true
+  [ -n "$(docker ps -aq --filter "name=$repeat_container")" ] \
+    || die "the refused start removed the foreign labeled container — a refusal must never delete"
+  docker rm -f "$repeat_container" >/dev/null \
+    || die "could not remove the planted repeat container after the refusal probe"
+  pass "a start beside provider-labeled containers refuses at its launch step with the fixed message; the plant survives and no evidence is written"
 
   # 11. Partial failure, provider dead on arrival: a fake provider
   #     binary that emits one log line and exits at once. The launch
@@ -2267,12 +2449,16 @@ FAKE_PROVIDER
     || die "the dead-on-arrival launch is missing its fixed message (see $iw/logs)"
   [ -f "$iw/runner-temp/cloud-provider-kind/launched" ] \
     || die "the launch step wrote no marker before launching — stop would be left unauthorized"
+  [ -f "$iw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the launch step wrote no cleanup scope before launching — stop's cleanup would be left unauthorized"
   run_stop_action "$iw" || die "the stop action failed after a dead-on-arrival provider (see the step log above)"
   grep -q 'no cloud-provider-kind process to stop' "$iw/logs/"*Stop_the_cloud_provider.log \
     || die "the dead-on-arrival stop is missing its no-process note (see $iw/logs)"
   grep -q 'kind-ocp| fake provider: launched and dying at once' "$iw/logs/"*Clean_up*.log \
     || die "the dead-on-arrival stop did not emit the captured log sanitized (see $iw/logs)"
-  pass "a provider that dies at once fails the launch step after recording the marker; stop succeeds, signals nothing, emits the log sanitized"
+  [ ! -e "$iw/runner-temp/cloud-provider-kind/launched" ] && [ ! -e "$iw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the dead-on-arrival stop left its evidence behind — a repeated stop would still be authorized"
+  pass "a provider that dies at once fails the launch step after recording both records; stop succeeds, signals nothing, emits the log sanitized, and retires its evidence"
 
   # 12. Stop without start, beside foreign look-alikes (the review
   #     regression): no marker in this work dir, but the machine
@@ -2307,13 +2493,16 @@ FAKE_PROVIDER
     || die "stop removed the pre-existing labeled container — no launch evidence authorized that"
   pass "stop without start is a no-op that touches nothing: the same-comm process and the pre-existing labeled container survive"
 
-  # 13. Marker present, candidate foreign: the state a start killed
-  #     right after recording the marker leaves (a hand-written
-  #     marker naming a binary that never ran), beside the same live
-  #     foreign candidate and labeled container. Stop must signal
-  #     NOTHING — the candidate's own command line names a different
-  #     executable — yet the marker still authorizes the cleanup, so
-  #     the labeled container goes and the no-log note is emitted.
+  # 13. Marker without the scope record, candidate foreign: a
+  #     hand-written marker naming a binary that never ran, beside
+  #     the same live foreign candidate and labeled container. Stop
+  #     must signal NOTHING — the candidate's kernel-recorded
+  #     executable is a different path — and remove NOTHING: the
+  #     cleanup authority needs the scope record too, and without
+  #     it the labeled container is somebody else's (the review's
+  #     reversed expectation: this leg used to require the plant's
+  #     removal). The stop must not consume the marker either —
+  #     retirement happens only on the authorized path.
   local ow="$GATE_ROOT/lb-foreigncandidate"
   fresh_work "$ow"
   mkdir -p "$ow/runner-temp/cloud-provider-kind"
@@ -2322,17 +2511,41 @@ FAKE_PROVIDER
   run_stop_action "$ow" || die "stop failed with a marker and a foreign candidate (see the step log above)"
   grep -q 'no cloud-provider-kind process to stop' "$ow/logs/"*Stop_the_cloud_provider.log \
     || die "the foreign-candidate stop is missing its no-process note (see $ow/logs)"
-  grep -q 'no cloud-provider-kind log was captured' "$ow/logs/"*Clean_up*.log \
-    || die "the foreign-candidate cleanup is missing its no-log note (see $ow/logs)"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$ow/logs/"*Clean_up*.log \
+    || die "the foreign-candidate cleanup is missing its no-launch note (see $ow/logs)"
   kill -0 "$plantedpid" 2>/dev/null \
-    || die "stop signaled the foreign same-comm process — its command line names a different executable"
-  [ -z "$(docker ps -aq --filter "name=$planted_container")" ] \
-    || die "stop left the labeled container although the marker authorized its removal"
+    || die "stop signaled the foreign same-comm process — its kernel-recorded executable is a different path"
+  [ -n "$(docker ps -aq --filter "name=$planted_container")" ] \
+    || die "stop removed the labeled container although no scope record authorized a cleanup"
+  [ -e "$ow/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the unauthorized stop consumed the hand-written marker — retirement belongs to the authorized path only"
+  pass "a marker without the scope record signals nothing (the foreign candidate survives) and removes nothing (the labeled container survives)"
+
+  # 13a. Scope without the marker: the shape an interrupted start
+  #      leaves when it is killed between the scope write and the
+  #      marker write (start writes the scope first on purpose).
+  #      Neither stop step may act on it: nothing signaled, nothing
+  #      removed, the scope record untouched.
+  local sow="$GATE_ROOT/lb-scopeonly"
+  fresh_work "$sow"
+  mkdir -p "$sow/runner-temp/cloud-provider-kind"
+  printf 'io.x-k8s.cloud-provider-kind.cluster\n' >"$sow/runner-temp/cloud-provider-kind/cleanup-scope"
+  run_stop_action "$sow" || die "stop failed with a scope record but no marker (see the step log above)"
+  grep -q 'no cloud-provider-kind launch by this action to stop' "$sow/logs/"*Stop_the_cloud_provider.log \
+    || die "the scope-only stop is missing its no-launch note (see $sow/logs)"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$sow/logs/"*Clean_up*.log \
+    || die "the scope-only cleanup is missing its no-launch note (see $sow/logs)"
+  [ -e "$sow/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the unauthorized stop consumed the scope record — retirement belongs to the authorized path only"
+  [ -n "$(docker ps -aq --filter "name=$planted_container")" ] \
+    || die "the scope-only stop removed the labeled container — no marker means no authority"
   kill "$plantedpid" 2>/dev/null || true
   wait "$plantedpid" 2>/dev/null || true
+  docker rm -f "$planted_container" >/dev/null \
+    || die "could not remove the planted labeled container after the stop legs"
   pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "a provider process outlived the stop-without-start legs" || true
-  pass "a marker naming a binary that never ran signals nothing (the foreign candidate survives); the marker still authorizes the container cleanup"
+  pass "a scope record without the marker (the interrupted-between-writes shape) stops and removes nothing, and the record survives untouched"
 
   # 14. Delete the cluster through the delete action, then assert the
   #     whole prefix is gone.

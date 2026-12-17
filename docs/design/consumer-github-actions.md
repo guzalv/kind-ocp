@@ -50,19 +50,22 @@ local gate:
     every node of every passed cluster → download
     cloud-provider-kind v0.12.0 with per-asset SHA256 verified
     against checksums recorded in the action (the release is
-    mutable upstream) → run it detached with its log appended to
-    `<RUNNER_TEMP>/cloud-provider-kind/provider.log` and the launch
-    recorded beside it (the executable's path, written BEFORE the
-    provider starts).
+    mutable upstream) → refuse the launch when the daemon already
+    carries a provider-labeled container and otherwise run it
+    detached with its log appended to
+    `<RUNNER_TEMP>/cloud-provider-kind/provider.log`, the cleanup
+    scope and the launch (the executable's path) recorded beside
+    the log BEFORE the provider starts.
   - `stop-load-balancer` — the `if: always()` half (composites
     cannot define `post:`): stop the provider the pair launched
     (SIGTERM, bounded wait, SIGKILL — a candidate process counts
-    only when its own command line names the recorded executable),
-    emit the captured log through `ko_neutralize_log`, and remove
-    every container labeled `io.x-k8s.cloud-provider-kind.cluster`
-    (the provider's own kindccm-* envoy containers). Ordered before
-    delete; with no recorded launch it is a no-op that touches
-    nothing.
+    only when the kernel's own record of its executable is the
+    recorded path), emit the captured log through
+    `ko_neutralize_log`, and remove the containers the launch's
+    recorded cleanup scope authorizes (the provider's own kindccm-*
+    envoy containers; a successful cleanup retires the evidence, a
+    failed one keeps it for a retry). Ordered before delete; with
+    either record missing it is a no-op that touches nothing.
 
 ## Decisions
 
@@ -196,39 +199,76 @@ local gate:
   shell argument, selecting its default kubeconfig or context.
   The consumer-side loop in docs/github-actions.md asserts the
   same one-document shape.
-- Stop signals and deletes only what start's own launch evidence
-  authorizes. Start writes
-  `<RUNNER_TEMP>/cloud-provider-kind/launched` — recording the
-  installed executable's path — immediately BEFORE launching, so
-  the evidence survives an interrupted start and a crashed
-  provider alike; a start that never reached the launch leaves no
-  evidence and authorizes nothing. Both stop steps treat a missing
-  or empty marker as "nothing of ours": no process is signaled, no
-  labeled container removed — a same-named unrelated process and a
-  pre-existing labeled container are somebody else's (the review
-  round's P1: stop once killed an unrelated process on Ubuntu
-  24.04 because both executables share the truncated Linux comm,
-  and requested removal of a mocked pre-existing labeled
-  container, with no start state at all).
-- With the marker present, ownership is proven per candidate, not
-  assumed from a name: `pgrep -x 'cloud-provider-(k|kind)?'` finds
-  candidates — the pattern matches the provider's process name on
-  both runner platforms (Linux's kernel comm holds at most 15
-  characters, so the 19-character executable name survives only
-  as its prefix "cloud-provider-", while macOS keeps the full
-  basename "cloud-provider-kind"; the pattern's optional tail
-  makes its minimum match the 15-char comm, so one pattern covers
-  both) — and each candidate is verified through its own command
-  line: `ps -p <pid> -o args=` prints argv[0] on procps and BSD
-  ps alike, and a candidate counts only when that first word is
-  the recorded executable (a prefix compare — the path may
-  contain spaces). A candidate that already died is simply not
-  owned; a recycled PID cannot impersonate the launch. The wait
-  loops after SIGTERM/SIGKILL rescan with the same proof, so a
-  foreign same-named process appearing mid-wait is neither
-  awaited nor forced. `pgrep -x` compares process names only, so
-  a script's own `bash -c` text (which names the binary) can never
-  match itself, which a `pgrep -f` pattern would. This keeps the
+- Stop signals and deletes only what start's own pre-launch
+  records authorize, and start refuses to establish either record
+  when it cannot do so safely. Start writes TWO records in its
+  launch step, scope first and marker last: the launch marker (the
+  installed executable's path) and the cleanup scope beside it
+  (written after the launch step proved the daemon carries no
+  container labeled `io.x-k8s.cloud-provider-kind.cluster` — it
+  refuses the launch outright when one exists, because upstream's
+  own shutdown sweep deletes every such container, whatever its
+  value, so another lifecycle's labeled objects cannot be
+  preserved through this pair). Both are written BEFORE the
+  provider starts, so the evidence survives an interrupted start
+  and a crashed provider alike; writing the scope first means an
+  interrupted start may leave a scope without a marker
+  (authorizing nothing) but never a marker without a scope. The
+  stop step treats a missing or empty marker as "nothing of ours":
+  no process is signaled. The cleanup step requires BOTH records:
+  without them no labeled container is removed — a pre-existing
+  labeled container is somebody else's. After a successful cleanup
+  both records are deleted (retiring the authority: a repeated
+  stop, or a stop beside a container that appeared in the
+  meantime, touches nothing); after a failed cleanup both remain,
+  so a repeated stop retries. (Review round one's P1: stop once
+  killed an unrelated process on Ubuntu 24.04 because both
+  executables share the truncated Linux comm, and requested
+  removal of a mocked pre-existing labeled container, with no
+  start state at all. Review round two's P1: a marker alone still
+  authorized removal — a fixture provider that never contacted
+  Docker got a pre-existing labeled container `docker rm -f`d —
+  and the marker persisted after success, so a repeat stop removed
+  a container created after the first stop.)
+- With the marker present, ownership is proven per candidate
+  through the kernel's own record of the executable, not from a
+  name and not from the flattened command line:
+  `pgrep -x 'cloud-provider-(k|kind)?'` finds candidates — the
+  pattern matches the provider's process name on both runner
+  platforms (Linux's kernel comm holds at most 15 characters, so
+  the 19-character executable name survives only as its prefix
+  "cloud-provider-", while macOS keeps the full basename
+  "cloud-provider-kind"; the pattern's optional tail makes its
+  minimum match the 15-char comm, so one pattern covers both) —
+  and a candidate counts only when that record is exactly the
+  recorded path: Linux resolves `/proc/<pid>/exe` (appending
+  " (deleted)" once the binary was unlinked — stripped, so a
+  replaced-binary start still owns its process), and macOS
+  `ps -p <pid> -ww -o comm=` reports the path as exec'd, spaces
+  included. An `args=` compare cannot do this: ps flattens the
+  executable and its arguments into one line, so a space inside an
+  executable path is indistinguishable from an argument boundary —
+  review round two's fixture (an executable at
+  `<dir>/cloud-provider-kind isolated/cloud-provider-kind` beside
+  a recorded `<dir>/cloud-provider-kind`) matched the old prefix
+  compare and was SIGTERMed on macOS and Ubuntu 24.04 alike. The
+  recorded path is also compared in canonical form (symlinks
+  resolved via `pwd -P`), because `/proc/<pid>/exe` resolves them
+  and RUNNER_TEMP may carry one. On macOS the compare is
+  argv[0]-derived (`comm=` follows a forged `exec -a`), which is
+  outside the threat model: everything under RUNNER_TEMP is
+  job-private, so a spoof requires code execution on the runner
+  itself, and the defect both review rounds found was accidental
+  collision, not impersonation; Linux's `/proc/<pid>/exe` is
+  kernel truth. A candidate whose executable cannot be read —
+  another user's process — is simply not owned, so a stale marker
+  cannot reach an innocent process; a recycled PID cannot
+  impersonate the launch either. The wait loops after
+  SIGTERM/SIGKILL rescan with the same proof, so a foreign
+  same-named process appearing mid-wait is neither awaited nor
+  forced. `pgrep -x` compares process names only, so a script's
+  own `bash -c` text (which names the binary) can never match
+  itself, which a `pgrep -f` pattern would. This keeps the
   one-provider-per-job refusal — start's own check, fired in its
   validation step ahead of any mutation and again at the launch —
   separate from stop's permission to stop. No PID file exists:
@@ -258,19 +298,22 @@ local gate:
   runs zero label calls, and worker-bearing shapes (where kubeadm's
   label survives) get their control-plane nodes back as load
   balancer backends.
-- Stop's container removal is scoped to the provider's own label
-  (`io.x-k8s.cloud-provider-kind.cluster`), which is upstream's own
-  cleanup rule — tighter than a name glob: nothing else on the
-  daemon can match it — and gated behind the same launch evidence
-  as the signaling: a labeled container that predates this pair's
-  start belongs to whoever created it, and no recorded launch
-  means no removal. The provider removes its containers itself
-  on a graceful SIGTERM (verified: the provider traps SIGTERM,
-  cancels its context, and deletes its kindccm-* containers within
-  seconds); stop's own removal pass guarantees the end state after
-  a SIGKILLed or crashed provider. Docker failures in stop are
-  machinery failures and fail the action; "nothing to stop" is a
-  no-op success, the same contract delete has for absent clusters.
+- Stop's container removal is scoped by the pair's own records, not
+  by the label alone: the label `io.x-k8s.cloud-provider-kind.cluster`
+  (which only the provider's kindccm-* envoy containers carry —
+  upstream applies it in one place, createLoadBalancer) selects the
+  candidates, but removal runs only when the launch marker AND the
+  cleanup scope both exist, and the launch step writes the scope
+  only after it verified the daemon carried no labeled container
+  (refusing the launch otherwise). The provider removes its own
+  containers on a graceful SIGTERM (verified: the provider traps
+  SIGTERM, cancels its context, and deletes its kindccm-* containers
+  within seconds); stop's own removal pass guarantees the end state
+  after a SIGKILLed or crashed provider, then retires both records
+  on success so the authority is single-shot. Docker failures in
+  stop are machinery failures and fail the action; "nothing to
+  stop" is a no-op success, the same contract delete has for
+  absent clusters.
 - The provider is an untrusted output source like kind-ocp: its
   stdout/stderr append to a deterministic log under `RUNNER_TEMP`,
   which only stop reads, and only through `ko_neutralize_log`.
@@ -299,9 +342,34 @@ local gate:
 - The provider discovers clusters and drives everything through
   the `docker` CLI, so it honors the gate's pinned `DOCKER_HOST`
   (verified against Docker Desktop's socket).
-- On SIGTERM the provider exits within ~2s and removes its own
-  kindccm-* containers; on SIGKILL they remain (stop's removal
-  pass covers that shape).
+- On SIGTERM the provider exits within ~2s and deletes every
+  container carrying `io.x-k8s.cloud-provider-kind.cluster` — not
+  only its own kindccm-* containers: verified against the v0.12.0
+  source, `Controller.Run` defers `Controller.cleanup()`, whose
+  final pass lists by the BARE label key
+  (`container.ListByLabel(constants.NodeCCMLabelKey)`, a docker
+  presence filter matching any value) and `docker rm -f`s every
+  match; the per-cluster cancelFn above it is value-scoped, the
+  final sweep is not. Two consequences the pair's design carries:
+  a labeled container that predates the launch cannot survive the
+  pair's lifecycle (the start action refuses that setup before
+  launching — the review's "refuse that setup" conditional), and
+  on SIGKILL the containers remain for stop's own scoped removal
+  (verified: the SIGKILLed-provider gate leg).
+- Executable identity, per platform (probed on darwin/arm64 and in
+  ubuntu:24.04): macOS `ps -p <pid> -ww -o comm=` reports the full
+  path as exec'd — spaces included, no trailing padding, unchanged
+  after the binary is unlinked, and unresolved through symlinked
+  directories (an as-exec'd string, so the recorded path compares
+  raw); it follows a forged `exec -a` argv[0]. Linux
+  `/proc/<pid>/exe` is kernel truth: the fully resolved path, with
+  " (deleted)" appended once the binary is unlinked (a RENAME
+  instead moves the link to the new path), and unreadable for
+  another user's process — which stop maps to "not owned". The old
+  `ps -o args=` first-word/prefix compare signaled the
+  spaced-collision fixture on BOTH platforms (reproduced: the
+  review's exact probe); the kernel-record compare isolates the
+  recorded executable on both.
 - The provider's process name is platform-shaped: macOS's pgrep
   matches the full basename (`cloud-provider-kind`), while Linux's
   kernel comm truncates the 19-character name to
@@ -314,14 +382,19 @@ local gate:
   pgrep without redirecting stderr) and the macOS basename; the
   gate probes the Linux half in an ubuntu:24.04 container because
   its host-side checks all run on macOS.
-- A process's own command line names its executable on both
-  platforms: `ps -p <pid> -o args=` prints argv[0] — the full path
-  the launch used — on procps 4.0.4 (ubuntu:24.04) and BSD ps
-  (macOS) alike, so the ownership check is one mechanism on both.
-  Verified with two executables named cloud-provider-kind planted
-  in an ubuntu:24.04 container (both read comm
-  `cloud-provider-`, pgrep -x finds both): the first-word compare
-  against the recorded path isolates exactly the recorded one.
+- A process's executable identity is available on both platforms
+  without parsing argv: Linux `/proc/<pid>/exe` readlink and macOS
+  `ps -p <pid> -ww -o comm=` both report the path, so the
+  ownership check is one mechanism on both. Verified with three
+  executables planted in an ubuntu:24.04 container — the recorded
+  path, an unrelated same-named one, and the spaced path-collision
+  fixture (all reading comm `cloud-provider-`, pgrep -x finding
+  all three): the kernel-record compare isolates exactly the
+  recorded one, while the old `ps -o args=` first-word/prefix
+  compare — which review round two showed signals a process whose
+  executable path merely begins with the recorded one — matched
+  the collider too (the gate asserts both directions so the
+  fixture keeps proving the defect it exists for).
 - jq without `-s` applies its filter to every JSON document in the
   input, and `-e` reports only the LAST output's truth — so
   `{"bad": 1}{"good": …}` on one line passed the first landing's

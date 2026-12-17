@@ -28,6 +28,13 @@
 #   - The one-provider-per-job refusal fires in the first run step,
 #     before any cluster mutation or binary replacement, and again
 #     at the launch itself: a provider could appear between the two.
+#   - The launch refuses when the daemon already carries a
+#     provider-labeled container: upstream's own shutdown sweep
+#     (v0.12.0 Controller.cleanup) deletes every one of them, so
+#     another lifecycle's objects cannot be preserved. Ahead of the
+#     launch the step records the cleanup scope beside the launch
+#     evidence; stop's removal stays authorized only while both
+#     records exist, and retires them after a successful cleanup.
 #   - The launch is recorded before it happens: the installed
 #     executable's path is written under RUNNER_TEMP before the
 #     provider starts, and the stop action signals a process or
@@ -258,15 +265,37 @@ runs:
           echo "a cloud-provider-kind provider is already running for this job (the provider watches every kind cluster on the daemon; only one provider per job)" >&2
           exit 1
         fi
-        # Record the launch evidence BEFORE launching: the stop
-        # action signals a process or removes a container only when
-        # this record proves this pair launched a provider, and
-        # writing it ahead of the launch keeps stop authorized after
-        # an interrupted start or a crashed provider alike. Recording
-        # the executable's path lets stop verify every candidate
-        # process against this launch — a same-named unrelated
-        # executable must never be signaled. No PID file: nothing at
-        # runtime reads one.
+        # Establish the cleanup scope BEFORE launching: upstream's
+        # own shutdown sweep (v0.12.0 Controller.cleanup) lists by
+        # the bare label key and deletes EVERY container carrying
+        # io.x-k8s.cloud-provider-kind.cluster, whatever its value —
+        # so a labeled container that already exists on this daemon
+        # cannot survive this pair's lifecycle, not through stop's
+        # own removal and not through the provider's graceful
+        # shutdown either. Refuse that setup before the launch —
+        # those objects belong to another provider lifecycle — and
+        # record the established scope beside the launch marker:
+        # stop's removal is authorized only while this record
+        # exists, and retired once a cleanup has succeeded.
+        existing="$(ko_capture_tool docker ps -aq --no-trunc \
+          --filter label=io.x-k8s.cloud-provider-kind.cluster)"
+        if [ -n "$existing" ]; then
+          echo "the Docker daemon already carries cloud-provider-kind load balancer containers this pair did not create (upstream's shutdown sweep would delete them; remove them or run on an exclusive runner)" >&2
+          exit 1
+        fi
+        printf '%s\n' 'io.x-k8s.cloud-provider-kind.cluster' >"$provider_dir/cleanup-scope"
+        # Record the launch evidence BEFORE launching, scope first
+        # and marker last: the stop action signals a process only
+        # when the marker proves this pair committed a launch, and
+        # removes a container only when the marker AND the scope
+        # record are both there — writing the scope first means an
+        # interrupted start can leave a scope without a marker
+        # (authorizing nothing) but never a marker without a scope.
+        # Recording the executable's path lets stop verify every
+        # candidate process against this launch through the
+        # kernel's own record of the executable — a same-named or
+        # path-colliding unrelated executable must never be
+        # signaled. No PID file: nothing at runtime reads one.
         printf '%s\n' "$provider_bin" >"$provider_dir/launched"
         provider_flags=(--gateway-channel disabled)
         # darwin only: upstream's auto-detection picks tunnel mode there,
