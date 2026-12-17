@@ -52,18 +52,24 @@ the hosted-Linux proof):
   exactly that deviation, so the failure is deterministic and its
   row identifiable.
 - Real failure, green job: the verify step runs `kind-ocp verify`
-  over the prefix and fails with the tool's own exit status
-  (pipefail holds it through `tee`), under `continue-on-error: true`.
-  GitHub records the failed step outcome ahead of the delete step;
-  the nightly stays green. `tee` carries the rows to the step log
-  (the FAIL row is the diagnostic) and to RUNNER_TEMP for the
-  diagnostics assert.
+  under `continue-on-error: true` and fails with the tool's own
+  exit status, so GitHub records a failed step outcome ahead of the
+  delete step while the nightly stays green. Its output lands in a
+  runner-local file, never the step log: nothing from it is
+  published until the diagnostics step has checked it.
 - Diagnostics assert (runs only on
   `steps.sabotage-verify.outcome == 'failure'` — GitHub's own
-  record, not an inverted rc assert): the captured output carries
-  the `layer:node-labels` FAIL row naming the sabotaged cluster and
-  the missing master label, and no credential-looking content (the
-  green-path assert's grep patterns).
+  record, not an inverted rc assert): the captured file is checked
+  for credential-looking content FIRST (a refusal echoes a fixed
+  message, never the file); then ONE row must bind the sabotaged
+  cluster, the `layer:node-labels` check, the FAIL status, and the
+  missing-master detail — a split match (the FAIL row from one
+  cluster, the missing-label text from another's) does not satisfy
+  it. On success only the matched row is published, neutralized
+  through lib.sh's `ko_neutralize_log` (the step sources lib.sh
+  through an `ACTION_LIB` env mapping, like the actions' own run
+  steps); on a missing row the checked log is dumped, neutralized,
+  for actionable diagnostics.
 - Fail-closed (runs only on `sabotage.outcome == 'success'` and a
   non-failure verify outcome): a sabotage that fails to fail verify
   reddens the job — the one unacceptable outcome is a false green.
@@ -71,23 +77,29 @@ the hosted-Linux proof):
   red and the delete step still cleans.
 - Teardown: the delete step and the deletion asserts are unchanged
   and run under `if: always()` after the failed step. Cost: ~2–5
-  runner-minutes per nightly run (same job, same clusters; a second
-  job would double creation cost for no extra coverage). No artifact
-  steps — the failure output stays in the step log — no new `uses:`
-  steps, triggers unchanged.
+  runner-minutes per nightly run (same job, same clusters). No
+  artifact steps — the raw failure output never leaves the runner —
+  no new `uses:` steps, triggers unchanged.
 
 Guard: `test/integration/selftest_contract_test.go` pins the
-contract fail-closed (trigger set and permissions; the pinned step
-sequence with verbatim outcome conditions; `continue-on-error` on
-the sabotage-verify step alone; the `upload-artifact` and
-`pull_request_target` bans; every `steps.<id>.` reference resolving
-to a declared id; `bash -n` over every run: body), over the staged
-copy at `tools/ci/action-self-test-staging.yaml` while one exists
+contract fail-closed over the staged copy at
+`tools/ci/action-self-test-staging.yaml` while one exists
 (`tools/ci/workflow-staging.yaml` is ci.yaml's reserved slot, never
 this file's) and the placed file after the placement `git mv`; the
 placement commit flips the guard to the placed file alone, exactly
 as ci.yaml's did (docs/design/ci-sharding.md). The local gate's yaml
-scenario resolves the same staged-wins way.
+scenario resolves the same staged-wins way. One ordered step
+projection pins names, ids, action references, conditions,
+continue-on-error, and with blocks — no separate scans duplicate
+those cases; around it the guard pins the trigger set and the
+nightly cron, the workflow-level `contents: read` with job-level
+`if`/`permissions` bans, the ubuntu-latest runner and 30-minute
+budget, the verify step's output redirect (nothing is published
+unchecked), the no-`${{ }}`-in-run rule, and `bash -n` over every
+run body. Mutations run against the real workflow, not a fixture;
+`TestSelfTestDiagnosticsScript` executes the diagnostics step's
+actual script against synthetic logs (single-row binding,
+check-before-publish, neutralized publication).
 
 ## Decisions
 
