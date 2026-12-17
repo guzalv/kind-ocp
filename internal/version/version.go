@@ -11,9 +11,10 @@
 // -buildvcs=true` (the flag the documented example commands carry)
 // records it too; plain `go run`, `go test` binaries,
 // -buildvcs=false, and a local replacement of the module record
-// none and print unknownVersion. A version that was not recorded
-// carries no comparable metadata, so nothing downstream may treat
-// the two as a meaningful comparison.
+// none and print unknownVersion; a replacement by another module
+// reports that module's path@version. A version that was not
+// recorded carries no comparable metadata, so nothing downstream
+// may treat the two as a meaningful comparison.
 package version
 
 import (
@@ -55,8 +56,16 @@ func ofBuildInfo(bi *debug.BuildInfo) string {
 		}
 		// A replaced dependency's Version is nominal — what go.mod
 		// lists, not the code that runs. A directory replacement
-		// records none; a module replacement records its own.
-		return recorded(dep.Replace.Version)
+		// records none; a module replacement records its own. A
+		// replacement at another path is a different module that
+		// may share upstream's tag, so it reports path@version and
+		// never compares equal to the bare upstream version.
+		rep := dep.Replace
+		v := recorded(rep.Version)
+		if rep.Path != modulePath && v != unknownVersion {
+			v = rep.Path + "@" + v
+		}
+		return v
 	}
 	return unknownVersion
 }

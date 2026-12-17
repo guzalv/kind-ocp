@@ -4933,7 +4933,7 @@ func TestVerifyNamesCreatorVerifierVersionSkew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var skewRow, firstLayer int
+	skewRows, firstSkewRow, firstLayer := 0, 0, 0
 	for i, r := range results {
 		if r.Status == StatusFail {
 			t.Errorf("the skew row must be advisory: unexpected FAIL %v", r)
@@ -4941,23 +4941,29 @@ func TestVerifyNamesCreatorVerifierVersionSkew(t *testing.T) {
 		if strings.HasPrefix(r.Check, "layer:") && firstLayer == 0 {
 			firstLayer = i + 1
 		}
-		if r.Check == "version-skew" {
-			skewRow = i + 1
-			if r.Status != StatusWarn {
-				t.Errorf("version-skew row status = %s, want WARN", r.Status)
-			}
-			for _, want := range []string{"v0.0.0-creator", "v0.0.0-verifier"} {
-				if !strings.Contains(r.Detail, want) {
-					t.Errorf("version-skew detail %q must name %s", r.Detail, want)
-				}
+		if r.Check != "version-skew" {
+			continue
+		}
+		skewRows++
+		if skewRows > 1 {
+			t.Errorf("version-skew rows = %d, want exactly 1 (results: %v)", skewRows, results)
+			continue
+		}
+		firstSkewRow = i + 1
+		if r.Status != StatusWarn {
+			t.Errorf("version-skew row status = %s, want WARN", r.Status)
+		}
+		for _, want := range []string{"v0.0.0-creator", "v0.0.0-verifier"} {
+			if !strings.Contains(r.Detail, want) {
+				t.Errorf("version-skew detail %q must name %s", r.Detail, want)
 			}
 		}
 	}
-	if skewRow == 0 {
+	if skewRows == 0 {
 		t.Fatalf("no version-skew WARN row in results: %v", results)
 	}
-	if firstLayer == 0 || skewRow > firstLayer {
-		t.Errorf("version-skew row at %d, first layer row at %d — the skew row must lead the per-layer rows", skewRow, firstLayer)
+	if firstLayer == 0 || firstSkewRow > firstLayer {
+		t.Errorf("version-skew row at %d, first layer row at %d — the skew row must lead the per-layer rows", firstSkewRow, firstLayer)
 	}
 
 	// Matching versions and unrecorded creators keep today's behavior.

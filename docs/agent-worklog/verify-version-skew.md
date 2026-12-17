@@ -123,3 +123,18 @@ which build created a cluster. Spec:
   (d3-verify-prefield.log, d3-verify-unknown.log). Both clusters and
   their state trees deleted afterwards; the daemon carries no
   vskewd3 containers.
+- Review-gate fixes, 2026-12-17: Version() records a versioned
+  replacement at another path as `path@version` — the gate's probe
+  had upstream and a fork sharing tag v0.4.4 with different linked
+  source both printing the bare `v0.4.4`, hiding the skew. Unit-pinned
+  with a same-tag collision case (plus canonical-path replacement
+  keeping the bare form; directory replacements keep `(unknown)`).
+  Re-proven empirically with a hermetic module-proxy probe
+  (dev-p1-fork-collision.log in the evidence directory): the fork
+  prints `example.com/fork@v0.4.4` against upstream's `v0.4.4` with
+  the fixed helper and `v0.4.4` with the pre-fix helper. The skew
+  unit test now fails on a duplicate version-skew row instead of
+  keeping the last. The stackrox README qualifies the warning
+  promise (verifiers that record a version only; advisory) and
+  recommends re-verifying from the recipe checkout to rule out skew.
+  `make test` 46 packages ok, `make lint` 0 issues.

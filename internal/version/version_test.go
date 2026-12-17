@@ -59,10 +59,10 @@ func TestVersionSelectsTheKindOcpModule(t *testing.T) {
 				Main: debug.Module{Path: host, Version: "v1.2.3-host"},
 				Deps: []*debug.Module{
 					{Path: "example.com/other", Version: "v2.0.0"},
-					{Path: modulePath, Version: "v0.4.4-kind-ocp"},
+					{Path: modulePath, Version: "v0.4.4"},
 				},
 			},
-			want: "v0.4.4-kind-ocp",
+			want: "v0.4.4",
 		},
 		{
 			name: "kind-ocp replaced by a local directory records no version",
@@ -79,18 +79,32 @@ func TestVersionSelectsTheKindOcpModule(t *testing.T) {
 			want: unknownVersion,
 		},
 		{
-			name: "kind-ocp replaced by another module records that module's version",
+			name: "a fork sharing upstream's tag reports path@version, never the bare tag",
 			bi: &debug.BuildInfo{
 				Main: debug.Module{Path: host, Version: "v1.2.3-host"},
 				Deps: []*debug.Module{
 					{
 						Path:    modulePath,
 						Version: "v0.0.0-nominal",
-						Replace: &debug.Module{Path: "example.com/fork", Version: "v9.9.9-fork"},
+						Replace: &debug.Module{Path: "example.com/fork", Version: "v0.4.4"},
 					},
 				},
 			},
-			want: "v9.9.9-fork",
+			want: "example.com/fork@v0.4.4",
+		},
+		{
+			name: "kind-ocp replaced by the canonical module keeps the bare version",
+			bi: &debug.BuildInfo{
+				Main: debug.Module{Path: host, Version: "v1.2.3-host"},
+				Deps: []*debug.Module{
+					{
+						Path:    modulePath,
+						Version: "v0.0.0-nominal",
+						Replace: &debug.Module{Path: modulePath, Version: "v0.4.5"},
+					},
+				},
+			},
+			want: "v0.4.5",
 		},
 		{
 			name: "no kind-ocp entry at all",
