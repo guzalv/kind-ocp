@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — F2 placement landed + the readSelfTestWorkflow flip to the placed file (round run_00mxrn7oy1_3e1b65ff704d, F2)
 
-**Status:** Landed on the round branch (draft PR #28)  **Commits:** placement `bc5c0ea` (owner session, pure `git mv -f`), flip on top
+**Status:** Landed on the round branch (draft PR #28)  **Commits:** placement `bc5c0ea` (owner session, pure `git mv -f`), flip `3d0b1a8`
 
 ### What
 - Placement (`bc5c0ea`, pushed by the owner session after the chait
