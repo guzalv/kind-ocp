@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-17 — Main integration: #31's release-binary opt-in through the failure leg (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
 
-**Status:** Landed on the round branch  **Commits:** the merge of main `1c308e9` into the round branch (sha recorded in the entry update below)
+**Status:** Landed on the round branch  **Commits:** `d70ff41` (merge of main `1c308e9`)
 
 ### What
 - Review P1 fix: main advanced to `1c308e9` (#31, optional
@@ -44,11 +44,22 @@ with #31's own header edit.
   `^TestSelfTest|^TestCIContract|^TestPlacedWorkflow` suite green;
   `make test`; `make lint` 0 issues; gofmt/go vet clean; actionlint
   clean on the placed workflow.
-
-### Follow-ups
-- Hosted failure/teardown dispatch on the integrated head — the
-  run URL, FAIL row, failed-step outcome, and teardown asserts get
-  recorded here once it completes.
+- Hosted evidence on the integrated head: `workflow_dispatch` run
+  [50122829907](https://github.com/stackrox/kind-ocp/actions/runs/50122829907)
+  on `wl3/hosted-self-test` at `d70ff41`, job green in 8m03s (30m
+  budget). The sabotage-verify step carries GitHub's own failure
+  record (`##[error]Process completed with exit code 1.`) with an
+  EMPTY step log; the diagnostics assert published the neutralized
+  FAIL row binding `ko-50122829907-7633366948425a6d-1` to
+  `layer:node-labels` and the missing master label; the fail-closed
+  step stayed skipped; the `if: always()` delete and "Assert the
+  deletion" both ended success. The release-binary path this run
+  now also proofs: both actions' Set up Go steps recorded
+  `outcome=skipped`, and both installed
+  `…/releases/download/v0.4.4/kind-ocp-linux-amd64` through
+  `install.sh` (checksum-verified).
+- ci battery on `d70ff41` green (run 50117582524: shards 1-4,
+  proofs, tls, lint-unit).
 
 
 ## 2026-12-17 — Review fixes (one placed-workflow reader, live-layout gate) + F3 forced-failure proof, local and hosted (round run_00mxrn7oy1_3e1b65ff704d, draft PR #28)
