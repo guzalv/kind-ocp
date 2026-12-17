@@ -77,7 +77,10 @@ jobs:
         # diagnose.
         if: always() && steps.kindocp.outputs.prefix != ''
         env:
-          CLUSTERS: ${{ steps.kindocp.outputs.clusters }}
+          # Same rule as the consume step: the runner prints
+          # resolved env: values before Bash starts, so the
+          # clusters JSON crosses no runner-visible value.
+          CLUSTERS_FILE: ${{ steps.kindocp.outputs.clusters_file }}
           PREFIX: ${{ steps.kindocp.outputs.prefix }}
           STATE_ROOT: ${{ steps.kindocp.outputs.state_root }}
         shell: bash
@@ -97,6 +100,7 @@ jobs:
           # cluster state only, never kubeconfig file contents.
           echo "== kind-ocp list (prefix: ${PREFIX}, state root: ${STATE_ROOT})"
           { timeout -k 5s 30s kind-ocp list --config '' --prefix "$PREFIX" --state-root "$STATE_ROOT" 2>&1 || true; } | sanitize
+          CLUSTERS="$(<"$CLUSTERS_FILE" 2>/dev/null || true)"
           entries="$(jq -c 'to_entries[] | select(.value | type == "object")' <<<"$CLUSTERS")" || entries=''
           while IFS= read -r entry; do
             [ -n "$entry" ] || continue
