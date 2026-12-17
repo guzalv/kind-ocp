@@ -79,6 +79,10 @@ no-upstream-text discipline the digest fetcher already had.
   deliberately absent: not observed serving these assets.
 - Increment 3's docs pass should note the opt-in in the consumer
   design record's failure-mode paragraph alongside the preflight.
+  The `PinnedImageLayer` capability comment now carries both
+  advisory exceptions (custom node image, unreviewed host without
+  opt-in); PLAN §3.5's paragraph was updated here, so only the
+  design record's paragraph remains for that pass.
 
 ## 2026-12-17 — Increment 1 review rework, round 6: an advisory merge does not end the preflight (round run_00mxr0lbya_3f3fcc4eb955)
 

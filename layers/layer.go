@@ -65,7 +65,11 @@ type PinnedImage struct {
 // settings produce, each tagged with the pull policy its use
 // implies. The kind nodes pull deployed pins anonymously at rollout,
 // so a registry that will not serve them anonymously fails every
-// create; the host runtime pulls a build's FROM base with its own
+// create — unless the fresh clusters provision a custom kind node
+// image (its preloaded cache may satisfy the pull) or the reference
+// lives on a host outside the reviewed registries and the config did
+// not opt in to probing it (probeMirrorRegistries): both stay
+// advisory. The host runtime pulls a build's FROM base with its own
 // credential store, so there an anonymous denial is advisory. create
 // asks once per invocation — for the plans that will provision a
 // fresh cluster, before the first cluster is provisioned — collecting
