@@ -158,3 +158,62 @@ ko_require_boolean() {
       return 1 ;;
   esac
 }
+
+# ko_resolve_version LABEL INPUT_VALUE VERSION_FILE — print the
+# kind-ocp release one action runs: INPUT_VALUE when non-empty, else
+# the single token the repository's VERSION file carries (the
+# ACTION_VERSION_FILE mapping points at it, three directory levels
+# up from the action: the file is bundled with the action's own
+# repository root). Composite-action input defaults are parse-time
+# YAML and cannot read a file, so the default resolves HERE, at run
+# time; unset and empty are indistinguishable on a runner, so both
+# resolve the file, and an explicit value overrides it verbatim.
+# There is no fallback to the newest published release: a missing,
+# unreadable, blank, NUL-carrying, or multiline file is a fixed
+# refusal that never echoes file bytes — the resolved value crosses
+# into a go install operand and install.sh's download URL, and a
+# forged workflow-command byte must not reach the log. The file is
+# one release-tag token with at most one terminal LF, checked
+# byte-wise where shell reading would lie: command substitution
+# drops embedded NUL bytes and strips every trailing LF, so a NUL is
+# compared out with tr/cmp and the line count is taken from the
+# file, not the substituted value. The explicit input is checked
+# BEFORE the caller's command substitution can strip a trailing LF:
+# an override ending in a newline is refused exactly as the old
+# validate step refused it. The printed value has passed
+# ko_require_version_token and ko_require_release_tag, so every
+# caller — the validate step and the install step alike — checks
+# what it consumes.
+ko_resolve_version() {
+  local label="$1" value="$2" file="$3" resolved
+  if [ -n "$value" ]; then
+    ko_require_version_token "$label" "$value" || return 1
+    ko_require_release_tag "$label" "$value" || return 1
+    printf '%s\n' "$value"
+    return 0
+  fi
+  if [ ! -f "$file" ] || ! resolved="$(cat "$file" 2>/dev/null)"; then
+    echo "$label: the VERSION file bundled with this action is missing or unreadable (expected one release tag)" >&2
+    return 1
+  fi
+  if [ -z "$resolved" ]; then
+    echo "$label: the VERSION file bundled with this action is blank (expected one release tag)" >&2
+    return 1
+  fi
+  if ! tr -d '\0' <"$file" | cmp -s - "$file"; then
+    echo "$label: the VERSION file bundled with this action must carry exactly one release tag (a NUL byte is not part of one)" >&2
+    return 1
+  fi
+  if (( $(wc -l <"$file") > 1 )); then
+    echo "$label: the VERSION file bundled with this action must carry exactly one release tag (no extra lines)" >&2
+    return 1
+  fi
+  case "$resolved" in
+    *$'\r'*|*$'\n'*)
+      echo "$label: the VERSION file bundled with this action must carry exactly one release tag (no CR or LF inside)" >&2
+      return 1 ;;
+  esac
+  ko_require_version_token "$label" "$resolved" || return 1
+  ko_require_release_tag "$label" "$resolved" || return 1
+  printf '%s\n' "$resolved"
+}
