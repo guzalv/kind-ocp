@@ -30,12 +30,12 @@ jobs:
     steps:
       - name: Create the kind-ocp clusters
         id: kindocp
-        # The first kind-ocp release tag that bundles the VERSION
-        # file: the ref's own tree then decides which kind-ocp runs
-        # (one version spelling — this one). Refs before it must set
-        # kind_ocp_version explicitly: their trees carry no VERSION
-        # file, and an unset input is a refusal, never a fallback to
-        # the newest release.
+        # v0.6.0 is the first kind-ocp release tag that bundles the
+        # VERSION file: from it on, the ref's own tree decides which
+        # kind-ocp runs (one version spelling — this one), and the
+        # tag must be published for the ref to resolve. Refs before
+        # it keep their static default (v0.5.1's tree defaults to
+        # v0.5.1; older tags lagged), overridden by kind_ocp_version.
         uses: stackrox/kind-ocp/.github/actions/create@v0.6.0
         with:
           count: '2'
@@ -131,11 +131,11 @@ the nightly schedule runs the default branch's HEAD, a dispatch
 runs the selected ref. Both the create and the delete step set
 `use_release_binary: 'true'` and leave `kind_ocp_version` unset,
 so each action resolves the checkout's bundled VERSION file and
-installs the checksum-verified binary that file names — `v0.5.1`
-at the time of writing — instead of building it from source. The
-tested-together pair is therefore: the action code at the checkout
-commit, plus the `v0.5.1` release binary through the release-binary
-install path. The example above matches that install mode — each
+installs the checksum-verified binary that file names instead of
+building it from source. The tested-together pair is therefore:
+the action code at the checkout commit, plus the release binary
+its VERSION file names through the release-binary install path.
+The example above matches that install mode — each
 resolves its own tree's VERSION file — but pins a released ref
 rather than a checkout, so its action code and its VERSION file
 name the same release; the self-test never exercises the example's
@@ -159,9 +159,10 @@ action code with a source-built `v0.4.4` CLI (run 50039723929,
   indistinguishable on a runner — the actions resolve the VERSION
   file bundled with the action's repository root and build that tag
   from source with `go install`. Set `kind_ocp_version` to override
-  the file. A ref whose tree carries no VERSION file (every release
-  tag before v0.6.0) must set the input explicitly: an unset input
-  there is a refusal, never a fallback to the newest release. Set
+  the file. Refs whose trees predate the file (every release tag
+  before v0.6.0) keep their static default instead — v0.5.1's tree
+  defaults to v0.5.1, the last static default; older tags lagged —
+  with the same override. Set
   `use_release_binary: 'true'` in both
   create and delete to use the binary attached to that exact release
   instead. The optional path reuses the repository's `install.sh`:
@@ -178,8 +179,9 @@ action code with a source-built `v0.4.4` CLI (run 50039723929,
   input: `uses: …@v0.4.4` does not support it, the runner logs an
   `Unexpected input(s)` warning and continues, and the action
   still builds from source. In both modes the resolved kind-ocp
-  version — the input when set, the ref's bundled VERSION file
-  otherwise — decides which kind-ocp runs.
+  version — the input when set, else the ref's bundled VERSION
+  file, else the ref's static default — decides which kind-ocp
+  runs.
 - `count` and `profile` are passed as flags only when non-empty.
   `count` defaults to `2` in the action, so a config file governs it
   only when the caller sets the input empty. `profile` defaults
@@ -316,9 +318,9 @@ Caveats:
   invocation: the feature this pair serves is LoadBalancer Services,
   and the default channel would install Gateway API CRDs into every
   cluster the provider watches.
-- These actions exist from the v0.5.0 release tag on; the example
-  above references v0.6.0, the first release tag that bundles the
-  VERSION file the create/delete steps resolve.
+- The `start-load-balancer` and `stop-load-balancer` actions exist
+  from the v0.5.0 release tag on; the example above pins the same
+  v0.6.0 ref as the create/delete example.
 
 ## Ownership and support
 

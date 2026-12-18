@@ -268,8 +268,8 @@ Cutting a release:
 1. Land everything the release carries except the VERSION bump;
    the default branch's CI is green. Main's
    [VERSION](../VERSION) still names the current published release,
-   so the nightly self-test — which resolves that file — stays green
-   through the release round.
+   so the nightly self-test stays green (step 2 holds that
+   ordering).
 2. Bump VERSION to `vX.Y.Z` on a branch, not on main, and tag that
    commit: `git checkout -b release/vX.Y.Z main && echo vX.Y.Z >
    VERSION && git commit -am "VERSION vX.Y.Z" && git tag vX.Y.Z &&
@@ -302,9 +302,8 @@ Cutting a release:
    bump commit), then dispatch the
    [self-test workflow](../.github/workflows/action-self-test.yaml)
    remotely on the tagged ref and require green. The release
-   published first, so both the nightly on main — now resolving
-   `vX.Y.Z` — and the tagged-ref dispatch resolve a published
-   release; the pre-publish window never reaches a runner.
+   published first (step 2), so both the nightly on main and the
+   tagged-ref dispatch resolve a published release.
 
 A run that failed after the create leaves a draft behind, and the
 next run refuses it — delete that draft before re-running: open the
