@@ -50,11 +50,16 @@
 # a missing pull fails loudly instead of pulling whatever a registry
 # serves — and the contract test pins the reference to the layer's
 # pin, so they move together. The provider log reaches the job log
-# only through stop's sanitized emission; every probe is capped
-# (TERM 30s, KILL 35s); the raw clusters JSON crosses no
-# runner-visible value — the steps read the clusters_file path; and
-# stop runs under if: always() strictly before the sabotage leg, so
-# the failure leg stays providerless and no provider watches dying
+# only through stop's sanitized emission. Every external call in
+# the legs is capped (TERM 30s, KILL 35s; the in-pod curl carries
+# its own --max-time) and its stderr never reaches the job log: a
+# failed call is a fixed refusal, and each wait bounds elapsed
+# time and retries only a successful pending result, so a stalled
+# probe cannot stretch a leg past the job budget and cut off
+# stop/delete. The raw clusters JSON crosses no runner-visible
+# value — the steps read the clusters_file path; and stop runs
+# under if: always() strictly before the sabotage leg, so the
+# failure leg stays providerless and no provider watches dying
 # clusters.
 #
 # Placed workflow: .github is owner-session-only, so rounds stage
@@ -171,6 +176,12 @@ jobs:
           kubeconfig="$(jq -r --arg one "${PREFIX}-1" '.[$one].kubeconfig' <<<"$CLUSTERS")"
           context="$(jq -r --arg one "${PREFIX}-1" '.[$one].context' <<<"$CLUSTERS")"
           kubectl_args=(--kubeconfig "$kubeconfig" --context "$context")
+          # kc — every external call in the legs, one posture: capped
+          # (TERM 30s, KILL 35s), stderr-suppressed, exit status
+          # returned. The tool's own error detail is free-form output
+          # and never reaches the job log; a failed call is the
+          # caller's fixed refusal.
+          kc() { timeout -k 5s 30s "$@" 2>/dev/null; }
           # The probe's backend is the first cluster's own apiserver:
           # the selectorless Service + EndpointSlice shape verify's
           # cross-cluster NodePort check uses (kindocp/nodeport.go), a
@@ -179,8 +190,11 @@ jobs:
           # anonymous client — the pre-declared evidence both legs
           # assert. The endpoint values never reach the log; the
           # readiness assert below reads the API's own view.
-          slices="$(timeout -k 5s 30s kubectl "${kubectl_args[@]}" -n default get endpointslice \
-            -l kubernetes.io/service-name=kubernetes -o json)"
+          if ! slices="$(kc kubectl "${kubectl_args[@]}" -n default get endpointslice \
+            -l kubernetes.io/service-name=kubernetes -o json)"; then
+            echo "reading the apiserver EndpointSlice failed" >&2
+            exit 1
+          fi
           addr="$(jq -r '[.items[].endpoints[].addresses[]][0]' <<<"$slices")"
           port="$(jq -r '[.items[].ports[] | select(.port != null) | .port][0]' <<<"$slices")"
           case "$addr" in
@@ -189,8 +203,11 @@ jobs:
           case "$port" in
             ''|*[!0-9]*) echo "the apiserver endpoint port is not a number" >&2; exit 1 ;;
           esac
-          timeout -k 5s 30s kubectl "${kubectl_args[@]}" create namespace lb-traffic-probe >/dev/null
-          timeout -k 5s 30s kubectl "${kubectl_args[@]}" -n lb-traffic-probe create -f - >/dev/null <<PROBE
+          if ! kc kubectl "${kubectl_args[@]}" create namespace lb-traffic-probe >/dev/null; then
+            echo "creating the probe namespace failed" >&2
+            exit 1
+          fi
+          if ! kc kubectl "${kubectl_args[@]}" -n lb-traffic-probe create -f - >/dev/null <<PROBE
           apiVersion: v1
           kind: Service
           metadata:
@@ -221,8 +238,15 @@ jobs:
             protocol: TCP
             port: ${port}
           PROBE
-          probe="$(timeout -k 5s 30s kubectl "${kubectl_args[@]}" -n lb-traffic-probe get endpointslice \
-            -l kubernetes.io/service-name=lb-probe -o json)"
+          then
+            echo "creating the probe Service and EndpointSlice failed" >&2
+            exit 1
+          fi
+          if ! probe="$(kc kubectl "${kubectl_args[@]}" -n lb-traffic-probe get endpointslice \
+            -l kubernetes.io/service-name=lb-probe -o json)"; then
+            echo "reading the probe EndpointSlice failed" >&2
+            exit 1
+          fi
           if ! jq -e '[.items[].endpoints[] | select(.conditions.ready != false) | .addresses[]] | length >= 1' <<<"$probe" >/dev/null; then
             echo "the probe service has no ready endpoint" >&2
             exit 1
@@ -240,30 +264,46 @@ jobs:
           kubeconfig="$(jq -r --arg one "${PREFIX}-1" '.[$one].kubeconfig' <<<"$CLUSTERS")"
           context="$(jq -r --arg one "${PREFIX}-1" '.[$one].context' <<<"$CLUSTERS")"
           kubectl_args=(--kubeconfig "$kubeconfig" --context "$context")
+          # kc — every external call in the legs, one posture: capped
+          # (TERM 30s, KILL 35s), stderr-suppressed, exit status
+          # returned. The tool's own error detail is free-form output
+          # and never reaches the job log; a failed call is the
+          # caller's fixed refusal.
+          kc() { timeout -k 5s 30s "$@" 2>/dev/null; }
           # Bounded wait for the provider's assigned address: the
           # provider provisions an envoy container per LoadBalancer
           # Service and writes its address into
           # status.loadBalancer.ingress — seconds in the local
           # gate's and the pre-proof's recordings; 240s bounds the
-          # wait against a wedged provider.
+          # wait against a wedged provider. The bound is elapsed
+          # time and reserves one capped probe plus one sleep, so a
+          # stalled probe consumes the budget instead of multiplying
+          # it and the wait cannot outgrow the job's 30-minute
+          # budget and cut off stop/delete. Only a successful
+          # pending result retries: a failed probe is a fixed
+          # refusal, never a pending poll.
+          deadline=$((SECONDS + 240))
           ip=""
-          waited=0
-          while [ -z "$ip" ]; do
-            if [ "$waited" -ge 240 ]; then
+          while :; do
+            if [ $((deadline - SECONDS)) -lt 40 ]; then
               echo "the load balancer never assigned an address to the probe service" >&2
               exit 1
             fi
-            ip="$(timeout -k 5s 30s kubectl "${kubectl_args[@]}" -n lb-traffic-probe get svc lb-probe \
-              -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
-            if [ -z "$ip" ]; then
-              sleep 5
-              waited=$((waited + 5))
+            if ! ip="$(kc kubectl "${kubectl_args[@]}" -n lb-traffic-probe get svc lb-probe \
+              -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"; then
+              echo "probing the probe service status failed" >&2
+              exit 1
             fi
+            if [ -n "$ip" ]; then
+              break
+            fi
+            sleep 5
           done
           # The address is tool-derived, so it crosses the log only
-          # after an IPv4 shape check: echoing it unvalidated would
-          # publish unvalidated tool output.
-          if ! grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' <<<"$ip"; then
+          # after a whole-value IPv4 shape check: a check that one
+          # line matches must not certify a multi-line value, which
+          # would be echoed whole and re-read by the next leg.
+          if ! [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
             echo "the assigned load balancer address is not an IPv4 literal" >&2
             exit 1
           fi
@@ -273,7 +313,7 @@ jobs:
           # the pre-proof reached the same chain through the
           # published port). The probe is capped: a hung request
           # fails the step, never the job's budget.
-          if ! body="$(timeout -k 5s 30s curl --fail --silent --insecure "https://${ip}:443/healthz")"; then
+          if ! body="$(kc curl --fail --silent --insecure "https://${ip}:443/healthz")"; then
             echo "the runner could not reach the load balancer at ${ip}:443" >&2
             exit 1
           fi
@@ -298,16 +338,28 @@ jobs:
           context2="$(jq -r --arg two "${PREFIX}-2" '.[$two].context' <<<"$CLUSTERS")"
           kubectl_args1=(--kubeconfig "$kubeconfig1" --context "$context1")
           kubectl_args2=(--kubeconfig "$kubeconfig2" --context "$context2")
+          # kc — every external call in the legs, one posture: capped
+          # (TERM 30s, KILL 35s), stderr-suppressed, exit status
+          # returned. The tool's own error detail is free-form output
+          # and never reaches the job log; a failed call is the
+          # caller's fixed refusal.
+          kc() { timeout -k 5s 30s "$@" 2>/dev/null; }
           # The assigned address is re-read from the first cluster's
           # service so no step output crosses a step boundary; the
           # runner leg already asserted the assignment.
-          ip="$(timeout -k 5s 30s kubectl "${kubectl_args1[@]}" -n lb-traffic-probe get svc lb-probe \
-            -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+          if ! ip="$(kc kubectl "${kubectl_args1[@]}" -n lb-traffic-probe get svc lb-probe \
+            -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"; then
+            echo "probing the probe service status failed" >&2
+            exit 1
+          fi
           if [ -z "$ip" ]; then
             echo "the probe service carries no assigned address" >&2
             exit 1
           fi
-          if ! grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' <<<"$ip"; then
+          # Same whole-value shape check as the runner leg: the value
+          # is interpolated into the pod manifest below, so a
+          # multi-line value matching on one line must not pass.
+          if ! [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
             echo "the assigned load balancer address is not an IPv4 literal" >&2
             exit 1
           fi
@@ -321,9 +373,15 @@ jobs:
           # that pull ever stops happening, instead of pulling
           # whatever a registry serves. The contract test pins this
           # reference to the layer's OperatorImage, so the workflow
-          # and the pin move together or lint-unit reddens.
-          timeout -k 5s 30s kubectl "${kubectl_args2[@]}" create namespace lb-traffic-probe >/dev/null
-          timeout -k 5s 30s kubectl "${kubectl_args2[@]}" -n lb-traffic-probe create -f - >/dev/null <<POD
+          # and the pin move together or lint-unit reddens. The
+          # in-pod curl carries its own cap: nothing wraps it, so a
+          # hung connection fails the pod instead of holding it
+          # Running until the wait's deadline.
+          if ! kc kubectl "${kubectl_args2[@]}" create namespace lb-traffic-probe >/dev/null; then
+            echo "creating the cross-cluster client namespace failed" >&2
+            exit 1
+          fi
+          if ! kc kubectl "${kubectl_args2[@]}" -n lb-traffic-probe create -f - >/dev/null <<POD
           apiVersion: v1
           kind: Pod
           metadata:
@@ -335,27 +393,41 @@ jobs:
             - name: client
               image: quay.io/okd/scos-content@sha256:8726f93de442a4676fb66222c0e47c91ccefdb26be758005510285901ad44626
               imagePullPolicy: Never
-              command: ["curl", "--fail", "--silent", "--insecure", "https://${ip}:443/healthz"]
+              command: ["curl", "--fail", "--silent", "--insecure", "--max-time", "25", "https://${ip}:443/healthz"]
           POD
+          then
+            echo "creating the cross-cluster client pod failed" >&2
+            exit 1
+          fi
+          # Bounded wait for the client pod's finish, on the runner
+          # leg's elapsed-time pattern: the bound reserves one
+          # capped probe plus one sleep, and only a successful
+          # pending result retries.
+          deadline=$((SECONDS + 240))
           phase=""
-          waited=0
-          while [ "$phase" != "Succeeded" ] && [ "$phase" != "Failed" ]; do
-            if [ "$waited" -ge 240 ]; then
+          while :; do
+            if [ $((deadline - SECONDS)) -lt 40 ]; then
               echo "the cross-cluster client pod did not finish in 240s" >&2
               exit 1
             fi
-            phase="$(timeout -k 5s 30s kubectl "${kubectl_args2[@]}" -n lb-traffic-probe get pod lb-probe-client \
-              -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-            if [ "$phase" != "Succeeded" ] && [ "$phase" != "Failed" ]; then
-              sleep 5
-              waited=$((waited + 5))
+            if ! phase="$(kc kubectl "${kubectl_args2[@]}" -n lb-traffic-probe get pod lb-probe-client \
+              -o jsonpath='{.status.phase}')"; then
+              echo "probing the cross-cluster client pod failed" >&2
+              exit 1
             fi
+            case "$phase" in
+              Succeeded|Failed) break ;;
+            esac
+            sleep 5
           done
           if [ "$phase" != "Succeeded" ]; then
             echo "the cross-cluster client pod failed" >&2
             exit 1
           fi
-          body="$(timeout -k 5s 30s kubectl "${kubectl_args2[@]}" -n lb-traffic-probe logs lb-probe-client)"
+          if ! body="$(kc kubectl "${kubectl_args2[@]}" -n lb-traffic-probe logs lb-probe-client)"; then
+            echo "reading the cross-cluster client pod logs failed" >&2
+            exit 1
+          fi
           if [ "$body" != "ok" ]; then
             echo "the cross-cluster client did not report the apiserver health evidence" >&2
             exit 1

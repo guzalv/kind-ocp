@@ -59,10 +59,16 @@ package integration
 // proof never reaches that step. TestSelfTestLoadBalancerLegs runs
 // the three LoadBalancer leg scripts against stub kubectl and curl:
 // the pre-declared evidence ("ok") must gate each leg's exit status,
-// the assigned address must clear its IPv4 shape check before any
-// echo, free-form stub content (the endpointslice JSON, a wrong
-// answer) never reaches the step log, and a failed pod or an
-// unreachable balancer is a fixed refusal. The legs' client image is
+// the assigned address must clear a whole-value IPv4 shape check
+// before any echo, and only a successful pending poll may retry — a
+// failed probe is a fixed refusal, never a pending poll. Free-form
+// stub content (the endpointslice JSON, a wrong answer, benign
+// stderr from a failing call) never reaches the step log. The stubs
+// record their argv and stdin, so the cases pin what each leg
+// actually passed the tools: the cluster context, the created
+// manifest (the pinned operand image, imagePullPolicy: Never, the
+// capped in-pod curl at the validated address), and the probed URL.
+// The legs' client image is
 // cross-checked against the machine-config layer's pin: the workflow
 // and internal/layers/machineconfig must carry the same OperatorImage
 // reference, or a bump that forgets the workflow reddens lint-unit
@@ -379,14 +385,13 @@ func checkSelfTestContract(body string) []string {
 		}
 	}
 
-	// The cross-cluster leg's client image is the machine-config
-	// layer's pinned operand image: the leg relies on the layer
-	// having pulled it into every full-profile cluster and runs it
-	// with imagePullPolicy: Never, so the workflow's reference and
-	// the layer's pin must carry the same bytes — a pin bump that
-	// forgets the workflow reddens lint-unit here, not a hosted
-	// ErrImageNeverPull on the nightly.
-	if !strings.Contains(body, machineconfig.OperatorImage) {
+	// The cross-cluster leg's client pod runs the machine-config
+	// layer's pinned operand image (the layer pulls it into every
+	// full-profile cluster, so imagePullPolicy: Never fails loudly
+	// if that pull ever stops): the manifest's image line and the
+	// layer's pin must carry the same bytes, not merely the same
+	// digest somewhere in the file.
+	if !strings.Contains(body, "image: "+machineconfig.OperatorImage+"\n") {
 		addf("action-self-test.yaml: the cross-cluster leg must run the machine-config layer's pinned operand image %s — the image the layer already pulls into every full-profile cluster; a machine-config pin bump must move the workflow's reference in the same commit", machineconfig.OperatorImage)
 	}
 
@@ -787,15 +792,18 @@ func TestSelfTestFalseGreenRefusal(t *testing.T) {
 // the cross-cluster pod reach — against state-driven stub kubectl
 // and curl binaries, so the legs' behavior is proven, not pinned as
 // text: the pre-declared evidence ("ok") gates each leg's exit
-// status, the assigned address clears its IPv4 shape check before
-// any echo, free-form stub content (the endpointslice JSON, a wrong
-// answer, a malformed address) never reaches the step log, and a
-// failed pod or an unreachable balancer is a fixed refusal. The
-// stubs read their answers from STUB_STATE files so every case
-// reuses one script pair, and the timeout stub strips the wrapper's
-// own argv (the caps are the hosted GNU timeout's business — the
-// stub refuses any other invocation shape so a changed cap fails
-// here together with the workflow).
+// status, the assigned address clears a whole-value IPv4 shape
+// check before any echo, and only a successful pending poll
+// retries — a failed probe is a fixed refusal, never a pending
+// poll. Free-form stub content never reaches the step log, and the
+// stubs record their argv and stdin, so each case also pins what
+// the leg actually passed the tools: the cluster context, the
+// created manifest (the pinned operand image, imagePullPolicy:
+// Never, the capped in-pod curl at the validated address), and the
+// probed URL. The stubs read their answers from STUB_STATE files
+// so every case reuses one script pair, and the timeout stub
+// refuses any invocation shape but timeout -k 5s 30s COMMAND..., so
+// a changed cap fails here together with the workflow.
 func TestSelfTestLoadBalancerLegs(t *testing.T) {
 	body, err := readPlacedWorkflow(selfTestStagedPath, selfTestPlacedPath)
 	if err != nil {
@@ -818,22 +826,33 @@ func TestSelfTestLoadBalancerLegs(t *testing.T) {
 		}
 	}
 	writeStub("timeout", `#!/bin/sh
-# The legs wrap every probe as `+"`timeout -k 5s 30s COMMAND...`"+` (TERM
-# at 30s, KILL at 35s); this stand-in strips the wrapper's own argv
-# and runs the command unchanged, refusing any other shape.
-[ "$#" -ge 4 ] || { echo "stub timeout: unexpected argv" >&2; exit 9; }
+# The legs wrap every external call as timeout -k 5s 30s COMMAND...
+# (TERM at 30s, KILL at 35s); this stand-in refuses any other shape
+# and runs the command unchanged.
+[ "$#" -ge 4 ] && [ "$1" = "-k" ] && [ "$2" = "5s" ] && [ "$3" = "30s" ] || {
+  echo "stub timeout: unexpected argv" >&2
+  exit 9
+}
 shift 3
 exec "$@"
 `)
 	writeStub("kubectl", `#!/bin/sh
+# State-driven kubectl stand-in: every call records its argv, the
+# create -f - call records its stdin (the manifest under
+# assertion), and a <op>-fails state file makes that call fail with
+# benign stderr — the legs must refuse with a fixed message and
+# never publish it.
+printf '%s\n' "$*" >>"$STUB_STATE/kubectl-argv.log"
 case "$*" in
   *"-n default get endpointslice"*)
+    [ ! -f "$STUB_STATE/default-get-fails" ] || { echo "stub kubectl stderr: benign free-form detail" >&2; exit 1; }
     printf '{"items":[{"endpoints":[{"addresses":["%s"]}],"ports":[{"port":%s}]}]}' "$(cat "$STUB_STATE/default-addr")" "$(cat "$STUB_STATE/default-port")"
     exit 0 ;;
   *"-n lb-traffic-probe get endpointslice"*)
     cat "$STUB_STATE/probe-slice.json"
     exit 0 ;;
   *"-n lb-traffic-probe get svc lb-probe"*)
+    [ ! -f "$STUB_STATE/svc-get-fails" ] || { echo "stub kubectl stderr: benign free-form detail" >&2; exit 1; }
     n="$(cat "$STUB_STATE/svc-calls" 2>/dev/null || echo 0)"
     n=$((n + 1))
     printf '%s' "$n" >"$STUB_STATE/svc-calls"
@@ -843,19 +862,24 @@ case "$*" in
     cat "$STUB_STATE/svc-ip"
     exit 0 ;;
   *"-n lb-traffic-probe get pod lb-probe-client"*)
+    [ ! -f "$STUB_STATE/pod-get-fails" ] || { echo "stub kubectl stderr: benign free-form detail" >&2; exit 1; }
     cat "$STUB_STATE/pod-phase"
     exit 0 ;;
   *"-n lb-traffic-probe logs lb-probe-client"*)
     cat "$STUB_STATE/pod-logs"
     exit 0 ;;
   *"create namespace lb-traffic-probe"*) exit 0 ;;
-  *"-n lb-traffic-probe create -f -"*) cat >/dev/null; exit 0 ;;
+  *"-n lb-traffic-probe create -f -"*)
+    [ ! -f "$STUB_STATE/create-fails" ] || { echo "stub kubectl stderr: benign free-form detail" >&2; exit 1; }
+    cat >"$STUB_STATE/created-manifest.yaml"
+    exit 0 ;;
   *)
     echo "stub kubectl: no recorded behavior for: $*" >&2
     exit 9 ;;
 esac
 `)
 	writeStub("curl", `#!/bin/sh
+printf '%s\n' "$*" >>"$STUB_STATE/curl-argv.log"
 cat "$STUB_STATE/curl-body"
 exit "$(cat "$STUB_STATE/curl-rc")"
 `)
@@ -872,8 +896,9 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 	}
 
 	// runLeg runs one leg script with a fresh stub state and returns
-	// its combined output and exit error.
-	runLeg := func(t *testing.T, script string, state map[string]string) (string, error) {
+	// its combined output, the state dir (the stubs' records live
+	// there), and its exit error.
+	runLeg := func(t *testing.T, script string, state map[string]string) (string, string, error) {
 		t.Helper()
 		stateDir := t.TempDir()
 		for k, v := range state {
@@ -898,7 +923,7 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 			"STUB_STATE="+stateDir,
 		)
 		out, err := cmd.CombinedOutput()
-		return string(out), err
+		return string(out), stateDir, err
 	}
 
 	defaults := map[string]string{
@@ -923,6 +948,19 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 		return state
 	}
 
+	// stubWant names a file the stubs recorded under the state dir
+	// and a substring it must carry: the records hold what the leg
+	// actually passed the tools (argv, and the created manifest on
+	// stdin), so a case pins the cluster context, the manifest
+	// fields, and the probed URL.
+	type stubWant struct {
+		record string
+		want   string
+	}
+	argvWant := func(want string) stubWant { return stubWant{record: "kubectl-argv.log", want: want} }
+	manifestWant := func(want string) stubWant { return stubWant{record: "created-manifest.yaml", want: want} }
+	curlWant := func(want string) stubWant { return stubWant{record: "curl-argv.log", want: want} }
+
 	cases := []struct {
 		name     string
 		script   string
@@ -930,6 +968,7 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 		wantFail bool
 		want     []string
 		forbid   []string
+		stubWant []stubWant
 	}{
 		{
 			name:   "the probe service reaches a ready endpoint",
@@ -937,6 +976,18 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 			state:  merge(nil),
 			want:   []string{"the probe service carries a ready endpoint behind the first cluster's apiserver"},
 			forbid: []string{"10.42.0.1", "6443", "kc1", "kind-" + prefix},
+			stubWant: []stubWant{
+				argvWant("--context kind-" + prefix + "-1 -n default get endpointslice"),
+				argvWant("--context kind-" + prefix + "-1 create namespace lb-traffic-probe"),
+				argvWant("--context kind-" + prefix + "-1 -n lb-traffic-probe create -f -"),
+				manifestWant("kind: Service"),
+				manifestWant("type: LoadBalancer"),
+				manifestWant("addressType: IPv4"),
+				manifestWant("kubernetes.io/service-name: lb-probe"),
+				manifestWant("ready: true"),
+				manifestWant("- 10.42.0.1"),
+				manifestWant("port: 6443"),
+			},
 		},
 		{
 			name:     "a probe service with no ready endpoint is refused",
@@ -955,10 +1006,30 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 			forbid:   []string{"junk:not-an-ip"},
 		},
 		{
+			name:     "a failing apiserver-EndpointSlice read is a fixed refusal",
+			script:   probeScript,
+			state:    merge(map[string]string{"default-get-fails": ""}),
+			wantFail: true,
+			want:     []string{"reading the apiserver EndpointSlice failed"},
+			forbid:   []string{"benign free-form detail"},
+		},
+		{
+			name:     "a failing probe-object create is a fixed refusal",
+			script:   probeScript,
+			state:    merge(map[string]string{"create-fails": ""}),
+			wantFail: true,
+			want:     []string{"creating the probe Service and EndpointSlice failed"},
+			forbid:   []string{"benign free-form detail"},
+		},
+		{
 			name:   "the runner reaches the assigned address after one pending poll",
 			script: runnerScript,
 			state:  merge(map[string]string{"svc-empty-first": "2"}),
 			want:   []string{"the probe service gained the assigned address " + stubIP, "reached the load balancer at " + stubIP + ":443 from the runner"},
+			stubWant: []stubWant{
+				argvWant("--context kind-" + prefix + "-1 -n lb-traffic-probe get svc lb-probe"),
+				curlWant("--fail --silent --insecure https://" + stubIP + ":443/healthz"),
+			},
 		},
 		{
 			name:     "a balancer answer without the health evidence is refused",
@@ -984,10 +1055,42 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 			forbid:   []string{"junk; rm -rf"},
 		},
 		{
+			// The old grep -Eq accepted this: each line matched the
+			// IPv4 pattern, so the whole two-line value passed the
+			// check, was echoed, and would have been interpolated
+			// into the next leg's manifest.
+			name:     "a multi-line assigned address is refused unpublished",
+			script:   runnerScript,
+			state:    merge(map[string]string{"svc-ip": stubIP + "\n98.7.6.5"}),
+			wantFail: true,
+			want:     []string{"the assigned load balancer address is not an IPv4 literal"},
+			forbid:   []string{stubIP, "98.7.6.5"},
+		},
+		{
+			name:     "a failing service-status probe is a fixed refusal, not a pending poll",
+			script:   runnerScript,
+			state:    merge(map[string]string{"svc-get-fails": ""}),
+			wantFail: true,
+			want:     []string{"probing the probe service status failed"},
+			forbid:   []string{"benign free-form detail"},
+		},
+		{
 			name:   "a pod in the second cluster reaches the assigned address",
 			script: crossScript,
 			state:  merge(nil),
 			want:   []string{"a pod in " + prefix + "-2 reached the load balancer at " + stubIP + ":443"},
+			stubWant: []stubWant{
+				argvWant("--context kind-" + prefix + "-1 -n lb-traffic-probe get svc lb-probe"),
+				argvWant("--context kind-" + prefix + "-2 create namespace lb-traffic-probe"),
+				argvWant("--context kind-" + prefix + "-2 -n lb-traffic-probe create -f -"),
+				argvWant("--context kind-" + prefix + "-2 -n lb-traffic-probe get pod lb-probe-client"),
+				argvWant("--context kind-" + prefix + "-2 -n lb-traffic-probe logs lb-probe-client"),
+				manifestWant("image: " + machineconfig.OperatorImage),
+				manifestWant("imagePullPolicy: Never"),
+				manifestWant("restartPolicy: Never"),
+				manifestWant(`"--max-time", "25"`),
+				manifestWant("https://" + stubIP + ":443/healthz"),
+			},
 		},
 		{
 			name:     "a failed cross-cluster client pod is a fixed refusal",
@@ -1004,11 +1107,27 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 			want:     []string{"the cross-cluster client did not report the apiserver health evidence"},
 			forbid:   []string{"not-ok"},
 		},
+		{
+			name:     "a multi-line assigned address in the cross-cluster re-read is refused unpublished",
+			script:   crossScript,
+			state:    merge(map[string]string{"svc-ip": stubIP + "\n98.7.6.5"}),
+			wantFail: true,
+			want:     []string{"the assigned load balancer address is not an IPv4 literal"},
+			forbid:   []string{stubIP, "98.7.6.5"},
+		},
+		{
+			name:     "a failing client-pod status probe is a fixed refusal",
+			script:   crossScript,
+			state:    merge(map[string]string{"pod-get-fails": ""}),
+			wantFail: true,
+			want:     []string{"probing the cross-cluster client pod failed"},
+			forbid:   []string{"benign free-form detail"},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := runLeg(t, tc.script, tc.state)
+			out, stateDir, err := runLeg(t, tc.script, tc.state)
 			if (err != nil) != tc.wantFail {
 				t.Fatalf("exit status: wantFail=%v err=%v, output:\n%s", tc.wantFail, err, out)
 			}
@@ -1020,6 +1139,15 @@ exit "$(cat "$STUB_STATE/curl-rc")"
 			for _, forbid := range tc.forbid {
 				if strings.Contains(out, forbid) {
 					t.Errorf("the output must not carry %q (unvalidated tool output published?), output:\n%s", forbid, out)
+				}
+			}
+			for _, w := range tc.stubWant {
+				recorded, err := os.ReadFile(filepath.Join(stateDir, w.record))
+				if err != nil {
+					t.Fatalf("reading the stubs' %s record: %v", w.record, err)
+				}
+				if !strings.Contains(string(recorded), w.want) {
+					t.Errorf("the stubs' %s record must carry %q — what the leg passed the tools — recorded:\n%s", w.record, w.want, recorded)
 				}
 			}
 		})
