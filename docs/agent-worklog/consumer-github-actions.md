@@ -4,6 +4,37 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-18 — LoadBalancer pair lifecycle fixes: final launch probe, outstanding-launch guard, lb-gate hardening, reserved-substring docs (CodeRabbit #32 merge-risk findings 1–4; round run_00mxsz6k3z_f11063492791, continuing run_00mxsr5cjy_5943bc1a0559 and run_00mxsxlyad_83457c09fd2b)
+
+**Status:** Landed on branch `fix/lb-lifecycle`; the round closes as one commit carrying increment 2's docs, the security-review fixes, this entry, and the PLAN flips. Draft PR, never ready — the number lives in the round room record, not here (writing it back would need a second records commit).  **Commits:** `f67a559` (increment 1), `4d4dea4` (merge of origin/main 1f6b1e9), `7c15de0` (gate portability), plus the close commit
+
+### What
+- Finding 1 — start reported success after the provider exited during its own liveness poll: every in-loop probe ran before its sleep, so a provider dying during the last sleep passed. The launch step gained one final probe after the last sleep. A provider dying there now fails the launch with the same fixed diagnostic.
+- Finding 2 — a retry start against a different daemon after a crash overwrote the cleanup scope and stranded the first daemon's containers. Start now refuses while a prior launch's marker remains: the first step checks ahead of every mutation, and the launch step re-checks immediately before the scope write. Both refusals name the daemon the scope record carries and the stop remedy. A marker without a readable scope record still refuses.
+- Finding 3 — several lb-gate assertions passed vacuously: a failed kubectl or an empty `docker ps` listing read as success. Tool status is now checked before output in the label-removal and leftover checks, every gate-side kubectl call carries `--request-timeout`, and the three fixed sleep-2 fixture waits became bounded condition waits. Two new legs: a delayed-exit stand-in (alive through every in-loop probe, dead by the final one) must fail the launch and stay stop-authorized; a two-daemon retry (the crashed lifecycle's records naming daemon A, the retry's docker answering to clean daemon B) must refuse at both of start's own gates without overwriting the scope or mutating the clusters — the surviving records keep the real stop authorized.
+- Finding 4 — the reserved substrings behind the `clusters_file` credential scan were undocumented, so a valid custom `state_root` path could be refused with a credential message. docs/github-actions.md now documents the scan in the start-load-balancer bullet: the snapshot is raw-scanned before parsing; `client-certificate-data`, `client-key-data`, and `token:` are reserved; any occurrence anywhere in the file — including inside a kubeconfig path, which embeds `state_root` (`<state_root>/<prefix>/clusters/<name>/kubeconfig`) — is refused as credential content; the default hosted `state_root` (`$RUNNER_TEMP/kind-ocp`) is unaffected. Document only — the scan and its two layers (the raw grep, the reserialized jq test) stay unchanged.
+- Security review, medium — the outstanding-launch refusals echoed the cleanup-scope record behind only a control-character guard, but the runner parses workflow commands anywhere on a log line: the daemon ID is now displayed only when every byte is `[A-Za-z0-9-]` (the `ko_require_version_token` charset argument), anything else keeps a fixed refusal that names no ID, and crafted-record probes at both of the start action's gates assert the record's bytes never reach the log.
+- Security review, low — the collision fixture wait matched any provider-named process, so stop could run before the collider was discoverable and pass without exercising the isolation: `wait_plant` now pins the supplied PID itself in the pattern match.
+
+### Why
+CodeRabbit's merge-risk review of draft PR #32 carried four verified findings against the placed pair; the round's security review added the log-safety and pid-pin hardening below. Stop/create/delete contracts, the hosted one-provider one-daemon flow, every existing refusal leg, and the v0.12.0 checksums stay unchanged.
+
+### How
+Increment 1 landed as `f67a559`, then the merge `4d4dea4`, then `7c15de0`: the gate's owned-provider check moved from `ps -ww -o comm=` to the kernel's executable record (`readlink /proc/<pid>/exe` on Linux), because Linux comm truncates at 15 chars and never equals the recorded executable path — the first Linux lb run failed every ownership assert while the provider ran healthy. Increment 2 is the docs paragraph in the start-load-balancer bullet, placed where the snapshot validation is already described.
+
+### Decisions & trade-offs
+- One probe after the last sleep over a loop redesign: the finding names a one-window gap, and the fixed diagnostic already exists.
+- The outstanding-launch guard refuses rather than recovers: a scope record naming daemon A is cleanup authority for A, and a start against daemon B that overwrote it would strand A's containers. Refusal with the stop remedy is the contract stop already guarantees.
+- The #37 coordination check (the merge gate's standing question): nothing off. The placed self-test's probe steps carry no `if:` (default success() condition, so they skip when start fails the step), wrap the kubectl and runner curl calls in `kc()` (capped, stderr-suppressed), wait on an elapsed deadline with a failed probe as a fixed refusal, and stop under `if: always()` strictly before the sabotage leg. A provider dying after start succeeded polls bounded at 240s — the designed wait.
+
+### Testing / verification
+- Dev gates on the final tree (Linux/amd64, Docker 29.1.3): `yaml` ALL PASS, `smoke` ALL PASS, `lb` ALL PASS exit 0 with 29 PASS lines including the delayed-exit and two-daemon-retry legs; `make check-pins` exit 0 (all 25 pinned image digests current). The pre-docs merged tree (increment-1 head `7c15de0`) recorded the same set and the same 29-line count.
+- The docs edit kept every file-level check over docs/github-actions.md green inside the lb run: the runner-banner guard still passes the file (no raw clusters JSON wiring), and both exact `clusters_file` wiring lines are present.
+- Environmental note for gate runners: the lb scenario needs umask 022. Under this VM's default 0002 the gate's work dir comes out group-writable and kind-ocp's state-root safety check refuses the create — the refusal is the product working, not a gate defect.
+
+### Follow-ups
+- The gate could set its own umask so a 0002 shell cannot waste a run — out of scope this round.
+
 ## 2026-12-18 — Hosted self-test LB traffic legs: runner→LB and cross-cluster pod→LB (item 3, round run_00mxsqf79l_626b4fea78c4)
 
 **Status:** Landed on branch `lb-traffic-legs`, draft PR https://github.com/stackrox/kind-ocp/pull/37  **Commits:** this round's commits on `lb-traffic-legs` (branch base 00690e9; the VM defaults-fix head and the v0.5.1 tag/release belong to a parallel workstream the orchestrator integrates after this round)

@@ -318,17 +318,21 @@ gate_owned_provider_pid() {
 
 # wait_plant PID LOG LABEL — bounded condition wait for a planted
 # provider: poll until the pid is alive AND the provider pattern
-# discovers a process, dying as soon as the plant dies or at the
-# deadline with the plant's log. Replaces the fixed sleep-2 fixture
-# waits: the probe starts the moment the plant is discoverable, and
-# a plant that never execs its real comm fails fast instead of
-# passing a one-shot check that ran before the exec.
+# discovers THAT PID, dying as soon as the plant dies or at the
+# deadline with the plant's log. The pid itself must match: the
+# collision leg plants two same-comm processes, and a pattern-only
+# check returns on the first one — stop could then run before the
+# collider is discoverable and pass without exercising the
+# isolation. Replaces the fixed sleep-2 fixture waits: the probe
+# starts the moment the plant is discoverable, and a plant that
+# never execs its real comm fails fast instead of passing a
+# one-shot check that ran before the exec.
 wait_plant() {
   local pid="$1" log="$2" label="$3" waited=0
   while :; do
     kill -0 "$pid" 2>/dev/null \
       || die "$label died before the probe (log: $log)"
-    pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 && return 0
+    pgrep -x "$PROVIDER_PATTERN" | grep -qx -- "$pid" && return 0
     sleep 1
     waited=$((waited + 1))
     [ "$waited" -ge 30 ] \
@@ -3160,6 +3164,64 @@ FAKE_DOCKER_B_RETRY
   pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
     && die "the refused launch started a provider" || true
   pass "an outstanding launch refuses the retry at both of the start action's own gates — the first step ahead of every mutation, the launch step ahead of the scope write — naming the recorded daemon, mutating nothing, and keeping every record intact"
+
+  # 10a2. The refusals' log safety: the scope record's content is
+  #       untrusted bytes, and the runner parses workflow commands
+  #       anywhere on a log line — a crafted record must never reach
+  #       the log as its own bytes, only as the fixed refusal that
+  #       names no ID. Both gates get the probe, because the display
+  #       rule is duplicated in both steps.
+  local cscope='99999999-8888-7777-6666-555555555555##[add-mask::forged] ::stop-commands::forged'
+  local cw="$GATE_ROOT/lb-crafted-scope"
+  fresh_work "$cw"
+  mkdir -p "$cw/runner-temp/cloud-provider-kind"
+  printf '%s\n' "$cw/runner-temp/cloud-provider-kind/cloud-provider-kind" \
+    >"$cw/runner-temp/cloud-provider-kind/launched"
+  printf '%s\n' "$cscope" >"$cw/runner-temp/cloud-provider-kind/cleanup-scope"
+  CURRENT_RUN_ID="$rid"
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$cw" "-crafted" \
+    "INPUT_CLUSTERS_FILE=$clusters_file" || rc=$?
+  [ "$rc" -ne 0 ] \
+    || die "a start ran although the outstanding scope record was crafted — the refusal did not fire"
+  grep -q 'still outstanding' "$cw/logs/"*-crafted*Validate*.log \
+    || die "the crafted-scope refusal is missing its fixed message (see $cw/logs)"
+  grep -q 'not a displayable daemon ID' "$cw/logs/"*-crafted*Validate*.log \
+    || die "the crafted scope record was not refused as non-displayable (see $cw/logs)"
+  grep -qF '##[add-mask' "$cw/logs/"*-crafted*Validate*.log \
+    && die "the refusal echoed the crafted record — the runner parses workflow commands from the log" || true
+  grep -qF '::stop-commands' "$cw/logs/"*-crafted*Validate*.log \
+    && die "the refusal echoed the crafted record — the runner parses workflow commands from the log" || true
+  [ "$(cat "$cw/runner-temp/cloud-provider-kind/cleanup-scope")" = "$cscope" ] \
+    || die "the refused start overwrote the crafted scope record"
+  [ -f "$cw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused start retired the outstanding launch marker"
+  local cwstep="$GATE_ROOT/lb-crafted-scope-step"
+  fresh_work "$cwstep"
+  mkdir -p "$cwstep/runner-temp/cloud-provider-kind"
+  printf '%s\n' "$cwstep/runner-temp/cloud-provider-kind/cloud-provider-kind" \
+    >"$cwstep/runner-temp/cloud-provider-kind/launched"
+  printf '%s\n' "$cscope" >"$cwstep/runner-temp/cloud-provider-kind/cleanup-scope"
+  CURRENT_RUN_ID="$rid"
+  GATE_PATH_PREPEND="$dbin"
+  rc=0
+  run_step start-load-balancer "Start the cloud provider" "$cwstep" "-crafted" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] \
+    || die "the launch step ran although the outstanding scope record was crafted — its refusal did not fire"
+  grep -q 'still outstanding' "$cwstep/logs/"*-crafted*Start*.log \
+    || die "the launch step's crafted-scope refusal is missing its fixed message (see $cwstep/logs)"
+  grep -q 'not a displayable daemon ID' "$cwstep/logs/"*-crafted*Start*.log \
+    || die "the launch step did not refuse the crafted record as non-displayable (see $cwstep/logs)"
+  grep -qF '##[add-mask' "$cwstep/logs/"*-crafted*Start*.log \
+    && die "the launch step's refusal echoed the crafted record — the runner parses workflow commands from the log" || true
+  grep -qF '::stop-commands' "$cwstep/logs/"*-crafted*Start*.log \
+    && die "the launch step's refusal echoed the crafted record — the runner parses workflow commands from the log" || true
+  [ "$(cat "$cwstep/runner-temp/cloud-provider-kind/cleanup-scope")" = "$cscope" ] \
+    || die "the refused launch overwrote the crafted scope record — a crafted record must never rebind cleanup authority"
+  [ "$(cat "$cwstep/runner-temp/cloud-provider-kind/launched")" = "$cwstep/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
+    || die "the refused launch modified the outstanding marker"
+  pass "a crafted cleanup-scope record is refused at both of the start action's gates as non-displayable, its bytes never reaching the log, and every record survives"
 
   run_stop_action "$sw2" || die "the stop action failed in the SIGKILL leg (see the step log above)"
   if gate_owned_provider_pid "$sw2/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null; then
