@@ -20,15 +20,15 @@
 # own GITHUB_OUTPUT file and passed on explicitly, which is what
 # the asserted `${{ steps.scope.outputs.* }}` env wiring delivers
 # on a real runner. Steps that source the shared lib get ACTION_LIB
-# supplied the same way — the staged lib.sh, the gate-side
+# supplied the same way — the operative lib.sh, the gate-side
 # equivalent of the asserted `${{ github.action_path }}/../lib.sh`
 # mapping, still never a resolved expression. Inputs a scenario
 # does not pin fall back to the action.yml's declared default,
 # read straight from the YAML — except kind_ocp_version, which
 # declares none: the empty value a runner feeds an unset input is
 # supplied as-is, and the action's own scripts resolve the bundled
-# VERSION file (ACTION_VERSION_FILE, the repo-root file by default
-# or GATE_ACTION_VERSION_FILE when a scenario pins a fixture).
+# VERSION file (GATE_ACTION_VERSION_FILE below overrides it per
+# scenario).
 #
 # Run steps carrying `if:`, `continue-on-error:`, or
 # `working-directory:` are refused outright: the gate executes
@@ -45,9 +45,7 @@
 # gate-internal variable, never exported into a step's env) places
 # scenario shims — a failing mktemp, a marker-emitting kind-ocp —
 # ahead of a step's PATH, which is how the allocator-failure and
-# sanitizer probes stay deterministic. GATE_ACTION_VERSION_FILE is
-# the same kind of override for the VERSION file the empty-input
-# kind_ocp_version resolves.
+# sanitizer probes stay deterministic.
 #
 # The step arrays (CREATE_RUN_STEPS / DELETE_RUN_STEPS /
 # START_RUN_STEPS / STOP_RUN_STEPS) are the single source of the
@@ -58,11 +56,10 @@
 # cannot silently never run.
 #
 # Scenarios (argument; `all` runs them in order):
-#   yaml    A: staged YAML parses; the shared lib parses; remote
-#             pins resolve on GitHub; injection, pin-shape, and
-#             step-sequence invariants hold — over the four actions
-#             and the self-test explicitly, so nothing is lost when
-#             MOVE.md or STAGING.md relocates them
+#   yaml    A: the action YAML parses; the shared lib parses;
+#             remote pins resolve on GitHub; injection, pin-shape,
+#             and step-sequence invariants hold — over the four
+#             actions and the self-test explicitly, by name
 #   smoke   A: exact per-step wiring (id, shell, env mapping, no
 #             conditions or overrides) and the action outputs
 #             mapping; supplied and default inputs behave; the
@@ -80,10 +77,11 @@
 #             and a multiline delete-side prefix or state_root are
 #             refused without the raw value reaching the log; an
 #             empty kind_ocp_version resolves the bundled VERSION
-#             file — a missing, blank, or multiline file is a
-#             fixed refusal in the validate step with the file's
-#             bytes never reaching the log, and a fixture VERSION
-#             drives both install branches end to end (go's
+#             file — a missing, blank, multiline, NUL-carrying, or
+#             extra-line file, and an explicit override ending in
+#             LF, are fixed refusals in the validate step with the
+#             file's bytes never reaching the log, and a fixture
+#             VERSION drives both install branches end to end (go's
 #             module@tag operand, install.sh's --version through
 #             the checksum-verified fixture release); tool
 #             diagnostics stay inert on both log boundaries —
@@ -206,40 +204,20 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-# The operative action tree: the LoadBalancer pair and the shared
-# lib live here, and nothing remains under a repo-root action/
-# directory (the MOVE.md handoff) — a leftover action/create
-# directory must not flip the gate onto a layout GitHub no longer
-# runs. The self-test workflow is operative beside it.
+# The operative action tree: create, delete, the LoadBalancer pair,
+# and the shared lib live here, and nothing remains under a
+# repo-root action/ directory (the MOVE.md handoff) or under
+# tools/ci/action-staging (this round's placement vehicle) — a
+# leftover at either must not flip the gate onto a layout GitHub no
+# longer runs. The self-test workflow is operative beside it.
 OPERATIVE_ACTIONS="$REPO/.github/actions"
 SELF_TEST_YML="$REPO/.github/workflows/action-self-test.yaml"
-# The self-test change was staged under tools/ci/ while .github was
-# owner-session-only; the placement git mv removed that copy, so the
-# placed file resolved above is the one this gate checks. Any entry
-# at the staging path — a leftover or a reappearance — must never
-# shadow it; the check after GATE_ROOT dies naming both paths, the
-# same placed-file-only refusal test/integration's self-test contract
-# guard applies.
 SELF_TEST_STAGED_YML="$REPO/tools/ci/action-self-test-staging.yaml"
-# This round's replacements for create, delete, and the shared lib
-# wait under tools/ci/action-staging (.github is owner-session-only;
-# STAGING.md there is the placement map): the gate proves the
-# staged copies for those three, the operative files for everything
-# else, and the placement copies them over the operative paths,
-# removes the staging directory, and flips these readers back.
 STAGED_ACTIONS="$REPO/tools/ci/action-staging"
-[ -f "$STAGED_ACTIONS/create/action.yml" ] \
-  || die "the staged create action is missing ($STAGED_ACTIONS/create/action.yml)"
-[ -f "$STAGED_ACTIONS/delete/action.yml" ] \
-  || die "the staged delete action is missing ($STAGED_ACTIONS/delete/action.yml)"
-[ -f "$STAGED_ACTIONS/lib.sh" ] \
-  || die "the staged shared lib is missing ($STAGED_ACTIONS/lib.sh)"
-CREATE_YML="$STAGED_ACTIONS/create/action.yml"
-DELETE_YML="$STAGED_ACTIONS/delete/action.yml"
+CREATE_YML="$OPERATIVE_ACTIONS/create/action.yml"
+DELETE_YML="$OPERATIVE_ACTIONS/delete/action.yml"
 START_YML="$OPERATIVE_ACTIONS/start-load-balancer/action.yml"
 STOP_YML="$OPERATIVE_ACTIONS/stop-load-balancer/action.yml"
-[ -f "$START_YML" ] || die "the start-load-balancer action is missing operative ($START_YML)"
-[ -f "$STOP_YML" ] || die "the stop-load-balancer action is missing operative ($STOP_YML)"
 
 die() {
   echo "FAIL: $*" >&2
@@ -255,16 +233,18 @@ GATE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kind-ocp-gate.XXXXXXXX")"
 mkdir -p "$GATE_ROOT/ambient-gobin"
 RUN_ID="$$${RANDOM}"
 
-# Fail fast, before any scenario runs: a staging copy beside the
-# placed workflow would make the gate check a file GitHub never runs.
-# -L beside -e so a dangling symlink (which -e misses) refuses too.
+# Fail fast, before any scenario runs: a staging entry beside the
+# placed files would make the gate check a tree GitHub no longer
+# runs. -L beside -e so a dangling symlink (which -e misses) refuses
+# too.
+if [ -e "$STAGED_ACTIONS" ] || [ -L "$STAGED_ACTIONS" ]; then
+  die "an entry exists at the staging path $STAGED_ACTIONS — the placement (tools/ci/action-staging/STAGING.md) removed that path, and an entry there must never shadow the operative tree $OPERATIVE_ACTIONS"
+fi
+pass "no action-staging entry shadows the operative action tree"
 if [ -e "$SELF_TEST_STAGED_YML" ] || [ -L "$SELF_TEST_STAGED_YML" ]; then
   die "an entry exists at the staging path $SELF_TEST_STAGED_YML — the placement removed that path, and an entry there must never shadow the placed workflow $SELF_TEST_YML"
 fi
 pass "no self-test staging copy shadows the placed workflow"
-# The LoadBalancer pair stays operative — this round touches only
-# create, delete, and lib.sh — so its recorded wiring and the lb
-# scenario keep proving exactly the files GitHub runs.
 # The PATH every step starts from: the tools the steps themselves
 # need, and deliberately NOT $(go env GOPATH)/bin — an install
 # step's GITHUB_PATH write is the only thing that puts kind-ocp on
@@ -602,28 +582,18 @@ $got"
 # ------------------------------------------------------------ execution
 
 # action_yml_dir ACTION — the directory the named action's action.yml
-# lives in: create and delete resolve to the staged replacements
-# (STAGED_ACTIONS; this round owns them), the LoadBalancer pair to
-# the operative tree — the placement removes the staging directory
-# and this collapses to the operative tree alone (STAGING.md).
+# lives in: the operative tree, where GitHub runs it.
 action_yml_dir() {
   case "$1" in
-    create | delete) printf '%s\n' "$STAGED_ACTIONS" ;;
-    start-load-balancer | stop-load-balancer) printf '%s\n' "$OPERATIVE_ACTIONS" ;;
+    create | delete | start-load-balancer | stop-load-balancer) printf '%s\n' "$OPERATIVE_ACTIONS" ;;
     *) die "unknown action '$1' — the gate's action resolution is stale" ;;
   esac
 }
 
 # action_lib_path ACTION — the shared lib the named action's steps
-# source through ACTION_LIB: the staged copy for the actions this
-# round replaces, the operative one for the LoadBalancer pair (the
-# staged lib is a superset; the pair never calls the new helper).
+# source through ACTION_LIB.
 action_lib_path() {
-  case "$1" in
-    create | delete) printf '%s\n' "$STAGED_ACTIONS/lib.sh" ;;
-    start-load-balancer | stop-load-balancer) printf '%s\n' "$OPERATIVE_ACTIONS/lib.sh" ;;
-    *) die "unknown action '$1' — the gate's action resolution is stale" ;;
-  esac
+  printf '%s\n' "$OPERATIVE_ACTIONS/lib.sh"
 }
 
 # github_output_get FILE KEY — prints KEY's value from a
@@ -746,12 +716,8 @@ run_step() {
   # probe supplies one), so a missing or extra mapping is a gate-side
   # bug, not a silent empty. ACTION_LIB, ACTION_VERSION_FILE, and
   # ACTION_INSTALLER are recorded wiring but are supplied by the
-  # harness itself (the staged lib's path, the repo-root VERSION file
-  # the runner-resolved mapping delivers — overridable per scenario
-  # through GATE_ACTION_VERSION_FILE to probe the resolution — and
-  # the repo-root install.sh the final layout's action_path reference
-  # resolves to), never by the scenario, so they are not part of the
-  # caller-supplied set.
+  # harness itself, never by the scenario, so they are not part of
+  # the caller-supplied set.
   expected_keys="$(expected_step_env "$action" "$want" | sed 's/=.*//' | grep -Ev '^ACTION_(LIB|INSTALLER|VERSION_FILE)$' | LC_ALL=C sort)"
   supplied_keys="$(for kv in "$@"; do printf '%s\n' "${kv%%=*}"; done | LC_ALL=C sort)"
   [ "$expected_keys" = "$supplied_keys" ] \
@@ -773,12 +739,7 @@ $supplied_keys"
     # supplied only when the step's recorded wiring maps them: a
     # script that references one without the mapping must fail under
     # set -u here exactly as it would on a real runner — an
-    # unconditional export would mask that bug. GATE_ACTION_VERSION_FILE
-    # (a gate-internal variable, never exported into a step's env by
-    # default) lets a scenario point the resolution at a fixture
-    # VERSION file or a missing path, the same override discipline as
-    # GATE_PATH_PREPEND; unset means the live tree's repo-root file —
-    # what the runner-resolved mapping delivers.
+    # unconditional export would mask that bug.
     case "$(expected_step_env "$action" "$want")" in
       *ACTION_LIB=*) export ACTION_LIB="$(action_lib_path "$action")" ;;
     esac
@@ -1107,12 +1068,12 @@ preflight_docker() {
 }
 
 gate_yaml() {
-  echo "=== yaml: staged files parse and hold their invariants"
+  echo "=== yaml: the action files parse and hold their invariants"
   local f
   for f in "$CREATE_YML" "$DELETE_YML" "$START_YML" "$STOP_YML" "$SELF_TEST_YML"; do
     yq eval '.' "$f" >/dev/null
   done
-  pass "all staged YAML parses"
+  pass "all action YAML parses"
   # By design the actions keep ${{ }} out of run: scripts (values
   # cross as environment variables); the self-test keeps it out of
   # run: too — its env: blocks do use it, which is safe.
@@ -1127,21 +1088,16 @@ gate_yaml() {
   pass "no \${{ }} expressions inside run: scripts"
   # The shared lib the actions source through ACTION_LIB: present,
   # parseable, and carrying no ${{ }} either — it is sourced into
-  # run: scripts, so the same rule covers it. The staged copy is
-  # this round's lib; the placement makes the operative file
-  # identical and this reads it instead.
-  [ -f "$STAGED_ACTIONS/lib.sh" ] || die "the shared lib $STAGED_ACTIONS/lib.sh is missing — the actions source it through ACTION_LIB"
-  bash -n "$STAGED_ACTIONS/lib.sh" || die "$STAGED_ACTIONS/lib.sh does not parse under bash -n"
-  if grep -Fq '${{' "$STAGED_ACTIONS/lib.sh"; then
-    die "$STAGED_ACTIONS/lib.sh carries a \${{ }} expression — it is sourced into run: scripts"
+  # run: scripts, so the same rule covers it.
+  [ -f "$OPERATIVE_ACTIONS/lib.sh" ] || die "the shared lib $OPERATIVE_ACTIONS/lib.sh is missing — the actions source it through ACTION_LIB"
+  bash -n "$OPERATIVE_ACTIONS/lib.sh" || die "$OPERATIVE_ACTIONS/lib.sh does not parse under bash -n"
+  if grep -Fq '${{' "$OPERATIVE_ACTIONS/lib.sh"; then
+    die "$OPERATIVE_ACTIONS/lib.sh carries a \${{ }} expression — it is sourced into run: scripts"
   fi
   pass "the shared lib is present, parses, and holds the no-\${{ }} invariant"
   # The trigger and pin checks below run over the four actions and
-  # the self-test EXPLICITLY: a directory scan would lose the staged
-  # pair (it lives under action/ during a round) or the self-test
-  # (staged under action/workflows/ during the round, operative
-  # under .github/workflows/ after the placement) — SELF_TEST_YML
-  # resolves to whichever copy the tree holds.
+  # the self-test EXPLICITLY: the named files are the whole set a
+  # directory scan could lose.
   for f in "$CREATE_YML" "$DELETE_YML" "$START_YML" "$STOP_YML" "$SELF_TEST_YML"; do
     if grep -v '^[[:space:]]*#' "$f" | grep -q 'pull_request_target'; then
       die "pull_request_target in $f"
@@ -1231,8 +1187,7 @@ $declared"
     grep -Fq 'ko_run_tool env GOBIN="$install_dir" go install' <<<"$install_run" \
       || die "$yml: the default source-install branch is missing"
     # The single-source invariant: kind_ocp_version declares no YAML
-    # default (a default would shadow the VERSION file for unset
-    # inputs), and the input still exists (the explicit override).
+    # default; the input stays (the explicit override).
     default="$(yq -r '.inputs.kind_ocp_version.default // ""' "$yml")"
     [ -z "$default" ] \
       || die "$yml: the kind_ocp_version input must declare no default (got '$default') — the repository-root VERSION file is the single source, and a YAML default would shadow it"
@@ -1479,11 +1434,18 @@ line2" || rc=$?
 
   # 8c. Negative: the VERSION-file default resolution. An empty
   #     kind_ocp_version input resolves the bundled VERSION file, and
-  #     a missing, blank, or multiline file is a fixed refusal —
-  #     never the file's bytes, the same injection discipline as
-  #     every input refusal — fired in the validate step before any
-  #     tool runs. The multiline fixture carries a workflow-command
-  #     payload to prove the refusal stays inert.
+  #     a malformed file — missing, unreadable, blank, multiline,
+  #     NUL-carrying, or carrying a second line — is a fixed refusal
+  #     that never echoes the file's bytes, the same injection
+  #     discipline as every input refusal, fired in the validate step
+  #     before any tool runs. The multiline fixture carries a
+  #     workflow-command payload to prove the refusal stays inert.
+  #     The byte-wise checks exist because shell reading would lie:
+  #     command substitution drops NUL bytes and strips every
+  #     trailing LF, so the resolver compares the file itself. An
+  #     explicit override ending in LF is refused the same way the
+  #     validate step always refused it — the guards run on the raw
+  #     input before any substitution can strip it.
   local vw="$GATE_ROOT/smoke-versionfile"
   fresh_work "$vw"
   CURRENT_RUN_ID="$rid"
@@ -1522,7 +1484,70 @@ line2" || rc=$?
   [ "$rc" -ne 0 ] || die "a blank VERSION file was accepted"
   grep -q 'the VERSION file bundled with this action is blank' "$vw/logs/"*verfile-blank*Validate*.log \
     || die "the blank refusal did not use its fixed message (see $vw/logs)"
-  pass "an empty kind_ocp_version resolves the bundled VERSION file; missing, blank, and multiline files are refused without the file's bytes reaching the log"
+
+  # A NUL byte the command substitution would silently drop.
+  printf 'v9.9.9-nul\0\n' >"$vw/VERSION"
+  rc=0
+  GATE_ACTION_VERSION_FILE="$vw/VERSION"
+  run_step create "Validate the inputs" "$vw" "-verfile-nul" \
+    "INPUT_CONFIG=" "INPUT_KIND_OCP_VERSION=" \
+    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$create_yml" use_release_binary)" || rc=$?
+  unset GATE_ACTION_VERSION_FILE
+  [ "$rc" -ne 0 ] || die "a NUL-carrying VERSION file was accepted"
+  grep -q 'a NUL byte is not part of one' "$vw/logs/"*verfile-nul*Validate*.log \
+    || die "the NUL refusal did not use its fixed message (see $vw/logs)"
+
+  # A second line the command substitution would silently strip.
+  printf 'v9.9.9-extra\n\n' >"$vw/VERSION"
+  rc=0
+  GATE_ACTION_VERSION_FILE="$vw/VERSION"
+  run_step create "Validate the inputs" "$vw" "-verfile-extraline" \
+    "INPUT_CONFIG=" "INPUT_KIND_OCP_VERSION=" \
+    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$create_yml" use_release_binary)" || rc=$?
+  unset GATE_ACTION_VERSION_FILE
+  [ "$rc" -ne 0 ] || die "a VERSION file with a trailing blank line was accepted"
+  grep -q 'no extra lines' "$vw/logs/"*verfile-extraline*Validate*.log \
+    || die "the extra-line refusal did not use its fixed message (see $vw/logs)"
+
+  # A CR the trailing-LF trim would hide behind.
+  printf 'v9.9.9-cr\r\n' >"$vw/VERSION"
+  rc=0
+  GATE_ACTION_VERSION_FILE="$vw/VERSION"
+  run_step create "Validate the inputs" "$vw" "-verfile-crlf" \
+    "INPUT_CONFIG=" "INPUT_KIND_OCP_VERSION=" \
+    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$create_yml" use_release_binary)" || rc=$?
+  unset GATE_ACTION_VERSION_FILE
+  [ "$rc" -ne 0 ] || die "a CRLF VERSION file was accepted"
+  grep -q 'no CR or LF inside' "$vw/logs/"*verfile-crlf*Validate*.log \
+    || die "the CR refusal did not use its fixed message (see $vw/logs)"
+  if grep -q 'v9.9.9' "$vw/logs/"*verfile-nul*Validate*.log "$vw/logs/"*verfile-extraline*Validate*.log "$vw/logs/"*verfile-crlf*Validate*.log; then
+    die "the refused VERSION file content reached the log — a workflow-command injection surface:"$'\n'"$(cat "$vw/logs/"*verfile-*.log)"
+  fi
+
+  # An explicit override ending in LF: the guards must see the raw
+  # value before the command substitution strips it. The fixture
+  # file is valid, so a fall-through to the file path would exit 0
+  # and a stripped-LF acceptance would exit 0 — only the refusal on
+  # the raw value fails the step.
+  printf 'v9.8.7-resolve\n' >"$vw/VERSION"
+  rc=0
+  GATE_ACTION_VERSION_FILE="$vw/VERSION"
+  run_step create "Validate the inputs" "$vw" "-override-lf" \
+    "INPUT_CONFIG=" "INPUT_KIND_OCP_VERSION=v9.9.9-override
+" \
+    "INPUT_GO_VERSION=$(declared_default "$create_yml" go_version)" \
+    "INPUT_USE_RELEASE_BINARY=$(declared_default "$create_yml" use_release_binary)" || rc=$?
+  unset GATE_ACTION_VERSION_FILE
+  [ "$rc" -ne 0 ] || die "an explicit kind_ocp_version ending in a newline was accepted"
+  grep -q 'kind_ocp_version may contain only' "$vw/logs/"*override-lf*Validate*.log \
+    || die "the trailing-LF override did not hit the version-token refusal (see $vw/logs)"
+  if grep -q 'v9.9.9-override' "$vw/logs/"*override-lf*Validate*.log; then
+    die "the refused override was echoed to the log — a workflow-command injection surface:"$'\n'"$(cat "$vw/logs/"*override-lf*Validate*.log)"
+  fi
+  pass "an empty kind_ocp_version resolves the bundled VERSION file; missing, blank, multiline, NUL-carrying, and extra-line files and a trailing-LF override are refused without the raw bytes reaching the log"
 
   rc=0
   run_step create "Validate the inputs" "$tw" "-release-bool" \
@@ -1591,7 +1616,7 @@ line2" || rc=$?
   write_marker_fixtures "$payload" "$expected"
   fresh_work "$lw"
   (
-    source "$STAGED_ACTIONS/lib.sh"
+    source "$OPERATIVE_ACTIONS/lib.sh"
     llog="$(mktemp "$lw/wrapped.XXXXXXXX")"
     lrc=0
     ko_run_tool bash -c 'cat "$1"; exit 3' bash "$payload" \
@@ -1876,10 +1901,7 @@ FAKE_SH
 
     # Default resolution: an EMPTY kind_ocp_version input resolves the
     # fixture VERSION file (a deliberately different tag), and the
-    # resolved tag drives both install branches — go installs
-    # module@<resolved tag> on the source branch, install.sh gets
-    # --version <resolved tag> and the fixture release tree's
-    # checksum gate on the opt-in branch.
+    # resolved tag drives both install branches.
     printf '%s\n' "$tag" >"$fiw/VERSION-fixture"
     iw="$GATE_ROOT/smoke-install-$action-resolve-src"
     fresh_work "$iw"
@@ -2115,7 +2137,7 @@ gate_failure() {
   # Matched whole (-x). Matched, never executed.
   expected_hint="$(printf '%s\n' \
     "  kind-ocp delete --recover --config '' --prefix $prefix --state-root $(posix_word "$(cli_path "$work/runner-temp/kind-ocp")")" \
-    | (source "$STAGED_ACTIONS/lib.sh" && ko_neutralize_log))" \
+    | (source "$OPERATIVE_ACTIONS/lib.sh" && ko_neutralize_log))" \
     || die "cannot render the expected recovery hint through the lib's sanitizer"
   grep -qxF "$expected_hint" "$refusal_log" \
     || die "the delete refusal does not offer the scoped --recover command for prefix $prefix and this state root"
