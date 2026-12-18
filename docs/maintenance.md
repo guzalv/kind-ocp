@@ -27,12 +27,15 @@ must pull it). The failing pin, its layer, and the failure mode are named
 on stderr and in the report; an upstream outage reports the entry as
 unknown, never as drift and never a failed run.
 
-The same report covers the LATEST released tag a consumer can pin
-through `kind_ocp_version` (the release-tag coverage): the
-`v<major>.<minor>.<patch>` tags are discovered from the GitHub API at
-run time — the job's own checkout is shallow and tagless — and only
-the highest version, compared numerically per component, is scanned
-(owner decision 2026-12-17). Older tags stay out because the only
+The same report covers the LATEST published release a consumer can
+pin through `kind_ocp_version` (the release-tag coverage): the
+published releases are discovered from the GitHub API at run time —
+the job's own checkout is shallow and tagless. Drafts and prereleases
+are excluded: a tag is pushed before its release is published, and an
+unpublished tag must not displace the release consumers can pin. Only
+the highest `v<major>.<minor>.<patch>`, compared numerically per
+component, is scanned (owner decision 2026-12-17). Older tags stay out
+because the only
 reaction their dead digests leave is retiring the release, and
 retirement breaks pipelines that may still work: consumers keep old
 tags alive by overriding dead pins with live digests

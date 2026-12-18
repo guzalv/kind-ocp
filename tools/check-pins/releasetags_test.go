@@ -37,15 +37,6 @@ func releaseTagTestClient(tr *fakeTransport) *boundedClient {
 	return c
 }
 
-// tagsPage renders one GitHub tags-listing page.
-func tagsPage(names ...string) string {
-	parts := make([]string, 0, len(names))
-	for _, name := range names {
-		parts = append(parts, fmt.Sprintf(`{"name":%q}`, name))
-	}
-	return "[" + strings.Join(parts, ",") + "]"
-}
-
 // tagTarball renders one tag's source tarball over the given
 // repository-relative Go files.
 func tagTarball(tag string, files map[string]string) string {
@@ -168,38 +159,52 @@ func TestExtractPinnedRefs(t *testing.T) {
 }
 
 // TestDiscoverReleaseTags pins the listing walk: only v-prefixed
-// plain-semver names are release tags, a full page requests the next,
-// and a short page ends the walk. The discovered set feeds the
-// latest-only selection.
+// plain-semver names of PUBLISHED releases become release tags — a
+// draft or a prerelease sits out by its flag alone — a full page
+// requests the next, and a short page ends the walk. The discovered
+// set feeds the latest-only selection.
 func TestDiscoverReleaseTags(t *testing.T) {
-	// Page one carries a full page of 100 names (99 numbered plus
-	// v0.1.0 — the API never returns more than per_page), so the walk
-	// requests page two; the short page ends it. v0.10.0 and v0.9.0
-	// are the lexicographic trap: string order ranks v0.9.0 higher.
-	full := make([]string, releaseTagPerPage-1)
-	for i := range full {
-		full[i] = fmt.Sprintf("v0.0.%d", i)
+	// Page one carries a full page of 100 published releases (99
+	// numbered plus v0.1.0 — the API never returns more than
+	// per_page), so the walk requests page two; the short page ends
+	// it. v0.10.0 and v0.9.0 are the lexicographic trap: string order
+	// ranks v0.9.0 higher. The draft v0.99.0 and the prerelease
+	// v1.3.0-rc1 sit above the winner; only their flags keep them
+	// out, and the published weekly-drift tag name stays out by
+	// shape.
+	full := make([]githubRelease, 0, releasesPerPage)
+	for i := 0; i < releasesPerPage-1; i++ {
+		full = append(full, stableRelease(fmt.Sprintf("v0.0.%d", i)))
 	}
-	full = append(full, "v0.1.0")
-	short := []string{"v0.10.0", "v0.9.0", "v1.3.0-rc1", "weekly-drift"}
+	full = append(full, stableRelease("v0.1.0"))
+	short := []githubRelease{
+		stableRelease("v0.10.0"),
+		stableRelease("v0.9.0"),
+		prereleaseTag("v1.3.0-rc1"),
+		draftRelease("v0.99.0"),
+		stableRelease("weekly-drift"),
+	}
 	files := map[string]fakeResponse{
-		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1): {status: 200, body: tagsPage(full...)},
-		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 2): {status: 200, body: tagsPage(short...)},
+		releasesListingURL(kindOCPReleasesAPI, 1): {status: 200, body: releaseListingJSON(full...)},
+		releasesListingURL(kindOCPReleasesAPI, 2): {status: 200, body: releaseListingJSON(short...)},
 	}
 	tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: files}
 	tags, err := discoverReleaseTags(context.Background(), releaseTagTestClient(tr))
 	if err != nil {
 		t.Fatalf("discoverReleaseTags: %v", err)
 	}
-	if len(tags) != releaseTagPerPage+2 {
-		t.Fatalf("discovered %d tags, want %d (the full page, plus v0.9.0 and v0.10.0; the rc and the branch name stay out)", len(tags), releaseTagPerPage+2)
+	if len(tags) != releasesPerPage+2 {
+		t.Fatalf("discovered %d tags, want %d (the full page, plus v0.9.0 and v0.10.0; the rc, the draft, and the branch-shaped name stay out)", len(tags), releasesPerPage+2)
 	}
 	for _, name := range tags {
 		if !releaseTagName.MatchString(name) {
 			t.Errorf("the non-release name %q survived the filter", name)
 		}
+		if name == "v0.99.0" || name == "v1.3.0-rc1" {
+			t.Errorf("the unpublished release %s survived the draft/prerelease filter", name)
+		}
 	}
-	if tr.requested(fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 3)) {
+	if tr.requested(releasesListingURL(kindOCPReleasesAPI, 3)) {
 		t.Error("a short page did not end the walk; page 3 was requested")
 	}
 	if latest, ok := latestReleaseTag(tags); !ok || latest != "v0.10.0" {
@@ -243,12 +248,13 @@ func TestLatestReleaseTag(t *testing.T) {
 // listing regex but is not canonical semver, so v0.4.4 is scanned
 // whichever order the API lists them in, and a valid tag whose
 // major component passes int's range must still win over v0.4.4 — an
-// int-triple selector drops it in both orders. When no discovered
-// name is canonical semver — a lone zero-padded tag, or an empty
-// listing — the coverage reports the advisory unknown entry and
-// reads no tarball.
+// int-triple selector drops it in both orders. The winning tag's
+// tarball alone is requested. When the published releases carry no
+// canonical-semver tag — only drafts and prereleases, a lone
+// zero-padded release, or an empty listing — the coverage reports
+// the advisory unknown entry and reads no tarball.
 func TestCheckReleaseTagPinsSelectsCanonicalLatest(t *testing.T) {
-	tagsURL := fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1)
+	listingURL := releasesListingURL(kindOCPReleasesAPI, 1)
 	for _, tc := range []struct {
 		listed []string
 		scan   string // the tag whose tarball the scan must read alone
@@ -257,8 +263,12 @@ func TestCheckReleaseTagPinsSelectsCanonicalLatest(t *testing.T) {
 		{[]string{"v0.4.4", "v00.4.4"}, "v0.4.4"},
 		{[]string{"v18446744073709551616.0.0", "v0.4.4"}, "v18446744073709551616.0.0"},
 	} {
+		published := make([]githubRelease, 0, len(tc.listed))
+		for _, name := range tc.listed {
+			published = append(published, stableRelease(name))
+		}
 		files := map[string]fakeResponse{
-			tagsURL:                     {status: 200, body: tagsPage(tc.listed...)},
+			listingURL:                  {status: 200, body: releaseListingJSON(published...)},
 			kindOCPTarballURL + tc.scan: {status: 200, body: tagTarball(tc.scan, nil)},
 		}
 		tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: files}
@@ -269,25 +279,38 @@ func TestCheckReleaseTagPinsSelectsCanonicalLatest(t *testing.T) {
 		if want := "pinned image digest existence (released tag " + tc.scan + ")"; entries[0].name != want {
 			t.Errorf("listed %v: the entry is %q, want the scan of %s alone", tc.listed, entries[0].name, tc.scan)
 		}
+		if !tr.requested(kindOCPTarballURL + tc.scan) {
+			t.Errorf("listed %v: the winning tag %s had no tarball requested", tc.listed, tc.scan)
+		}
 		for _, tag := range tc.listed {
 			if tag != tc.scan && tr.requested(kindOCPTarballURL+tag) {
 				t.Errorf("listed %v: the skipped tag %s had its tarball requested", tc.listed, tag)
 			}
 		}
 	}
-	for _, listed := range [][]string{{"v00.4.4"}, nil} {
+	for _, tc := range []struct {
+		name    string
+		listing string
+	}{
+		{"only a draft and a prerelease", releaseListingJSON(prereleaseTag("v0.4.5"), draftRelease("v0.4.4"))},
+		{"only a zero-padded release", releaseListingJSON(stableRelease("v00.4.4"))},
+		{"an empty listing", "[]"},
+	} {
 		tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: map[string]fakeResponse{
-			tagsURL: {status: 200, body: tagsPage(listed...)},
+			listingURL: {status: 200, body: tc.listing},
 		}}
 		entries := checkReleaseTagPins(context.Background(), tr)
-		if len(entries) != 1 || entries[0].outcome.state != stateUnknown {
-			t.Fatalf("listed %v: got %d entries, the first %v, want the single advisory unknown", listed, len(entries), entries[0].outcome.state)
+		if len(entries) != 1 {
+			t.Fatalf("%s: the phase returned %d entries, want the single advisory unknown", tc.name, len(entries))
+		}
+		if entries[0].outcome.state != stateUnknown {
+			t.Errorf("%s: the entry is %v, want the advisory unknown", tc.name, entries[0].outcome.state)
 		}
 		if !strings.Contains(entries[0].outcome.reason, "no canonical-semver release tag") {
-			t.Errorf("listed %v: the unknown reason does not name the selection failure: %s", listed, entries[0].outcome.reason)
+			t.Errorf("%s: the unknown reason does not name the selection failure: %s", tc.name, entries[0].outcome.reason)
 		}
 		if got := tr.requestCount(); got != 1 {
-			t.Errorf("listed %v: the phase made %d requests, want the listing alone", listed, got)
+			t.Errorf("%s: the phase made %d requests, want the listing alone", tc.name, got)
 		}
 	}
 }
@@ -307,7 +330,7 @@ func TestCheckReleaseTagPinsScansOnlyTheLatestTag(t *testing.T) {
 		t.Fatalf("the fixture ref does not parse: %v", err)
 	}
 	files := map[string]fakeResponse{
-		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1): {status: 200, body: tagsPage("v9.9.9", "v9.8.7")},
+		releasesListingURL(kindOCPReleasesAPI, 1): {status: 200, body: releaseListingJSON(stableRelease("v9.9.9"), stableRelease("v9.8.7"))},
 		// The v9.8.7 tarball is deliberately absent: any request for
 		// it fails the fake transport, so the older tag cannot be
 		// scanned silently.
@@ -385,7 +408,7 @@ func TestCheckReleaseTagPinsUnpullableTag(t *testing.T) {
 		manifestURL: {{status: 401, body: `{"errors":[{"code":"UNAUTHORIZED"}]}`}, {status: 401, body: `{"errors":[{"code":"UNAUTHORIZED"}]}`}},
 	}
 	files := map[string]fakeResponse{
-		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1): {status: 200, body: tagsPage("v9.8.7")},
+		releasesListingURL(kindOCPReleasesAPI, 1): {status: 200, body: releaseListingJSON(stableRelease("v9.8.7"))},
 		kindOCPTarballURL + "v9.8.7": {status: 200, body: tagTarball("v9.8.7", map[string]string{
 			"internal/layers/machineconfig/pins.go": tagGoSource(releaseTagFixtureRefA, ""),
 		})},
@@ -410,7 +433,7 @@ func TestCheckReleaseTagPinsUnpullableTag(t *testing.T) {
 // the released tag all report unknown with the reason — never a run
 // failure, and never a request to an unreviewed host.
 func TestCheckReleaseTagPinsUncheckableAdvisory(t *testing.T) {
-	tagsURL := fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1)
+	tagsURL := releasesListingURL(kindOCPReleasesAPI, 1)
 	rateLimited := http.Header{"X-RateLimit-Remaining": {"0"}, "X-RateLimit-Reset": {"1795780830"}}
 	throttled := &fakeTransport{
 		queues: map[string][]fakeResponse{
@@ -440,7 +463,7 @@ func TestCheckReleaseTagPinsUncheckableAdvisory(t *testing.T) {
 	// The latest tag's tarball answers 404: the entry reports unknown
 	// naming the tarball — advisory, never a run failure.
 	files := map[string]fakeResponse{
-		tagsURL:                      {status: 200, body: tagsPage("v9.9.9")},
+		tagsURL:                      {status: 200, body: releaseListingJSON(stableRelease("v9.9.9"))},
 		kindOCPTarballURL + "v9.9.9": {status: 404, body: "not found"},
 	}
 	tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: files}
@@ -458,7 +481,7 @@ func TestCheckReleaseTagPinsUncheckableAdvisory(t *testing.T) {
 	offTable := "gcr.io/fixture/off-table@sha256:" + strings.Repeat("d", 64)
 	malformed := "quay.io/UPPER/Case@sha256:" + strings.Repeat("e", 64)
 	files = map[string]fakeResponse{
-		tagsURL: {status: 200, body: tagsPage("v9.8.7")},
+		tagsURL: {status: 200, body: releaseListingJSON(stableRelease("v9.8.7"))},
 		kindOCPTarballURL + "v9.8.7": {status: 200, body: tagTarball("v9.8.7", map[string]string{
 			"internal/layers/machineconfig/pins.go": tagGoSource(offTable, ""),
 			"internal/layers/olm/olm.go":            tagGoSource(malformed, ""),
@@ -532,6 +555,57 @@ func TestRunFailsWhenAReleasedTagDigestIsMissing(t *testing.T) {
 	}
 }
 
+// TestRunFailsWhenAnUnpublishedTagCannotDisplaceThePublishedRelease
+// pins the security gate's medium finding on 654b085: a Git tag exists
+// the moment it is pushed, but the release procedure publishes its
+// release only after building and validating it
+// (docs/maintenance.md, "Release binaries"), so a tags listing can
+// carry a higher unpublished tag. The coverage selects from the
+// PUBLISHED releases: a draft and a prerelease above the latest
+// published release never displace it and never have their tarballs
+// read — and a dead digest in the published release still fails the
+// run naming it.
+func TestRunFailsWhenAnUnpublishedTagCannotDisplaceThePublishedRelease(t *testing.T) {
+	tr := cannedSourcesTransport(t)
+	manifestURL, _, _, err := digestcheck.PinnedDigestURL(releaseTagFixtureRefA)
+	if err != nil {
+		t.Fatalf("the fixture ref does not parse: %v", err)
+	}
+	tr.files[manifestURL] = fakeResponse{status: 404, body: `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`}
+	// The listing carries a published v9.8.7 under a canonical-named
+	// prerelease v9.9.8 and draft v9.9.9 — both higher, both
+	// unpublished. The canned v9.9.9 tarball still serves below, so a
+	// regressed selector scans it silently unless the request is
+	// asserted; v9.9.8's tarball is absent and fails the transport.
+	tr.files[releasesListingURL(kindOCPReleasesAPI, 1)] = fakeResponse{status: 200, body: releaseListingJSON(
+		stableRelease("v9.8.7"),
+		prereleaseTag("v9.9.8"),
+		draftRelease("v9.9.9"),
+	)}
+
+	var b strings.Builder
+	err = run(context.Background(), &b, nil, realRepoFiles(), tr)
+	if err == nil {
+		t.Fatal("run exited nil with a dead digest in the latest published release, want the fail-loud refusal")
+	}
+	for _, want := range []string{
+		"pinned image digest(s) no longer resolve",
+		"released tag v9.8.7",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q:\n%s", want, err)
+		}
+	}
+	for _, unpublished := range []string{"v9.9.8", "v9.9.9"} {
+		if strings.Contains(err.Error(), "released tag "+unpublished) {
+			t.Errorf("the refusal names the unpublished tag %s, want the published release alone:\n%s", unpublished, err)
+		}
+		if tr.requested(kindOCPTarballURL + unpublished) {
+			t.Errorf("the unpublished tag %s had its tarball requested, want the published release alone scanned", unpublished)
+		}
+	}
+}
+
 // TestRunFailLoudSanitizesUpstreamDetailText pins the stderr half of
 // the report's escaping contract (the security gate's finding on
 // c20985e): the fail-loud refusal repeats the failing details on
@@ -551,7 +625,7 @@ func TestRunFailLoudSanitizesUpstreamDetailText(t *testing.T) {
 		t.Fatalf("the fixture ref does not parse: %v", err)
 	}
 	tr.files[manifestURL] = fakeResponse{status: 404, body: `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`}
-	tr.files[fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1)] = fakeResponse{status: 200, body: tagsPage("v9.8.7")}
+	tr.files[releasesListingURL(kindOCPReleasesAPI, 1)] = fakeResponse{status: 200, body: releaseListingJSON(stableRelease("v9.8.7"))}
 	tr.files[kindOCPTarballURL+"v9.8.7"] = fakeResponse{status: 200, body: tagTarball("v9.8.7", map[string]string{
 		forgedFile: tagGoSource(releaseTagFixtureRefA, ""),
 	})}
@@ -600,7 +674,7 @@ func TestRunFailsWhenAReleasedTagPairDigestIsMissing(t *testing.T) {
 		t.Fatalf("the rendered pair ref does not parse: %v", err)
 	}
 	tr.files[manifestURL] = fakeResponse{status: 404, body: `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`}
-	tr.files[fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1)] = fakeResponse{status: 200, body: tagsPage("v9.9.9")}
+	tr.files[releasesListingURL(kindOCPReleasesAPI, 1)] = fakeResponse{status: 200, body: releaseListingJSON(stableRelease("v9.9.9"))}
 	tr.files[kindOCPTarballURL+"v9.9.9"] = fakeResponse{status: 200, body: tagTarball("v9.9.9", map[string]string{
 		"internal/layers/monitoring/monitoringpins/pins.go": "package monitoringpins\n\n" +
 			"type ImagePin struct{ Floating, Digest string }\n\n" +
@@ -648,7 +722,7 @@ func TestCheckReleaseTagPinsOLMOperatorImage(t *testing.T) {
 		t.Fatalf("the operator image pin does not parse: %v", err)
 	}
 	files := map[string]fakeResponse{
-		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1): {status: 200, body: tagsPage("v9.8.7")},
+		releasesListingURL(kindOCPReleasesAPI, 1): {status: 200, body: releaseListingJSON(stableRelease("v9.8.7"))},
 		kindOCPTarballURL + "v9.8.7": {status: 200, body: tagTarball("v9.8.7", map[string]string{
 			// The tags' own spelling: the reviewed olm.yaml digest
 			// as a bare hex literal in the olm layer's table.
@@ -686,14 +760,25 @@ func TestCheckReleaseTagPinsOLMOperatorImage(t *testing.T) {
 }
 
 // releaseTagCannedFiles serves the release-tag coverage's reads for
-// the run-level report: a listing whose non-release names stay out
-// and both fixture tags' tarballs — only the latest (v9.9.9) may be
-// read; the older tag's canned tarball is the trap that fails the
-// request counts should the scan ever widen again.
+// the run-level report: a listing whose drafts, prereleases, and
+// non-release names stay out — the prerelease v9.9.10 and the draft
+// v9.9.11 carry canonical tag names ABOVE the winner, so a broken
+// flag filter selects one of them and every run-level fixture fails —
+// and both fixture tags' tarballs; only the latest published release
+// (v9.9.9) may be read, and its canned tarball would silently serve
+// should the selector regress. The older tag's canned tarball is the
+// trap that fails the request counts should the scan ever widen
+// again.
 func releaseTagCannedFiles(t *testing.T) map[string]fakeResponse {
 	t.Helper()
 	files := map[string]fakeResponse{
-		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1): {status: 200, body: tagsPage("v9.9.9", "v9.9.9-rc1", "weekly-drift", "v9.8.7")},
+		releasesListingURL(kindOCPReleasesAPI, 1): {status: 200, body: releaseListingJSON(
+			stableRelease("v9.9.9"),
+			prereleaseTag("v9.9.10"),
+			draftRelease("v9.9.11"),
+			stableRelease("weekly-drift"),
+			stableRelease("v9.8.7"),
+		)},
 		kindOCPTarballURL + "v9.8.7": {status: 200, body: tagTarball("v9.8.7", map[string]string{
 			// The pin, its copy in a comment, a test file's pin, and
 			// a bare provenance digest: only the first is extracted.

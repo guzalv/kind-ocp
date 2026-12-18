@@ -28,10 +28,15 @@ import (
 // v0.4.2's dead machine-config digest was invisible while the
 // v0.4.3-defaults self-test stayed green, and consumers pinned to the
 // dead tag got hard create failures with no warning. This phase
-// discovers the release tags from the GitHub API at run time (the
-// daily job's checkout is shallow and tagless) and scans ONLY the
-// latest — the highest MAJOR.MINOR.PATCH, compared numerically per
-// component (owner decision 2026-12-17): for an older tag the only
+// discovers the PUBLISHED releases from the GitHub API at run time
+// (the daily job's checkout is shallow and tagless) and scans ONLY
+// the latest — the highest MAJOR.MINOR.PATCH among the published
+// releases' tags, drafts and prereleases excluded (a tag is pushed
+// before its release is built, validated, and published,
+// docs/maintenance.md "Release binaries", so a tag awaiting
+// publication must not displace the release a consumer can pin),
+// compared numerically per component (owner decision 2026-12-17):
+// for an older tag the only
 // reaction to a dead digest is retiring the release, and retirement
 // breaks pipelines that may still work — consumers keep old tags
 // alive by overriding dead pins with live digests (docs/reference.md,
@@ -70,33 +75,30 @@ import (
 // tool constant: it reports unknown as well, never a structural
 // failure.
 //
-// Endpoints: api.github.com names the tags (one request per page of
-// 100; the repository's tags fit one) and codeload.github.com serves
-// the scanned tag's tarball outside the API's per-IP request budget.
-// Both address the canonical stackrox/kind-ocp home, never a remote,
-// so a renamed or redirected origin cannot move the coverage.
+// Endpoints: api.github.com lists the published releases (one request
+// per page of 100; the repository's releases fit one) and
+// codeload.github.com serves the scanned tag's tarball outside the
+// API's per-IP request budget. Both address the canonical
+// stackrox/kind-ocp home, never a remote, so a renamed or redirected
+// origin cannot move the coverage.
 
 const (
-	// kindOCPTagsURL lists the repository's tags from the GitHub API,
-	// one page at a time (page number and page size are formatted in).
-	kindOCPTagsURL = "https://api.github.com/repos/stackrox/kind-ocp/tags?per_page=%d&page=%d"
+	// kindOCPReleasesAPI is the GitHub releases API base for
+	// stackrox/kind-ocp: the listing names the PUBLISHED releases
+	// whose tags the coverage selects the latest from — never the
+	// Git tags, which exist before their release is published.
+	kindOCPReleasesAPI = "https://api.github.com/repos/stackrox/kind-ocp/releases"
 	// kindOCPTarballURL serves one tag's source tarball (the tag is
 	// appended).
 	kindOCPTarballURL = "https://codeload.github.com/stackrox/kind-ocp/tar.gz/refs/tags/"
-	// releaseTagPerPage is the tags listing's page size; a short page
-	// ends the walk.
-	releaseTagPerPage = 100
-	// releaseTagPageLimit bounds the tags pagination: ten pages of a
-	// hundred tags, two orders of magnitude past the eleven that
-	// exist today.
-	releaseTagPageLimit = 10
 )
 
-// releaseTagName matches one release tag: v-prefixed plain semver,
-// the shape of all eleven tags today and the form the action's
-// kind_ocp_version default carries. Pre-release or build-suffixed
-// tags would stay out; none exist, and covering one is an owner
-// decision for the day it appears.
+// releaseTagName matches one published release's tag: v-prefixed
+// plain semver, the shape of all eleven releases today and the form
+// the action's kind_ocp_version default carries. The listing walk has
+// already excluded drafts and prereleases by flag; a pre-release or
+// build-suffixed tag_name would stay out besides, and covering one is
+// an owner decision for the day it appears.
 var releaseTagName = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // pinnedRefLiteral matches one full digest-pinned image reference
@@ -118,7 +120,7 @@ var releaseTagHosts = []string{"api.github.com", "codeload.github.com", "quay.io
 // releaseTagEnforcing and releaseTagBump are the report lines the
 // released-tag entry carries: where the pin set comes from, and the
 // remedy the scanned tag's dead digest has.
-const releaseTagEnforcing = "the latest tag's own source tree — api.github.com names the release tags (stackrox/kind-ocp, the canonical home), the highest MAJOR.MINOR.PATCH is selected by numeric comparison, codeload.github.com serves that tag's tarball, and every full host/repo@sha256:<64hex> string literal, Floating/Digest (or lowercase floating/digest) pin-table pair, and reviewed OLM manifest digest mapped to its verified operator image in the tag's non-test Go source is resolved by digest at its registry through internal/digestcheck, deduplicated within the tag"
+const releaseTagEnforcing = "the latest published release's own source tree — api.github.com lists the published releases (stackrox/kind-ocp, the canonical home; drafts and prereleases excluded), the highest MAJOR.MINOR.PATCH tag_name is selected by numeric comparison, codeload.github.com serves that tag's tarball, and every full host/repo@sha256:<64hex> string literal, Floating/Digest (or lowercase floating/digest) pin-table pair, and reviewed OLM manifest digest mapped to its verified operator image in the tag's non-test Go source is resolved by digest at its registry through internal/digestcheck, deduplicated within the tag"
 
 const releaseTagBump = "remedy: a new kind-ocp release, which re-pins what died and moves the scan to it (released tags never move, ruleset 29674398) — this entry covers the latest tag only, the one every remedy points at; an older tag's dead digests are recorded knowledge (docs/maintenance.md), and a consumer pinned to one upgrades or overrides the dead pin with a live digest (docs/reference.md, 'Configuration'); the checked-out tree's own pins stay under the internal/ existence entry"
 
@@ -138,11 +140,11 @@ func checkReleaseTagPins(ctx context.Context, transport http.RoundTripper) []ent
 	c := newBoundedClient(transport, releaseTagHosts...)
 	tags, err := discoverReleaseTags(ctx, c)
 	if err != nil {
-		return []entry{releaseTagUncheckable("the release tags could not be listed from the GitHub API: " + err.Error())}
+		return []entry{releaseTagUncheckable("the published releases could not be listed from the GitHub API: " + err.Error())}
 	}
 	tag, ok := latestReleaseTag(tags)
 	if !ok {
-		return []entry{releaseTagUncheckable("no canonical-semver release tag was discovered from the GitHub API, so no tag's pin set is covered")}
+		return []entry{releaseTagUncheckable("no canonical-semver release tag was discovered among the published releases, so no tag's pin set is covered")}
 	}
 	pins, err := extractTagPins(ctx, c, tag)
 	// One resolution per unique reference within the tag, keyed by
@@ -250,43 +252,61 @@ func releaseTagFailureState(missing, unpullable, unknowns []driftDetail, resolve
 func releaseTagUncheckable(reason string) entry {
 	return entry{
 		name:      "pinned image digest existence (latest released tag)",
-		pins:      []string{"the latest release tag of stackrox/kind-ocp, discovered from the GitHub API at run time"},
+		pins:      []string{"the latest published release's tag of stackrox/kind-ocp, discovered from the GitHub API at run time"},
 		enforcing: releaseTagEnforcing,
 		bump:      releaseTagBump,
 		outcome:   result{state: stateUnknown, reason: reason},
 	}
 }
 
-// discoverReleaseTags lists the repository's release tags from the
-// GitHub API, in listing order — the walk assumes nothing about that
-// order; the latest is selected by version at the call site. Any
-// upstream trouble is an error the caller turns into the uncheckable
-// entry.
+// discoverReleaseTags lists the tags of the repository's PUBLISHED
+// releases from the GitHub API, in listing order — the walk assumes
+// nothing about that order; the latest is selected by version at the
+// call site. Drafts and prereleases stay out: the release procedure
+// pushes a tag before its release is built, validated, and published
+// (docs/maintenance.md, "Release binaries"), so a tag awaiting
+// publication must not displace the release a consumer can pin
+// through kind_ocp_version — the published listing, never the Git
+// tags and never the latest-release endpoint (whose order proves
+// nothing about the semantic maximum), is the record. Any upstream
+// trouble is an error the caller turns into the uncheckable entry;
+// a listing still full at the page bound is an error too, because a
+// truncated listing cannot prove the latest.
 func discoverReleaseTags(ctx context.Context, c *boundedClient) ([]string, error) {
 	var tags []string
 	seen := make(map[string]bool)
-	for page := 1; page <= releaseTagPageLimit; page++ {
-		body, err := c.get(ctx, fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, page))
+	for page := 1; page <= maxListingPages; page++ {
+		body, err := c.get(ctx, releasesListingURL(kindOCPReleasesAPI, page))
 		if err != nil {
 			return nil, err
 		}
-		var listed []struct {
-			Name string `json:"name"`
+		// A listing page is the reviewed API's shape only as a JSON
+		// array of release objects; the JSON literal null decodes
+		// into a nil slice without an error and would end the walk
+		// early, so a nil slice is refused too. An entry omitting a
+		// flag is not the reviewed shape either — reading the
+		// omission as false would fabricate a published release.
+		var listed []githubRelease
+		if err := json.Unmarshal(body, &listed); err != nil || listed == nil {
+			return nil, fmt.Errorf("the release listing page is not a JSON array")
 		}
-		if err := json.Unmarshal(body, &listed); err != nil {
-			return nil, fmt.Errorf("the tags answer is not the JSON array the GitHub API documents: %w", err)
-		}
-		for _, t := range listed {
-			if releaseTagName.MatchString(t.Name) && !seen[t.Name] {
-				seen[t.Name] = true
-				tags = append(tags, t.Name)
+		for _, release := range listed {
+			if release.TagName == "" || release.Draft == nil || release.Prerelease == nil {
+				return nil, fmt.Errorf("the release listing carries an entry without the fields the latest-release selection reads (tag_name, draft, prerelease)")
+			}
+			if *release.Draft || *release.Prerelease {
+				continue
+			}
+			if releaseTagName.MatchString(release.TagName) && !seen[release.TagName] {
+				seen[release.TagName] = true
+				tags = append(tags, release.TagName)
 			}
 		}
-		if len(listed) < releaseTagPerPage {
-			break
+		if len(listed) < releasesPerPage {
+			return tags, nil
 		}
 	}
-	return tags, nil
+	return nil, fmt.Errorf("the release listing is longer than %d pages of %d releases: a truncated listing cannot prove the latest", maxListingPages, releasesPerPage)
 }
 
 // latestReleaseTag returns the highest-versioned valid-semver tag in
