@@ -68,27 +68,22 @@ explicit host, so it does not test hostless admission.
   and enforce no admin-only namespace boundary, and the operand
   mounts the cluster's signing key.
 - **service-ca** and **machine-config** deploy the OKD stable
-  stream's release `5.0.0-okd-scos.10`, and their pins are the
-  payload's own: the check-pins binding entry proves the chain live —
-  the updates.okd.io stable-5.0 graph names the tracked payload
-  (`quay.io/okd/scos-release@sha256:5832475a…`), that payload's
-  image-references map the components to their public source commits
-  and image digests, and the deployed operator images
-  (`quay.io/okd/scos-content@sha256:e830d67b…` service-ca,
-  `sha256:8726f93d…` machine-config) must equal them. The one
-  deliberate exception is the machine-config layer's kube-rbac-proxy
-  sidecar: it keeps the brancz v0.23.1 pin, a recorded security
-  decision (PLAN §17; the bump procedure and its re-decision rule
-  live in [maintenance.md](maintenance.md#defaults-and-pins)). Both
-  layers' operator images and that sidecar are overridable by config,
-  digest-only — see
-  [Configuration](#configuration). A `kubeRbacProxy` override is the
-  one that bypasses the recorded brancz decision: the consumer
-  chooses it, and nothing re-evaluates the security record against
-  the overridden image. It also moves every rendered MachineConfig's
-  name — the render hashes the sidecar pin — so a cluster re-created
-  with a different sidecar digest carries differently named rendered
-  configurations.
+  stream's release `5.0.0-okd-scos.10`; their operator images are
+  that payload's own component digests, and the check-pins binding
+  entry proves them live
+  ([design](design/released-payload-pins.md)). The one deliberate
+  exception is the machine-config layer's kube-rbac-proxy sidecar:
+  it keeps the brancz v0.23.1 pin, a recorded security decision
+  (design §17; the bump procedure and its re-decision rule live in
+  [maintenance.md](maintenance.md#defaults-and-pins)). Both layers'
+  operator images and that sidecar are overridable by config,
+  digest-only — see [Configuration](#configuration). A
+  `kubeRbacProxy` override is the one that bypasses the recorded
+  brancz decision: the consumer chooses it, and nothing re-evaluates
+  the security record against the overridden image. It also moves
+  every rendered MachineConfig's name — the render hashes the
+  sidecar pin — so a cluster re-created with a different sidecar
+  digest carries differently named rendered configurations.
 - **monitoring**'s NetworkPolicy provides default-deny ingress for
   the governing Service's pod set. Verify checks that policy and
   probes from one unrelated workload; another policy can allow
@@ -148,17 +143,13 @@ replaces only the user part of the list). The effective list is
 deduplicated in order — a name repeated in the override appears
 once.
 
-The `olm` layer's version override is reproducible by construction:
-the release's two manifest files (`crds.yaml`, `olm.yaml`) are applied
-with cluster-admin credentials, and GitHub release assets are mutable
-under a tag, so every fetch is verified against reviewed SHA-256
-digests before anything is decoded or applied. The default release is
-verified against the compiled, reviewed table; a non-default `version`
-must carry both `crdManifestsDigest` and `olmManifestsDigest` — bare
-64-lowercase-hex sha256 values of the two files — or the settings are
-refused with the remedy. Digest settings beside the default version
-are refused too: that release already has the compiled review, and an
-ignored setting is never the answer.
+The `olm` layer's manifest digests — bare 64-lowercase-hex sha256
+values of the release's `crds.yaml` and `olm.yaml` — make a
+non-default `version` reproducible: GitHub release assets are
+mutable under a tag and the manifests are applied with cluster-admin
+credentials, so every fetch is verified against the digests before
+anything is decoded. The default release is verified against the
+compiled, reviewed table.
 
 The `machine-config` and `service-ca` layers' `images` maps are the
 escape hatch for consumers with restricted networks or their own
@@ -191,23 +182,17 @@ compiled defaults; an override is the consumer's trust decision,
 and a non-pullable override fails the rollout naming it.
 
 `create`'s digest preflight proves a pinned digest still resolves at
-its registry before anything is provisioned, converting a dead-digest
-rollout failure into a fast refusal naming the layer, the reference,
-and the remedy. The probe covers the layers selected on the plans
-that will provision a fresh cluster: an override set for a layer no
-selected plan includes is never read, because it cannot affect this
-create. The proof is a manifest read — it proves the registry serves
-a manifest for the exact digest, not that the rollout will succeed;
-a pull that fails after the manifest answers still fails at rollout.
-The preflight reads the reviewed registries only — quay.io, ghcr.io,
-and Docker Hub. An override on any other host (your own registry, a
-mirror) is never read: the config file that names it
-is not a review of its host, so no request leaves the machine, and
-the pin stays advisory — a warning, never a refusal — because the
-machine running kind-ocp may reach a registry the kind nodes cannot,
-and the reverse. Every override must be a pullable image name — the
-pullers' reference grammar — or the create refuses it before any
-request.
+its registry before anything is provisioned, converting a
+dead-digest rollout failure into a fast refusal naming the layer, the
+reference, and the remedy. It probes only the layers selected on the
+plans that will provision a fresh cluster, and only the reviewed
+registries — quay.io, ghcr.io, and Docker Hub: an override on any
+other host (your own registry, a mirror) is never read and stays
+advisory — a warning, never a refusal (design: PLAN §3.5). The proof
+is a manifest read: a pull that fails after the manifest answers
+still fails at rollout. Every override must be a pullable image
+name — the pullers' reference grammar — or the create refuses it
+before any request.
 
 `create` validates up front: `count` between 1 and 64, a positive
 `timeouts.nodeReady`, custom profiles
@@ -223,15 +208,9 @@ checks. The `olm` layer's digest rule is one such setting: a
 non-default version without both manifest digests, digest settings
 beside the default version, or a malformed digest fails create at
 plan time, before any state exists. A composition missing a
-prerequisite is refused naming the
-missing layer: `platform-objects`, `route-shim`, `service-ca`, and
-`machine-config` require `openshift-api-crds` (the real openshift/api
-CRDs), `service-ca` additionally requires `scc-admission` (its operand
-pods need the SCC UID injection at admission), `machine-config`
-additionally requires `node-labels` and `service-ca` (the master node
-label and the serving-cert secrets), and `monitoring` requires `olm`
-(it installs through OLM). kind-ocp never adds a layer the config did
-not select. `delete`, `list`, and
+prerequisite is refused naming the missing layer (the dependencies
+in [The layers](#the-layers)); kind-ocp never adds a layer the
+config did not select. `delete`, `list`, and
 `kubeconfig` skip create's up-front validation.
 
 The pinned external inputs behind these defaults, and each one's
@@ -249,11 +228,10 @@ bump procedure, are inventoried by `make check-pins` — see
 - State lives under
   `${XDG_STATE_HOME:-~/.local/state}/kind-ocp/<prefix>/` — kubeconfigs
   (cluster-admin credentials) at 0600, directories 0700. Every access
-  verifies the path it uses, from the filesystem root down. The
-  per-prefix directory and everything below it must be caller-owned,
-  private, and symlink-free, with macOS extended ACLs checked too.
-  Its ancestors — the state root included — may be shared and may be
-  symlinks, each checked and resolved hop by hop.
+  verifies the path it uses, from the filesystem root down: the
+  per-prefix tree caller-owned, private, and symlink-free (macOS
+  extended ACLs checked too), shared or symlinked ancestors resolved
+  and checked hop by hop (design: PLAN §3.4).
 - Each record binds to the cluster's instance ID (the kube-system
   namespace UID) once the nodes are Ready and before any layer
   applies. `create` refuses to reuse a same-named cluster that is a
