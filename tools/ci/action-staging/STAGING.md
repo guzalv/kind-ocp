@@ -31,9 +31,11 @@ default, contradicting the contract docs/github-actions.md states.
    `cp tools/ci/action-staging/lib.sh .github/actions/lib.sh`
 3. Remove this directory: `git rm -r tools/ci/action-staging`.
 4. Commit, push to the draft PR, and rerun the gates on the placed
-   tree, requiring green: `tools/local-gate.sh yaml &&
-   tools/local-gate.sh smoke`, `go test -count=1 ./tools/check-pins/`,
-   `make check-pins`, `go test ./test/integration/ -run TestSelfTest`.
+   tree, requiring green: `tools/local-gate.sh all` (the bump
+   procedure's own battery), `go test -count=1 ./tools/check-pins/`,
+   `make check-pins`, `go test ./test/integration/ -run TestSelfTest`
+   (the merge moved the self-test workflow, so its contract guard
+   must rerun too).
 5. Dispatch the combined self-test on the branch while VERSION
    still names the published v0.5.1 and require green:
    `gh workflow run action-self-test.yaml --ref version-single-source`.

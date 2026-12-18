@@ -25,7 +25,7 @@ Review round one's two P1s: the gates ran over staged copies while GitHub would 
 - The placement's own green battery (gates over the operative tree + the combined hosted self-test) is STAGING.md's step 4–5; the run URL lands here once it exists.
 
 ### Follow-ups
-- The authorized session runs STAGING.md on this branch before PR #39 merges; on resume the round's dev re-verifies the placed tree (gates + the dispatched self-test green) and records the run URL above.
+- The authorized session runs STAGING.md on this branch before PR #39 merges; on resume the round's dev re-verifies the placed tree (`tools/local-gate.sh all`, the check-pins suite, the self-test contract, and the dispatched self-test green) and records the run URL above.
 - The example's `@v0.6.0` ref becomes resolvable when the next release is tagged; if the next release is not v0.6.0, update the one ref (and the caveat's cutoff) in the release round.
 
 ## 2026-12-18 — VERSION file: runtime default, check-pins source, single-edit bump (draft PR #39)
