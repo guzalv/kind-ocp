@@ -4,6 +4,48 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-18 — Hosted self-test LB traffic legs: runner→LB and cross-cluster pod→LB (item 3, round run_00mxsqf79l_626b4fea78c4)
+
+**Status:** Landed on branch `lb-traffic-legs`  **Commits:** this round's commits on `lb-traffic-legs` (branch base 00690e9; the VM defaults-fix head and the v0.5.1 tag/release belong to a parallel workstream the orchestrator integrates after this round)
+
+### What
+The placed `.github/workflows/action-self-test.yaml` gained five steps between the create-output assert and the sabotage leg, exercising the opt-in start/stop LoadBalancer pair against the same green-path clusters:
+
+- `Start the load balancer provider` — `./.github/actions/start-load-balancer` under `if: steps.create.outputs.clusters_file != ''`, fed the clusters_file PATH output (never the raw clusters JSON), exactly the docs example's guarded consumption.
+- `Create the load-balancer probe service` — in `<prefix>-1`, a selectorless LoadBalancer Service plus a hand-written EndpointSlice pointing at the cluster's own apiserver: the backend kindocp/nodeport.go's cross-cluster NodePort check uses, present on every cluster regardless of profile and pulled from nowhere. The step asserts the slice carries a ready endpoint (jq over the API's own view) before anything reaches it.
+- `Reach the load balancer from the runner` — a bounded wait (≤240s, 5s polls) for a non-empty `status.loadBalancer.ingress[0].ip`; the assigned address passes an IPv4 shape check before any echo; then `timeout -k 5s 30s curl --fail --silent --insecure https://<ip>:443/healthz` must answer exactly `ok`. Hard assert.
+- `Reach the load balancer from a pod in the second cluster` — a pod `<prefix>-2` schedules (so traffic crosses the shared kind network through the provider's envoy — the envoy→NodePort path, not the direct NodePort path verify already proves), running the machine-config layer's pinned operand image (`quay.io/okd/scos-content@sha256:8726f93…`, the image the layer already pulls into every full-profile cluster) with `imagePullPolicy: Never` and a curl one-shot against the same assigned address; the pod must finish `Succeeded` and its logs must read exactly `ok`. Hard assert.
+- `Stop the load balancer provider` — `./.github/actions/stop-load-balancer` under `if: always()`, strictly before the sabotage leg and the delete step, so the failure leg stays providerless and no provider watches dying clusters.
+
+Triggers, permissions, budget, and every existing step are byte-identical; no new remote `uses:`, no artifacts, no secrets, no second job.
+
+### Why
+The named followup in the design record and PLAN.md: the local gate proves the pair's darwin rootless lifecycle only — the gate's lb scenario never curls through the load balancer, so no hosted surface ever proved a LoadBalancer Service reachable through its assigned address, from the runner or across clusters. Wishlist item 3's remaining half.
+
+### How
+Backend choice (pre-authorized): the apiserver selectorless-Service+EndpointSlice pattern over an existing workload — zero image pulls, zero layer couplings, `/healthz` answering `ok` to an anonymous client is the pre-declared evidence both legs assert. Client choice: the machine-config layer's OperatorImage over a new digest pin — the layer pulls it into both clusters already, `imagePullPolicy: Never` fails loudly (ErrImageNeverPull) if that ever stops, and the new contract cross-check ties the workflow's reference to the layer's pin so they move together or lint-unit reddens. Zero new pins landed. Raw clusters JSON still crosses no runner-visible value (the steps read the clusters_file path); every kubectl/curl probe is capped `timeout -k 5s 30s` (TERM 30s/KILL 35s); every echoed value is a fixed string or a shape-validated IP; the provider log reaches the job log only through stop's sanitized emission.
+
+The `.github/` placement was made by the orchestrator in a normal session (this node's protected-paths guard denies every write path): the staged content at `/private/var/folders/yj/…/opencode/lbpre/stage/action-self-test.yaml` (sha256 476f7d5d62a556ce02569d2dc55e341f6574cbb4c04b2648c7a52937da4a45a5) was placed byte-identical into `.github/workflows/action-self-test.yaml` and verified.
+
+### Decisions & trade-offs
+- Placement after the green-path asserts and stop right after the legs (the scoping recommendation): the failure leg stays providerless, and a failed LB leg still gets `if: always()` stop before delete teardown.
+- The runner leg asserts the assigned address directly — the hosted Linux shape (the kind network is routable from the runner). The darwin port-mapping shape diverges and is recorded below; the workflow deliberately implements the hosted shape.
+- The cross-cluster client re-reads the assigned address from the first cluster's Service instead of crossing a step output — steps stay independent, no outputs cross step boundaries, matching the workflow's existing style.
+- A first-draft YAML bug was caught by the guard itself before placement: heredoc bodies written flush-left terminate the `run: |` block scalar, truncating the decoded step list — TestSelfTestContractHolds refused with "pinned step 6 is missing". The bodies sit at the script's own indentation, which the block scalar strips back to column 0 where bash needs the heredoc.
+
+### Testing / verification
+- Local pre-proof on the laptop Docker daemon (darwin/arm64, prefix `lbpre`, 2026-12-18, harness under `/private/var/folders/yj/…/opencode/lbpre/`): 2 full-profile clusters created through the create action's own scripts (release-binary install of v0.5.0, the published release at the time); the probe Service + ready EndpointSlice behind the apiserver at 172.18.0.3:6443; start action launched the pinned provider; the Service gained EXTERNAL-IP 172.18.0.4 within seconds with a `kindccm-*` envoy container (name `kindccm-34e1759f11fd` — v0.12.0 names it with a random tail, which cannot false-positive the deletion assert's `^<prefix>-` anchor).
+- Darwin reachability shape, resolved empirically (the gate never curled): the macOS host CANNOT reach the assigned address directly (`curl -k https://172.18.0.4:443/healthz` times out, rc=28 — the address lives in the Docker Desktop VM); port-mapping mode publishes the service port on the host (`docker port` shows `443/tcp -> 0.0.0.0:49268`), and `curl -k https://localhost:49268/healthz` answers `ok` with HTTP 200 through the full envoy→NodePort→apiserver chain. The hosted default mode keeps upstream's shape where the runner reaches the container IP directly; the workflow asserts that shape.
+- Cross-cluster leg, hosted shape exactly: a pod in `lbpre-2` running the machine-config layer's pinned image (`imagePullPolicy: Never`, zero pulls, arm64 under binfmt emulation) reached `https://172.18.0.4:443/healthz` through the assigned address and finished `Succeeded` in ~3s with logs `ok`.
+- Stop action clean: no provider process, no `kindccm-*` container, the captured provider log emitted sanitized (`kind-ocp| ` prefix).
+- Failure-leg interference, with all LB leftovers still in place (provider stopped, probe namespace/Service/EndpointSlice/pod present): the sabotage still makes `kind-ocp verify` exit 1 with exactly one FAIL row — `lbpre-1  layer:node-labels  FAIL  … (node-role.kubernetes.io/master label missing)` — matching the workflow's grep, and the three-literal credential scan stays clean.
+- Delete action clean: no `lbpre-*` containers, zero `kind-ocp list` rows, state directory gone.
+- Contract suite green against the placed file in the real tree: `go test -run 'TestSelfTest|TestCIContractHolds|TestPlacedWorkflow' ./test/integration/` — TestSelfTestContractHolds pins the five new steps order-exact; TestSelfTestContractMutations runs 32 cases including seven new ones (stop's `always()` dropped; the stop block relocated after delete — built at runtime from the baseline's block boundaries so it cannot rot; the start step's with-block wired to the raw clusters JSON; the clusters_file input dropped; `${{ }}` inside a leg script; a bash syntax error in a leg script; the client image drifted from the machine-config pin); TestSelfTestLoadBalancerLegs executes the three leg scripts against state-driven stub kubectl/curl binaries across ten cases (ready-endpoint gate, malformed endpoint refusals, pending-then-assigned wait, wrong-evidence refusals that never publish the wrong answer, unreachable-balancer refusal, failed-pod refusal) — every refusal is a fixed string, free-form stub content never reaches the step log.
+- `^TestSelfTestLoadBalancerLegs$$` joined SHARD_1_TESTS in the Makefile in the same commit.
+
+### Follow-ups
+- Hosted dispatch evidence (run URL, both traffic-leg asserts, failure-leg records, stop's sanitized log, clean teardown) recorded below once the dispatch lands; the design record's and PLAN.md's named followup and maintenance.md's now-false "the self-test does not exercise the pair yet" are checked off in the same commit as that evidence.
+
 ## 2026-12-17 — Copyable multi-cluster example, tested-together pair, ownership (draft PR #27)
 
 **Status:** Draft — pending the round's gates; this round never merges itself.  **Commits:** branch `wl4/multi-cluster-docs`, squash-merged as PR #27. Draft PR: https://github.com/stackrox/kind-ocp/pull/27

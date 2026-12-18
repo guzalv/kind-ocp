@@ -33,6 +33,30 @@
 # still runs under if: always(): teardown after a mid-job failure.
 # No artifact steps: the raw failure output never leaves the runner.
 #
+# LoadBalancer traffic legs (docs/design/consumer-github-actions.md):
+# the opt-in start/stop pair exercised against the same clusters,
+# hard asserts only. A selectorless LoadBalancer Service in the
+# first cluster — its EndpointSlice pointing at the cluster's own
+# apiserver, the backend verify's cross-cluster NodePort check uses,
+# so the legs pull no image and depend on no layer — gains the
+# provider's assigned address, and two legs reach it: the runner
+# through that address (the hosted Linux shape; darwin's
+# port-mapping mode reaches the same chain through a published port
+# instead — recorded in the worklog), and a pod in the second
+# cluster through the same address, proving the envoy→NodePort path
+# crosses clusters. The client image is the machine-config layer's
+# pinned operand (the layer pulls it into every full-profile
+# cluster, so the leg pulls nothing) under imagePullPolicy: Never —
+# a missing pull fails loudly instead of pulling whatever a registry
+# serves — and the contract test pins the reference to the layer's
+# pin, so they move together. The provider log reaches the job log
+# only through stop's sanitized emission; every probe is capped
+# (TERM 30s, KILL 35s); the raw clusters JSON crosses no
+# runner-visible value — the steps read the clusters_file path; and
+# stop runs under if: always() strictly before the sabotage leg, so
+# the failure leg stays providerless and no provider watches dying
+# clusters.
+#
 # Placed workflow: .github is owner-session-only, so rounds stage
 # changes under tools/ci/ and an owner session moves them here
 # byte-identical (tools/ci/workflow-staging.yaml is ci.yaml's
@@ -123,6 +147,230 @@ jobs:
             test "$total" -gt 0
             test "$ready" -eq "$total"
           done
+
+      - name: Start the load balancer provider
+        # The guarded consumption the docs example prescribes: the
+        # pair runs only when create resolved a scope. The input is
+        # the clusters_file PATH output, never the raw clusters JSON
+        # (the runner prints with: values before the action runs).
+        if: steps.create.outputs.clusters_file != ''
+        uses: ./.github/actions/start-load-balancer
+        with:
+          clusters_file: ${{ steps.create.outputs.clusters_file }}
+
+      - name: Create the load-balancer probe service
+        env:
+          # Same rule as the assert step: the clusters JSON crosses
+          # no runner-visible value; the script reads the file.
+          CLUSTERS_FILE: ${{ steps.create.outputs.clusters_file }}
+          PREFIX: ${{ steps.create.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          CLUSTERS="$(<"$CLUSTERS_FILE")"
+          jq -e --arg one "${PREFIX}-1" 'has($one)' <<<"$CLUSTERS" >/dev/null
+          kubeconfig="$(jq -r --arg one "${PREFIX}-1" '.[$one].kubeconfig' <<<"$CLUSTERS")"
+          context="$(jq -r --arg one "${PREFIX}-1" '.[$one].context' <<<"$CLUSTERS")"
+          kubectl_args=(--kubeconfig "$kubeconfig" --context "$context")
+          # The probe's backend is the first cluster's own apiserver:
+          # the selectorless Service + EndpointSlice shape verify's
+          # cross-cluster NodePort check uses (kindocp/nodeport.go), a
+          # listener that exists on every cluster regardless of
+          # profile and pulls no image. /healthz answers "ok" to an
+          # anonymous client — the pre-declared evidence both legs
+          # assert. The endpoint values never reach the log; the
+          # readiness assert below reads the API's own view.
+          slices="$(timeout -k 5s 30s kubectl "${kubectl_args[@]}" -n default get endpointslice \
+            -l kubernetes.io/service-name=kubernetes -o json)"
+          addr="$(jq -r '[.items[].endpoints[].addresses[]][0]' <<<"$slices")"
+          port="$(jq -r '[.items[].ports[] | select(.port != null) | .port][0]' <<<"$slices")"
+          case "$addr" in
+            *[!0-9.]*) echo "the apiserver endpoint address is not an IPv4 literal" >&2; exit 1 ;;
+          esac
+          case "$port" in
+            ''|*[!0-9]*) echo "the apiserver endpoint port is not a number" >&2; exit 1 ;;
+          esac
+          timeout -k 5s 30s kubectl "${kubectl_args[@]}" create namespace lb-traffic-probe >/dev/null
+          timeout -k 5s 30s kubectl "${kubectl_args[@]}" -n lb-traffic-probe create -f - >/dev/null <<PROBE
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: lb-probe
+            namespace: lb-traffic-probe
+          spec:
+            type: LoadBalancer
+            ports:
+            - name: check
+              port: 443
+              protocol: TCP
+          ---
+          apiVersion: discovery.k8s.io/v1
+          kind: EndpointSlice
+          metadata:
+            name: lb-probe
+            namespace: lb-traffic-probe
+            labels:
+              kubernetes.io/service-name: lb-probe
+          addressType: IPv4
+          endpoints:
+          - addresses:
+            - ${addr}
+            conditions:
+              ready: true
+          ports:
+          - name: check
+            protocol: TCP
+            port: ${port}
+          PROBE
+          probe="$(timeout -k 5s 30s kubectl "${kubectl_args[@]}" -n lb-traffic-probe get endpointslice \
+            -l kubernetes.io/service-name=lb-probe -o json)"
+          if ! jq -e '[.items[].endpoints[] | select(.conditions.ready != false) | .addresses[]] | length >= 1' <<<"$probe" >/dev/null; then
+            echo "the probe service has no ready endpoint" >&2
+            exit 1
+          fi
+          echo "the probe service carries a ready endpoint behind the first cluster's apiserver"
+
+      - name: Reach the load balancer from the runner
+        env:
+          CLUSTERS_FILE: ${{ steps.create.outputs.clusters_file }}
+          PREFIX: ${{ steps.create.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          CLUSTERS="$(<"$CLUSTERS_FILE")"
+          jq -e --arg one "${PREFIX}-1" 'has($one)' <<<"$CLUSTERS" >/dev/null
+          kubeconfig="$(jq -r --arg one "${PREFIX}-1" '.[$one].kubeconfig' <<<"$CLUSTERS")"
+          context="$(jq -r --arg one "${PREFIX}-1" '.[$one].context' <<<"$CLUSTERS")"
+          kubectl_args=(--kubeconfig "$kubeconfig" --context "$context")
+          # Bounded wait for the provider's assigned address: the
+          # provider provisions an envoy container per LoadBalancer
+          # Service and writes its address into
+          # status.loadBalancer.ingress — seconds in the local
+          # gate's and the pre-proof's recordings; 240s bounds the
+          # wait against a wedged provider.
+          ip=""
+          waited=0
+          while [ -z "$ip" ]; do
+            if [ "$waited" -ge 240 ]; then
+              echo "the load balancer never assigned an address to the probe service" >&2
+              exit 1
+            fi
+            ip="$(timeout -k 5s 30s kubectl "${kubectl_args[@]}" -n lb-traffic-probe get svc lb-probe \
+              -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+            if [ -z "$ip" ]; then
+              sleep 5
+              waited=$((waited + 5))
+            fi
+          done
+          # The address is tool-derived, so it crosses the log only
+          # after an IPv4 shape check: echoing it unvalidated would
+          # publish unvalidated tool output.
+          if ! grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' <<<"$ip"; then
+            echo "the assigned load balancer address is not an IPv4 literal" >&2
+            exit 1
+          fi
+          echo "the probe service gained the assigned address ${ip}"
+          # Hosted Linux shape: the runner reaches the kind network
+          # directly (the provider's darwin port-mapping mode cannot;
+          # the pre-proof reached the same chain through the
+          # published port). The probe is capped: a hung request
+          # fails the step, never the job's budget.
+          if ! body="$(timeout -k 5s 30s curl --fail --silent --insecure "https://${ip}:443/healthz")"; then
+            echo "the runner could not reach the load balancer at ${ip}:443" >&2
+            exit 1
+          fi
+          if [ "$body" != "ok" ]; then
+            echo "the load balancer at ${ip}:443 answered without the apiserver health evidence" >&2
+            exit 1
+          fi
+          echo "reached the load balancer at ${ip}:443 from the runner; the apiserver answered /healthz"
+
+      - name: Reach the load balancer from a pod in the second cluster
+        env:
+          CLUSTERS_FILE: ${{ steps.create.outputs.clusters_file }}
+          PREFIX: ${{ steps.create.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          CLUSTERS="$(<"$CLUSTERS_FILE")"
+          jq -e --arg one "${PREFIX}-1" 'has($one)' <<<"$CLUSTERS" >/dev/null
+          jq -e --arg two "${PREFIX}-2" 'has($two)' <<<"$CLUSTERS" >/dev/null
+          kubeconfig1="$(jq -r --arg one "${PREFIX}-1" '.[$one].kubeconfig' <<<"$CLUSTERS")"
+          context1="$(jq -r --arg one "${PREFIX}-1" '.[$one].context' <<<"$CLUSTERS")"
+          kubeconfig2="$(jq -r --arg two "${PREFIX}-2" '.[$two].kubeconfig' <<<"$CLUSTERS")"
+          context2="$(jq -r --arg two "${PREFIX}-2" '.[$two].context' <<<"$CLUSTERS")"
+          kubectl_args1=(--kubeconfig "$kubeconfig1" --context "$context1")
+          kubectl_args2=(--kubeconfig "$kubeconfig2" --context "$context2")
+          # The assigned address is re-read from the first cluster's
+          # service so no step output crosses a step boundary; the
+          # runner leg already asserted the assignment.
+          ip="$(timeout -k 5s 30s kubectl "${kubectl_args1[@]}" -n lb-traffic-probe get svc lb-probe \
+            -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+          if [ -z "$ip" ]; then
+            echo "the probe service carries no assigned address" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' <<<"$ip"; then
+            echo "the assigned load balancer address is not an IPv4 literal" >&2
+            exit 1
+          fi
+          # The client is a pod the SECOND cluster schedules, so the
+          # traffic crosses the shared kind network through the
+          # provider's envoy — the envoy→NodePort path, which the
+          # direct NodePort check never proved from a pod. The image
+          # is the machine-config layer's pinned operand (the layer
+          # pulls it into every full-profile cluster, so the leg
+          # pulls nothing); imagePullPolicy: Never fails loudly if
+          # that pull ever stops happening, instead of pulling
+          # whatever a registry serves. The contract test pins this
+          # reference to the layer's OperatorImage, so the workflow
+          # and the pin move together or lint-unit reddens.
+          timeout -k 5s 30s kubectl "${kubectl_args2[@]}" create namespace lb-traffic-probe >/dev/null
+          timeout -k 5s 30s kubectl "${kubectl_args2[@]}" -n lb-traffic-probe create -f - >/dev/null <<POD
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: lb-probe-client
+            namespace: lb-traffic-probe
+          spec:
+            restartPolicy: Never
+            containers:
+            - name: client
+              image: quay.io/okd/scos-content@sha256:8726f93de442a4676fb66222c0e47c91ccefdb26be758005510285901ad44626
+              imagePullPolicy: Never
+              command: ["curl", "--fail", "--silent", "--insecure", "https://${ip}:443/healthz"]
+          POD
+          phase=""
+          waited=0
+          while [ "$phase" != "Succeeded" ] && [ "$phase" != "Failed" ]; do
+            if [ "$waited" -ge 240 ]; then
+              echo "the cross-cluster client pod did not finish in 240s" >&2
+              exit 1
+            fi
+            phase="$(timeout -k 5s 30s kubectl "${kubectl_args2[@]}" -n lb-traffic-probe get pod lb-probe-client \
+              -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+            if [ "$phase" != "Succeeded" ] && [ "$phase" != "Failed" ]; then
+              sleep 5
+              waited=$((waited + 5))
+            fi
+          done
+          if [ "$phase" != "Succeeded" ]; then
+            echo "the cross-cluster client pod failed" >&2
+            exit 1
+          fi
+          body="$(timeout -k 5s 30s kubectl "${kubectl_args2[@]}" -n lb-traffic-probe logs lb-probe-client)"
+          if [ "$body" != "ok" ]; then
+            echo "the cross-cluster client did not report the apiserver health evidence" >&2
+            exit 1
+          fi
+          echo "a pod in ${PREFIX}-2 reached the load balancer at ${ip}:443; the apiserver answered /healthz"
+
+      - name: Stop the load balancer provider
+        # always(): even a failed leg must not leave the provider
+        # watching the clusters the delete step below tears down.
+        # Stop precedes delete (the pair's documented order) and is
+        # self-sufficient: when start never ran it is a no-op. The
+        # provider's log reaches the job log only here, through the
+        # action's sanitized emission.
+        if: always()
+        uses: ./.github/actions/stop-load-balancer
 
       - name: Sabotage one node's master role label
         id: sabotage

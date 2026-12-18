@@ -56,7 +56,17 @@ package integration
 // private in the file. TestSelfTestFalseGreenRefusal runs the
 // fail-closed step's script and proves its exit status: a sabotage
 // that fails to fail verify must redden the job, and the hosted
-// proof never reaches that step.
+// proof never reaches that step. TestSelfTestLoadBalancerLegs runs
+// the three LoadBalancer leg scripts against stub kubectl and curl:
+// the pre-declared evidence ("ok") must gate each leg's exit status,
+// the assigned address must clear its IPv4 shape check before any
+// echo, free-form stub content (the endpointslice JSON, a wrong
+// answer) never reaches the step log, and a failed pod or an
+// unreachable balancer is a fixed refusal. The legs' client image is
+// cross-checked against the machine-config layer's pin: the workflow
+// and internal/layers/machineconfig must carry the same OperatorImage
+// reference, or a bump that forgets the workflow reddens lint-unit
+// here, not a hosted ErrImageNeverPull.
 
 import (
 	"errors"
@@ -69,6 +79,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stackrox/kind-ocp/internal/layers/machineconfig"
 	"gopkg.in/yaml.v3"
 )
 
@@ -142,6 +153,26 @@ var selfTestSteps = []selfTestStepSpec{
 		with: map[string]any{"count": "2", "profile": "full", "use_release_binary": "true"},
 	},
 	{name: "Assert the create output"},
+	{
+		name:   "Start the load balancer provider",
+		uses:   "./.github/actions/start-load-balancer",
+		ifCond: "steps.create.outputs.clusters_file != ''",
+		// The clusters_file PATH output, never the raw clusters JSON:
+		// the runner prints with: values before the action runs.
+		with: map[string]any{"clusters_file": "${{ steps.create.outputs.clusters_file }}"},
+	},
+	{name: "Create the load-balancer probe service"},
+	{name: "Reach the load balancer from the runner"},
+	{name: "Reach the load balancer from a pod in the second cluster"},
+	{
+		name: "Stop the load balancer provider",
+		uses: "./.github/actions/stop-load-balancer",
+		// always(): the provider must not watch the clusters the
+		// delete step tears down, and a failed leg still gets its
+		// stop ahead of teardown. Stop precedes the sabotage leg,
+		// so the failure leg stays providerless.
+		ifCond: "always()",
+	},
 	{name: "Sabotage one node's master role label", id: "sabotage"},
 	{
 		name:            "Verify the sabotaged prefix (expected to fail)",
@@ -348,6 +379,17 @@ func checkSelfTestContract(body string) []string {
 		}
 	}
 
+	// The cross-cluster leg's client image is the machine-config
+	// layer's pinned operand image: the leg relies on the layer
+	// having pulled it into every full-profile cluster and runs it
+	// with imagePullPolicy: Never, so the workflow's reference and
+	// the layer's pin must carry the same bytes — a pin bump that
+	// forgets the workflow reddens lint-unit here, not a hosted
+	// ErrImageNeverPull on the nightly.
+	if !strings.Contains(body, machineconfig.OperatorImage) {
+		addf("action-self-test.yaml: the cross-cluster leg must run the machine-config layer's pinned operand image %s — the image the layer already pulls into every full-profile cluster; a machine-config pin bump must move the workflow's reference in the same commit", machineconfig.OperatorImage)
+	}
+
 	// Run bodies otherwise stay unpinned as text (the hosted run
 	// proves behavior; TestSelfTestVerifyConfinement and
 	// TestSelfTestDiagnosticsScript execute the verify and
@@ -398,6 +440,30 @@ func TestSelfTestContractMutations(t *testing.T) {
 		t.Fatalf("the workflow the mutations break must itself satisfy the contract:\n  %s", strings.Join(violations, "\n  "))
 	}
 
+	// The stop-after-delete mutation relocates one whole step block
+	// past five others, so its from/to are cut from the baseline at
+	// runtime instead of embedded: the block boundaries are the step
+	// headers the ordered projection pins, and a moved or renamed
+	// header fails the ordering check below instead of silently
+	// mutating something else.
+	const (
+		stopHeader     = "      - name: Stop the load balancer provider\n"
+		sabotageHeader = "      - name: Sabotage one node's master role label\n"
+		deleteHeader   = "      - name: Delete the clusters\n"
+		deletionHeader = "      - name: Assert the deletion\n"
+	)
+	stopStart := strings.Index(baseline, stopHeader)
+	sabotageStart := strings.Index(baseline, sabotageHeader)
+	deleteStart := strings.Index(baseline, deleteHeader)
+	deletionStart := strings.Index(baseline, deletionHeader)
+	if stopStart < 0 || sabotageStart < 0 || deleteStart < 0 || deletionStart < 0 ||
+		stopStart >= sabotageStart || sabotageStart >= deleteStart || deleteStart >= deletionStart {
+		t.Fatal("the mutation anchors no longer match the workflow: the stop/sabotage/delete step headers moved — update the mutation with the contract")
+	}
+	stopBlock := baseline[stopStart:sabotageStart]
+	failureAndDelete := baseline[sabotageStart:deletionStart]
+	stopAfterDelete := failureAndDelete + stopBlock
+
 	cases := []struct {
 		name string
 		from string
@@ -429,6 +495,18 @@ func TestSelfTestContractMutations(t *testing.T) {
 		{name: "a run step carries a bash syntax error", from: "          # No <prefix>-* containers remain. The listing is captured", to: "          if [ -n \"unclosed", want: "does not parse under bash -n"},
 		{name: "checkout keeps its token on the runner", from: "persist-credentials: false", to: "persist-credentials: true", want: "breaks the pinned step shape"},
 		{name: "create count dropped to one cluster", from: "          count: '2'", to: "          count: '1'", want: "breaks the pinned step shape"},
+		{name: "the stop step's always() dropped", from: "        if: always()\n", to: "", want: "breaks the pinned step shape"},
+		{
+			name: "the stop step moved after the delete step",
+			from: stopBlock + failureAndDelete,
+			to:   stopAfterDelete,
+			want: "breaks the pinned step shape",
+		},
+		{name: "the start step's with block wired to the raw clusters JSON", from: "clusters_file: ${{ steps.create.outputs.clusters_file }}", to: "clusters_file: ${{ steps.create.outputs.clusters }}", want: "breaks the pinned step shape"},
+		{name: "the start step's clusters_file input dropped", from: "          clusters_file: ${{ steps.create.outputs.clusters_file }}\n", to: "", want: "breaks the pinned step shape"},
+		{name: "${{ }} inside a load-balancer leg's run script", from: "          # The probe's backend is the first cluster's own apiserver:\n", to: "          echo \"${{ steps.create.outputs.clusters }}\"\n          # The probe's backend is the first cluster's own apiserver:\n", want: "inside a run: script"},
+		{name: "a load-balancer leg's run script carries a bash syntax error", from: "          echo \"the probe service carries a ready endpoint behind the first cluster's apiserver\"\n", to: "          if [ -n \"unclosed", want: "does not parse under bash -n"},
+		{name: "the cross-cluster leg's client image drifted from the machine-config pin", from: machineconfig.OperatorImage, to: "quay.io/okd/scos-content@sha256:0000000000000000000000000000000000000000000000000000000000000000", want: "the machine-config layer's pinned operand image"},
 	}
 
 	for _, tc := range cases {
@@ -701,5 +779,249 @@ func TestSelfTestFalseGreenRefusal(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "the failure leg proved nothing") {
 		t.Errorf("the fail-closed step must say the failure leg proved nothing, output:\n%s", out)
+	}
+}
+
+// TestSelfTestLoadBalancerLegs executes the three LoadBalancer leg
+// scripts the step table pins — the probe service, the runner reach,
+// the cross-cluster pod reach — against state-driven stub kubectl
+// and curl binaries, so the legs' behavior is proven, not pinned as
+// text: the pre-declared evidence ("ok") gates each leg's exit
+// status, the assigned address clears its IPv4 shape check before
+// any echo, free-form stub content (the endpointslice JSON, a wrong
+// answer, a malformed address) never reaches the step log, and a
+// failed pod or an unreachable balancer is a fixed refusal. The
+// stubs read their answers from STUB_STATE files so every case
+// reuses one script pair, and the timeout stub strips the wrapper's
+// own argv (the caps are the hosted GNU timeout's business — the
+// stub refuses any other invocation shape so a changed cap fails
+// here together with the workflow).
+func TestSelfTestLoadBalancerLegs(t *testing.T) {
+	body, err := readPlacedWorkflow(selfTestStagedPath, selfTestPlacedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeScript := selfTestStepRun(t, body, "Create the load-balancer probe service")
+	runnerScript := selfTestStepRun(t, body, "Reach the load balancer from the runner")
+	crossScript := selfTestStepRun(t, body, "Reach the load balancer from a pod in the second cluster")
+
+	const prefix = "lb3"
+	const stubIP = "10.1.2.3"
+
+	stubDir := filepath.Join(t.TempDir(), "stub-bin")
+	if err := os.Mkdir(stubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStub := func(name, script string) {
+		if err := os.WriteFile(filepath.Join(stubDir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeStub("timeout", `#!/bin/sh
+# The legs wrap every probe as `+"`timeout -k 5s 30s COMMAND...`"+` (TERM
+# at 30s, KILL at 35s); this stand-in strips the wrapper's own argv
+# and runs the command unchanged, refusing any other shape.
+[ "$#" -ge 4 ] || { echo "stub timeout: unexpected argv" >&2; exit 9; }
+shift 3
+exec "$@"
+`)
+	writeStub("kubectl", `#!/bin/sh
+case "$*" in
+  *"-n default get endpointslice"*)
+    printf '{"items":[{"endpoints":[{"addresses":["%s"]}],"ports":[{"port":%s}]}]}' "$(cat "$STUB_STATE/default-addr")" "$(cat "$STUB_STATE/default-port")"
+    exit 0 ;;
+  *"-n lb-traffic-probe get endpointslice"*)
+    cat "$STUB_STATE/probe-slice.json"
+    exit 0 ;;
+  *"-n lb-traffic-probe get svc lb-probe"*)
+    n="$(cat "$STUB_STATE/svc-calls" 2>/dev/null || echo 0)"
+    n=$((n + 1))
+    printf '%s' "$n" >"$STUB_STATE/svc-calls"
+    if [ "$n" -lt "$(cat "$STUB_STATE/svc-empty-first" 2>/dev/null || echo 0)" ]; then
+      exit 0
+    fi
+    cat "$STUB_STATE/svc-ip"
+    exit 0 ;;
+  *"-n lb-traffic-probe get pod lb-probe-client"*)
+    cat "$STUB_STATE/pod-phase"
+    exit 0 ;;
+  *"-n lb-traffic-probe logs lb-probe-client"*)
+    cat "$STUB_STATE/pod-logs"
+    exit 0 ;;
+  *"create namespace lb-traffic-probe"*) exit 0 ;;
+  *"-n lb-traffic-probe create -f -"*) cat >/dev/null; exit 0 ;;
+  *)
+    echo "stub kubectl: no recorded behavior for: $*" >&2
+    exit 9 ;;
+esac
+`)
+	writeStub("curl", `#!/bin/sh
+cat "$STUB_STATE/curl-body"
+exit "$(cat "$STUB_STATE/curl-rc")"
+`)
+
+	// The clusters file the scripts read: two clusters over stub
+	// kubeconfig paths. Its JSON never crosses a stub's output; the
+	// forbids below prove the scripts never echo it either.
+	clustersFile := filepath.Join(t.TempDir(), "clusters.json")
+	clusters := fmt.Sprintf(`{"%s-1":{"kubeconfig":%q,"context":"kind-%s-1"},"%s-2":{"kubeconfig":%q,"context":"kind-%s-2"}}`,
+		prefix, filepath.Join(stubDir, "kc1"), prefix,
+		prefix, filepath.Join(stubDir, "kc2"), prefix)
+	if err := os.WriteFile(clustersFile, []byte(clusters), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// runLeg runs one leg script with a fresh stub state and returns
+	// its combined output and exit error.
+	runLeg := func(t *testing.T, script string, state map[string]string) (string, error) {
+		t.Helper()
+		stateDir := t.TempDir()
+		for k, v := range state {
+			if err := os.WriteFile(filepath.Join(stateDir, k), []byte(v), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var env []string
+		for _, kv := range os.Environ() {
+			switch {
+			case strings.HasPrefix(kv, "PATH="), strings.HasPrefix(kv, "PREFIX="),
+				strings.HasPrefix(kv, "CLUSTERS_FILE="), strings.HasPrefix(kv, "STUB_STATE="):
+			default:
+				env = append(env, kv)
+			}
+		}
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = append(env,
+			"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"PREFIX="+prefix,
+			"CLUSTERS_FILE="+clustersFile,
+			"STUB_STATE="+stateDir,
+		)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	defaults := map[string]string{
+		"default-addr":     "10.42.0.1",
+		"default-port":     "6443",
+		"probe-slice.json": `{"items":[{"endpoints":[{"addresses":["10.42.0.1"],"conditions":{"ready":true}}]}]}`,
+		"svc-ip":           stubIP,
+		"pod-phase":        "Succeeded",
+		"pod-logs":         "ok",
+		"curl-body":        "ok",
+		"curl-rc":          "0",
+		"svc-empty-first":  "0",
+	}
+	merge := func(overrides map[string]string) map[string]string {
+		state := make(map[string]string, len(defaults)+len(overrides))
+		for k, v := range defaults {
+			state[k] = v
+		}
+		for k, v := range overrides {
+			state[k] = v
+		}
+		return state
+	}
+
+	cases := []struct {
+		name     string
+		script   string
+		state    map[string]string
+		wantFail bool
+		want     []string
+		forbid   []string
+	}{
+		{
+			name:   "the probe service reaches a ready endpoint",
+			script: probeScript,
+			state:  merge(nil),
+			want:   []string{"the probe service carries a ready endpoint behind the first cluster's apiserver"},
+			forbid: []string{"10.42.0.1", "6443", "kc1", "kind-" + prefix},
+		},
+		{
+			name:     "a probe service with no ready endpoint is refused",
+			script:   probeScript,
+			state:    merge(map[string]string{"probe-slice.json": `{"items":[{"endpoints":[{"addresses":["10.42.0.1"],"conditions":{"ready":false}}]}]}`}),
+			wantFail: true,
+			want:     []string{"the probe service has no ready endpoint"},
+			forbid:   []string{"10.42.0.1"},
+		},
+		{
+			name:     "an apiserver endpoint address that is not an IPv4 literal is refused",
+			script:   probeScript,
+			state:    merge(map[string]string{"default-addr": "junk:not-an-ip"}),
+			wantFail: true,
+			want:     []string{"the apiserver endpoint address is not an IPv4 literal"},
+			forbid:   []string{"junk:not-an-ip"},
+		},
+		{
+			name:   "the runner reaches the assigned address after one pending poll",
+			script: runnerScript,
+			state:  merge(map[string]string{"svc-empty-first": "2"}),
+			want:   []string{"the probe service gained the assigned address " + stubIP, "reached the load balancer at " + stubIP + ":443 from the runner"},
+		},
+		{
+			name:     "a balancer answer without the health evidence is refused",
+			script:   runnerScript,
+			state:    merge(map[string]string{"curl-body": "wrong-evidence"}),
+			wantFail: true,
+			want:     []string{"answered without the apiserver health evidence"},
+			forbid:   []string{"wrong-evidence"},
+		},
+		{
+			name:     "an unreachable balancer is a fixed refusal",
+			script:   runnerScript,
+			state:    merge(map[string]string{"curl-rc": "7"}),
+			wantFail: true,
+			want:     []string{"the runner could not reach the load balancer at " + stubIP + ":443"},
+		},
+		{
+			name:     "an assigned address that is not an IPv4 literal is refused unpublished",
+			script:   runnerScript,
+			state:    merge(map[string]string{"svc-ip": "junk; rm -rf"}),
+			wantFail: true,
+			want:     []string{"the assigned load balancer address is not an IPv4 literal"},
+			forbid:   []string{"junk; rm -rf"},
+		},
+		{
+			name:   "a pod in the second cluster reaches the assigned address",
+			script: crossScript,
+			state:  merge(nil),
+			want:   []string{"a pod in " + prefix + "-2 reached the load balancer at " + stubIP + ":443"},
+		},
+		{
+			name:     "a failed cross-cluster client pod is a fixed refusal",
+			script:   crossScript,
+			state:    merge(map[string]string{"pod-phase": "Failed"}),
+			wantFail: true,
+			want:     []string{"the cross-cluster client pod failed"},
+		},
+		{
+			name:     "a cross-cluster answer without the health evidence is refused",
+			script:   crossScript,
+			state:    merge(map[string]string{"pod-logs": "not-ok"}),
+			wantFail: true,
+			want:     []string{"the cross-cluster client did not report the apiserver health evidence"},
+			forbid:   []string{"not-ok"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runLeg(t, tc.script, tc.state)
+			if (err != nil) != tc.wantFail {
+				t.Fatalf("exit status: wantFail=%v err=%v, output:\n%s", tc.wantFail, err, out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("the output must carry %q, output:\n%s", want, out)
+				}
+			}
+			for _, forbid := range tc.forbid {
+				if strings.Contains(out, forbid) {
+					t.Errorf("the output must not carry %q (unvalidated tool output published?), output:\n%s", forbid, out)
+				}
+			}
+		})
 	}
 }
