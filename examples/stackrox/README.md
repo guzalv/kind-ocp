@@ -160,13 +160,20 @@ must be pullable from every cluster.
 ## Enabling Scanner V4
 
 The recipe ships Scanner V4 disabled (`scannerV4.disable: true`).
-Enabling it is a values-sizing problem, not a structural one: the
+Enabling it is a values-sizing problem, not a structural one. The
 pinned chart's defaults (indexer 3 replicas × 1000m/1500Mi, matcher
 2 × 1000m/4Gi, DB 200m/2Gi plus a 50Gi PVC) total about 5.2 CPU and
-14 Gi of memory requests, which a single kind node cannot schedule.
-`--central-values` overlays the sizing; every key below is live-tested
+14 Gi of memory requests — production sizing, aimed at multi-node
+clusters. Whether they schedule in kind depends on how Docker and
+the host are configured (a kind node's memory is capped by the
+Docker VM on macOS, commonly ~8 GiB), so the smaller overlay below
+is the better fit for this recipe: it co-schedules Scanner V4 beside
+Central on one small node (peak use 3.76 of 7.65 GiB in the live
+run) and keeps the DB volume at 10 Gi. Every key is live-tested
 against the pinned chart (measured on a 14-core, 7.65 GiB single-node
-kind run, 2026-12-17):
+kind run, 2026-12-17). The operator's `Tiny` resource profile serves
+this purpose on operator deployments; the charts carry no profile
+switch, only per-component values:
 
 ```sh
 umask 077
