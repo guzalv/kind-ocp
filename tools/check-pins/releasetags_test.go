@@ -13,8 +13,9 @@ import (
 )
 
 // The release-tag coverage's hermetic suite: tag discovery and its
-// pagination, the tarball string-literal extraction boundary, the
-// per-tag classification with cross-tag deduplication, the advisory
+// pagination, the latest-only selection (numeric per component),
+// the tarball string-literal extraction boundary, the single-tag
+// classification with within-tag deduplication, the advisory
 // unknowns (a rate-limited GitHub API, an unreadable tarball, a
 // registry the check does not read), and the run-level fail-loud
 // exit — each asserted against the requests it actually made.
@@ -168,17 +169,19 @@ func TestExtractPinnedRefs(t *testing.T) {
 
 // TestDiscoverReleaseTags pins the listing walk: only v-prefixed
 // plain-semver names are release tags, a full page requests the next,
-// a short page ends the walk, and the result is sorted oldest first.
+// and a short page ends the walk. The discovered set feeds the
+// latest-only selection.
 func TestDiscoverReleaseTags(t *testing.T) {
 	// Page one carries a full page of 100 names (99 numbered plus
 	// v0.1.0 — the API never returns more than per_page), so the walk
-	// requests page two; the short page ends it.
+	// requests page two; the short page ends it. v0.10.0 and v0.9.0
+	// are the lexicographic trap: string order ranks v0.9.0 higher.
 	full := make([]string, releaseTagPerPage-1)
 	for i := range full {
 		full[i] = fmt.Sprintf("v0.0.%d", i)
 	}
 	full = append(full, "v0.1.0")
-	short := []string{"v1.2.3", "v1.2.2", "v1.3.0-rc1", "weekly-drift", "v2.0.0"}
+	short := []string{"v0.10.0", "v0.9.0", "v1.3.0-rc1", "weekly-drift"}
 	files := map[string]fakeResponse{
 		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1): {status: 200, body: tagsPage(full...)},
 		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 2): {status: 200, body: tagsPage(short...)},
@@ -188,11 +191,8 @@ func TestDiscoverReleaseTags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("discoverReleaseTags: %v", err)
 	}
-	if len(tags) != releaseTagPerPage+3 {
-		t.Fatalf("discovered %d tags, want %d (the full page, plus v1.2.2, v1.2.3, and v2.0.0; the rc and the branch name stay out)", len(tags), releaseTagPerPage+3)
-	}
-	if tags[0] != "v0.0.0" || tags[len(tags)-1] != "v2.0.0" {
-		t.Errorf("the tags are not sorted oldest first: first %q, last %q", tags[0], tags[len(tags)-1])
+	if len(tags) != releaseTagPerPage+2 {
+		t.Fatalf("discovered %d tags, want %d (the full page, plus v0.9.0 and v0.10.0; the rc and the branch name stay out)", len(tags), releaseTagPerPage+2)
 	}
 	for _, name := range tags {
 		if !releaseTagName.MatchString(name) {
@@ -202,14 +202,37 @@ func TestDiscoverReleaseTags(t *testing.T) {
 	if tr.requested(fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 3)) {
 		t.Error("a short page did not end the walk; page 3 was requested")
 	}
+	if latest := latestReleaseTag(tags); latest != "v0.10.0" {
+		t.Errorf("the latest tag is %q, want v0.10.0 — the selection must compare numerically, not lexicographically", latest)
+	}
 }
 
-// TestCheckReleaseTagPinsClassifiesPerTag pins the per-tag
-// classification and the cross-tag deduplication: one resolution per
-// unique reference however many tags or files name it, current and
-// missing tags reported side by side, and the missing detail naming
-// tag, source file, and digest.
-func TestCheckReleaseTagPinsClassifiesPerTag(t *testing.T) {
+// TestLatestReleaseTag pins the numeric selection rule on all three
+// components: past-single-digit minors, patches, and majors — each a
+// case lexicographic order gets wrong. No tie case exists: the tag
+// regex admits one shape, names are unique, and pages deduplicate.
+func TestLatestReleaseTag(t *testing.T) {
+	for _, tc := range []struct {
+		tags []string
+		want string
+	}{
+		{[]string{"v0.10.0", "v0.9.0"}, "v0.10.0"},
+		{[]string{"v1.2.9", "v1.2.10", "v1.2.2"}, "v1.2.10"},
+		{[]string{"v9.0.0", "v10.0.0"}, "v10.0.0"},
+		{[]string{"v2.0.0", "v2.0.1", "v1.99.99"}, "v2.0.1"},
+	} {
+		if got := latestReleaseTag(tc.tags); got != tc.want {
+			t.Errorf("latestReleaseTag(%v) = %q, want %q", tc.tags, got, tc.want)
+		}
+	}
+}
+
+// TestCheckReleaseTagPinsScansOnlyTheLatestTag pins the latest-only
+// scope and the within-tag classification: with v9.8.7 and v9.9.9
+// discovered, only v9.9.9 is scanned — its tarball alone is fetched —
+// one resolution per unique reference however many files name it,
+// and the missing detail naming tag, source file, and digest.
+func TestCheckReleaseTagPinsScansOnlyTheLatestTag(t *testing.T) {
 	sharedURL, _, _, err := digestcheck.PinnedDigestURL(releaseTagFixtureRefA)
 	if err != nil {
 		t.Fatalf("the fixture ref does not parse: %v", err)
@@ -220,11 +243,12 @@ func TestCheckReleaseTagPinsClassifiesPerTag(t *testing.T) {
 	}
 	files := map[string]fakeResponse{
 		fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1): {status: 200, body: tagsPage("v9.9.9", "v9.8.7")},
-		kindOCPTarballURL + "v9.8.7": {status: 200, body: tagTarball("v9.8.7", map[string]string{
-			"internal/layers/machineconfig/pins.go": tagGoSource(releaseTagFixtureRefA, ""),
-		})},
+		// The v9.8.7 tarball is deliberately absent: any request for
+		// it fails the fake transport, so the older tag cannot be
+		// scanned silently.
 		kindOCPTarballURL + "v9.9.9": {status: 200, body: tagTarball("v9.9.9", map[string]string{
 			"internal/layers/machineconfig/pins.go": tagGoSource(releaseTagFixtureRefA, ""),
+			"internal/layers/serviceca/pins.go":     tagGoSource(releaseTagFixtureRefA, ""),
 			"internal/layers/olm/olm.go":            tagGoSource(releaseTagFixtureRefB, ""),
 		})},
 		sharedURL: {status: 200, body: manifestWithLayers("canned release-tag fixture body")},
@@ -232,23 +256,17 @@ func TestCheckReleaseTagPinsClassifiesPerTag(t *testing.T) {
 	}
 	tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: files}
 	entries := checkReleaseTagPins(context.Background(), tr)
-	if len(entries) != 2 {
-		t.Fatalf("the phase returned %d entries, want one per tag", len(entries))
+	if len(entries) != 1 {
+		t.Fatalf("the phase returned %d entries, want the one for the latest tag alone", len(entries))
 	}
-	current, missing := entries[0], entries[1]
-	if current.name != "pinned image digest existence (released tag v9.8.7)" {
-		t.Errorf("entry 0 is %q, want the oldest tag first", current.name)
-	}
-	if current.outcome.state != stateCurrent {
-		t.Errorf("v9.8.7 is %v, want current: %s", current.outcome.state, current.outcome.reason)
-	}
+	missing := entries[0]
 	if missing.name != "pinned image digest existence (released tag v9.9.9)" {
-		t.Errorf("entry 1 is %q, want the newer tag second", missing.name)
+		t.Errorf("the entry is %q, want the latest tag v9.9.9", missing.name)
 	}
 	if missing.outcome.state != stateMissing {
 		t.Errorf("v9.9.9 is %v, want missing: %s", missing.outcome.state, missing.outcome.reason)
 	}
-	if got, want := missing.outcome.reason, "1 of 2 pinned image digests resolve; 1 missing, 0 not anonymously pullable, 0 unknown"; got != want {
+	if got, want := missing.outcome.reason, "2 of 3 pinned image digests resolve; 1 missing, 0 not anonymously pullable, 0 unknown"; got != want {
 		t.Errorf("the missing reason is %q, want %q", got, want)
 	}
 	if len(missing.outcome.details) != 1 {
@@ -267,14 +285,24 @@ func TestCheckReleaseTagPinsClassifiesPerTag(t *testing.T) {
 	if missing.outcome.details[0].kind != driftMissingDigest {
 		t.Errorf("the missing detail's kind is %q, want %q", missing.outcome.details[0].kind, driftMissingDigest)
 	}
-	// One listing, two tarballs, and one resolution per unique
-	// reference: the shared reference is read once however many tags
-	// and files name it.
-	if got, want := tr.requestCount(), 5; got != want {
-		t.Errorf("the phase made %d requests, want %d (the listing, two tarballs, and one read per unique reference)", got, want)
+	// One listing, the latest tag's tarball alone, and one resolution
+	// per unique reference: the shared reference is read once however
+	// many files name it, and the older tag's tarball is never read.
+	if tr.requested(kindOCPTarballURL + "v9.8.7") {
+		t.Error("the older tag's tarball was requested, want the latest tag alone scanned")
 	}
-	// The pins lines name the reference and the file that holds it.
-	if got, want := current.pins[0], releaseTagFixtureRefA+" (internal/layers/machineconfig/pins.go)"; got != want {
+	if got, want := tr.requestCount(), 4; got != want {
+		t.Errorf("the phase made %d requests, want %d (the listing, the latest tag's tarball, and one read per unique reference)", got, want)
+	}
+	// The pins lines name the reference and the file that holds it;
+	// the shared reference is one line per file that holds it.
+	if got, want := missing.pins[0], releaseTagFixtureRefA+" (internal/layers/machineconfig/pins.go)"; got != want {
+		t.Errorf("the pin line is %q, want %q", got, want)
+	}
+	if got, want := missing.pins[1], releaseTagFixtureRefB+" (internal/layers/olm/olm.go)"; got != want {
+		t.Errorf("the pin line is %q, want %q", got, want)
+	}
+	if got, want := missing.pins[2], releaseTagFixtureRefA+" (internal/layers/serviceca/pins.go)"; got != want {
 		t.Errorf("the pin line is %q, want %q", got, want)
 	}
 }
@@ -314,7 +342,7 @@ func TestCheckReleaseTagPinsUnpullableTag(t *testing.T) {
 // TestCheckReleaseTagPinsUncheckableAdvisory pins the advisory side:
 // a rate-limited GitHub API, a tarball that will not serve, a
 // registry outside the reviewed three, and a malformed reference in
-// a released tag all report unknown with the reason — never a run
+// the released tag all report unknown with the reason — never a run
 // failure, and never a request to an unreviewed host.
 func TestCheckReleaseTagPinsUncheckableAdvisory(t *testing.T) {
 	tagsURL := fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1)
@@ -334,7 +362,7 @@ func TestCheckReleaseTagPinsUncheckableAdvisory(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("a throttled listing produced %d entries, want the single coverage entry", len(entries))
 	}
-	if entries[0].name != "pinned image digest existence (released tags)" {
+	if entries[0].name != "pinned image digest existence (latest released tag)" {
 		t.Errorf("the coverage entry is named %q", entries[0].name)
 	}
 	if entries[0].outcome.state != stateUnknown {
@@ -344,31 +372,19 @@ func TestCheckReleaseTagPinsUncheckableAdvisory(t *testing.T) {
 		t.Errorf("the unknown reason does not name the listing failure: %s", entries[0].outcome.reason)
 	}
 
-	// One tag's tarball answers 404 while the other reports: the
-	// unreadable tag is unknown, the readable one still classified.
-	serving := "quay.io/fixture/serving@sha256:" + strings.Repeat("c", 64)
-	servingURL, _, _, err := digestcheck.PinnedDigestURL(serving)
-	if err != nil {
-		t.Fatalf("the fixture ref does not parse: %v", err)
-	}
+	// The latest tag's tarball answers 404: the entry reports unknown
+	// naming the tarball — advisory, never a run failure.
 	files := map[string]fakeResponse{
-		tagsURL:                      {status: 200, body: tagsPage("v9.8.7", "v9.9.9")},
-		kindOCPTarballURL + "v9.8.7": {status: 404, body: "not found"},
-		kindOCPTarballURL + "v9.9.9": {status: 200, body: tagTarball("v9.9.9", map[string]string{
-			"internal/layers/machineconfig/pins.go": tagGoSource(serving, ""),
-		})},
-		servingURL: {status: 200, body: manifestWithLayers("canned release-tag fixture body")},
+		tagsURL:                      {status: 200, body: tagsPage("v9.9.9")},
+		kindOCPTarballURL + "v9.9.9": {status: 404, body: "not found"},
 	}
 	tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: files}
 	entries = checkReleaseTagPins(context.Background(), tr)
-	if len(entries) != 2 {
-		t.Fatalf("the phase returned %d entries, want one per tag", len(entries))
+	if len(entries) != 1 {
+		t.Fatalf("the phase returned %d entries, want one", len(entries))
 	}
 	if entries[0].outcome.state != stateUnknown || !strings.Contains(entries[0].outcome.reason, "tarball could not be read") {
 		t.Errorf("the unreadable tag is %v (%s), want unknown naming the tarball", entries[0].outcome.state, entries[0].outcome.reason)
-	}
-	if entries[1].outcome.state != stateCurrent {
-		t.Errorf("the readable tag is %v, want current: %s", entries[1].outcome.state, entries[1].outcome.reason)
 	}
 
 	// A reference on a registry the check does not read, and a
@@ -426,7 +442,6 @@ func TestRunFailsWhenAReleasedTagDigestIsMissing(t *testing.T) {
 	}
 	for _, want := range []string{
 		"pinned image digest(s) no longer resolve",
-		"released tag v9.8.7",
 		"released tag v9.9.9",
 		"internal/layers/machineconfig/pins.go",
 		releaseTagFixtureRefA,
@@ -436,14 +451,19 @@ func TestRunFailsWhenAReleasedTagDigestIsMissing(t *testing.T) {
 			t.Errorf("the refusal does not name %q:\n%s", want, err)
 		}
 	}
-	// The report rendered first, and both tags carrying the dead
-	// digest report missing.
-	got := b.String()
-	if !strings.Contains(got, "status:    missing — 0 of 1 pinned image digests resolve") {
-		t.Errorf("the v9.8.7 entry does not carry its missing status line; got:\n%s", firstLines(got))
+	// Only the latest tag is scanned: the older discovered tag never
+	// reaches the refusal.
+	if strings.Contains(err.Error(), "released tag v9.8.7") {
+		t.Errorf("the refusal names the older tag v9.8.7, want the latest tag alone:\n%s", err)
 	}
-	if !strings.Contains(got, "2 missing") {
-		t.Errorf("the summary does not count both tags' missing digests; got:\n%s", firstLines(got))
+	// The report rendered first, and the scanned tag reports its dead
+	// digest missing.
+	got := b.String()
+	if !strings.Contains(got, "status:    missing — 1 of 2 pinned image digests resolve") {
+		t.Errorf("the v9.9.9 entry does not carry its missing status line; got:\n%s", firstLines(got))
+	}
+	if !strings.Contains(got, "29 entries: 11 current, 7 drifted, 1 missing, 0 not-anonymously-pullable, 1 unknown, 9 excluded") {
+		t.Errorf("the summary does not count the scanned tag's missing digest; got:\n%s", firstLines(got))
 	}
 }
 
@@ -601,9 +621,10 @@ func TestCheckReleaseTagPinsOLMOperatorImage(t *testing.T) {
 }
 
 // releaseTagCannedFiles serves the release-tag coverage's reads for
-// the run-level report: a listing whose non-release names stay out,
-// two fixture tags, and one manifest read per unique reference — the
-// shared reference is resolved once however many tags name it.
+// the run-level report: a listing whose non-release names stay out
+// and both fixture tags' tarballs — only the latest (v9.9.9) may be
+// read; the older tag's canned tarball is the trap that fails the
+// request counts should the scan ever widen again.
 func releaseTagCannedFiles(t *testing.T) map[string]fakeResponse {
 	t.Helper()
 	files := map[string]fakeResponse{

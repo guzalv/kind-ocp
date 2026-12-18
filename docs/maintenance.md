@@ -27,31 +27,50 @@ must pull it). The failing pin, its layer, and the failure mode are named
 on stderr and in the report; an upstream outage reports the entry as
 unknown, never as drift and never a failed run.
 
-The same report covers every released tag a consumer can pin through
-`kind_ocp_version` (the release-tag coverage): each
-`v<major>.<minor>.<patch>` tag is discovered from the GitHub API at
-run time — the job's own checkout is shallow and tagless — and its
-own non-test Go source is scanned for digest-pinned image references
+The same report covers the LATEST released tag a consumer can pin
+through `kind_ocp_version` (the release-tag coverage): the
+`v<major>.<minor>.<patch>` tags are discovered from the GitHub API at
+run time — the job's own checkout is shallow and tagless — and only
+the highest version, compared numerically per component, is scanned
+(owner decision 2026-12-17). Older tags stay out because the only
+reaction their dead digests leave is retiring the release, and
+retirement breaks pipelines that may still work: consumers keep old
+tags alive by overriding dead pins with live digests
+([reference.md, Configuration](reference.md#configuration)), and
+every old-tag remedy (upgrade, override) is consumer-driven. The
+latest release is the escape hatch every remedy points at, so its
+pins are the ones the nightly verifies loudly. The scanned tag's own
+non-test Go source is read for digest-pinned image references
 (complete `host/repo@sha256:<64hex>` literals; the pin tables'
 Floating/Digest pairs in either spelling — the oldest tags' catalog
 tool spelled them lowercase — rendered the way the tag's own DigestRef
 deploys them; and the OLM release's reviewed `olm.yaml` digest, mapped
 to the operator image those verified bytes deploy because the tag's
-source never names that image as a literal), reported as one entry per
-tag naming tag, source file, and digest, resolved through the same
-shared resolution and
-deduplicated across tags. The fail-loud rule is identical there: a
-dead digest in any released tag fails the nightly run, and the job
-then stays red every night until the owner acts. A new kind-ocp
-release lets consumers migrate off the dead pin, but the scan keeps
-reading every tag: released tags never move (ruleset 29674398), so
-the standing red clears only by an owner decision on tag retirement,
-never by an edit to the tag. That standing red is the coverage
-working, not an incident: it is how v0.4.2's dead machine-config
-digest became visible the day the coverage landed. An uncheckable
-tag is advisory unknown with the reason — a rate-limited GitHub API,
-a tarball that will not serve, a registry outside the reviewed three
-— and never a failed run by itself.
+source never names that image as a literal), reported as one entry
+naming tag, source file, and digest, resolved through the same shared
+resolution and deduplicated within the tag. The fail-loud rule is
+identical there: a dead digest in the scanned tag fails the nightly
+run, and the remedy is a new kind-ocp release (released tags never
+move, ruleset 29674398). An uncheckable tag is advisory unknown with
+the reason — a rate-limited GitHub API, a tarball that will not
+serve, a registry outside the reviewed three — and never a failed
+run by itself.
+
+Known-dead digests in tags older than the latest (found 2026-12-17 by
+the every-tag scan this coverage shipped with; recorded here
+2026-12-18 when the scan was scoped latest-only, so they no longer
+fail the job). Six tag locations, five unique digests:
+
+- v0.3.0 — `quay.io/openshift/origin-service-ca-operator@sha256:9606cda7369488ccf9508de002ce90534546102b064e1cd6ad4e066d611dbf03` (`internal/layers/serviceca/pins.go`)
+- v0.4.0 — `quay.io/openshift/origin-machine-config-operator@sha256:fb094b35ff52822c28325ed90a4be33ae4b5f5fd55a85f3c98b3d600bffee42c` (`internal/layers/machineconfig/pins.go`)
+- v0.4.0 — `quay.io/openshift/origin-service-ca-operator@sha256:75533f05330969a75508d6017b33220aef2020993ef660aba4e2a3216b51986f` (`internal/layers/serviceca/pins.go`; the same digest is v0.4.1's)
+- v0.4.1 — `quay.io/openshift/origin-machine-config-operator@sha256:f4a234d9671e56dc4edaa433ef85ff001d5211096052b66e2258867f4d527f66` (`internal/layers/machineconfig/pins.go`)
+- v0.4.2 — `quay.io/openshift/origin-machine-config-operator@sha256:7e136f52bc7d5b65242d12273b61cc5dd41cd16cc9a18ac152614807131edc17` (`internal/layers/machineconfig/pins.go`)
+
+A consumer pinned to one of these tags upgrades to a newer kind-ocp
+release, or overrides the dead pin with a live digest — the image
+overrides are digest-only
+([reference.md, Configuration](reference.md#configuration)).
 
 The defaults live in [config/defaults.go](../config/defaults.go)
 (the globals), the layers' own constants, and the consumer actions'

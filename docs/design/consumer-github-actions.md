@@ -210,9 +210,11 @@ step's exit status, which no hosted run reaches.
   actions then fails at the layer that pins them. kind-ocp builds
   carrying the create-time digest preflight refuse fast instead —
   the probe names the layer, the reference, and the remedy before
-  anything is provisioned — and the nightly pins-stale run names a
-  released tag's dead digest the day it dies (the release-tag
-  coverage), so the failure is known before a consumer hits it. The
+  anything is provisioned — and the nightly pins-stale run names
+  the latest released tag's dead digest the day it dies (the
+  release-tag coverage, scoped to the latest tag only, owner
+  decision 2026-12-17), so the failure is known before a consumer
+  hits it. The
   action pair itself is healthy in that failure; the remedy is a new
   kind-ocp release plus a default bump, never an action change.
 
@@ -236,8 +238,10 @@ step's exit status, which no hosted run reaches.
 
 - The v0.4.2 default's machine-config pin died upstream. Closed
   2026-12-17: the default is v0.4.4 now, the nightly pins-stale run
-  names every released tag's dead digest (the release-tag coverage,
-  which reported v0.4.2's the day it landed), and kind-ocp builds
+  verifies the latest released tag's pin set (the release-tag
+  coverage, which reported v0.4.2's dead digest the day it landed;
+  scoped latest-only the same day — older tags' known-dead digests
+  are recorded in docs/maintenance.md), and kind-ocp builds
   carrying the create-time preflight refuse fast on a dead pinned
   digest. A released tag's dead pin is repaired only by a new
   kind-ocp release; history: docs/agent-worklog/pin-liveness.md.
