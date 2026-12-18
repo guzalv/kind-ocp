@@ -1,5 +1,32 @@
 # Single-source the repository version (VERSION file)
 
+## 2026-12-18 — Placement executed and verified end-to-end (draft PR #39, run 50302319427)
+
+**Status:** Landed on the round branch — the placement and its verification are complete; PR #39 stays draft for review.  **Commits:** `e558753` (merge `origin/lb-traffic-legs` @ `1ee4eee`), `3fde2b1` (placement), `f383871` (merge `origin/main`). Draft PR: https://github.com/stackrox/kind-ocp/pull/39
+
+### What
+- The authorized session executed the placement map on this branch: merge `e558753` brought in the item-3 traffic legs, `3fde2b1` placed the VERSION-resolving create/delete actions and lib.sh over the operative tree and removed `tools/ci/action-staging`, and merge `f383871` folded `origin/main` (pin-bumps `9f426e6` plus the PR #37 squash `1f6b1e9`; the `docs/PLAN.md` conflict kept both rounds' roadmap entries).
+- The combined hosted self-test ran green while `VERSION` names the published v0.5.1: https://github.com/stackrox/kind-ocp/actions/runs/50302319427 — run 50302319427, job 155159184338 ("action self-test (create, consume, delete)"), `workflow_dispatch` on head `f383871`, 13:11:47Z→13:19:15Z, success in 7m28s.
+
+### Why
+The placement ends the window in which the branch's readers pointed at staged copies while GitHub would run the operative files. The verification had to prove two things: the operative tree resolves the file, and a hosted pair with `kind_ocp_version` unset installs exactly the release the `VERSION` file names.
+
+### How
+- `3fde2b1` is the pure placement: the three operative action files change and the four staged files go, nothing else. The self-test was dispatched while `VERSION` still names the published v0.5.1 (published 2026-12-18T09:38:42Z), so the tested pair is HEAD action code plus the v0.5.1 release binary — the publish-before-land invariant exercised end-to-end.
+
+### Decisions & trade-offs
+- The `docs/PLAN.md` merge conflict was resolved by keeping both rounds' roadmap entries — integration never drops either round's intent.
+- The run's single exit-code-1 annotation is the designed continue-on-error sabotage-verify step, not a failure: "Assert the verify-failure diagnostics" passed and "Refuse a sabotage that failed to fail verify" was correctly skipped.
+
+### Testing / verification
+- Orchestrator's battery over the placed tree: `tools/local-gate.sh all` green (one lb-scenario FAIL was a transient SSL timeout, ALL PASS on rerun), `local-gate.sh yaml` 10 PASS, `go test ./tools/check-pins/` ok, live `make check-pins` exit 0 with 25 digests current and the VERSION-file entry live, `TestSelfTest` ok.
+- Dev re-verification on the same tree: `local-gate.sh yaml` ALL PASS (no staging shadow, the empty-input-resolves-VERSION wiring over the operative files), `go test -count=1 ./tools/check-pins/` ok, `go test -count=1 ./test/integration/ -run TestSelfTest` ok. The operative `create/action.yml`, `delete/action.yml`, and `lib.sh` carry no `kind_ocp_version` YAML default, both validate and install steps resolve through `ko_resolve_version` with the version-token and release-tag guards, and the byte-wise file refusals (NUL via `tr`/`cmp` self-compare, line count read from the file, CR/LF). `VERSION` is exactly 7 bytes — `v0.5.1` plus one terminal LF.
+- Hosted self-test (run 50302319427): both actions ran with `kind_ocp_version` unset and `use_release_binary: 'true'` — no `Set up Go` step ran, so the release-binary install path resolved the bundled `VERSION` to v0.5.1 end-to-end. Create, load-balancer legs, sabotage-verify, and delete all green.
+
+### Follow-ups
+- PR #39 stays draft; this round never marks it ready, merges, or tags.
+- The example's `@v0.6.0` ref becomes resolvable when the next release is tagged; if the next release is not v0.6.0, update the one ref (and the caveat's cutoff) in the release round.
+
 ## 2026-12-18 — Review rework: validate before normalization; one action tree on the PR (draft PR #39)
 
 **Status:** On the round branch — the pre-merge placement (STAGING.md) needs the authorized session; the branch's gates pass only once it has run.  **Commits:** this round's rework commits on `version-single-source`. Draft PR: https://github.com/stackrox/kind-ocp/pull/39
@@ -22,7 +49,7 @@ Review round one's two P1s: the gates ran over staged copies while GitHub would 
 - 15-case probe matrix against the real staged lib.sh: explicit override clean/trailing-LF/traversal; file one-LF/no-LF/two-LFs/NUL/CRLF/newline-only/empty/two-lines/whitespace-token/traversal-token/missing/directory — every malformed case a fixed-message refusal, both accepted shapes resolve `v0.5.1`.
 - `tools/local-gate.sh yaml` ALL PASS; `tools/local-gate.sh smoke` exit 0 twice (19 PASS lines, including the new combined VERSION-refusal line — NUL, extra-line, CRLF, trailing-LF override — with the raw bytes never reaching a log).
 - `go test -count=1 ./tools/check-pins/` ok; live `make check-pins` exit 0 (entry `VERSION v0.5.1`, excluded no-self-update); `go test ./test/integration/ -run TestSelfTest` ok; `go vet` and gofmt clean on the touched packages.
-- The placement's own green battery (gates over the operative tree + the combined hosted self-test) is STAGING.md's step 4–5; the run URL lands here once it exists.
+- The placement's own green battery (gates over the operative tree + the combined hosted self-test) is STAGING.md's step 4–5; it ran green — https://github.com/stackrox/kind-ocp/actions/runs/50302319427 (recorded in the placement entry above).
 
 ### Follow-ups
 - The authorized session runs STAGING.md on this branch before PR #39 merges; on resume the round's dev re-verifies the placed tree (`tools/local-gate.sh all`, the check-pins suite, the self-test contract, and the dispatched self-test green) and records the run URL above.
