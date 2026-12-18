@@ -36,12 +36,10 @@ type fakeAPIServer struct {
 	calls     []string                  // "METHOD path" of every object request, in order
 
 	// postApply fixes a GET body a path serves only once the install
-	// has PATCHed it: the shape of an object the run re-created and
+	// has PATCHed it — the shape of an object the run re-created and
 	// the cluster then reported Ready, which a fixed response cannot
-	// model (a fixed response would answer the gate's pre-apply read
-	// too). Before the apply the path answers as it otherwise would;
-	// the store's own membership is the applied marker, because every
-	// PATCH stores its object.
+	// model (it would answer the gate's pre-apply read too). The
+	// store's own membership is the applied marker.
 	postApply map[string]map[string]any
 
 	// serveOLM lists operators.coreos.com in discovery; clearing it
@@ -329,15 +327,12 @@ func fakeCSV(name, phase string) map[string]any {
 // one CSV-declared deployment: the declared pod template through
 // servedRuntimeInputs — the same construction the rollout proof's
 // expected side uses, so the served world and the proof's expectation
-// cannot drift apart — plus a rolled-out status. Sharing the
-// construction is also the fixture's blind spot: a regression inside
-// servedRuntimeInputs moves the world and the expectation together
-// and no install case sees it, so the construction is pinned
-// separately, by TestServedRuntimeInputsCarriesExactlyTheLiveDeltas,
-// and by the live converged runs (PLAN §10), which fail closed the
-// moment the model diverges from what the clusters actually serve.
-// The hermetic cases below mutate this typed object to stage every
-// injection the proof must refuse.
+// cannot drift apart. That sharing is also the fixture's blind spot:
+// a regression inside servedRuntimeInputs moves the world and the
+// expectation together, so the construction is pinned separately by
+// TestServedRuntimeInputsCarriesExactlyTheLiveDeltas and by the live
+// converged runs (PLAN §10). The hermetic cases below mutate this
+// typed object to stage every injection the proof must refuse.
 func fakeDeployment(spec catalog.DeploymentSpec, rolledOut bool) *appsv1.Deployment {
 	d := &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{Kind: "Deployment", APIVersion: "apps/v1"},
@@ -460,13 +455,11 @@ func lastCallIndex(calls []string, want string) int {
 }
 
 // TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst is the
-// install's happy path: the objects the install applied (the
-// gotchas: CatalogSource in olm addressing the serving Service, the
-// Subscription carrying the catalog's own package and channel) and
-// the order it applied and read them in — namespaces before anything
-// that lives in them, the catalog server applied and read Ready
-// before the CatalogSource that addresses it, the whole install
-// applied before the CSV and Deployment reads that prove it.
+// install's happy path: the objects the install applied and the order
+// it applied and read them in — namespaces before anything that lives
+// in them, the catalog server applied and read Ready before the
+// CatalogSource that addresses it, the whole install applied before
+// the CSV and Deployment reads that prove it.
 func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld(t)
@@ -475,12 +468,9 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 	}
 
 	calls := api.recordedCalls()
-	// The install's own order, applies and reads interleaved: each
-	// read proves the install waited on exactly that state before the
-	// step that depends on it. A read a wait repeats is matched at its
-	// last occurrence — the read that observed the condition — so the
-	// phase read is proven to sit between the resolution's existence
-	// read and the rollout read, never moved after it.
+	// Each read proves the install waited on exactly that state before
+	// the step that depends on it. A read a wait repeats is matched at
+	// its last occurrence — the read that observed the condition.
 	sequence := []struct {
 		name string
 		call string
@@ -496,9 +486,8 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 		{"the CatalogSource apply", "PATCH " + catalogSourcePath(), false},
 		{"the Subscription apply", "PATCH " + subscriptionPath(), false},
 		// Matched at its last occurrence: the pre-apply Subscription
-		// reads (the config gate's) precede the apply by design, so
-		// only the resolution wait's own final poll — the read that
-		// observed currentCSV — orders after it.
+		// reads precede the apply by design, so only the resolution
+		// wait's final poll orders after it.
 		{"the Subscription resolution read", "GET " + subscriptionPath(), true},
 		{"the committed CSV existence read", "GET " + csvPath(committedCSVName), false},
 		{"the committed CSV phase read", "GET " + csvPath(committedCSVName), true},
@@ -527,8 +516,7 @@ func TestInstallStagesTheCatalogBeforeTheInstallItResolvesAgainst(t *testing.T) 
 
 	// The applied delivery is the bound delivery: the ConfigMap
 	// immutable and carrying exactly the assembled stream, the pod's
-	// spec carrying the stream's identity — the pair the binding gate
-	// of the next run will read back.
+	// spec carrying the stream's identity.
 	appliedConfigMap := api.stored(configMapPath())
 	if appliedConfigMap == nil {
 		t.Fatalf("no catalog ConfigMap stored in %s", catalogNamespace)
@@ -694,16 +682,13 @@ func TestInstallFailsWhenTheDeploymentNeverRollsOut(t *testing.T) {
 }
 
 // TestInstallRefusesACatalogServerItCannotBind is the binding gate's
-// regression matrix: a reused catalog
-// server the run cannot verifiably bind to the bytes it assembled is
-// refused with the delete-and-recreate remedy, before anything is
-// applied. The first case is the same-version respin shape — catalog
-// bytes changed while the
-// CSV name, the Deployment name, and every wait's observable state
-// stayed those of the committed pin: a Ready server, a resolved
-// Subscription, a Succeeded CSV, and a rolled-out Deployment all
-// agree with the old install, and the gate is the only thing that
-// refuses it. Every refusal must leave the cluster untouched.
+// regression matrix: a reused catalog server the run cannot verifiably
+// bind to the bytes it assembled is refused with the
+// delete-and-recreate remedy, before anything is applied. The first
+// case is the same-version respin shape — catalog bytes changed while
+// every wait's observable state stayed that of the committed pin, so
+// the gate is the only thing that refuses it. Every refusal must
+// leave the cluster untouched.
 func TestInstallRefusesACatalogServerItCannotBind(t *testing.T) {
 	const foreignDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	const foreignStream = "the catalog bytes of a same-version respin"
@@ -783,13 +768,11 @@ func TestInstallRefusesACatalogServerItCannotBind(t *testing.T) {
 // TestInstallConvergesADeletedCatalogServerPod is the missing-pod
 // recovery: the catalog server pod alone was deleted while its
 // matching immutable ConfigMap remains, so the binding is still
-// verifiable from the ConfigMap's bytes. The gate passes, the run
-// re-applies the pod — which the fake reports Ready once applied,
-// what a real cluster does once the server passes its probe — and the
-// install converges over the surviving OLM objects: the Subscription
-// stays resolved, the CSV Succeeded, the Deployment rolled out. The
-// regression it pins: a deleted pod beside a verifiable ConfigMap
-// must converge the delivery, not refuse it.
+// verifiable from the ConfigMap's bytes. The run re-applies the pod —
+// which the fake reports Ready once applied — and the install
+// converges over the surviving OLM objects. The regression it pins: a
+// deleted pod beside a verifiable ConfigMap must converge the
+// delivery, not refuse it.
 func TestInstallConvergesADeletedCatalogServerPod(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld(t)
@@ -810,17 +793,13 @@ func TestInstallConvergesADeletedCatalogServerPod(t *testing.T) {
 
 // TestInstallRefusesASurvivingInstallWhoseCatalogIsGone is the
 // both-absent regression: a cluster whose catalog server pod and
-// ConfigMap were both deleted while the install they staged survives —
-// Subscription resolved to the committed CSV, that CSV Succeeded, its
-// Deployment rolled out — must be refused before any apply. Every
-// later wait is already satisfied by the old objects on names alone,
-// so without the surviving-install read this world is a false
-// success: the run would stage a fresh catalog beside the old install
-// and report it converged. The pod's post-apply response models the
-// re-created server becoming Ready, so that false success is real and
-// not an artifact of the fake's missing status — with the
-// surviving-install read compiled out, this exact world installs
-// successfully.
+// ConfigMap were both deleted while the install they staged survives
+// must be refused before any apply. Every later wait is already
+// satisfied by the old objects on names alone, so without the
+// surviving-install read this world is a false success: the run would
+// stage a fresh catalog beside the old install and report it
+// converged. The pod's post-apply response models the re-created
+// server becoming Ready, so that false success is real.
 func TestInstallRefusesASurvivingInstallWhoseCatalogIsGone(t *testing.T) {
 	cases := []struct {
 		name string
@@ -866,19 +845,16 @@ func TestInstallRefusesASurvivingInstallWhoseCatalogIsGone(t *testing.T) {
 }
 
 // TestInstallRefusesARetainedCatalogSourceImage pins a security
-// regression: a reused cluster whose catalog pair binds and
-// whose Subscription carries no config, but whose live CatalogSource
-// carries a retained spec.image, is refused before any apply. The
-// example renders no image — it serves committed bytes through its own
-// pod and points spec.address at it — so a server-side apply keeps
-// whatever image another manager left, and the pinned OLM selects its
-// image reconciler for any nonempty value: it runs its own registry
-// pod from that image, unpinned by this repo, and deletes catalog pods
-// by the olm.catalogSource label the example's serving pod carries.
-// The refusal reports the object and the field, never the image value
-// — another manager's content — so the regression stages a benign
-// foreign image and asserts its value appears nowhere. An empty value
-// passes: it selects the address reconciler and changes nothing.
+// regression: a reused cluster whose catalog pair binds but whose live
+// CatalogSource carries a retained spec.image is refused before any
+// apply. The example renders no image — it serves committed bytes
+// through its own pod — so a server-side apply keeps whatever image
+// another manager left, and the pinned OLM selects its image
+// reconciler for any nonempty value: it runs its own registry pod from
+// that image, unpinned by this repo, and deletes catalog pods by the
+// label the example's serving pod carries. The refusal reports the
+// object and the field, never the image value — another manager's
+// content. An empty value passes: it selects the address reconciler.
 func TestInstallRefusesARetainedCatalogSourceImage(t *testing.T) {
 	const benignImage = "quay.io/qa/benign-retained-catalog@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	cases := []struct {
@@ -937,19 +913,16 @@ func TestInstallRefusesARetainedCatalogSourceImage(t *testing.T) {
 }
 
 // TestInstallRefusesARetainedSubscriptionConfig pins a security
-// regression: a reused cluster whose catalog pair binds — every
-// wait's observable state converged — but whose live Subscription
-// carries a retained spec.config is refused before any apply. The
-// config is the one field that bypasses every pin the waits check: OLM
-// injects it into the operator Deployment, replacing the CSV's env
-// values by name, and a server-side apply owns exactly the fields its
-// render carries, so the field survives every re-apply. The refusal
-// reports the object and the field, never the config's contents —
-// which are another manager's and may carry credential-bearing values —
-// so the regression stages a benign override and asserts its content
-// appears nowhere in the refusal. An empty stanza is refused like a
-// filled one: the field's presence is another manager's, whatever it
-// carries.
+// regression: a reused cluster whose catalog pair binds but whose live
+// Subscription carries a retained spec.config is refused before any
+// apply. The config is the one field that bypasses every pin the waits
+// check: OLM injects it into the operator Deployment, replacing the
+// CSV's env values by name, and a server-side apply owns exactly the
+// fields its render carries, so the field survives every re-apply.
+// The refusal reports the object and the field, never the config's
+// contents — another manager's, possibly credential-bearing. An empty
+// stanza is refused like a filled one: the field's presence is
+// another manager's.
 func TestInstallRefusesARetainedSubscriptionConfig(t *testing.T) {
 	const benignName = "QA_BENIGN_RETAINED_CONFIG_ENV"
 	const benignValue = "qa-benign-retained-config-value"
@@ -1003,13 +976,10 @@ func TestInstallRefusesARetainedSubscriptionConfig(t *testing.T) {
 // removal-window regression the retained-config gate alone cannot
 // cover: a Subscription config applied earlier and then removed leaves
 // the operator Deployment OLM rendered from it behind — the gate
-// passes (the field is gone), every name-keyed wait is satisfied, and
-// only the rollout's runtime-input proof refuses the Deployment still
-// carrying the injection. A rollout-only wait would report this
-// cluster converged while the operator ran an image the committed
-// catalog never vouched for. The injected value is another manager's
-// content: the refusal names the env, never its value, and carries the
-// in-place remedy.
+// passes, every name-keyed wait is satisfied, and only the rollout's
+// runtime-input proof refuses the Deployment still carrying the
+// injection. The refusal names the env, never its value, and carries
+// the in-place remedy.
 func TestInstallRefusesADeploymentCarryingAnInjectedEnv(t *testing.T) {
 	const injectedName = "QA_INJECTED_OVERRIDE_ENV"
 	const injectedValue = "qa-injected-override-value"
@@ -1072,14 +1042,13 @@ func TestInstallRefusesADeploymentCarryingAnInjectedEnv(t *testing.T) {
 }
 
 // TestInstallRefusesADeploymentCarryingAForeignImage pins the security
-// image regression: a rolled-out operator Deployment whose
-// container image differs from the committed CSV's declaration — and
-// from nothing else — is refused by the rollout wait alone. An
-// image-only drift leaves every name-keyed wait and every other
-// compared field unchanged, so without the image comparison a cluster
-// whose operator was swapped for other code would report converged.
-// The refusal names the container and the field, never the image
-// value, and carries the in-place remedy.
+// image regression: a rolled-out operator Deployment whose container
+// image differs from the committed CSV's declaration — and from
+// nothing else — is refused by the rollout wait alone. An image-only
+// drift leaves every name-keyed wait and every other compared field
+// unchanged, so without the image comparison a swapped operator would
+// report converged. The refusal names the container and the field,
+// never the image value.
 func TestInstallRefusesADeploymentCarryingAForeignImage(t *testing.T) {
 	const foreignImage = "quay.io/qa/foreign-operator@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	api := newFakeAPIServer(t)
@@ -1111,16 +1080,13 @@ func TestInstallRefusesADeploymentCarryingAForeignImage(t *testing.T) {
 // TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs is the
 // removal-window regression for the fields beside env: the pinned OLM
 // injects a Subscription config's envFrom sources, volumes, and volume
-// mounts into the operator Deployment independently of its env (read
-// from the pinned OLM v0.46.0's initializer), so an injection left on
-// the Deployment after the config was removed — or put there directly
+// mounts into the operator Deployment independently of its env, so an
+// injection left after the config was removed — or put there directly
 // — changes what the operator reads and mounts without touching any
-// env, image map, or Deployment image the CSV names: a volume replaces
-// the operator's mounted inputs whole. No spec.config exists anywhere
-// in this world, the rollout is complete, and the env matches the
-// declaration exactly, so only the runtime-input proof refuses it. The
-// refusal names the field and the entry's name, never the injected
-// contents, and carries the in-place remedy.
+// env, image map, or Deployment image the CSV names. No spec.config
+// exists in this world and the env matches the declaration exactly,
+// so only the runtime-input proof refuses it. The refusal names the
+// field and the entry's name, never the injected contents.
 func TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs(t *testing.T) {
 	const envFromConfigMap = "qa-injected-envfrom-configmap"
 	const envFromPrefix = "QA_INJECTED_PREFIX_"
@@ -1128,11 +1094,9 @@ func TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs(t *testing.T) {
 	const injectedVolumeSecret = "qa-injected-volume-secret"
 	const foreignConfigMap = "qa-foreign-configmap"
 	const redirectedMountPath = "/qa/redirected/mount"
-	// The mount regression redirects the path of a declared mount: a
-	// mount naming a volume the pod spec does not declare is a
-	// Deployment the real apiserver refuses, and the staged world must
-	// stay a valid rolled-out Deployment so only the mount comparison
-	// can refuse it.
+	// The mount regression redirects the path of a declared mount: the
+	// staged world must stay a valid rolled-out Deployment so only the
+	// mount comparison can refuse it.
 	declaredMounts := committedDeployments[0].Spec.Template.Spec.Containers[0].VolumeMounts
 	if len(declaredMounts) == 0 {
 		t.Fatalf("the committed CSV's operator container declares no volume mount to redirect")
@@ -1243,33 +1207,25 @@ func TestInstallRefusesADeploymentCarryingInjectedRuntimeInputs(t *testing.T) {
 // TestServedRuntimeInputsCarriesExactlyTheLiveDeltas pins the rollout
 // proof's expected-side construction independently of the hermetic
 // world: fakeDeployment builds that world through servedRuntimeInputs
-// itself, so a regression inside the construction — a dropped or
-// misvalued default, a misplaced OLM env addition — moves the world
-// and the expectation together and no install case sees it. This
-// assertion builds the expectation separately from the declaration —
-// before the construction runs, so a construction that mutated the
-// declaration cannot drag the expectation along — as direct typed
-// edits, and demands the construction's output equal it: OLM's
-// OPERATOR_CONDITION_NAME entry appended after every regular
-// container's own env, an omitted env fieldRef's apiVersion defaulted
-// to v1, a configMap volume's defaultMode defaulted to 420, and a
-// projected serviceAccountToken's expirationSeconds defaulted to 3600
-// — the deltas the live clusters' operator Deployments carry over the
-// committed CSV's declaration (read from both live Deployments, PLAN
-// §10). Nothing else may differ: the construction's remaining
-// authority is the live converged run, which fails closed on any
-// divergence this assertion misses.
+// itself, so a regression inside the construction moves the world and
+// the expectation together and no install case sees it. This assertion
+// builds the expectation separately from the declaration — before the
+// construction runs — as direct typed edits, and demands the
+// construction's output equal it: OLM's OPERATOR_CONDITION_NAME entry
+// appended after every regular container's own env, an omitted env
+// fieldRef's apiVersion defaulted to v1, a configMap volume's
+// defaultMode defaulted to 420, and a projected serviceAccountToken's
+// expirationSeconds defaulted to 3600 — the deltas the live clusters'
+// operator Deployments carry over the committed CSV's declaration
+// (PLAN §10).
 func TestServedRuntimeInputsCarriesExactlyTheLiveDeltas(t *testing.T) {
 	for _, deployment := range committedDeployments {
 		declared := deployment.Spec.Template.Spec
 
 		// The expectation, written independently of the construction
-		// and before it runs — a construction that mutated the
-		// declaration would otherwise move the expectation with it —
-		// and naming OLM's env by the literal the live Deployment
-		// carries, so a rename of the shared constant fails here
-		// instead of moving both sides together: the declaration plus
-		// the four live deltas, as direct typed edits.
+		// and before it runs, and naming OLM's env by the literal the
+		// live Deployment carries, so a rename of the shared constant
+		// fails here instead of moving both sides together.
 		want := declared.DeepCopy()
 		for i := range want.Containers {
 			want.Containers[i].Env = append(want.Containers[i].Env,
@@ -1309,10 +1265,8 @@ func TestServedRuntimeInputsCarriesExactlyTheLiveDeltas(t *testing.T) {
 // TestInstallProceedsOnAFreshCluster pins the both-absent pass side:
 // with no catalog objects and no surviving OLM state, the gate's
 // surviving-install reads find nothing and the install proceeds — the
-// fresh path. The fake reports the applied catalog pod Ready once it
-// is applied, so the install drives through staging and the install
-// applies, up to the resolution wait — the boundary of what the fake
-// models, since OLM's controllers, not the apiserver, write
+// fresh path, up to the resolution wait. That is the boundary of what
+// the fake models: OLM's controllers, not the apiserver, write
 // status.currentCSV, and a fresh Subscription never resolves on it.
 func TestInstallProceedsOnAFreshCluster(t *testing.T) {
 	api := newFakeAPIServer(t)

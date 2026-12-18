@@ -5,26 +5,21 @@
 # call, no upload, no update. A rerun that replaced assets on an
 # existing release would bypass the validation between draft and
 # publish, so any release already present is refused: the release
-# job lists every release of the repository — drafts included,
-# which its write-scoped token sees — and refuses an exact tag
-# match or a failed listing, and it is serialized per tag so a
-# re-run cannot race its listing past the first run's create. The
-# tag must also still name the commit this run built when the draft
-# is created: the job resolves the tag on the remote — peeling
-# annotated tags — and refuses a tag that moved, because release
-# tags must not be moved. The release procedure (validate the
-# draft, then publish) is in docs/maintenance.md. Darwin builds
-# here because cgo needs the
-# macOS toolchain (the state tree's extended-ACL checks fail closed
-# in a CGO_ENABLED=0 darwin build); the amd64 smoke runs under
-# Rosetta, and the darwin smoke is --help only — hosted macOS
-# runners ship no Docker daemon, so the state-walk cgo proof stays
-# with the local release gate. Actions are SHA-pinned (checkout
-# and setup-go identical to ci.yaml's pins), the workflow grants
-# contents: read with only the release job holding contents: write,
-# no secret is referenced (gh authenticates with the ephemeral job
-# token), and nothing here names this file's location — the
-# authorized move into .github/workflows/ is a pure git mv.
+# job lists every release of the repository and refuses an exact
+# tag match or a failed listing, serialized per tag so a re-run
+# cannot race its listing past the first run's create. The tag must
+# also still name the commit this run built when the draft is
+# created: release tags must not be moved. The release procedure
+# (validate the draft, then publish) is in docs/maintenance.md.
+# Darwin builds here because cgo needs the macOS toolchain (the
+# state tree's extended-ACL checks fail closed in a CGO_ENABLED=0
+# darwin build); the amd64 smoke runs under Rosetta, and the darwin
+# smoke is --help only — hosted macOS runners ship no Docker
+# daemon, so the state-walk cgo proof stays with the local release
+# gate. Actions are SHA-pinned (checkout and setup-go identical to
+# ci.yaml's pins), the workflow grants contents: read with only
+# the release job holding contents: write, and no secret is
+# referenced (gh authenticates with the ephemeral job token).
 name: release-binaries
 
 on:
@@ -224,30 +219,24 @@ jobs:
             echo "a release for $tag already exists — refusing to touch it. If it is a leftover draft from a failed run, delete that draft on the repository's Releases page: open it, confirm it is the one marked Draft, then delete it — a tag can carry both a draft and a published release, and a delete by tag name can hit either. Then re-run; the release procedure is in docs/maintenance.md" >&2
             exit 1
           fi
-          # The tag must still name the commit this run built. Every
-          # job's checkout verified the tag peeled to the event
-          # commit ($GITHUB_SHA) when it fetched, but the tag can
-          # move afterwards — a force-pushed tag re-triggers this
+          # The tag must still name the commit this run built. The
+          # checkout verified the tag peeled to the event commit
+          # ($GITHUB_SHA) when it fetched, but the tag can move
+          # afterwards — a force-pushed tag re-triggers this
           # workflow — and --verify-tag only checks that the name
           # exists. A draft built at one commit under a tag naming
           # another ships binaries that match no source, so resolve
           # the tag as the remote holds it NOW and refuse anything
-          # but the event commit. The resolution asks git ls-remote
-          # for the tag's exact refs — never a REST path with the
-          # tag interpolated into it: a tag name may carry "#",
-          # quotes, or percent signs (check-ref-format allows all
-          # three), and a URL would read "#" as a fragment or "%"
-          # as an encoding, resolving the tag's prefix instead,
-          # while a ref pattern matches the name literally (ref
-          # names cannot contain the pattern characters). The
-          # peeled ref (^{}) is the commit an annotated tag marks —
-          # the remote peels recursively — and a lightweight tag
+          # but the event commit. git ls-remote's ref pattern matches
+          # the name literally — a REST path with the tag
+          # interpolated would read "#" as a fragment or "%" as an
+          # encoding (check-ref-format allows both in tag names),
+          # resolving the tag's prefix instead. The peeled ref (^{})
+          # is the commit an annotated tag marks; a lightweight tag
           # has no peeled ref: its own ref names the commit. The
-          # one request carries the job token through git's
-          # environment config — the same Authorization extraheader
-          # checkout uses, scoped to github.com, in no config file
-          # and no process arguments — because anonymous git from a
-          # runner is rate-limited. Release tags must not be moved.
+          # request carries the job token through git's environment
+          # config because anonymous git from a runner is
+          # rate-limited. Release tags must not be moved.
           rc=0
           lsout="$(GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
@@ -260,9 +249,9 @@ jobs:
           # A ref pattern also tail-matches longer ref names, so
           # only the exact ref names can be selected, and the peeled
           # ref wins when the remote reports one. awk drains the
-          # whole answer and prints only at the end — an early exit
-          # is the same SIGPIPE-under-pipefail trap the listing
-          # guard's comment records above.
+          # whole answer — an early exit is the same
+          # SIGPIPE-under-pipefail trap the listing guard's comment
+          # records above.
           tag_commit="$(printf '%s\n' "$lsout" | awk -v peeled="refs/tags/$tag^{}" -v direct="refs/tags/$tag" '
             $2 == peeled { commit = $1 }
             $2 == direct { fallback = $1 }

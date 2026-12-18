@@ -1,13 +1,11 @@
 package machineconfig
 
 // The render: the committed upstream sources assembled into the one
-// asset the layer applies — the service-ca layer's pattern. The
-// sources are the pinned commit's install/ manifests (the CVO payload
-// files); the render is a deterministic transformation of them (fixed
-// order, every floating reference replaced by a pin or by an honest
-// empty value); the rendered asset is committed beside them and the
-// render test proves the two cannot drift: rendering the committed
-// sources reproduces the committed asset byte-identically.
+// asset the layer applies — the service-ca layer's pattern. The render
+// is a deterministic transformation (fixed order, every floating
+// reference replaced by a pin or an honest empty value); the render
+// test proves the committed asset is reproduced byte-identically from
+// the committed sources, so the two cannot drift.
 
 import (
 	"bytes"
@@ -24,9 +22,9 @@ import (
 	"github.com/stackrox/kind-ocp/internal/kube"
 )
 
-// renderOrder is the sources' assembly order — upstream's own
-// filename order, the order the CVO applies them in. Every entry must
-// exist in the sources; the render refuses an unknown or missing one.
+// renderOrder is the sources' assembly order — upstream's own filename
+// order, the order the CVO applies them in. Every entry must exist in
+// the sources; the render refuses an unknown or missing one.
 var renderOrder = []string{
 	"0000_80_machine-config_00_clusterreader_clusterrole.yaml",
 	"0000_80_machine-config_00_namespace.yaml",
@@ -39,12 +37,10 @@ var renderOrder = []string{
 }
 
 // placeholderPrefix is the marker URL the CVO replaces at payload
-// assembly time; every occurrence the render leaves behind is a
-// floating reference the asset refuses to carry.
+// assembly time; any occurrence the render leaves behind is a floating
+// reference the asset refuses to carry.
 const placeholderPrefix = "placeholder.url.oc.will.replace.this.org/placeholdernamespace"
 
-// placeholder builds one placeholder image reference by its payload
-// tag — the anchors the rewrites below target.
 func placeholder(tag string) string {
 	return placeholderPrefix + ":" + tag
 }
@@ -57,34 +53,25 @@ type rewrite struct {
 	count int
 }
 
-// rewritesFor builds the render's whole edit, per source, from the
-// two pins it runs. Anchored, counted, and refused when an anchor
-// moves — the service-ca render's rule. What each rewrite is for:
+// rewritesFor builds the render's whole edit, per source, from the two
+// pins. Anchored and counted, refused when an anchor moves:
 //
-//   - the Deployment: the two floating image refs (the container
-//     image and the --operator-image arg) become the operator pin;
-//     the payload version becomes PayloadVersion in both places it
-//     rides (the --payload-version arg and the RELEASE_VERSION env
-//     that prepopulates the same value before flag parsing);
-//   - the images ConfigMap: the images.json the operator reads gets
-//     the two images this substrate actually runs digest-pinned
-//     (every operand pod the operator renders carries one of them),
-//     the release version matched to the operator's own, and every
-//     on-prem-only image emptied — the operator carries them into the
-//     ControllerConfig as data, nothing on platform None ever
-//     renders or pulls them, and an empty value is the honest
-//     statement where the alternative is a fake URL;
-//   - the os-image ConfigMap: the release version matched; the OS
+//   - the Deployment: the two floating image refs and both
+//     version-matched surfaces (the --payload-version arg and the
+//     RELEASE_VERSION env) become the operator pin and PayloadVersion;
+//   - the images ConfigMap: the two images this substrate actually
+//     runs digest-pinned, the release version matched to the
+//     operator's own, and every on-prem-only image emptied — nothing
+//     on platform None renders or pulls them, and an empty value is
+//     the honest statement where the alternative is a fake URL;
+//   - the os-image ConfigMap: the release version matched and the OS
 //     image fields emptied — no public origin coreos image exists to
-//     pin, nothing on this substrate pulls one, and an empty
-//     osImageURL is the operator's own "do not touch the OS" value;
-//   - the ClusterOperator: the upstream status stub is stripped — it
-//     carries name-less relatedObjects entries the real CRD refuses
-//     (relatedObjects[].name is required), the CVO's apply path
-//     never writes it, and the operator's own status controller
-//     owns the whole status (conditions, versions, relatedObjects)
-//     from its first sync. Spec-only is what a real cluster's
-//     object starts as.
+//     pin, and an empty osImageURL is the operator's own "do not
+//     touch the OS" value;
+//   - the ClusterOperator: the upstream status stub stripped — its
+//     name-less relatedObjects are refused by the real CRD, and the
+//     operator's status controller owns the whole status from its
+//     first sync. Spec-only is what a real cluster's object starts as.
 func rewritesFor(pinnedImage, pinnedKubeRbacProxy string) map[string][]rewrite {
 	return map[string][]rewrite{
 		"0000_80_machine-config_04_deployment.yaml": {
@@ -112,10 +99,8 @@ func rewritesFor(pinnedImage, pinnedKubeRbacProxy string) map[string][]rewrite {
 	}
 }
 
-// clusterOperatorSource is the source whose upstream status stub the
-// render strips; clusterOperatorStatusAnchor is the exact text the
-// strip targets — the top of the status block, which is the file's
-// last block.
+// clusterOperatorStatusAnchor is the top of the ClusterOperator's
+// status block — the strip target, the file's last block.
 const (
 	clusterOperatorSource       = "0000_80_machine-config_06_clusteroperator.yaml"
 	clusterOperatorStatusAnchor = "\nstatus:\n  versions:"
@@ -126,10 +111,9 @@ const (
 // tag or a bare repository is refused.
 var digestRefPattern = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 
-// assetHeader renders the hand-authored header of the assembled
-// asset, including the pins it was rendered from. A constant of this
-// package, not extracted from a previous file, so it survives even if
-// the asset is deleted or corrupted.
+// assetHeader renders the asset's hand-authored header, including the
+// pins it was rendered from — a constant of this package, so it
+// survives even if the asset is deleted or corrupted.
 func assetHeader() string {
 	var b strings.Builder
 	b.WriteString("# The machine-config-operator's own install manifests (the CVO payload\n")
@@ -153,15 +137,14 @@ func assetHeader() string {
 
 // RenderOperatorAsset assembles the sources into the asset the layer
 // applies: the header, then every source in renderOrder verbatim
-// except the rewrites — separated by one document separator. The
-// output is a pure function of the inputs, so the committed asset is
-// reproducible byte-identically from the committed sources. Refused,
-// not rendered: a pinned image that is not an exact digest ref; a
-// source outside the render order, missing, carrying an extra
-// document, or not ending in a newline (a lost terminal newline would
-// merge the separator into the last line and silently change the
-// decode); a rewrite anchor that does not appear exactly its counted
-// times; and any placeholder the rewrites leave behind.
+// except the rewrites, separated by one document separator. A pure
+// function of its inputs, so the committed asset is reproducible
+// byte-identically. Refused, not rendered: a non-digest pin; a source
+// outside the render order, missing, carrying an extra document, or
+// not ending in a newline (a lost terminal newline would merge the
+// separator into the last line and silently change the decode); a
+// rewrite anchor that does not appear exactly its counted times; and
+// any placeholder the rewrites leave behind.
 func RenderOperatorAsset(sources map[string][]byte, pinnedImage, pinnedKubeRbacProxy string) ([]byte, error) {
 	if !digestRefPattern.MatchString(pinnedImage) {
 		return nil, fmt.Errorf("the pinned image %q is not an exact digest reference — the render refuses every non-digest ref", pinnedImage)
@@ -198,7 +181,7 @@ func RenderOperatorAsset(sources map[string][]byte, pinnedImage, pinnedKubeRbacP
 				return nil, fmt.Errorf("the %s source carries %d occurrences of the status anchor, want exactly 1 (has upstream changed the manifest's shape?)", name, count)
 			}
 			// Truncate at the status anchor's newline: the spec block
-			// above it stays, the CRD-refused status stub below goes.
+			// stays, the CRD-refused status stub goes.
 			doc = doc[:bytes.Index(doc, []byte(clusterOperatorStatusAnchor))+1]
 		}
 		if bytes.Contains(doc, []byte(placeholderPrefix)) {
@@ -213,9 +196,8 @@ func RenderOperatorAsset(sources map[string][]byte, pinnedImage, pinnedKubeRbacP
 }
 
 // extraSourceNames names the source-set entries the render order does
-// not carry, in its own fixed (sorted) order: a caller fetching more
-// than the set is a drift between the two, refused rather than
-// silently dropped.
+// not carry: a caller fetching more than the set is drift, refused
+// rather than silently dropped.
 func extraSourceNames(sources map[string][]byte) []string {
 	set := make(map[string]bool, len(renderOrder))
 	for _, name := range renderOrder {
@@ -232,16 +214,14 @@ func extraSourceNames(sources map[string][]byte) []string {
 }
 
 // ValidateOperatorAsset checks the decoded asset the way the writer
-// means it: the decoded objects are exactly the expected sequence in
-// order, and every image reference the asset advertises is an exact
-// digest ref or an honest empty value — every Deployment container
-// and init container, the images.json's pinned pair (with the
-// on-prem-only entries refused when non-empty and undigested), and
-// the os-image ConfigMap's image fields. This is the belt-and-braces
-// read of the rendered bytes: the render already refuses to produce a
-// bad output, and this check refuses one regardless of how the bytes
-// came to be, so a hand-edit or a tooling regression fails here
-// instead of at a pod image pull.
+// means it: exactly the expected object sequence in order, and every
+// image reference the asset advertises an exact digest ref or an
+// honest empty value — every Deployment container and init container,
+// the images.json's pinned pair, and the os-image ConfigMap's image
+// fields. The belt-and-braces read: the render already refuses a bad
+// output; this refuses one regardless of how the bytes came to be, so
+// a hand-edit or a tooling regression fails here instead of at a pod
+// image pull.
 func ValidateOperatorAsset(objs []*unstructured.Unstructured) error {
 	want := expectedObjects()
 	if len(objs) != len(want) {
@@ -268,9 +248,8 @@ type objectRefLike struct {
 }
 
 // expectedObjects is the object sequence the assembled asset must
-// decode to, in render order — the render's structural contract, so
-// an upstream reordering or a dropped manifest fails the build, not
-// a create run.
+// decode to, in render order — the structural contract, so an upstream
+// reordering or a dropped manifest fails the build, not a create run.
 func expectedObjects() []objectRefLike {
 	mcoNS := "openshift-machine-config-operator"
 	return []objectRefLike{
@@ -310,31 +289,23 @@ func expectedObjects() []objectRefLike {
 
 // onPremImagesJSONKeys are the images.json entries the render empties
 // because no platform-None cluster renders or pulls them; a non-empty
-// value must still be an exact digest ref, so a future upstream
-// rewrite cannot smuggle a floating ref back through a field nothing
-// pulls on this substrate.
+// value must still be an exact digest ref, so an upstream change
+// cannot smuggle a floating ref back through a field nothing pulls on
+// this substrate.
 var onPremImagesJSONKeys = []string{"infraImage", "keepalivedImage", "corednsImage", "haproxyImage", "baremetalRuntimeCfgImage", "oauthProxy", "dockerRegistryImage"}
 
 // osImageConfigMapKeys are the os-image ConfigMap's data keys that
-// carry image references: the two layered-OS payload images the
-// render empties (no public origin coreos image exists to pin), and
-// the legacy osImageURL (empty upstream already — the operator's own
-// "do not touch the OS" value).
+// carry image references, emptied by the render because nothing on
+// this substrate pulls an OS payload.
 var osImageConfigMapKeys = []string{"baseOSContainerImage", "baseOSExtensionsContainerImage", "osImageURL"}
 
 // validateObjectImages reads one decoded object and refuses every
-// image reference it advertises when the value is neither an exact
-// digest ref nor an honest empty one:
-//
-//   - every Deployment container and init container image, plus the
-//     operator Deployment's --operator-image arg (the second site the
-//     operator's own image rides);
-//   - the images.json's machineConfigOperator and kubeRbacProxy —
-//     the two images the operator renders into its operand pods —
-//     with the nine on-prem-only entries refused when non-empty and
-//     undigested;
-//   - the os-image ConfigMap's image fields, emptied by the render
-//     because nothing on this substrate pulls an OS payload.
+// image reference that is neither an exact digest ref nor an honest
+// empty one: every Deployment container and init container image plus
+// the operator Deployment's --operator-image arg, the images.json's
+// machineConfigOperator and kubeRbacProxy (the two images the operator
+// renders into its operand pods), and the os-image ConfigMap's image
+// fields.
 func validateObjectImages(obj *unstructured.Unstructured) error {
 	switch {
 	case obj.GetKind() == "Deployment":
@@ -427,21 +398,16 @@ func objectRef(obj *unstructured.Unstructured) string {
 }
 
 // imagesConfigMapName is the ConfigMap carrying the images.json the
-// operator reads — the images it renders into its operand pods.
+// operator reads for every operand pod it renders.
 const imagesConfigMapName = "machine-config-operator-images"
 
 // applyImageOverrides rewrites the decoded asset's image surfaces onto
-// the effective images from the layer's settings — the override half
-// of the digest-pin discipline. The committed asset is the rendered
-// default; an override lands at exactly the surfaces the render pins,
-// anchored the same way: each surface must carry exactly the compiled
-// default, so an asset whose shape drifted fails the substitution
-// instead of floating an override past a surface it did not reach.
-// The surfaces: the operator Deployment's container image and
-// --operator-image arg, and the images.json's machineConfigOperator
-// and kubeRbacProxy — every operand pod the operator renders carries
-// one of these images. Default settings are the compiled pins, so the
-// default path substitutes equal values and changes nothing.
+// the settings' effective images, anchored the same way the render
+// pins them: each surface must carry exactly the compiled default, so
+// an asset whose shape drifted fails the substitution instead of
+// floating an override past a surface it did not reach. Default
+// settings are the compiled pins, so the default path substitutes
+// equal values and changes nothing.
 func applyImageOverrides(objs []*unstructured.Unstructured, s settings) error {
 	deployment, imagesJSON := false, false
 	for _, obj := range objs {
@@ -467,10 +433,10 @@ func applyImageOverrides(objs []*unstructured.Unstructured, s settings) error {
 	return nil
 }
 
-// overrideOperatorDeploymentImage rewrites the operator Deployment's
-// two image surfaces — the container image and the --operator-image
-// arg — refusing anything but exactly one occurrence of the compiled
-// pin on each.
+// overrideOperatorDeploymentImage rewrites the Deployment's two image
+// surfaces — the container image and the --operator-image arg —
+// refusing anything but exactly one occurrence of the compiled pin on
+// each.
 func overrideOperatorDeploymentImage(obj *unstructured.Unstructured, image string) error {
 	rawContainers, _, err := unstructured.NestedFieldNoCopy(obj.Object, "spec", "template", "spec", "containers")
 	if err != nil {
@@ -523,10 +489,10 @@ func overrideOperatorDeploymentImage(obj *unstructured.Unstructured, image strin
 	return nil
 }
 
-// overrideImagesJSON rewrites the images.json's two pinned entries —
-// machineConfigOperator and kubeRbacProxy — by anchored string
-// replacement inside the decoded data value, so every other byte of
-// the JSON (upstream's own formatting) is preserved exactly.
+// overrideImagesJSON rewrites the images.json's two pinned entries by
+// anchored string replacement inside the decoded data value, so every
+// other byte of the JSON (upstream's own formatting) is preserved
+// exactly.
 func overrideImagesJSON(obj *unstructured.Unstructured, s settings) error {
 	raw, found, err := unstructured.NestedString(obj.Object, "data", "images.json")
 	if err != nil || !found {
@@ -557,15 +523,14 @@ func wantRef(w objectRefLike) string {
 	return w.kind + " " + w.name
 }
 
-// sha256Hex is the digest the pin tables and tests read.
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 
-// decodeOperatorAsset decodes the committed asset for the apply and
-// the validation — one decode, both consumers, so the validated bytes
-// are the applied bytes.
+// decodeOperatorAsset decodes the committed asset once for the
+// validation and the apply — the validated bytes are the applied
+// bytes.
 func decodeOperatorAsset() ([]*unstructured.Unstructured, error) {
 	return kube.DecodeManifests(strings.NewReader(operatorAsset))
 }

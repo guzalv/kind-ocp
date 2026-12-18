@@ -8,10 +8,9 @@ import (
 	"github.com/stackrox/kind-ocp/layers"
 )
 
-// PinnedImages feeds create's digest preflight: the effective operator
-// image and its kube-rbac-proxy sidecar — the compiled pins or the
-// configured images.operator and images.kubeRbacProxy overrides. The
-// kind nodes pull both at rollout, so neither carries HostPulled.
+// PinnedImages feeds create's digest preflight with the effective
+// pair — the compiled pins or the configured overrides; the kind nodes
+// pull both at rollout, so neither carries HostPulled.
 func TestPinnedImagesCarryTheEffectiveImages(t *testing.T) {
 	images, err := Layer{}.PinnedImages(context.Background(), layers.Env{})
 	if err != nil {

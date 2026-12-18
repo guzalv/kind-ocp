@@ -12,30 +12,21 @@ import (
 
 // The CO-proof workload image pins source: the quay.io registry API,
 // read through the same registry-manifest machinery the digest
-// resolution already has — the quay.io-only URL builder, the
-// descriptor validation before any digest comparison, the same Accept
-// set, and the anonymous token handshake — reused, not forked
-// (internal/digestcheck). The signal is same-tag digest change only:
-// the pins ride development feeds whose floating tag is :master, and
-// a floating development feed has no "newer release" concept —
-// movement is the digest change.
-//
-// The redhat-user-workloads namespace serves its manifests only
-// against a bearer token, so the read performs the registry's
-// anonymous token handshake when the direct read is refused; it
-// carries no credentials (the tool holds none), and the token is sent
+// resolution already has — the quay.io-only URL builder, the descriptor
+// validation, the same Accept set, the anonymous token handshake —
+// reused, not forked (internal/digestcheck). The signal is same-tag
+// digest change only: the pins ride development feeds whose floating
+// tag is :master, and a floating development feed has no "newer
+// release" concept — movement is the digest change. The token is sent
 // only as the Authorization header of that repository's own manifest
-// read, over the same reviewed allowlist every other request runs
-// under.
-//
-// Every pin must be read and proven a manifest or manifest index
-// before any digest is compared: one unreadable pin makes the whole
-// entry unknown — an incomplete comparison never classifies — and a
-// 200 body that is not the tag's record (a registry error page) is
-// unknown too, never digest drift.
+// read, over the same reviewed allowlist. Every pin must be read and
+// proven a manifest before any digest is compared: one unreadable pin
+// makes the whole entry unknown — an incomplete comparison never
+// classifies — and a 200 body that is not the tag's record is unknown
+// too, never digest drift.
 
-// quayAuth is quay.io's anonymous handshake shape — the same fixed,
-// documented token endpoint the digest resolution reads.
+// quay.io's anonymous handshake shape, the same fixed token endpoint
+// the digest resolution reads.
 func quayAuth() digestcheck.Auth {
 	auth, ok := digestcheck.AuthFor("quay.io")
 	if !ok {
@@ -46,32 +37,25 @@ func quayAuth() digestcheck.Auth {
 	return auth
 }
 
-// quayPinsHosts lists exactly the hosts the Quay :master check
-// consults: the quay.io registry API — both the manifest reads and
-// the anonymous auth endpoint its token handshake uses (manifest
-// reads do not redirect to the blob CDN, so no *.quay.io entries are
-// needed).
+// The quay.io registry API — manifest reads and the anonymous auth
+// endpoint (manifest reads do not redirect to the blob CDN, so no
+// *.quay.io entries are needed).
 var quayPinsHosts = []string{"quay.io"}
 
-// checkQuayPins runs the CO-proof image-pins source check over the
-// production pin table. It returns an error only for broken repo-side
-// pins, which fail the run before any request is issued; every
-// upstream problem is an unknown result.
+// Error return means broken repo-side pins; every upstream problem is
+// an unknown result.
 func checkQuayPins(ctx context.Context, c *boundedClient) (result, error) {
 	return checkQuayPinsAgainst(ctx, c, compliance.ImagePins)
 }
 
-// checkQuayPinsAgainst is checkQuayPins with the pin table as a
-// parameter, so the tests compare against caller-built tables the way
-// the OLM checker's tests do — the production pins bind the real
-// registry bytes, which the unit suite does not embed.
+// checkQuayPins with the pin table as a parameter, so the tests
+// compare against caller-built tables.
 func checkQuayPinsAgainst(ctx context.Context, c *boundedClient, pins []compliance.ImagePin) (result, error) {
 	if len(pins) == 0 {
 		return result{}, fmt.Errorf("the ImagePins table carries no pins — the CO proof's rewrite table is empty, and an empty comparison would report a vacuous current")
 	}
-	// Every pin is validated — and its manifest URL built — before
-	// any fetch: a malformed entry is a broken repo-side pin, and the
-	// refusal must fail the run before a request exists to issue.
+	// A malformed entry is a broken repo-side pin: the refusal must
+	// fail the run before a request exists to issue.
 	type readPin struct {
 		floating     string
 		manifestURL  string
@@ -91,9 +75,8 @@ func checkQuayPinsAgainst(ctx context.Context, c *boundedClient, pins []complian
 		if !validDescriptorDigest(pin.Digest) {
 			return result{}, fmt.Errorf("the pinned image %q carries digest %q, not sha256:<64 hex characters> — a malformed pin in the ImagePins table", pin.Floating, pin.Digest)
 		}
-		// registryManifestURL has already refused any host but
-		// quay.io, so cutting it here yields the repository path the
-		// token scope names.
+		// registryManifestURL already refused any host but quay.io, so
+		// cutting here yields the repository path the token scope names.
 		repository := strings.TrimPrefix(name, "quay.io/")
 		toRead = append(toRead, readPin{
 			floating:     pin.Floating,
@@ -129,29 +112,24 @@ func checkQuayPinsAgainst(ctx context.Context, c *boundedClient, pins []complian
 	return result{state: stateDrifted, details: details}, nil
 }
 
-// fetchQuayManifest reads one manifest from quay.io, performing the
-// registry's anonymous bearer handshake when the direct read is
-// refused: the same read shape the digest resolution runs
-// (internal/digestcheck.ReadWithHandshake), so the tag read and the
-// existence gate cannot drift apart.
+// Performs the registry's anonymous bearer handshake when the direct
+// read is refused: the same read shape the digest resolution runs, so
+// the tag read and the existence gate cannot drift apart.
 func fetchQuayManifest(ctx context.Context, c *boundedClient, manifestURL, repository string) ([]byte, error) {
 	return digestcheck.ReadWithHandshake(ctx, c, manifestURL, repository, quayAuth())
 }
 
-// quayTokenURL renders the anonymous token request URL for one
-// repository — the checker's and the tests' one spelling of it, so a
+// The checker's and the tests' one spelling of the token URL, so a
 // fixture can never drift from the handshake.
 func quayTokenURL(repository string) string {
 	return digestcheck.AnonymousTokenURL(quayAuth(), repository)
 }
 
-// splitFloatingImage splits a floating name:tag reference into its
-// name and tag — the reference shape the ImagePins table's Floating
+// Splits a floating name:tag reference — the shape ImagePins' Floating
 // entries carry. The tag is validated with the same rule
 // splitPinnedImage applies, so it cannot smuggle path or query
 // material into a URL. The name's host is not validated here: the
-// registry URL builder applies its own quay.io-only rule, which is
-// where a port-carrying or foreign name is refused.
+// registry URL builder applies its own quay.io-only rule.
 func splitFloatingImage(ref string) (name, tag string, err error) {
 	i := strings.LastIndex(ref, ":")
 	if i < 0 {
@@ -167,26 +145,18 @@ func splitFloatingImage(ref string) (name, tag string, err error) {
 	return name, tag, nil
 }
 
-// quayImagePin is one digest-pinned image tag a layer check re-reads
-// on quay.io — the shape every layer checker's image half drives, the
-// service-ca and machine-config checks alike.
+// One digest-pinned image tag a layer check re-reads on quay.io — the
+// shape every layer checker's image half drives.
 type quayImagePin struct {
-	// repo is the registry repository (for example
-	// "openshift/origin-machine-config-operator").
-	repo string
-	// tag is the pinned tag the digests were read from.
-	tag string
-	// list is the tag's recorded manifest-list digest (provenance).
-	list string
-	// platform is the pinned linux/amd64 platform-manifest digest the
-	// layer deploys.
+	repo string // registry repository
+	tag  string // the pinned tag the digests were read from
+	list string // the tag's recorded manifest-list digest (provenance)
+	// The pinned linux/amd64 platform-manifest digest the layer
+	// deploys.
 	platform string
-	// what names the image in drift messages.
-	what string
+	what     string // names the image in drift messages
 }
 
-// quayImageManifestList is the subset of a tag's manifest list the
-// image check reads: the per-platform entries.
 type quayImageManifestList struct {
 	Manifests []struct {
 		Digest   string `json:"digest"`
@@ -197,13 +167,11 @@ type quayImageManifestList struct {
 	} `json:"manifests"`
 }
 
-// checkQuayImagePin re-reads one pinned image tag on quay.io and
-// compares both recorded digests: the manifest list's own digest and
-// the linux/amd64 platform manifest's digest — the one the layer
-// deploys, because the images are amd64-only and a manifest-list
-// digest whose platforms do not include the node's is refused at pull
-// time. The caller keeps the component-specific re-pin path through
-// the pin's what field.
+// Re-reads one pinned image tag on quay.io and compares both recorded
+// digests: the manifest list's own digest and the linux/amd64 platform
+// manifest's — the one the layer deploys, because the images are
+// amd64-only and a manifest list without the node's platform is
+// refused at pull time.
 func checkQuayImagePin(ctx context.Context, c *boundedClient, pin quayImagePin) (*driftDetail, error) {
 	manifestURL := "https://quay.io/v2/" + pin.repo + "/manifests/" + pin.tag
 	body, err := fetchQuayManifest(ctx, c, manifestURL, pin.repo)

@@ -25,10 +25,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// The install against the converged world: every wait passes through
-// the state the fake serves, every apply lands, and the proof reads
-// the proxy answers — the full path Apply drives, minus the image
-// build and load (the only parts that touch the host).
+// The install against the converged world: every wait passes, every
+// apply lands, and nothing else is applied — the full path Apply drives
+// minus the image build and load.
 func TestInstallAgainstTheConvergedWorld(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld(t)
@@ -70,9 +69,8 @@ func TestInstallAgainstTheConvergedWorld(t *testing.T) {
 		t.Errorf("the install applied %d distinct objects, want exactly the %d the layer renders", got, wantCount)
 	}
 
-	// The boundary's apply precedes the proof objects' — the
-	// Prometheus CR last among them: the policy object must be on the
-	// cluster before the operator can be handed the instance it
+	// The boundary's apply precedes the Prometheus CR: the policy must be
+	// on the cluster before the operator is handed the instance it
 	// bounds.
 	calls := api.recordedCalls()
 	indexOf := func(path string) int {
@@ -92,11 +90,9 @@ func TestInstallAgainstTheConvergedWorld(t *testing.T) {
 	}
 }
 
-// A boundary apply that fails writes no Prometheus CR: the install
-// must stop at the boundary, because the CR is what hands the
-// operator the instance the boundary exists to bound — a run that
-// continued past a failed boundary could schedule a pod the boundary
-// never bounded.
+// A boundary apply that fails writes no Prometheus CR: the install must
+// stop at the boundary, because a run that continued could schedule a
+// pod the boundary never bounded.
 func TestInstallStopsWhenTheBoundaryApplyFails(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld(t)
@@ -137,8 +133,8 @@ func TestInstallRefusesAClusterWithoutOLM(t *testing.T) {
 	}
 }
 
-// The three pre-apply gates on a reused cluster: each refusal names
-// its finding, and none applies anything.
+// The three pre-apply gates on a reused cluster: each refusal names its
+// finding, and none applies anything.
 func TestGatesRefuseAndApplyNothing(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -242,8 +238,7 @@ func TestGatesRefuseAndApplyNothing(t *testing.T) {
 	}
 }
 
-// The gates pass the fresh-install shape: no catalog objects, no
-// install objects — nothing to refuse.
+// The gates pass the fresh-install shape: nothing to refuse.
 func TestGatesPassTheFreshInstall(t *testing.T) {
 	api := newFakeAPIServer(t)
 	if err := applyGates(context.Background(), api.client(t), assembledOnce); err != nil {
@@ -251,8 +246,7 @@ func TestGatesPassTheFreshInstall(t *testing.T) {
 	}
 }
 
-// The gates pass the converged shape: the catalog pair bound to the
-// committed bytes and a resolved install.
+// The gates pass the converged shape.
 func TestGatesPassTheConvergedCluster(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld(t)
@@ -306,9 +300,9 @@ func TestRolloutProofRefusesInjectedInputs(t *testing.T) {
 			},
 		},
 		{
-			// A command changes the process invocation without
-			// changing the arguments — the field the argument
-			// comparison never reads.
+			// A command changes the process invocation without changing
+			// the arguments — the field the argument comparison never
+			// reads.
 			name: "an injected command",
 			stage: func(d *appsv1.Deployment) {
 				d.Spec.Template.Spec.Containers[0].Command = []string{"/an-injected-entrypoint"}
@@ -365,9 +359,9 @@ func TestRolloutProofRefusesInjectedInputs(t *testing.T) {
 }
 
 // The rollout proof passes only the exact declaration plus OLM's one
-// env addition — the model pinned against an independently written
-// expectation, so a regression inside servedRuntimeInputs cannot move
-// the world and the expectation together.
+// env addition — pinned against an independently written expectation,
+// so a regression inside servedRuntimeInputs cannot move the world and
+// the expectation together.
 func TestServedRuntimeInputsCarryExactlyTheLiveDeltas(t *testing.T) {
 	declared := committedDeployments[0].Spec.Template.Spec
 	want := *declared.DeepCopy()
@@ -399,8 +393,8 @@ func TestResolutionRefusesAForeignCSV(t *testing.T) {
 }
 
 // The scrape proof refuses every broken link in its chain: the target
-// not scraped (up 0 or absent), the gauge not delivered, the rule
-// group not loaded, the recorded series not evaluated.
+// not scraped (up 0 or absent), the gauge not delivered, the rule group
+// not loaded, the recorded series not evaluated.
 func TestScrapeProofRefusesBrokenChains(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -448,8 +442,8 @@ func TestScrapeProofRefusesBrokenChains(t *testing.T) {
 	}
 }
 
-// roundTripJSON marshals one rendered object and reads it back as
-// plain JSON maps — the wire form, where every list is []any.
+// roundTripJSON marshals one rendered object and reads it back as plain
+// JSON maps — the wire form, where every list is []any.
 func roundTripJSON(t *testing.T, obj map[string]any) map[string]any {
 	t.Helper()
 	encoded, err := json.Marshal(obj)
@@ -464,7 +458,7 @@ func roundTripJSON(t *testing.T, obj map[string]any) map[string]any {
 }
 
 // The layer has no settings: any key under layers.monitoring is a
-// validation error naming the mistake, not a silently ignored knob.
+// validation error, and a missing section is fine.
 func TestSettingsRefuseAnyKey(t *testing.T) {
 	var node yaml.Node
 	if err := yaml.Unmarshal([]byte(`{"someKnob": "x"}`), &node); err != nil {
@@ -474,7 +468,6 @@ func TestSettingsRefuseAnyKey(t *testing.T) {
 	if err := decodeSettings(env); err == nil {
 		t.Fatal("decodeSettings accepted an unknown key")
 	}
-	// A missing or null section is fine.
 	if err := decodeSettings(layers.Env{}); err != nil {
 		t.Fatalf("decodeSettings refused no settings: %v", err)
 	}
@@ -508,12 +501,9 @@ func TestProofObjectsShape(t *testing.T) {
 		}
 	}
 
-	// The ServiceMonitor is the charts' OpenShift-mode shape: it
-	// lives in openshift-monitoring, selects the component label,
-	// reaches into the workload namespace, and scrapes every 30s.
 	// The hand-rendered objects carry Go-typed slices, so the shape
-	// assertions read them through one JSON round trip — the wire
-	// form the apiserver serves.
+	// assertions read them through one JSON round trip — the wire form
+	// the apiserver serves.
 	smSpec := roundTripJSON(t, byKey["ServiceMonitor/"+proofNamespace+"/"+serviceMonitorName].Object)
 	spec := smSpec["spec"].(map[string]any)
 	endpoints := spec["endpoints"].([]any)
@@ -533,8 +523,7 @@ func TestProofObjectsShape(t *testing.T) {
 		t.Errorf("the ServiceMonitor's namespaceSelector is %v, want [%s]", nsSelector, exporterNamespace)
 	}
 
-	// The PrometheusRule is the charts' shape: a recording-rule
-	// group in openshift-monitoring.
+	// The PrometheusRule: a recording-rule group in openshift-monitoring.
 	ruleSpec := roundTripJSON(t, byKey["PrometheusRule/"+proofNamespace+"/"+prometheusRuleName].Object)["spec"].(map[string]any)
 	groups := ruleSpec["groups"].([]any)
 	if len(groups) != 1 {
@@ -549,12 +538,10 @@ func TestProofObjectsShape(t *testing.T) {
 		t.Errorf("the recording rule is %+v, want the %s record", recording, recordedMetricName)
 	}
 
-	// The Prometheus instance: the pinned image, the input scope —
-	// empty label selectors, namespace selectors naming
-	// openshift-monitoring alone, and the fs-access denial — and one
-	// replica. The scope expectations are hand-written, independent of
-	// the render's selector construction: the model the fixture and
-	// Verify share is pinned here.
+	// The Prometheus instance: pinned image, empty label selectors,
+	// namespace selectors naming openshift-monitoring alone, the
+	// fs-access denial, one replica. The scope expectations are
+	// hand-written, independent of the render's selector construction.
 	promSpec := roundTripJSON(t, byKey["Prometheus/"+proofNamespace+"/"+prometheusName].Object)["spec"].(map[string]any)
 	if promSpec["image"] != monitoringpins.PrometheusImage {
 		t.Errorf("the Prometheus image is %v, want the pinned %s", promSpec["image"], monitoringpins.PrometheusImage)
@@ -580,10 +567,8 @@ func TestProofObjectsShape(t *testing.T) {
 		t.Errorf("the Prometheus replicas is %v, want 1", promSpec["replicas"])
 	}
 	// The control-plane pin, asserted independently of the render's
-	// constant: the boundary's survivors are the node's own root
-	// processes, so the read path lives on the apiserver's node. The
-	// key's presence is explicit — a map read collapses a missing key
-	// into the empty value.
+	// constant; the key's presence is explicit — a map read collapses a
+	// missing key into the empty value.
 	pin, ok := promSpec["nodeSelector"].(map[string]any)
 	pinValue, pinFound := pin["node-role.kubernetes.io/control-plane"]
 	if !ok || len(pin) != 1 || !pinFound || pinValue != "" {
@@ -663,8 +648,8 @@ func TestCatalogConfigMapShape(t *testing.T) {
 	}
 }
 
-// The image reference: the local content-hashed shape, stable for the
-// same inputs, and rolling when any build input changes.
+// The image reference: stable for the same inputs, rolling when any
+// build input changes.
 func TestImageRef(t *testing.T) {
 	ref := imageRef()
 	if !strings.HasPrefix(ref, "localhost/kind-ocp/monitoring:sha256-") {
@@ -673,8 +658,8 @@ func TestImageRef(t *testing.T) {
 	if imageRef() != ref {
 		t.Error("the same inputs must derive the same reference")
 	}
-	// The builder pin is a build input: a bumped BuilderImage changes
-	// the rendered Dockerfile and must change the reference.
+	// The builder pin is a build input: a bumped BuilderImage must
+	// change the reference.
 	bumpedDockerfile := strings.Replace(dockerfile(), monitoringpins.BuilderImage, monitoringpins.BuilderImage+"x", 1)
 	if bumpedDockerfile == dockerfile() {
 		t.Fatal("setup: the Dockerfile does not name the pinned builder")
@@ -694,8 +679,8 @@ func TestImageRef(t *testing.T) {
 	}
 }
 
-// The build context carries every source file the Dockerfile COPYs
-// and nothing else, and the same is true of the hashed file list.
+// The build context carries every source file the Dockerfile COPYs and
+// nothing else, and the same is true of the hashed file list.
 func TestBuildContext(t *testing.T) {
 	ctx := buildContext()
 	if len(ctx) != len(buildContextFiles) {
@@ -740,11 +725,7 @@ func TestRBACDriftProblems(t *testing.T) {
 	}
 }
 
-// The whole Verify path against the converged world — the public
-// Verify through a real kubeconfig load: the delivery (pod Ready and
-// live, Service, CatalogSource), the retained-config refusal, the
-// CSV, the runtime inputs, the stored RBAC, the pinned images, and
-// the live scrape proof.
+// The whole Verify path against the converged world.
 func TestVerifyPassesTheConvergedWorld(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.convergedWorld(t)
@@ -755,16 +736,13 @@ func TestVerifyPassesTheConvergedWorld(t *testing.T) {
 }
 
 // The instance's input scope, refused through the Verify path: the
-// fs-access denial missing or false reopens the file-backed scrape
-// credentials, and a namespace selector drifted from the render
-// changes the input surface — the empty selector selects every
-// namespace, past the one the operator's watch was scoped to, while
-// the nil selector selects only the instance's own namespace (the
-// pinned selection code: "If 'ServiceMonitorNamespaceSelector' is
-// nil only check own namespace"), a set that equals the render's
-// only because the instance lives in the namespace the render names
-// — so it is refused as drift from the rendered shape, not forgiven
-// for landing on the same set by accident.
+// fs-access denial missing or false reopens file-backed scrape
+// credentials, and a namespace selector drifted from the render changes
+// the input surface — the empty selector selects every namespace, while
+// the nil selector selects only the instance's own namespace, a set that
+// equals the render's only because the instance lives in the namespace
+// the render names, so it is refused as drift, not forgiven for landing
+// on the same set by accident.
 func TestVerifyRefusesAnUnscopedInstance(t *testing.T) {
 	specScope := func(field string, value any) func(map[string]any) {
 		return func(prom map[string]any) {
@@ -850,11 +828,9 @@ func TestVerifyRefusesAnUnscopedInstance(t *testing.T) {
 }
 
 // The committed CSV's operator watches the namespace the layer's proof
-// objects land in — the seam between the catalog's watch-scope
-// argument and the layer's proof namespace, read from the committed
-// content so the two cannot drift apart silently (the catalog's own
-// validator pins the argument to catalog.WatchNamespace; this pins
-// that namespace to the layer's).
+// objects land in — the seam between the catalog's watch-scope argument
+// and the layer's proof namespace, read from the committed content so
+// the two cannot drift apart silently.
 func TestTheOperatorWatchesTheProofNamespace(t *testing.T) {
 	for _, d := range assembledOnce.CSV.Deployments {
 		for _, c := range d.Spec.Template.Spec.Containers {
@@ -877,20 +853,12 @@ func TestTheOperatorWatchesTheProofNamespace(t *testing.T) {
 	}
 }
 
-// Verify's catalog-side refusals, each through the Verify path
-// itself. The pre-apply gate accepts a missing catalog pod beside a
-// matching ConfigMap because it is about to stage one; Verify stages
-// nothing, so the pod itself — live (not terminating, Ready), its
-// named pinned container, and the ConfigMap binding — the Service the
-// CatalogSource's address resolves to (present, routing the catalog
-// port to the numeric targetPort the render pins, selecting the
-// server pod), and the CatalogSource (present,
-// addressing the layer's server, no retained image) are its
-// requirements, and the retained Subscription config the pre-apply
-// gate refuses is a Verify finding too: a PASS must not report a
-// cluster whose catalog delivery is dead or half-gone, whose
-// CatalogSource would make OLM run an unpinned registry pod, or whose
-// operator would run injected inputs.
+// Verify's catalog-side refusals, each through the Verify path itself.
+// Unlike the pre-apply gate (which is about to stage what is missing),
+// Verify stages nothing: a PASS must not report a cluster whose catalog
+// delivery is dead or half-gone, whose CatalogSource would make OLM run
+// an unpinned registry pod, or whose operator would run injected
+// inputs.
 func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 	foreignImage := "quay.io/example/other@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	podContainer := func(pod map[string]any) map[string]any {
@@ -902,10 +870,10 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 		want  string
 	}{
 		{
+			// The shape the pre-apply gate legitimately accepts (it is
+			// about to stage a pod), and Verify must not.
 			name: "the catalog server is gone, its ConfigMap still matching",
 			stage: func(api *fakeAPIServer, t *testing.T) {
-				// The finding's exact shape: the shape the pre-apply
-				// gate legitimately accepts, and Verify must not.
 				api.unrespond(podPath())
 			},
 			want: "the catalog server pod olm/prometheus-catalog is gone",
@@ -998,10 +966,8 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "routing TCP port",
 		},
 		{
-			// The review round's live repro: the front port still
-			// matches and the EndpointSlice converges to the wrong
-			// port, but the address's connections reach a port
-			// nothing listens on.
+			// The front port still matches but the address's connections
+			// reach a port nothing listens on.
 			name: "a catalog Service forwarding the catalog port elsewhere",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				service := fakeCatalogService()
@@ -1011,9 +977,9 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "numeric targetPort",
 		},
 		{
-			// A named targetPort resolves against a container port of
-			// that name; the render pins the numeric form, and a name
-			// the pod does not carry routes nowhere.
+			// A named targetPort resolves against a container port of that
+			// name; the render pins the numeric form, and a name the pod
+			// does not carry routes nowhere.
 			name: "a catalog Service whose targetPort names a port the pod does not carry",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				service := fakeCatalogService()
@@ -1023,9 +989,9 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "numeric targetPort",
 		},
 		{
-			// An ExternalName Service keeps the port and selector in
-			// its spec while the name it answers diverts the
-			// address's DNS elsewhere.
+			// An ExternalName Service keeps the port and selector in its
+			// spec while the name it answers diverts the address's DNS
+			// elsewhere.
 			name: "a catalog Service retyped ExternalName",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				service := fakeCatalogService()
@@ -1036,8 +1002,8 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: `is type "ExternalName"`,
 		},
 		{
-			// The catalog speaks gRPC over TCP; a port retyped UDP
-			// carries none of it.
+			// The catalog speaks gRPC over TCP; a port retyped UDP carries
+			// none of it.
 			name: "a catalog Service speaking UDP on the catalog port",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				service := fakeCatalogService()
@@ -1056,12 +1022,11 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "does not match the catalog server pod's labels",
 		},
 		{
-			// The review round's live repro: a selector key the pod's
-			// labels do not carry, at the empty value. A single-result
-			// map read sees the absent key as "" and matches, but an
-			// equality-based selector requires the key to exist — the
-			// EndpointSlices carry no endpoint while the selector
-			// reads as a subset match.
+			// A selector key the pod's labels do not carry, at the empty
+			// value: a single-result map read sees the absent key as "" and
+			// matches, but an equality-based selector requires the key to
+			// exist — the EndpointSlices carry no endpoint while the
+			// selector reads as a subset match.
 			name: "a catalog Service selecting a label the pod does not carry",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				service := fakeCatalogService()
@@ -1123,9 +1088,8 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "want exactly map[app.kubernetes.io/name:prometheus]",
 		},
 		{
-			// The selector's expression half: the labels can match
-			// while an expression broadens the selected pod set past
-			// the governing Service's own pods.
+			// The labels can match while an expression broadens the
+			// selected pod set past the governing Service's own pods.
 			name: "an ingress boundary selecting through expressions",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				policy := fakeNetworkPolicy()
@@ -1159,9 +1123,8 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 			want: "want none",
 		},
 		{
-			// The review's false-PASS probe: a rule with no from
-			// matches every source, so the shape check must refuse
-			// rules rather than read their sources.
+			// A rule with no from matches every source, so the shape check
+			// must refuse rules rather than read their sources.
 			name: "an ingress boundary carrying a rule with no source",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				policy := fakeNetworkPolicy()
@@ -1190,15 +1153,11 @@ func TestVerifyRefusesBrokenDeliveries(t *testing.T) {
 	}
 }
 
-// The boundary probe's verdicts through the public Verify: each
-// staged probe answer is a live refusal shape, and each must fail
-// Verify with the finding that names it. The verdict is the dial
-// container's exit code, and the termination message — the kubelet's
-// FallbackToLogsOnError tail of the probe's log — is the diagnostic
-// the refusal surfaces: an open boundary's message names the verdict
-// dial connected, a resolution failure (a DNS timeout included) names
-// resolve-failed, a broken instrument names the control dial, and a
-// crash names nothing but its exit.
+// The boundary probe's verdicts through the public Verify: each staged
+// probe answer is a live refusal shape, and each must fail Verify with
+// the finding that names it. The verdict is the dial container's exit
+// code, and the termination message is the diagnostic the refusal
+// surfaces.
 func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -1213,12 +1172,10 @@ func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 			want: "the verdict dial to " + boundaryDenyAddr() + " connected",
 		},
 		{
-			// The false-PASS probe the boundary rounds pinned, staged
-			// where the verdict now lives: a DNS timeout's raw error
-			// text reads "i/o timeout", but the probe classifies it
-			// resolve-failed — resolution happens before the dial —
-			// so the exporter exits non-zero naming a broken probe,
-			// never a pass.
+			// A DNS timeout's raw error text reads "i/o timeout", but the
+			// probe classifies it resolve-failed — resolution happens
+			// before the dial — so the exporter exits non-zero naming a
+			// broken probe, never a pass.
 			name: "the verdict dial's target never resolved",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				api.answerProbePod(1, "control connected "+boundaryControlAddr()+"\nverdict resolve-failed "+boundaryDenyAddr()+": lookup prometheus-operated.openshift-monitoring.svc: i/o timeout\nthe verdict dial to "+boundaryDenyAddr()+" resolve-failed: resolving prometheus-operated.openshift-monitoring.svc: i/o timeout")
@@ -1233,8 +1190,8 @@ func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 			want: "the control dial to " + boundaryControlAddr() + " timeout",
 		},
 		{
-			// A pod that finished with no termination result for the
-			// dial container has no verdict to read.
+			// A pod that finished with no termination result for the dial
+			// container has no verdict to read.
 			name: "the probe pod finished without its dial's result",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				api.finishProbePodWithoutResult()
@@ -1242,8 +1199,8 @@ func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 			want: "no termination result",
 		},
 		{
-			// A crash before any dial: the exit code is the verdict,
-			// and the message carries whatever the pod left.
+			// A crash before any dial: the exit code is the verdict, and
+			// the message carries whatever the pod left.
 			name: "the probe pod crashed before reporting",
 			stage: func(api *fakeAPIServer, t *testing.T) {
 				api.answerProbePod(2, "panic: runtime error")
@@ -1269,8 +1226,8 @@ func TestVerifyRefusesABrokenBoundaryProbe(t *testing.T) {
 }
 
 // The probe's wait is bound to the created pod by UID: a name whose
-// holder was replaced mid-wait is a loud refusal, never a verdict
-// read from a foreign pod.
+// holder was replaced mid-wait is a loud refusal, never a verdict read
+// from a foreign pod.
 func TestTheProbeWaitRefusesAForeignPodHolder(t *testing.T) {
 	api := newFakeAPIServer(t)
 	name := "monitoring-boundary-foreign"
@@ -1288,12 +1245,11 @@ func TestTheProbeWaitRefusesAForeignPodHolder(t *testing.T) {
 }
 
 // The install path runs the same probe: an open boundary fails the
-// install the same way it fails Verify, a probe pod that never
-// finishes fails the install at its own wait — and a pod the run did
-// not create is never deleted, the data-loss shape the review's
-// round refused: the probe's own name is generated, its cleanup is
-// UID-preconditioned, and an unrelated workload holding a name the
-// old fixed-name probe would have taken survives the probe untouched.
+// install, a probe pod that never finishes fails the install at its own
+// wait — and a pod the run did not create is never deleted: the probe's
+// own name is generated and its cleanup is UID-preconditioned, so an
+// unrelated workload holding a name the old fixed-name probe would have
+// taken survives the probe untouched.
 func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 	t.Run("an open boundary fails the install", func(t *testing.T) {
 		api := newFakeAPIServer(t)
@@ -1310,10 +1266,9 @@ func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 	})
 
 	t.Run("the probe pod's dial container reports through the termination message", func(t *testing.T) {
-		// FallbackToLogsOnError is what puts the probe's log tail
-		// into the termination message — the diagnostic beside the
-		// exit-code verdict. Without it a live refusal names only the
-		// exit code, and which dial failed stays in a log nobody
+		// FallbackToLogsOnError is what puts the probe's log tail into
+		// the termination message — without it a live refusal names only
+		// the exit code, and which dial failed stays in a log nobody
 		// reads.
 		api := newFakeAPIServer(t)
 		api.convergedWorld(t)
@@ -1339,10 +1294,9 @@ func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 	t.Run("an unrelated workload pod is never deleted", func(t *testing.T) {
 		api := newFakeAPIServer(t)
 		api.convergedWorld(t)
-		// The old probe's fixed names and one arbitrary workload
-		// name: none of these is this run's pod, so none may be
-		// touched — the probe creates its own generated name and
-		// deletes only what it created.
+		// None of these is this run's pod, so none may be touched — the
+		// probe creates its own generated name and deletes only what it
+		// created.
 		unrelated := []string{"monitoring-boundary-control", "monitoring-boundary-deny", "an-unrelated-workload"}
 		for _, name := range unrelated {
 			api.respond(boundaryProbePath(name), fakeUnrelatedPod(name, "Succeeded"))
@@ -1368,8 +1322,8 @@ func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 		api := newFakeAPIServer(t)
 		api.convergedWorld(t)
 		// A created pod with no registered answer never lands in a
-		// terminal phase: the probe's wait is the only thing that
-		// ends it, naming its own budget.
+		// terminal phase: the probe's wait is the only thing that ends
+		// it, naming its own budget.
 		api.clearProbePodAnswer()
 
 		err := installAgainstFake(t, api)
@@ -1383,9 +1337,7 @@ func TestInstallRunsTheBoundaryProbe(t *testing.T) {
 }
 
 // The boundary policy's rendered shape: the governing Service's own
-// selector, the Ingress policy type, and no ingress rules at all —
-// the default-deny object the install applies before the Prometheus
-// CR and Verify's shape check reads.
+// selector, the Ingress policy type, and no ingress rules at all.
 func TestIngressBoundaryPolicyShape(t *testing.T) {
 	policy := ingressBoundaryPolicy()
 	if policy.GetAPIVersion() != "networking.k8s.io/v1" || policy.GetKind() != "NetworkPolicy" {

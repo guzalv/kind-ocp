@@ -20,10 +20,9 @@ fails.
 
 - A fresh random 8-byte token per test binary, embedded in every
   prefix this binary draws:
-  `kindocp-it-<runToken>-<testHex>` (the per-test part keeps its
-  4 random bytes). The preflight fails closed only on this family
-  and logs the family once per binary so an operator can attribute
-  containers on a shared daemon.
+  `kindocp-it-<runToken>-<testHex>`. The preflight fails closed
+  only on this family and logs the family once per binary so an
+  operator can attribute containers on a shared daemon.
 - `KIND_OCP_IT_RUN_TOKEN` overrides the token: the shape the
   preflight proofs use, and the deliberate-rerun shape for a
   crashed invocation.
@@ -37,11 +36,10 @@ fails.
   consults nothing else; its docker call log stays exactly
   `ps -a --format {{.Names}}`. The refusal text requires the
   creating run's Docker context and an explicit, verified
-  `--prefix`/`--state-root` (an unpinned delete resolves its
+  `--prefix`/`--state-root` — an unpinned delete resolves its
   prefix from the environment and could select another live
-  prefix), states the prefix-wide blast radius, and offers a
+  prefix — states the prefix-wide blast radius, and offers a
   dedicated daemon whenever ownership or scope cannot be verified.
-  The matched name carries the creating run's exact prefix.
 - **Warns only:** foreign kind-ocp containers (the CLI default
   family and other suites' tokens — named, with this run's family,
   so the operator can attribute); a daemon store over the 16 GiB
@@ -49,7 +47,7 @@ fails.
   unparseable rows — the ownership-safe remedy stays verbatim);
   host-disk free space under the 16 GiB floor (or an unreadable
   source) on the filesystems holding `/` and the state-root tmpdir
-  — one filesystem checked under two paths warns once.
+  (one filesystem checked under two paths warns once).
 
 ## Accepted trade-off
 

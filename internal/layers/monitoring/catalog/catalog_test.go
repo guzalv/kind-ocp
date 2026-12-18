@@ -38,8 +38,7 @@ func mustManifestCount() int {
 }
 
 // The committed content must assemble, stay inside its ConfigMap with
-// headroom, and validate against the pins — the facts every other
-// case and the live install depend on.
+// headroom, and validate against the pins.
 func TestAssembleCommittedCatalog(t *testing.T) {
 	a := assembledOnce
 	if a.CSV.Name == "" || a.CSV.Version != monitoringpins.OperatorVersion {
@@ -60,8 +59,7 @@ func TestAssembleCommittedCatalog(t *testing.T) {
 }
 
 // The validated CSV's images are exactly the two named pins, each in
-// its own slot — the operator image in the container, the reloader
-// behind its argument.
+// its own slot.
 func TestCommittedImagesAreThePinnedDigests(t *testing.T) {
 	want := []string{monitoringpins.OperatorImagePin.DigestRef(), monitoringpins.ReloaderImagePin.DigestRef()}
 	if !slices.Equal(assembledOnce.CSV.Images, want) {
@@ -70,8 +68,7 @@ func TestCommittedImagesAreThePinnedDigests(t *testing.T) {
 }
 
 // The stream is the three file-based-catalog documents, the channel
-// names the committed CSV, and the bundle embeds every manifest
-// inline — the shape OLM resolves against.
+// names the committed CSV, and the bundle embeds every manifest inline.
 func TestStreamShape(t *testing.T) {
 	var docs []map[string]any
 	dec := json.NewDecoder(strings.NewReader(assembledOnce.Stream))
@@ -97,8 +94,8 @@ func TestStreamShape(t *testing.T) {
 	if bundle["schema"] != "olm.bundle" || bundle["name"] != assembledOnce.CSV.Name || bundle["package"] != Package {
 		t.Errorf("the bundle document is %+v", bundle)
 	}
-	// One inline object per committed manifest, plus the package and
-	// GVK properties.
+	// One inline object per committed manifest, plus the package and GVK
+	// properties.
 	properties, _ := bundle["properties"].([]any)
 	wantProperties := manifestCount + 1 + len(assembledOnce.CSV.OwnedCRDs)
 	if len(properties) != wantProperties {
@@ -127,8 +124,8 @@ func TestStreamShape(t *testing.T) {
 	if inline != manifestCount {
 		t.Errorf("the bundle embeds %d inline objects, want one per committed manifest (%d)", inline, manifestCount)
 	}
-	// The related images are all digest references, the bundle pin
-	// among them.
+	// The related images are all digest references, the bundle pin among
+	// them.
 	related, _ := bundle["relatedImages"].([]any)
 	foundBundle := false
 	for _, raw := range related {
@@ -173,9 +170,8 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the pinned operator image",
 		},
 		{
-			// The reloader value floating in place: the argument shape
-			// passes (the prefix is present, three arguments), so the
-			// refusal is the slot's own pin.
+			// The prefix is present with three arguments, so the refusal
+			// is the slot's own pin.
 			name: "a floating reloader argument",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
@@ -206,10 +202,8 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the pinned operator image",
 		},
 		{
-			// The review's probe: the reloader argument carrying the
-			// operator digest. Both digests are in the rewrite table,
-			// so a membership check passes it — the slot's own pin is
-			// the check.
+			// Both digests are in the rewrite table, so a membership
+			// check passes it — the slot's own pin is the check.
 			name: "the reloader argument carrying the operator image",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
@@ -231,11 +225,10 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the pinned operator image",
 		},
 		{
-			// The review's second probe: both image roles swapped. The
-			// want is the clause both slot findings carry, not one
-			// slot's name: either arm alone refuses the swap, so the
-			// case fails only when both slot checks are gone, and each
-			// single-slot drift is staged alone above.
+			// Both image roles swapped: the want is the clause both slot
+			// findings carry, so the case fails only when both slot
+			// checks are gone (each single-slot drift is staged alone
+			// above).
 			name: "both image roles swapped",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
@@ -301,9 +294,9 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the pinned bundle's three",
 		},
 		{
-			// The exact-shape predicate is order-sensitive: the same
-			// three arguments reordered is as much a shape change as
-			// a missing or extra one.
+			// The exact-shape predicate is order-sensitive: the same three
+			// arguments reordered is as much a shape change as a missing or
+			// extra one.
 			name: "an operator Deployment with the arguments reordered",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
@@ -337,11 +330,9 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the pinned bundle's three",
 		},
 		{
-			// The refusal is the exact-shape predicate's — the same
-			// finding every argument beyond the pinned three gets —
-			// and the finding itself carries why: the override takes
-			// precedence over the allow list for its operand's
-			// custom resources.
+			// The override takes precedence over the allow list for its
+			// operand's custom resources, so it must be refused like every
+			// other argument beyond the pinned three.
 			name: "an operator Deployment carrying an operand-specific namespace override",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
@@ -353,11 +344,9 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the pinned bundle's three",
 		},
 		{
-			// The restartable shape the review staged: an init
-			// container with restartPolicy Always runs beside the
-			// operator as a native sidecar, so the pinned image makes
-			// every image check pass and the refusal is the init
-			// container alone.
+			// A restartable init container runs beside the operator as a
+			// native sidecar; the pinned image makes every image check
+			// pass, so the refusal is the init container alone.
 			name: "a restartable init container beside the operator",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {
@@ -401,10 +390,9 @@ func TestValidateRefusals(t *testing.T) {
 			want: "want exactly the one operator container",
 		},
 		{
-			// The count check's other side, staged last: the slot
-			// reads sit below the count check in the same loop
-			// iteration, indexing the one container it pins — a
-			// refactor that hoists them above it fails here, loudly.
+			// The slot reads sit below the count check in the same loop
+			// iteration, indexing the one container it pins — a refactor
+			// that hoists them above it fails here, loudly.
 			name: "a deployment with no containers",
 			in: mutate(func(m map[string][]byte) {
 				replaceCSV(m, func(csv map[string]any) {

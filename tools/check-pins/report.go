@@ -7,14 +7,11 @@ import (
 	"time"
 )
 
-// render writes the full report for the entries, in inventory order —
-// every entry appears, whatever its state; nothing is silently
-// absent. The format is pinned by TestReportRendering. Every
-// interpolated field passes through sanitizeForReport: reason and
-// drift-detail text carry upstream-derived strings, and the report is
-// pasted into CI job logs, so no control character — a line break
-// that would forge report lines, a terminal escape, a runner
-// workflow-command sequence — can survive in them.
+// Writes the full report for the entries, in inventory order — every
+// entry appears, whatever its state. The format is pinned by
+// TestReportRendering. Every interpolated field passes through
+// sanitizeForReport: reason and drift-detail text carry upstream-derived
+// strings, and the report is pasted into CI job logs.
 func render(w io.Writer, generated time.Time, entries []entry) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "kind-ocp pins staleness report — %s\n\n", generated.Format(time.RFC3339))
@@ -74,15 +71,12 @@ func render(w io.Writer, generated time.Time, entries []entry) error {
 	return err
 }
 
-// sanitizeForReport renders s safe for a CI job log: every control
-// character is escaped as its \u00XX form, and every # is doubled.
-// Without this, upstream-derived text containing CR, LF, ESC, or
-// another control character could forge report lines, and a literal
-// ::name:: or ##[name] could surface as a runner workflow command —
-// the modern parser fires on a line-leading :: after whitespace
-// trimming (a forged line needs a forged newline, which the control
-// escaping prevents), and the legacy parser matches ##[ anywhere on a
-// line (which the # doubling prevents).
+// Escapes every control character as its \u00XX form and doubles every
+// #, so upstream-derived text cannot forge report lines or surface a
+// runner workflow command: the modern parser fires on a line-leading
+// :: after whitespace trimming (which the control escaping prevents),
+// and the legacy parser matches ##[ anywhere on a line (which the #
+// doubling prevents).
 func sanitizeForReport(s string) string {
 	var b strings.Builder
 	for _, r := range s {

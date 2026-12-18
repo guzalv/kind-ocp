@@ -27,14 +27,12 @@
 // env is not a contract this example controls — a future bundle
 // could drop it and the topic operator would run Strimzi's floating
 // quay.io/strimzi/operator:latest fallback — so the adoption gate
-// refuses a retained entity-operator stanza (the rendering tests pin
-// that no render carries one), and a future enabling must first
-// re-verify the env's digest pin in the CSV (§10). Every workload
-// runs
-// kind-scale: single-broker KRaft clusters (KafkaNodePool, combined
-// controller and broker role, ephemeral storage, shrunken requests
-// and JVM heaps) and single-replica MirrorMaker 2 with
-// single-replication internal topics.
+// refuses a retained entity-operator stanza, and a future enabling
+// must first re-verify the env's digest pin in the CSV (§10). Every
+// workload runs kind-scale: single-broker KRaft clusters
+// (KafkaNodePool, combined controller and broker role, ephemeral
+// storage, shrunken requests and JVM heaps) and single-replica
+// MirrorMaker 2 with single-replication internal topics.
 //
 // A reused cluster passes an adoption gate before any workload apply:
 // a server-side apply owns exactly the fields its render carries, so

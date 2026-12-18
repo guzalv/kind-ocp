@@ -24,12 +24,9 @@ import (
 // through the dynamic client. A Kafka cluster's readiness is observed
 // across the Kafka CR, its node pool, the pool's StrimziPodSet, and
 // the running broker pods themselves: a pool-only change never
-// touches the Kafka CR (observed live: a pool heap change left the
-// Kafka CR at generation 1, Ready=True, while the broker rolled), the
-// pool's own status carries no conditions at all, and the
-// StrimziPodSet is the operator's own controller for a pool's broker
-// pods — its status counts the pods at the current revision and the
-// pods that are ready. The broker pods are the direct evidence for
+// touches the Kafka CR, the pool's own status carries no conditions
+// at all, and the StrimziPodSet is the operator's own controller for
+// a pool's broker pods. The broker pods are the direct evidence for
 // the settings the wait compares — the JVM heap and resource requests
 // the rendered pool pins; the status-write ordering that makes the
 // direct read necessary is recorded in PLAN §10. The MirrorMaker 2 CR
@@ -157,17 +154,13 @@ func brokerPods(ctx context.Context, cs kubernetes.Interface, pool *unstructured
 // the ones the pool demands and run the settings this run rendered:
 // exactly as many as the pool's replica count demands, each Ready,
 // and each running the JVM heap and resource requests the rendered
-// pool pins (observed live: the rendered {"-Xms": "512m",
-// "-Xmx": "512m"} and 250m/1Gi requests ran as
-// KAFKA_HEAP_OPTS=-Xms512m -Xmx512m and the same quantities on the
-// kafka container). The heap and the requests are the settings the
-// wait compares; for pool settings it does not compare (storage,
-// roles), the pod set's counts are the gate once the operator has
-// re-rendered the pod set — before that re-render the counts still
-// describe the previous revision, so they speak for no field (the
-// ordering evidence lives in PLAN §10). The reverse holds too: a
-// ready broker already running the rendered settings satisfies the
-// read with no roll demanded.
+// pool pins. The rendered pool is the source of truth for those pins
+// — the settings this run applied — so a live-pool field the run does
+// not render (an independently managed resource limit) never holds the
+// wait. For pool settings it does not compare (storage, roles), the
+// pod set's counts are the gate once the operator has re-rendered the
+// pod set — before that re-render the counts still describe the
+// previous revision, so they speak for no field (PLAN §10).
 func brokerPodsMatchRendered(settings brokerSettings, pods []corev1.Pod, replicas int64) (bool, string) {
 	if int64(len(pods)) != replicas {
 		return false, fmt.Sprintf("waiting for the node pool's %d broker pods (found %d)", replicas, len(pods))
@@ -220,8 +213,7 @@ type brokerSettings struct {
 // renders no resource limits, so no live limit is ever compared. A
 // non-string heap value is skipped where a non-string request fails
 // loudly, and the asymmetry is the CRDs': jvmOptions -Xms/-Xmx are
-// plain type: string fields, so the API server rejects a non-string
-// heap at apply time — before any wait — while requests are
+// plain strings, rejected at apply time, while requests are
 // x-kubernetes-int-or-string, which is why their parse must fail
 // loudly, and does.
 func renderedBrokerSettings(rendered *unstructured.Unstructured) (brokerSettings, error) {
@@ -346,10 +338,8 @@ func poolObservedAtGeneration(pool *unstructured.Unstructured) (bool, string) {
 // broker the pool's replica count demands, at the pod set's current
 // revision, and ready. currentPods counts the pods the operator last
 // reconciled at the current revision, so a broker still running the
-// previous pool's settings holds the wait (observed live: a pool-only
-// heap change left currentPods at 0 while the old broker kept
-// serving); readyPods holds it through the roll's restart; a pod set
-// the operator has not reconciled at its generation holds it before
+// previous pool's settings holds the wait; readyPods holds it through
+// the roll's restart; an unreconciled generation holds it before
 // either count can be believed.
 func podSetRolledOut(podSet *unstructured.Unstructured, replicas int64) (bool, string) {
 	generation, _, _ := unstructured.NestedInt64(podSet.Object, "metadata", "generation")

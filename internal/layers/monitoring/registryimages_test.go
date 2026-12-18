@@ -10,12 +10,9 @@ import (
 	"github.com/stackrox/kind-ocp/layers"
 )
 
-// PinnedImages feeds create's digest preflight: the catalog server and
-// Prometheus the layer deploys, and the operator and reloader digests
-// the committed CSV carries — all pulled by the kind nodes — plus the
-// exporter build's pinned builder, which the host's docker build pulls
-// (HostPulled). BundleImage — the content source the committed catalog
-// was extracted from — stays outside: create never pulls it.
+// PinnedImages feeds create's digest preflight: the images the kind
+// nodes pull plus the host-pulled builder. BundleImage stays outside:
+// create never pulls it.
 func TestPinnedImagesCarryTheDeployedPinsAndTheHostPulledBuilder(t *testing.T) {
 	images, err := Layer{}.PinnedImages(context.Background(), layers.Env{})
 	if err != nil {

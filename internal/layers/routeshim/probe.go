@@ -30,10 +30,7 @@ import (
 )
 
 // probeLabelKey marks every object the probe creates, for the next
-// run's leftover sweep alone: an interrupted run leaves objects
-// behind, and the next run removes what carries the label at the
-// probe's reserved names — never anything else, and only once no live
-// run can still own it. The label alone is not ownership — any
+// run's leftover sweep alone. The label alone is not ownership — any
 // workload may carry it — so the sweep also demands the reserved,
 // kind-specific name the label's own token derives (probeName,
 // probeClientName). The cleanup itself never reads the label: the
@@ -44,26 +41,21 @@ const probeLabelKey = "route-shim.kind-ocp.io/self-test"
 // probeName is the reserved name a run's token derives for its
 // Service, its Route, and its serving pod; probeClientName the one it
 // derives for its fetch client pod — a pod's name alone, which no
-// Service or Route ever takes. Both name the probe's objects in
-// runSelfTestProbe and bound the leftover sweep's reach in
-// cleanProbeLeftovers, which deletes a labeled object only at one of
-// them, under the token the object's own label carries. A workload
-// that takes one of these names and labels itself with the matching
-// token is impersonating the probe, and no check can tell it from a
-// leftover.
+// Service or Route ever takes. A workload that takes one of these
+// names and labels itself with the matching token is impersonating
+// the probe, and no check can tell it from a leftover.
 func probeName(token string) string       { return "route-shim-self-test-" + token }
 func probeClientName(token string) string { return "route-shim-self-test-client-" + token }
 
-// probeHost is the throwaway Route's explicit host. Explicit because
-// the probe must pass in any profile, including one without
-// platform-objects and its IngressController domain (the hostless
-// refusal is that case's defined behavior); the domain-derived host is
-// the integration suite's proof.
+// probeHost is the throwaway Route's explicit host, so the probe must
+// pass in any profile, including one without platform-objects and its
+// IngressController domain (the hostless refusal is that case's
+// defined behavior); the domain-derived host is the integration
+// suite's proof.
 const probeHostSuffix = ".route-shim-self-test.probe"
 
-// newProbeToken mints one run's token: the label value that marks the
-// objects this run owns. A var so the tests can pin a known token and
-// plant objects at the probe's names.
+// newProbeToken mints one run's token. A var so the tests can pin a
+// known token and plant objects at the probe's names.
 var newProbeToken = probeToken
 
 // runSelfTestProbe proves the exposure path live from one watched
@@ -84,20 +76,17 @@ func runSelfTestProbe(ctx context.Context, client *kube.Client, imageRef, namesp
 	// Leftovers from an interrupted probe run carry the probe label;
 	// they go before anything is created, so a crashed probe cannot
 	// wedge the next one or leak an exposure — but only the ones no
-	// live run can still own: a concurrent probe's objects are fresh,
-	// and deleting them out of a running probe is what this sweep must
-	// never do.
+	// live run can still own: a concurrent probe's objects are fresh.
 	if err := cleanProbeLeftovers(ctx, client, namespace, budget); err != nil {
 		return fmt.Errorf("probing namespace %q: %w", namespace, err)
 	}
 
 	// The UIDs the creates return are the cleanup's whole authority:
 	// each delete goes out under the create-returned UID as a
-	// precondition, and a name whose create failed (an AlreadyExists
-	// names the collision) or was never attempted is not deleted at
-	// all — the token derives the names as well as the labels, so a
-	// read cannot tell another run's object under the same token from
-	// this run's.
+	// precondition, and a name whose create failed or was never
+	// attempted is not deleted at all — the token derives the names as
+	// well as the labels, so a read cannot tell another run's object
+	// under the same token from this run's.
 	var servingUID, serviceUID, routeUID, clientUID, ownedServiceUID types.UID
 
 	runAsNonRoot := true
@@ -314,8 +303,7 @@ func oneNodeIP(ctx context.Context, client *kube.Client) (string, error) {
 // waitForPodSucceeded polls one pod until it has Succeeded — the fetch
 // mode's exit code is the assertion, so a Failed pod names why. Failed
 // is terminal under the probe's RestartPolicy Never, so the wait stops
-// on it instead of polling a verdict that can no longer change until
-// the whole budget burns.
+// on it instead of polling a verdict that can no longer change.
 func waitForPodSucceeded(ctx context.Context, cs kubernetes.Interface, namespace, name string, timeout time.Duration) error {
 	var failed error
 	err := kube.WaitForCondition(ctx, timeout,
@@ -390,15 +378,13 @@ func readPodLog(ctx context.Context, cs kubernetes.Interface, namespace, name st
 //   - its delete carries the UID the listing read, so a name reused
 //     between the list and the delete is never removed here.
 //
-// The gate is age. One run's objects live at most its budget (the
-// probe's own waits) plus the GC wait (the cleanup that follows even a
-// cancelled probe), so an object older than that bound belongs to a
-// run that crashed or was interrupted — never to a concurrent one,
-// whose objects are fresh. The production budget is the floor: a
-// caller driving the probe with a shorter budget (the tests) must not
-// shrink the window below what a real concurrent run could still be
-// executing. The sweep is bounded by the caller's budget and stopped
-// by its cancellation.
+// The gate is age. One run's objects live at most its budget plus the
+// GC wait, so an object older than that bound belongs to a run that
+// crashed — never to a concurrent one, whose objects are fresh. The
+// production budget is the floor: a caller driving the probe with a
+// shorter budget (the tests) must not shrink the window below what a
+// real concurrent run could still be executing. The sweep is bounded
+// by the caller's budget and stopped by its cancellation.
 func cleanProbeLeftovers(ctx context.Context, client *kube.Client, namespace string, budget time.Duration) error {
 	staleBefore := time.Now().Add(-(max(budget, probeTimeout) + gcTimeout))
 	pods, err := client.Clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: probeLabelKey})
@@ -463,10 +449,9 @@ func probeLeftover(meta metav1.Object, staleBefore time.Time, reservedNames ...f
 }
 
 // validProbeToken reports whether token is a shape probeToken can
-// mint: exactly eight lowercase hex characters — four random bytes
-// hex-encoded, and the clock fallback prints a masked 32-bit value the
-// same way. A label value no run could have minted keeps its object
-// out of the sweep even at a reserved name.
+// mint: exactly eight lowercase hex characters. A label value no run
+// could have minted keeps its object out of the sweep even at a
+// reserved name.
 func validProbeToken(token string) bool {
 	if len(token) != 8 {
 		return false
@@ -489,8 +474,7 @@ func provablyStale(created metav1.Time, staleBefore time.Time) bool {
 
 // probeUIDs carries the UIDs the probe's creates returned. An empty
 // UID means this run did not authoritatively create the object — the
-// create failed (an AlreadyExists names a name collision with another
-// run) or this run never attempted it — and the cleanup then leaves
+// create failed or was never attempted — and the cleanup then leaves
 // the name entirely alone: the token derives the object names as well
 // as the labels, so a read cannot prove which run owns a shared name.
 // A run interrupted before cleanup leaves its objects to the next
@@ -505,12 +489,11 @@ type probeUIDs struct {
 
 // cleanupProbe removes one probe run's objects and then waits for the
 // garbage collector to remove the owned NodePort Service with the
-// deleted Route. The delete-and-prove discipline and the empty-UID
-// semantics are probeUIDs': each delete goes out under the create's
-// UID as a precondition and removal is confirmed by read, so a name
-// reused by anything else between create and cleanup is never
-// deleted here; an empty UID leaves the name entirely alone, deletion
-// and wait both, however it is labeled.
+// deleted Route. Each delete goes out under the create's UID as a
+// precondition and removal is confirmed by read, so a name reused by
+// anything else between create and cleanup is never deleted here; an
+// empty UID leaves the name entirely alone, deletion and wait both,
+// however it is labeled.
 func cleanupProbe(parent context.Context, client *kube.Client, namespace, name, clientName string, uids probeUIDs) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), gcTimeout)
 	defer cancel()
@@ -645,9 +628,7 @@ func deleteRoute(parent context.Context, client *kube.Client, namespace, name st
 // that UID no longer serves under the name, so an object that replaced
 // it (or was never this run's) is not mistaken for an undeleted one.
 // The sub-deadline sits under the caller's, whose cancellation stops
-// it: the sweep runs under the probe's own deadline and stops with its
-// cancellation, while the cleanup path detaches from that cancellation
-// once, at its entry.
+// it.
 func deleteNamed(parent context.Context, namespace, name string, uid types.UID, timeout time.Duration,
 	delete func(ctx context.Context) error,
 	read func(ctx context.Context) (metav1.Object, error),

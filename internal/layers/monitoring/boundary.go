@@ -1,29 +1,22 @@
 package monitoring
 
-// The live ingress-boundary proof, run at the end of Apply and again
-// in Verify: the boundary is a NetworkPolicy, and a policy object is
-// not a verdict — only a connection attempt from a workload the
-// boundary must refuse proves the listener is closed. The probe is
-// one throwaway pod in the workload namespace (outside the bounded
-// one), running the layer's own exporter image in its dial mode
-// against two targets: the exporter's own Service, which must connect
-// (the instrument check — a probe that cannot connect anywhere
-// certifies nothing), and the governing Service's web port, which the
-// boundary must refuse. The verdict is the dial container's
-// termination result, read from the same UID-checked pod the wait
-// polled: the exporter exits zero only after the control dial
-// connected and the verdict dial failed as a dropped or rejected
-// connection (runDial, assets/monitoring-exporter/main.go, pinned by
-// its tests), so the exit code carries the whole classified verdict.
-// The termination message — the kubelet's FallbackToLogsOnError tail
-// of the probe's own log — is the diagnostic beside it, naming which
-// dial failed and how; the layer surfaces it and re-classifies
-// nothing, and the pod's log API is never read: one verdict protocol,
-// the exit code. The pod's name is generated, so it collides with
-// nothing another run or workload holds, and the probe never deletes
-// anything it did not create: the created pod's UID is the whole
-// authority for its removal, which is UID-preconditioned and
-// confirmed by read.
+// The live ingress-boundary proof, run at the end of Apply and again in
+// Verify: a policy object is not a verdict — only a connection attempt
+// from a workload the boundary must refuse proves the listener closed.
+// The probe is one throwaway pod in the workload namespace running the
+// layer's own exporter image in its dial mode against two targets: the
+// exporter's own Service, which must connect (the instrument check — a
+// probe that cannot connect anywhere certifies nothing), and the
+// governing Service's web port, which the boundary must refuse. The
+// verdict is the dial container's exit code: the exporter exits zero
+// only after the control dial connected and the verdict dial failed as
+// a dropped or rejected connection, so the exit code carries the whole
+// classified verdict. The termination message (the kubelet's
+// FallbackToLogsOnError tail of the probe's own log) is the diagnostic
+// beside it; the pod's log API is never read. The pod's name is
+// generated, so the probe collides with nothing another run or workload
+// holds, and its cleanup deletes only what it created, by UID
+// precondition, confirmed by read.
 
 import (
 	"context"
@@ -43,11 +36,11 @@ import (
 
 const (
 	// boundaryProbeGenerateName is the probe pod's name prefix: the
-	// apiserver completes it, so no run can collide with a pod
-	// another run or workload holds — which is why the probe needs no
+	// apiserver completes it, so no run can collide with a pod another
+	// run or workload holds — which is why the probe needs no
 	// pre-deletion and never touches a pod it did not create. A run
-	// interrupted between create and cleanup leaves one finished,
-	// inert pod behind; nothing deletes it.
+	// interrupted between create and cleanup leaves one finished, inert
+	// pod behind; nothing deletes it.
 	boundaryProbeGenerateName = "monitoring-boundary-"
 	boundaryProbeContainer    = "dial"
 
@@ -56,33 +49,28 @@ const (
 )
 
 // boundaryControlAddr is the dial target that must connect: the
-// layer's own exporter Service in the probe pod's namespace. It
-// proves the probe's whole instrument — the image, the dial mode,
-// cluster DNS, and the pod's networking — so the verdict dial's
-// failure is the boundary's, not a broken probe's.
+// layer's own exporter Service. It proves the probe's whole instrument,
+// so the verdict dial's failure is the boundary's, not a broken
+// probe's.
 func boundaryControlAddr() string {
 	return fmt.Sprintf("%s.%s.svc:%d", exporterName, exporterNamespace, exporterPort)
 }
 
 // boundaryDenyAddr is the dial target that must not connect: the
 // operator-created governing Service in the bounded namespace, the
-// exact name and port a workload in the cluster would reach the
-// affected listener through.
+// exact name and port a workload would reach the affected listener
+// through.
 func boundaryDenyAddr() string {
 	return fmt.Sprintf("%s.%s.svc:%d", prometheusOperatedService, proofNamespace, prometheusOperatedPort)
 }
 
 // runBoundaryProbe proves the ingress boundary live from an unrelated
-// workload. The pod runs the exporter image the cluster already
-// carries (pull policy Never); each failure path still cleans up what
-// was created, with the cleanup's failure failing the probe alongside
-// the probe's own. The waits carry the budget; the probe's own
-// context keeps one cleanup window of headroom beyond it, so a wait
-// that exhausts its budget reports its own deadline instead of racing
-// the context's cancellation.
-// runBoundaryProbe runs the boundary probe once, reporting whether
-// the refusal is retryable — an open boundary whose node enforcement
-// can still converge — alongside the error.
+// workload, reporting whether the refusal is retryable (an open
+// boundary whose node enforcement can still converge). Each failure
+// path still cleans up what was created; the probe's context keeps one
+// cleanup window of headroom beyond the budget, so a wait that
+// exhausts its budget reports its own deadline instead of racing the
+// context's cancellation.
 func runBoundaryProbe(ctx context.Context, cs kubernetes.Interface, image string, budget time.Duration) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, budget+boundaryProbeCleanupTimeout)
 	defer cancel()
@@ -107,18 +95,17 @@ func runBoundaryProbe(ctx context.Context, cs kubernetes.Interface, image string
 	return retryable, errors.Join(probeErr, cleanupErr)
 }
 
-// boundaryOpenExitCode is the exporter dial mode's boundary-open
-// exit (assets/monitoring-exporter): the control dial connected and
-// the verdict dial connected too. Distinct from every
-// broken-instrument exit, so the convergence loop can re-probe
-// exactly the refusal a policy's node enforcement can still change,
-// without reading the classified lines.
+// boundaryOpenExitCode is the exporter dial mode's boundary-open exit:
+// the control dial connected and the verdict dial connected too.
+// Distinct from every broken-instrument exit, so the convergence loop
+// re-probes exactly the refusal a policy's node enforcement can still
+// change, without reading the classified lines.
 const boundaryOpenExitCode = 3
 
-// verdictRetryable reports whether a probe refusal can still
-// converge: an open boundary — the rendered-shape gate has already
-// refused a missing policy, so the object is in place and only its
-// node enforcement can lag. A broken instrument never converges.
+// verdictRetryable reports whether a probe refusal can still converge:
+// an open boundary (the shape gate has already refused a missing
+// policy, so only its node enforcement can lag). A broken instrument
+// never converges.
 func verdictRetryable(t *corev1.ContainerStateTerminated) bool {
 	return t.ExitCode == boundaryOpenExitCode
 }
@@ -136,16 +123,13 @@ var boundaryReprobePause = 10 * time.Second
 // runBoundaryProbeConverging runs the boundary probe, re-probing an
 // open-boundary verdict within the budget: a NetworkPolicy the API
 // accepted is not enforced on the node until the policy controller
-// converges, so the one verdict that can change on its own — the
-// control dial connected, so the instrument works — is re-probed
-// before it fails, the convergence tolerance every other Verify read
-// already has. Every other refusal fails immediately. The loop's
-// context carries the budget plus the probe cleanup timeout — the
-// same slack one probe already runs with — so a probe's wait expires
-// strictly inside the loop's bound and a never-converging pod fails
-// naming the wait's own refusal, never a context error racing the
-// deadline; a re-probe's budget shrinks to what still fits, the
-// re-probe pause reserved beside it.
+// converges, so the one verdict that can change on its own is
+// re-probed before it fails. Every other refusal fails immediately.
+// The loop's context carries the budget plus the probe cleanup timeout,
+// so a probe's wait expires strictly inside the loop's bound and a
+// never-converging pod fails naming the wait's own refusal, never a
+// context error racing the deadline; a re-probe's budget shrinks to
+// what still fits, the re-probe pause reserved beside it.
 func runBoundaryProbeConverging(ctx context.Context, cs kubernetes.Interface, image string, budget time.Duration) error {
 	loopCtx, cancel := context.WithTimeout(ctx, budget+boundaryProbeCleanupTimeout)
 	defer cancel()
@@ -171,8 +155,8 @@ func runBoundaryProbeConverging(ctx context.Context, cs kubernetes.Interface, im
 	return err
 }
 
-// createdProbePod is the probe's own pod — the only object its
-// cleanup may touch.
+// createdProbePod is the probe's own pod — the only object its cleanup
+// may touch.
 type createdProbePod struct {
 	name string
 	uid  types.UID
@@ -205,10 +189,10 @@ func createBoundaryProbePod(ctx context.Context, cs kubernetes.Interface, image 
 				Image:           image,
 				ImagePullPolicy: corev1.PullNever,
 				Args:            []string{"dial", boundaryControlAddr(), boundaryDenyAddr()},
-				// FallbackToLogsOnError puts the probe's log tail in
-				// the termination message, so a non-zero exit — the
-				// refusal — carries the probe's own words for which
-				// dial failed and how.
+				// FallbackToLogsOnError puts the probe's log tail in the
+				// termination message, so a non-zero exit — the refusal —
+				// carries the probe's own words for which dial failed and
+				// how.
 				TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 				SecurityContext: &corev1.SecurityContext{
 					AllowPrivilegeEscalation: &allowEscalation,
@@ -226,15 +210,10 @@ func createBoundaryProbePod(ctx context.Context, cs kubernetes.Interface, image 
 }
 
 // boundaryVerdict reads the probe's verdict from its dial container's
-// termination result: exit code zero — the exporter exits zero only
-// after the control dial connected and the verdict dial failed as a
-// dropped or rejected connection — is the pass, and every other exit
-// is a refusal. The termination message (FallbackToLogsOnError, the
-// probe's own log tail) is the diagnostic the refusal surfaces: the
-// exporter's words for which dial failed and how — a message naming
-// the verdict dial connected is the boundary open, the security
-// finding itself; one naming a resolution failure is a broken probe.
-// The layer does not re-classify the message; the exit code decided.
+// termination result: exit code zero is the pass, every other exit a
+// refusal. The termination message (the probe's own log tail) is the
+// diagnostic the refusal surfaces; the layer does not re-classify it —
+// the exit code decided.
 func boundaryVerdict(t *corev1.ContainerStateTerminated) error {
 	if t.ExitCode == 0 {
 		return nil
@@ -249,12 +228,12 @@ func boundaryVerdict(t *corev1.ContainerStateTerminated) error {
 	return errors.New(refusal)
 }
 
-// waitForProbeResult waits for the probe pod this run created to
-// finish and returns its dial container's termination result, read
-// from the same UID-checked pod the wait polled: a name whose holder
-// was replaced mid-wait is a loud refusal, never a verdict read from
-// a foreign pod, and a pod that finished without a termination result
-// for the dial container certifies nothing.
+// waitForProbeResult waits for the probe pod this run created to finish
+// and returns its dial container's termination result, read from the
+// same UID-checked pod the wait polled: a name whose holder was
+// replaced mid-wait is a loud refusal, never a verdict read from a
+// foreign pod, and a pod that finished without a termination result for
+// the dial container certifies nothing.
 func waitForProbeResult(ctx context.Context, cs kubernetes.Interface, name string, uid types.UID, timeout time.Duration) (*corev1.ContainerStateTerminated, error) {
 	var termination *corev1.ContainerStateTerminated
 	var finished string
@@ -271,8 +250,8 @@ func waitForProbeResult(ctx context.Context, cs kubernetes.Interface, name strin
 			}
 			switch pod.Status.Phase {
 			case corev1.PodSucceeded, corev1.PodFailed:
-				// The dial container's termination result arrives with
-				// the terminal phase; read it from this same pod.
+				// The dial container's termination result arrives with the
+				// terminal phase; read it from this same pod.
 				termination = probeTermination(pod)
 				finished = string(pod.Status.Phase)
 				return true, ""
@@ -289,9 +268,9 @@ func waitForProbeResult(ctx context.Context, cs kubernetes.Interface, name strin
 	return termination, nil
 }
 
-// probeTermination reads the dial container's termination result from
-// a finished pod's status: nil when the status carries none for the
-// named container.
+// probeTermination reads the dial container's termination result from a
+// finished pod's status; nil when the status carries none for the named
+// container.
 func probeTermination(pod *corev1.Pod) *corev1.ContainerStateTerminated {
 	for i := range pod.Status.ContainerStatuses {
 		if status := pod.Status.ContainerStatuses[i]; status.Name == boundaryProbeContainer {

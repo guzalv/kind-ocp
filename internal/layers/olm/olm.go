@@ -5,15 +5,14 @@
 // and both of the release's manifest files are verified against
 // reviewed SHA-256 digests before anything is decoded or applied —
 // GitHub release assets are mutable under a tag, and these are the
-// bytes applied with cluster-admin credentials. The default release
-// is verified against a compiled table of reviewed digests; an
-// overridden version has no compiled review, so its settings must
-// carry the digests the operator reviewed (crdManifestsDigest and
-// olmManifestsDigest) — an override without them is a settings
-// error, never an unverified install. The release ships
-// two floating image references, which Apply closes: the
-// catalog-operator's --configmapServerImage is replaced with the
-// pinned configmapRegistryImage setting, and the operatorhubio-catalog
+// bytes applied with cluster-admin credentials. The default release is
+// verified against a compiled table of reviewed digests; an overridden
+// version has no compiled review, so its settings must carry the
+// digests (crdManifestsDigest and olmManifestsDigest) — an override
+// without them is a settings error, never an unverified install. The
+// release ships two floating image references, which Apply closes: the
+// catalog-operator's --configmapServerImage is replaced with the pinned
+// configmapRegistryImage setting, and the operatorhubio-catalog
 // CatalogSource (the public community catalog, which nothing kind-ocp
 // targets consumes) is dropped rather than pinned.
 //
@@ -49,36 +48,29 @@ import (
 // Name is the layer's stable identifier.
 const Name = "olm"
 
-// The pinned release and the manifests that make it up; the manifest
-// names are fixed by the release layout.
 const (
-	// DefaultVersion is the OLM release kind-ocp installs by default,
-	// overridable through the layer's config section. Whichever release
-	// runs, its two manifest files are verified against reviewed
-	// SHA-256 digests before anything is applied: the default against
-	// the compiled table (ReviewedReleaseDigests), an override against
-	// the crdManifestsDigest and olmManifestsDigest settings, which
-	// the override must carry — an override without them is a settings
-	// error, never an unverified install.
+	// DefaultVersion is the OLM release kind-ocp installs by default.
+	// Whichever release runs, its two manifest files are verified against
+	// reviewed SHA-256 digests before anything is applied: the default
+	// against the compiled table (ReviewedReleaseDigests), an override
+	// against the crdManifestsDigest and olmManifestsDigest settings,
+	// which the override must carry.
 	DefaultVersion = "v0.46.0"
 
 	// DefaultConfigmapRegistryImage is the pin for the one image
 	// reference the OLM release leaves floating: the catalog-operator's
 	// --configmapServerImage. The tag is the operator-registry version
-	// this OLM release pins in its go.mod; overridable through the
-	// configmapRegistryImage setting, e.g. for a mirror. Upstream
-	// publishes no arm64 build of this image at any tag, but nothing
-	// kind-ocp targets uses ConfigMap-based CatalogSources.
+	// this OLM release pins in its go.mod. Upstream publishes no arm64
+	// build of this image at any tag, but nothing kind-ocp targets uses
+	// ConfigMap-based CatalogSources.
 	DefaultConfigmapRegistryImage = "quay.io/operator-framework/configmap-operator-registry:v1.73.0@sha256:c59709eaadcb33651b7753399532cc636788394023383b54dffc166631627f54"
 
 	// DefaultOperatorImage is the operator image the default release's
-	// olm.yaml pins in every Deployment Apply waits on — olm-operator,
-	// catalog-operator, packageserver — so the image a create actually
-	// pulls and rolls out. It is a compiled mirror of the verified
-	// release's bytes: reviewedReleaseDigests freezes the manifests,
-	// and this pin must name the image those manifests carry — bump it
-	// together with DefaultVersion and the reviewed digests, and the
-	// staleness gate resolves it like every other tree pin.
+	// olm.yaml pins in every Deployment Apply waits on. It is a compiled
+	// mirror of the verified release's bytes: reviewedReleaseDigests
+	// freezes the manifests, and this pin must name the image those
+	// manifests carry — bump it together with DefaultVersion and the
+	// reviewed digests.
 	DefaultOperatorImage = "quay.io/operator-framework/olm@sha256:4404599eb7b7736bdbd0f36260a60599f32acb6edeaf7d0c54bb10b36619e5fe"
 
 	crdsManifest = "crds.yaml"
@@ -94,14 +86,14 @@ const defaultCatalogSource = "operatorhubio-catalog"
 // host, the only additional destination the redirect policy reviews.
 const releaseBaseURL = "https://github.com/operator-framework/operator-lifecycle-manager/releases/download"
 
-// releaseAssetHosts is the reviewed redirect set for the release
-// fetch: github.com serves the download URL's asset from
-// release-assets.githubusercontent.com, whose URLs carry a signed
-// query — a hop anywhere else is refused before its request exists.
+// releaseAssetHosts is the reviewed redirect set for the release fetch:
+// github.com serves the asset from
+// release-assets.githubusercontent.com, whose URLs carry a signed query —
+// a hop anywhere else is refused before its request exists.
 var releaseAssetHosts = []string{"release-assets.githubusercontent.com"}
 
-// The release's operator Deployments, in the olm namespace: facts of
-// the release, not configuration.
+// The release's operator Deployments, in the olm namespace: facts of the
+// release, not configuration.
 const (
 	operatorNamespace     = "olm"
 	olmOperatorDeployment = "olm-operator"
@@ -128,14 +120,13 @@ const (
 
 // versionPattern matches an OLM release tag: v-prefixed semver with an
 // optional pre-release suffix. Anything else — a floating "latest", a
-// path-injecting "../x" — is rejected when the URL is built, instead
-// of surfacing as a 404 or a URL pointing somewhere else at fetch
-// time.
+// path-injecting "../x" — is rejected when the URL is built, instead of
+// surfacing as a 404 or a URL pointing somewhere else at fetch time.
 var versionPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
-// settings is the olm layer's resolved configuration: the two pins
-// and, for an overridden version, the digests its manifests are
-// verified against. Unset keys keep the defaults.
+// settings is the olm layer's resolved configuration: the two pins and,
+// for an overridden version, the digests its manifests are verified
+// against. Unset keys keep the defaults.
 type settings struct {
 	Version                string `yaml:"version"`
 	ConfigmapRegistryImage string `yaml:"configmapRegistryImage"`
@@ -171,12 +162,11 @@ func decodeSettings(env layers.Env) (settings, error) {
 // characters, the shape the verification compares.
 var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// validateDigests keeps an explicitly selected version reproducible:
-// a non-default release must carry reviewed digests for both manifest
+// validateDigests keeps an explicitly selected version reproducible: a
+// non-default release must carry reviewed digests for both manifest
 // files, and the default release must not (it keeps the compiled,
-// reviewed table). It is plan-time validation, pure: no fetch and no
-// hashing — the bytes are compared only when they are fetched at
-// apply time.
+// reviewed table). Plan-time validation, pure: the bytes are compared
+// only when they are fetched at apply time.
 func (s settings) validateDigests() error {
 	if s.Version == DefaultVersion {
 		if s.CrdManifestsDigest != "" || s.OlmManifestsDigest != "" {
@@ -199,9 +189,9 @@ func (s settings) validateDigests() error {
 	return nil
 }
 
-// manifestDigests returns the digest table the fetched release bytes
-// are verified against: the settings' reviewed digests for an
-// overridden version, the compiled table for the default.
+// manifestDigests returns the digest table the fetched release bytes are
+// verified against: the settings' reviewed digests for an overridden
+// version, the compiled table for the default.
 func (s settings) manifestDigests() map[string]string {
 	if s.Version != DefaultVersion {
 		return map[string]string{
@@ -235,25 +225,18 @@ func (Layer) ValidateSettings(env layers.Env) error {
 }
 
 // preflightFetchWindow bounds the preflight's fetch of an overridden
-// release's manifest, alongside the caller's context (cancellation
-// aborts it mid-flight). Shorter than Apply's fetchRetryWindow: a
-// preflight that cannot read the release is advisory (the image probe
-// is skipped and Apply refetches with its own bounds), while a healthy
-// fetch is single-digit seconds.
+// release's manifest, alongside the caller's context. Shorter than
+// Apply's fetchRetryWindow: a preflight that cannot read the release is
+// advisory, while a healthy fetch is single-digit seconds.
 const preflightFetchWindow = 30 * time.Second
 
 // PinnedImages returns the layer's resolved registry images for
 // create's digest preflight: the operator image the release's
-// Deployments run, which every rollout waits on. The default
-// release's image is the compiled mirror (DefaultOperatorImage); a
-// non-default release's images ride its own bytes, so the release's
-// olm.yaml — the manifest that carries the Deployments — is fetched
-// through the caller's context and the same bounded retry Apply uses,
-// and verified against the settings' reviewed digest before the
-// Deployment images are read out (overrideReleaseImages). The
-// configmap-registry image stays out: no built-in target creates a
-// ConfigMap-based CatalogSource, so a create never pulls it (the
-// staleness gate still resolves the pin).
+// Deployments run. A non-default release's images ride its own verified
+// olm.yaml, fetched through the caller's context and verified against
+// the settings' reviewed digest before the Deployment images are read
+// out. The configmap-registry image stays out: no built-in target
+// creates a ConfigMap-based CatalogSource, so a create never pulls it.
 func (Layer) PinnedImages(ctx context.Context, env layers.Env) ([]layers.PinnedImage, error) {
 	s, err := decodeSettings(env)
 	if err != nil {
@@ -275,18 +258,11 @@ func (Layer) PinnedImages(ctx context.Context, env layers.Env) ([]layers.PinnedI
 
 // overrideReleaseImages reads the selected non-default release's
 // Deployment images out of its own verified olm.yaml — the compiled
-// mirror belongs to the default release alone, so probing it here
-// would refuse healthy creates when the default's image dies. The
-// fetch runs through fetchManifestWithRetry (bounded by
-// preflightFetchWindow and the caller's context, so a cancelled create
-// stops it) and the bytes are verified against the settings' reviewed
-// digest before anything is decoded, exactly like Apply. A fetch
-// failure is advisory — the probe holds no verdict on bytes it could
-// not read, and Apply refetches with its own bounds — so it logs and
-// returns no targets; a digest mismatch or a decode failure of
-// verified bytes is a deterministic settings mistake and refuses the
-// create. transport is the injection point the unit tests replay
-// fixtures through.
+// mirror belongs to the default release alone. A fetch failure is
+// advisory (no probe targets; Apply refetches with its own bounds); a
+// digest mismatch or a decode failure of verified bytes is a
+// deterministic settings mistake and refuses the create. transport is
+// the injection point the unit tests replay fixtures through.
 func overrideReleaseImages(ctx context.Context, log *slog.Logger, transport http.RoundTripper, s settings) ([]string, error) {
 	url, err := releaseManifestURL(s.Version, olmManifest)
 	if err != nil {
@@ -312,13 +288,11 @@ func overrideReleaseImages(ctx context.Context, log *slog.Logger, transport http
 }
 
 // preflightFetchReason renders one release-manifest fetch failure as a
-// fixed class plus the numeric status — never the raw error. The
-// shared downloader's failures quote upstream bytes: a non-200 answer
-// carries a body excerpt, a refused redirect carries the hop's URL
-// with its signed query, and the preflight logs even on runs that
-// never reach Apply. Apply keeps the full error (the excerpt is the
-// established diagnostic for a refused release fetch); the preflight's
-// advisory log must not relay upstream text.
+// fixed class plus the numeric status — never the raw error. The shared
+// downloader's failures quote upstream bytes (a body excerpt, a refused
+// redirect's signed-query URL), and the preflight logs even on runs
+// that never reach Apply; Apply keeps the full error, the advisory log
+// must not relay upstream text.
 func preflightFetchReason(err error) string {
 	var status *kube.StatusError
 	if errors.As(err, &status) {
@@ -340,13 +314,11 @@ func preflightFetchReason(err error) string {
 }
 
 // deploymentImages reads the digest-pinned container images the
-// release's Deployment pods pull at rollout — the refs kind nodes
-// pull anonymously. Images without a sha256 digest are skipped: they
-// are not pins, and the probe resolves pins only. The configmap-registry
-// reference never appears: it rides the catalog-operator's args, not a
-// container image, and Apply pins it separately. Duplicates (the
-// release's three Deployments share one image) collapse to one ref,
-// first occurrence kept.
+// release's Deployment pods pull at rollout. Images without a sha256
+// digest are skipped (not pins). The configmap-registry reference never
+// appears: it rides the catalog-operator's args, and Apply pins it
+// separately. Duplicates (the release's three Deployments share one
+// image) collapse to one ref.
 func deploymentImages(objs []*unstructured.Unstructured) []string {
 	var refs []string
 	seen := make(map[string]bool)
@@ -378,11 +350,11 @@ func deploymentImages(objs []*unstructured.Unstructured) []string {
 
 // Apply converges the cluster to the pinned OLM release: fetch both
 // release manifests, close the release's floating image references,
-// server-side apply the CRDs, wait for them to be Established, apply
-// the remaining objects, then wait for both operator Deployments'
-// rollouts. Re-running is a converge: server-side apply of the same
-// content under the same field manager is a no-op, so a retry after a
-// partial failure completes what is missing.
+// server-side apply the CRDs, wait for them to be Established, apply the
+// remaining objects, then wait for both operator Deployments' rollouts.
+// Re-running is a converge: server-side apply of the same content under
+// the same field manager is a no-op, so a retry after a partial failure
+// completes what is missing.
 func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	s, err := decodeSettings(env)
 	if err != nil {
@@ -434,8 +406,8 @@ func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 // verify is Verify with an explicit read budget, so the bounded-read
 // regression test can drive it short.
 func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Duration) error {
-	// Validate the same settings Apply does, so a configuration
-	// mistake fails Verify with the mistake, not a cluster error.
+	// Validate the same settings Apply does, so a configuration mistake
+	// fails Verify with the mistake, not a cluster error.
 	if _, err := decodeSettings(env); err != nil {
 		return err
 	}
@@ -468,15 +440,11 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readTimeout time.Dura
 	return nil
 }
 
-// fetchRelease downloads both manifests of the pinned release,
-// verifies them against the settings' effective digest table
-// (manifestDigests) before decoding, and decodes them into objects,
-// CRD manifest first. Each manifest's GET goes through
-// fetchManifestWithRetry — a transient failure of one delivery no
-// longer deletes a half-built cluster. The retry budgets are
-// parameters the unit tests shorten. The transport is a parameter so
-// the fetch and verification are unit-testable against a replaying
-// transport.
+// fetchRelease downloads both manifests of the pinned release, verifies
+// them against the settings' effective digest table before decoding,
+// and decodes them into objects, CRD manifest first. Each manifest's
+// GET goes through fetchManifestWithRetry. The retry budgets and the
+// transport are parameters so the unit tests can shorten and replay.
 func fetchRelease(ctx context.Context, transport http.RoundTripper, s settings, retryWindow, retryInterval time.Duration) ([]*unstructured.Unstructured, error) {
 	digests := s.manifestDigests()
 	var objs []*unstructured.Unstructured
@@ -502,31 +470,23 @@ func fetchRelease(ctx context.Context, transport http.RoundTripper, s settings, 
 }
 
 // fetchRetryWindow bounds one manifest fetch's whole retry sequence —
-// every attempt and every wait alike, the route-shim fetch mode's
-// rule: a final attempt that starts just before the deadline cannot
-// spend a request timeout beyond it, because the window's own
-// deadline is the attempt's context.
+// every attempt and every wait alike: a final attempt that starts just
+// before the deadline cannot spend a request timeout beyond it, because
+// the window's own deadline is the attempt's context.
 const fetchRetryWindow = 2 * time.Minute
 
 // fetchRetryInterval spaces the manifest fetch's retries.
 const fetchRetryInterval = 5 * time.Second
 
-// fetchManifestWithRetry performs one release-manifest GET with the
-// bounded retry the route-shim fetch mode established, widened by one
-// recorded difference: the fetch mode retries dial failures only,
-// because there an HTTP answer is a verdict, while this fetch has
-// observed delivered failure statuses — a GitHub CDN `618
-// jwt:expired` among them — so a dial-only rule would not cover
-// them. Retrying a delivered GET is
-// safe here because the GET is idempotent and every 200 answer is
-// verified against the reviewed digest before anything is applied:
-// a corrupted or re-served body cannot pass as the reviewed bytes.
-// The retry set: dial failures (the request never left), 408 and
-// 429 (the server's own retry signals), the 5xx class, and 618 (the
-// observed nonstandard status, outside both classes). Everything
+// fetchManifestWithRetry performs one release-manifest GET with bounded
+// retry. Retrying a delivered GET is safe here because the GET is
+// idempotent and every 200 answer is verified against the reviewed
+// digest before anything is applied: a corrupted or re-served body
+// cannot pass as the reviewed bytes. The retry set: dial failures, 408
+// and 429 (the server's own retry signals), the 5xx class, and 618 (the
+// observed GitHub CDN `jwt:expired`, outside both classes). Everything
 // else — 403, 404, a body over the cap, a decoding failure — fails
-// exactly once. The window and interval are parameters so the unit
-// tests can drive the loop with short budgets.
+// exactly once.
 func fetchManifestWithRetry(ctx context.Context, transport http.RoundTripper, url string, window, interval time.Duration) ([]byte, error) {
 	retryCtx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
@@ -571,26 +531,24 @@ func retryableFetchError(err error) bool {
 // reviewedReleaseDigests maps the default release's manifest files to
 // their reviewed SHA-256 digests — the table the fetched bytes are
 // verified against, and tools/check-pins reads to compare the live
-// assets against the review. Bump together with DefaultVersion. The
-// table is fixed package data.
+// assets against the review. Bump together with DefaultVersion.
 var reviewedReleaseDigests = map[string]string{
 	crdsManifest: "2ecd51a33dfa00a5abcae7bf47bcc4eea6c6d6b4212bb36d6b887aa6ef6d63c5",
 	olmManifest:  "3a6cd5caea67bedc11464ad443fa0826d3777d7f1b4f2dfa00766a739f2ab44c",
 }
 
 // ReviewedReleaseDigests returns a copy of the default release's
-// reviewed manifest digests. A copy, so an advisory reader cannot
-// modify the verification table.
+// reviewed manifest digests, so an advisory reader cannot modify the
+// verification table.
 func ReviewedReleaseDigests() map[string]string {
 	return maps.Clone(reviewedReleaseDigests)
 }
 
-// verifyReviewedDigest refuses manifest bytes that are not the
-// reviewed ones. The table it verifies against is the caller's
-// effective table — the compiled reviewed digests for the default
-// release, the settings' digests for an override — so every fetched
-// manifest is verified, whatever version it names. A file with no
-// recorded digest fails closed: a changed release layout must not
+// verifyReviewedDigest refuses manifest bytes that are not the reviewed
+// ones, against the caller's effective table — the compiled digests for
+// the default release, the settings' digests for an override — so every
+// fetched manifest is verified, whatever version it names. A file with
+// no recorded digest fails closed: a changed release layout must not
 // silently skip verification.
 func verifyReviewedDigest(digests map[string]string, version, file string, body []byte) error {
 	want, ok := digests[file]
@@ -642,11 +600,10 @@ const configmapServerImageArg = "--configmapServerImage="
 // pinReleaseImages closes the two floating image references the OLM
 // release manifest ships (see the package doc), touching nothing else.
 // The argument rewrite fails closed — a release whose catalog-operator
-// Deployment is missing, or carries no --configmapServerImage
-// argument, is an error rather than a silent pass-through, because the
-// layer would otherwise configure an image reference it never pinned;
-// only an explicit version bump reaches a changed release layout, and
-// that bump should hit this error, not a floating default.
+// Deployment is missing, or carries no --configmapServerImage argument,
+// is an error rather than a silent pass-through: only an explicit
+// version bump reaches a changed release layout, and that bump should
+// hit this error, not a floating default.
 func pinReleaseImages(objs []*unstructured.Unstructured, configmapRegistryImage string) ([]*unstructured.Unstructured, error) {
 	pinned := make([]*unstructured.Unstructured, 0, len(objs))
 	for _, obj := range objs {

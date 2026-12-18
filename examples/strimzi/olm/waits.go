@@ -159,21 +159,17 @@ func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string,
 }
 
 // operatorConditionEnv is the one env the pinned OLM adds to every
-// container of a Deployment it renders from a CSV — the
-// OperatorCondition the CSV can patch at run time, read from the
-// pinned OLM v0.46.0's deployment renderer: injected into containers
-// only, never init containers, appended after the CSV's own entries.
-// The renderer merges by name, replacing an env of that name whole —
-// value and valueFrom together; the committed CSV declares none, so
-// the expected side below is the append alone, and a future bundle
-// that declares one fails the wait closed until that merge is
-// modeled. Every other runtime input on the live operator Deployment
-// must be the committed CSV's declaration: OLM renders the deployment
-// from the CSV, and the other writers that can change a container's
+// container of a Deployment it renders from a CSV — injected into
+// containers only, never init containers, appended after the CSV's
+// own entries. The renderer merges by name, replacing an env of that
+// name whole; the committed CSV declares none, so the expected side
+// below is the append alone, and a future bundle that declares one
+// fails the wait closed until that merge is modeled. Every other
+// runtime input on the live operator Deployment must be the committed
+// CSV's declaration: the other writers that can change a container's
 // image, env, envFrom, or volumeMounts, or the pod spec's volumes — a
-// Subscription config, whose fields OLM injects independently of one
-// another (read from the pinned OLM's initializer), or a direct patch
-// — are exactly what this proof refuses.
+// Subscription config or a direct patch — are exactly what this proof
+// refuses.
 const operatorConditionEnv = "OPERATOR_CONDITION_NAME"
 
 // injectedInputRemedy is the rollout proof's remedy, appended to every
@@ -328,21 +324,15 @@ func envFromName(source corev1.EnvFromSource) string {
 // servedRuntimeInputs returns the runtime inputs the live operator
 // Deployment carries when it is exactly what the committed CSV
 // declares: the declared pod template spec with OLM's one fixed env
-// entry appended to every container (containers only — the pinned OLM
-// injects env into containers, never init containers), and with the
-// apiserver's defaulting applied to the compared fields. The defaults
-// are exactly the three the live apiserver adds to this bundle's
-// declaration — an omitted env fieldRef's apiVersion, a configMap
-// volume's defaultMode, and a projected serviceAccountToken's
-// expirationSeconds — read from the kube v1.36 defaults the clusters
-// run and observed on both live operator Deployments (PLAN §10
-// records the comparison). Every other defaultable field the compared
-// ones could carry — a secret, downwardAPI, or projected volume's own
-// defaultMode, a downward-API item's fieldRef, a source-less volume —
-// is explicit in the committed CSV or absent from it, so nothing else
-// is modeled: a field the apiserver defaults beyond the set above
-// makes a converged deployment differ, which fails the wait closed —
-// named, never silently forgiven.
+// entry appended to every container, and with the apiserver's
+// defaulting applied to the compared fields. The defaults are exactly
+// the three the live apiserver adds to this bundle's declaration — an
+// omitted env fieldRef's apiVersion, a configMap volume's defaultMode,
+// and a projected serviceAccountToken's expirationSeconds (PLAN §10
+// records the live comparison). Every other defaultable field is
+// explicit in the committed CSV or absent from it, so nothing else is
+// modeled: a field the apiserver defaults beyond the set above makes
+// a converged deployment differ, which fails the wait closed.
 func servedRuntimeInputs(declared *corev1.PodSpec, csvName string) corev1.PodSpec {
 	served := *declared.DeepCopy()
 	for i := range served.Containers {

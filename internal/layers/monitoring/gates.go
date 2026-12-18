@@ -16,9 +16,8 @@ import (
 	"github.com/stackrox/kind-ocp/internal/layers/monitoring/catalog"
 )
 
-// The custom resources the gates read, as resource paths: the kinds
-// have no typed Go types in this module, so the gates read them
-// through the dynamic client.
+// The custom resources the gates read, as resource paths (no typed Go
+// types in this module).
 var (
 	subscriptionGVR = schema.GroupVersionResource{
 		Group: "operators.coreos.com", Version: "v1alpha1", Resource: "subscriptions",
@@ -31,46 +30,33 @@ var (
 	}
 )
 
-// catalogIdentityEnv is the env name that carries the catalog content
-// identity in the catalog server pod's spec. The pod spec is
-// immutable, so the value is bound at creation and cannot be edited
-// onto a pod that was staged from different bytes.
+// catalogIdentityEnv carries the catalog content identity in the
+// catalog server pod's spec. The pod spec is immutable, so the value is
+// bound at creation and cannot be edited onto a pod staged from
+// different bytes.
 const catalogIdentityEnv = "KIND_OCP_CATALOG_SHA256"
 
 // refuseRetainedCatalogSourceImage is the install's first pre-apply
-// gate, read before the delivery gates: a live CatalogSource carrying
-// a spec.image the CatalogSource this layer renders does not. The
-// layer serves committed bytes through its own pod and points the
-// CatalogSource's spec.address at it, rendering no image — and a
-// server-side apply owns exactly the fields its render carries, so an
-// image another manager left on the live object survives every
-// re-apply. The pinned OLM v0.46.0 selects its image reconciler for a
-// grpc CatalogSource whenever spec.image is nonempty (read from its
-// registry-reconciler factory), and that reconciler runs its own
-// registry pod from the image — an image this repo never pinned or
-// verified — while listing and deleting catalog pods by the
-// olm.catalogSource label, the very label the layer's serving pod
-// carries to pass OLM's ingress policy: the retained field does not
-// sit beside the layer's delivery, it makes OLM delete the delivery's
-// server and run unpinned content. OLM's connection code still honors
-// the explicit address, so this is not a claim that resolution
-// follows the foreign registry — the harm is the unpinned pod
-// execution and the label-selected removal. Only a nonempty value is
-// refused: the empty string selects the address reconciler and
-// changes nothing. The gate runs before the delivery gates because
-// the wreckage OLM leaves behind — the layer's server deleted — would
-// otherwise be reported by them as the finding, naming the symptom
-// instead of the field that caused it. The refusal reports the object
-// and the field, never the image value, which is another manager's
-// content. The remedy is the config gate's: whoever manages the field
-// removes it in place and re-runs create, or the cluster is deleted
-// and re-created.
+// gate: a live CatalogSource carrying a spec.image the CatalogSource
+// this layer renders does not. A server-side apply owns exactly the
+// fields its render carries, so an image another manager left survives
+// every re-apply — and the pinned OLM selects its image reconciler for
+// a grpc CatalogSource whenever spec.image is nonempty, running its own
+// registry pod from an image this repo never pinned or verified, while
+// listing and deleting catalog pods by the olm.catalogSource label the
+// layer's serving pod carries: the retained field makes OLM delete the
+// layer's catalog server and run unpinned content beside it. Only a
+// nonempty value is refused. The gate runs before the delivery gates
+// because the wreckage OLM leaves behind would otherwise be reported by
+// them as the finding, naming the symptom instead of the field that
+// caused it. The refusal reports the object and the field, never the
+// image value, which is another manager's content.
 func refuseRetainedCatalogSourceImage(ctx context.Context, dyn dynamic.Interface) error {
 	source, err := dyn.Resource(catalogSourceGVR).Namespace(catalogNamespace).Get(ctx, catalogSourceName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			// No CatalogSource: the fresh install, or a cluster whose
-			// install was cleaned — nothing retained to refuse.
+			// No CatalogSource: the fresh install — nothing retained to
+			// refuse.
 			return nil
 		}
 		return fmt.Errorf("reading the %s CatalogSource: %w", catalogSourceName, err)
@@ -84,9 +70,7 @@ func refuseRetainedCatalogSourceImage(ctx context.Context, dyn dynamic.Interface
 // retainedCatalogSourceImageFinding reports the way a present
 // CatalogSource carries a spec.image the CatalogSource this layer
 // renders does not; "" when it carries none. Shared by the pre-apply
-// gate and Verify, so the two readings cannot drift apart. The
-// finding never reports the image value, which is another manager's
-// content.
+// gate and Verify, so the two readings cannot drift apart.
 func retainedCatalogSourceImageFinding(source *unstructured.Unstructured) string {
 	image, found, err := unstructured.NestedString(source.Object, "spec", "image")
 	if err != nil {
@@ -101,23 +85,19 @@ func retainedCatalogSourceImageFinding(source *unstructured.Unstructured) string
 
 // verifyCatalogBinding is the install's supply-chain gate: a reused
 // catalog delivery must be verifiably bound to the bytes this run
-// assembled, before anything is applied. Readiness alone proves
-// nothing about the bytes being served — a subPath mount is a
-// snapshot the kubelet never refreshes, and a same-version bundle
-// respin keeps the CSV and Deployment names every later wait checks —
-// so the verifiable binding is exactly the pair the install itself
-// renders: an immutable ConfigMap, whose data the API server will not
-// change under a running server, and the stream's SHA-256 in the
-// pod's immutable spec. A pod carrying no identity or a foreign one,
-// a mutable ConfigMap, different bytes, or a pod whose ConfigMap is
-// gone is refused with the one remedy that is always safe. When both
-// catalog objects are gone, that shape alone is not a fresh install:
-// the gate reads the install's own OLM objects and refuses a
-// surviving one, because an install whose catalog vanished can no
-// longer be traced to the bytes it resolved from. The gate runs
-// before the first apply, so a refusal changes nothing on the cluster
-// and an apply can never relabel an old snapshot as the current
-// catalog (PLAN §11).
+// assembled, before anything is applied. Readiness alone proves nothing
+// about the bytes being served — a subPath mount is a snapshot the
+// kubelet never refreshes, and a same-version bundle respin keeps the
+// CSV and Deployment names every later wait checks — so the verifiable
+// binding is the pair the install itself renders: an immutable
+// ConfigMap and the stream's SHA-256 in the pod's immutable spec. When
+// both catalog objects are gone, that shape alone is not a fresh
+// install: the gate reads the install's own OLM objects and refuses a
+// surviving one (requireNoSurvivingInstall), because an install whose
+// catalog vanished can no longer be traced to the bytes it resolved
+// from. The gate runs before the first apply, so a refusal changes
+// nothing on the cluster and an apply can never relabel an old snapshot
+// as the current catalog (PLAN §11).
 func verifyCatalogBinding(ctx context.Context, client *kube.Client, assembled *catalog.Assembled) error {
 	pod, podErr := client.Clientset.CoreV1().Pods(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
 	if podErr != nil && !apierrors.IsNotFound(podErr) {
@@ -144,10 +124,10 @@ func verifyCatalogBinding(ctx context.Context, client *kube.Client, assembled *c
 	return nil
 }
 
-// podIdentityFinding reports the way a present catalog server pod
-// fails to bind to the bytes this run assembled, through the content
-// identity in its immutable spec; "" when it binds. Shared by the
-// pre-apply gate and Verify, so the two readings cannot drift apart.
+// podIdentityFinding reports the way a present catalog server pod fails
+// to bind to the bytes this run assembled, through the content identity
+// in its immutable spec; "" when it binds. Shared by the pre-apply gate
+// and Verify.
 func podIdentityFinding(pod *corev1.Pod, assembled *catalog.Assembled) string {
 	identity := catalogIdentity(pod)
 	if identity == assembled.StreamSHA256 {
@@ -160,16 +140,15 @@ func podIdentityFinding(pod *corev1.Pod, assembled *catalog.Assembled) string {
 }
 
 // configMapGoneFinding names the one absence a present catalog server
-// pod can be left in: its ConfigMap deleted, so what the pod serves
-// can no longer be traced to any bytes. Shared by the pre-apply gate
-// and Verify.
+// pod can be left in: its ConfigMap deleted, so what the pod serves can
+// no longer be traced to any bytes. Shared by the pre-apply gate and
+// Verify.
 func configMapGoneFinding() string {
 	return fmt.Sprintf("the catalog server pod %s/%s exists, but its catalog ConfigMap is gone — what the pod serves can no longer be traced to any bytes", catalogNamespace, catalogServerName)
 }
 
-// configMapFindings reports every way a present catalog ConfigMap
-// fails to bind to the bytes this run assembled: mutability first
-// (its content could have changed under the running server), then
+// configMapFindings reports every way a present catalog ConfigMap fails
+// to bind to the bytes this run assembled: mutability first, then
 // content drift. Shared by the pre-apply gate and Verify; the gate
 // refuses at the first, Verify reports all.
 func configMapFindings(configMap *corev1.ConfigMap, assembled *catalog.Assembled) []string {
@@ -185,18 +164,13 @@ func configMapFindings(configMap *corev1.ConfigMap, assembled *catalog.Assembled
 
 // requireNoSurvivingInstall settles the one shape the catalog pair
 // cannot speak to: both catalog objects gone. That is what a fresh
-// cluster looks like — and also what a cluster looks like whose
-// catalog was deleted out from under a live install, whose
-// Subscription stayed resolved, whose CSV stayed Succeeded, and whose
-// Deployment stayed rolled out: every later wait would be satisfied
-// by the old objects on names alone, and a run that staged a fresh
-// catalog beside them would report the old install as converged. The
-// install's own OLM objects are therefore read as the evidence before
-// the fresh-install shape is allowed: the Subscription this layer
-// renders and the CSV the committed catalog publishes are exactly the
-// objects a surviving install leaves behind, so either one existing
-// is the delete-and-recreate refusal. Both absent is the fresh
-// install, and passes.
+// cluster looks like — and also what a cluster looks like whose catalog
+// was deleted out from under a live install, whose Subscription stayed
+// resolved, whose CSV stayed Succeeded, and whose Deployment stayed
+// rolled out: every later wait would be satisfied by the old objects on
+// names alone. The install's own OLM objects are therefore read as the
+// evidence before the fresh-install shape is allowed: either one
+// existing is the delete-and-recreate refusal.
 func requireNoSurvivingInstall(ctx context.Context, dyn dynamic.Interface, assembled *catalog.Assembled) error {
 	_, subErr := dyn.Resource(subscriptionGVR).Namespace(proofNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
 	if subErr != nil && !apierrors.IsNotFound(subErr) {
@@ -215,35 +189,26 @@ func requireNoSurvivingInstall(ctx context.Context, dyn dynamic.Interface, assem
 	return nil
 }
 
-// refuseRetainedSubscriptionConfig is the install's second pre-apply
-// gate on a reused cluster: a live Subscription carrying a
-// spec.config the Subscription this layer renders does not. OLM
-// injects a Subscription config into the operator Deployment it
-// renders — merging env into every container and replacing the CSV's
-// values by name (read from the pinned OLM v0.46.0's deployment
-// renderer and its merge), and injecting envFrom sources, volumes,
-// and volume mounts beside them, each independently — and a retained
-// config is the one field that could make the operator run inputs
-// the committed catalog never vouched for while every wait still
-// reported the CSV's own names: a server-side apply owns exactly the
-// fields its render carries, so a field this run does not render
-// survives every re-apply. The gate reads presence only, and the
-// refusal reports the object and the field — never the config's
-// contents, which are another manager's and may carry
-// credential-bearing values (a proxy env). The remedy is the image
-// gate's: whoever manages the field removes it in place and re-runs
-// create, or the cluster is deleted and re-created. The re-run cannot
-// mistake the still-injected Deployment for a converged rollout: OLM
-// re-renders the operator Deployment once the field is gone (its
-// deployment-spec-hash check no longer matches), and the rollout
-// proof refuses a Deployment whose runtime inputs still carry the
-// injection until that re-render lands.
+// refuseRetainedSubscriptionConfig is the install's third pre-apply
+// gate on a reused cluster: a live Subscription carrying a spec.config
+// the Subscription this layer renders does not. OLM injects a
+// Subscription config into the operator Deployment it renders — merging
+// env into every container and replacing the CSV's values by name, and
+// injecting envFrom sources, volumes, and volume mounts beside them,
+// each independently — so a retained config is the one field that could
+// make the operator run inputs the committed catalog never vouched for
+// while every wait still reported the CSV's own names. The gate reads
+// presence only, and the refusal reports the object and the field —
+// never the config's contents, which are another manager's and may
+// carry credential-bearing values. OLM re-renders the operator
+// Deployment once the field is gone, and the rollout proof refuses a
+// Deployment still carrying the injection until that re-render lands.
 func refuseRetainedSubscriptionConfig(ctx context.Context, dyn dynamic.Interface) error {
 	sub, err := dyn.Resource(subscriptionGVR).Namespace(proofNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			// No Subscription: the fresh install, or a cluster whose
-			// install was cleaned — nothing retained to refuse.
+			// No Subscription: the fresh install — nothing retained to
+			// refuse.
 			return nil
 		}
 		return fmt.Errorf("reading the %s Subscription: %w", subscriptionName, err)

@@ -1,15 +1,10 @@
 package serviceca
 
-// The layer's Verify: the read-only postconditions (both Deployments
-// Available with their rollout complete and at least one available
-// replica each, on the pinned image, the ClusterOperator's explicit
-// verdict, the published CA bundle a valid in-window CA) and the live
-// annotation-contract proof — a fixture namespace this check creates,
-// proves the two annotation halves in, and removes, with a leftover
-// sweep for the runs that were interrupted before they could. The
-// probe is Verify's one transient mutation; everything it leaves is
-// deleted within the check, and a cleanup failure is an error, never
-// a PASS.
+// The layer's Verify: read-only postconditions plus the live
+// annotation-contract probe in a fixture namespace this check creates
+// and removes (with a leftover sweep for interrupted runs). The probe
+// is Verify's one transient mutation; a cleanup failure is an error,
+// never a PASS.
 
 import (
 	"context"
@@ -30,23 +25,19 @@ import (
 
 // Wait budgets for Verify. Fixed constants, not settings (AC-3.1).
 const (
-	// readTimeout bounds Verify's read-only checks.
 	readTimeout = 2 * time.Minute
 
-	// probeTimeout bounds the contract probe: the fixture namespace
-	// create, the secret-mint and bundle-inject waits, and the
-	// leftover sweep before them.
+	// probeTimeout bounds the contract probe: fixture namespace create,
+	// the secret-mint and bundle-inject waits, and the leftover sweep.
 	probeTimeout = 5 * time.Minute
 
-	// cleanupTimeout bounds the fixture namespace's removal wait —
-	// the proof that the check left no state behind.
+	// cleanupTimeout bounds the fixture namespace's removal wait.
 	cleanupTimeout = 2 * time.Minute
 )
 
 // The fixture's names, all inside the token-named namespace the check
-// creates and removes. The Service and ConfigMap names are fixed; the
-// namespace name carries the run's token, so no two runs share state
-// and a crashed run cannot wedge the next one.
+// creates and removes. The namespace name carries the run's token, so
+// no two runs share state and a crashed run cannot wedge the next.
 const (
 	probeLabelKey  = "service-ca.kind-ocp.io/verify"
 	probeService   = "verify"
@@ -57,18 +48,14 @@ const (
 )
 
 // Verify checks the layer's postconditions and mutates nothing that
-// outlives the check: both Deployments Available with their rollout
-// complete and at least one available replica each, on exactly the
-// effective image — the override where one is configured, the
-// compiled pin otherwise — the ClusterOperator reporting Available=True
-// and Degraded=False
-// (explicitly — an absent or Unknown Degraded is not health), the
-// published CA bundle a parseable CA inside its validity window, and
-// the annotation contract proven live — an annotated Service's minted
-// secret cryptographically chaining to the published CA, an annotated
-// ConfigMap's injected bundle anchoring it — in a fixture namespace
-// the check removes before returning. With a cluster instance
-// binding, the probe refuses to run against any other instance.
+// outlives the check: both Deployments rolled out with an available
+// replica, on exactly the effective image; the ClusterOperator
+// reporting Available=True and Degraded=False explicitly (an absent
+// or Unknown Degraded is not health); the published CA bundle valid
+// and in-window; and the annotation contract proven live — an
+// annotated Service's minted secret chaining to the published CA, an
+// annotated ConfigMap's injected bundle anchoring it. With a cluster
+// instance binding, the probe refuses any other instance.
 func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	return l.verify(ctx, env, readTimeout)
 }
@@ -76,10 +63,9 @@ func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 // verify is Verify with an explicit read budget, so the bounded-read
 // regression test can drive it short.
 func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Duration) error {
-	// The effective image comes from the same settings Apply decoded
-	// (both Envs carry the resolved config), so Verify asserts what
-	// the create ran — an overridden cluster verified without its
-	// override fails naming the drift.
+	// Verify asserts what the create ran: the same settings decode, so
+	// an overridden cluster verified without its override fails naming
+	// the drift.
 	s, err := decodeSettings(env)
 	if err != nil {
 		return err
@@ -103,10 +89,9 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Durat
 	caPEM, caProblem := checkPublishedCA(readCtx, client)
 	add(caProblem)
 
-	// The mutating part of this check is bound to the cluster instance
-	// the embedding validated, exactly as in scc-admission and
-	// route-shim: a kubeconfig replaced after that check would turn
-	// the probe into a mutation of an unverified cluster.
+	// The mutating probe is bound to the cluster instance the
+	// embedding validated: a kubeconfig replaced after that check
+	// would turn the probe into a mutation of an unverified cluster.
 	if env.ClusterInstanceID != "" {
 		live, err := kube.ClusterInstanceID(readCtx, client.Clientset)
 		if err != nil {
@@ -129,22 +114,15 @@ func (l Layer) verify(ctx context.Context, env layers.Env, readBudget time.Durat
 }
 
 // checkDeployment reads one of the layer's Deployments and returns ""
-// when it is Available, its current generation's rollout complete, at
-// least one of its replicas available, and its named container running
-// exactly the effective image, or the failure named. Rollout
-// completion is part of the image check's evidence: mid-rollout the
-// Available condition is carried by the old template's replicas, so a
-// Deployment whose spec carries the pin can report Available while the
-// previous image still serves — only a completed rollout makes the
-// image-reference check a statement about what runs. The positive
-// available-replica count is a gate of its own because a Deployment
-// scaled to zero reports both a completed rollout and Available (zero
-// available satisfies zero desired — the deployment controller writes
-// MinimumReplicasAvailable at 0 ≥ 0) — valid Kubernetes, but not a
-// running service-ca, so it is refused, not probed. The image check is
-// the drift gate: the probe and every consumer trust what runs, and a
-// Deployment running a different reference than this configuration
-// pins is refused, not probed.
+// when it is Available, its rollout complete, at least one replica
+// available, and its named container running exactly the effective
+// image. Rollout completion is part of the image check's evidence:
+// mid-rollout the Available condition is carried by the old
+// template's replicas. The replica count is a gate of its own because
+// a Deployment scaled to zero reports both a completed rollout and
+// Available — valid Kubernetes, but not a running service-ca. The
+// image check is the drift gate: a Deployment running a different
+// reference than this configuration pins is refused, not probed.
 func checkDeployment(ctx context.Context, client *kube.Client, namespace, name, containerName, wantImage string) string {
 	ref := namespace + "/" + name
 	d, err := client.Clientset.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -174,8 +152,7 @@ func checkDeployment(ctx context.Context, client *kube.Client, namespace, name, 
 }
 
 // checkClusterOperator reads the ClusterOperator's conditions and
-// returns "" when the operator's own verdict is Available=True with
-// Degraded=False explicitly, or the failure named.
+// returns "" when the operator's verdict is healthy.
 func checkClusterOperator(ctx context.Context, client *kube.Client) string {
 	conditions, err := readClusterOperatorConditions(ctx, client)
 	if err != nil {
@@ -189,7 +166,7 @@ func checkClusterOperator(ctx context.Context, client *kube.Client) string {
 
 // checkPublishedCA reads the CA bundle the operator publishes and
 // returns its bytes with "" when every certificate in it is a CA
-// inside its validity window, or "" bytes with the failure named.
+// inside its validity window.
 func checkPublishedCA(ctx context.Context, client *kube.Client) ([]byte, string) {
 	cm, err := client.Clientset.CoreV1().ConfigMaps(OperandNamespace).Get(ctx, SigningCABundleConfigMap, metav1.GetOptions{})
 	if err != nil {
@@ -215,15 +192,12 @@ func checkPublishedCA(ctx context.Context, client *kube.Client) ([]byte, string)
 	return caPEM, ""
 }
 
-// newProbeToken mints one run's token: the label value that marks the
-// fixture namespace this run owns, and the suffix its name derives. A
-// var so the tests can pin a known token and plant namespaces at the
-// probe's names.
+// newProbeToken mints one run's token. A var so the tests can pin a
+// known token and plant namespaces at the probe's names.
 var newProbeToken = probeToken
 
 // probeToken returns eight lowercase hex characters — four random
-// bytes hex-encoded, with a clock-derived fallback (crypto/rand does
-// not fail on the platforms kind-ocp runs on).
+// bytes hex-encoded, with a clock-derived fallback.
 func probeToken() string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -237,9 +211,8 @@ func probeToken() string {
 func probeNamespaceName(token string) string { return probePrefix + token }
 
 // validProbeToken reports whether token is a shape probeToken can
-// mint: exactly eight lowercase hex characters. A label value no run
-// could have minted keeps its namespace out of the sweep even at the
-// reserved name.
+// mint: exactly eight lowercase hex characters. A value no run could
+// have minted keeps its namespace out of the sweep.
 func validProbeToken(token string) bool {
 	if len(token) != 8 {
 		return false
@@ -253,19 +226,15 @@ func validProbeToken(token string) bool {
 }
 
 // runContractProbe proves the annotation contract live from a fixture
-// namespace this run creates: the annotated Service's named secret
-// with a certificate chaining to the published CA, and the annotated
-// ConfigMap's injected CA bundle anchoring it. The namespace is
-// removed before the probe returns — a failure at any step still
-// cleans up, and a cleanup failure fails the probe alongside the
-// probe's own failure.
+// namespace this run creates and removes before returning; a cleanup
+// failure fails the probe alongside the probe's own failure.
 func runContractProbe(ctx context.Context, client *kube.Client, caPEM []byte, budget time.Duration) error {
 	probeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
-	// Leftovers from an interrupted run carry the probe label; they
-	// go before anything is created, so a crashed check cannot wedge
-	// the next one — but only the ones no live run can still own.
+	// Leftovers from an interrupted run carry the probe label; they go
+	// before anything is created — but only the ones no live run can
+	// still own.
 	if err := cleanLeftoverNamespaces(probeCtx, client, budget); err != nil {
 		return fmt.Errorf("the annotation-contract probe: %w", err)
 	}
@@ -280,8 +249,7 @@ func runContractProbe(ctx context.Context, client *kube.Client, caPEM []byte, bu
 	}
 	// The create-returned UID is the cleanup's whole authority: the
 	// delete goes out under it as a precondition, so a name reused by
-	// anyone else between the create and the delete is never removed
-	// here.
+	// anyone else between create and delete is never removed here.
 	cleanup := func() error {
 		return deleteNamespaceAndWait(ctx, client, namespace, created.UID)
 	}
@@ -299,9 +267,7 @@ func runContractProbe(ctx context.Context, client *kube.Client, caPEM []byte, bu
 }
 
 // proveContractIn drives the two annotation halves in one fixture
-// namespace: the annotated Service and ConfigMap, the minted secret
-// verified against the published CA, and the injected bundle verified
-// as that CA and as the anchor of the minted certificate.
+// namespace and verifies both against the published CA.
 func proveContractIn(ctx context.Context, client *kube.Client, namespace string, caPEM []byte) error {
 	if _, err := client.Clientset.CoreV1().Services(namespace).Create(ctx, &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -386,17 +352,13 @@ func waitForInjectedBundle(ctx context.Context, client *kube.Client, namespace s
 	return injected, err
 }
 
-// deleteNamespaceAndWait removes the fixture namespace under the UID
-// its create returned and waits until that instance no longer serves
-// under the name — a DELETE call's return is a request, not a result,
-// and the proof the check left no state behind is a read. Both steps
-// run under a fresh deadline of their own, detached from the caller's
-// cancellation: the cleanup's whole point is that a caller whose
-// budget expired or who canceled after the create succeeded must not
-// strand the fixture namespace — the age-gated sweep would recover it
-// only at some later run. Bounded, not unbounded: its own
-// cleanupTimeout deadline still applies, and the delete keeps the UID
-// precondition.
+// deleteNamespaceAndWait removes the fixture namespace under its
+// create-returned UID and waits until that instance is gone — a
+// DELETE's return is a request, not a result. It runs under a fresh
+// deadline detached from the caller's cancellation: a caller whose
+// budget expired must not strand the fixture namespace (the
+// age-gated sweep would recover it only at some later run), but its
+// own cleanupTimeout still applies.
 func deleteNamespaceAndWait(ctx context.Context, client *kube.Client, namespace string, uid types.UID) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
@@ -412,9 +374,8 @@ func deleteNamespaceAndWait(ctx context.Context, client *kube.Client, namespace 
 }
 
 // deleteNamespace issues one UID-preconditioned namespace delete.
-// NotFound is success (the namespace is gone); a Conflict means the
-// name no longer serves the UID this run created — never removed
-// here, and the caller names it.
+// NotFound is success; a Conflict means the name no longer serves the
+// UID this run created.
 func deleteNamespace(ctx context.Context, client *kube.Client, namespace string, uid types.UID) error {
 	err := client.Clientset.CoreV1().Namespaces().Delete(ctx, namespace, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &uid},
@@ -426,23 +387,13 @@ func deleteNamespace(ctx context.Context, client *kube.Client, namespace string,
 }
 
 // cleanLeftoverNamespaces removes the fixture namespaces of runs that
-// were interrupted before their cleanup: the sweep takes a namespace
-// only when all of these hold —
-//
-//   - it carries the probe label, whose value is a well-formed token
-//     (eight lowercase hex characters, the only shapes probeToken
-//     mints);
-//   - its name is the reserved name its own label value derives,
-//     probeNamespaceName(token) — the label alone is not ownership,
-//     any workload may carry it;
-//   - it is older than one run's whole possible lifetime, so it
-//     belongs to a run that crashed or was interrupted, never to a
-//     concurrent one, whose namespace is fresh;
-//   - its delete carries the UID the listing read, so a name reused
-//     between the list and the delete is never removed here.
-//
-// The sweep is bounded by the caller's budget and stopped by its
-// cancellation.
+// were interrupted before their cleanup. A namespace is taken only
+// when it carries the probe label with a well-formed token, its name
+// is the reserved name that token derives (the label alone is not
+// ownership — any workload may carry it), it is older than one run's
+// whole possible lifetime (so never a concurrent run's), and its
+// delete carries the UID the listing read. The sweep is bounded by
+// the caller's budget and stopped by its cancellation.
 func cleanLeftoverNamespaces(ctx context.Context, client *kube.Client, budget time.Duration) error {
 	staleBefore := time.Now().Add(-(max(budget, probeTimeout) + cleanupTimeout))
 	list, err := client.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: probeLabelKey})
@@ -456,8 +407,7 @@ func cleanLeftoverNamespaces(ctx context.Context, client *kube.Client, budget ti
 		}
 		if err := deleteNamespace(ctx, client, ns.Name, ns.UID); err != nil {
 			if apierrors.IsConflict(err) {
-				// The name no longer serves the UID the listing read;
-				// not this sweep's to take.
+				// The name no longer serves the UID the listing read.
 				continue
 			}
 			return fmt.Errorf("removing the leftover %s fixture namespace: %w", ns.Name, err)

@@ -70,8 +70,7 @@ func main() {
 }
 
 // run is one whole regeneration: it owns the pinned crane's private
-// workspace for the run — created first, removed by a deferred cleanup,
-// so every path out of the run removes it.
+// workspace for the run — created first, removed by a deferred cleanup.
 func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()
@@ -181,16 +180,16 @@ func run() error {
 	return nil
 }
 
-// verifyTagDigest re-resolves one rewrite pin's floating tag and
-// refuses a tag that no longer resolves to the recorded digest: a
-// same-tag change is a respin, and rewriting against it would commit
-// bytes the recorded pin does not describe.
+// re-resolves one rewrite pin's floating tag and refuses a tag that no
+// longer resolves to the recorded digest: a same-tag change is a respin,
+// and rewriting against it would commit bytes the recorded pin does not
+// describe.
 func verifyTagDigest(ctx context.Context, runner crane.Runner, pin monitoringpins.ImagePin) error {
 	return verifyExactTagDigest(ctx, runner, pin.Floating, pin.Digest)
 }
 
-// verifyExactTagDigest re-resolves one floating tag and requires it to
-// resolve to the given digest.
+// Re-resolves one floating tag and requires it to resolve to the given
+// digest.
 func verifyExactTagDigest(ctx context.Context, runner crane.Runner, floating, digest string) error {
 	body, err := runner(ctx, nil, "digest", floating)
 	if err != nil {
@@ -203,20 +202,17 @@ func verifyExactTagDigest(ctx context.Context, runner crane.Runner, floating, di
 	return nil
 }
 
-// digestOf extracts the digest suffix of one digest-pinned reference.
 func digestOf(ref string) string {
 	_, digest, _ := strings.Cut(ref, "@")
 	return digest
 }
 
-// exportBundleManifests returns the bundle image's /manifests files.
 // The OperatorHub bundle feed publishes single-platform images, so
-// unlike the CO proof's bundle there is no cross-platform comparison
-// to make: the manifest is hash-bound to the pin, its media type must
-// be one of the concrete image-manifest types (never a nested index
-// or a schema-1 shape), and the image is pulled by the exact pinned
-// digest — the bundle is a content source, and its YAML manifests are
-// platform-independent bytes.
+// unlike the CO proof's bundle there is no cross-platform comparison to
+// make: the manifest is hash-bound to the pin, its media type must be
+// one of the concrete image-manifest types, and the image is pulled by
+// the exact pinned digest — the bundle is a content source, and its
+// YAML manifests are platform-independent bytes.
 func exportBundleManifests(ctx context.Context, runner crane.Runner, image string) (map[string][]byte, error) {
 	if err := crane.VerifyImageManifest(ctx, runner, image); err != nil {
 		return nil, err
@@ -231,11 +227,11 @@ func exportBundleManifests(ctx context.Context, runner crane.Runner, image strin
 	return files, nil
 }
 
-// rewriteManifests replaces every floating reference the rewrite table
-// records with its digest, wherever it appears in the bundle
-// manifests. A floating reference the table does not record is left
-// as it is — the shared validator refuses it, so an upstream shape
-// change fails loudly instead of silently half-rewritten.
+// Replaces every floating reference the rewrite table records with its
+// digest, wherever it appears in the bundle manifests. A floating
+// reference the table does not record is left as it is — the shared
+// validator refuses it, so an upstream shape change fails loudly
+// instead of silently half-rewritten.
 func rewriteManifests(manifests map[string][]byte, pins []monitoringpins.ImagePin) (map[string][]byte, error) {
 	rewritten := make(map[string][]byte, len(manifests))
 	for name, content := range manifests {
@@ -247,10 +243,9 @@ func rewriteManifests(manifests map[string][]byte, pins []monitoringpins.ImagePi
 			rewritten[name] = bytes.ReplaceAll(rewritten[name], []byte(pin.Floating), []byte(pin.DigestRef()))
 		}
 	}
-	// Every pin must have matched somewhere: a pin whose floating
-	// reference the bundle no longer carries is a pin the committed
-	// content cannot reach, and keeping it would let the table and the
-	// content drift apart silently.
+	// Every pin must have matched somewhere: keeping a pin the content
+	// cannot reach would let the table and the content drift apart
+	// silently.
 	for _, pin := range pins {
 		found := false
 		for _, content := range rewritten {
@@ -266,18 +261,14 @@ func rewriteManifests(manifests map[string][]byte, pins []monitoringpins.ImagePi
 	return rewritten, nil
 }
 
-// scopeOperatorWatch inserts the watch-scope argument as the next
-// sequence entry beside the reloader argument line — the one line
-// the pinned bundle's CSV is known to carry — so the committed
-// content is the bundle's manifests plus the scoping,
-// byte-for-byte. The splice is checked: the reloader argument line
-// must appear exactly once across the manifest set, and the inserted
-// line copies its indentation. Every structural question beyond the
-// anchor — which manifest is the CSV, how many containers it
-// declares, what arguments they carry — is the shared validator's,
-// which run() calls on the result before anything is written: a
-// bundle whose operator container does not carry the expected
-// three-argument shape fails there, loudly.
+// Inserts the watch-scope argument as the next sequence entry beside
+// the reloader argument line — the one line the pinned bundle's CSV is
+// known to carry — so the committed content is the bundle's manifests
+// plus the scoping, byte-for-byte. The reloader line must appear
+// exactly once across the manifest set, and the inserted line copies
+// its indentation. Every structural question beyond the anchor is the
+// shared validator's, which run() calls on the result before anything
+// is written.
 func scopeOperatorWatch(manifests map[string][]byte) (map[string][]byte, error) {
 	anchor := []byte("- " + catalog.ReloaderArgPrefix)
 	file, at, indent := "", -1, ""

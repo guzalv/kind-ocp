@@ -26,8 +26,8 @@ var prometheusGVR = schema.GroupVersionResource{
 }
 
 // waitForCatalogServer waits for the layer's catalog server pod to
-// report Ready — the readiness probe is the gRPC health check, so
-// Ready is the first moment the catalog is actually servable.
+// report Ready — the readiness probe is the gRPC health check, so Ready
+// is the first moment the catalog is actually servable.
 func waitForCatalogServer(ctx context.Context, cs kubernetes.Interface, timeout time.Duration) error {
 	return kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("the catalog server pod %s/%s becoming Ready", catalogNamespace, catalogServerName),
@@ -44,10 +44,9 @@ func waitForCatalogServer(ctx context.Context, cs kubernetes.Interface, timeout 
 		})
 }
 
-// podReady reports whether the pod reports its PodReady condition
-// True — the readiness probe's verdict, so only a Ready pod is
-// serving. Shared by the install's wait and Verify, so the two
-// readings cannot drift apart.
+// podReady reports the pod's PodReady condition — the readiness probe's
+// verdict, shared by the install's wait and Verify so the two readings
+// cannot drift apart.
 func podReady(pod *corev1.Pod) bool {
 	for i := range pod.Status.Conditions {
 		cond := pod.Status.Conditions[i]
@@ -77,13 +76,12 @@ func podObservation(pod *corev1.Pod) string {
 	return b.String()
 }
 
-// waitForResolvedCSV waits for the Subscription to resolve exactly
-// the CSV the committed catalog publishes, and returns that CSV's
-// name. The catalog's single channel entry names that CSV and no
-// other, so a currentCSV naming anything else is not this catalog
-// resolving — it is a leftover Subscription from another bundle on a
-// reused cluster, or an assembly defect — and the wait fails naming
-// both names rather than installing something adjacent.
+// waitForResolvedCSV waits for the Subscription to resolve exactly the
+// CSV the committed catalog publishes, and returns that CSV's name. The
+// catalog's single channel entry names that CSV and no other, so a
+// currentCSV naming anything else is a leftover Subscription from
+// another bundle or an assembly defect, and the wait fails naming both
+// names rather than installing something adjacent.
 func waitForResolvedCSV(ctx context.Context, dyn dynamic.Interface, expected string, timeout time.Duration) (string, error) {
 	var csv string
 	err := kube.WaitForCondition(ctx, timeout,
@@ -102,11 +100,10 @@ func waitForResolvedCSV(ctx context.Context, dyn dynamic.Interface, expected str
 
 // resolveCSV is one resolution observation: the Subscription's
 // currentCSV once it names the CSV the committed catalog publishes and
-// that CSV exists in the proof namespace — OLM sets currentCSV when it
-// resolves the Subscription and creates the CSV right after, so both
-// orders of arrival are waited through — else nothing. A currentCSV
-// naming any other CSV is an observation naming both names, never a
-// resolution: the install refuses to adopt a CSV the committed
+// that CSV exists (OLM sets currentCSV when it resolves and creates the
+// CSV right after, so both orders of arrival are waited through). A
+// currentCSV naming any other CSV is an observation naming both names,
+// never a resolution: the install refuses to adopt a CSV the committed
 // content does not name.
 func resolveCSV(ctx context.Context, dyn dynamic.Interface, expected string) (csv string, observation string) {
 	sub, err := dyn.Resource(subscriptionGVR).Namespace(proofNamespace).Get(ctx, subscriptionName, metav1.GetOptions{})
@@ -134,8 +131,7 @@ func resolveCSV(ctx context.Context, dyn dynamic.Interface, expected string) (cs
 
 // waitForCSVSucceeded waits for the named ClusterServiceVersion to
 // reach phase Succeeded. Fresh deadline by construction: this wait
-// starts only after the resolution wait returned, so it can never
-// inherit a spent budget.
+// starts only after the resolution wait returned.
 func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string, timeout time.Duration) error {
 	return kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("the %s CSV reaching phase Succeeded", csv),
@@ -162,55 +158,44 @@ func waitForCSVSucceeded(ctx context.Context, dyn dynamic.Interface, csv string,
 
 // operatorConditionEnv is the one env the pinned OLM adds to every
 // container of a Deployment it renders from a CSV — the
-// OperatorCondition the CSV can patch at run time, read from the
-// pinned OLM v0.46.0's deployment renderer: injected into containers
-// only, never init containers, appended after the CSV's own entries.
-// The renderer merges by name, replacing an env of that name whole —
-// value and valueFrom together; the committed CSV declares none, so
-// the expected side below is the append alone, and a future bundle
-// that declares one fails the wait closed until that merge is
-// modeled. Every other runtime input on the live Deployment must be
-// the committed CSV's declaration: OLM renders the deployment from
-// the CSV, and the other writers that can change a container's
-// image, args, env, envFrom, or volumeMounts, or the pod spec's
-// volumes — a Subscription config, whose fields OLM injects
-// independently of one another (read from the pinned OLM's
-// initializer), or a direct patch — are exactly what this proof
-// refuses.
+// OperatorCondition the CSV can patch at run time. Injected into
+// containers only (never init containers), appended after the CSV's own
+// entries; the renderer merges by name, replacing an env of that name
+// whole. The committed CSV declares none, so the expected side below is
+// the append alone, and a future bundle that declares one fails the
+// wait closed until that merge is modeled. Every other runtime input on
+// the live Deployment must be the committed CSV's declaration: the
+// other writers that can change one — a Subscription config (whose
+// fields OLM injects independently of one another) or a direct patch —
+// are exactly what this proof refuses.
 const operatorConditionEnv = "OPERATOR_CONDITION_NAME"
 
-// injectedInputRemedy is the rollout proof's remedy, appended to
-// every runtime-input difference the wait fails on. An injection
-// that arrived through a Subscription config since removed is
-// re-rendered away by OLM's next CSV reconcile, and the wait holds
-// through that window on its own. A field injected directly onto the
-// Deployment can outlive that reconcile: OLM's ordinary loop compares
-// the spec-hash label it wrote with the spec it would render, never
-// with the live object, and only its reinstall path — taken when it
-// observes the Deployment without minimum availability — re-renders
-// the Deployment and the injection with it. When the field persists,
-// whoever manages it must remove it in place and the run re-runs, or
-// the cluster is deleted and re-created.
+// injectedInputRemedy is the rollout proof's remedy, appended to every
+// runtime-input difference the wait fails on. An injection that arrived
+// through a Subscription config since removed is re-rendered away by
+// OLM's next CSV reconcile, and the wait holds through that window on
+// its own. A field injected directly onto the Deployment can outlive
+// that reconcile: OLM's ordinary loop compares the spec-hash label it
+// wrote with the spec it would render, never with the live object, and
+// only its reinstall path — taken when it observes the Deployment
+// without minimum availability — re-renders the Deployment and the
+// injection with it. When the field persists, whoever manages it must
+// remove it in place and the run re-runs, or the cluster is deleted and
+// re-created.
 const injectedInputRemedy = "; an injection that arrived through a Subscription config since removed is re-rendered away by OLM's next CSV reconcile, and this wait holds through that window; a field injected directly onto the Deployment can survive that reconcile — OLM's ordinary loop never compares the live object with the spec it would render — though OLM's reinstall path (taken when it observes the Deployment without minimum availability) re-renders the Deployment and the injection with it; when the field persists, have whoever manages it remove it in place and re-run create, or delete and re-create the cluster (kind-ocp delete removes the whole cluster)"
 
 // waitForOperatorDeployment waits until one CSV-declared Deployment is
-// both rolled out and running exactly the runtime inputs the
-// committed CSV declares: every container's image, command, args,
-// env, envFrom, and volume mounts, and the pod spec's volumes. These
-// are the fields through which code and content reach the operator
-// process — the args included, because this CSV carries the
-// config-reloader image inside them — and the fields a Subscription
-// config or a direct patch can change while every name-keyed wait
-// stays satisfied. Rollout completion alone proves the name and the
-// replica count, not any of that. Folding the comparison into the
-// wait covers OLM's re-render window: the wait holds until a
-// re-render rolls the difference away, and fails at its own bound
-// naming the field and the entry's name, never the contents — a value
-// on a live object is another manager's.
+// both rolled out and running exactly the runtime inputs the committed
+// CSV declares: every container's image, command, args, env, envFrom,
+// and volume mounts, and the pod spec's volumes. These are the fields
+// through which code and content reach the operator process — the args
+// included, because this CSV carries the config-reloader image inside
+// them — and the fields a Subscription config or a direct patch can
+// change while every name-keyed wait stays satisfied. Folding the
+// comparison into the wait covers OLM's re-render window, and the
+// failure names the field and the entry's name, never the contents.
 func waitForOperatorDeployment(ctx context.Context, cs kubernetes.Interface, deployment catalog.DeploymentSpec, csvName string, timeout time.Duration) error {
-	// The expected inputs are a pure function of the committed
-	// declaration, so they are built once here: every poll compares
-	// the live Deployment against the same expectation.
+	// Built once: every poll compares against the same expectation.
 	expected := servedRuntimeInputs(&deployment.Spec.Template.Spec, csvName)
 	return kube.WaitForCondition(ctx, timeout,
 		fmt.Sprintf("the %s Deployment rolling out with the committed CSV's runtime inputs", deployment.Name),
@@ -230,9 +215,9 @@ func waitForOperatorDeployment(ctx context.Context, cs kubernetes.Interface, dep
 		})
 }
 
-// podInputsDifference returns the first runtime-input difference
-// between the live pod spec and the expected one, naming the field and
-// the entry's name only.
+// podInputsDifference returns the first runtime-input difference between
+// the live pod spec and the expected one, naming the field and the
+// entry's name only.
 func podInputsDifference(expected, live *corev1.PodSpec) string {
 	if why := entriesDifference("volume", expected.Volumes, live.Volumes, volumeName); why != "" {
 		return "the pod spec " + why
@@ -247,11 +232,9 @@ func podInputsDifference(expected, live *corev1.PodSpec) string {
 // Deployment against the expected one. The comparison is ordered: the
 // pinned OLM preserves the CSV's container order when it renders, so
 // the first divergence names the injected, missing, or replaced
-// container. Each container's image, command, and args compare
-// exactly: the apiserver never defaults any of them, so the live
-// strings must be the CSV's own declaration — a settled image-only,
-// command-only, or arg-only drift is code or content the committed
-// catalog never vouched for.
+// container. Image, command, and args compare exactly — the apiserver
+// never defaults any of them, so a settled drift is code or content the
+// committed catalog never vouched for.
 func containersDifference(expected, live []corev1.Container, noun string) string {
 	if len(live) != len(expected) {
 		return fmt.Sprintf("the Deployment runs %d %s(s) where the committed CSV declares %d", len(live), noun, len(expected))
@@ -264,11 +247,9 @@ func containersDifference(expected, live []corev1.Container, noun string) string
 			return fmt.Sprintf("the %s %s carries a different image than the committed CSV declares", noun, expected[i].Name)
 		}
 		// The command compares as one field: the validator pins the
-		// declaration to the image's own entrypoint, so the expected
-		// list is empty by construction and any live entry is an
-		// injected override that changes the process invocation
-		// without changing the arguments. Semantic equality, so an
-		// absent field (nil) and an empty list read the same.
+		// declaration to the image's own entrypoint, so the expected list
+		// is empty and any live entry is an injected override. Semantic
+		// equality, so nil and an empty list read the same.
 		if !apiequality.Semantic.DeepEqual(expected[i].Command, live[i].Command) {
 			return fmt.Sprintf("the %s %s carries a different command than the committed CSV declares", noun, expected[i].Name)
 		}
@@ -289,17 +270,12 @@ func containersDifference(expected, live []corev1.Container, noun string) string
 }
 
 // entriesDifference names the first position at which the live entries
-// diverge from the expected ones, reporting entry names only, never
-// the entries' contents: a declared entry the live list does not
-// carry, an entry carried under a different name, an entry whose
-// definition differs from the declaration (an injected override that
-// replaced it), or an entry beyond the declaration (an injected
-// override that added it). The comparison is ordered — the pinned OLM
-// preserves the CSV's entry order when it renders, replacing values in
-// place and appending its additions — so the first divergence names
-// the injected or missing entry. An argument is reported by position
-// alone: args have no names, and the observation must not quote a
-// live value (another manager's, possibly credential-bearing).
+// diverge from the expected ones, reporting entry names only — never
+// the entries' contents: a live value is another manager's, possibly
+// credential-bearing. The comparison is ordered — the pinned OLM
+// preserves the CSV's entry order when it renders — so the first
+// divergence names the injected or missing entry. An argument is
+// reported by position alone: args have no names.
 func entriesDifference[T any](noun string, expected, live []T, nameOf func(T) string) string {
 	for i := range expected {
 		if i == len(live) {
@@ -320,10 +296,9 @@ func entriesDifference[T any](noun string, expected, live []T, nameOf func(T) st
 
 // argsDifference compares one container's arguments by position,
 // reporting the position alone: arguments have no names, and the
-// observation must not quote a live value (another manager's, possibly
-// credential-bearing). This CSV carries the config-reloader image
-// inside its args, so an argument drift is content the committed
-// catalog never vouched for.
+// observation must not quote a live value. This CSV carries the
+// config-reloader image inside its args, so an argument drift is
+// content the committed catalog never vouched for.
 func argsDifference(expected, live []string) string {
 	if len(live) != len(expected) {
 		return fmt.Sprintf("runs %d arguments where the committed CSV declares %d", len(live), len(expected))
@@ -336,17 +311,16 @@ func argsDifference(expected, live []string) string {
 	return ""
 }
 
-// envEntryName, volumeName, and volumeMountName name one entry of
-// their field — an env's name, a volume's name, a mount's volume
-// name — which is all the observation ever reports of a live entry.
+// envEntryName, volumeName, and volumeMountName name one entry of their
+// field — all the observation ever reports of a live entry.
 func envEntryName(env corev1.EnvVar) string  { return env.Name }
 func volumeName(volume corev1.Volume) string { return volume.Name }
 func volumeMountName(mount corev1.VolumeMount) string {
 	return mount.Name
 }
 
-// envFromName names one envFrom source by the object it references:
-// an envFrom entry has no name of its own, and the reference is its
+// envFromName names one envFrom source by the object it references: an
+// envFrom entry has no name of its own, and the reference is its
 // identity — the referenced object's name is metadata, not content.
 func envFromName(source corev1.EnvFromSource) string {
 	switch {
@@ -362,16 +336,12 @@ func envFromName(source corev1.EnvFromSource) string {
 // servedRuntimeInputs returns the runtime inputs the live operator
 // Deployment carries when it is exactly what the committed CSV
 // declares: the declared pod template spec with OLM's one fixed env
-// entry appended to every container (containers only — the pinned OLM
-// injects env into containers, never init containers). Nothing else
-// is modeled: the committed CSV declares no command, no volumes, no
-// volume mounts, no envFrom, no init containers, and no fieldRef
-// envs, and
-// the apiserver adds nothing to the Deployment template's compared
-// fields (verified against the live operator Deployment the pin was
-// staged from, PLAN §11). A field the apiserver defaults beyond that
-// set makes a converged deployment differ, which fails the wait
-// closed — named, never silently forgiven.
+// entry appended to every container. Nothing else is modeled: the
+// committed CSV declares no command, volumes, volume mounts, envFrom,
+// init containers, or fieldRef envs, and the apiserver adds nothing to
+// the compared fields (verified against the live operator Deployment,
+// PLAN §11). A field the apiserver defaults beyond that set makes a
+// converged deployment differ, which fails the wait closed.
 func servedRuntimeInputs(declared *corev1.PodSpec, csvName string) corev1.PodSpec {
 	served := *declared.DeepCopy()
 	for i := range served.Containers {
@@ -413,8 +383,7 @@ func waitForPrometheusAvailable(ctx context.Context, dyn dynamic.Interface, time
 		})
 }
 
-// queryResult is the Prometheus query API's vector answer shape: the
-// samples the proof's assertions read.
+// queryResult is the Prometheus query API's vector answer shape.
 type queryResult struct {
 	Status string `json:"status"`
 	Data   struct {
@@ -439,15 +408,12 @@ type rulesResult struct {
 	} `json:"data"`
 }
 
-// waitForScrapeProof is the layer's live proof, run at the end of
-// Apply and again in Verify: the exporter scraped and up, the
-// exporter's own gauge delivered through the whole chain, the
-// PrometheusRule's group loaded, and the recording rule evaluated —
-// all read through the Prometheus HTTP API behind the apiserver's
-// service proxy, so the proof exercises the same read path an
-// operator watching the stack would. Each observation evaluates every
-// condition and reports the first unsatisfied one, so the wait's
-// failure names exactly where the chain stopped.
+// waitForScrapeProof is the layer's live proof, run at the end of Apply
+// and again in Verify: the exporter scraped and up, its gauge delivered
+// through the whole chain, the rule group loaded, and the recording rule
+// evaluated — all read through the Prometheus HTTP API behind the
+// apiserver's service proxy, the same read path an operator watching
+// the stack would use.
 func waitForScrapeProof(ctx context.Context, cs kubernetes.Interface, timeout time.Duration) error {
 	return kube.WaitForCondition(ctx, timeout,
 		"the monitoring proof: the exporter scraped, its gauge delivered, and the rule group loaded and evaluated",
@@ -478,9 +444,9 @@ func scrapeUp(ctx context.Context, cs kubernetes.Interface) (bool, string) {
 	return sampleValue(result[0].Value, "the scrape target's up")
 }
 
-// scrapeGauge requires the exporter's own gauge to have arrived
-// through the whole chain: a scrape that delivered no content cannot
-// pass as one that did.
+// scrapeGauge requires the exporter's own gauge to have arrived through
+// the whole chain: a scrape that delivered no content cannot pass as
+// one that did.
 func scrapeGauge(ctx context.Context, cs kubernetes.Interface) (bool, string) {
 	result, err := promQuery(ctx, cs, exporterGaugeName)
 	if err != nil {
@@ -564,8 +530,8 @@ func promQuery(ctx context.Context, cs kubernetes.Interface, query string) ([]st
 }
 
 // promProxy reads one Prometheus HTTP API path through the apiserver's
-// service proxy — the operator-created governing Service the
-// instance's pods sit behind. No extra client pod, no port-forward.
+// service proxy — the operator-created governing Service the instance's
+// pods sit behind. No extra client pod, no port-forward.
 func promProxy(ctx context.Context, cs kubernetes.Interface, path string, params map[string]string) ([]byte, error) {
 	body, err := cs.CoreV1().Services(proofNamespace).ProxyGet("http", prometheusOperatedService, prometheusOperatedPortName, path, params).DoRaw(ctx)
 	if err != nil {

@@ -14,38 +14,30 @@
 // resolves the Subscription against exactly the bytes committed here.
 // A reused catalog server is bound to those bytes before anything is
 // applied — an immutable ConfigMap plus the stream's SHA-256 in the
-// pod's immutable spec — so a cluster staged from different bytes (a
-// pin bump, or a same-version respin that keeps every name) is
+// pod's immutable spec — so a cluster staged from different bytes is
 // refused with the delete-and-recreate remedy instead of reported as
-// converged.
-// The run waits until the Subscription resolves exactly the CSV those
-// bytes publish, that ClusterServiceVersion Succeeded, and its
-// Deployment rolled out, then deploys the workloads: the source Kafka
-// on cluster 1 and, on every cluster 2..N, a target Kafka plus one
-// MirrorMaker 2 replicating from it over the shared kind network, each
-// with a bounded Ready wait. A reused cluster passes an adoption gate
-// before any workload apply — the gate runs per cluster, ahead of that
-// cluster's own apply, not as one transaction across them: a live
-// Kafka, MirrorMaker 2, or node pool carrying an image override, an
-// operand stanza, or a pod template the recipe never renders — a field
-// another manager owns, which the apply would keep — is refused
-// (whoever manages the stanza removes it in place, or the demo starts
-// from a clean disposable cluster) rather than reported as converged,
-// and so is a foreign node pool labeled for the run's Kafka, which
-// the operator would reconcile into it. The run then proves itself —
-// the readiness gate: a run-unique topic and a bounded set of
-// run-unique messages produced on cluster 1's source Kafka, and a
-// consumer on every target cluster reading exactly this run's messages
-// from that cluster's own Kafka within a bounded wait — the
-// end-to-end cross-cluster proof, re-proven with fresh messages by
-// every re-run. It prints what it proved and the exact cleanup
-// command.
+// converged. The run waits until the Subscription resolves exactly the
+// CSV those bytes publish, that ClusterServiceVersion Succeeded, and
+// its Deployment rolled out, then deploys the workloads: the source
+// Kafka on cluster 1 and, on every cluster 2..N, a target Kafka plus
+// one MirrorMaker 2 replicating from it over the shared kind network,
+// each with a bounded Ready wait. A reused cluster passes an adoption
+// gate before any workload apply: a live object carrying an image
+// override, operand stanza, or pod template the recipe never renders
+// — a field another manager owns, which the apply would keep — is
+// refused rather than reported as converged, and so is a foreign node
+// pool labeled for the run's Kafka. The run then proves itself — the
+// readiness gate: a run-unique topic and a bounded set of run-unique
+// messages produced on cluster 1's source Kafka, and a consumer on
+// every target cluster reading exactly this run's messages from that
+// cluster's own Kafka within a bounded wait — re-proven with fresh
+// messages by every re-run. It prints what it proved and the exact
+// cleanup command.
 //
 // Beyond Docker it needs network access to the image registries the
-// pins name. The example creates no credentials at all — the transport
-// is the clusters' own shared kind network. Failures exit non-zero
-// naming the cluster, the phase, and the cause; the clusters are left
-// in place for debugging (kind-ocp delete cleans up).
+// pins name. The example creates no credentials at all. Failures exit
+// non-zero naming the cluster, the phase, and the cause; the clusters
+// are left in place for debugging (kind-ocp delete cleans up).
 package main
 
 import (

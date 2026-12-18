@@ -11,9 +11,8 @@ Three jobs:
 - **build-linux** — a matrix on native runners (amd64 on
   ubuntu-24.04, arm64 on ubuntu-24.04-arm). CGO_ENABLED=0: the
   linux ACL path is pure Go, so the artifacts are static ELF and
-  run on musl. Each artifact is smoked on its own arch: the usage
-  banner, plus a container probe that must refuse with the Docker
-  requirement.
+  run on musl. Each artifact is smoked on its own arch, including
+  a container probe that must refuse with the Docker requirement.
 - **build-darwin** — runs on macOS, because cgo needs the macOS
   toolchain: darwin cannot be cross-built from linux. The
   universal SDK builds both darwin arches on one host; the amd64
@@ -57,10 +56,10 @@ Five files ship per tag: the four
   `gh api --paginate repos/{owner}/{repo}/releases` — the one
   endpoint that serves drafts to the job's write-scoped token —
   and refuses on an exact tag match (`grep -Fx`) or a failed
-  listing, never read as an empty list. The grep carries no `-q`
-  on purpose: `-q` exits at the first match, and a listing larger
-  than the pipe buffer would SIGPIPE the feeding printf under
-  `pipefail`, inverting the refusal into a duplicate draft.
+  listing, never read as an empty list. The grep carries no `-q`:
+  `-q` exits at the first match, and a listing larger than the
+  pipe buffer would SIGPIPE the feeding printf under `pipefail`,
+  inverting the refusal into a duplicate draft.
 - **Two runs for one tag cannot race.** The release job holds a
   per-tag concurrency group with `cancel-in-progress: false`, so a
   queued run waits and then refuses on the first run's draft; a

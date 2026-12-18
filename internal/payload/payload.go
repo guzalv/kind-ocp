@@ -6,16 +6,15 @@
 // status.featureGates list is all-or-nothing — the last writer takes
 // the whole list — so every layer pinned to the same release must
 // write the identical entry or whichever applies last crashes the
-// other's operator on its next gate query (observed live: the
-// service-ca operator exit 1 after the machine-config layer's 14-gate
-// entry replaced its 3-gate one).
+// other's operator on its next gate query (the observed failure: a
+// service-ca operator exit 1 after the machine-config layer's
+// 14-gate entry replaced its 3-gate one).
 // One builder, one version constant, one gate table: the layers apply
 // the entry under their own field managers and cannot drift apart.
 //
-// The tracked payload and Version are one identity since the coupled
-// re-pin (docs/PLAN.md §17): the layers deploy the OKD stable
-// stream's newest release — 5.0.0-okd-scos.10, branch (d) of the
-// 2026-12-15 decision — so the emulated release Version names is the
+// The tracked payload and Version are one identity (docs/PLAN.md
+// §17): the layers deploy the OKD stable stream's newest release —
+// 5.0.0-okd-scos.10 — so the emulated release Version names is the
 // tracked payload's own version string, the string the deployed SCOS
 // operators carry and their version-matched surfaces compare by
 // equality. check-pins' binding entry proves the three agree live:
@@ -57,26 +56,22 @@ const TrackedChannel = "stable-5.0"
 // TrackedVersion is the version of the tracked payload — the OKD
 // stable stream's release name the provenance check reports, selects
 // out of the channel graph, and keys the deployed-pin binding's node
-// lookup with. It equals Version since the coupled re-pin: the
-// deployed SCOS operators carry this exact string, and their
-// version-matched surfaces (the MCO's images.json and os-image
-// ConfigMap, the service-ca FeatureGate entry) compare by string
-// equality. A bump moves both together — never one ahead of the
-// other.
+// lookup with. It equals Version: the deployed SCOS operators carry
+// this exact string, and their version-matched surfaces (the MCO's
+// images.json and os-image ConfigMap, the service-ca FeatureGate
+// entry) compare by string equality. A bump moves both together —
+// never one ahead of the other.
 const TrackedVersion = "5.0.0-okd-scos.10"
 
 // TrackedPayload is the digest-pinned OKD release payload the
 // provenance check compares the channel's newest payload against: a
 // released scos-release image, immutable by digest, whose
 // imageReferences map every component to its public source commit and
-// its built image digest. Verified live 2026-12-15: it maps
-// service-ca-operator ed872ba1 to quay.io/okd/scos-content@
-// sha256:e830d67b…, machine-config-operator aa5d2b3b to
-// sha256:8726f93d…, and kube-rbac-proxy 14b6905a to
-// sha256:31494a07… — the same source commits as the OCP 5.0.4
-// payload, on images that serve anonymous pulls (the property the
-// OCP payload's ocp-v5.0-art-dev components lack, and the reason
-// branch (d) exists; docs/PLAN.md §17).
+// its built image digest (verified live 2026-12-15: service-ca-operator
+// ed872ba1, machine-config-operator aa5d2b3b, kube-rbac-proxy 14b6905a
+// — the same source commits as the OCP 5.0.4 payload, on images that
+// serve anonymous pulls, the property the OCP payload's
+// ocp-v5.0-art-dev components lack; docs/PLAN.md §17).
 const TrackedPayload = "quay.io/okd/scos-release@sha256:5832475ad52f70942c95a0cca021b9d86847fd9a6c95f3aa75a47bee7ae50aaf"
 
 // FeatureGate builds the FeatureGate singleton's main-resource

@@ -1,13 +1,12 @@
 // Package sccadmission implements the scc-admission layer: a mutating
 // admission webhook that assigns a runAsUser to pods that set
-// runAsNonRoot without a UID — the OpenShift SCC behavior workloads
-// that rely on admission to supply the UID depend on (on plain kind
-// the kubelet rejects such a pod unless its image already declares a
-// numeric non-root user).
+// runAsNonRoot without a UID — the OpenShift SCC behavior (on plain
+// kind the kubelet rejects such a pod unless its image already
+// declares a numeric non-root user).
 //
 // failurePolicy is Ignore by design: a webhook outage admits pods
-// unmutated, and the kubelet then names the cause at the pod, instead
-// of blocking every pod creation in the watched namespaces. Apply and
+// unmutated and the kubelet names the cause at the pod, instead of
+// blocking every pod creation in the watched namespaces. Apply and
 // Verify end in a live probe — a throwaway pod per watched namespace
 // that must come back mutated and reach Running — run only after the
 // stored registration is proven to be exactly the layer's shape,
@@ -22,17 +21,14 @@
 // cluster.
 //
 // Settings (`layers.scc-admission`, all optional): watchedNamespaces
-// (default [scc-probe] — a plainly generic probe namespace; the
+// (default [scc-probe], a plainly generic probe namespace; the
 // service-ca layer's operand namespace is appended automatically when
 // the applied composition includes the service-ca layer, so an
-// override replaces only the user part of the list and can no longer
-// drop the operand out from under the layer that needs it; the
-// effective list is deduplicated in order, first occurrences kept),
-// runAsUser
-// (default 1001), and builderImage — which
-// must be one valid image reference carrying a sha256 digest, because
-// the value is interpolated into the Dockerfile of a cluster-admin
-// build.
+// override replaces only the user part of the list; the effective
+// list is deduplicated in order), runAsUser (default 1001), and
+// builderImage — which must be one valid image reference carrying a
+// sha256 digest, because the value is interpolated into the
+// Dockerfile of a cluster-admin build.
 package sccadmission
 
 import (
@@ -107,19 +103,16 @@ func decodeSettings(env layers.Env) (settings, error) {
 			return settings{}, fmt.Errorf("watchedNamespaces: %q is not a valid namespace name: %s", ns, strings.Join(errs, "; "))
 		}
 	}
-	// The effective list is deduplicated in order, each name's first
-	// occurrence kept: a repeated name would render two selector
-	// entries and run both probe loops twice for one namespace.
+	// Deduplicated in order: a repeated name would render two selector
+	// entries and run both probe loops twice.
 	s.WatchedNamespaces = dedupInOrder(s.WatchedNamespaces)
 	// The service-ca layer's operand namespace is the one platform
-	// namespace whose pods need a UID injected at admission to run at
-	// all (its Deployment sets runAsNonRoot with no UID and its image
-	// runs as root). It rides along iff the applied composition
-	// includes the layer, appended after the user's list so an
-	// override replaces only the user part — the shape that keeps the
-	// full profile converging without consumer configuration while a
-	// consumer adding its own namespace can no longer drop the
-	// operand out from under the layer that needs it.
+	// namespace whose pods need a UID injected to run at all. It rides
+	// along iff the applied composition includes the layer, appended
+	// after the user's list — the shape that keeps the full profile
+	// converging without consumer configuration while a consumer's
+	// override can no longer drop the operand out from under the layer
+	// that needs it.
 	if slices.Contains(env.LayerNames, serviceca.Name) && !slices.Contains(s.WatchedNamespaces, serviceca.OperandNamespace) {
 		s.WatchedNamespaces = append(s.WatchedNamespaces, serviceca.OperandNamespace)
 	}
@@ -138,8 +131,6 @@ const (
 	// rollout includes the image pull.
 	rolloutTimeout = 10 * time.Minute
 
-	// probeTimeout bounds one probe pod's wait for Running and, in
-	// Verify, each read.
 	probeTimeout = 2 * time.Minute
 )
 
@@ -162,12 +153,10 @@ func (Layer) ValidateSettings(env layers.Env) error {
 }
 
 // PinnedImages returns the webhook build's pinned builder for
-// create's digest preflight — the image's only pinned external input,
-// pulled by the host's `docker build`, whose credential store may
-// authenticate where the probe's anonymous read cannot, so a registry
-// that gates anonymous reads does not refuse the create. The webhook
-// itself is built locally from scratch and never pulled, so the layer
-// deploys no registry image.
+// create's digest preflight — pulled by the host's `docker build`,
+// whose credential store may authenticate where the probe's anonymous
+// read cannot. The webhook itself is built locally from scratch and
+// never pulled.
 func (Layer) PinnedImages(_ context.Context, env layers.Env) ([]layers.PinnedImage, error) {
 	s, err := decodeSettings(env)
 	if err != nil {
@@ -181,8 +170,7 @@ func (Layer) PinnedImages(_ context.Context, env layers.Env) ([]layers.PinnedIma
 // the cluster side: namespaces, TLS secret, Deployment, Service, and
 // MutatingWebhookConfiguration, a drift gate on the stored
 // registration, the rollout wait, and a live probe pod per watched
-// namespace. Re-running converges: a still-valid TLS secret is kept
-// and identical applies are no-ops.
+// namespace. Re-running converges.
 func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	s, err := decodeSettings(env)
 	if err != nil {
@@ -194,8 +182,8 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	if env.LoadImage == nil {
 		return errors.New("no image-loading service: this embedding cannot load images into the cluster (kindocp binds one for create; Verify environments never do)")
 	}
-	// One kubeconfig load builds the one client set everything,
-	// probe's exactly-once create included, runs through: a kubeconfig
+	// One kubeconfig load builds the one client set everything, probe's
+	// exactly-once create included, runs through: a kubeconfig
 	// rewritten mid-run cannot split the probe's POST from its reads
 	// and cleanup.
 	cfg, err := kube.RESTConfig(env.KubeconfigPath)
@@ -209,7 +197,7 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	ref := imageRef(s)
 	// The build goes through the env's image-building service: which
 	// container runtime turns the context into an image is the
-	// provider's business, never the layer's.
+	// provider's business.
 	dir, err := materializeContext(s)
 	if err != nil {
 		return err
@@ -273,11 +261,9 @@ func (l Layer) converge(ctx context.Context, env layers.Env, client *kube.Client
 
 // ensureRegistrationConverged reads the MutatingWebhookConfiguration
 // back after the apply and fails when the stored registration drifts
-// from the rendered shape (registrationDriftProblems). The layer never
-// removes another manager's fields, and the error scopes recovery to
-// this cluster: an unscoped kubectl delete follows the ambient
-// KUBECONFIG, which with several clusters under one prefix can remove
-// a healthy cluster's registration.
+// from the rendered shape. The error scopes recovery to this cluster:
+// an unscoped kubectl delete follows the ambient KUBECONFIG, which
+// can point at another cluster under the same prefix.
 func ensureRegistrationConverged(ctx context.Context, cs kubernetes.Interface, env layers.Env, s settings, readBudget time.Duration) error {
 	readCtx, cancel := context.WithTimeout(ctx, readBudget)
 	defer cancel()
@@ -301,8 +287,7 @@ func ensureRegistrationConverged(ctx context.Context, cs kubernetes.Interface, e
 // ensureSecret converges the webhook's TLS secret, returning its
 // effective data — kept or freshly written. A secret that parses,
 // matches its key, chains to its CA, and is outside the renewal margin
-// is kept as-is; anything else is regenerated, and the deployment
-// template's new fingerprint rolls the pods.
+// is kept as-is; anything else is regenerated.
 func ensureSecret(ctx context.Context, log *slog.Logger, cs kubernetes.Interface) (data map[string][]byte, err error) {
 	secrets := cs.CoreV1().Secrets(webhookNamespace)
 	existing, getErr := secrets.Get(ctx, webhookSecret, metav1.GetOptions{})
@@ -347,9 +332,8 @@ func ensureSecret(ctx context.Context, log *slog.Logger, cs kubernetes.Interface
 // Verify checks the layer's postconditions: the Deployment Available,
 // the secret usable, the registration exactly the layer's shape, and
 // — the live proof — a probe pod mutated with the configured UID and
-// Running in each watched namespace. The probe pod is Verify's one
-// transient mutation; with a cluster instance binding, the check
-// refuses to run it against any other instance.
+// Running in each watched namespace. With a cluster instance binding,
+// the check refuses to probe any other instance.
 func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	return l.verify(ctx, env, probeTimeout)
 }
@@ -374,12 +358,12 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 	readCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
-	// The mutating part of this check is bound to the cluster instance
-	// the embedding validated: a kubeconfig replaced after that check
+	// The mutating probe is bound to the cluster instance the
+	// embedding validated: a kubeconfig replaced after that check
 	// would turn every probe pod into a mutation of an unverified
-	// cluster. The identity is read through the same one loaded config,
-	// so the binding and the probe cannot disagree about which cluster
-	// they describe.
+	// cluster. The identity is read through the same one loaded
+	// config, so the binding and the probe cannot disagree about which
+	// cluster they describe.
 	if env.ClusterInstanceID != "" {
 		live, err := kube.ClusterInstanceID(readCtx, client.Clientset)
 		if err != nil {
@@ -422,8 +406,7 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 
 	// The registration must be exactly the layer's shape before
 	// anything probes it: a drifted selector or matchCondition can
-	// mutate or skip pods the probe in a watched namespace says
-	// nothing about.
+	// mutate or skip pods the probe says nothing about.
 	registrationVerified := false
 	mwc, err := client.Clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(readCtx, webhookConfig, metav1.GetOptions{})
 	switch {
@@ -443,8 +426,7 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 	}
 
 	// A mismatch means the pods were rolled from a template whose
-	// secret material the configuration no longer trusts — the
-	// interrupted-rollout state.
+	// secret material the configuration no longer trusts.
 	if secretData != nil && image != "" && templateFingerprint != tlsFingerprint(secretData) {
 		problems = append(problems, fmt.Sprintf("the %s/%s pod template carries TLS fingerprint %q, want the %s secret's %q: the webhook may be serving material the configuration no longer trusts (re-run create to roll it)", webhookNamespace, webhookDeployment, templateFingerprint, webhookSecret, tlsFingerprint(secretData)))
 	}
@@ -452,8 +434,6 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 	switch {
 	case image == "":
 		if len(problems) > 0 {
-			// Probing without its image would only add a less
-			// specific failure.
 			problems = append(problems, "the admission probe did not run: no webhook image to probe with")
 		}
 	case !registrationVerified:

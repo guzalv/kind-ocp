@@ -28,22 +28,20 @@ decision holds:
 - The default must keep a namespace the live probe mutates, so
   full-profile `verify` proves admission end to end out of the
   box — an empty default that skips the probe is not acceptable.
-- The default must name no consumer: the old `openshift-compliance`
-  baked the Compliance Operator's namespace into the general
-  product's default. `scc-probe` names what the namespace is under
-  the default configuration — the target of the layer's own
-  admission probe — and nothing else. It is a valid DNS-1123
-  label, created if absent.
+- The default must name no consumer (`scc-probe` names the target
+  of the layer's own admission probe and nothing else; it is a
+  valid DNS-1123 label, created if absent) — the old
+  `openshift-compliance` baked a consumer's namespace into the
+  general product's default.
 - Consumers with a real namespace to watch set `watchedNamespaces`
   explicitly, which the README's config example shows.
 - The CO proof's linkage to the layer is explicit, not defaulted:
   `internal/verify/compliance` exports `OperatorNamespace`
-  (`openshift-compliance`), and the proof's consumer creates its
-  clusters with `layers.scc-admission.watchedNamespaces` pointing
-  at that constant, so the test's config cannot drift from the
-  namespace the proof installs into. `openshift-compliance`
-  survives exactly there — the proof's install namespace — and
-  nowhere in the product's defaults, tests, or README.
+  (`openshift-compliance`), and the proof's config points
+  `layers.scc-admission.watchedNamespaces` at that constant, so
+  the test cannot drift from the namespace the proof installs
+  into. `openshift-compliance` survives exactly there and nowhere
+  in the product's defaults, tests, or README.
 - Consumers relying on the old default must set
   `watchedNamespaces: [openshift-compliance]` explicitly; a
   `verify` run whose configuration still expects the old default

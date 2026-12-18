@@ -1,10 +1,5 @@
 package machineconfig
 
-// The layer's authored-content unit suite: the pull-secret's
-// create-only discipline (the security round's P2 — an existing
-// populated secret is never overwritten, never silently adopted, and
-// never quoted in a refusal) and the probe pool's shape.
-
 import (
 	"context"
 	"errors"
@@ -45,17 +40,13 @@ func settingsFor(t *testing.T, settingsYAML string) map[string]yaml.Node {
 	return m
 }
 
-// overrideImages are shape-valid override digests for the tests: real
-// 64-hex digests on an example repository, different from the compiled
-// pins.
+// overrideImages are shape-valid override digests, different from the
+// compiled pins.
 var (
 	operatorOverride = "quay.io/example/mco@sha256:" + strings.Repeat("0a", 32)
 	sidecarOverride  = "quay.io/example/krbac@sha256:" + strings.Repeat("1b", 32)
 )
 
-// TestDecodeSettings pins the override surface's value rule: digest
-// refs accepted, everything else refused naming the layer and key,
-// and an absent section keeping the compiled pins.
 func TestDecodeSettings(t *testing.T) {
 	t.Run("defaults with no settings section", func(t *testing.T) {
 		s, err := decodeSettings(layers.Env{})
@@ -96,11 +87,10 @@ func TestDecodeSettings(t *testing.T) {
 		}
 	})
 
-	// Every non-digest value is refused naming the layer and key:
-	// deliberate policy (PLAN §3.2) — a drifted tag fails silently
-	// while a dead digest fails loudly. A repo:tag@sha256:… ref is
-	// accepted like a bare repo@sha256:… — the digest is the pull
-	// spec; the tag is decoration the pattern tolerates.
+	// Non-digest values are refused naming the layer and key (PLAN
+	// §3.2). A repo:tag@sha256:… ref is accepted like a bare digest —
+	// the digest is the pull spec; the tag is decoration the pattern
+	// tolerates.
 	for _, tc := range []struct {
 		name  string
 		key   string
@@ -159,8 +149,6 @@ func pullSecretClient(t *testing.T, existing *corev1.Secret) (*kube.Client, *fak
 	return &kube.Client{Clientset: cs}, cs
 }
 
-// TestEnsurePullSecretCreatesTheFixtureWhenAbsent: the absent
-// pull-secret becomes exactly the empty dockerconfigjson fixture.
 func TestEnsurePullSecretCreatesTheFixtureWhenAbsent(t *testing.T) {
 	client, cs := pullSecretClient(t, nil)
 	if err := ensurePullSecret(context.Background(), client); err != nil {
@@ -178,8 +166,8 @@ func TestEnsurePullSecretCreatesTheFixtureWhenAbsent(t *testing.T) {
 	}
 }
 
-// TestEnsurePullSecretAcceptsTheFixtureOnRetry: a re-run's own write
-// is accepted unchanged — convergence, not a re-create.
+// A re-run's own write is accepted unchanged — convergence, not a
+// re-create.
 func TestEnsurePullSecretAcceptsTheFixtureOnRetry(t *testing.T) {
 	existing := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName, UID: "fixture-uid"},
@@ -202,10 +190,9 @@ func TestEnsurePullSecretAcceptsTheFixtureOnRetry(t *testing.T) {
 	}
 }
 
-// TestEnsurePullSecretRefusesANonemptySecret: a populated pull-secret
-// is neither overwritten nor silently adopted, the refusal does not
-// quote its data, and the secret itself is left exactly as it was —
-// the security round's P2, unit-proven.
+// A populated pull-secret is neither overwritten nor silently adopted,
+// the refusal does not quote its data, and the secret survives the
+// refusal unchanged.
 func TestEnsurePullSecretRefusesANonemptySecret(t *testing.T) {
 	credentials := `{"auths":{"quay.io":{"auth":"c2VjcmV0"}}}`
 	existing := &corev1.Secret{
@@ -235,9 +222,6 @@ func TestEnsurePullSecretRefusesANonemptySecret(t *testing.T) {
 	}
 }
 
-// TestEnsurePullSecretRefusesAWrongShape: a secret of the wrong type
-// or without the dockerconfigjson key is refused for the named
-// deviation, again without quoting data.
 func TestEnsurePullSecretRefusesAWrongShape(t *testing.T) {
 	wrongType := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName},
@@ -261,10 +245,8 @@ func TestEnsurePullSecretRefusesAWrongShape(t *testing.T) {
 	}
 }
 
-// TestEnsurePullSecretRefusesExtraDataKeys: the exact-fixture
-// contract covers the key set — the fixture bytes under
-// .dockerconfigjson plus any other key is not the fixture, and the
-// refusal names the deviation without quoting any data.
+// The exact-fixture contract covers the key set: the fixture bytes
+// under .dockerconfigjson plus any other key is not the fixture.
 func TestEnsurePullSecretRefusesExtraDataKeys(t *testing.T) {
 	extra := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName},
@@ -281,10 +263,9 @@ func TestEnsurePullSecretRefusesExtraDataKeys(t *testing.T) {
 	}
 }
 
-// hidePullSecretOnce makes the fake clientset answer NotFound for
-// the pull-secret's first read, then serve the tracker's truth: the
-// state a concurrent create races on — the secret absent at the read
-// and present at the create.
+// hidePullSecretOnce makes the fake clientset answer NotFound for the
+// pull-secret's first read, then serve the tracker's truth — the state
+// a concurrent create races on.
 func hidePullSecretOnce(cs *fake.Clientset) {
 	var reads int
 	cs.PrependReactor("get", "secrets", func(action clienttesting.Action) (bool, runtime.Object, error) {
@@ -299,8 +280,7 @@ func hidePullSecretOnce(cs *fake.Clientset) {
 	})
 }
 
-// TestEnsurePullSecretAcceptsTheFixtureWinnerOfTheCreateRace: when a
-// concurrent create lands the fixture between the read and the
+// When a concurrent create lands the fixture between the read and the
 // create, the race's winner is accepted — and never replaced.
 func TestEnsurePullSecretAcceptsTheFixtureWinnerOfTheCreateRace(t *testing.T) {
 	winner := &corev1.Secret{
@@ -325,11 +305,10 @@ func TestEnsurePullSecretAcceptsTheFixtureWinnerOfTheCreateRace(t *testing.T) {
 	}
 }
 
-// TestEnsurePullSecretRefusesAnIncompatibleWinnerOfTheCreateRace: a
-// populated secret landing between the read and the create is
+// A populated secret landing between the read and the create is
 // neither adopted nor overwritten — AlreadyExists proves only that
-// someone won the race — and the refusal names the reason without
-// quoting the winner's data, which survives byte-identical.
+// someone won the race — and the refusal does not quote the winner's
+// data, which survives byte-identical.
 func TestEnsurePullSecretRefusesAnIncompatibleWinnerOfTheCreateRace(t *testing.T) {
 	credentials := `{"auths":{"quay.io":{"auth":"cmFjZS1zZWNyZXQ="}}}`
 	winner := &corev1.Secret{
@@ -361,12 +340,10 @@ func TestEnsurePullSecretRefusesAnIncompatibleWinnerOfTheCreateRace(t *testing.T
 }
 
 // TestProbePoolShape pins the probe pool's shape: worker-inheriting
-// (the upstream admission policy requires every custom pool's
-// machineConfigSelector to match the worker role), a non-empty
+// (the upstream admission policy requires it), a non-empty
 // nodeSelector on a probe-owned role key no node carries (an empty
-// selector selects all nodes, which the node controller skips with a
-// SelectingAll event — read at the pinned commit), and the sweep's
-// label at the run's token.
+// selector selects all nodes, which the node controller skips), and
+// the sweep's label at the run's token.
 func TestProbePoolShape(t *testing.T) {
 	token := "0123abcd"
 	pool := probePool(token)
@@ -408,12 +385,9 @@ func prePullEnv(pulls *[]string) layers.Env {
 	return env
 }
 
-// The node set read once at the layer's start keys the layer's
-// worker-bearing behavior on the create's own node shape: every node
-// without kind's control-plane role is a worker, whatever other
-// labels it carries, and every node's name is kept — the expected
-// daemon cohort the re-synchronization's coverage requirement holds
-// to.
+// Every node without kind's control-plane role is a worker, whatever
+// other labels it carries; every node's name is kept as the expected
+// daemon cohort.
 func TestListBootstrapNodes(t *testing.T) {
 	ctx := context.Background()
 
@@ -451,11 +425,6 @@ func TestListBootstrapNodes(t *testing.T) {
 	})
 }
 
-// The operand image pre-pull is conditional on the cluster's shape:
-// a single-node cluster pulls nothing (the increment-2 behavior,
-// unchanged), a worker-bearing cluster pulls exactly the two pinned
-// images onto every node, and one without the pull capability is
-// refused rather than left to lose the daemon rollout race.
 func TestPrePullOperandImages(t *testing.T) {
 	ctx := context.Background()
 
@@ -601,12 +570,12 @@ func daemonWorldClient(t *testing.T, objects ...runtime.Object) (*kube.Client, *
 }
 
 // daemonWorldNodes is the node set the daemonResyncWorld's daemon pods
-// sit on: the pre-bootstrap node list whose coverage the
+// sit on — the pre-bootstrap node list whose coverage the
 // re-synchronization requires.
 var daemonWorldNodes = []string{"control-plane-node", "worker-node"}
 
-// stageDaemonSetStatus replaces the world DaemonSet's status, for
-// staging a status that disagrees with the node-set truth.
+// stageDaemonSetStatus replaces the world DaemonSet's status, for a
+// status that disagrees with the node-set truth.
 func stageDaemonSetStatus(t *testing.T, cs *fake.Clientset, unavailable, desired int32) {
 	t.Helper()
 	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{
@@ -618,10 +587,8 @@ func stageDaemonSetStatus(t *testing.T, cs *fake.Clientset, unavailable, desired
 }
 
 // stageControllerDeployment adds the machine-config-controller
-// Deployment to the world, not rolled out yet, for staging the
-// operator past its daemon rollout wait: the Deployment's own rollout
-// wait — which the ControllerConfig's creation sits behind — is the
-// interval the re-synchronization's stage gate exists for.
+// Deployment to the world, not rolled out yet — the stage the
+// re-synchronization's gate exists to detect.
 func stageControllerDeployment(t *testing.T, cs *fake.Clientset) {
 	t.Helper()
 	if err := cs.Tracker().Add(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
@@ -646,8 +613,7 @@ func daemonPodWithState(t *testing.T, cs *fake.Clientset, name, reason string) {
 }
 
 // restageDaemonPod replaces one world pod wholesale, for staging
-// cohort shapes (a terminating, unbound, duplicate, or differently
-// crashed pod).
+// cohort shapes.
 func restageDaemonPod(t *testing.T, cs *fake.Clientset, pod *corev1.Pod) {
 	t.Helper()
 	if err := cs.Tracker().Update(podsGVR, pod, OperatorNamespace); err != nil {
@@ -655,9 +621,8 @@ func restageDaemonPod(t *testing.T, cs *fake.Clientset, pod *corev1.Pod) {
 	}
 }
 
-// refusePodDeletes fails the test on any pod delete, for the inert
-// directions: a re-synchronization that fires must be visible as an
-// attempted action, never silently.
+// refusePodDeletes fails the test on any pod delete, so an inert
+// direction cannot pass silently.
 func refusePodDeletes(t *testing.T, cs *fake.Clientset) {
 	t.Helper()
 	cs.PrependReactor("delete", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
@@ -666,21 +631,13 @@ func refusePodDeletes(t *testing.T, cs *fake.Clientset) {
 	})
 }
 
-// The daemon-pod re-synchronization deletes exactly the daemon
-// DaemonSet's own crash-looping pods when the operator's rollout wait
-// is stuck and the DaemonSet's pod cohort is complete and settled —
-// one active, bound pod it controls by UID on each node the layer's
-// pre-bootstrap node list recorded — never a same-label pod the
-// DaemonSet does not own, never a pod replaced under a listed name,
-// never a cohort a recorded node is missing from, a pod sits on the
-// wrong node in, a pod is terminating, unbound, terminal, or
-// duplicated on, or a container has not reached CrashLoopBackOff on,
-// never once the operator has applied the controller Deployment (the
-// daemon stage has passed; the Deployment's rollout is the wait's to
-// wait out) — including a Deployment applied while the recovery's
-// own cohort reads are in flight — and an unreadable Deployment is
-// reported rather than guessed past — and touches nothing when it is
-// not.
+// The re-synchronization deletes exactly the DaemonSet's own
+// crash-looping pods when the rollout is stuck and the cohort is
+// complete and settled, and touches nothing otherwise — not same-label
+// pods the DaemonSet does not own, not pods replaced under listed
+// names, not incomplete or unsettled cohorts, and not once the
+// controller Deployment has been applied, including one applied during
+// the recovery's own reads.
 func TestResyncStuckDaemonPods(t *testing.T) {
 	ctx := context.Background()
 
@@ -728,14 +685,9 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("the controller Deployment present leaves the cohort alone", func(t *testing.T) {
-		// The operator applies the controller Deployment only after
-		// its daemon rollout wait passes, and creates the
-		// ControllerConfig only after that Deployment's own rollout
-		// wait — an interval the daemon pods spend back in
-		// CrashLoopBackOff, indistinguishable from a stuck rollout
-		// by the cohort alone. The Deployment's presence proves the
-		// daemon stage has passed; restarting its pods then cannot
-		// make the ControllerConfig appear.
+		// The Deployment's presence proves the daemon stage has
+		// passed; restarting its pods then cannot make the
+		// ControllerConfig appear.
 		client, cs := daemonResyncWorld(t, 2)
 		stageControllerDeployment(t, cs)
 		refusePodDeletes(t, cs)
@@ -751,8 +703,7 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 
 	t.Run("an unreadable controller Deployment is reported, not guessed past", func(t *testing.T) {
 		// The stage gate must not authorize deletes on a stage it
-		// could not read: the read failure is carried to the wait as
-		// the attempt's problem and retried at grace cadence.
+		// could not read.
 		client, cs := daemonResyncWorld(t, 2)
 		cs.PrependReactor("get", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("apiserver down")
@@ -765,13 +716,9 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("a controller Deployment applied during the cohort reads deletes nothing", func(t *testing.T) {
-		// The review round's reproduced gap: the stage gate used to
-		// be read before the DaemonSet and pod reads, so a Deployment
-		// the operator applied during those reads — here landing
-		// inside the pod LIST — was missed, and the cohort was
-		// restarted after the daemon stage had already passed. The
-		// gate is the last read before the first delete, so the
-		// landed Deployment ends the attempt with zero deletes.
+		// The stage gate is read as the last call before the first
+		// delete, so a Deployment landing inside the reads ends the
+		// attempt with zero deletes.
 		client, cs := daemonResyncWorld(t, 2)
 		cs.PrependReactor("list", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
 			stageControllerDeployment(t, cs)
@@ -790,10 +737,8 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 
 	t.Run("a rollout still in progress is not restarted", func(t *testing.T) {
 		client, cs := daemonResyncWorld(t, 2)
-		// One pod's daemon container is still being created and the
-		// other's is running its available window: neither carries the
-		// crash-loop evidence, so a synchronized restart now would only
-		// stagger the pods further.
+		// Neither pod carries the crash-loop evidence yet; a
+		// synchronized restart now would only stagger them further.
 		daemonPodWithState(t, cs, "daemon-a", "ContainerCreating")
 		running := daemonPod("daemon-b", "pod-b-uid", "worker-node", daemonControllerRef(DaemonDaemonSet, daemonDSUID))
 		running.Status.ContainerStatuses = []corev1.ContainerStatus{{
@@ -813,9 +758,8 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("a recorded node without its pod is not restarted", func(t *testing.T) {
-		// A node the layer's pre-bootstrap list recorded has no pod
-		// on it. Deleting the one placed pod is a partial restart,
-		// not a re-synchronization; the grace re-arms instead.
+		// Deleting the one placed pod is a partial restart, not a
+		// re-synchronization; the grace re-arms instead.
 		client, cs := daemonResyncWorld(t, 2)
 		if err := cs.Tracker().Delete(podsGVR, OperatorNamespace, "daemon-b"); err != nil {
 			t.Fatalf("removing the unplaced node's pod: %v", err)
@@ -830,12 +774,8 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("a DaemonSet-status undercount does not authorize a partial restart", func(t *testing.T) {
-		// The staged shape the node-list coverage exists for: the
-		// DaemonSet's status says one desired node — complete, by its
-		// own count — while the layer's list recorded two nodes and
-		// only one has its pod. A separately reconciled status is not
-		// proof the pods cover the nodes the create built, so the one
-		// placed pod must not be restarted alone.
+		// A separately reconciled status is not proof the pods cover
+		// the nodes the create built.
 		client, cs := daemonResyncWorld(t, 1)
 		stageDaemonSetStatus(t, cs, 1, 1)
 		if err := cs.Tracker().Delete(podsGVR, OperatorNamespace, "daemon-b"); err != nil {
@@ -851,10 +791,8 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("an equal-count cohort on the wrong nodes is not restarted", func(t *testing.T) {
-		// Two crash-looping owned pods on distinct nodes, matching the
-		// DaemonSet's desired count — but one sits on a node the
-		// pre-bootstrap list never recorded, leaving a recorded node
-		// uncovered. Equal count is not coverage.
+		// Equal count is not coverage: a recorded node is left
+		// uncovered.
 		client, cs := daemonResyncWorld(t, 2)
 		wrongNode := daemonPod("daemon-b", "pod-b-uid", "node-not-in-the-list", daemonControllerRef(DaemonDaemonSet, daemonDSUID))
 		restageDaemonPod(t, cs, wrongNode)
@@ -870,10 +808,7 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("a pod on a node outside the recorded set restarts with the cohort", func(t *testing.T) {
-		// Every recorded node is covered, and the DaemonSet also owns
-		// a settled pod on a node that joined past the list: the
-		// restart covers the DaemonSet's whole owned cohort, because
-		// skipping the extra pod would stagger the restart this
+		// Skipping the extra pod would stagger the restart this
 		// exists to synchronize.
 		client, cs := daemonResyncWorld(t, 3)
 		if err := cs.Tracker().Add(daemonPod("daemon-c", "pod-c-uid", "node-not-in-the-list",
@@ -892,7 +827,7 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 
 	t.Run("a terminating pod is not restarted", func(t *testing.T) {
 		// A pod carrying a deletion timestamp is a replacement in
-		// flight; restarting the cohort now would stagger the pods.
+		// flight.
 		client, cs := daemonResyncWorld(t, 2)
 		terminating := daemonPod("daemon-b", "pod-b-uid", "worker-node", daemonControllerRef(DaemonDaemonSet, daemonDSUID))
 		now := metav1.Now()
@@ -905,13 +840,9 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("a terminal pod is not restarted with the cohort", func(t *testing.T) {
-		// The pod garbage collector's pre-delete shape: a bound,
-		// UID-owned pod whose phase was patched to Failed while its
-		// status still carries the CrashLoopBackOff verdict and no
-		// deletion timestamp, beside a live crash-looping pod. The
-		// terminal pod is not an active cohort member — the kubelet
-		// no longer restarts its containers — so the cohort is not
-		// settled and the live pod must not be restarted beside it.
+		// A terminal pod's kubelet no longer restarts its containers,
+		// so the crash-loop verdict its status still carries is stale;
+		// the cohort is mid-transition.
 		for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodSucceeded} {
 			client, cs := daemonResyncWorld(t, 2)
 			terminal := daemonPod("daemon-b", "pod-b-uid", "worker-node", daemonControllerRef(DaemonDaemonSet, daemonDSUID))
@@ -930,9 +861,8 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("duplicate pods on one node are not restarted", func(t *testing.T) {
-		// Two owned pods bound to the same node — the DaemonSet
-		// controller is mid-replacement — beside the complete
-		// distinct-node count. The cohort is not settled.
+		// Two owned pods bound to the same node: the DaemonSet
+		// controller is mid-replacement; the cohort is not settled.
 		client, cs := daemonResyncWorld(t, 2)
 		if err := cs.Tracker().Add(daemonPod("daemon-c", "pod-c-uid", "control-plane-node",
 			daemonControllerRef(DaemonDaemonSet, daemonDSUID))); err != nil {
@@ -950,8 +880,8 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("an unbound pod is not restarted", func(t *testing.T) {
-		// A pod the scheduler has not bound to a node yet is a pod
-		// still being placed; the cohort it belongs to is incomplete.
+		// A pod the scheduler has not bound yet is still being placed;
+		// its cohort is incomplete.
 		client, cs := daemonResyncWorld(t, 2)
 		unbound := daemonPod("daemon-b", "pod-b-uid", "", daemonControllerRef(DaemonDaemonSet, daemonDSUID))
 		restageDaemonPod(t, cs, unbound)
@@ -962,13 +892,10 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 	})
 
 	t.Run("a first failure before CrashLoopBackOff is not evidence", func(t *testing.T) {
-		// The daemon container terminated with a non-zero exit and the
-		// kubelet has not marked the crash loop yet: a first failure is
-		// the pod's available window ending, which the operator's own
-		// wait may still catch. Restarting on it is not the recovery.
-		// The same holds however many restarts preceded the current
-		// termination: only the kubelet's CrashLoopBackOff mark is
-		// evidence, never an inference from an exit code.
+		// Only the kubelet's CrashLoopBackOff mark is evidence, never
+		// an inference from an exit code or restart count: a first
+		// failure is the pod's window ending, which the operator's own
+		// wait may still catch.
 		client, cs := daemonResyncWorld(t, 2)
 		for _, restarts := range []int32{0, 5} {
 			crashed := daemonPod("daemon-a", "pod-a-uid", "control-plane-node",
@@ -1036,16 +963,13 @@ func TestResyncStuckDaemonPods(t *testing.T) {
 }
 
 // The ControllerConfig wait with the re-synchronization: the stuck
-// chain recovers through the daemon pods' deletion, on either cluster
-// shape — here the ControllerConfig appears exactly when the daemon
-// pods are deleted, modeling the operator's wait catching the
-// coinciding window — the healthy chain (the ControllerConfig already
-// present) never deletes anything, a chain whose controller
-// Deployment has been applied waits out that Deployment's rollout
-// instead of re-synchronizing, a chain that never converges fails
-// with the wait's recorded refusal, and the wait's deadline is real:
-// a stalled read is abandoned at it, its late answer is refused, and
-// no re-synchronization starts past it.
+// chain recovers through the daemon pods' deletion on either cluster
+// shape, the healthy chain never deletes anything, a chain past the
+// daemon stage waits out the controller Deployment's rollout instead
+// of re-synchronizing, a chain that never converges fails with the
+// wait's recorded refusal, and the deadline is real — a stalled read
+// is abandoned at it, its late answer refused, and no recovery starts
+// past it.
 func TestWaitForControllerConfigResync(t *testing.T) {
 	ctx := context.Background()
 
@@ -1097,17 +1021,10 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 	})
 
 	t.Run("a controller rollout in flight is waited out, not re-synchronized", func(t *testing.T) {
-		// The full-wait shape the stage gate exists for: the
-		// operator passed its daemon rollout wait, applied the
-		// controller Deployment — not rolled out yet — and is
-		// waiting on that Deployment's rollout before creating the
-		// ControllerConfig, while the daemon pods sit in
-		// CrashLoopBackOff past the grace. The wait must keep its
-		// refusal on the ControllerConfig and touch no daemon pod.
 		// The 1500 ms budget puts one grace-armed attempt at the
-		// poll's 1 s tick, so the recovery provably ran and
-		// consulted the stage gate (a 300 ms budget would only prove
-		// the wait failed before its second tick).
+		// poll's 1 s tick, so the recovery provably ran and consulted
+		// the stage gate (a 300 ms budget would only prove the wait
+		// failed before its second tick).
 		client, cs := daemonResyncWorld(t, 2)
 		stageControllerDeployment(t, cs)
 		refusePodDeletes(t, cs)
@@ -1132,12 +1049,8 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 	})
 
 	t.Run("a stuck single-node chain recovers too", func(t *testing.T) {
-		// The single-node shape — the default — loses the same race
-		// with its one daemon pod: the ControllerConfig never appears,
-		// and the recovery deletes that pod so the operator's wait
-		// catches the fresh window. Desired 1, one owned
-		// crash-looping pod on the recorded node, controller
-		// Deployment absent.
+		// The single-node shape loses the same race with its one
+		// daemon pod.
 		client, cs := daemonWorldClient(t,
 			&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{
 				Name: DaemonDaemonSet, Namespace: OperatorNamespace, UID: daemonDSUID},
@@ -1175,11 +1088,8 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 	})
 
 	t.Run("a stalled read is abandoned at the deadline and its late answer refused", func(t *testing.T) {
-		// The ControllerConfig GET holds its response until the
-		// request's context ends — the deadline fires while the read
-		// is in flight — and then answers with the object existing:
-		// cancellation must reach the blocked call (the request
-		// context carries the wait's deadline), and the success that
+		// The GET holds its response until the request's context ends,
+		// then answers with the object existing: the success that
 		// arrives after the deadline must not become the wait's
 		// success.
 		rt := stalledThenFoundTransport(t)
@@ -1224,10 +1134,9 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 			t.Fatal("the re-synchronization never fired inside the window; the test staged a stuck chain")
 		}
 		// Every delete must have started before the deadline (small
-		// slack for the clock reads on either side of the check), and
-		// none after the wait returned: the poll refuses to observe
-		// past its deadline, so the mutation inside the observation
-		// cannot start there either.
+		// clock-read slack) and none after the wait returned: the
+		// mutation inside the observation cannot start past the
+		// deadline either.
 		deadline := start.Add(timeout)
 		for _, at := range deleteTimes {
 			if at.After(deadline.Add(100 * time.Millisecond)) {
@@ -1244,12 +1153,11 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 	})
 
 	t.Run("a ControllerConfig read that decodes after the deadline does not enter recovery", func(t *testing.T) {
-		// The ControllerConfig GET holds its response until the
-		// request's context ends — the deadline firing while the read
-		// is in flight — and then answers NotFound: the observation is
-		// decoded after cancellation, and it must not authorize the
-		// re-synchronization. The proof the gate (not mere inertia)
-		// stopped it: the resync's own reads never happen either.
+		// The GET holds its response until the request's context ends,
+		// then answers NotFound: an observation decoded after
+		// cancellation must not authorize the re-synchronization — the
+		// proof the gate (not mere inertia) stopped it is that the
+		// resync's own reads never happen either.
 		rt := stalledThenNotFoundTransport()
 		dyn, err := dynamic.NewForConfig(&rest.Config{Host: "http://stalled.test", Transport: rt})
 		if err != nil {
@@ -1276,10 +1184,9 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 	})
 
 	t.Run("a pod LIST that decodes after the deadline deletes nothing", func(t *testing.T) {
-		// The LIST starts inside the budget, holds past the deadline,
-		// and then returns the complete crash-looping cohort — the
-		// decoded-late observation. Recovery runs (the LIST happened),
-		// but no delete may be issued on it.
+		// The LIST starts inside the budget and returns the complete
+		// crash-looping cohort after the deadline: recovery runs, but
+		// no delete may be issued on the decoded-late observation.
 		client, cs := daemonResyncWorld(t, 2)
 		var lists int
 		cs.PrependReactor("list", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
@@ -1338,10 +1245,9 @@ func TestWaitForControllerConfigResync(t *testing.T) {
 	})
 }
 
-// stalledThenFoundTransport serves one answer for every request: it
-// holds the response until the request's context ends, then returns
-// the ControllerConfig existing — the late success the wait must
-// refuse.
+// stalledThenFoundTransport holds every response until the request's
+// context ends, then answers with the ControllerConfig existing — the
+// late success the wait must refuse.
 func stalledThenFoundTransport(t *testing.T) http.RoundTripper {
 	t.Helper()
 	body := `{"apiVersion":"machineconfiguration.openshift.io/v1","kind":"ControllerConfig",` +
@@ -1361,11 +1267,9 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-// stalledThenNotFoundTransport serves one answer for every request:
-// it holds the response until the request's context ends — the
-// deadline firing while the read is in flight — and then answers
-// NotFound: the observation decoded after cancellation must not
-// authorize recovery.
+// stalledThenNotFoundTransport holds every response until the request's
+// context ends, then answers NotFound — the observation decoded after
+// cancellation must not authorize recovery.
 func stalledThenNotFoundTransport() http.RoundTripper {
 	body := `{"kind":"Status","apiVersion":"v1","status":"Failure",` +
 		`"reason":"NotFound","code":404,"message":"controllerconfigs not found"}`
@@ -1380,8 +1284,8 @@ func stalledThenNotFoundTransport() http.RoundTripper {
 	})
 }
 
-// countDeleteActions counts the pod deletes the fake clientset
-// served, straight from its action log.
+// countDeleteActions counts the pod deletes the fake clientset served,
+// straight from its action log.
 func countDeleteActions(t *testing.T, cs *fake.Clientset) int {
 	t.Helper()
 	deletes := 0

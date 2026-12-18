@@ -11,62 +11,44 @@ import (
 	"github.com/stackrox/kind-ocp/internal/payload"
 )
 
-// The deployed-image binding (docs/PLAN.md §17's branch (d), the sol
-// review's condition 1): the operator layers' deployed OperatorImage
-// digests must be the tracked OKD payload's components. The entry
-// carries the whole chain in one walk, all anonymously: the OKD
-// channel graph names the tracked version's node, the node's payload
-// digest is cross-checked against the RECORDED payload identity
-// (internal/payload's TrackedPayload — a stream that re-points the
-// tracked version's node, or a recording that moved without the
-// re-pin, is unknown, never a guessed comparison), the payload's
-// image-references name the component digests, and those are compared
-// against the layers' deployed pins by digest. Since the coupled
-// re-pin landed, both layers deploy the payload's components and the
-// entry is current: binding-current provably means bound to the
-// recorded payload's components.
+// The deployed-image binding (docs/PLAN.md §17's branch (d)): the
+// operator layers' deployed OperatorImage digests must be the tracked
+// OKD payload's components. The whole chain runs in one anonymous
+// walk: the OKD channel graph names the tracked version's node, the
+// node's payload digest is cross-checked against the recorded
+// internal/payload identity (a stream that re-points the node, or a
+// recording that moved without the re-pin, is unknown, never a
+// guessed comparison), the payload's image-references name the
+// component digests, and those are compared against the deployed pins
+// by digest. kube-rbac-proxy stays in the read as the sidecar
+// decision's evidence and is deliberately unbound — the deployed
+// sidecar keeps the brancz registry's pin (the recorded owner
+// decision).
 //
-// kube-rbac-proxy stays in the image-references read as the sidecar
-// decision's evidence and is deliberately unbound: the deployed
-// sidecar keeps the brancz registry's pin, the recorded owner
-// decision (internal/layers/machineconfig/pins.go).
-//
-// The tracked-payload provenance entry (cincinnati.go) completes the
-// chain's first hop from the other side: it proves the tracked
-// version's node is the channel's newest. This entry reads only the
-// tracked version's own node, so a newer release publishing in the
-// channel cannot flip it — provenance drift stays the bump signal,
-// binding drift means a deployed pin is not the payload's component
-// (a bump that moved the tracked identity without the re-pin, or a
-// layer pin mis-edited away from the payload's image-references).
+// The provenance entry (cincinnati.go) proves the tracked version's
+// node is the channel's newest; this entry reads only the tracked
+// version's own node, so a newer release publishing in the channel
+// cannot flip it. Binding drift means a deployed pin is not the
+// payload's component (a bump that moved the tracked identity without
+// the re-pin, or a layer pin mis-edited).
 
-// bindingHosts lists exactly the hosts the binding check consults:
-// the OKD stream's Cincinnati graph and the scos-release registry
-// read (whose blob requests redirect to CDN hosts under *.quay.io).
+// Blob requests redirect to CDN hosts under *.quay.io.
 var bindingHosts = []string{
 	"updates.okd.io",
 	"quay.io", "*.quay.io",
 }
 
-// checkDeployedPayloadBinding runs the deployed-image binding check
-// (production: internal/payload's tracked identity and the two
-// operator layers' deployed pins). It returns an error only for
-// broken repo-side constants — a tracked channel outside the stable
-// grammar, a tracked version outside the OKD stable grammar, or a
-// deployed pin without a sha256 digest; every upstream problem is an
-// unknown result.
+// Error return means broken repo-side constants; every upstream problem
+// is an unknown result.
 func checkDeployedPayloadBinding(ctx context.Context, c *boundedClient) (result, error) {
 	return checkDeployedPayloadBindingAgainst(ctx, c, payload.TrackedChannel, payload.TrackedVersion, payload.TrackedPayload,
 		serviceca.OperatorImage, machineconfig.OperatorImage)
 }
 
-// checkDeployedPayloadBindingAgainst is checkDeployedPayloadBinding
-// with the tracked identity and the deployed pins as parameters, so
-// the tests run the binding against fixture identities — the
-// production payload addresses bytes the unit suite cannot embed.
-// All three deployed pins are parsed before any request is issued,
-// the same refusal discipline the existence gate holds: a malformed
-// pin fails the run before the network is touched.
+// checkDeployedPayloadBinding with the identity and pins as
+// parameters, so the tests run fixture identities. All deployed pins
+// are parsed before any request is issued — a malformed pin fails the
+// run before the network is touched.
 func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, channel, trackedVersion, trackedPayload, deployedServiceCA, deployedMachineConfig string) (result, error) {
 	if _, err := parseTrackedOKDVersion(trackedVersion); err != nil {
 		return result{}, err
@@ -98,10 +80,10 @@ func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, c
 	if err != nil {
 		return unknownResult("%v", err), nil
 	}
-	// Looked up by the literal source-location string (the shared
-	// constants), never by table position: the report text below
-	// names each layer, and a reorder of trackedPayloadSourceLocations
-	// must not silently misattribute names to digests.
+	// By literal source-location string, never table position: the
+	// report names each layer, and reordering
+	// trackedPayloadSourceLocations must not misattribute names to
+	// digests.
 	serviceCAComp := comps[serviceCASourceLocation]
 	machineConfigComp := comps[machineConfigSourceLocation]
 	kubeRbacProxyComp := comps[kubeRbacProxySourceLocation]
@@ -129,13 +111,10 @@ func checkDeployedPayloadBindingAgainst(ctx context.Context, c *boundedClient, c
 	return result{state: stateDrifted, details: details}, nil
 }
 
-// trackedNodePayload reduces one OKD channel's graph to the payload
-// its node for the tracked version carries. The lookup is by exact
-// version string: the node need not be the channel's newest — a
-// newer release may exist, and the provenance entry reports that as
-// its own bump signal. Zero matches, or one version string carrying
-// two different payloads, is an error: the checker never guesses
-// which node is the release.
+// The tracked version's node payload from one channel graph. The node
+// need not be the channel's newest — the provenance entry reports that
+// as its own bump signal. Zero matches, or one version string carrying
+// two different payloads, is an error: never a guess.
 func trackedNodePayload(graphBody []byte, channel, version string) (string, error) {
 	var graph cincinnatiGraph
 	if err := json.Unmarshal(graphBody, &graph); err != nil {
@@ -166,11 +145,9 @@ func trackedNodePayload(graphBody []byte, channel, version string) (string, erro
 	return found, nil
 }
 
-// deployedDigest extracts the bare sha256 hex one deployed pin
-// carries. A pin without a well-formed digest is a broken repo-side
-// constant: the layers' OperatorImage is digest-pinned by
-// construction, and a binding comparison against anything else would
-// be a guess.
+// A pin without a well-formed digest is a broken repo-side constant:
+// the layers' OperatorImage is digest-pinned by construction, and a
+// binding comparison against anything else would be a guess.
 func deployedDigest(ref, what string) (string, error) {
 	_, digest, found := strings.Cut(ref, "@sha256:")
 	if !found || !digestHex.MatchString(digest) {

@@ -168,19 +168,17 @@ var probeTimeout = 10 * time.Second
 // exists: an empty or partial kubeconfig names no endpoint and reads
 // as dead whatever the environment offers (the deferred loader a
 // general load would use can fall back to in-cluster configuration
-// when the file carries nothing), no external credential is resolved,
+// when the file carries nothing); no external credential is resolved,
 // executed, or sent (the user entry's exec credential plugin and
-// auth-provider fields are inert bytes the probe never runs, and
-// receipt of response headers is the verdict, so an authenticated
-// read is never needed — an external helper could otherwise run
-// before the transport returned a verdict, outside the request's
-// deadline; the embedded client-certificate pair is connection
+// auth-provider fields are inert bytes the probe never runs — receipt
+// of response headers is the verdict, so an authenticated read is
+// never needed; the embedded client-certificate pair is connection
 // material offered to the TLS handshake exactly as the embedded CA
-// is, never an application-layer credential), and no file the
-// kubeconfig names is read (a certificate-authority path is ignored;
-// only embedded data reaches the transport, so a kubeconfig writer
-// cannot make this machine read or execute anything). Any refusal
-// here means the kubeconfig names no endpoint to deny.
+// is, never an application-layer credential); and no file the
+// kubeconfig names is read (a certificate-authority path is ignored,
+// so a kubeconfig writer cannot make this machine read or execute
+// anything). Any refusal here means the kubeconfig names no endpoint
+// to deny.
 func probeConfig(kubeconfigPath string) (*rest.Config, error) {
 	if err := fscheck.CheckPrivateFile(kubeconfigPath); err != nil {
 		return nil, fmt.Errorf("using kubeconfig %s: %w", kubeconfigPath, err)
@@ -235,20 +233,18 @@ func probeConfig(kubeconfigPath string) (*rest.Config, error) {
 // standard transport may retry an idempotent request after certain
 // connection errors, which is fine for this read-only probe). The
 // probe's transport comes from the kubeconfig's current context and
-// its static connection data alone (see probeConfig): no ambient
-// configuration participates in the endpoint, the TLS material, or
-// the credentials, and no file reference participates, so nothing
-// the kubeconfig's writer planted can make this machine execute,
-// read, or route anywhere before the verdict — the operator's own
-// ambient proxy settings still govern the dial (environment the
-// kubeconfig's writer cannot set), and every verdict a proxy can
-// produce lands in the contract below: its refusal to connect reads
-// dead, and any response it returns is an answer.
-// An endpoint that never returns headers is not an answer:
-// connection refused, no route, a failed TLS handshake, or silence
-// past the probe's bound — and a kubeconfig that cannot produce a
-// request (absent, unsafe, unparsable, or naming no endpoint of its
-// own) names no endpoint to deny, so it reads as unanswered too. The
+// its static connection data alone (see probeConfig): nothing the
+// kubeconfig's writer planted can make this machine execute, read, or
+// route anywhere before the verdict — the operator's own ambient
+// proxy settings still govern the dial (environment the kubeconfig's
+// writer cannot set), and every verdict a proxy can produce lands in
+// the contract below: its refusal to connect reads dead, and any
+// response it returns is an answer.
+// An endpoint that never returns headers is not an answer: connection
+// refused, no route, a failed TLS handshake, or silence past the
+// probe's bound — and a kubeconfig that cannot produce a request
+// (absent, unsafe, unparsable, or naming no endpoint of its own)
+// names no endpoint to deny, so it reads as unanswered too. The
 // response body is closed without being read. The returned error is
 // non-nil only when the caller's context ended before a verdict was
 // reached; an interruption is never a death, and callers must fail

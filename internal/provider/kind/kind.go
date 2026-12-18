@@ -96,49 +96,10 @@ func (p *Provisioner) Create(ctx context.Context, opts provider.CreateOptions) (
 // Delete implements provider.Provisioner. On the name-only path,
 // deleting a missing cluster is a no-op.
 //
-// With expectedContainerID set, the removal never goes through kind's
-// name-resolving path: one docker ps selects the cluster's node
-// containers by kind's labels as full immutable IDs (stopped ones
-// included — kind lists stopped clusters, and they stay deletable), the
-// selection must contain the verified control-plane container or the
-// removal refuses with provider.ErrTargetReplaced, and exactly those
-// IDs are removed — docker rm -f -v, kind's own node-removal command —
-// with no second lookup between the validation and the removal, so a
-// same-name replacement after the verification can never be removed
-// behind the verified identity. The selection, the removal, and the
-// confirmation are bound to one Docker connection, resolved once up
-// front and pinned onto every call: --context with the active
-// context's name, resolved exactly as the CLI itself resolves it (a
-// set DOCKER_HOST resolves to the default context, whose endpoint
-// and TLS settings the CLI then reads from the inherited
-// environment), a pin that carries the context's own CA, client
-// credentials, and TLS verification settings. Each unpinned invocation resolves the
-// active context on its own, and a context change between two of
-// them could reroute the rm to a daemon that removes a different
-// object and still echoes the requested IDs — the CLI prints the
-// argument it was given, not the identity it removed. An empty
-// selection is that same refusal, never a no-op: the verification
-// that found the target resolved its context on its own too, so a
-// selection that reports nothing after it means the removal bound
-// to a different connection than the verification did, or the target
-// was removed mid-run; the caller keeps its state for a re-run.
-// Both the verified ID and every selected
-// ID must be full container IDs; a truncated ID is a prefix, and the
-// docker CLI resolves a prefix to whichever container matches, so the
-// removal refuses rather than act on one (a record written by an older
-// kind-ocp carries a truncated binding). Nothing kubeconfig-shaped
-// runs on this path: kubeconfigPath is unused. The removal's own
-// report is gated twice, never trusted on its exit status: docker rm
-// prints each container it removes, so its stdout must acknowledge
-// every removed ID — a forced removal of containers the daemon does
-// not know exits zero and prints nothing — and exactly one fresh
-// selection on the same pinned connection must report none of the
-// removed IDs before the deletion reports success: that read, not
-// the echo, is the verdict. An unacknowledged ID, a selection that
-// still reports one, errors, or carries a line that is not a full
-// container ID is a plain error, not the ErrTargetReplaced refusal
-// (the target was proven and the removal accepted, just not
-// confirmed), and the caller's records survive it for a re-run.
+// With expectedContainerID set, deleteVerified removes the cluster's
+// node containers by immutable ID, pinned to one Docker connection,
+// and confirms the removal (see deleteVerified). Nothing
+// kubeconfig-shaped runs on this path: kubeconfigPath is unused.
 //
 // With expectedContainerID empty — the recovery path, whose caller
 // waived the ownership proof — kubeconfigPath is the explicit
@@ -173,37 +134,18 @@ func (p *Provisioner) Delete(ctx context.Context, name string, kubeconfigPath st
 // verified control-plane container is among them — the deletion never
 // resolves a name, so the objects removed are the objects validated.
 // The selection, the removal, and the confirmation are bound to one
-// Docker connection: resolveDockerPin resolves the active context's
-// name once and pinnedDockerRunner pins --context with it onto every
-// call, which keeps the context's own TLS material — because an
-// unpinned invocation resolves the active context on its own, the
-// context store can change between two calls, and the CLI echoes the
-// rm's argument after a successful remove response — an rm rerouted
-// to another daemon can remove a different object there and still
-// satisfy the acknowledgment check below. An empty selection is
-// that same gate refusing, never a no-op: the verification that
-// found the target resolved its context on its own too, so a
-// selection that reports nothing after it means the removal bound
-// to a different connection than the verification did, or the target
-// was removed mid-run — the caller keeps its state and re-runs.
-// Every ID involved must be full: a truncated ID is a prefix, and the
-// docker CLI resolves a prefix to whichever container matches, so a
-// truncated verified binding or a truncated selection line refuses
-// rather than remove by prefix.
-// The removal is then confirmed, never trusted on its exit status: a
-// zero exit from docker rm is the daemon accepting the removal, not
-// completing it. The CLI prints each argument it removes to stdout,
-// so the rm's own output must acknowledge every requested ID — a
-// forced removal of containers the daemon does not know exits zero
-// and prints nothing — and exactly one fresh selection on the same
-// pinned connection runs after it, in which none of the removed IDs
-// may appear: that read, not the echo, is the verdict. An
-// unacknowledged ID, a surviving ID,
-// a selection that errors, or a line that is not a full container ID
-// (a prefix cannot prove absence) refuses with a plain error — not
-// provider.ErrTargetReplaced: the target was proven and the removal
-// accepted, just not confirmed — so the caller's records survive
-// while the removal is unconfirmed.
+// Docker connection (resolveDockerPin, pinnedDockerRunner): an
+// unpinned invocation resolves the active context on its own, and the
+// CLI echoes the rm's argument after a successful remove response — an
+// rm rerouted to another daemon can remove a different object there
+// and still satisfy the acknowledgment check below. An empty selection
+// is that same gate refusing, never a no-op. Every ID involved must
+// be full: the docker CLI resolves a truncated prefix to whichever
+// container matches. The removal is then confirmed, never trusted on
+// its exit status (see the checks below). Confirmation failures are
+// plain errors, not provider.ErrTargetReplaced — the target was proven
+// and the removal accepted, just not confirmed — so the caller's
+// records survive while the removal is unconfirmed.
 func (p *Provisioner) deleteVerified(ctx context.Context, name, expectedContainerID string) error {
 	run := p.dockerRun()
 	if !isFullContainerID(expectedContainerID) {
@@ -214,8 +156,7 @@ func (p *Provisioner) deleteVerified(ctx context.Context, name, expectedContaine
 	}
 	// The selection, the removal, and the confirmation must answer
 	// from one daemon: a rerouted rm still echoes its arguments after
-	// a successful remove response, so only the shared connection
-	// makes the checks below mean one daemon.
+	// a successful remove response.
 	pin, err := resolveDockerPin(ctx, run)
 	if err != nil {
 		return fmt.Errorf("refusing to delete cluster %s: cannot resolve the Docker connection to bind the removal to: %w", name, err)
@@ -248,14 +189,10 @@ func (p *Provisioner) deleteVerified(ctx context.Context, name, expectedContaine
 		return fmt.Errorf("removing the node containers of cluster %s: %w", name, err)
 	}
 	// The rm's zero exit is the daemon accepting the removal, not
-	// completing it: a container can still be listed (a removal in
-	// progress, a wedged force-removal). Reporting verified deletion
-	// on that exit alone would let the caller erase the state records
-	// while the containers live on, so one fresh selection of the same
-	// labels must confirm every removed ID is gone. One read, no
-	// bounded wait: the re-run this refusal prescribes is a remedy,
-	// never a promise that the removal completes by then; one that
-	// never completes is exactly the shape that must refuse.
+	// completing it. One fresh selection of the same labels must
+	// confirm every removed ID is gone; one read, no bounded wait —
+	// the re-run this refusal prescribes is a remedy, never a promise
+	// that the removal completes by then.
 	remaining, err := nodeContainerIDs(ctx, run, name)
 	if err != nil {
 		return err
@@ -268,13 +205,12 @@ func (p *Provisioner) deleteVerified(ctx context.Context, name, expectedContaine
 				name, id)
 		}
 	}
-	// The rm's own stdout is the daemon's per-removal acknowledgment:
-	// the CLI prints each argument only after a successful remove
-	// response, while a forced removal of containers the daemon does
-	// not know exits zero and prints nothing. The echo is the
-	// argument, not the removed identity, so it counts only on the
-	// connection every call here is pinned to — on another daemon it
-	// could acknowledge a removal this daemon never did.
+	// The rm's stdout is the daemon's per-removal acknowledgment: the
+	// CLI prints each argument only after a successful remove response,
+	// while a forced removal of unknown containers exits zero and
+	// prints nothing. The echo is the argument, not the removed
+	// identity, so it counts only on the connection every call here is
+	// pinned to.
 	var acknowledged []string
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if id := strings.TrimSpace(line); id != "" {
@@ -311,18 +247,14 @@ func (p *Provisioner) deleteVerified(ctx context.Context, name, expectedContaine
 
 // resolveDockerPin returns the argv that binds every verified-removal
 // call to one Docker connection: --context with the active context's
-// name, resolved exactly as the CLI itself resolves it (DOCKER_HOST
-// and DOCKER_CONTEXT included — a set DOCKER_HOST makes the CLI
-// resolve "default", whose endpoint and TLS settings it then reads
-// from the inherited environment). --context overrides the CLI's own
-// resolution on every call, the context store's current entry
-// included, and keeps what an endpoint-only -H pin drops: the named
-// context's own CA, client credentials, and TLS verification
-// settings, which the CLI loads from the context store on every
-// call — -H pins the endpoint as a plaintext address, and a TLS
-// context's daemon is unreachable that way. The name, not the
-// context's definition, is frozen: a context edited in the store
-// mid-run, an endpoint re-point included, is followed. An empty
+// name, resolved exactly as the CLI itself resolves it (a set
+// DOCKER_HOST makes the CLI resolve "default", whose endpoint and TLS
+// settings it then reads from the inherited environment). --context
+// overrides the CLI's own resolution on every call and keeps what an
+// endpoint-only -H pin drops: the named context's own CA, client
+// credentials, and TLS settings, which the CLI loads from the context
+// store on every call. The name, not the context's definition, is
+// frozen: a context edited in the store mid-run is followed. An empty
 // name is an error, never a pin: the CLI silently ignores
 // --context "", which would un-bind the calls it was meant to bind.
 func resolveDockerPin(ctx context.Context, run dockerRunner) ([]string, error) {
@@ -367,9 +299,7 @@ const listDeadline = 10 * time.Second
 // and the names are deduplicated and sorted the way kind deduplicates
 // them. The label value is the cluster name verbatim: kind's own
 // existence check compares it untrimmed, and every consumer of this
-// list must see the same name kind's create path sees. Callers that
-// classify create plans by this list get a fast listing error instead
-// of a hang or a guess.
+// list must see the same name kind's create path sees.
 func (p *Provisioner) List(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -389,8 +319,7 @@ func (p *Provisioner) List(ctx context.Context) ([]string, error) {
 		// No trimming: a name with whitespace is a different cluster
 		// name to kind's own exists, and reporting it under a spelling
 		// it never had would let callers skip a cluster the provider
-		// then provisions. Empty lines are docker's trailing newline
-		// and label values no kind cluster carries.
+		// then provisions.
 		if line == "" || seen[line] {
 			continue
 		}
@@ -405,13 +334,10 @@ func (p *Provisioner) List(ctx context.Context) ([]string, error) {
 // verified private before it is considered written. An exporter failure
 // returns a fixed diagnostic, never the upstream error text: kind's
 // exporter parses the node's admin.conf with a YAML parser whose
-// diagnostics quote the input, and that input is credential material —
-// the delete proof's restricted reader refuses such fields once loaded,
-// but a forwarded error would surface them before any reader runs. The
-// upstream detail is dropped at this boundary entirely, log included:
-// the CLI renders this provider's log on the same stderr as its
-// refusals, so a logged detail would surface there verbatim. The
-// returned error keeps the cluster name and the operator's next step.
+// diagnostics quote the input, and that input is credential material.
+// The upstream detail is dropped at this boundary entirely, log
+// included: the CLI renders this provider's log on the same stderr as
+// its refusals.
 func (p *Provisioner) ExportKubeconfig(ctx context.Context, name string, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -432,9 +358,7 @@ func (p *Provisioner) ExportKubeconfig(ctx context.Context, name string, path st
 // docker-image`. It resolves the image's ID on the local daemon,
 // saves it into a tar once, then imports that tar with containerd on
 // every node not already carrying the image under the exact reference
-// — kind's own load path, so an image loaded here is
-// indistinguishable from one loaded by the CLI, and a re-load is a
-// no-op.
+// — kind's own load path, so a re-load is a no-op.
 func (p *Provisioner) LoadImage(ctx context.Context, cluster string, imageRef string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -597,13 +521,12 @@ func nodeContainerIDs(ctx context.Context, run dockerRunner, cluster string) ([]
 // ProbeTCPFromNode implements provider.TCPProber: it connects from the
 // cluster's control-plane node container, via one non-privileged
 // docker exec (a TCP connect needs no privileges; kind's own node exec
-// path always adds them). Both Docker invocations run under ctx, and
-// each connect attempt is bounded by coreutils timeout inside the
-// container, so a silently-dropping endpoint is cut off at two
-// seconds. The typed endpoint never reaches a shell: the script is a
-// static constant and the address and port arrive as its own argv
-// elements; scoped addresses and out-of-range ports are refused before
-// Docker is invoked at all.
+// path always adds them). Each connect attempt is bounded by coreutils
+// timeout inside the container, so a silently-dropping endpoint is cut
+// off at two seconds. The typed endpoint never reaches a shell: the
+// script is a static constant and the address and port arrive as its
+// own argv elements; scoped addresses and out-of-range ports are
+// refused before Docker is invoked at all.
 func (p *Provisioner) ProbeTCPFromNode(ctx context.Context, cluster string, addr netip.Addr, port int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -673,13 +596,11 @@ const kindAPIServerInternalPort = 6443
 
 // controlPlaneNodeAddresses returns the addresses Docker reports for
 // the cluster's control-plane node on the network it was created on —
-// from Docker's own record (HostConfig.NetworkMode, unchanged by
-// later attachments), never this process's environment, since
-// re-deriving kind's create-time network override from the verify
-// shell can only guess. Only the recorded network's entry is read: an
-// address on another attachment need not identify the same node, and
-// a node missing the recorded network or attachment is an error,
-// never a guess.
+// from Docker's own record (HostConfig.NetworkMode, unchanged by later
+// attachments), never this process's environment: re-deriving kind's
+// create-time network override from the verify shell can only guess.
+// Only the recorded network's entry is read; a node missing the
+// recorded network or attachment is an error, never a guess.
 func (p *Provisioner) controlPlaneNodeAddresses(ctx context.Context, cluster string) ([]netip.Addr, error) {
 	run := p.dockerRun()
 	containerID, err := controlPlaneContainerID(ctx, run, cluster, false)
@@ -946,16 +867,15 @@ func verifyKubeconfig(path string) error {
 }
 
 // controlPlaneTaintPatch suppresses kubeadm's control-plane taint on
-// worker-bearing clusters. kind removes node-role.kubernetes.io/
-// control-plane:NoSchedule itself, but only after create and only on
-// single-node clusters — and its removal step fails when the taint is
-// already absent, so the patch must never apply to the default shape.
-// With worker nodes the taint would stay, and OpenShift's operators
-// (the service-ca operator among them) tolerate the master-keyed
-// taint, not kind's control-plane-keyed one: the substrate's
-// control-plane node is the schedulable master the profile schedules
-// against — the same truth the machine-config layer's
-// mastersSchedulable=true Scheduler object records.
+// worker-bearing clusters. kind removes the taint itself after create,
+// but only on single-node clusters — and its removal step fails when
+// the taint is already absent, so the patch must never apply to the
+// default shape. OpenShift's operators (the service-ca operator among
+// them) tolerate the master-keyed taint, not kind's
+// control-plane-keyed one: the substrate's control-plane node is the
+// schedulable master the profile schedules against — the same truth
+// the machine-config layer's mastersSchedulable=true Scheduler object
+// records.
 const controlPlaneTaintPatch = `apiVersion: kubeadm.k8s.io/v1beta4
 kind: InitConfiguration
 nodeRegistration:

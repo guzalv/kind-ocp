@@ -14,99 +14,65 @@ import (
 	"github.com/stackrox/kind-ocp/internal/digestcheck"
 )
 
-// The bounded HTTP client every upstream source check speaks through.
-// It is the only network code in this tool, so every bound the source
-// policy demands lives here once:
+// The bounded HTTP client every upstream source check speaks through —
+// the only network code in this tool, so every bound lives here once:
 //
-//   - every request URL — the original and every redirect target —
-//     must be absolute https, carry no userinfo, and sit on a host the
-//     caller reviewed and listed. No source can send the tool
-//     somewhere unreviewed, and no redirect can downgrade the
-//     transport. Redirects are followed by the standard http.Client;
-//     checkRedirect is the one place every hop is decided.
-//   - one per-request timeout covering the whole attempt — every
-//     redirect hop and the body read included (http.Client.Timeout
-//     semantics); a stalled server fails the attempt, not the job.
-//   - bounded retries with backoff honoring Retry-After and the
-//     GitHub-style X-RateLimit pair, falling back to exponential
-//     backoff; every computed wait is clamped, so a hostile header
-//     cannot park the job. A failure is retried when it may clear on
-//     its own: transport errors, 429 or 5xx, a 403 signaling a rate
-//     limit (GitHub serves rate limits as 403 as well as 429), or a
-//     transient failure reading a 200's body. A body past the size
-//     cap is deterministic and never retried. A throttle that
-//     outlasts the retries keeps its identity in the returned status
-//     error, so the shared resolution classifies the read unknown,
-//     never a denial.
-//   - size-capped bodies: read stops at the bound, never at the
-//     server's leisure.
-//   - no Referer is ever sent: net/http derives one from the previous
-//     hop — upstream-derived text once a redirect is followed — so
-//     checkRedirect deletes it.
-//   - diagnostics carry fixed reasons, never upstream response text.
-//     Redirect Locations and error pages can echo signed query values
-//     back, so non-200 bodies are discarded unread and every failure
-//     is classified to a fixed reason at this boundary
-//     (requestFailureReason, readFailureReason). Failures name the
-//     original reviewed URL plus the reason class; a redirect refusal
-//     names the rule that was broken, never the refused target.
+//   - every request URL and every redirect hop must be absolute https,
+//     carry no userinfo, and sit on a caller-reviewed host; no redirect
+//     can downgrade the transport.
+//   - one per-request timeout covering the whole attempt (http.Client
+//     Timeout semantics).
+//   - bounded retries honoring Retry-After and the GitHub-style
+//     X-RateLimit pair, clamped so a hostile header cannot park the
+//     job; only failures that may clear on their own retry (transport
+//     errors, 429/5xx, a 403 rate-limit signal, transient body-read
+//     failures). A throttle that outlasts the retries keeps its
+//     identity in the returned status error, so the read classifies
+//     unknown, never a denial.
+//   - size-capped bodies.
+//   - no Referer: net/http derives one from the previous hop once a
+//     redirect is followed, so checkRedirect deletes it.
+//   - diagnostics carry fixed reasons, never upstream response text:
+//     non-200 bodies are discarded unread and every failure is
+//     classified at this boundary.
 //
 // Outages surface as errors naming the reviewed URL and the reason;
 // checkers turn them into unknown results, never drift and never a
 // failed run.
 const (
-	// requestTimeout bounds one attempt, redirects and body read
-	// included.
 	requestTimeout = 30 * time.Second
 
-	// maxRetries bounds the retry count per request. A weekly advisory
-	// report gains nothing from hammering a down source harder.
+	// A weekly advisory report gains nothing from hammering a down source.
 	maxRetries = 3
 
-	// backoffBase is the first exponential backoff wait; each further
-	// retry doubles it, clamped to maxRetryWait.
-	backoffBase = 2 * time.Second
-
-	// maxRetryWait clamps any single retry wait.
+	backoffBase  = 2 * time.Second
 	maxRetryWait = 60 * time.Second
 
-	// maxBodyBytes caps one response body. The largest consulted
-	// payload today is ~2 MB; 16 MiB is headroom while staying far
-	// from anything a confused endpoint could stream.
+	// The largest consulted payload today is ~2 MB; 16 MiB is headroom
+	// while staying far from anything a confused endpoint could stream.
 	maxBodyBytes = 16 << 20
-
-	// maxRedirects bounds one redirect chain (Go's own default is ten).
 	maxRedirects = 10
 )
 
-// boundedClient is the bounded HTTP client. The zero value is not
-// usable; build one with newBoundedClient (production constants) or a
-// struct literal with test values — the fields are the injection
-// points the client's tests use (transport, clock, and sleeper).
+// The zero value is not usable; build one with newBoundedClient or a
+// struct literal with test values (transport, clock, and sleeper are the
+// injection points the tests use).
 type boundedClient struct {
-	// transport is the http.RoundTripper every request goes through.
 	// nil means http.DefaultTransport; tests replay canned responses.
 	transport http.RoundTripper
-	// allowedHosts lists the reviewed hosts: exact matches, or
-	// "*.example.com" entries matching any subdomain. Both the request
-	// URL and every redirect target must land on one.
+	// Exact matches, or "*.example.com" entries matching any subdomain.
 	allowedHosts []string
-	// timeout bounds one attempt. Must be positive.
-	timeout time.Duration
-	// retries is the retry count per request. Zero means one attempt.
-	retries int
-	// maxBody caps one response body.
-	maxBody int64
-	// sleep waits between retries. Production sleeps for real; tests
-	// record the waits and return immediately.
+	timeout      time.Duration
+	retries      int
+	maxBody      int64
+	// Production sleeps for real; tests record the waits and return
+	// immediately.
 	sleep func(ctx context.Context, d time.Duration) error
-	// now is the clock for HTTP-date and epoch arithmetic.
-	now func() time.Time
+	now   func() time.Time
 }
 
-// newBoundedClient builds a client with the production bounds. Each
-// checker passes exactly the hosts its sources need, so one checker's
-// allowlist never widens another's.
+// Each checker passes exactly the hosts its sources need, so one
+// checker's allowlist never widens another's.
 func newBoundedClient(transport http.RoundTripper, allowedHosts ...string) *boundedClient {
 	return &boundedClient{
 		transport:    transport,
@@ -119,43 +85,36 @@ func newBoundedClient(transport http.RoundTripper, allowedHosts ...string) *boun
 	}
 }
 
-// get fetches url and returns its body, applying every bound above.
 func (c *boundedClient) get(ctx context.Context, rawURL string) ([]byte, error) {
 	return c.getWith(ctx, rawURL, "")
 }
 
-// Get makes boundedClient satisfy internal/digestcheck's Fetcher: the
-// same bounded read the source checks run, with the Accept and
-// Authorization headers the registry handshake passes back.
+// Satisfies internal/digestcheck's Fetcher with the same bounded read.
 func (c *boundedClient) Get(ctx context.Context, rawURL, accept, authorization string) ([]byte, error) {
 	return c.getAuthorized(ctx, rawURL, accept, authorization)
 }
 
-// getWith is get with one optional Accept header — the registry API
-// asks clients to name the manifest types they understand, so the
-// registry cannot pick a schema the caller does not parse.
+// get with an optional Accept header, so the registry cannot pick a
+// schema the caller does not parse.
 func (c *boundedClient) getWith(ctx context.Context, rawURL, accept string) ([]byte, error) {
 	return c.getAuthorized(ctx, rawURL, accept, "")
 }
 
-// getAuthorized is getWith with one optional Authorization header —
-// the registry token handshake's second half. The one consulted source
-// that needs it serves manifests only against an anonymous,
-// scope-limited bearer token, the same handshake docker and crane
-// perform; no consulted source is ever sent a credential, because the
-// tool holds none. The header value is never quoted in any diagnostic,
-// and the destination rule bounds every hop to the same allowlist the
-// token's own request ran under, so the token cannot be forwarded
-// anywhere unreviewed.
+// getWith plus the registry token handshake's second half: the one
+// consulted source that needs it serves manifests only against an
+// anonymous, scope-limited bearer token. No consulted source is ever
+// sent a credential — the tool holds none. The header value is never
+// quoted in a diagnostic, and every hop stays on the same allowlist
+// the token's own request ran under.
 func (c *boundedClient) getAuthorized(ctx context.Context, rawURL, accept, authorization string) ([]byte, error) {
 	u, err := parseAllowedURL(rawURL, c.allowedHosts)
 	if err != nil {
 		return nil, fmt.Errorf("fetching %s: %w", rawURL, err)
 	}
-	// The standard client follows redirects itself; every per-hop rule
-	// is enforced in checkRedirect, which net/http consults after
-	// copying the original request's headers onto the hop request and
-	// before the hop is sent. Client.Timeout spans the whole attempt.
+	// The standard client follows redirects itself; checkRedirect is
+	// consulted after the original headers are copied onto each hop
+	// request and before the hop is sent. Client.Timeout spans the
+	// whole attempt.
 	client := &http.Client{
 		Transport:     c.transport,
 		Timeout:       c.timeout,
@@ -163,9 +122,9 @@ func (c *boundedClient) getAuthorized(ctx context.Context, rawURL, accept, autho
 	}
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		// Cannot happen: parseAllowedURL already validated this URL;
+		// deterministic, never retried.
 		if err != nil {
-			// parseAllowedURL already parsed and validated this URL,
-			// so this cannot happen; deterministic, never retried.
 			return nil, fmt.Errorf("fetching %s: building the request: %w", rawURL, err)
 		}
 		if accept != "" {
@@ -176,8 +135,7 @@ func (c *boundedClient) getAuthorized(ctx context.Context, rawURL, accept, autho
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			// A cancelled or expired context is the caller giving up:
-			// every retry would fail the same way.
+			// The caller giving up: every retry would fail the same way.
 			if ctx.Err() != nil {
 				return nil, fmt.Errorf("fetching %s: %w", rawURL, ctx.Err())
 			}
@@ -225,30 +183,26 @@ func (c *boundedClient) getAuthorized(ctx context.Context, rawURL, accept, autho
 	}
 }
 
-// errRedirectsExhausted is the redirect-chain bound, mirroring the
-// fixed text of net/http's own default policy.
+// errRedirectsExhausted mirrors the fixed text of net/http's own default
+// redirect policy.
 var errRedirectsExhausted = fmt.Errorf("stopped after %d redirects", maxRedirects)
 
-// The destination rule's refusals, one fixed sentinel per broken
-// rule. A refusal can be raised on a redirect's Location —
-// upstream-provided bytes, its host and userinfo included — so none of
-// them formats any part of the refused URL into its message. Each
-// sentinel passes straight through net/http's *url.Error wrapper,
-// which lets the reporting boundary classify a refusal by identity.
+// One fixed sentinel per broken destination rule. A refusal can be
+// raised on a redirect's Location — upstream-provided bytes — so none
+// of them formats any part of the refused URL into its message; the
+// sentinels pass through net/http's *url.Error wrapper so refusals are
+// classified by identity.
 var (
 	errNotHTTPS       = errors.New("the destination is not an absolute https URL")
 	errUserinfo       = errors.New("the destination carries userinfo")
 	errUnreviewedHost = errors.New("the destination host is not one of the reviewed sources")
 )
 
-// checkRedirect is the http.Client's redirect policy — the one
-// callback net/http consults for every hop, after copying the original
-// request's headers onto the hop request and deriving a Referer from
-// the previous hop, and before the hop is sent. That ordering makes
-// this the right place for the two per-hop rules: the derived Referer
-// is upstream-controlled text once a redirect has been followed, so it
-// is deleted; and the hop must pass the same destination rule as the
-// original URL. The chain is bounded at maxRedirects requests.
+// Consulted for every hop, after the original headers (and a derived
+// Referer) are copied onto the hop request and before it is sent: the
+// derived Referer is upstream-controlled text once a redirect has been
+// followed, so it is deleted, and the hop must pass the same
+// destination rule as the original URL.
 func (c *boundedClient) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return errRedirectsExhausted
@@ -257,13 +211,11 @@ func (c *boundedClient) checkRedirect(req *http.Request, via []*http.Request) er
 	return allowedDestination(req.URL, c.allowedHosts)
 }
 
-// requestFailureReason renders one failed request as a fixed safe
-// reason; the raw error is never quoted. net/http wraps every Do
-// failure in a *url.Error whose URL is the last request's — for a
-// refused redirect, the raw Location whole — and the wrapped cause
-// can itself carry upstream text. So this boundary classifies instead
-// of quoting: a misclassification can only ever select another fixed
-// reason, never leak bytes.
+// Renders a failed request as a fixed safe reason; the raw error is
+// never quoted — net/http's *url.Error carries the last request's URL
+// (for a refused redirect, the raw Location) and the wrapped cause can
+// itself carry upstream text, so a misclassification can only select
+// another fixed reason, never leak bytes.
 func requestFailureReason(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -287,9 +239,9 @@ func requestFailureReason(err error) string {
 		if ue.Timeout() {
 			return "the request timed out"
 		}
-		// net/http's Location-parse failure embeds the raw header in
-		// its own message; recognize the class by the fixed stdlib
-		// prefix, never the bytes.
+		// The stdlib's Location-parse failure embeds the raw header in
+		// its message; recognize the class by the fixed prefix, never
+		// the bytes.
 		if strings.HasPrefix(ue.Err.Error(), "failed to parse Location header") {
 			return "the redirect's Location does not name a parseable URL"
 		}
@@ -297,9 +249,6 @@ func requestFailureReason(err error) string {
 	return "the request failed"
 }
 
-// readFailureReason renders one failed body read as a fixed safe
-// reason. The size cap's refusal is this package's own fixed text;
-// every other read failure is classified, never quoted.
 func readFailureReason(err error) string {
 	if errors.Is(err, errBodyTooLarge) {
 		return err.Error()
@@ -313,8 +262,8 @@ func readFailureReason(err error) string {
 	return "reading the response body failed"
 }
 
-// wait sleeps for one retry's backoff; a cancelled context ends the
-// retry loop with the caller's own error, not the last fetch's.
+// A cancelled context ends the retry loop with the caller's own error,
+// not the last fetch's.
 func (c *boundedClient) wait(ctx context.Context, rawURL string, resp *http.Response, attempt int) error {
 	d := retryWait(resp, attempt, c.now)
 	if err := c.sleep(ctx, d); err != nil {
@@ -323,9 +272,8 @@ func (c *boundedClient) wait(ctx context.Context, rawURL string, resp *http.Resp
 	return nil
 }
 
-// parseAllowedURL parses one URL and enforces the destination rule on
-// it. Only reviewed URLs reach the url.Parse branch; redirect targets
-// pass the same rule inside checkRedirect instead.
+// Parses one URL and enforces the destination rule on it; redirect
+// targets pass the same rule inside checkRedirect instead.
 func parseAllowedURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -337,13 +285,10 @@ func parseAllowedURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	return u, nil
 }
 
-// allowedDestination enforces the destination rule on one parsed URL:
-// absolute https, no userinfo, host on the reviewed allowlist. Every
-// refusal is one of the package's fixed sentinels, none of which
-// names the refused URL or its host — a redirect's Location is
-// upstream-provided bytes, and the diagnostic stays tied to the
-// original reviewed endpoint. Refusing userinfo keeps a redirect from
-// smuggling Basic credentials to a reviewed host.
+// Absolute https, no userinfo, host on the allowlist. Every refusal is
+// a fixed sentinel that names the rule, never the refused URL — a
+// redirect's Location is upstream-provided bytes. Refusing userinfo
+// keeps a redirect from smuggling Basic credentials to a reviewed host.
 func allowedDestination(u *url.URL, allowedHosts []string) error {
 	if u.Scheme != "https" || u.Host == "" {
 		return errNotHTTPS
@@ -357,9 +302,8 @@ func allowedDestination(u *url.URL, allowedHosts []string) error {
 	return nil
 }
 
-// hostAllowed reports whether host is on the reviewed allowlist:
-// exact matches, or "*.example.com" entries matching any subdomain
-// (the bare registrable domain is an exact entry of its own).
+// Exact matches, or "*.example.com" entries matching any subdomain
+// (the bare domain needs its own exact entry).
 func hostAllowed(host string, allowedHosts []string) bool {
 	for _, allowed := range allowedHosts {
 		if host == allowed {
@@ -372,29 +316,19 @@ func hostAllowed(host string, allowedHosts []string) bool {
 	return false
 }
 
-// retriableResponse reports whether one failed response deserves
-// another attempt: rate limiting and server-side failures may clear,
-// and a 403 carrying a rate-limit signal is a rate limit too — GitHub
-// serves its rate limits as 403 as well as 429. throttled is the
-// response's rate-limit signal, read once by the caller through
-// digestcheck.ThrottleSignal — the same one the classification reads,
-// so the retry rule and the verdict cannot disagree on what a
-// throttle is. Every other 4xx will not clear, and retrying it only
-// burns the budget.
+// Rate limiting and server-side failures may clear, and a 403 carrying
+// a rate-limit signal is a rate limit too — GitHub serves rate limits
+// as 403 as well as 429. throttled is the same signal the
+// classification reads, so the retry rule and the verdict cannot
+// disagree on what a throttle is. Every other 4xx will not clear.
 func retriableResponse(status int, throttled bool) bool {
 	return status >= 500 || throttled
 }
 
-// retryWait computes one retry's wait from the response's rate-limit
-// signals, falling back to exponential backoff:
-//
-//   - Retry-After: delay-seconds or HTTP-date (RFC 9110);
-//   - else X-RateLimit-Remaining "0" with X-RateLimit-Reset as epoch
-//     seconds (the GitHub convention);
-//   - else backoffBase << attempt.
-//
-// Every result is clamped to [0, maxRetryWait]; a hostile value (a
-// past date, a huge reset) can only shrink or saturate the wait.
+// Retry-After (delay-seconds or HTTP-date), else the GitHub-style
+// X-RateLimit pair, else exponential backoff. Every result is clamped
+// to [0, maxRetryWait]: a hostile value can only shrink or saturate
+// the wait.
 func retryWait(resp *http.Response, attempt int, now func() time.Time) time.Duration {
 	if resp != nil {
 		if d, ok := digestcheck.RetryAfter(resp.Header, now()); ok {
@@ -411,8 +345,7 @@ func retryWait(resp *http.Response, attempt int, now func() time.Time) time.Dura
 	return clampWait(d, maxRetryWait)
 }
 
-// rateLimitReset parses the GitHub-style X-RateLimit pair: a remaining
-// count of zero with a reset epoch in the future. A reset in the past
+// A remaining count of zero with a reset epoch. A reset in the past
 // clamps to zero, which still retries — immediately, not never.
 func rateLimitReset(h http.Header, now time.Time) (time.Duration, bool) {
 	if h.Get("X-RateLimit-Remaining") != "0" {
@@ -436,8 +369,7 @@ func clampWait(d, maxWait time.Duration) time.Duration {
 	return d
 }
 
-// sleepContext sleeps for d, aborting on context cancellation; it is
-// the production sleeper, which tests replace with a recorder.
+// The production sleeper; tests replace it with a recorder.
 func sleepContext(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
@@ -452,20 +384,16 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// errBodyTooLarge marks a body past the size cap: deterministic, so
-// the retry loop never retries it.
+// Deterministic, so the retry loop never retries it.
 var errBodyTooLarge = errors.New("body past the size cap")
 
-// readCapped reads r whole, but never more than max bytes: the read
-// stops one byte past the bound instead of allocating for whatever
-// the server claims.
+// Reads r whole, but stops one byte past max instead of allocating for
+// whatever the server claims.
 func readCapped(r io.Reader, max int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, max+1))
-	// The bound is checked before the read error: a valid io.Reader
-	// may return bytes and a non-EOF error in the same Read, so the
-	// chunk that crosses the bound can arrive together with the
-	// failure — a body past the bound is deterministic whatever the
-	// read error says, while a read failure below the bound stays
+	// A valid io.Reader may return bytes and a non-EOF error in the same
+	// Read, so the bound is checked before the read error: past the
+	// bound is deterministic whatever the error says, below it stays
 	// transient.
 	if int64(len(b)) > max {
 		return nil, fmt.Errorf("body exceeds %d bytes: %w", max, errBodyTooLarge)

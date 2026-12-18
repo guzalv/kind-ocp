@@ -1,82 +1,48 @@
-// Package machineconfig implements the machine-config layer: the real
-// origin machine-config-operator — rendered verbatim from its own
-// pinned upstream install/ manifests, every running image
-// digest-pinned — installed CVO-less, with everything the operator
-// needs beyond its own manifests (the global-config singletons its
-// ControllerConfig assembly reads, the FeatureGate status entry its
-// startup blocks on, the namespaces its controllers write into, the
-// pull-secret its template controller requires) applied by the layer
-// itself. It serves the machineconfiguration.openshift.io/v1 API plus
-// real MachineConfigPool objects: master, worker, and custom pools —
-// the contract StackRox Sensor's compliance node-role discovery reads
-// (it consumes only the pool objects, never node annotations or
-// daemon state).
+// Package machineconfig installs the real machine-config-operator —
+// rendered verbatim from its own pinned upstream install/ manifests,
+// every running image digest-pinned — CVO-less: everything the
+// operator needs beyond its own manifests (the global-config
+// singletons its ControllerConfig assembly reads, the FeatureGate
+// status entry its startup blocks on, the namespaces its controllers
+// write into, the pull-secret its template controller requires) is
+// applied by the layer itself. It serves the
+// machineconfiguration.openshift.io/v1 API plus real MachineConfigPool
+// objects: master, worker, and custom pools — the contract StackRox
+// Sensor's compliance node-role discovery reads (pools only, never
+// node annotations or daemon state).
 //
-// The daemon question: deploy and degrade. The operator deploys the
-// full operand set — the machine-config-daemon and machine-config-server
-// DaemonSets are its own applies — and the daemon crash-loops on
-// kind's Ubuntu-container nodes (its re-exec chrooted into the node's
-// root filesystem is refused — "failed to re-exec: permission denied"
-// — before it reaches the kube-apiserver or writes a node annotation).
-// The degradation is recorded, never refused: the pool contract is
-// the bar, and the master pool stays Updating at updated=0 forever
-// because an annotation-less node counts as unavailable for updates.
-// The server pod never leaves ContainerCreating: its TLS secret is
-// install-time bootstrap content the in-cluster rotator mints only
-// where the machine API exists, and this layer never seeds it — a
-// host-network bootstrap server serves ignition that can include a
-// bootstrap credential, so its review is a separate decision, never a
-// rider on a convergence.
+// The pool contract is the bar. The daemon crash-loops on kind's
+// Ubuntu-container nodes (its chrooted re-exec is refused before it
+// writes a node annotation), so the master pool stays Updating and the
+// ClusterOperator's Degraded verdict is recorded, never failed on. The
+// machine-config-server never serves: its TLS secret is install-time
+// bootstrap content this layer deliberately never seeds — a
+// host-network bootstrap server serving ignition is a separate review
+// decision, never a rider on a convergence. Fidelity limits are
+// recorded with their reasons in PLAN §15.
 //
-// Trust boundary, read before deploying anything into the managed
-// namespaces: the rendered RBAC is upstream's own grant — the
-// operator's ServiceAccount is bound to cluster-admin, and the daemon
-// DaemonSet is privileged by upstream design (hostPID, hostNetwork,
-// and a writable hostPath mount of the node's root filesystem, running
-// as root) because its job is to rewrite the node's OS. The managed
-// namespaces (openshift-machine-config-operator, the six on-prem infra
-// namespaces the asset carries, openshift-config,
-// openshift-config-managed, and openshift-machine-api) are reserved
-// for admins on disposable clusters — nothing about them is tenant
-// isolation. The daemon's degradation on this substrate is a fidelity
-// limit, not containment: the refusal it dies at is an accident of
-// the container node's permissions, not a security control.
+// Trust boundary: the rendered RBAC is upstream's own grant — the
+// operator's ServiceAccount is bound to cluster-admin and the daemon
+// DaemonSet is privileged by upstream design, because its job is to
+// rewrite the node's OS. The managed namespaces are reserved for
+// admins on disposable clusters; the daemon's degradation is a
+// fidelity limit, not containment.
 //
-// No SCC-admission dependency: the operator Deployment sets its own
-// runAsUser (65534), and the controller, daemon, and server pods run
-// as root by upstream design (the required-scc annotations are
-// advisory), so no pod needs a UID injected at admission. And unlike
-// service-ca, no ClusterVersion status write: the MCO's
+// Unlike service-ca, no ClusterVersion status write: the MCO's
 // FeatureGateAccess derives its desired version from the operator's
-// own --payload-version whenever that differs from the build marker,
-// so the service-ca layer's synthetic status stands untouched.
-//
-// Fidelity limits, recorded with their reasons in PLAN §15: the
-// daemon never manages a node (node annotations and the MCD state
-// never exist; the master pool stays Updating); the machine-config
-// -server never serves; the rendered MachineConfigs are real operator
-// output but nothing applies them to nodes; the OS-image fields and
-// the images.json's on-prem-only images are empty.
+// own --payload-version, so the service-ca layer's synthetic status
+// stands untouched.
 //
 // The settings carry a digest-only images map — the escape hatch for
-// consumers with restricted networks or their own registries:
-// `images.operator` overrides the operator image everywhere it runs
-// (the Deployment, the --operator-image arg, the images.json that
-// drives every operand the operator self-applies, the pre-pull);
-// `images.kubeRbacProxy` the metrics sidecar (the images.json entry
-// the operator renders into its operand pods and every rendered node
-// MachineConfig's on-node kube-rbac-proxy-crio pod — which is why the
-// pools' rendered MachineConfig names move with the sidecar pin).
-// Every value must be an exact digest reference, the same rule the
-// render enforces on its own pins — deliberate policy (PLAN §3.2): a
-// drifted tag fails silently while a dead digest fails loudly. The
-// override is the consumer's trust decision: nothing scans an
-// overridden executable, and a kubeRbacProxy override bypasses the
-// recorded brancz security decision (PLAN §17 — the brancz pin keeps
-// a reachable-CVE x/net set out of the metrics sidecar).
-// Absent/empty settings keep the compiled pins; Verify asserts the
-// effective image, so create and verify must run with the same
-// configuration.
+// restricted networks or private registries: images.operator overrides
+// the operator image everywhere it runs, images.kubeRbacProxy the
+// metrics sidecar. Every value must be an exact digest reference —
+// deliberate policy (PLAN §3.2): a drifted tag fails silently while a
+// dead digest fails loudly. An override is the consumer's trust
+// decision: nothing scans an overridden executable, and a
+// kubeRbacProxy override bypasses the recorded brancz security
+// decision (PLAN §17). Verify asserts the effective image, so create
+// and verify must run with the same configuration.
 package machineconfig
 
 import (
@@ -102,14 +68,13 @@ import (
 	"github.com/stackrox/kind-ocp/layers"
 )
 
-// Name is the layer's stable identifier.
 const Name = "machine-config"
 
 // settings is the layer's resolved configuration; unset keys keep the
 // compiled pins.
 type settings struct {
-	// Images is the digest-only override map. The effective image is
-	// the override where configured, the compiled pin otherwise.
+	// Images is the digest-only override map: the override where
+	// configured, the compiled pin otherwise.
 	Images struct {
 		Operator      string `yaml:"operator"`
 		KubeRbacProxy string `yaml:"kubeRbacProxy"`
@@ -126,9 +91,8 @@ func defaultSettings() settings {
 }
 
 // decodeSettings resolves the layer's configuration. Every value must
-// be an exact digest reference — the same rule the render enforces on
-// its own pins, and deliberate policy (PLAN §3.2): a drifted tag
-// fails silently while a dead digest fails loudly. A key set to an
+// be an exact digest reference — deliberate policy (PLAN §3.2): a
+// drifted tag fails silently while a dead digest fails loudly. An
 // empty value is refused like any other non-digest ref.
 func decodeSettings(env layers.Env) (settings, error) {
 	s := defaultSettings()
@@ -146,10 +110,10 @@ func decodeSettings(env layers.Env) (settings, error) {
 	return s, nil
 }
 
-// operatorOverrideNote names the configured operator override for a
-// failed wait's error: a wait that fails under an override must say
-// so, or the failure reads as the pinned build's or the substrate's
-// fault. Empty when the configuration keeps the pin.
+// operatorOverrideNote names the configured operator override in a
+// failed wait's error, so a failure under an override does not read as
+// the pinned build's or the substrate's fault. Empty when the
+// configuration keeps the pin.
 func (s settings) operatorOverrideNote() string {
 	if s.Images.Operator == OperatorImage {
 		return ""
@@ -157,74 +121,49 @@ func (s settings) operatorOverrideNote() string {
 	return fmt.Sprintf(" — under the configured images.operator override %q", s.Images.Operator)
 }
 
-// The names of everything the layer installs, applies, or reads.
-// Fixed, not options: they are the operator's own names for its
-// objects.
+// The names of everything the layer installs, applies, or reads — the
+// operator's own names for its objects, fixed rather than options.
 const (
-	// OperatorNamespace is the operator's install namespace — the
-	// render's TargetNamespace, applied by the rendered asset.
+	// OperatorNamespace is the render's TargetNamespace, applied by
+	// the rendered asset.
 	OperatorNamespace = "openshift-machine-config-operator"
 
-	// OperatorDeployment is the operator Deployment the rendered
-	// asset applies; ControllerDeployment the machine-config-controller
-	// Deployment the operator self-applies; DaemonDaemonSet and
-	// ServerDaemonSet the two DaemonSets it self-applies.
+	// OperatorDeployment is applied by the rendered asset; the
+	// controller and the two DaemonSets the operator self-applies.
 	OperatorDeployment   = "machine-config-operator"
 	ControllerDeployment = "machine-config-controller"
 	DaemonDaemonSet      = "machine-config-daemon"
 	ServerDaemonSet      = "machine-config-server"
 
-	// sidecarContainerName is the kube-rbac-proxy metrics sidecar's
-	// container name in every workload the operator renders it into;
-	// the template checks and the live-pod checks both address it by
-	// this name.
+	// sidecarContainerName is the kube-rbac-proxy container name in
+	// every workload the operator renders it into; daemonContainerName
+	// is the container whose re-exec crash loop is the evidence the
+	// ControllerConfig wait's re-synchronization keys on.
 	sidecarContainerName = "kube-rbac-proxy"
+	daemonContainerName  = "machine-config-daemon"
 
-	// daemonContainerName is the daemon container's name in the daemon
-	// DaemonSet's pods — the container whose re-exec crash loop on this
-	// substrate is the evidence the ControllerConfig wait's
-	// re-synchronization requires before it restarts anything.
-	daemonContainerName = "machine-config-daemon"
-
-	// ClusterOperatorName is the ClusterOperator the operator's
-	// status controller writes; the asset pre-creates it per the
-	// upstream manifest.
 	ClusterOperatorName = "machine-config"
 
-	// ControllerConfigName is the ControllerConfig singleton the
-	// operator renders from the cluster's global configuration —
-	// the object the machine-config-controller reconciles pools
-	// against, created by the operator itself, never by the layer.
+	// ControllerConfigName is created by the operator itself, never by
+	// the layer: the pinned operator's safety controllerconfig sync
+	// re-renders an existing ControllerConfig and refuses to bootstrap
+	// one.
 	ControllerConfigName = "machine-config-controller"
 
-	// MasterPool and WorkerPool are the two MachineConfigPools the
-	// operator creates from its own manifests and manages through
-	// the machine-config-controller.
 	MasterPool = "master"
 	WorkerPool = "worker"
 
-	// configManagedNamespace, userConfigNamespace, and machineAPINamespace
-	// are the namespaces the operator's controllers write into that no
-	// other layer creates: openshift-config-managed receives the merged
-	// image registry CA bundle the operator publishes, openshift-config
-	// carries the initial kube-apiserver serving CA the operator reads
-	// while the cluster has no bootstrap-complete marker, and
-	// openshift-machine-api receives the per-pool userdata Secrets
-	// syncMachineConfigPools stamps for the machine API — the failure
-	// the operator itself reported first on this substrate ("namespaces
-	// \"openshift-machine-api\" not found", ClusterOperator reason
-	// MachineConfigPoolsFailed).
+	// The three namespaces the operator's controllers write into that
+	// no other layer creates; openshift-machine-api receives the
+	// per-pool userdata Secrets — the operator's own first failure on
+	// this substrate when it is absent.
 	configManagedNamespace = "openshift-config-managed"
 	userConfigNamespace    = "openshift-config"
 	machineAPINamespace    = "openshift-machine-api"
 
-	// clusterCAConfigMap is the kube-system ConfigMap the operator
-	// falls back to for the machine-config-server CA bundle, and
-	// initialKubeAPIServerServingCA the openshift-config ConfigMap it
-	// reads the kube-apiserver serving CA from before the cluster
-	// marks bootstrap complete — kube-system/bootstrap does not exist
-	// on this substrate, so the operator takes exactly this path.
-	// rootCAKey and kubeCAKey are the two ConfigMaps' data keys.
+	// The operator falls back to these CA ConfigMaps because
+	// kube-system/bootstrap does not exist on this substrate; rootCAKey
+	// and kubeCAKey are the two ConfigMaps' data keys.
 	clusterCAConfigMap            = "root-ca"
 	kubeRootCAConfigMap           = "kube-root-ca.crt"
 	rootCAKey                     = "ca.crt"
@@ -232,33 +171,26 @@ const (
 	initialKubeAPIServerServingCA = "initial-kube-apiserver-server-ca"
 	initialCAKey                  = "ca-bundle.crt"
 
-	// serviceCASignerConfigMap is where the service-ca layer
-	// publishes its CA — the preflight the operand Services' serving
-	// cert annotations depend on (the controller and daemon operand
-	// pods mount the secrets those annotations mint).
+	// serviceCASignerConfigMap is the service-ca layer's published CA;
+	// the operand pods mount the secrets its serving-cert annotations
+	// mint.
 	serviceCASignerConfigMap = "openshift-service-ca/signing-cabundle"
 
-	// pullSecretName is the cluster pull-secret Secret the controller
-	// operand's template controller requires; see ensurePullSecret
-	// for the create-only discipline around it.
+	// pullSecretName is the cluster pull-secret the controller
+	// operand's template controller requires; create-only, see
+	// ensurePullSecret.
 	pullSecretName = "pull-secret"
 )
 
-// requiredCRDs are the thirteen CRD prerequisites the operator and
-// its controller operand require at startup: the
-// machineconfiguration kinds their informers must sync, the operator
-// knob object, and the two config.openshift.io kinds no other
-// consumer serves. Three of the thirteen belong to groups other than
-// machineconfiguration.openshift.io (dnses and nodes are config
-// group; machineconfigurations is operator group). The
-// openshift-api-crds layer installs them (its CRDSources table); the
-// hermetic test pins every name here against that table so the two
-// cannot drift apart silently. Deliberately absent: osimagestreams —
-// the pinned operator's informers for it are feature-gated behind
-// OSStreams (kept disabled, recorded in the FeatureGate entry), and
-// nothing else queries the kind; the pinned openshift/api serves its
-// v1, but a CRD a gated-off informer never reads is install cost,
-// not a prerequisite.
+// requiredCRDs are the thirteen CRD prerequisites the operator and its
+// controller operand require at startup; three belong to groups other
+// than machineconfiguration.openshift.io. The openshift-api-crds layer
+// installs them, and the hermetic test pins every name against that
+// layer's table so the two cannot drift silently. osimagestreams is
+// deliberately absent: its informers are feature-gated off (OSStreams,
+// recorded in the FeatureGate entry) and nothing else queries the
+// kind — a CRD a gated-off informer never reads is install cost, not
+// a prerequisite.
 var requiredCRDs = []string{
 	"machineconfigpools.machineconfiguration.openshift.io",
 	"machineconfigs.machineconfiguration.openshift.io",
@@ -275,91 +207,56 @@ var requiredCRDs = []string{
 	"nodes.config.openshift.io",
 }
 
-// controllerVersionAnnotation is the annotation the render controller
-// stamps on every MachineConfig it generates, carrying the controller
-// build's commit — the pinned provenance the layer compares against
-// OperatorCommit wherever it reads a rendered config.
+// controllerVersionAnnotation carries the controller build's commit on
+// every MachineConfig the render controller generates; the layer
+// compares it against OperatorCommit wherever it reads a rendered
+// config.
 const controllerVersionAnnotation = "machineconfiguration.openshift.io/generated-by-controller-version"
 
-// Wait budgets. Fixed constants, not settings (AC-3.1). The operand
-// budgets keep headroom for a cold image pull plus binfmt emulation
-// (both pinned images are linux/amd64-only; on an arm64 host every
-// pod runs under emulation) and for the operator's own rollout waits:
-// its syncs apply operands in order and wait on each rollout, the
-// daemon rollout can block its ten-minute poll (the pods never roll
-// out on this substrate — a race: on a fresh cluster the poll passes
-// before the kubelet marks the crash-looping pod unavailable), and
-// the RequiredPools poll blocks ten minutes per master node because
-// the master pool never completes.
+// Wait budgets. Fixed constants, not settings (AC-3.1). Both pinned
+// images are linux/amd64-only, so on an arm64 host every pod runs
+// under binfmt emulation and every budget carries pull headroom; the
+// operator's own syncs also wait on rollouts, and its RequiredPools
+// poll blocks ten minutes per master node because the master pool
+// never completes.
 const (
 	preflightTimeout = 2 * time.Minute
 
 	operatorRolloutTimeout = 15 * time.Minute
 
-	// controllerRolloutTimeout bounds the machine-config-controller
-	// Deployment: it appears on the operator's second sync (the
-	// first sync's daemon rollout wait is a race that can pass
-	// quickly or block its ten-minute poll), so the budget carries
-	// headroom for the operator's own blocking, not just the
-	// rollout.
+	// controllerRolloutTimeout carries headroom for the operator's own
+	// blocking, not just the rollout: the controller appears only on
+	// the operator's second sync, after the daemon rollout wait.
 	controllerRolloutTimeout = 25 * time.Minute
 
-	// controllerConfigTimeout bounds the ControllerConfig's
-	// appearance. On this substrate it is created only by the
-	// controller sync that runs after the operator's daemon rollout
-	// wait passes — the pinned operator's safety controllerconfig sync
-	// re-renders an existing ControllerConfig and refuses when none
-	// exists — so the budget carries headroom for the daemon rollout
-	// wait the chain can block on, not just the render.
+	// controllerConfigTimeout carries headroom for the daemon rollout
+	// wait the ControllerConfig's creation sits behind.
 	controllerConfigTimeout = 20 * time.Minute
 
-	// daemonResyncGrace is how long the ControllerConfig wait
-	// tolerates a missing ControllerConfig before re-synchronizing
-	// the daemon pods; it re-arms after every attempt. A healthy
-	// chain renders the ControllerConfig within the first half minute
-	// of the operator running, so the grace never elapses there. It
-	// exists for the chain stuck in the operator's daemon rollout
-	// wait (see waitForControllerConfig): the grace must expire
-	// inside that wait's ten-minute poll, and two minutes leaves
-	// several re-synchronization attempts inside one ControllerConfig
-	// budget.
+	// daemonResyncGrace must expire inside the operator's ten-minute
+	// daemon rollout poll — two minutes leaves several
+	// re-synchronization attempts inside one ControllerConfig budget.
+	// A healthy chain renders the ControllerConfig within the first
+	// half minute, so the grace never elapses there.
 	daemonResyncGrace = 2 * time.Minute
 
-	// daemonPodSelectorLabel is the machine-config-daemon DaemonSet's
-	// own pod selector (k8s-app=machine-config-daemon), read from the
-	// pinned commit's daemonset manifest. The re-synchronization
-	// lists by it and then keeps only the pods the DaemonSet controls
-	// by UID, so a same-label pod the DaemonSet does not own is never
-	// deleted.
 	daemonPodSelectorLabel = "k8s-app"
 
-	// daemonPresentTimeout bounds only the two operand DaemonSets'
-	// existence — their pods never become Ready on this substrate
-	// (the DaemonSet controller still replaces them on template
-	// drift), and the layer records their state instead of waiting
-	// for it.
+	// daemonPresentTimeout bounds only the DaemonSets' existence:
+	// their pods never become Ready on this substrate, and the layer
+	// records their state instead of waiting for it.
 	daemonPresentTimeout = 10 * time.Minute
 
-	// sidecarReadyTimeout bounds the wait for the kube-rbac-proxy
-	// sidecar's start in the daemon pod: the security-sensitive
-	// surface the images.json pin renders there. The controller
-	// Deployment's rollout gate requires its sidecar, but no rollout
-	// gate covers the daemon pod — its daemon container crash-loops —
-	// so the layer waits for the sidecar itself. Ready here means
-	// running (the sidecar carries no readiness probe at the pinned
-	// commit); the pin's provenance is checked by image comparison in
-	// Verify, not by this wait.
+	// sidecarReadyTimeout bounds the wait for the sidecar's start in
+	// the daemon pod: no rollout gate covers that pod (its daemon
+	// container crash-loops), so the layer waits for the sidecar
+	// itself. Ready means running — the sidecar carries no readiness
+	// probe at the pinned commit; provenance is checked by image
+	// comparison in Verify, not by this wait.
 	sidecarReadyTimeout = 5 * time.Minute
 
-	// poolManagedTimeout bounds the pools' management evidence: the
-	// render controller setting the rendered MachineConfig onto the
-	// pool's configuration.
 	poolManagedTimeout = 15 * time.Minute
 
-	// imagePullTimeout bounds the pre-pull of the layer's pinned
-	// images onto worker-bearing clusters' nodes: one registry fetch
-	// per node for each of the two images, with the same headroom the
-	// kubelet's own pulls would consume inside the rollout budgets.
 	imagePullTimeout = 10 * time.Minute
 )
 
@@ -367,7 +264,6 @@ const (
 // construct once.
 type Layer struct{}
 
-// Name returns "machine-config".
 func (Layer) Name() string { return Name }
 
 // ValidateSettings checks the layer's section at plan time through the
@@ -377,11 +273,8 @@ func (Layer) ValidateSettings(env layers.Env) error {
 	return err
 }
 
-// PinnedImages returns the layer's resolved registry images for
-// create's digest preflight: the effective operator image and its
-// kube-rbac-proxy sidecar — the compiled pins or the configured
-// images.operator and images.kubeRbacProxy overrides. The kind nodes
-// pull both at rollout.
+// PinnedImages returns the layer's effective images for create's
+// digest preflight; the kind nodes pull both at rollout.
 func (Layer) PinnedImages(_ context.Context, env layers.Env) ([]layers.PinnedImage, error) {
 	s, err := decodeSettings(env)
 	if err != nil {
@@ -393,27 +286,22 @@ func (Layer) PinnedImages(_ context.Context, env layers.Env) ([]layers.PinnedIma
 	}, nil
 }
 
-// Prerequisites names the layers Apply assumes: the config and
-// machineconfiguration CRDs, the master node label the operand's node
-// controller needs, and the service-ca signer that mints the
-// serving-cert secrets the operand pods mount.
+// Prerequisites names the layers Apply assumes.
 func (Layer) Prerequisites() []string {
 	return []string{openshiftapicrds.Name, nodelabels.Name, serviceca.Name}
 }
 
 // Apply converges the cluster to the layer's desired state: preflight
 // the platform objects the operator cannot run without, apply the
-// CVO-less preconditions, apply the rendered operator asset under the
-// layer's field manager — with the settings' effective images
-// substituted into the decoded asset at exactly the render's anchored
-// surfaces — wait for the operator and its controller to
-// roll out, record what the daemon and server operands do on this
-// substrate (their degradation is expected and recorded, never
-// refused), and wait for the master and worker pools to be managed —
-// a rendered MachineConfig referenced from each pool's
-// spec.configuration, generated by exactly the pinned controller
-// commit. Re-running converges: every apply is a server-side apply,
-// and the waits complete immediately on an already-healthy cluster.
+// CVO-less preconditions, apply the rendered operator asset with the
+// settings' effective images substituted at exactly the render's
+// anchored surfaces, wait for the operator, its controller, and the
+// master and worker pools to be managed — each pool's rendered
+// MachineConfig generated by exactly the pinned controller commit —
+// and record what the daemon and server operands do on this substrate
+// (expected, never refused). Re-running converges: every apply is a
+// server-side apply, and the waits complete immediately on an
+// already-healthy cluster.
 func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	s, err := decodeSettings(env)
 	if err != nil {
@@ -430,13 +318,11 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	if err := applyPreconditions(ctx, client, env.Log); err != nil {
 		return err
 	}
-	// The node set read once at the layer's start is the create's own
-	// node shape, held for the whole apply: the worker count keys the
-	// pre-pull, and the node names are the expected daemon cohort the
-	// ControllerConfig wait's re-synchronization requires pod coverage
-	// of, on every cluster shape. The create's readiness gate has
-	// already held the cluster open for the requested node count, so
-	// the list is the final node set.
+	// The node set read once here is final — the create's readiness
+	// gate already held the cluster open for the requested node count.
+	// The worker count keys the pre-pull; the names are the expected
+	// daemon cohort the ControllerConfig wait's re-synchronization
+	// requires pod coverage of.
 	workers, nodeNames, err := listBootstrapNodes(ctx, client)
 	if err != nil {
 		return err
@@ -445,10 +331,8 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 		return err
 	}
 
-	// The rendered operator asset: the pinned commit's own install
-	// manifests, every running image digest-pinned, in the CVO's
-	// order — decoded once for the validation, the image-override
-	// substitution, and the apply.
+	// Decoded once for the validation, the override substitution, and
+	// the apply — the validated bytes are the applied bytes.
 	asset, err := decodeOperatorAsset()
 	if err != nil {
 		return fmt.Errorf("decoding the committed operator asset (%s): %w", assetPath, err)
@@ -464,17 +348,13 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	if err := client.Apply(ctx, kube.LayerFieldManager(Name), asset); err != nil {
 		return fmt.Errorf("applying the operator asset: %w", err)
 	}
-	// The ClusterOperator applies spec-only: the upstream status stub
-	// is stripped by the render (its name-less relatedObjects are
-	// refused by the real CRD, and the CVO never applies it), and the
-	// operator's status controller owns the whole status from its
-	// first sync.
+	// The ClusterOperator applies spec-only: the render strips the
+	// upstream status stub, and the operator's status controller owns
+	// the whole status from its first sync.
 
-	// The operator, then the ControllerConfig and operands it
-	// self-applies. The controller and its render work arrive on the
-	// operator's second sync — the first sync's daemon rollout wait
-	// is a race that can pass quickly on a fresh cluster or block
-	// its ten-minute poll — so these waits carry headroom for the
+	// The controller and its render work arrive on the operator's
+	// second sync — the first sync's daemon rollout wait can block its
+	// ten-minute poll — so these waits carry headroom for the
 	// operator's own blocking, not just the rollout.
 	if err := kube.WaitForDeploymentRolledOut(ctx, client.Clientset, OperatorNamespace, OperatorDeployment, operatorRolloutTimeout); err != nil {
 		return fmt.Errorf("the machine-config-operator Deployment did not roll out (the pinned image is linux/amd64-only; on an arm64 host this is the emulation path — check the pod's events for image pull or qemu failures): %w%s", err, s.operatorOverrideNote())
@@ -491,15 +371,11 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	}
 	env.Log.Info("the machine-config-controller is running", "namespace", OperatorNamespace)
 
-	// The daemon question, answered with live evidence: the two
-	// DaemonSets are deployed (the operator's own work), and their
-	// pods' state on this substrate is recorded, not refused.
 	daemonState, err := recordDaemonState(ctx, client, env.Log)
 	if err != nil {
 		return err
 	}
 
-	// The pools: the layer's own bar.
 	if err := waitForManagedPool(ctx, client, env.Log, s, MasterPool); err != nil {
 		return fmt.Errorf("%w%s", err, s.operatorOverrideNote())
 	}
@@ -507,10 +383,8 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 		return fmt.Errorf("%w%s", err, s.operatorOverrideNote())
 	}
 
-	// The operator's own verdict on the run, recorded: Degraded is
-	// expected — the daemon's degradation — and the layer reports it
-	// rather than failing on it, because the pool contract above is
-	// the bar and the daemon's state is the recorded fidelity limit.
+	// Degraded is expected — the daemon's degradation — and reported
+	// rather than failed on: the pool contract is the bar.
 	conditions, err := readClusterOperatorConditions(ctx, client)
 	if err != nil {
 		return fmt.Errorf("reading the ClusterOperator %s: %w", ClusterOperatorName, err)
@@ -521,15 +395,9 @@ func (l Layer) Apply(ctx context.Context, env layers.Env) error {
 	return nil
 }
 
-// preflight fails fast when the platform layers the operator depends
-// on are absent — in seconds with the reason, not at a rollout wait's
-// timeout: the config.openshift.io APIs its global-config
-// preconditions need, the master node label the operator and
-// controller Deployments select, the service-ca CA bundle the operand
-// Services' serving-cert annotations mint secrets from, and the
-// thirteen CRD prerequisites the operator and its controller operand
-// require Established (the openshift-api-crds layer's table installs
-// them).
+// preflight fails fast — in seconds with the reason, not at a rollout
+// wait's timeout — when the platform layers the operator depends on
+// are absent.
 func preflight(ctx context.Context, client *kube.Client) error {
 	preflightCtx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	served, err := kube.GroupVersionServed(preflightCtx, client.Discovery, "config.openshift.io/v1")
@@ -561,9 +429,9 @@ func preflight(ctx context.Context, client *kube.Client) error {
 }
 
 // requireMasterLabeledNode fails fast when no node carries the master
-// role label the operator and controller Deployments select: the
-// node-labels layer's contract, checked before a rollout wait can
-// burn its budget on a Deployment that can never schedule.
+// role label the operator and controller Deployments select, before a
+// rollout wait can burn its budget on a Deployment that can never
+// schedule.
 func requireMasterLabeledNode(ctx context.Context, client *kube.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
@@ -580,10 +448,9 @@ func requireMasterLabeledNode(ctx context.Context, client *kube.Client) error {
 }
 
 // requireServiceCAPublished fails fast when the service-ca operator
-// has not published its CA: the operator's operand Services carry
-// serving-cert annotations, and the controller and daemon operand
-// pods mount the secrets those annotations mint — without the signer
-// the pods never start and the rollout waits burn their budgets.
+// has not published its CA: the operand pods mount serving-cert
+// secrets its annotations mint, and without the signer they never
+// start.
 func requireServiceCAPublished(ctx context.Context, client *kube.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
@@ -596,14 +463,11 @@ func requireServiceCAPublished(ctx context.Context, client *kube.Client) error {
 }
 
 // listBootstrapNodes reads the cluster's node set once at the layer's
-// start: the worker count (every node without kind's control-plane
-// role — kind's worker nodes carry no role label of their own, so the
-// role split keys on the control-plane label kind's own bootstrap
-// sets) and every node's name. The names are the expected daemon
-// cohort: the ControllerConfig wait's re-synchronization holds its
-// pod-coverage requirement to them, because the daemon DaemonSet's
-// status is reconciled separately from the node set the create built
-// and is not proof the pods cover those nodes.
+// start. Kind's worker nodes carry no role label of their own, so the
+// worker split keys on the control-plane label kind's own bootstrap
+// sets; every node's name is kept as the expected daemon cohort,
+// because the DaemonSet's separately reconciled status is not proof
+// the pods cover the nodes the create built.
 func listBootstrapNodes(ctx context.Context, client *kube.Client) (workers int, names []string, err error) {
 	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -619,17 +483,13 @@ func listBootstrapNodes(ctx context.Context, client *kube.Client) (workers int, 
 }
 
 // prePullOperandImages pulls the layer's two effective images onto
-// every node of a worker-bearing cluster, before the operator's first
-// sync creates the daemon DaemonSet. The operator's rollout wait
-// passes only while every daemon pod is simultaneously available, and
-// each pod is available only for the window between its container
-// start and its re-exec crash (the recorded fidelity limit) — so
-// every node must start its pod within the same instant or the wait
-// never passes and the chain past the daemon sync is never applied.
-// A pull on one node is exactly the stagger that breaks this. The
-// first coincidence is still a race, recovered by the
-// ControllerConfig wait's re-synchronization (see
-// waitForControllerConfig). A no-op on single-node clusters.
+// every node before the operator's first sync creates the daemon
+// DaemonSet. The operator's rollout wait passes only while every
+// daemon pod is simultaneously available — each pod is available only
+// for the window between its container start and its re-exec crash —
+// so every node must start its pod within the same instant, and a pull
+// on one node is exactly the stagger that breaks this. A no-op on
+// single-node clusters.
 func prePullOperandImages(ctx context.Context, env layers.Env, workers int, s settings) error {
 	if workers == 0 {
 		return nil
@@ -653,38 +513,29 @@ func prePullOperandImages(ctx context.Context, env layers.Env, workers int, s se
 // its own manifests — the CVO's own job on a real cluster, done here
 // under the layer's field manager:
 //
-//   - the three namespaces the operator's controllers write into
-//     (openshift-config, openshift-config-managed, and
-//     openshift-machine-api, which receives the per-pool userdata
-//     Secrets the pool sync stamps);
-//   - Network/cluster with the cluster's service CIDR (the operator
-//     derives the cluster DNS IP from it; kind's default, which this
-//     provider never overrides);
-//   - DNS/cluster (the operator embeds it in the ControllerConfig and
-//     a nil object breaks its assembly);
-//   - Scheduler/cluster with mastersSchedulable true — the node
-//     controller aborts its per-node reconcile without the object,
-//     and the single node schedules every workload, the single-node
-//     truth;
-//   - Image/cluster (read unconditionally for registry CA bundles;
-//     the kind is Image, the CRD's singular name);
+//   - the three namespaces the operator's controllers write into;
+//   - Network/cluster (the cluster's service CIDR, from which the
+//     operator derives the cluster DNS IP), DNS/cluster (a nil object
+//     breaks its ControllerConfig assembly), Scheduler/cluster with
+//     mastersSchedulable true — the single node schedules every
+//     workload, and the node controller aborts its per-node reconcile
+//     without the object — and Image/cluster (the CRD's singular
+//     kind), read unconditionally for registry CA bundles;
 //   - openshift-config/pull-secret, an empty dockerconfigjson Secret,
 //     created only when absent — see ensurePullSecret;
-//   - FeatureGate/cluster with the payload-wide status entry for
-//     PayloadVersion — internal/payload's one builder, shared with
-//     service-ca, registering every gate either deployed operator in
-//     the profile queries at its Default-feature-set state;
-//   - kube-system/root-ca and openshift-config/initial-kube-apiserver-server-ca
-//     with the cluster's real kube CA bytes — the operator reads both
-//     while no bootstrap-complete marker exists, and this substrate
-//     has none;
+//   - FeatureGate/cluster with the payload-wide status entry —
+//     internal/payload's one builder, shared with service-ca — which
+//     every deployed operator in the profile blocks on at its
+//     Default-feature-set state;
+//   - kube-system/root-ca and openshift-config/initial-kube-apiserver-
+//     server-ca with the cluster's real CA bytes: the operator reads
+//     both while no bootstrap-complete marker exists, and this
+//     substrate has none;
 //   - the Infrastructure status's apiServerInternalURL, read live from
-//     the kubernetes Service's ClusterIP — the config-openshift
-//     layer's status write carries no URL, and every role's base
-//     MachineConfig template renders it through urlHost/urlPort, which
-//     error on an empty URL. Written under the layer's manager through
-//     the status subresource, beside the config-openshift layer's
-//     platform status.
+//     the kubernetes Service's ClusterIP: the base MachineConfig
+//     templates render it through urlHost/urlPort, which error on an
+//     empty URL. Written under the layer's manager beside the
+//     config-openshift layer's platform status.
 func applyPreconditions(ctx context.Context, client *kube.Client, log *slog.Logger) error {
 	manager := kube.LayerFieldManager(Name)
 	if err := client.Apply(ctx, manager, []*unstructured.Unstructured{
@@ -729,25 +580,21 @@ func applyPreconditions(ctx context.Context, client *kube.Client, log *slog.Logg
 	return nil
 }
 
-// pullSecretFixture is the exact content of the empty pull-secret the
-// layer creates: a dockerconfigjson with an empty auths map, the true
-// statement of a substrate that pulls its images from public
-// registries with no credentials — and what an empty map renders
-// into every node's registries.conf.
+// pullSecretFixture is the exact content of the empty pull-secret: a
+// dockerconfigjson with an empty auths map — the true statement of a
+// substrate that pulls from public registries with no credentials,
+// and what an empty map renders into every node's registries.conf.
 var pullSecretFixture = []byte(`{"auths":{}}`)
 
 // ensurePullSecret creates the cluster pull-secret only when absent
 // and never overwrites one that exists: upstream embeds the secret's
-// contents verbatim in every node's MachineConfig ignition
-// (templates/common/_base/files/pull-secret.yaml), so a forced apply
-// would overwrite a real credential, and silently adopting a
-// non-fixture secret would smuggle unknown bytes into that ignition.
-// An existing secret is accepted exactly when it is the fixture this
-// layer creates — a re-run's own write, or the winner of a create
-// race: AlreadyExists proves only that someone won the race, so the
-// winner is read back and held to the same fixture check. Anything
-// else — a populated secret, a different type, different or extra
-// keys — is refused without printing its data.
+// contents verbatim in every node's MachineConfig ignition, so a
+// forced apply would overwrite a real credential, and adopting
+// unknown bytes would smuggle them into that ignition. An existing
+// secret is accepted exactly when it is the fixture this layer creates
+// — including the winner of a create race, read back and held to the
+// same check. Any deviation is refused without printing the secret's
+// data.
 func ensurePullSecret(ctx context.Context, client *kube.Client) error {
 	existing, err := client.Clientset.CoreV1().Secrets(userConfigNamespace).Get(ctx, pullSecretName, metav1.GetOptions{})
 	if err != nil {
@@ -759,9 +606,8 @@ func ensurePullSecret(ctx context.Context, client *kube.Client) error {
 		} else if !apierrors.IsAlreadyExists(createErr) {
 			return fmt.Errorf("creating the %s/%s pull-secret fixture: %w", userConfigNamespace, pullSecretName, createErr)
 		}
-		// A concurrent writer created the secret between the read
-		// and the create; read what landed and hold it to the same
-		// fixture check below.
+		// A concurrent writer created the secret between the read and
+		// the create; hold it to the same fixture check below.
 		existing, err = client.Clientset.CoreV1().Secrets(userConfigNamespace).Get(ctx, pullSecretName, metav1.GetOptions{})
 		if err != nil {
 			return fmt.Errorf("re-reading the %s/%s pull-secret a concurrent create left behind: %w — re-run create", userConfigNamespace, pullSecretName, err)
@@ -773,9 +619,6 @@ func ensurePullSecret(ctx context.Context, client *kube.Client) error {
 	return nil
 }
 
-// newPullSecretFixture builds the empty pull-secret this layer
-// creates: the dockerconfigjson type, one data key, the empty auths
-// map.
 func newPullSecretFixture() *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: userConfigNamespace, Name: pullSecretName},
@@ -804,7 +647,6 @@ func pullSecretIsFixture(secret *corev1.Secret) error {
 	return nil
 }
 
-// newNamespace builds one namespace apply.
 func newNamespace(name string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
@@ -813,10 +655,8 @@ func newNamespace(name string) *unstructured.Unstructured {
 	}}
 }
 
-// networkObject builds the Network singleton the operator's
-// ControllerConfig assembly requires: the service CIDR the cluster
-// actually runs, which this provider's kind configuration always
-// leaves at kind's default.
+// networkObject builds the Network singleton with the service CIDR
+// the cluster actually runs (kind's default, never overridden here).
 func networkObject() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "config.openshift.io/v1",
@@ -837,14 +677,12 @@ func dnsObject() *unstructured.Unstructured {
 	}}
 }
 
-// schedulerObject builds the Scheduler singleton the controller
-// operand's node controller requires: its per-node reconcile aborts
-// without the object ("getting scheduler config failed: cluster
-// scheduler couldn't be found"), leaving every pool's machine count
-// at zero. mastersSchedulable is true — the single-node substrate's
-// own truth, the value a real single-node cluster carries: this node
-// schedules every workload, and the node controller cordons master
-// nodes when it is false.
+// schedulerObject builds the Scheduler singleton the node controller
+// requires (its per-node reconcile aborts without it, leaving every
+// pool's machine count at zero). mastersSchedulable is true — the
+// single-node substrate's own truth: this node schedules every
+// workload, and the node controller cordons master nodes when it is
+// false.
 func schedulerObject() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "config.openshift.io/v1",
@@ -855,9 +693,8 @@ func schedulerObject() *unstructured.Unstructured {
 }
 
 // imagesObject builds the Images singleton the operator reads for
-// registry CA bundles; an empty spec is its state on a cluster with
-// no registry configuration, which this substrate is. The kind is
-// Image — the CRD's singular name — not Images.
+// registry CA bundles; the kind is Image — the CRD's singular name,
+// not Images.
 func imagesObject() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "config.openshift.io/v1",
@@ -867,9 +704,8 @@ func imagesObject() *unstructured.Unstructured {
 	}}
 }
 
-// readInternalAPIURL reads the cluster's in-cluster API address from
-// the kubernetes Service — the endpoint pods actually use — and
-// renders it as the URL the base MachineConfig templates expect.
+// readInternalAPIURL reads the in-cluster API address from the
+// kubernetes Service — the endpoint pods actually use.
 func readInternalAPIURL(ctx context.Context, client *kube.Client) (string, error) {
 	svc, err := client.Clientset.CoreV1().Services("default").Get(ctx, "kubernetes", metav1.GetOptions{})
 	if err != nil {
@@ -892,11 +728,9 @@ func readInternalAPIURL(ctx context.Context, client *kube.Client) (string, error
 }
 
 // infrastructureStatus builds the Infrastructure status-only apply
-// carrying the internal API URL: one field, under the layer's
-// manager, beside the platform status the config-openshift layer
-// writes under its own. The JSON field is apiServerInternalURI — the
-// Go field the operator's templates read is APIServerInternalURL,
-// but the serialized name carries the historical URI spelling.
+// carrying the internal API URL. The JSON field is
+// apiServerInternalURI — the historical spelling, not the Go field's
+// URL.
 func infrastructureStatus(apiURL string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "config.openshift.io/v1",
@@ -907,9 +741,9 @@ func infrastructureStatus(apiURL string) *unstructured.Unstructured {
 }
 
 // readClusterCA reads the kube CA every namespace's kube-root-ca.crt
-// ConfigMap carries — the apiserver's own distribution of the cluster
-// CA — so the CA ConfigMaps the layer writes carry the cluster's real
-// bytes, not fabricated ones.
+// ConfigMap carries — the apiserver's own distribution — so the CA
+// ConfigMaps the layer writes carry the cluster's real bytes, not
+// fabricated ones.
 func readClusterCA(ctx context.Context, client *kube.Client) ([]byte, error) {
 	cm, err := client.Clientset.CoreV1().ConfigMaps("kube-system").Get(ctx, kubeRootCAConfigMap, metav1.GetOptions{})
 	if err != nil {
@@ -922,7 +756,6 @@ func readClusterCA(ctx context.Context, client *kube.Client) ([]byte, error) {
 	return []byte(ca), nil
 }
 
-// caConfigMap builds one CA ConfigMap apply with the given bytes.
 func caConfigMap(namespace, name, key string, ca []byte) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
@@ -933,59 +766,34 @@ func caConfigMap(namespace, name, key string, ca []byte) *unstructured.Unstructu
 }
 
 // waitForControllerConfig waits for the ControllerConfig the operator
-// renders from the cluster's global configuration. Without a CVO the
-// operator itself creates it, as part of the machine-config-controller
-// sync that runs only after its daemon rollout wait passes (the
-// pinned operator's safety controllerconfig sync re-renders an
-// existing ControllerConfig and refuses when none exists, so it
-// cannot bootstrap one).
-//
-// The wait carries the daemon-pod re-synchronization on every cluster
-// shape, because the operator's daemon rollout wait is a race the
-// chain can lose: the wait polls the daemon DaemonSet every
-// second for up to ten minutes and passes only while
-// status.numberUnavailable is zero. The daemon pods carry no
-// readiness probe (the pinned manifest has none), so a pod is Ready
-// exactly while its containers run — from the kubelet starting them
-// to the kubelet observing the re-exec crash. Once CrashLoopBackOff
-// staggers the nodes' windows apart they never coincide again, so the
-// wait cannot pass and the operands past the daemon sync are never
-// applied. The re-synchronization deletes the daemon pods when — and
-// only when — the rollout is demonstrably stuck (see
-// resyncStuckDaemonPods), which restarts them together — pre-pulled
-// images, so no pull stagger — and recreates the coinciding window.
-// The deletion changes no operator object: the DaemonSet — the
-// operator's own — recreates the pods, the kubelet genuinely starts
-// them, and the daemon genuinely crashes again; nothing about the
-// pools or the rendered configs is authored by anything but the
-// operator.
-//
-// The stuck verdict is staged, not merely settled: the operator's
-// syncs apply the operands in order, so the controller Deployment
-// appears only after the daemon rollout wait passes, and the
-// ControllerConfig only after that Deployment's rollout — an interval
-// in which the daemon pods sit in CrashLoopBackOff exactly as a stuck
-// rollout's do. The re-synchronization therefore also requires the
-// controller Deployment's absence; present, it proves the daemon
-// stage has passed, and the wait keeps waiting for the
-// ControllerConfig instead of restarting pods the chain has already
-// cleared.
+// renders. Without a CVO the operator itself creates it, in the sync
+// that runs only after its daemon rollout wait passes — and that wait
+// is a race the chain can lose: it passes only while every daemon pod
+// is simultaneously available (the pods carry no readiness probe, so a
+// pod is Ready exactly while its containers run), and once
+// CrashLoopBackOff staggers the nodes' windows apart they never
+// coincide again, so nothing past the daemon sync is ever applied. The
+// re-synchronization below deletes the daemon pods when — and only
+// when — the rollout is demonstrably stuck, restarting them together
+// (pre-pulled images, so no pull stagger) and recreating the
+// coinciding window; the DaemonSet — the operator's own — recreates
+// the pods, so nothing is authored by anything but the operator. The
+// controller Deployment's absence is part of the stuck verdict: it
+// appears only after the daemon rollout wait passes, and the daemon
+// pods sit in CrashLoopBackOff through its own rollout exactly as a
+// stuck rollout's do.
 func waitForControllerConfig(ctx context.Context, client *kube.Client, log *slog.Logger, expectedNodes []string) error {
 	return waitForControllerConfigResync(ctx, client, log, expectedNodes, daemonResyncGrace, controllerConfigTimeout)
 }
 
 // waitForControllerConfigResync is waitForControllerConfig with the
-// expected daemon cohort (the pre-bootstrap node list's names), the
-// re-synchronization grace, and the deadline
-// injectable for hermetic tests. It is one poll through the kube
-// package's shared bounded wait, so the deadline is real: every API
-// call runs under the poll's deadline context (a stalled call is
-// abandoned at the deadline, never past it), a condition reported met
-// after the deadline is rejected, and the re-synchronization — a
-// mutation inside the observation — cannot start once the deadline
-// has passed: the deadline is re-checked before entering recovery
-// (an observation decoded after cancellation must not authorize it)
-// and immediately before every delete (see resyncStuckDaemonPods).
+// expected daemon cohort, the re-synchronization grace, and the
+// deadline injectable for hermetic tests. The deadline is real: every
+// API call runs under the poll's deadline context, a condition
+// reported met after the deadline is rejected, and the
+// re-synchronization — a mutation inside the observation — re-checks
+// the deadline before entering recovery and before every delete (see
+// resyncStuckDaemonPods).
 func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log *slog.Logger, expectedNodes []string, grace, timeout time.Duration) error {
 	lastResync := time.Now()
 	return kube.WaitForCondition(ctx, timeout,
@@ -1014,36 +822,20 @@ func waitForControllerConfigResync(ctx context.Context, client *kube.Client, log
 
 // resyncStuckDaemonPods re-synchronizes the daemon pods when — and
 // only when — the operator's daemon rollout wait is demonstrably
-// stuck: the DaemonSet exists, reports unavailable pods, and its pod
-// cohort is complete and settled — one active, bound pod it controls
-// by UID on each node the layer's pre-bootstrap node list recorded
-// (expectedNodes; the create's readiness gate made that list the
-// final node set, and the DaemonSet's separately reconciled status is
-// not proof the pods cover those nodes), each showing the recorded
-// daemon crash loop (see daemonCrashLoopEvidence) — and the
-// controller Deployment is absent immediately before the first
-// delete. A rollout that is merely slow or pending — a recorded node
-// without its pod yet, a pod still scheduling, terminating, in a
-// terminal phase, or duplicated on one node, images still pulling —
-// is left alone: restarting an incomplete cohort staggers the pods
-// further. The grace re-arms for the next attempt. It returns a
-// problem string for a failed attempt (a read or delete the wait
-// should carry as its observation) and "" when the attempt succeeded
-// or was correctly inert.
-//
-// The deletion is bounded to the DaemonSet's own pods twice over:
-// the candidate list keeps only pods whose controlling owner
-// reference is this DaemonSet by UID (a same-label foreign pod, an
-// orphan, and a pod referencing a replaced DaemonSet are all
-// skipped), and each delete carries the listed pod's UID as a
-// precondition, so a pod replaced under the same name between the
-// list and the delete — the DaemonSet's own replacement, mid-creation
-// — is not removed.
-//
-// No delete is issued past the wait's deadline: the cohort may have
-// been read inside the budget and decoded only after cancellation, so
-// the deadline is re-checked immediately before each delete; an
-// attempt the deadline interrupts stops where it is.
+// stuck: the DaemonSet reports unavailable pods, its pod cohort is
+// complete and settled — one active, bound pod it controls by UID on
+// each recorded node, each showing the recorded crash loop — and the
+// controller Deployment is absent immediately before the first delete.
+// A rollout that is merely slow or pending — a recorded node without
+// its pod, a pod still scheduling, terminating, terminal, or
+// duplicated on one node — is left alone: restarting an incomplete
+// cohort staggers the pods further. Deletes are bounded to the
+// DaemonSet's own pods twice over: the candidate list keeps only pods
+// whose controlling owner reference is this DaemonSet by UID, and each
+// delete carries the listed pod's UID as a precondition, so a
+// replacement under the same name is never removed. No delete is
+// issued past the wait's deadline. Returns a problem string for a
+// failed attempt and "" when it succeeded or was correctly inert.
 func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.Logger, expectedNodes []string) string {
 	ds, err := client.Clientset.AppsV1().DaemonSets(OperatorNamespace).Get(ctx, DaemonDaemonSet, metav1.GetOptions{})
 	if err != nil {
@@ -1072,31 +864,24 @@ func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.L
 	if len(owned) == 0 {
 		return ""
 	}
-	// The complete cohort: every owned pod active (not terminating,
-	// not in a terminal phase), bound to a node, and alone on it, and
-	// every node the layer's pre-bootstrap list recorded covered by
-	// exactly one of them. The DaemonSet's own status is not consulted
-	// for coverage: an undercount there must not authorize a partial
-	// restart, and an equal count on the wrong nodes is still an
-	// incomplete cohort. A pod the DaemonSet owns on a node outside
-	// the recorded set is still the DaemonSet's own pod and restarts
-	// with the cohort — skipping it would stagger the very restart
-	// this exists to synchronize.
+	// The complete cohort: every owned pod active, bound, and alone on
+	// its node, covering every recorded node. The DaemonSet's own
+	// status is not consulted for coverage: an undercount there must
+	// not authorize a partial restart, and an equal count on the wrong
+	// nodes is still an incomplete cohort. A pod on a node outside the
+	// recorded set restarts with the cohort — skipping it would
+	// stagger the very restart this exists to synchronize.
 	nodes := map[string]bool{}
 	for _, pod := range owned {
 		if !daemonCrashLoopEvidence(pod) {
-			// The rollout is still progressing on at least one node;
-			// a synchronized restart now would stagger the pods.
+			// Still progressing on at least one node; a synchronized
+			// restart now would stagger the pods.
 			return ""
 		}
 		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
-			// A terminal pod is inactive: the kubelet no longer
-			// restarts its containers, so the crash-loop verdict its
-			// status still carries is stale — the pod garbage
-			// collector patches the phase to Failed while leaving the
-			// rest of the status in place before its own deletion,
-			// and the DaemonSet has not replaced the pod yet. The
-			// cohort is mid-transition, not settled.
+			// The kubelet no longer restarts a terminal pod's
+			// containers, so its crash-loop verdict is stale; the
+			// cohort is mid-transition.
 			return ""
 		}
 		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" || nodes[pod.Spec.NodeName] {
@@ -1106,24 +891,17 @@ func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.L
 	}
 	for _, expected := range expectedNodes {
 		if !nodes[expected] {
-			// A node the create built has no settled pod on it; the
-			// rollout is not complete yet.
+			// A recorded node has no settled pod; the rollout is not
+			// complete yet.
 			return ""
 		}
 	}
 	// The stage gate, read as the last call before the first delete:
-	// the operator applies this Deployment only after its daemon
-	// rollout wait passes, so its presence ends the stuck-rollout
-	// verdict — the missing ControllerConfig is this Deployment's
-	// rollout still in flight, and the daemon pods sit in
-	// CrashLoopBackOff through it exactly as a stuck rollout's do.
-	// Its absence permits the recovery when the cohort checks above
-	// passed; it does not prove the operator is still inside its
-	// daemon wait, because the operator can clear that wait before it
-	// creates the Deployment — reading it after the cohort reads and
-	// immediately before the first delete is the narrowest window the
-	// API offers for exactly that gap, not an atomic guard across the
-	// two resources.
+	// this Deployment appears only after the operator's daemon rollout
+	// wait passes, so its presence ends the stuck verdict — the
+	// missing ControllerConfig is its rollout still in flight. Reading
+	// it here is the narrowest window the API offers, not an atomic
+	// guard across the two resources.
 	_, err = client.Clientset.AppsV1().Deployments(OperatorNamespace).Get(ctx, ControllerDeployment, metav1.GetOptions{})
 	switch {
 	case err == nil:
@@ -1146,8 +924,8 @@ func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.L
 		case apierrors.IsNotFound(err):
 			// The pod vanished between the list and the delete.
 		case apierrors.IsConflict(err):
-			// The listed pod is gone and a replacement holds the name:
-			// the precondition refused to remove the replacement.
+			// A replacement holds the name; the precondition refused
+			// to remove it.
 		default:
 			return fmt.Sprintf("deleting the daemon pod %s for re-synchronization: %v", pod.Name, err)
 		}
@@ -1162,12 +940,10 @@ func resyncStuckDaemonPods(ctx context.Context, client *kube.Client, log *slog.L
 
 // daemonCrashLoopEvidence reports whether the pod's daemon container
 // carries the kubelet's own crash-loop verdict: waiting in
-// CrashLoopBackOff between crashes. A container still being created
-// or pulling its image, running inside its brief available window, or
-// terminated — even with a non-zero exit — is not evidence: a first
-// failure is the pod's window ending, which the operator's own wait
-// may still catch, so restarting on it is not the recovery this wait
-// exists to perform.
+// CrashLoopBackOff between crashes. A container still creating or
+// pulling, running inside its brief available window, or terminated —
+// even non-zero — is not evidence: a first failure is the pod's
+// window ending, which the operator's own wait may still catch.
 func daemonCrashLoopEvidence(pod *corev1.Pod) bool {
 	for i := range pod.Status.ContainerStatuses {
 		cs := &pod.Status.ContainerStatuses[i]
@@ -1179,32 +955,22 @@ func daemonCrashLoopEvidence(pod *corev1.Pod) bool {
 	return false
 }
 
-// controllerConfigGVR is the ControllerConfig resource path, fixed by
-// the CRD the openshift-api-crds layer installs.
 func controllerConfigGVR() schema.GroupVersionResource {
 	return schema.GroupVersionResource{Group: "machineconfiguration.openshift.io", Version: "v1", Resource: "controllerconfigs"}
 }
 
-// machineConfigPoolGVR is the MachineConfigPool resource path, fixed
-// by the CRD the openshift-api-crds layer installs.
 func machineConfigPoolGVR() schema.GroupVersionResource {
 	return schema.GroupVersionResource{Group: "machineconfiguration.openshift.io", Version: "v1", Resource: "machineconfigpools"}
 }
 
-// machineConfigGVR is the MachineConfig resource path, fixed by the
-// CRD the openshift-api-crds layer installs.
 func machineConfigGVR() schema.GroupVersionResource {
 	return schema.GroupVersionResource{Group: "machineconfiguration.openshift.io", Version: "v1", Resource: "machineconfigs"}
 }
 
-// waitForManagedPool waits until one pool is managed: it exists, its
-// spec.configuration names a rendered MachineConfig that exists and
-// was generated by exactly the pinned controller commit, and its
-// spec.configuration.source carries the fragments the render came
-// from — logging the pool's status the way a consumer reads it. The
-// status counts and conditions are the node controller's writes over
-// nodes the daemon never reports, recorded for the record, not
-// required here.
+// waitForManagedPool waits until one pool is managed and logs its
+// status the way a consumer reads it; the status counts and conditions
+// are the node controller's writes over nodes the daemon never reports
+// — recorded, never required.
 func waitForManagedPool(ctx context.Context, client *kube.Client, log *slog.Logger, s settings, pool string) error {
 	rendered, err := waitManagedPoolConfig(ctx, client, s, pool, poolManagedTimeout)
 	if err != nil {
@@ -1215,12 +981,10 @@ func waitForManagedPool(ctx context.Context, client *kube.Client, log *slog.Logg
 	return nil
 }
 
-// waitManagedPoolConfig is waitForManagedPool's condition, returning
-// the rendered MachineConfig's name for the lifecycle that follows.
-// Managed means the rendered config exists AND was generated by
-// exactly the pinned controller commit — the layer claims
-// pinned-controller provenance, so a config rendered by any other
-// controller is drift, not evidence.
+// waitManagedPoolConfig is waitForManagedPool's condition: the pool's
+// spec.configuration names a rendered MachineConfig that exists and
+// was generated by exactly the pinned controller commit — a config
+// rendered by any other controller is drift, not evidence.
 func waitManagedPoolConfig(ctx context.Context, client *kube.Client, s settings, pool string, budget time.Duration) (string, error) {
 	var rendered string
 	err := kube.WaitForCondition(ctx, budget,
@@ -1251,11 +1015,10 @@ func waitManagedPoolConfig(ctx context.Context, client *kube.Client, s settings,
 	return rendered, nil
 }
 
-// managedPoolConfig reads one live MachineConfigPool's spec for the
-// management evidence and returns whether it holds, the rendered
-// MachineConfig's name, and the failure reason when it does not.
-// Exported pieces of the same read serve Verify and the integration
-// test (readPoolProvenance).
+// managedPoolConfig reads one live pool's spec for the management
+// evidence: whether it holds, the rendered MachineConfig's name, and
+// the failure reason when it does not. The exported read
+// (ReadPoolProvenance) serves Verify and the integration test.
 func managedPoolConfig(pool map[string]any) (managed bool, rendered string, why string) {
 	name, found, err := unstructured.NestedString(pool, "spec", "configuration", "name")
 	if err != nil {
@@ -1271,9 +1034,6 @@ func managedPoolConfig(pool map[string]any) (managed bool, rendered string, why 
 	return true, name, ""
 }
 
-// poolState reads one pool's status the way a consumer reads it, for
-// the record: the node counts and conditions the node controller
-// maintains.
 func poolState(ctx context.Context, client *kube.Client, pool string) string {
 	live, err := client.Dynamic.Resource(machineConfigPoolGVR()).Get(ctx, pool, metav1.GetOptions{})
 	if err != nil {
@@ -1302,20 +1062,16 @@ func poolState(ctx context.Context, client *kube.Client, pool string) string {
 
 // recordDaemonState waits for the two operand DaemonSets the operator
 // deploys and records what their pods do on this substrate. The pods
-// are not waited on: the daemon cannot manage kind's
-// Ubuntu-container nodes (it re-execs chrooted into the node's root
-// filesystem and dies at the exec — "failed to re-exec: permission
-// denied" — before it reaches the kube-apiserver or writes a node
-// annotation), and the layer's bar is the pool objects, not node
-// state. The daemon pod's sidecar is the one exception, required
-// rather than recorded: the kube-rbac-proxy container is the
-// security-sensitive surface the images.json pin renders, independent
-// of the daemon container's crash loop, and one that never starts
-// means the pinned sidecar image or the rendered flags are wrong.
-// The server operand's pod is recorded beside it: its TLS secret is
-// install-time bootstrap content on real clusters, and the in-cluster
-// rotator that would mint it runs only where the machine API exists,
-// so the pod never leaves ContainerCreating here.
+// are not waited on: the daemon cannot manage kind's container nodes
+// (it dies at its chrooted re-exec before writing a node annotation),
+// and the layer's bar is the pool objects, not node state. The daemon
+// pod's kube-rbac-proxy sidecar is the one exception, required rather
+// than recorded: it is the security-sensitive surface the images.json
+// pin renders, independent of the daemon container's crash loop, and
+// one that never starts means the pinned sidecar image or the rendered
+// flags are wrong. The server pod never leaves ContainerCreating: its
+// TLS secret is install-time bootstrap content, and the in-cluster
+// rotator that would mint it runs only where the machine API exists.
 func recordDaemonState(ctx context.Context, client *kube.Client, log *slog.Logger) (string, error) {
 	for _, ds := range []string{DaemonDaemonSet, ServerDaemonSet} {
 		if err := kube.WaitForCondition(ctx, daemonPresentTimeout,
@@ -1342,9 +1098,9 @@ func recordDaemonState(ctx context.Context, client *kube.Client, log *slog.Logge
 	if err != nil {
 		return "", err
 	}
-	// The daemon's node-side state is half the evidence: whether the
-	// node carries the MCD's annotations at all — it does not, because
-	// the daemon dies before its node writer starts.
+	// The node-side half of the daemon's evidence: whether the node
+	// carries the MCD's annotations at all — it does not, because the
+	// daemon dies before its node writer starts.
 	nodes, err := client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "", fmt.Errorf("listing the nodes for the daemon state: %w", err)
@@ -1363,10 +1119,9 @@ func recordDaemonState(ctx context.Context, client *kube.Client, log *slog.Logge
 	return observed + " server: " + serverState, nil
 }
 
-// recordOperandPodState reads one operand's DaemonSet counters and
-// the container states of its pods — the current state, the waiting
-// state a crash-loop presents, and the last termination, which is
-// where the daemon's fatal error actually lands.
+// recordOperandPodState reads one operand's DaemonSet counters and its
+// pods' container states — the waiting state a crash-loop presents and
+// the last termination, where the daemon's fatal error actually lands.
 func recordOperandPodState(ctx context.Context, client *kube.Client, daemonSet string) (string, error) {
 	ds, err := client.Clientset.AppsV1().DaemonSets(OperatorNamespace).Get(ctx, daemonSet, metav1.GetOptions{})
 	if err != nil {
@@ -1405,17 +1160,13 @@ func recordOperandPodState(ctx context.Context, client *kube.Client, daemonSet s
 }
 
 // requireDaemonSidecar waits for the kube-rbac-proxy container in the
-// machine-config-daemon pod to become ready. The controller
-// Deployment's rollout gate already requires its sidecar, but no
-// rollout gate can cover the daemon pod, whose daemon container
-// crash-loops on this substrate; the sidecar is independent of the
-// re-exec, so its start is the layer's standing operand-compatibility
-// check on the pinned sidecar image: a version whose flags or config
-// the operator's rendering no longer matches fails here, at the pod,
-// not silently in the metrics path. Ready means running (no readiness
-// probe exists at the pinned commit); this is a startup check, not a
-// provenance one — Verify compares the live sidecar images against
-// the pin.
+// daemon pod to become ready: no rollout gate covers the daemon pod
+// (its daemon container crash-loops), so the sidecar's start is the
+// layer's standing compatibility check on the pinned sidecar image — a
+// version whose flags or config the operator's rendering no longer
+// matches fails here, at the pod, not silently in the metrics path.
+// Ready means running (no readiness probe at the pinned commit);
+// provenance is Verify's image comparison, not this wait.
 func requireDaemonSidecar(ctx context.Context, client *kube.Client) error {
 	return kube.WaitForCondition(ctx, sidecarReadyTimeout,
 		"the machine-config-daemon pod's kube-rbac-proxy container to become ready",
@@ -1452,8 +1203,6 @@ func requireDaemonSidecar(ctx context.Context, client *kube.Client) error {
 		})
 }
 
-// readClusterOperatorConditions reads the live ClusterOperator's
-// conditions — a CRD group, not one the typed clientset serves.
 func readClusterOperatorConditions(ctx context.Context, client *kube.Client) ([]any, error) {
 	live, err := client.Dynamic.Resource(clusterOperatorGVR()).Get(ctx, ClusterOperatorName, metav1.GetOptions{})
 	if err != nil {
@@ -1466,13 +1215,10 @@ func readClusterOperatorConditions(ctx context.Context, client *kube.Client) ([]
 	return conditions, nil
 }
 
-// clusterOperatorGVR is the ClusterOperator resource path, fixed by
-// the config.openshift.io CRD the openshift-api-crds layer installs.
 func clusterOperatorGVR() schema.GroupVersionResource {
 	return schema.GroupVersionResource{Group: "config.openshift.io", Version: "v1", Resource: "clusteroperators"}
 }
 
-// renderConditions renders one decoded condition set for the log.
 func renderConditions(conditions []any) string {
 	var parts []string
 	for _, c := range conditions {
@@ -1491,32 +1237,20 @@ func renderConditions(conditions []any) string {
 }
 
 // PoolProvenance is one managed pool's rendered-config evidence, read
-// live: the rendered MachineConfig's name, the controller-version
-// annotation it carries, and the number of source MachineConfigs the
-// render came from. Exported for the integration test's independent
-// read of the pool contract.
+// live; exported for the integration test's independent read of the
+// pool contract.
 type PoolProvenance struct {
-	// Pool is the pool's name.
-	Pool string
-	// RenderedConfig is the pool's spec.configuration.name — the
-	// MachineConfig the render controller generated for the pool.
-	RenderedConfig string
-	// ControllerVersion is the rendered MachineConfig's
-	// generated-by-controller-version annotation — the commit of the
-	// controller that rendered it.
+	Pool              string
+	RenderedConfig    string
 	ControllerVersion string
-	// Sources is the count of the pool's spec.configuration.source
-	// entries — the fragments the render came from.
-	Sources int
+	Sources           int
 }
 
 // ReadPoolProvenance reads one pool's management evidence from a
-// cluster's kubeconfig: the rendered MachineConfig's name, its
-// controller-version annotation, and its source count. It returns an
-// error when the pool is not managed (no rendered config) or the
-// rendered MachineConfig does not exist. Exported for the integration
-// test's independent read; the layer's own waits and Verify read the
-// same fields.
+// kubeconfig: the rendered MachineConfig's name, its controller-version
+// annotation, and its source count. It errors when the pool is not
+// managed or the rendered MachineConfig does not exist; the layer's
+// own waits and Verify read the same fields.
 func ReadPoolProvenance(ctx context.Context, kubeconfigPath, pool string) (PoolProvenance, error) {
 	client, err := kube.NewClient(kubeconfigPath)
 	if err != nil {
@@ -1544,15 +1278,13 @@ func ReadPoolProvenance(ctx context.Context, kubeconfigPath, pool string) (PoolP
 }
 
 // provenanceProblem is the one check the layer makes of a rendered
-// MachineConfig wherever it reads one: the controller-version
-// annotation must name exactly the pinned operator commit — the
-// layer claims pinned-controller provenance, so a rendered config
-// generated by any other controller is drift, not evidence. Under an
-// images.operator override the refusal also names the override and
-// the same-build requirement: the check passes only for a build of
-// the pinned commit (a mirror of the pinned image satisfies it), so
-// a build of any other commit renders a valid pool and is refused
-// forever, by design.
+// MachineConfig: the controller-version annotation must name exactly
+// the pinned operator commit — any other controller is drift, not
+// evidence. Under an images.operator override the refusal also names
+// the same-build requirement: only a build of the pinned commit passes
+// (a mirror of the pinned image satisfies it), and a build of any
+// other commit renders a valid pool that is refused forever, by
+// design.
 func provenanceProblem(mc *unstructured.Unstructured, s settings) string {
 	version := mc.GetAnnotations()[controllerVersionAnnotation]
 	if version != OperatorCommit {

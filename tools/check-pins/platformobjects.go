@@ -18,49 +18,31 @@ import (
 // The platform-objects source: the managed content — the two upstream
 // argument fields spliced into objects.yaml and the standard SCC set
 // that is all of sccs.yaml — compared against both pinned operator
-// commits, in both directions:
-//
-//   - integrity: the committed asset's managed content against the
-//     pinned commits' upstream bytes. A mismatch means the asset is
-//     not what its pins produce — `make regenerate` would rewrite it;
-//   - staleness: the pinned commits' bytes against upstream HEAD. A
-//     mismatch means upstream main moved the managed content and a
-//     pin bump would pick it up.
-//
-// Drift is reported only when managed content actually differs. Commit
-// movement alone — HEAD's bytes still matching the pinned commit's —
-// is noise, exactly like the openshift/api checker's bare commit
-// movement.
-//
-// Every fetch goes to GitHub's raw-content host at a full commit SHA
-// or at HEAD; the pinned side's SHAs are immutable locators, so a
-// fetch failure there is an unknown result naming the exceptional
-// condition, and a HEAD fetch failure is an unknown result naming the
-// outage — neither is drift, because neither is a completed
-// comparison. The same holds for a body that parses as neither the
-// bounded YAML the reader accepts nor the manifest it claims to be.
+// commits, in both directions: integrity (the committed asset against
+// the pinned commits' upstream bytes; a mismatch means `make
+// regenerate` would rewrite it) and staleness (the pinned commits'
+// bytes against upstream HEAD; a mismatch means upstream moved content
+// a pin bump would pick up). Drift is reported only when managed
+// content actually differs — commit movement alone is noise, exactly
+// like the openshift/api checker. Every fetch goes to GitHub's
+// raw-content host; a fetch failure or a body that parses as neither
+// the bounded YAML the reader accepts nor the manifest it claims to be
+// is an unknown result — neither is a completed comparison.
 const (
-	// rawContentBase prefixes every platform-objects upstream fetch.
 	rawContentBase = "https://raw.githubusercontent.com/openshift/"
 
-	// upstreamHeadRef addresses each repo's default branch without
-	// naming it: raw.githubusercontent resolves HEAD itself, so the
-	// checker tracks no branch-name constant that could drift from the
-	// repo's default.
+	// raw.githubusercontent resolves HEAD itself, so the checker tracks
+	// no branch-name constant that could drift from the repo's default.
 	upstreamHeadRef = "HEAD"
 )
 
-// platformObjectsHosts lists exactly the hosts the platform-objects
-// check consults: GitHub raw content.
 var platformObjectsHosts = []string{"raw.githubusercontent.com"}
 
-// managedSplice is one managed argument field: the upstream repo it
-// comes from, the field name inside the operator's rendered default
-// configuration, and the committed ConfigMap whose data.config.yaml
-// carries it. The set is pinned against the committed asset's
-// BEGIN/END UPSTREAM markers by TestManagedSplicesMatchTheAssetMarkers,
-// so a splice tools/regenerate grows without updating this checker
-// fails the build instead of silently escaping the weekly check.
+// One managed argument field. The set is pinned against the committed
+// asset's BEGIN/END UPSTREAM markers by
+// TestManagedSplicesMatchTheAssetMarkers, so a splice tools/regenerate
+// grows without updating this checker fails the build instead of
+// silently escaping the weekly check.
 type managedSplice struct {
 	repo      string
 	field     string
@@ -83,16 +65,11 @@ var managedSplices = []managedSplice{
 	},
 }
 
-// managedSCCNames are the SCC manifests the sccs.yaml asset is built
-// from, read from the pins' enforcing location so the checker, the
-// writer, and the layer's fixture tests share one list — the order is
-// the asset's own.
+// Read from the pins' enforcing location; the order is the asset's own.
 var managedSCCNames = platformobjects.UpstreamSCCNames
 
-// checkPlatformObjects runs the platform-objects managed-content
-// check. It never returns an error: its inputs are repo constants and
-// the committed assets, and every upstream problem is an unknown
-// result.
+// Never returns an error: its inputs are repo constants and the
+// committed assets; every upstream problem is an unknown result.
 func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error) {
 	var details []driftDetail
 	for _, s := range managedSplices {
@@ -124,13 +101,12 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 		}
 	}
 
-	// The SCCs are whole upstream files; the committed asset must be
-	// byte-exactly what the pinned bytes produce, and upstream HEAD
-	// must still match the pinned bytes. Both sides go through the
-	// writer's own validated assembly, and both sets are assembled
-	// before any drift is reported. A set that does not assemble is
-	// an unknown result, never drift: regeneration would refuse it —
-	// not rewrite anything — so neither drift claim would be true.
+	// The SCCs are whole upstream files: the committed asset must be
+	// byte-exactly what the pinned bytes produce, and upstream HEAD must
+	// still match them. Both sides go through the writer's own validated
+	// assembly, both sets assembled before any drift is reported — a set
+	// that does not assemble is an unknown result, never drift:
+	// regeneration would refuse it, not rewrite anything.
 	kasCommit := platformobjects.KubeAPIServerOperatorCommit
 	pinnedSCCs := make(map[string][]byte, len(managedSCCNames))
 	headSCCs := make(map[string][]byte, len(managedSCCNames))
@@ -174,11 +150,9 @@ func checkPlatformObjects(ctx context.Context, c *boundedClient) (result, error)
 	return result{state: stateDrifted, details: details}, nil
 }
 
-// sccsIntegrityDetail compares the committed sccs.yaml against the
-// pinned bytes' assembled product, whole-file: a prepended or edited
-// document, a hand-edited header line, or a stale pin reference all
-// differ from what the pinned bytes produce, and make regenerate
-// would rewrite every one of them.
+// Whole-file comparison: a prepended or edited document, a hand-edited
+// header line, or a stale pin reference all differ from what the pinned
+// bytes produce, and make regenerate would rewrite every one of them.
 func sccsIntegrityDetail(committed string, pinnedAsset []byte) (detail driftDetail, differs bool) {
 	if committed == string(pinnedAsset) {
 		return driftDetail{}, false
@@ -190,9 +164,8 @@ func sccsIntegrityDetail(committed string, pinnedAsset []byte) (detail driftDeta
 	}, true
 }
 
-// pinnedOperatorCommit maps one managed repo to its pinned commit,
-// read from the pins' enforcing location,
-// internal/layers/platformobjects.
+// Maps one managed repo to its pinned commit, read from the pins'
+// enforcing location, internal/layers/platformobjects.
 func pinnedOperatorCommit(repo string) (string, error) {
 	switch repo {
 	case platformobjects.KubeAPIServerOperatorRepo:
@@ -203,11 +176,10 @@ func pinnedOperatorCommit(repo string) (string, error) {
 	return "", fmt.Errorf("no pinned operator commit for repo %q — a managed splice names a repo the pins do not carry", repo)
 }
 
-// fetchArgumentField reads one managed argument field from its
-// operator's rendered default configuration, at the pinned commit and
-// at upstream HEAD, using the same extraction tools/regenerate
-// splices with (platformobjects.UpstreamArguments — one reading of an
-// upstream defaultconfig, shared by the writer and this checker).
+// Reads one managed argument field at the pinned commit and at HEAD,
+// using the same extraction tools/regenerate splices with
+// (platformobjects.UpstreamArguments — one reading shared by the
+// writer and this checker).
 func fetchArgumentField(ctx context.Context, c *boundedClient, s managedSplice, commit string) (pinned, head map[string][]string, err error) {
 	path := platformobjects.UpstreamDefaultConfigPath
 	pinnedBytes, err := c.get(ctx, rawContentURL(s.repo, commit, path))
@@ -229,10 +201,8 @@ func fetchArgumentField(ctx context.Context, c *boundedClient, s managedSplice, 
 	return pinned, head, nil
 }
 
-// committedArgument reads one managed argument map out of the
-// committed objects.yaml asset. The ConfigMap must be exactly one —
-// the layer applies documents in order under one field manager, so a
-// second copy is a real ambiguity, not a variant.
+// The ConfigMap must be exactly one — the layer applies documents in
+// order under one field manager, so a second copy is a real ambiguity.
 func committedArgument(objectsAsset string, s managedSplice) (map[string][]string, error) {
 	objs, err := kube.DecodeManifests(strings.NewReader(objectsAsset))
 	if err != nil {
@@ -270,7 +240,6 @@ func committedArgument(objectsAsset string, s managedSplice) (map[string][]strin
 	return args, nil
 }
 
-// rawContentURL builds the raw-content URL for one file at one ref.
 func rawContentURL(repo, ref, path string) string {
 	return rawContentBase + repo + "/" + ref + "/" + path
 }

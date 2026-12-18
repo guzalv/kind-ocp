@@ -10,15 +10,14 @@ service-serving certificates. The StackRox charts' `env.openshift:
 true` mounts `*-ocp-tls`/`monitoring-tls` secrets that only the
 platform's service-ca creates from
 `service.beta.openshift.io/serving-cert-secret-name` Service
-annotations. Their ServiceMonitors assume the
-`serving-certs-ca-bundle` ConfigMap CA-bundle injection.
+annotations. Their ServiceMonitors assume the `serving-certs-ca-bundle`
+ConfigMap CA-bundle injection.
 
 The stance: reuse the real operand — the upstream
-service-ca-operator — never a reimplementation. The CVO-less probe
-proved the real operator runs CVO-less and serves the annotation
-contract, so no fallback signer is needed; the probe's machinery
-became the layer (`internal/layers/serviceca`, name `service-ca`,
-registered after scc-admission and before machine-config) — one
+service-ca-operator, which runs CVO-less and serves the annotation
+contract — never a reimplementation, so no fallback signer is needed.
+The layer is `internal/layers/serviceca`, name `service-ca`,
+registered after scc-admission and before machine-config: one
 installer of one operator, never two.
 
 ## Design
@@ -26,125 +25,118 @@ installer of one operator, never two.
 ### Pins and sources
 
 - Operator: `github.com/openshift/service-ca-operator` at commit
-  `ed872ba14b615ca5726ae90e987268877a0b0b20` — the OKD/SCOS
-  tracked payload's service-ca-operator component commit.
+  `ed872ba14b615ca5726ae90e987268877a0b0b20` — the OKD/SCOS tracked
+  payload's service-ca-operator component commit.
 - Image:
   `quay.io/okd/scos-content@sha256:e830d67b8e4aaf7192384552afda182f0d427ff124aa956903929146edb2e0e8`
   — the payload component's digest: single-arch linux/amd64,
-  anonymously pullable. One image serves both halves; the operand
-  is the same image's `controller` subcommand (the
-  `CONTROLLER_IMAGE` env the operator's render substitutes).
-- Payload version: `internal/payload.Version`
-  (`5.0.0-okd-scos.10`), one constant shared with the
-  machine-config layer.
+  anonymously pullable. One image serves both halves; the operand is
+  the same image's `controller` subcommand (the `CONTROLLER_IMAGE`
+  env the operator's render substitutes).
+- Payload version: `internal/payload.Version` (`5.0.0-okd-scos.10`),
+  one constant shared with the machine-config layer.
 
 The 13 committed source manifests are the pinned commit's bytes,
-per-file SHA-256 pinned in `SourceDigests`. The deterministic
-render assembles them in the CVO's own filename order with two
-anchored, counted rewrites: the Deployment's exactly-two floating
-image refs become the digest pin (upstream floats a tag), and the
-ClusterOperator's spec-less status block gains `spec: {}` (the
-real clusteroperators CRD requires a spec once the object exists).
-A test proves rendering the committed sources reproduces the
-committed asset byte-identically; an anchor that does not appear
-exactly its counted times fails the build.
+per-file SHA-256 pinned in `SourceDigests`. The deterministic render
+assembles them in the CVO's own filename order with two anchored,
+counted rewrites: the Deployment's exactly-two floating image refs
+become the digest pin (upstream floats a tag), and the
+ClusterOperator's spec-less status block gains `spec: {}` (the real
+clusteroperators CRD requires a spec once the object exists). A test
+proves rendering the committed sources reproduces the committed asset
+byte-identically; an anchor that does not appear exactly its counted
+times fails the build.
 
 Excluded from the render set, with reasons: `image-references`
-(OpenShift's image-resolution machinery, replaced by digest
-pinning), `05_deploy-ibm-cloud-managed.yaml` (another platform's
-Deployment variant), `02_crd.yaml` (the servicecas CRD — the
-openshift-api-crds layer's CRDSources table owns it, and one
-object has one owner), and the `0000_90_*` monitoring manifests
-(selected by the real cluster-monitoring stack's labels, which
-this substrate does not run — applying them would create dangling
-objects).
+(OpenShift's image-resolution machinery, replaced by digest pinning),
+`05_deploy-ibm-cloud-managed.yaml` (another platform's Deployment
+variant), `02_crd.yaml` (the servicecas CRD — the openshift-api-crds
+layer's CRDSources table owns it, and one object has one owner), and
+the `0000_90_*` monitoring manifests (selected by the real
+cluster-monitoring stack's labels, which this substrate does not run —
+applying them would create dangling objects).
 
 The NetworkPolicies are included deliberately: kindnet enforces
-NetworkPolicy here, and the allow policies' egress rules include
-an unrestricted apiserver rule, so the operator's and operand's
-needs survive enforcement.
+NetworkPolicy here, and the allow policies' egress rules include an
+unrestricted apiserver rule, so the operator's and operand's needs
+survive enforcement.
 
 ### CVO-less preconditions
 
 Beyond its own manifests the operator requires:
 
 1. A ClusterVersion `version` whose status carries the desired
-   version, and a FeatureGate `cluster` with a status entry for
-   that version. The library-go FeatureGateAccess the operator's
-   startup blocks on exits empty-handed when either object is
-   missing ("timed out waiting for FeatureGate detection" after
-   one minute — a hard startup failure, not a degraded
-   condition). The ClusterVersion status must carry the real
-   CRD's full required set (desired, availableUpdates,
-   observedGeneration, versionHash) once written at all. The
-   layer writes both statuses through the status subresource under
-   its own field manager — the honest synthetic: without a CVO
-   nothing else writes them, and the desired version and image
-   are the layer's own pins.
-2. The FeatureGate status entry registering every gate the
-   operator queries, at its Default-feature-set state
-   (ShortCertRotation and ConfigurablePKI at this commit).
-   Registration is load-bearing: library-go's accessor panics on
-   an unregistered name. The entry is the payload-wide union built
-   once in `internal/payload` and shared with the machine-config
-   layer — both layers write the same version-keyed entry, and a
-   server-side apply of the `status.featureGates` list is
-   all-or-nothing, so two separate entries would overwrite each
-   other.
+   version, and a FeatureGate `cluster` with a status entry for that
+   version. The library-go FeatureGateAccess the operator's startup
+   blocks on exits empty-handed when either object is missing ("timed
+   out waiting for FeatureGate detection" after one minute — a hard
+   startup failure, not a degraded condition). The ClusterVersion
+   status must carry the real CRD's full required set (desired,
+   availableUpdates, observedGeneration, versionHash) once written at
+   all. The layer writes both statuses through the status subresource
+   under its own field manager — the honest synthetic: without a CVO
+   nothing else writes them, and the desired version and image are
+   the layer's own pins.
+2. The FeatureGate status entry registering every gate the operator
+   queries, at its Default-feature-set state (ShortCertRotation and
+   ConfigurablePKI at this commit). Registration is load-bearing:
+   library-go's accessor panics on an unregistered name. The entry is
+   the payload-wide union built once in `internal/payload` and shared
+   with the machine-config layer — both layers write the same
+   version-keyed entry, and a server-side apply of the
+   `status.featureGates` list is all-or-nothing, so two separate
+   entries would overwrite each other.
 3. The `openshift-config-managed` namespace (the resource-sync
    destination the operator publishes the CA bundle copy into) and
-   `openshift-config` (watched; the operator tolerates its
-   absence, but any real cluster has it).
+   `openshift-config` (watched; the operator tolerates its absence,
+   but any real cluster has it).
 4. SCC-admission UID injection over the operand namespace. The
-   operand Deployment the operator self-applies sets
-   `runAsNonRoot` without a UID and the image has no USER
-   directive, so the kubelet refuses the container without an
-   injected UID ("runAsNonRoot and image will run as root"). The
-   scc-admission layer appends `openshift-service-ca` to its
-   watchedNamespaces automatically when the applied composition
-   includes this layer, so an override can no longer drop the
-   operand out from under the layer that needs it. The operator
-   Deployment carries an explicit runAsUser and needs nothing.
+   operand Deployment the operator self-applies sets `runAsNonRoot`
+   without a UID and the image has no USER directive, so the kubelet
+   refuses the container without an injected UID ("runAsNonRoot and
+   image will run as root"). The scc-admission layer appends
+   `openshift-service-ca` to its watchedNamespaces automatically when
+   the applied composition includes this layer, so an override can no
+   longer drop the operand out from under the layer that needs it.
+   The operator Deployment carries an explicit runAsUser and needs
+   nothing.
 5. The ClusterOperator `service-ca` (in the render set) and the
    servicecas CRD (owned by the openshift-api-crds layer). The
    layer's preflight reads the CRD Established and refuses fast,
    naming the missing platform layer.
 
-The operand needs only standard kube APIs CVO-less (Services,
-Secrets, ConfigMaps, APIServices, CRDs, webhook configurations)
-plus the two volumes the operator itself creates (the
-`signing-key` Secret and the `signing-cabundle` ConfigMap in
-openshift-service-ca). Its ClusterVersion/FeatureGate/PKI
-informers sit behind the ConfigurablePKI feature gate, which stays
-off.
+The operand needs only standard kube APIs CVO-less (Services, Secrets,
+ConfigMaps, APIServices, CRDs, webhook configurations) plus the two
+volumes the operator itself creates (the `signing-key` Secret and the
+`signing-cabundle` ConfigMap in openshift-service-ca). Its
+ClusterVersion/FeatureGate/PKI informers sit behind the
+ConfigurablePKI feature gate, which stays off.
 
-The operator Deployment's `priorityClassName:
-system-cluster-critical` is a kube-apiserver built-in kind serves.
-Its node selectors match the node-labels layer's master label, and
-the config-openshift layer's Infrastructure status
-(controlPlaneTopology HighlyAvailable) keeps the operand on the
-master role label.
+The operator Deployment's `priorityClassName: system-cluster-critical`
+is a kube-apiserver built-in kind serves. Its node selectors match the
+node-labels layer's master label, and the config-openshift layer's
+Infrastructure status (controlPlaneTopology HighlyAvailable) keeps the
+operand on the master role label.
 
 ### The annotation contract
 
 A Service annotated
-`service.beta.openshift.io/serving-cert-secret-name` yields the
-named Secret with `tls.crt`/`tls.key` whose SANs are exactly
+`service.beta.openshift.io/serving-cert-secret-name` yields the named
+Secret with `tls.crt`/`tls.key` whose SANs are exactly
 `<service>.<namespace>.svc` and
 `<service>.<namespace>.svc.cluster.local`, chaining to the CA
-published in `openshift-service-ca/signing-cabundle`'s
-`ca-bundle.crt` key. A ConfigMap annotated
+published in `openshift-service-ca/signing-cabundle`'s `ca-bundle.crt`
+key. A ConfigMap annotated
 `service.beta.openshift.io/inject-cabundle: "true"` gets the
 `service-ca.crt` key injected with the same bundle.
 
-The contract checks refuse rather than miss. The verified chain
-must end at a CA in the bundle distinct from the leaf: Go's x509
-verification accepts a one-certificate path when the leaf itself
-sits in the trust pool, so a leaf offered as its own bundle would
-be self-anchored. A CA certificate offered as the serving leaf is
-refused by name. SANs beyond the DNS names (IP, email, URI) are
-refused. The key pairing is the standard library's
-`tls.X509KeyPair`.
+The contract checks refuse rather than miss. The verified chain must
+end at a CA in the bundle distinct from the leaf: Go's x509
+verification accepts a one-certificate path when the leaf itself sits
+in the trust pool, so a leaf offered as its own bundle would be
+self-anchored. A CA certificate offered as the serving leaf is refused
+by name. SANs beyond the DNS names (IP, email, URI) are refused. The
+key pairing is the standard library's `tls.X509KeyPair`.
 
 ## Decisions
 
@@ -154,84 +146,75 @@ refused. The key pairing is the standard library's
   image-references; the check-pins binding entry proves the chain
   live; released payload digests are immutable, so the origin-CI
   same-tag GC hazard cannot recur. A bump follows maintenance.md's
-  service-ca procedure; the emergency path if a payload digest
-  stops resolving is maintenance.md's self-build fallback.
-- **The operator restarts exactly once**, about 80 s after its
-  first start: it bootstraps with self-signed certs, the operand
-  mints its serving-cert secret, and library-go's serving-cert
-  watcher exits 0 onto the platform-signed cert. One-time,
-  self-healed, upstream design — a future `restarts=1` read is
-  this restart, not a crash loop.
+  service-ca procedure; the emergency path if a payload digest stops
+  resolving is maintenance.md's self-build fallback.
+- **The operator restarts exactly once**, about 80 s after its first
+  start: it bootstraps with self-signed certs, the operand mints its
+  serving-cert secret, and library-go's serving-cert watcher exits 0
+  onto the platform-signed cert. One-time, self-healed, upstream
+  design — a future `restarts=1` read is this restart, not a crash
+  loop.
 - **Admin-only boundary**: the operator's cluster-admin
   ClusterRoleBinding is upstream's own, and the operand mounts the
-  cluster's signing key with cluster-wide Secret read/write.
-  Neither the upstream all-egress NetworkPolicies nor the SCC
-  shim's UID injection is tenant isolation. Both service-ca
-  namespaces stay reserved for managed components (recorded
-  condition CVE-2026-92828 / OCPBUGS-111304 tracks the grant).
-- The deployed image's toolchain and executable-scan triage live
-  in §17's re-pin record; every repin re-runs them per
-  maintenance.md.
+  cluster's signing key with cluster-wide Secret read/write. Neither
+  the upstream all-egress NetworkPolicies nor the SCC shim's UID
+  injection is tenant isolation. Both service-ca namespaces stay
+  reserved for managed components (recorded condition CVE-2026-92828
+  / OCPBUGS-111304 tracks the grant).
+- The deployed image's toolchain and executable-scan triage live in
+  §17's re-pin record; every repin re-runs them per maintenance.md.
 
 ## The verify model
 
-Apply, all under the layer's own field manager: preflight (config
-APIs served, a master-labeled node, the servicecas CRD
-Established — fast refusals naming the missing platform layer),
-the CVO-less preconditions, the validated rendered asset, the
-ClusterOperator status through the subresource, the two rollout
-waits, and the ClusterOperator health wait. The health criterion
-requires Available=True and Degraded=False explicitly — an absent
-or Unknown Degraded is a failure naming the unwritten verdict.
+Apply, all under the layer's own field manager: preflight (config APIs
+served, a master-labeled node, the servicecas CRD Established — fast
+refusals naming the missing platform layer), the CVO-less
+preconditions, the validated rendered asset, the ClusterOperator
+status through the subresource, the two rollout waits, and the
+ClusterOperator health wait. The health criterion requires
+Available=True and Degraded=False explicitly — an absent or Unknown
+Degraded is a failure naming the unwritten verdict.
 
-Verify: both Deployments Available with rollout complete and at
-least one available replica each, on exactly the pinned image. A
+Verify: both Deployments Available with rollout complete and at least
+one available replica each, on exactly the pinned image. A
 zero-replica Deployment reports both a completed rollout and
 `Available=True` (zero available satisfies zero desired), so the
 replica count is a separate gate. A drifted image reference, an
-incomplete rollout, or a scale-to-zero is refused, not probed.
-Then the ClusterOperator verdict, the published CA bundle parsed
-and required to be an in-window CA, and the cluster-instance
-binding.
+incomplete rollout, or a scale-to-zero is refused, not probed. Then
+the ClusterOperator verdict, the published CA bundle parsed and
+required to be an in-window CA, and the cluster-instance binding.
 
 Then the live contract proof: a token-named fixture namespace the
-check creates, proves both annotation halves in, and removes.
-Deletes are UID-preconditioned, cleanup runs under
-`context.WithoutCancel` with its own deadline (a caller canceling
-after the create must not strand the namespace), an age-gated
-leftover sweep removes the fixtures of interrupted runs, and a
-cleanup failure is an error, never a PASS. The probe is Verify's
-one transient mutation.
+check creates, proves both annotation halves in, and removes. Deletes
+are UID-preconditioned, cleanup runs under `context.WithoutCancel`
+with its own deadline (a caller canceling after the create must not
+strand the namespace), an age-gated leftover sweep removes the
+fixtures of interrupted runs, and a cleanup failure is an error, never
+a PASS. The probe is Verify's one transient mutation.
 
 ## The consumer proof
 
-The StackRox example pins `env.openshift: true` (both values
-writers, all four chart sites) and keeps
-`monitoring.openshift.enabled` true. With the flag on, the charts
-annotate five Services and mount the named secrets, which nothing
-but a service-ca mints. Proven end to end on a fresh full-profile
-cluster: central rolled out, the sensor cluster HEALTHY in
-Central, and all five Secrets `kubernetes.io/tls`,
-openssl-verified against the published CA, with exactly the
-operand's SAN shape and the 26-month service-ca lifetime.
+The StackRox example pins `env.openshift: true` (both values writers,
+all four chart sites) and keeps `monitoring.openshift.enabled` true.
+With the flag on, the charts annotate five Services and mount the
+named secrets, which nothing but a service-ca mints. The layer's
+check proves them live on every full-profile cluster: all five
+Secrets `kubernetes.io/tls`, openssl-verified against the published
+CA, with exactly the operand's SAN shape and the 26-month service-ca
+lifetime.
 
-The ServiceMonitor TLS scrape is unsupported on this substrate and
-is reported as such, never forced to a pass: the platform client
-certificates the monitors' `certFile`/`keyFile` assume do not
-exist (nothing here mints them), and the pinned prometheus
-operator refuses file-referencing TLS configurations at selection.
-The serving half this layer owns — the minted certificates and the
-CA-bundle injection the `caFile` assumes — is what the layer's
-check proves live on every full-profile cluster.
+The ServiceMonitor TLS scrape is unsupported on this substrate and is
+reported as such, never forced to a pass: the platform client
+certificates the monitors' `certFile`/`keyFile` assume do not exist
+(nothing here mints them), and the pinned prometheus operator refuses
+file-referencing TLS configurations at selection.
 
 ## Constraints
 
 - **amd64-only**: the pinned image is a single-arch linux/amd64
-  manifest — native on amd64 (this machine and the CI runners),
-  binfmt emulation on arm64 (Docker Desktop ships the qemu
-  interpreters). The rollout waits must show the pods Ready or
-  fail naming the cause.
-- **CA rotation untested**: the layer proves the initial signing
-  path only. The 13-month automated rotation and the
-  intermediate-CA bridge are fidelity gaps, recorded here, not
-  claimed.
+  manifest — native on amd64 (this machine and the CI runners), binfmt
+  emulation on arm64 (Docker Desktop ships the qemu interpreters). The
+  rollout waits must show the pods Ready or fail naming the cause.
+- **CA rotation untested**: the layer proves the initial signing path
+  only. The 13-month automated rotation and the intermediate-CA bridge
+  are fidelity gaps, recorded here, not claimed.

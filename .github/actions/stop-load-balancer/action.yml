@@ -9,33 +9,28 @@
 #
 # It stops only the provider start launched, and deletes only the
 # containers that launch could have created. The evidence is the
-# pair start records BEFORE launching, and the two records carry
-# two distinct authorities: the launch marker (the installed
-# executable's path, under RUNNER_TEMP) authorizes signaling, and
-# the cleanup scope beside it authorizes removal — it carries the
-# Docker server ID of the daemon the launch step inspected (after
-# proving it carried no provider-labeled container), so removal
-# runs only against that same daemon. A candidate process counts
-# as this pair's provider only when the kernel's own record of its
-# executable — Linux /proc/<pid>/exe, macOS ps -ww -o comm= — is
-# exactly the recorded path; a same-named, path-colliding, or
+# pair start records BEFORE launching: the launch marker (the
+# installed executable's path) authorizes signaling, and the
+# cleanup scope beside it (the daemon's Docker server ID) authorizes
+# removal — against that same daemon only. A candidate process
+# counts as this pair's provider only when the kernel's own record
+# of its executable — Linux /proc/<pid>/exe, macOS ps -ww -o comm=
+# — is exactly the recorded path; a same-named, path-colliding, or
 # foreign process is never signaled. A missing or empty marker
-# means no launch was ever committed: no process is signaled and
-# no container removed. A marker without the scope still
-# authorizes signaling — the launch is proven — but no removal. A
-# scope whose daemon is not the one stop sees — mismatched or
-# unidentifiable — deletes nothing and keeps both records for a
-# retry against the right daemon. Signaling is graceful first,
-# bounded wait, then force, every signal re-verifying ownership
-# immediately before it fires; the captured provider log is
+# means no launch was ever committed: nothing is signaled, nothing
+# removed. A marker without the scope still authorizes signaling
+# but no removal. A scope whose daemon is not the one stop sees
+# deletes nothing and keeps both records for a retry. Signaling is
+# graceful first, bounded wait, then force, re-verifying ownership
+# immediately before every signal; the captured provider log is
 # emitted through the workflow-command sanitizer; and the
 # provider's load balancer containers are removed — the provider
 # removes them itself on a graceful shutdown, and stop guarantees
-# the end state either way (a killed step, a crash). A successful
-# cleanup retires both records, so a repeated stop touches nothing
-# that appeared after the first; a failed cleanup keeps them, so
-# it can retry. It fails the job only when its own machinery
-# fails, not when there was nothing to stop.
+# the end state either way. A successful cleanup retires both
+# records, so a repeated stop touches nothing that appeared after
+# the first; a failed cleanup keeps them, so it can retry. It fails
+# the job only when its own machinery fails, not when there was
+# nothing to stop.
 #
 # Security posture, same as the create action: no `${{ }}` inside any
 # `run:` script, `euo pipefail`, quoted expansions, and every tool byte
@@ -66,10 +61,9 @@ runs:
         # — the installed executable's path — BEFORE launching, so
         # the evidence survives an interrupted start and a crashed
         # provider alike. A missing or empty marker means no launch
-        # ever committed, and nothing on this runner is this
-        # action's to stop: a process sharing the provider's name
-        # and a container carrying the provider's label are
-        # somebody else's.
+        # ever committed: a process sharing the provider's name and
+        # a container carrying the provider's label are somebody
+        # else's.
         provider_exe="$(head -n 1 "$launch_marker" 2>/dev/null || true)"
         if [ -z "$provider_exe" ]; then
           echo "no cloud-provider-kind launch by this action to stop"
@@ -77,32 +71,24 @@ runs:
         fi
         # Candidates by name, ownership by executable identity:
         # pgrep -x finds every process whose name matches the
-        # recorded pattern — the pattern matches the provider's
-        # process name on both runner platforms (Linux's kernel
-        # comm holds at most 15 characters, so the executable name
-        # survives only as its prefix "cloud-provider-", while
-        # macOS keeps the full basename "cloud-provider-kind"; the
-        # optional tail makes one pattern cover both) — but a name
-        # is never proof: two unrelated executables can share the
-        # truncated Linux comm. A candidate is this action's
-        # provider only when the kernel's own record of its
-        # executable is the recorded path: Linux resolves
-        # /proc/<pid>/exe (appending " (deleted)" once the binary
-        # was unlinked — stripped here, so a process whose
-        # replacement-plagued start still owns it stays owned),
-        # and macOS ps -ww -o comm= reports the path as exec'd,
-        # spaces included. An args= compare cannot do this: ps
-        # flattens the executable and its arguments into one line,
-        # so a space inside an executable path is indistinguishable
-        # from an argument boundary, and a process whose path
-        # merely begins with the recorded one ("<dir>/
-        # cloud-provider-kind isolated/cloud-provider-kind") used
-        # to match the prefix. The recorded path is also compared
-        # in canonical form (symlinks resolved) because
-        # /proc/<pid>/exe resolves them and RUNNER_TEMP may carry
-        # one. A candidate whose executable cannot be read —
-        # another user's process — is simply not owned; a stale
-        # marker cannot reach an innocent process this way.
+        # pattern (the optional tail covers both platforms: Linux
+        # comm truncates to 15 characters, "cloud-provider-"; macOS
+        # keeps the full basename) — but a name is never proof: two
+        # unrelated executables can share the truncated Linux comm.
+        # A candidate is this action's provider only when the
+        # kernel's own record of its executable is the recorded
+        # path: Linux resolves /proc/<pid>/exe (appending
+        # " (deleted)" once the binary was unlinked — stripped
+        # here, so a replaced binary stays owned), and macOS
+        # ps -ww -o comm= reports the path as exec'd, spaces
+        # included. An args= compare cannot do this: ps flattens
+        # executable and arguments into one line, so a space inside
+        # a path is indistinguishable from an argument boundary.
+        # The recorded path is also compared in canonical form
+        # (symlinks resolved) because /proc/<pid>/exe resolves them
+        # and RUNNER_TEMP may carry one. A candidate whose
+        # executable cannot be read — another user's process — is
+        # simply not owned.
         provider_exe_real=""
         if [ -e "$provider_exe" ]; then
           provider_dir_real="$(cd "$(dirname "$provider_exe")" 2>/dev/null && pwd -P)" || provider_dir_real=""
@@ -141,16 +127,14 @@ runs:
         # context, and removes its own load balancer containers; then a
         # bounded wait, then force. Signals go only through
         # signal_owned below, which re-scans and re-verifies
-        # executable identity immediately before every signal: the
-        # wait loops rescan once per second, and a pid list captured
-        # before a loop's final sleep is stale by the time the loop
-        # exits — a provider that exits during that sleep can have
-        # its pid reused by an unrelated process, and signaling the
-        # stale list would hit the reuse. The kernel's executable
-        # record is the proof at signal time, never the list; the
-        # loops' rescans use the same ownership proof, so a
-        # same-named foreign process appearing mid-wait is neither
-        # awaited nor forced.
+        # executable identity immediately before every signal: a pid
+        # list captured before a loop's final sleep is stale by the
+        # time the loop exits — a provider that exits during that
+        # sleep can have its pid reused by an unrelated process, and
+        # signaling the stale list would hit the reuse. The kernel's
+        # executable record is the proof at signal time, never the
+        # list, so a same-named foreign process appearing mid-wait is
+        # neither awaited nor forced.
         signal_owned() {
           local sig="$1" pid exe
           for pid in $(pgrep -x 'cloud-provider-(k|kind)?' || true); do
@@ -198,15 +182,13 @@ runs:
         provider_log="$provider_dir/provider.log"
         # The cleanup authority is the launch step's own pre-launch
         # record: the marker (a launch was committed) AND the
-        # cleanup scope beside it (the launch step refused to launch
-        # unless the daemon carried no provider-labeled container,
-        # and recorded that daemon's Docker server ID as the scope
-        # before the launch — start writes the scope first and the
-        # marker last, so an interrupted start may leave a scope
-        # without a marker but never a marker without a scope).
-        # Either record missing means nothing here is this action's
-        # to delete: a container carrying the provider's label is
-        # then somebody else's, however it got there.
+        # cleanup scope beside it (that daemon's Docker server ID —
+        # start writes the scope first and the marker last, so an
+        # interrupted start may leave a scope without a marker but
+        # never a marker without a scope). Either record missing
+        # means nothing here is this action's to delete: a container
+        # carrying the provider's label is then somebody else's,
+        # however it got there.
         if [ -z "$(head -n 1 "$launch_marker" 2>/dev/null || true)" ] || [ ! -f "$scope_file" ]; then
           echo "no cloud-provider-kind launch by this action to clean up after"
           exit 0
@@ -222,8 +204,7 @@ runs:
           echo "no cloud-provider-kind log was captured"
         fi
         # Removal is bound to the daemon the launch step inspected:
-        # the scope record carries that daemon's Docker server ID,
-        # and this step re-reads the current daemon's ID before it
+        # this step re-reads the current daemon's ID before it
         # deletes anything. A mismatch — or a daemon that cannot be
         # identified at all — means the containers ahead are not on
         # the daemon this pair verified at launch: delete nothing,
@@ -244,11 +225,9 @@ runs:
         # The provider's load balancer containers (kindccm-*) carry its
         # own cluster label; the label, not the name, is the removal
         # scope, and the launch-time refusal guarantees the only
-        # containers that can carry it by now are this pair's own. The
-        # provider removes them on a graceful shutdown; this pass
+        # containers that can carry it by now are this pair's own.
+        # The provider removes them on a graceful shutdown; this pass
         # guarantees the end state after a crash or a killed step.
-        # Docker failures here are machinery failures and fail the
-        # action.
         ids="$(ko_capture_tool docker ps -aq --no-trunc --filter label=io.x-k8s.cloud-provider-kind.cluster)"
         for id in $ids; do
           ko_run_tool docker rm -f "$id"

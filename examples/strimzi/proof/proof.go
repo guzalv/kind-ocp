@@ -9,12 +9,11 @@
 // The proof drives the same Kafka the workloads serve, with the
 // Kafka CLI tools the broker image carries, run in the broker pod
 // itself through the Kubernetes exec subresource: no proof pods, no
-// new objects, nothing to clean up — a converging re-run leaves only
-// its own run-unique topic behind, exactly like the first run. The
-// tools' arguments pass directly as an argv (no shell), each call is
-// bounded by its own deadline, and every message is synthetic bytes
-// this run minted — the listeners are PLAINTEXT by design, so nothing
-// real may ever ride them (the workload layer's trust boundary).
+// new objects, nothing to clean up. The tools' arguments pass
+// directly as an argv (no shell), each call is bounded by its own
+// deadline, and every message is synthetic bytes this run minted —
+// the listeners are PLAINTEXT by design, so nothing real may ever
+// ride them (the workload layer's trust boundary).
 //
 // Auto-creation is off on every broker this example renders (the
 // KRaft wedge the workload layer records), so the gate creates its

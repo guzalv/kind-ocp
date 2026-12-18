@@ -10,16 +10,12 @@ import (
 
 // The StackRox consumer proof's master-build family source: the
 // quay.io registry API, read through the same machinery the CO-proof
-// checker uses — the quay.io-only URL builder, the anonymous token
-// handshake, the descriptor validation, the same Accept set. The
-// signal is same-tag digest change only: the family tag is a CI build
-// of one commit (the tag names it), so upstream movement mints a new
-// tag rather than moving this one — a changed digest under the pinned
-// tag means the tag was re-painted, which is exactly what the check
-// exists to catch after the 500.0.0 chart's same-tag re-publish.
-//
-// The tag's byte-identical presence is current; a newer master build
-// is not drift (the pin records one commit's bytes deliberately).
+// checker uses. The signal is same-tag digest change only: the family
+// tag is a CI build of one commit (the tag names it), so upstream
+// movement mints a new tag rather than moving this one — a changed
+// digest under the pinned tag means the tag was re-painted. The tag's
+// byte-identical presence is current; a newer master build is not
+// drift (the pin records one commit's bytes deliberately).
 func checkStackroxFamily(ctx context.Context, c *boundedClient) (result, error) {
 	pins := []struct {
 		floating string
@@ -64,7 +60,6 @@ func checkStackroxFamily(ctx context.Context, c *boundedClient) (result, error) 
 	}, nil
 }
 
-// pinnedDigestOf strips a digest reference to its bare hex digest.
 func pinnedDigestOf(ref string) string {
 	_, digest, _ := strings.Cut(ref, "@sha256:")
 	return digest
