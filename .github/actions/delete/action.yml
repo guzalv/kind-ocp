@@ -53,7 +53,7 @@ inputs:
       . _ ~ ^ + < > / = - that is also one URL path: no '.', '..',
       or empty path segments (CR/LF and every workflow-command byte
       refused).
-    default: 'v0.4.4'
+    default: 'v0.5.1'
   go_version:
     description: >-
       Go toolchain for the default source install; must satisfy the pinned release's
