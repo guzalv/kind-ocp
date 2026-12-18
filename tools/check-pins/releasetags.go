@@ -95,7 +95,7 @@ const (
 
 // releaseTagName matches one published release's tag: v-prefixed
 // plain semver, the shape of all eleven releases today and the form
-// the action's kind_ocp_version default carries. The listing walk has
+// the repository's VERSION file carries. The listing walk has
 // already excluded drafts and prereleases by flag; a pre-release or
 // build-suffixed tag_name would stay out besides, and covering one is
 // an owner decision for the day it appears.

@@ -57,9 +57,15 @@ func main() {
 	defer cancel()
 	if err := run(ctx, os.Stdout, os.Args[1:], repoFiles{
 		gomod:    "go.mod",
-		create:   ".github/actions/create/action.yml",
-		delete:   ".github/actions/delete/action.yml",
+		// create and delete resolve to the staged replacements while
+		// they wait under tools/ci/action-staging for the authorized
+		// placement (.github is owner-session-only; STAGING.md there
+		// is the map); the placement removes the directory and flips
+		// these to the operative .github paths.
+		create:   "tools/ci/action-staging/create/action.yml",
+		delete:   "tools/ci/action-staging/delete/action.yml",
 		selfTest: ".github/workflows/action-self-test.yaml",
+		version:  "VERSION",
 	}, http.DefaultTransport); err != nil {
 		fmt.Fprintf(os.Stderr, "check-pins: %v\n", err)
 		os.Exit(1)
@@ -70,7 +76,7 @@ func main() {
 // addition to the imported constants. Paths resolve from the working
 // directory — run from the repository root, or via make check-pins.
 type repoFiles struct {
-	gomod, create, delete, selfTest string
+	gomod, create, delete, selfTest, version string
 }
 
 // run produces one complete report on w. It fails on any argument
@@ -91,7 +97,7 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 	if err != nil {
 		return err
 	}
-	actions, err := readConsumerActionPins(files.create, files.delete, files.selfTest)
+	actions, err := readConsumerActionPins(files.version, files.create, files.delete, files.selfTest)
 	if err != nil {
 		return err
 	}

@@ -10,8 +10,7 @@ inputs:
     description: Ignored by the fixture.
     required: true
   kind_ocp_version:
-    description: Fixture release pin.
-    default: 'v9.9.9-fixture'
+    description: Fixture release pin; the default resolves the fixture VERSION file at run time.
   go_version:
     description: Fixture Go toolchain pin.
     default: '1.99.0'

@@ -496,9 +496,9 @@ func inventory(kindLibrary string, actions consumerActionPins) []entry {
 		},
 		{
 			name:      "kind-ocp release (consumer actions)",
-			pins:      inputDefaultLines(actions.kindOCPRelease, "kind_ocp_version default"),
-			enforcing: ".github/actions/create/action.yml and .github/actions/delete/action.yml (kind_ocp_version)",
-			bump:      "edit both action.yml defaults, run tools/local-gate.sh all, and dispatch the self-test workflow remotely (docs/maintenance.md)",
+			pins:      []string{fmt.Sprintf("VERSION %s", actions.kindOCPVersion)},
+			enforcing: "VERSION (the repository root; the value an empty kind_ocp_version input resolves at run time through the ACTION_VERSION_FILE mapping) and .github/actions/create/action.yml, .github/actions/delete/action.yml (the kind_ocp_version input: declared, no default)",
+			bump:      "edit VERSION, run tools/local-gate.sh all, and dispatch the self-test workflow remotely (docs/maintenance.md)",
 			outcome: result{
 				state:  stateExcluded,
 				reason: "the repository's own release; no self-update",

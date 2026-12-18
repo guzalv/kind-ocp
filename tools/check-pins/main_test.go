@@ -9,13 +9,17 @@ import (
 )
 
 // realRepoFiles points run at the repository's real pin sources,
-// resolved from the package directory.
+// resolved from the package directory: the staged create/delete
+// replacements while they wait under tools/ci/action-staging for
+// the authorized placement, the operative files after it (the
+// placement flips these paths).
 func realRepoFiles() repoFiles {
 	return repoFiles{
 		gomod:    "../../go.mod",
-		create:   "../../.github/actions/create/action.yml",
-		delete:   "../../.github/actions/delete/action.yml",
+		create:   "../../tools/ci/action-staging/create/action.yml",
+		delete:   "../../tools/ci/action-staging/delete/action.yml",
 		selfTest: "../../.github/workflows/action-self-test.yaml",
+		version:  "../../VERSION",
 	}
 }
 
@@ -45,7 +49,7 @@ func TestRunProducesACompleteReport(t *testing.T) {
 	// The consumer-action pins are read from the real files: their
 	// lines carry values, not "see the enforcing location" (AC-1.2).
 	for _, want := range []string{
-		"kind_ocp_version default ",
+		"VERSION v",
 		"go_version default ",
 		"actions/setup-go@",
 		"actions/checkout@",
@@ -176,8 +180,19 @@ func TestRunFailsOnAnUnreadableInventory(t *testing.T) {
 			files: repoFiles{
 				gomod:    "../../go.mod",
 				create:   "testdata/no-such.action.yml",
-				delete:   "../../.github/actions/delete/action.yml",
+				delete:   "../../tools/ci/action-staging/delete/action.yml",
 				selfTest: "../../.github/workflows/action-self-test.yaml",
+				version:  "../../VERSION",
+			},
+		},
+		{
+			name: "missing VERSION file",
+			files: repoFiles{
+				gomod:    "../../go.mod",
+				create:   "../../tools/ci/action-staging/create/action.yml",
+				delete:   "../../tools/ci/action-staging/delete/action.yml",
+				selfTest: "../../.github/workflows/action-self-test.yaml",
+				version:  "testdata/no-such-VERSION",
 			},
 		},
 	}
@@ -204,13 +219,14 @@ func TestRunReadsTheFixtureFiles(t *testing.T) {
 		create:   "testdata/create.action.yml",
 		delete:   "testdata/delete.action.yml",
 		selfTest: "testdata/self-test.yaml",
+		version:  "testdata/VERSION",
 	}
 	if err := run(context.Background(), &b, nil, files, cannedSourcesTransport(t)); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	got := b.String()
 	for _, want := range []string{
-		"kind_ocp_version default v9.9.9-fixture (testdata/create.action.yml)",
+		"VERSION v9.9.9-fixture",
 		"go_version default 1.99.0 (testdata/delete.action.yml)",
 		"actions/setup-go@ffffffffffffffffffffffffffffffffffffffff",
 		"actions/checkout@eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee (testdata/self-test.yaml)",
