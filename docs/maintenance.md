@@ -305,7 +305,7 @@ Cutting a release:
    bump commit), then dispatch the
    [self-test workflow](../.github/workflows/action-self-test.yaml)
    remotely on the tagged ref and require green. The release
-   published first (step 2), so both the nightly on main and the
+   published first (step 5), so both the nightly on main and the
    tagged-ref dispatch resolve a published release.
 
 A run that failed after the create leaves a draft behind, and the

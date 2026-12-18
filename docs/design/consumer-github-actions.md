@@ -243,35 +243,23 @@ step's exit status, which no hosted run reaches.
   and cannot read a file, so the default resolves at run time from
   the repository-root VERSION file bundled with the action (the
   ACTION_VERSION_FILE mapping, `${{ github.action_path }}`/../../../VERSION —
-  the same non-input mapping discipline as ACTION_LIB). Unset and
-  empty are indistinguishable on a runner, so both resolve the
-  file; an explicit non-empty input overrides it verbatim. The file
-  carries one release-tag token with at most one terminal LF — a
-  missing, unreadable, blank, NUL-carrying, or multiline file is a
-  fixed refusal in the validate step, before any tool or third-party
-  action runs — and there is no
-  fallback to the newest published release (install.sh already
-  refuses an empty `--version` for exactly that reason). The
-  byte-wise checks live in the shared resolver (lib.sh's
-  ko_resolve_version), not the callers: command substitution drops
-  embedded NUL bytes and strips every trailing LF, so the file is
-  compared against itself (tr/cmp) and its line count read
-  directly, the explicit input is held to the version-token and
-  release-tag guards before the caller's substitution can strip a
-  trailing LF (an override ending in a newline is refused exactly
-  as the validate step always refused it), and the resolved value
-  passes the same guards — so the validate and the install steps
-  check what they consume. Both install paths use the resolved
-  value to select the kind-ocp version that runs; check-pins reads
-  the same file and holds it to the same one-token-one-terminal-LF
-  rule, so the report
-  line and the runtime default cannot drift apart. Leave the input
-  unset in both actions and the pair stays aligned. A tagged
-  tree's VERSION names its own tag, so `uses: …@vX.Y.Z` resolves
-  its own binary; main HEAD's VERSION always names a published
-  release — the release publishes before the bump lands on main
-  (docs/maintenance.md, "Cutting a release") — so the nightly's
-  default-resolved self-test never reaches for an unpublished tag.
+  the same non-input mapping discipline as ACTION_LIB). An unset
+  or empty input resolves the file; an explicit non-empty input
+  overrides it verbatim. A malformed file is a fixed refusal in
+  the validate step, before any tool or third-party action runs —
+  never a fallback to the newest published release (install.sh
+  already refuses an empty `--version` for exactly that reason).
+  The accepted shape, the guards, and the byte-wise checks live in
+  the shared resolver, `ko_resolve_version` in
+  [.github/actions/lib.sh](../../.github/actions/lib.sh), which
+  the validate and the install steps both call, so each step
+  checks what it consumes. check-pins reads the same file under
+  the same contract (`readVersionFile` in
+  [tools/check-pins/actionpins.go](../../tools/check-pins/actionpins.go)),
+  so the report line and the runtime default cannot drift apart.
+  The release ordering — a tagged tree's VERSION names its own
+  tag, main HEAD's names a published release — is
+  [maintenance.md](../maintenance.md), "Cutting a release".
   Failure mode: a release's own embedded image pins can be
   garbage-collected upstream, and every fresh create through the
   actions then fails at the layer that pins them. kind-ocp builds

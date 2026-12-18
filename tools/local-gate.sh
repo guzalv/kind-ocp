@@ -206,8 +206,7 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
 # The operative action tree: create, delete, the LoadBalancer pair,
 # and the shared lib live here, and nothing remains under a
-# repo-root action/ directory (the MOVE.md handoff) or under
-# tools/ci/action-staging (this round's placement vehicle) — a
+# repo-root action/ directory or under tools/ci/action-staging — a
 # leftover at either must not flip the gate onto a layout GitHub no
 # longer runs. The self-test workflow is operative beside it.
 OPERATIVE_ACTIONS="$REPO/.github/actions"
@@ -1440,12 +1439,6 @@ line2" || rc=$?
   #     discipline as every input refusal, fired in the validate step
   #     before any tool runs. The multiline fixture carries a
   #     workflow-command payload to prove the refusal stays inert.
-  #     The byte-wise checks exist because shell reading would lie:
-  #     command substitution drops NUL bytes and strips every
-  #     trailing LF, so the resolver compares the file itself. An
-  #     explicit override ending in LF is refused the same way the
-  #     validate step always refused it — the guards run on the raw
-  #     input before any substitution can strip it.
   local vw="$GATE_ROOT/smoke-versionfile"
   fresh_work "$vw"
   CURRENT_RUN_ID="$rid"

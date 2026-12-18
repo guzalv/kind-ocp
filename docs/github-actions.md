@@ -141,10 +141,10 @@ rather than a checkout, so its action code and its VERSION file
 name the same release; the self-test never exercises the example's
 fixed ref, its remote `uses:` invocation, or its consume and
 diagnostics scripts. Main HEAD's VERSION always names a published
-release — the release publishes before the bump lands on main
-([docs/maintenance.md](maintenance.md)) — so the nightly's
-default-resolved pair never reaches for an unpublished tag. That
-install mode also keeps setup-go — and its
+release — the ordering lives in [docs/maintenance.md](maintenance.md),
+"Cutting a release" — so the nightly's default-resolved pair never
+reaches for an unpublished tag. That install mode also keeps
+setup-go — and its
 job-wide Go problem matcher — out of both actions; a matcher's
 regexp would match even the sanitized `diag| `-prefixed lines,
 letting cluster-influenced probe errors forge annotations. The

@@ -1,5 +1,38 @@
 # Single-source the repository version (VERSION file)
 
+## 2026-12-18 — Conciseness cuts: one standing home per fact (draft PR #39)
+
+**Status:** Landed on the round branch — docs and gate comments only; no behavior, gate scenario, or action change.  **Commits:** this commit on `version-single-source`. Draft PR: https://github.com/stackrox/kind-ocp/pull/39
+
+### What
+- docs/design/consumer-github-actions.md: the `kind_ocp_version` bullet keeps the design decisions — no YAML default, run-time resolution, the ACTION_VERSION_FILE mapping discipline, refuse-never-fallback with the install.sh empty-`--version` note — and points at the canonical homes for the rest: `ko_resolve_version` in `.github/actions/lib.sh` (accepted shape, guards, byte-wise checks), `readVersionFile` in `tools/check-pins/actionpins.go` (reader parity), maintenance.md "Cutting a release" (release ordering).
+- docs/PLAN.md: the checked item keeps its objective-level description and the worklog pointer; the five increment retellings and the round-coordination sentence are gone (this file is their designated home).
+- tools/local-gate.sh: comments only. The 8c block keeps the scenario contract and the payload note, dropping the lib.sh-mechanics retelling; the operative-tree comment drops the two provenance parentheticals ("the MOVE.md handoff", "this round's placement vehicle"). No scenario, refusal, pass, or die string changed.
+- docs/github-actions.md: the self-test paragraph points at maintenance.md "Cutting a release" for the release ordering instead of restating it.
+- docs/maintenance.md: step 6's "The release published first" cites (step 5), the publish step — the conciseness gate flagged the citation for verification, and the list's own numbering settles it.
+
+### Why
+The conciseness gate's P1: the round's rationale chains were retold at full length across standing homes, against docs/README.md's "Link, don't restate" rule — lib.sh's byte-wise mechanics near-verbatim in the design record and the gate's comments, maintenance.md's publish-before-land ordering restated in two other docs, review-round provenance and round coordination in PLAN.md. Round history lives here; the standing docs keep standing decisions plus pointers.
+
+### How
+Text deletions and pointer rewrites only. Each kept fact retains exactly one standing home: the byte-wise contract in lib.sh's resolver comment, the publish-before-land ordering in maintenance.md, the reader parity in actionpins.go, round history in this worklog.
+
+### Decisions & trade-offs
+- PLAN.md's increment lines are removed whole, not stubbed: a bare "- [x] Increment N" carries nothing forward, and the decomposition is recorded here.
+- maintenance.md's other step citation — step 2's "until the release is published (step 6)" — is left as is: it cites the bump's landing step, which step 6 is; only the flagged citation changed.
+- The gate comment cuts stop at the named P1 lines; the per-probe one-liners (NUL, extra-line, CR, trailing-LF override) stay as placed.
+
+### Testing / verification
+- `make lint`: 0 issues (golangci-lint v2.15.0, the CI pin) — the two staticcheck fixes hold.
+- `make build test`: exit 0, 47 packages ok.
+- `go test -count=1 ./tools/check-pins/...`: ok. Live `go run ./tools/check-pins`: exit 0 — 29 entries, 0 missing, 0 not-anonymously-pullable; the two drifted entries are advisory and external (Strimzi, the documented blocked bump; the CO `:master` feed, whose tag was re-published upstream after the pin-drifts round pinned it — no pin file in this change set moved); the kind-ocp entry reads "pinned: VERSION v0.5.1".
+- `tools/local-gate.sh yaml`: ALL PASS, exit 0 (10 PASS) — the edited comments are no scenario's grep target; the remote-pin resolution and the empty-input VERSION wiring hold over the operative tree.
+- No `.github` path was written; the round diff still touches only the round's own files (no config/, no per-family pins). One earlier `yaml` run failed on GitHub API 403 rate limiting (the unauthenticated hourly quota was spent); it passed unchanged after the window reset.
+
+### Follow-ups
+- Placement handoff for the next authorized `.github` session (this session cannot write `.github`), two conciseness P2/P3 findings: (a) `.github/actions/lib.sh` — drop the history clause "an override ending in a newline is refused exactly as the old validate step refused it" (the standing invariant — the guards run on the raw input before any substitution can strip it — stays); (b) `.github/actions/delete/action.yml` — the `kind_ocp_version` comment carries two pointers, "the same single source the create action reads" and "ko_resolve_version in lib.sh holds the contract"; keep one.
+- PR #39 stays draft; this round never marks it ready, merges, or tags.
+
 ## 2026-12-18 — Lint fix: two staticcheck findings in check-pins (draft PR #39)
 
 **Status:** Landed on the round branch — the PR's ci lint-unit red is resolved; PR #39 stays draft.  **Commits:** this fix commit on `version-single-source`. Draft PR: https://github.com/stackrox/kind-ocp/pull/39
