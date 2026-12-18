@@ -30,16 +30,15 @@ jobs:
     steps:
       - name: Create the kind-ocp clusters
         id: kindocp
-        # A tag, not a fixed commit: the example consumes the
-        # clusters_file output and the release-binary input together,
-        # and no reviewed commit carries both yet — use the first
-        # kind-ocp release tag cut after this lands (the v0.4.4 tag
-        # predates both).
-        uses: stackrox/kind-ocp/.github/actions/create@vX.Y.Z
+        # The first kind-ocp release tag that carries the
+        # clusters_file output, the release-binary input, and the
+        # current kind_ocp_version default together (the v0.4.4 tag
+        # predates all three).
+        uses: stackrox/kind-ocp/.github/actions/create@v0.5.1
         with:
           count: '2'
           profile: full
-          kind_ocp_version: v0.4.4
+          kind_ocp_version: v0.5.1
           use_release_binary: 'true'
       - name: Consume the clusters
         env:
@@ -114,11 +113,11 @@ jobs:
           done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
-        uses: stackrox/kind-ocp/.github/actions/delete@vX.Y.Z
+        uses: stackrox/kind-ocp/.github/actions/delete@v0.5.1
         with:
           prefix: ${{ steps.kindocp.outputs.prefix }}
           state_root: ${{ steps.kindocp.outputs.state_root }}
-          kind_ocp_version: v0.4.4
+          kind_ocp_version: v0.5.1
           use_release_binary: 'true'
 ```
 
@@ -132,13 +131,13 @@ the nightly schedule runs the default branch's HEAD, a dispatch
 runs the selected ref. Both the create and the delete step set
 `use_release_binary: 'true'` and keep the `kind_ocp_version`
 default, so each action installs the checksum-verified binary
-attached to that default — `v0.4.4` in both actions at the time of
+attached to that default — `v0.5.1` in both actions at the time of
 writing — instead of building it from source. The tested-together
 pair is therefore: the action code at the checkout commit, plus
-the `v0.4.4` release binary through the release-binary install
+the `v0.5.1` release binary through the release-binary install
 path. The example above matches that install mode — the same
-checksum-verified `v0.4.4` binary — and pins the action code to
-the reviewed commit `e1c49a8`; the self-test never exercises the
+checksum-verified `v0.5.1` binary — and pins the action code to
+the `v0.5.1` release tag; the self-test never exercises the
 example's fixed ref, its remote `uses:` invocation, or its consume
 and diagnostics scripts. That install mode also keeps setup-go — and its
 job-wide Go problem matcher — out of both actions; a matcher's
@@ -162,8 +161,9 @@ action code with a source-built `v0.4.4` CLI (run 50039723929,
   only by the default source-install path, but it is validated in
   both modes. The input must come from an action ref that itself
   includes it: reference a commit or release tag carrying
-  `use_release_binary`. Pinning `kind_ocp_version: v0.4.4` is not
-  enough on its own — the v0.4.4 action manifests predate the
+  `use_release_binary` (any tag from v0.5.0 on). Pinning
+  `kind_ocp_version` alone is not enough on its own with an older
+  ref — the v0.4.x action manifests predate the
   input: `uses: …@v0.4.4` does not support it, the runner logs an
   `Unexpected input(s)` warning and continues, and the action
   still builds from source. In both modes the
@@ -207,16 +207,16 @@ the provider.
 ```yaml
       - name: Start the load balancer provider
         if: steps.kindocp.outputs.clusters_file != ''
-        # reference the FIRST kind-ocp release tag that carries these
-        # actions — v0.4.4 predates them
-        uses: stackrox/kind-ocp/.github/actions/start-load-balancer@vX.Y.Z
+        # the same release tag as the create/delete steps above;
+        # v0.4.4 predates these actions
+        uses: stackrox/kind-ocp/.github/actions/start-load-balancer@v0.5.1
         with:
           clusters_file: ${{ steps.kindocp.outputs.clusters_file }}
       # ... consumer steps that create or exercise LoadBalancer
       # Services ...
       - name: Stop the load balancer provider
         if: always()
-        uses: stackrox/kind-ocp/.github/actions/stop-load-balancer@vX.Y.Z
+        uses: stackrox/kind-ocp/.github/actions/stop-load-balancer@v0.5.1
       # the delete step from the example above, also under
       # if: always(), comes AFTER the stop step
 ```
@@ -303,8 +303,9 @@ Caveats:
   invocation: the feature this pair serves is LoadBalancer Services,
   and the default channel would install Gateway API CRDs into every
   cluster the provider watches.
-- These actions exist from the first kind-ocp release tag cut after
-  they land; the example above must reference that tag, not v0.4.4.
+- These actions exist from the v0.5.0 release tag on; the example
+  above references v0.5.1, the current release at the time of
+  writing.
 
 ## Ownership and support
 
