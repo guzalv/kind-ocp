@@ -92,6 +92,12 @@
 #             record, so no ownership proof: the refusal names the
 #             prefix, deletes nothing, offers the scoped --recover
 #             command), and the documented --recover path cleans it
+#   verifykill C2: a create killed mid-verify (its own process
+#             group only) still exposed prefix/state_root and the
+#             clusters output; the self-sufficient always() delete
+#             proves ownership of the written records and cleans
+#             the prefix (complements failure C: records bound vs
+#             unproven candidates)
 #   spaced  D: a state root containing a space keeps the clusters
 #             JSON valid and usable
 #   lb      E: the opt-in LoadBalancer pair. Static wiring of both
@@ -1845,8 +1851,8 @@ gate_failure() {
   # The scope step (first of the run) resolves the invocation-
   # unique default prefix — not predictable from the run id alone
   # — so read it from the scope step's own output file once it
-  # appears, then wait on that prefix's verify step.
-  local prefix waited=0 names rc=0
+  # appears, then wait on that prefix's containers.
+  local prefix waited=0 names
   while :; do
     if [ -s "$work/step-outputs/scope.output" ]; then
       prefix="$(github_output_get "$work/step-outputs/scope.output" prefix)"
@@ -1859,47 +1865,41 @@ gate_failure() {
       die "the scope step never exposed a prefix (waited ${waited}s)"
     fi
   done
-  # Kill the run once its Verify step has started, the way a
-  # cancelled job dies: both clusters' records are written and bound
-  # by then, so the delete action's ownership proof can succeed —
-  # the shape delete's `if: always()` contract cleans. A create
-  # killed EARLIER (during provisioning) leaves unproven candidates
-  # and the plain delete refuses naming `--recover` by design; that
-  # contract is kind-ocp's own integration suite's to prove. The
-  # verify step's output file is created the moment the step starts,
-  # so its existence is the kill signal; a kill that misses the run
-  # (verify already finished) fails the scenario instead of passing
-  # vacuously.
-  while [ ! -e "$work/step-outputs/Verify_the_clusters.output" ]; do
-    sleep 1
-    waited=$((waited + 1))
+  # Let the run get underway: wait for cluster 2's node container
+  # (the concurrent wave), then kill the run the way a cancelled job
+  # dies. Docker's listing is captured first: a Docker failure must
+  # fail the gate, not read as "not yet".
+  waited=0
+  while :; do
+    names="$(docker ps -a --format '{{.Names}}')" \
+      || { kill -9 -- "-$pid" 2>/dev/null || true; die "docker ps failed while waiting for ${prefix}-2"; }
+    grep -q "^${prefix}-2" <<<"$names" && break
+    sleep 5
+    waited=$((waited + 5))
     if [ "$waited" -ge 900 ]; then
       kill -9 -- "-$pid" 2>/dev/null || true
-      die "the Verify step never started under $prefix (waited ${waited}s)"
+      die "cluster 2's container never appeared under $prefix (waited ${waited}s)"
     fi
   done
   kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || rc=$?
+  wait "$pid" 2>/dev/null || true
   set +m
-  [ "$rc" -ne 0 ] \
-    || die "the kill missed the run — verify had already finished; re-run the scenario"
-  pass "create killed mid-verify (process group $pid only, exit $rc)"
+  pass "create killed mid-run (after cluster 2's container appeared), process group $pid only"
 
-  # The scope and clusters outputs were already exposed — in their
-  # steps' OWN files, which is what a consumer's steps.<id>.outputs.*
-  # reads — so the always() delete has everything it needs.
+  # The scope outputs were already exposed (acceptance C) — in the
+  # scope step's OWN file, which is what a consumer's
+  # steps.scope.outputs.* reads — and clusters was never emitted,
+  # because the clusters step never ran.
   [[ "$prefix" =~ ^ko-$rid-[0-9a-f]{16}$ ]] \
     || die "prefix missing (or wrong shape) in the scope step's outputs of the killed run: '$prefix'"
   [ "$(github_output_get "$work/step-outputs/scope.output" state_root)" = "$work/runner-temp/kind-ocp" ] \
     || die "state_root missing (or wrong) in the scope step's outputs of the killed run"
-  local clusters
-  clusters="$(github_output_get "$work/step-outputs/clusters.output" clusters)"
-  jq -e . >/dev/null <<<"$clusters" || die "the clusters output of the killed run is missing or not valid JSON"
-  [ "$(jq 'length' <<<"$clusters")" = 2 ] || die "the clusters output of the killed run does not carry 2 clusters"
-  names="$(docker ps -a --format '{{.Names}}')" || die "docker ps failed while checking the killed run's prefix"
-  grep -q "^${prefix}-" <<<"$names" || die "no containers to clean under the killed prefix"
-  [ -e "$work/runner-temp/kind-ocp/$prefix" ] || die "no state dir to clean under the killed prefix"
-  pass "killed prefix is real (containers + state) and the scope and clusters outputs were exposed"
+  [ ! -e "$work/step-outputs/clusters.output" ] \
+    || die "a clusters output exists despite the create being killed mid-run"
+  names="$(docker ps -a --format '{{.Names}}')" || die "docker ps failed while checking the half-created prefix"
+  grep -q "^${prefix}-" <<<"$names" || die "no half-created containers to clean"
+  [ -e "$work/runner-temp/kind-ocp/$prefix" ] || die "no half-created state dir to clean"
+  pass "half-created prefix is real (containers + state) and scope outputs were exposed"
 
   # Delete self-sufficiently through the delete action's own scripts:
   # fresh step context, kind-ocp resolving only through its install
@@ -1957,6 +1957,82 @@ gate_failure() {
   PATH="$(gate_path "$dwork")" kind-ocp delete --recover --config '' \
     --prefix "$prefix" --state-root "$work/runner-temp/kind-ocp" \
     || die "kind-ocp delete --recover failed on the half-created prefix"
+  assert_clean "$work" "$prefix" "$work/runner-temp/kind-ocp"
+}
+
+gate_failure_verifykill() {
+  local work="$GATE_ROOT/failure-verifykill" rid="${RUN_ID}5"
+  echo "=== failure-verifykill: a create killed mid-verify; the always() delete must clean the bound records"
+  # Backgrounded in its own process group (set -m), so the kill
+  # below reaches exactly the run this gate started — nothing else
+  # on the daemon that happens to match a kind-ocp command line.
+  set -m
+  (
+    run_create_action "$work" "$rid" "profile=minimal"
+  ) &
+  local pid=$!
+  # The scope step (first of the run) resolves the invocation-
+  # unique default prefix — not predictable from the run id alone
+  # — so read it from the scope step's own output file once it
+  # appears, then wait on that prefix's verify step.
+  local prefix waited=0 names rc=0
+  while :; do
+    if [ -s "$work/step-outputs/scope.output" ]; then
+      prefix="$(github_output_get "$work/step-outputs/scope.output" prefix)"
+      if [ -n "$prefix" ]; then break; fi
+    fi
+    sleep 2
+    waited=$((waited + 2))
+    if [ "$waited" -ge 300 ]; then
+      kill -9 -- "-$pid" 2>/dev/null || true
+      die "the scope step never exposed a prefix (waited ${waited}s)"
+    fi
+  done
+  # Kill the run once its Verify step has started, the way a
+  # cancelled job dies: both clusters' records are written and bound
+  # by then, so the delete action's ownership proof can succeed —
+  # the shape delete's `if: always()` contract cleans. A create
+  # killed EARLIER (during provisioning) leaves unproven candidates
+  # and the plain delete refuses naming `--recover` by design; that
+  # contract is kind-ocp's own integration suite's to prove. The
+  # verify step's output file is created the moment the step starts,
+  # so its existence is the kill signal; a kill that misses the run
+  # (verify already finished) fails the scenario instead of passing
+  # vacuously.
+  while [ ! -e "$work/step-outputs/Verify_the_clusters.output" ]; do
+    sleep 1
+    waited=$((waited + 1))
+    if [ "$waited" -ge 900 ]; then
+      kill -9 -- "-$pid" 2>/dev/null || true
+      die "the Verify step never started under $prefix (waited ${waited}s)"
+    fi
+  done
+  kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || rc=$?
+  set +m
+  [ "$rc" -ne 0 ] \
+    || die "the kill missed the run — verify had already finished; re-run the scenario"
+  pass "create killed mid-verify (process group $pid only, exit $rc)"
+
+  # The scope and clusters outputs were already exposed — in their
+  # steps' OWN files, which is what a consumer's steps.<id>.outputs.*
+  # reads — so the always() delete has everything it needs.
+  [[ "$prefix" =~ ^ko-$rid-[0-9a-f]{16}$ ]] \
+    || die "prefix missing (or wrong shape) in the scope step's outputs of the killed run: '$prefix'"
+  [ "$(github_output_get "$work/step-outputs/scope.output" state_root)" = "$work/runner-temp/kind-ocp" ] \
+    || die "state_root missing (or wrong) in the scope step's outputs of the killed run"
+  local clusters
+  clusters="$(github_output_get "$work/step-outputs/clusters.output" clusters)"
+  jq -e . >/dev/null <<<"$clusters" || die "the clusters output of the killed run is missing or not valid JSON"
+  [ "$(jq 'length' <<<"$clusters")" = 2 ] || die "the clusters output of the killed run does not carry 2 clusters"
+  names="$(docker ps -a --format '{{.Names}}')" || die "docker ps failed while checking the killed run's prefix"
+  grep -q "^${prefix}-" <<<"$names" || die "no containers to clean under the killed prefix"
+  [ -e "$work/runner-temp/kind-ocp/$prefix" ] || die "no state dir to clean under the killed prefix"
+  pass "killed prefix is real (containers + state) and the scope and clusters outputs were exposed"
+
+  # Delete self-sufficiently: fresh step context, kind-ocp resolving
+  # only through the delete action's own install step.
+  run_delete_action "$GATE_ROOT/failure-verifykill-delete" "$prefix" "$work/runner-temp/kind-ocp"
   assert_clean "$work" "$prefix" "$work/runner-temp/kind-ocp"
 }
 
@@ -3155,9 +3231,10 @@ case "${1:-}" in
   smoke) gate_smoke ;;
   e2e) preflight_docker; gate_e2e ;;
   failure) preflight_docker; gate_failure ;;
+  verifykill) preflight_docker; gate_failure_verifykill ;;
   spaced) preflight_docker; gate_spaced ;;
   lb) preflight_docker; gate_lb ;;
-  all) gate_yaml; gate_smoke; preflight_docker; gate_e2e; gate_failure; gate_spaced; gate_lb ;;
+  all) gate_yaml; gate_smoke; preflight_docker; gate_e2e; gate_failure; gate_failure_verifykill; gate_spaced; gate_lb ;;
   *) usage; exit 2 ;;
 esac
 # go marks its module cache read-only (0444 files, 0555 dirs); make
