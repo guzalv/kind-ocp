@@ -30,7 +30,8 @@
 //
 // Unlike service-ca, no ClusterVersion status write: the MCO's
 // FeatureGateAccess derives its desired version from the operator's
-// own --payload-version, so the service-ca layer's synthetic status
+// own --payload-version whenever that differs from the build marker,
+// so the service-ca layer's synthetic status
 // stands untouched.
 //
 // The settings carry a digest-only images map — the escape hatch for

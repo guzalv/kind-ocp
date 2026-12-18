@@ -271,7 +271,10 @@ func catalogAddress() string {
 // CSV's clusterPermissions cluster-wide regardless of it — so the
 // boundary is the CSV's --namespaces argument (validated with the
 // committed content), which scopes every informer the operator builds to
-// the proof namespace.
+// the proof namespace. The charts' namespaceSelector shape needs
+// nothing beyond it: that selector names the target namespaces the
+// Prometheus pods discover through their own API access, not
+// namespaces the operator watches.
 func installObjects() []*unstructured.Unstructured {
 	return []*unstructured.Unstructured{
 		catalogSource(),

@@ -269,10 +269,13 @@ checkout are re-reviewed explicitly.
   `make integration-core-${{ matrix.shard }}`; `fail-fast: false`
   pinned; the fixed job set is {lint-unit, core-shard,
   integration-proofs, lint-verdict, core-verdict, proofs-verdict};
-  workers carry no display `name:`, no `if:`, no `strategy:`, no
-  `needs:` (a worker name can collide with a required context; a
-  matrix on a plain worker runs its steps once per leg and breaks the
-  exact-once partition; a worker that needs another is skipped when
+  `lint-unit` and `integration-proofs` carry no display `name:`, no
+  `if:`, and no `strategy:` (a worker name can collide with a
+  required context; a matrix on a plain worker runs its steps once
+  per leg and breaks the exact-once partition), while `core-shard`'s
+  display `name:` is pinned to the shard-numbered string above and
+  its matrix `strategy:` carries the partition; no
+  worker carries `needs:` (a worker that needs another is skipped when
   it burns, dropping its tests from a red run); each wrapper's
   display `name:` is pinned to its exact required context string, its
   `needs` to exactly the three workers, and its two `always()`
