@@ -62,7 +62,7 @@ var ImagePins = []ImagePin{
 	},
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev:master",
-		Digest:   "sha256:95705837d6a46e8bc9f2016373b70d47ed751bba6efe3a3c448d5b181ef0e1b2",
+		Digest:   "sha256:7755596ab1125f6d7034b75957f1d5a9eec3bb03f6a12b2584b245300710683d",
 	},
 	{
 		Floating: "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-must-gather-dev:master",
