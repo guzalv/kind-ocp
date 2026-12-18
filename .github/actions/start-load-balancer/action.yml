@@ -49,7 +49,10 @@
 #     to whatever daemon the retry sees — stranding the first
 #     daemon's containers. The refusal fires in the first run step
 #     and again immediately before the launch's scope write; it
-#     names the daemon the scope record carries and the stop remedy.
+#     names the daemon only when every byte of the scope record is
+#     [A-Za-z0-9-] (the record is untrusted bytes, and the runner
+#     parses workflow commands anywhere on a log line) and always
+#     the stop remedy.
 #   - The launch refuses when the daemon already carries a
 #     provider-labeled container: upstream's own shutdown sweep
 #     (v0.12.0 Controller.cleanup) deletes every one of them, so
@@ -230,15 +233,20 @@ runs:
         # authority to whatever daemon the retry sees while the
         # first daemon's load balancer containers are stranded. The
         # launch step re-checks immediately before its own scope
-        # write. The refusal names the daemon the scope record
-        # carries and the stop remedy; a marker without a readable
-        # scope record still refuses.
+        # write. The refusal names the daemon only when every byte
+        # of the scope record is [A-Za-z0-9-]: the record is
+        # untrusted bytes, and the runner parses workflow commands
+        # anywhere on a log line — anything else, like a marker
+        # without a readable scope record, gets the stop remedy
+        # with no ID.
         provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
         if [ -e "$provider_dir/launched" ]; then
           prior_daemon="$(cat "$provider_dir/cleanup-scope" 2>/dev/null || true)"
           case "$prior_daemon" in
             ''|*[[:cntrl:]]*)
               echo "a cloud-provider-kind launch by this action is still outstanding and its cleanup scope record is missing or unreadable; run the stop-load-balancer action before starting another provider" >&2 ;;
+            *[!A-Za-z0-9-]*)
+              echo "a cloud-provider-kind launch by this action is still outstanding and its cleanup scope record is not a displayable daemon ID; run the stop-load-balancer action before starting another provider" >&2 ;;
             *)
               echo "a cloud-provider-kind launch by this action is still outstanding for the Docker daemon $prior_daemon; run the stop-load-balancer action before starting another provider" >&2 ;;
           esac
@@ -392,12 +400,19 @@ runs:
         # The first step's outstanding-launch guard, re-checked
         # here: the last gate before the scope write it protects —
         # a retry must never overwrite the recorded scope and
-        # rebind stop's cleanup authority to another daemon.
+        # rebind stop's cleanup authority to another daemon. The
+        # daemon is named only when every byte of the scope
+        # record is [A-Za-z0-9-]: the record is untrusted bytes,
+        # and the runner parses workflow commands anywhere on a
+        # log line — anything else keeps a fixed refusal naming
+        # no ID.
         if [ -e "$provider_dir/launched" ]; then
           prior_daemon="$(cat "$provider_dir/cleanup-scope" 2>/dev/null || true)"
           case "$prior_daemon" in
             ''|*[[:cntrl:]]*)
               echo "a cloud-provider-kind launch by this action is still outstanding and its cleanup scope record is missing or unreadable; run the stop-load-balancer action before starting another provider" >&2 ;;
+            *[!A-Za-z0-9-]*)
+              echo "a cloud-provider-kind launch by this action is still outstanding and its cleanup scope record is not a displayable daemon ID; run the stop-load-balancer action before starting another provider" >&2 ;;
             *)
               echo "a cloud-provider-kind launch by this action is still outstanding for the Docker daemon $prior_daemon; run the stop-load-balancer action before starting another provider" >&2 ;;
           esac
