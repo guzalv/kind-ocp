@@ -1,0 +1,266 @@
+# kind-ocp consumer action: stop-load-balancer (docs/PLAN.md §7, the
+# opt-in LoadBalancer support). The `if: always()` half of the
+# start/stop pair — composites cannot define `post:`, so the stop is its
+# own action. Self-sufficient and idempotent: when start never ran there
+# is nothing to stop and the action succeeds, the same contract the
+# delete action has for absent clusters. Stop it BEFORE the delete
+# action: the provider watches Docker, and stopping first avoids
+# reconciling against dying clusters.
+#
+# It stops only the provider start launched, and deletes only the
+# containers that launch could have created. The evidence is the
+# pair start records BEFORE launching, and the two records carry
+# two distinct authorities: the launch marker (the installed
+# executable's path, under RUNNER_TEMP) authorizes signaling, and
+# the cleanup scope beside it authorizes removal — it carries the
+# Docker server ID of the daemon the launch step inspected (after
+# proving it carried no provider-labeled container), so removal
+# runs only against that same daemon. A candidate process counts
+# as this pair's provider only when the kernel's own record of its
+# executable — Linux /proc/<pid>/exe, macOS ps -ww -o comm= — is
+# exactly the recorded path; a same-named, path-colliding, or
+# foreign process is never signaled. A missing or empty marker
+# means no launch was ever committed: no process is signaled and
+# no container removed. A marker without the scope still
+# authorizes signaling — the launch is proven — but no removal. A
+# scope whose daemon is not the one stop sees — mismatched or
+# unidentifiable — deletes nothing and keeps both records for a
+# retry against the right daemon. Signaling is graceful first,
+# bounded wait, then force, every signal re-verifying ownership
+# immediately before it fires; the captured provider log is
+# emitted through the workflow-command sanitizer; and the
+# provider's load balancer containers are removed — the provider
+# removes them itself on a graceful shutdown, and stop guarantees
+# the end state either way (a killed step, a crash). A successful
+# cleanup retires both records, so a repeated stop touches nothing
+# that appeared after the first; a failed cleanup keeps them, so
+# it can retry. It fails the job only when its own machinery
+# fails, not when there was nothing to stop.
+#
+# Security posture, same as the create action: no `${{ }}` inside any
+# `run:` script, `euo pipefail`, quoted expansions, and every tool byte
+# bound for the runner log passes lib.sh's ko_neutralize_log — the
+# provider's log included, since the provider is an untrusted output
+# source like kind-ocp.
+#
+name: 'kind-ocp stop-load-balancer'
+description: >-
+  Opt-in: stop the cloud provider started by start-load-balancer, emit
+  its captured log sanitized, and remove its load balancer containers.
+  Run under `if: always()`, ordered before the delete action.
+
+runs:
+  using: composite
+  steps:
+    - name: Stop the cloud provider
+      env:
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        launch_marker="$provider_dir/launched"
+        # Evidence before action: stop signals nothing without proof
+        # that this pair launched a provider. Start writes the marker
+        # — the installed executable's path — BEFORE launching, so
+        # the evidence survives an interrupted start and a crashed
+        # provider alike. A missing or empty marker means no launch
+        # ever committed, and nothing on this runner is this
+        # action's to stop: a process sharing the provider's name
+        # and a container carrying the provider's label are
+        # somebody else's.
+        provider_exe="$(head -n 1 "$launch_marker" 2>/dev/null || true)"
+        if [ -z "$provider_exe" ]; then
+          echo "no cloud-provider-kind launch by this action to stop"
+          exit 0
+        fi
+        # Candidates by name, ownership by executable identity:
+        # pgrep -x finds every process whose name matches the
+        # recorded pattern — the pattern matches the provider's
+        # process name on both runner platforms (Linux's kernel
+        # comm holds at most 15 characters, so the executable name
+        # survives only as its prefix "cloud-provider-", while
+        # macOS keeps the full basename "cloud-provider-kind"; the
+        # optional tail makes one pattern cover both) — but a name
+        # is never proof: two unrelated executables can share the
+        # truncated Linux comm. A candidate is this action's
+        # provider only when the kernel's own record of its
+        # executable is the recorded path: Linux resolves
+        # /proc/<pid>/exe (appending " (deleted)" once the binary
+        # was unlinked — stripped here, so a process whose
+        # replacement-plagued start still owns it stays owned),
+        # and macOS ps -ww -o comm= reports the path as exec'd,
+        # spaces included. An args= compare cannot do this: ps
+        # flattens the executable and its arguments into one line,
+        # so a space inside an executable path is indistinguishable
+        # from an argument boundary, and a process whose path
+        # merely begins with the recorded one ("<dir>/
+        # cloud-provider-kind isolated/cloud-provider-kind") used
+        # to match the prefix. The recorded path is also compared
+        # in canonical form (symlinks resolved) because
+        # /proc/<pid>/exe resolves them and RUNNER_TEMP may carry
+        # one. A candidate whose executable cannot be read —
+        # another user's process — is simply not owned; a stale
+        # marker cannot reach an innocent process this way.
+        provider_exe_real=""
+        if [ -e "$provider_exe" ]; then
+          provider_dir_real="$(cd "$(dirname "$provider_exe")" 2>/dev/null && pwd -P)" || provider_dir_real=""
+          if [ -n "$provider_dir_real" ]; then
+            provider_exe_real="$provider_dir_real/$(basename "$provider_exe")"
+          fi
+        fi
+        candidate_exe() {
+          case "$(uname -s)" in
+            Darwin)
+              ps -p "$1" -ww -o comm= 2>/dev/null || true ;;
+            Linux)
+              local link
+              link="$(readlink "/proc/$1/exe" 2>/dev/null || true)"
+              printf '%s' "${link% (deleted)}" ;;
+            *)
+              true ;;
+          esac
+        }
+        owned_pids() {
+          local pid exe
+          for pid in $(pgrep -x 'cloud-provider-(k|kind)?' || true); do
+            exe="$(candidate_exe "$pid")"
+            if [ "$exe" = "$provider_exe" ] \
+              || { [ -n "$provider_exe_real" ] && [ "$exe" = "$provider_exe_real" ]; }; then
+              printf '%s\n' "$pid"
+            fi
+          done
+        }
+        pids="$(owned_pids)"
+        if [ -z "$pids" ]; then
+          echo "no cloud-provider-kind process to stop"
+          exit 0
+        fi
+        # Graceful first: the provider traps SIGTERM, cancels its
+        # context, and removes its own load balancer containers; then a
+        # bounded wait, then force. Signals go only through
+        # signal_owned below, which re-scans and re-verifies
+        # executable identity immediately before every signal: the
+        # wait loops rescan once per second, and a pid list captured
+        # before a loop's final sleep is stale by the time the loop
+        # exits — a provider that exits during that sleep can have
+        # its pid reused by an unrelated process, and signaling the
+        # stale list would hit the reuse. The kernel's executable
+        # record is the proof at signal time, never the list; the
+        # loops' rescans use the same ownership proof, so a
+        # same-named foreign process appearing mid-wait is neither
+        # awaited nor forced.
+        signal_owned() {
+          local sig="$1" pid exe
+          for pid in $(pgrep -x 'cloud-provider-(k|kind)?' || true); do
+            exe="$(candidate_exe "$pid")"
+            if [ "$exe" = "$provider_exe" ] \
+              || { [ -n "$provider_exe_real" ] && [ "$exe" = "$provider_exe_real" ]; }; then
+              kill -"$sig" "$pid" 2>/dev/null || true
+            fi
+          done
+        }
+        signal_owned TERM
+        waited=0
+        while [ "$waited" -lt 30 ]; do
+          pids="$(owned_pids)"
+          [ -z "$pids" ] && break
+          sleep 1
+          waited=$((waited + 1))
+        done
+        if [ -n "$pids" ]; then
+          signal_owned KILL
+          waited=0
+          pids=""
+          while [ "$waited" -lt 30 ]; do
+            pids="$(owned_pids)"
+            [ -z "$pids" ] && break
+            sleep 1
+            waited=$((waited + 1))
+          done
+          if [ -n "$pids" ]; then
+            echo "cloud-provider-kind did not exit after SIGTERM and SIGKILL" >&2
+            exit 1
+          fi
+        fi
+
+    - name: Clean up the load balancer containers
+      env:
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        launch_marker="$provider_dir/launched"
+        scope_file="$provider_dir/cleanup-scope"
+        provider_log="$provider_dir/provider.log"
+        # The cleanup authority is the launch step's own pre-launch
+        # record: the marker (a launch was committed) AND the
+        # cleanup scope beside it (the launch step refused to launch
+        # unless the daemon carried no provider-labeled container,
+        # and recorded that daemon's Docker server ID as the scope
+        # before the launch — start writes the scope first and the
+        # marker last, so an interrupted start may leave a scope
+        # without a marker but never a marker without a scope).
+        # Either record missing means nothing here is this action's
+        # to delete: a container carrying the provider's label is
+        # then somebody else's, however it got there.
+        if [ -z "$(head -n 1 "$launch_marker" 2>/dev/null || true)" ] || [ ! -f "$scope_file" ]; then
+          echo "no cloud-provider-kind launch by this action to clean up after"
+          exit 0
+        fi
+        # The captured provider log reaches the runner log only through
+        # the sanitizer: the provider is an untrusted output source like
+        # kind-ocp, and its diagnostics can quote cluster and node
+        # names from the daemon.
+        if [ -f "$provider_log" ]; then
+          echo "cloud-provider-kind log (sanitized):"
+          ko_neutralize_log <"$provider_log"
+        else
+          echo "no cloud-provider-kind log was captured"
+        fi
+        # Removal is bound to the daemon the launch step inspected:
+        # the scope record carries that daemon's Docker server ID,
+        # and this step re-reads the current daemon's ID before it
+        # deletes anything. A mismatch — or a daemon that cannot be
+        # identified at all — means the containers ahead are not on
+        # the daemon this pair verified at launch: delete nothing,
+        # keep both records so a stop against the right daemon can
+        # retry, and fail the job, because the cleanup this action
+        # owes did not happen. Fixed message: the ID is environment
+        # data, not something to echo.
+        scope_id="$(head -n 1 "$scope_file" 2>/dev/null || true)"
+        current_id=""
+        if ! current_id="$(ko_capture_tool docker info --format '{{.ID}}')" || [ -z "$current_id" ]; then
+          echo "cannot identify the Docker daemon, so no load balancer container is this action's to remove" >&2
+          exit 1
+        fi
+        if [ "$current_id" != "$scope_id" ]; then
+          echo "the Docker daemon is not the one the launch step recorded, so no load balancer container is this action's to remove from it" >&2
+          exit 1
+        fi
+        # The provider's load balancer containers (kindccm-*) carry its
+        # own cluster label; the label, not the name, is the removal
+        # scope, and the launch-time refusal guarantees the only
+        # containers that can carry it by now are this pair's own. The
+        # provider removes them on a graceful shutdown; this pass
+        # guarantees the end state after a crash or a killed step.
+        # Docker failures here are machinery failures and fail the
+        # action.
+        ids="$(ko_capture_tool docker ps -aq --no-trunc --filter label=io.x-k8s.cloud-provider-kind.cluster)"
+        for id in $ids; do
+          ko_run_tool docker rm -f "$id"
+        done
+        left="$(ko_capture_tool docker ps -aq --no-trunc --filter label=io.x-k8s.cloud-provider-kind.cluster)"
+        if [ -n "$left" ]; then
+          echo "cloud-provider-kind load balancer containers remain after removal" >&2
+          exit 1
+        fi
+        # Retire the authority only after a successful cleanup: a
+        # failure above keeps both records so a repeated stop can
+        # retry; success removes them, so a repeated stop — or a
+        # stop beside a container that appeared in the meantime —
+        # can touch nothing.
+        rm -f -- "$scope_file" "$launch_marker"

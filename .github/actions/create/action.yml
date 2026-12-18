@@ -135,7 +135,14 @@ outputs:
       {"kubeconfig": <path>, "context": <name>}. Emitted after create
       succeeds and before verify runs, so a failed verify still
       leaves it populated for debugging steps under if: always().
+      Retained for compatibility; pass clusters_file to companion actions.
     value: ${{ steps.clusters.outputs.clusters }}
+  clusters_file:
+    description: >-
+      Path to the same single-line clusters JSON under RUNNER_TEMP.
+      Use this output with companion actions so raw JSON does not appear
+      in runner-visible with: or env: values.
+    value: ${{ steps.clusters.outputs.clusters_file }}
 
 runs:
   using: composite
@@ -373,7 +380,28 @@ runs:
             echo "internal error: the clusters JSON is not single-line" >&2
             exit 1 ;;
         esac
-        printf 'clusters=%s\n' "$json" >> "$GITHUB_OUTPUT"
+        # The compatibility JSON output remains unchanged. The file is
+        # securely created by mktemp under runner-private temp storage,
+        # and companion actions consume only its path so the runner
+        # never places the JSON in a with: or env: banner. Fixed
+        # message on failure, like the scope step's reservation: a
+        # failed allocation publishes nothing (both outputs stay
+        # empty), and mktemp's own stderr is discarded (2>/dev/null) —
+        # the failure log carries the fixed message only.
+        if ! clusters_file="$(mktemp "${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-clusters.XXXXXXXX" 2>/dev/null)"; then
+          echo "internal error: could not create the clusters file" >&2
+          exit 1
+        fi
+        case "$clusters_file" in
+          *$'\r'*|*$'\n'*)
+            echo "internal error: the clusters file path is not single-line" >&2
+            exit 1 ;;
+        esac
+        printf '%s' "$json" >"$clusters_file"
+        {
+          printf 'clusters=%s\n' "$json"
+          printf 'clusters_file=%s\n' "$clusters_file"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Verify the clusters
       env:

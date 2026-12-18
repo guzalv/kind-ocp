@@ -1,0 +1,403 @@
+# kind-ocp consumer action: start-load-balancer (docs/PLAN.md §7, the
+# opt-in LoadBalancer support). Companion to the create/delete pair: it
+# installs the pinned, checksum-verified cloud-provider-kind release
+# binary on the ephemeral GitHub-hosted runner, removes the external-
+# load-balancer exclusion label from every node of the passed clusters,
+# and runs the provider detached with its log captured under RUNNER_TEMP.
+# The matching stop-load-balancer action runs under `if: always()`
+# (composites cannot define `post:`). Opt-in only: the create/delete
+# pair never references the provider.
+#
+# Security posture, same as the create action:
+#   - No `${{ }}` interpolation inside any `run:` script. Every input
+#     crosses through a step `env:` mapping, and the scripts quote every
+#     expansion. ACTION_LIB is the one non-input mapping: the
+#     runner-resolved path of the shared lib.sh.
+#   - Every `run:` script sets `euo pipefail`; tool exit statuses
+#     propagate through the log wrappers (lib.sh's ko_run_tool /
+#     ko_capture_tool).
+#   - Validation and node-unexclusion share the first run step. The
+#     clusters_file input must be a single line and refer to a
+#     readable file (checked before any tool runs). The file is read
+#     exactly once, into a private snapshot (one mktemp allocation,
+#     mode 600, under RUNNER_TEMP): the raw-byte credential scan, the
+#     JSON validation, and this step's kubectl drive all read the
+#     snapshot, so a file changing after the copy cannot supply
+#     kubeconfig or context values that never passed validation. The
+#     validation pass produces the entries the drive consumes — no
+#     second parse, no cross-step handoff — so nothing about the
+#     clusters ever crosses a runner-visible with: or env: value, not
+#     even a path between this action's own steps. The contents must
+#     not carry credential-looking content, and must be exactly one
+#     JSON document — the object the create action emits — whose
+#     kubeconfig/context values carry no control characters (JSON
+#     escapes decode a single-line input into embedded CR/LF/NUL, and
+#     a decoded newline-only value would reach kubectl as an empty
+#     argument). The credential scan accepts only grep's no-match
+#     status: a match is the credential refusal, and any scan error
+#     fails closed with a fixed diagnostic — quiet mode suppresses
+#     matches, not errors. Refusals use fixed messages that never
+#     echo the raw value — the runner parses workflow commands from
+#     stderr too.
+#   - The one-provider-per-job refusal fires in the first run step,
+#     before any cluster mutation or binary replacement, and again
+#     at the launch itself: a provider could appear between the two.
+#   - The launch refuses when the daemon already carries a
+#     provider-labeled container: upstream's own shutdown sweep
+#     (v0.12.0 Controller.cleanup) deletes every one of them, so
+#     another lifecycle's objects cannot be preserved. Ahead of the
+#     launch the step records the cleanup scope beside the launch
+#     evidence — the inspected daemon's Docker server ID, binding
+#     stop's container removal to the same daemon this step
+#     verified; stop's removal stays authorized only while both
+#     records exist, and retires them after a successful cleanup.
+#   - The launch is recorded before it happens: the installed
+#     executable's path is written under RUNNER_TEMP before the
+#     provider starts, and the stop action signals a process or
+#     deletes a container only when that record proves this pair
+#     launched.
+#   - The provider is an untrusted output source like kind-ocp: its
+#     stdout and stderr never reach the runner log directly. They append
+#     to a deterministic log file under RUNNER_TEMP, which the stop
+#     action emits through lib.sh's ko_neutralize_log. Every tool byte
+#     this action itself logs (jq, kubectl, curl, tar) passes the same
+#     sanitizer.
+#   - The provider version and its per-asset SHA256s are reviewed repo
+#     data, never an input: the release is mutable upstream (the GitHub
+#     release API reports `immutable: false`), so the download is
+#     verified against the checksums recorded in the install step — a
+#     mismatch is a hard error with no fallback.
+#
+name: 'kind-ocp start-load-balancer'
+description: >-
+  Opt-in: run a pinned cloud-provider-kind on the runner so LoadBalancer
+  Services in the kind-ocp clusters get real EXTERNAL-IPs. Takes the
+  create action's clusters_file output. Pair with the stop-load-balancer
+  action under `if: always()`, ordered before the delete action.
+
+inputs:
+  clusters_file:
+    description: >-
+      Path to the create action's clusters_file output: a file containing
+      single-line JSON keyed by cluster name, each value a {kubeconfig,
+      context} pair of non-empty strings. Guarded consumers pass it only
+      when it is non-empty.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Validate the inputs and unexclude the cluster nodes
+      env:
+        # Composite run steps get no automatic INPUT_* variables;
+        # the env mapping is the wiring that carries each input in.
+        INPUT_CLUSTERS_FILE: ${{ inputs.clusters_file }}
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        ko_require_single_line clusters_file "${INPUT_CLUSTERS_FILE:?clusters_file input is required}"
+        if [ ! -f "$INPUT_CLUSTERS_FILE" ] || [ ! -r "$INPUT_CLUSTERS_FILE" ]; then
+          echo "clusters_file must refer to a readable file" >&2
+          exit 1
+        fi
+        # The caller's file is read exactly once, into a private
+        # snapshot: everything below — the credential scan, the JSON
+        # validation, and this step's kubectl drive — reads the
+        # snapshot, so a file changing after the copy cannot supply
+        # values that never passed validation. mktemp's O_EXCL
+        # allocation is private (mode 600); a failed allocation or
+        # copy refuses with a fixed message, discarding the tool's
+        # own stderr (which names paths).
+        if ! snapshot="$(mktemp "${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-lb-clusters.XXXXXXXX" 2>/dev/null)"; then
+          echo "internal error: could not create the clusters snapshot" >&2
+          exit 1
+        fi
+        case "$snapshot" in
+          *$'\r'*|*$'\n'*)
+            echo "internal error: the clusters snapshot path is not single-line" >&2
+            exit 1 ;;
+        esac
+        if ! cat -- "$INPUT_CLUSTERS_FILE" >"$snapshot" 2>/dev/null; then
+          echo "internal error: could not snapshot the clusters file" >&2
+          exit 1
+        fi
+        # The credential scan runs on the RAW snapshot bytes, before
+        # jq parses anything: jq's object parsing keeps only one value
+        # per duplicated key, so credential-looking text in a
+        # discarded duplicate would never reach the reserialized
+        # marker test below. grep reads the snapshot directly (no
+        # command substitution can drop NUL bytes) and -q prints
+        # nothing, so no content byte can reach the log. Quiet mode
+        # suppresses matches, not errors: only the no-match status (1)
+        # continues — a match (0) is the credential refusal, and any
+        # other status (an I/O error) fails closed with the fixed
+        # diagnostic, never grep's own stderr. The reserialized test
+        # below still catches markers that only appear in retained
+        # values after JSON escape decoding.
+        scan_status=0
+        grep -q -e 'client-certificate-data' -e 'client-key-data' -e 'token:' -- "$snapshot" 2>/dev/null || scan_status=$?
+        case "$scan_status" in
+          0)
+            echo "clusters input must carry kubeconfig paths and contexts, never credential content" >&2
+            exit 1 ;;
+          1) ;;
+          *)
+            echo "internal error: could not scan the clusters file" >&2
+            exit 1 ;;
+        esac
+        # jq reads the snapshot directly so binary input (including
+        # NUL) cannot be silently changed by shell command
+        # substitution. Slurping rejects multiple JSON documents; a
+        # valid document after an invalid one must not pass, since
+        # jq without -s applies its filter per document and -e
+        # reports only the last. ONE pass validates the document and
+        # produces the entries the drive below consumes — no second
+        # parse of the snapshot exists. A failed validation is a
+        # fixed word, never file content; a valid document emits one
+        # compact JSON object per entry, so the failure words below
+        # can never collide with entry lines.
+        if ! entries="$(ko_capture_tool jq -r -c -s '
+             def valid_clusters:
+               type == "object" and length > 0
+               and (to_entries
+                    | all((.key | type == "string" and length > 0)
+                          and (.value
+                               | type == "object"
+                                 and ((keys | sort) == ["context", "kubeconfig"])
+                                 and (.kubeconfig
+                                      | type == "string" and length > 0
+                                        and (test("[[:cntrl:]]") | not))
+                                 and (.context
+                                      | type == "string" and length > 0
+                                        and (test("[[:cntrl:]]") | not)))));
+             if length != 1 then "invalid"
+             else
+               .[0] as $clusters
+               | if ($clusters | valid_clusters) then
+                   if ($clusters | tojson | test("client-certificate-data|client-key-data|token:"))
+                   then "credentials"
+                   else $clusters | to_entries[]
+                     | {kubeconfig: .value.kubeconfig, context: .value.context}
+                   end
+                 else "invalid" end
+             end
+            ' -- "$snapshot")"; then
+          echo "clusters file content is not the create action's clusters output (expected exactly one JSON document: a non-empty object of {kubeconfig, context} pairs of non-empty control-free strings)" >&2
+          exit 1
+        fi
+        case "$entries" in
+          credentials)
+            echo "clusters input must carry kubeconfig paths and contexts, never credential content" >&2
+            exit 1 ;;
+          invalid)
+            echo "clusters file content is not the create action's clusters output (expected exactly one JSON document: a non-empty object of {kubeconfig, context} pairs of non-empty control-free strings)" >&2
+            exit 1 ;;
+        esac
+        # One provider per job, refused before any mutation below:
+        # the provider watches every kind cluster on the Docker
+        # daemon, so a second process would fight the first, and
+        # this action must refuse before it un-excludes a node or
+        # replaces a binary. The launch step repeats the check (a
+        # provider could appear between the two); this one keeps
+        # the refusal ahead of every mutation. The pattern matches
+        # the provider's process name on both runner platforms:
+        # Linux's kernel comm holds at most 15 characters, so the
+        # executable name survives only as its prefix
+        # ("cloud-provider-"), while macOS keeps the full basename
+        # ("cloud-provider-kind") — the optional tail makes one
+        # pattern cover both. pgrep -x compares process names only,
+        # so this script's own bash (comm "bash") can never match
+        # itself.
+        if pgrep -x 'cloud-provider-(k|kind)?' >/dev/null 2>&1; then
+          echo "a cloud-provider-kind provider is already running for this job (the provider watches every kind cluster on the daemon; only one provider per job)" >&2
+          exit 1
+        fi
+        # kubeadm labels control-plane nodes with
+        # node.kubernetes.io/exclude-from-external-load-balancers, and
+        # the provider honors the label: an excluded node is not a
+        # load balancer backend. kind removes the label itself on
+        # single-node clusters (kind#3507 — kind-ocp's default shape),
+        # so this covers the worker-bearing shapes and is a no-op
+        # otherwise; removing an absent label is not an error (kubectl
+        # exits 0 and the command is idempotent).
+        # The entries come from the snapshot — exactly what passed
+        # validation above — never from the caller's file, so nothing
+        # can change between validation and use.
+        while IFS= read -r entry; do
+          [ -n "$entry" ] || continue
+          kubeconfig="$(jq -r '.kubeconfig' <<<"$entry")"
+          context="$(jq -r '.context' <<<"$entry")"
+          kubectl_args=(--kubeconfig "$kubeconfig" --context "$context")
+          names="$(ko_capture_tool kubectl "${kubectl_args[@]}" get nodes \
+            --no-headers \
+            -l node.kubernetes.io/exclude-from-external-load-balancers \
+            -o jsonpath='{.items[*].metadata.name}')"
+          for name in $names; do
+            ko_run_tool kubectl "${kubectl_args[@]}" label node "$name" \
+              node.kubernetes.io/exclude-from-external-load-balancers-
+          done
+        done <<<"$entries"
+
+    - name: Install the cloud provider
+      env:
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        # cloud-provider-kind v0.12.0 (latest release, published
+        # 2026-10-02). The release is mutable upstream (the GitHub
+        # release API reports `immutable: false`), so each asset's
+        # SHA256 is carried here as reviewed data and the download is
+        # refused on mismatch — never a fallback: no `go install`, no
+        # mirror, no checksum fetched from the same release (PLAN §3.2's
+        # never-trust-a-tag rule). Values re-verified 2026-12-17 against
+        # the GitHub release API digests; they match the release's own
+        # cloud-provider-kind_0.12.0_checksums.txt:
+        #   linux_amd64   5716aca8f01a85172c12f3b6329c70f151bec02c91b6f600c9f230845ee138e6
+        #   linux_arm64   8c13bb92ec621d23a77397fe894ac36c10e9d22b92c04fe54d8c9256355d3263
+        #   darwin_amd64  4436beabc598d592518951561227369bd1fa026634d4c63769337cdce6a79d6b
+        #   darwin_arm64  ebaead0f8ce339fff4fbc2f5139728487518e8eca7ae98fda9907bbf915922a6
+        case "$(uname -s)/$(uname -m)" in
+          Linux/x86_64)  asset="linux_amd64" ;;
+          Linux/aarch64) asset="linux_arm64" ;;
+          Darwin/x86_64) asset="darwin_amd64" ;;
+          Darwin/arm64)  asset="darwin_arm64" ;;
+          *)
+            # Fixed message: the runner's platform is data this action
+            # refuses to run on, not something to echo or work around.
+            echo "unsupported platform for the pinned cloud-provider-kind binary (supported: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64)" >&2
+            exit 1 ;;
+        esac
+        case "$asset" in
+          linux_amd64)  expected="5716aca8f01a85172c12f3b6329c70f151bec02c91b6f600c9f230845ee138e6" ;;
+          linux_arm64)  expected="8c13bb92ec621d23a77397fe894ac36c10e9d22b92c04fe54d8c9256355d3263" ;;
+          darwin_amd64) expected="4436beabc598d592518951561227369bd1fa026634d4c63769337cdce6a79d6b" ;;
+          darwin_arm64) expected="ebaead0f8ce339fff4fbc2f5139728487518e8eca7ae98fda9907bbf915922a6" ;;
+        esac
+        provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        mkdir -p "$provider_dir"
+        archive="$provider_dir/cloud-provider-kind_0.12.0_${asset}.tar.gz"
+        ko_run_tool curl --fail --silent --show-error --location \
+          --output "$archive" \
+          "https://github.com/kubernetes-sigs/cloud-provider-kind/releases/download/v0.12.0/cloud-provider-kind_0.12.0_${asset}.tar.gz"
+        # The computed digest never reaches the log: a fixed refusal on
+        # mismatch, like every input-driven refusal.
+        case "$(uname -s)" in
+          Darwin) computed="$(ko_capture_tool shasum -a 256 "$archive")" ;;
+          *)      computed="$(ko_capture_tool sha256sum "$archive")" ;;
+        esac
+        if [ "${computed%% *}" != "$expected" ]; then
+          echo "cloud-provider-kind download failed checksum verification" >&2
+          exit 1
+        fi
+        ko_run_tool tar -xzf "$archive" -C "$provider_dir"
+        [ -x "$provider_dir/cloud-provider-kind" ] || {
+          echo "cloud-provider-kind archive did not yield an executable binary" >&2
+          exit 1
+        }
+
+    - name: Start the cloud provider
+      env:
+        ACTION_LIB: ${{ github.action_path }}/../lib.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        source "${ACTION_LIB:?ACTION_LIB is not set}"
+        # The action's contract is its inputs, not the runner's ambient
+        # environment: neutralize the cloud-provider-kind and kind knobs
+        # a calling workflow could carry (the provider would otherwise
+        # honor them — a podman override, a foreign Docker network, a
+        # mirror registry for its Envoy image).
+        unset KIND_EXPERIMENTAL_PROVIDER KIND_EXPERIMENTAL_DOCKER_NETWORK CLOUD_PROVIDER_KIND_REGISTRY_URL
+        provider_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/cloud-provider-kind"
+        provider_bin="$provider_dir/cloud-provider-kind"
+        provider_log="$provider_dir/provider.log"
+        # One provider per job: it watches every kind cluster on the
+        # Docker daemon, so a second process would fight the first.
+        # The first step already refused this shape ahead of
+        # every mutation; the check repeats here because a provider
+        # could appear between the two, and this is the last gate
+        # before the launch. The pattern matches the provider's
+        # process name on both runner platforms: Linux's kernel comm
+        # holds at most 15 characters, so the executable name
+        # survives only as its prefix ("cloud-provider-"), while
+        # macOS keeps the full basename ("cloud-provider-kind") —
+        # the optional tail makes one pattern cover both. pgrep -x
+        # compares process names only, so this script's own bash
+        # (comm "bash") can never match itself.
+        if pgrep -x 'cloud-provider-(k|kind)?' >/dev/null 2>&1; then
+          echo "a cloud-provider-kind provider is already running for this job (the provider watches every kind cluster on the daemon; only one provider per job)" >&2
+          exit 1
+        fi
+        # Establish the cleanup scope BEFORE launching: upstream's
+        # own shutdown sweep (v0.12.0 Controller.cleanup) lists by
+        # the bare label key and deletes EVERY container carrying
+        # io.x-k8s.cloud-provider-kind.cluster, whatever its value —
+        # so a labeled container that already exists on this daemon
+        # cannot survive this pair's lifecycle, not through stop's
+        # own removal and not through the provider's graceful
+        # shutdown either. Refuse that setup before the launch —
+        # those objects belong to another provider lifecycle — and
+        # bind the cleanup authority to THIS daemon: the scope
+        # record below carries the Docker server's ID as this step
+        # reads it, so stop deletes labeled containers only from
+        # the daemon this step verified, never from whatever
+        # daemon a later DOCKER_HOST points at. A daemon whose ID
+        # cannot be read is a launch refusal: without the record
+        # stop's cleanup would be unauthorized.
+        existing="$(ko_capture_tool docker ps -aq --no-trunc \
+          --filter label=io.x-k8s.cloud-provider-kind.cluster)"
+        if [ -n "$existing" ]; then
+          echo "the Docker daemon already carries cloud-provider-kind load balancer containers this pair did not create (upstream's shutdown sweep would delete them; remove them or run on an exclusive runner)" >&2
+          exit 1
+        fi
+        daemon_id=""
+        if ! daemon_id="$(ko_capture_tool docker info --format '{{.ID}}')" || [ -z "$daemon_id" ]; then
+          echo "cannot identify the Docker daemon for the cleanup scope" >&2
+          exit 1
+        fi
+        printf '%s\n' "$daemon_id" >"$provider_dir/cleanup-scope"
+        # Record the launch evidence BEFORE launching, scope first
+        # and marker last: the stop action signals a process only
+        # when the marker proves this pair committed a launch, and
+        # removes a container only when the marker AND the scope
+        # record are both there — writing the scope first means an
+        # interrupted start can leave a scope without a marker
+        # (authorizing nothing) but never a marker without a scope.
+        # Recording the executable's path lets stop verify every
+        # candidate process against this launch through the
+        # kernel's own record of the executable — a same-named or
+        # path-colliding unrelated executable must never be
+        # signaled. No PID file: nothing at runtime reads one.
+        printf '%s\n' "$provider_bin" >"$provider_dir/launched"
+        provider_flags=(--gateway-channel disabled)
+        # darwin only: upstream's auto-detection picks tunnel mode there,
+        # which hard-errors without root; port-mapping mode is the
+        # rootless path and is selected explicitly. Hosted linux runners
+        # keep upstream's default mode, where the kind network is
+        # directly routable from the runner.
+        if [ "$(uname -s)" = "Darwin" ]; then
+          provider_flags+=(--enable-lb-port-mapping)
+        fi
+        # Gateway API is disabled: the feature this pair serves is
+        # LoadBalancer Services, and the default channel would install
+        # Gateway API CRDs into every cluster the provider watches — a
+        # mutation the consumer did not request.
+        nohup "$provider_bin" "${provider_flags[@]}" >>"$provider_log" 2>&1 &
+        provider_pid=$!
+        # The provider must not die on launch (a broken download, an
+        # unreachable daemon): poll briefly, and if it died leave the
+        # diagnosis to the captured log (the stop action emits it) and
+        # fail the step.
+        i=0
+        while [ "$i" -lt 5 ]; do
+          if ! kill -0 "$provider_pid" 2>/dev/null; then
+            echo "cloud-provider-kind exited immediately after launch (the stop-load-balancer action emits its captured log)" >&2
+            exit 1
+          fi
+          sleep 1
+          i=$((i + 1))
+        done

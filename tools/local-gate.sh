@@ -43,19 +43,20 @@
 # ahead of a step's PATH, which is how the allocator-failure and
 # sanitizer probes stay deterministic.
 #
-# The step arrays (CREATE_RUN_STEPS / DELETE_RUN_STEPS) are the
-# single source of the gate's call sequence: the yaml scenario
-# asserts each array equals the action.yml's declared run steps,
-# and the drivers iterate the arrays, so a step the action declares
-# is either missing from its array (yaml fails) or has no driver
-# branch (the run dies) — it cannot silently never run.
+# The step arrays (CREATE_RUN_STEPS / DELETE_RUN_STEPS /
+# START_RUN_STEPS / STOP_RUN_STEPS) are the single source of the
+# gate's call sequence: the yaml scenario asserts each array equals
+# the action.yml's declared run steps, and the drivers iterate the
+# arrays, so a step the action declares is either missing from its
+# array (yaml fails) or has no driver branch (the run dies) — it
+# cannot silently never run.
 #
 # Scenarios (argument; `all` runs them in order):
 #   yaml    A: staged YAML parses; the shared lib parses; remote
 #             pins resolve on GitHub; injection, pin-shape, and
-#             step-sequence invariants hold — over the two actions
+#             step-sequence invariants hold — over the four actions
 #             and the self-test explicitly, so nothing is lost when
-#             MOVE.md relocates them
+#             MOVE.md or STAGING.md relocates them
 #   smoke   A: exact per-step wiring (id, shell, env mapping, no
 #             conditions or overrides) and the action outputs
 #             mapping; supplied and default inputs behave; the
@@ -65,7 +66,9 @@
 #             the published 16-hex component; a failing allocator
 #             (mktemp PATH-shimmed, so the failure is scripted,
 #             not awaited) fails with a fixed message and
-#             publishes nothing; a CR/LF state_root, a
+#             publishes nothing; the Emit step's clusters-file
+#             allocation fails the same fixed-message way with
+#             mktemp's own stderr discarded; a CR/LF state_root, a
 #             multiline prefix, a multiline config path, a
 #             multiline or marker-carrying kind-ocp/go version,
 #             and a multiline delete-side prefix or state_root are
@@ -89,12 +92,99 @@
 #             record, so no ownership proof: the refusal names the
 #             prefix, deletes nothing, offers the scoped --recover
 #             command), and the documented --recover path cleans it
+#   verifykill C2: a create killed mid-verify (its own process
+#             group only) still exposed prefix/state_root and the
+#             clusters output; the self-sufficient always() delete
+#             proves ownership of the written records and cleans
+#             the prefix (complements failure C: records bound vs
+#             unproven candidates)
 #   spaced  D: a state root containing a space keeps the clusters
 #             JSON valid and usable
+#   lb      E: the opt-in LoadBalancer pair. Static wiring of both
+#             staged actions; the runner-banner guard pinned by
+#             fixtures in every expression form and applied to the
+#             docs and the post-placement self-test workflow;
+#             clusters_file
+#             path/content refusals (empty, multiline, malformed,
+#             wrong shape, credential-looking in raw bytes AND in
+#             decoded values — a duplicate key jq would discard
+#             cannot hide it —, two same-line JSON documents,
+#             decoded control characters in the values) never echo
+#             the raw value;
+#             the first step reads the caller's file once, into a
+#             private snapshot (mktemp under RUNNER_TEMP, mode
+#             600), and validates and un-excludes from that
+#             snapshot only: a cat stand-in rewrites the caller's
+#             file right after the copy, and the recorded kubectl
+#             argv is byte-exact the validated call — the changed
+#             entries reach neither kubectl nor the log; a failing
+#             credential
+#             scan (grep PATH-shimmed to exit 2 after dumping the
+#             scanned bytes to stderr) fails closed with the fixed
+#             message and no scan byte reaches the log; a failing
+#             snapshot allocation (mktemp PATH-shimmed) fails the
+#             same fixed-message way and publishes nothing;
+#             kubectl diagnostics stay inert through the real
+#             first step (marker probe, byte-exact); a tampered
+#             download (curl PATH-shimmed) and an unsupported
+#             platform (uname PATH-shimmed) fail with fixed
+#             messages and start nothing; the pgrep pattern and the
+#             ownership verification (the kernel's own record of
+#             the executable: /proc/<pid>/exe, " (deleted)"
+#             stripped) are probed in an ubuntu:24.04 container
+#             with THREE executables planted — the recorded path,
+#             an unrelated same-named one, and the spaced
+#             path-collision the review's P1 named (the old ps
+#             args= prefix compare is asserted to own the collider
+#             too, proving the fixture) — the hosted-runner image,
+#             where all share the truncated comm; then the
+#             lifecycle on one minimal cluster: create → start
+#             (with the exclusion label re-added gate-side so the
+#             removal runs for real; scope + marker recorded, the
+#             scope naming the inspected daemon's Docker server ID)
+#             → a LoadBalancer Service gains a
+#             non-pending EXTERNAL-IP and a kindccm-* container →
+#             stop → no provider process, no kindccm-* container,
+#             the captured log emitted sanitized, the evidence
+#             retired → a live planted provider makes the FULL
+#             start action refuse at its first step BEFORE any
+#             mutation (label intact, nothing installed, the plant
+#             untouched) and the launch step refuse again at its
+#             own gate → the macOS path-prefix collision leg
+#             (only the executable at the recorded path is
+#             signaled; the collider survives) →
+#             partial-failure legs on the same cluster: a provider
+#             SIGKILLed with its containers left behind, then two
+#             daemon-binding refusals before the real cleanup (a
+#             stop run whose docker answers to a different daemon
+#             removes nothing, keeps its records, and fails — the
+#             identity lookup its only docker call; an
+#             unidentifiable daemon likewise), then the real stop
+#             (cleans the containers and retires its evidence), a
+#             repeated stop beside a planted labeled container
+#             (retired authority removes nothing), a full start
+#             beside that labeled container (the launch-step
+#             refusal: upstream's shutdown sweep cannot preserve
+#             foreign labeled objects), and a provider that dies at
+#             once (the launch step fails after recording both
+#             records; stop still succeeds, nothing signaled, the
+#             log emitted sanitized, evidence retired) →
+#             stop-without-start beside a live unrelated same-comm
+#             process and a pre-existing labeled container (both
+#             untouched), then the same plants beside a
+#             hand-written marker without the scope record (nothing
+#             signaled, nothing removed, the marker unconsumed),
+#             and beside a scope record without the marker (the
+#             interrupted-between-writes shape: nothing signaled,
+#             nothing removed, the record untouched) → delete,
+#             clean
 #
 # Needs on PATH: bash, go, docker, jq, yq (mikefarah), kubectl,
-# and curl (pin resolution only). Each run gets a fresh mktemp -d
-# scratch root and a unique run id (so the derived
+# pgrep, ps, and curl (pin resolution only). The lb scenario additionally
+# needs network for the provider download and its Envoy image pull, and
+# the machine must not already run a cloud-provider-kind: start refuses
+# a second provider. Each run gets a
+# fresh mktemp -d scratch root and a unique run id (so the derived
 # ko-<run id>-<random> prefixes never collide with another run's
 # or invocation's scope); the root is removed on success and kept
 # for inspection on failure.
@@ -134,6 +224,14 @@ GATE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kind-ocp-gate.XXXXXXXX")"
 mkdir -p "$GATE_ROOT/ambient-gobin"
 RUN_ID="$$${RANDOM}"
 
+# The LoadBalancer pair is operative under .github/actions/ after
+# the STAGING.md placement; nothing remains staged, and the gate
+# checks exactly the files GitHub runs.
+START_YML="$ACTIONS_DIR/start-load-balancer/action.yml"
+STOP_YML="$ACTIONS_DIR/stop-load-balancer/action.yml"
+[ -f "$START_YML" ] || die "the start-load-balancer action is missing operative ($START_YML)"
+[ -f "$STOP_YML" ] || die "the stop-load-balancer action is missing operative ($STOP_YML)"
+
 # Fail fast, before any scenario runs: a staging copy beside the
 # placed workflow would make the gate check a file GitHub never runs.
 # -L beside -e so a dangling symlink (which -e misses) refuses too.
@@ -141,7 +239,6 @@ if [ -e "$SELF_TEST_STAGED_YML" ] || [ -L "$SELF_TEST_STAGED_YML" ]; then
   die "an entry exists at the staging path $SELF_TEST_STAGED_YML — the placement removed that path, and an entry there must never shadow the placed workflow $SELF_TEST_YML"
 fi
 pass "no self-test staging copy shadows the placed workflow"
-
 # The PATH every step starts from: the tools the steps themselves
 # need, and deliberately NOT $(go env GOPATH)/bin — an install
 # step's GITHUB_PATH write is the only thing that puts kind-ocp on
@@ -150,7 +247,7 @@ pass "no self-test staging copy shadows the placed workflow"
 # sets it.
 GATE_PATH_BASE="/usr/bin:/bin:/usr/sbin:/sbin"
 GATE_PATH_PREPEND=""
-for t in go docker jq yq kubectl curl; do
+for t in go docker jq yq kubectl curl pgrep ps; do
   command -v "$t" >/dev/null 2>&1 || die "required tool not on PATH: $t"
   GATE_PATH_BASE="$(dirname "$(command -v "$t")"):$GATE_PATH_BASE"
 done
@@ -170,8 +267,44 @@ P_STEPS='${{ steps.'
 P_ACTION_PATH='${{ github.action_path }}'
 P_END=' }}'
 
+# The provider process-name pattern every `pgrep -x` call of the
+# LoadBalancer pair must carry verbatim: the gate asserts it against
+# both action.yml files and runs its own provider checks with it, so
+# the actions and the gate cannot drift apart. Linux's kernel comm
+# holds at most 15 characters, so the provider's 19-character
+# executable name survives only as its prefix ("cloud-provider-"),
+# while macOS's process name keeps the full basename
+# ("cloud-provider-kind"); the optional tail makes the regex's
+# minimum match the 15-char comm, so one pattern covers both.
+PROVIDER_PATTERN='cloud-provider-(k|kind)?'
+
 # The GITHUB_RUN_ID of the current action run.
 CURRENT_RUN_ID="$RUN_ID"
+
+# gate_owned_provider_pid EXE — the pid of the provider process
+# whose kernel-recorded executable is exactly EXE ('' when none),
+# mirroring the stop action's ownership check as it runs on this
+# macOS host: pgrep finds candidates by name, and ps -ww -o comm=
+# reports the path as exec'd, spaces included (the Linux
+# /proc/<pid>/exe half of the check is proven in-container by the
+# lb scenario's probe). The canonical form covers a symlinked work
+# dir. The gate runs its own provider probes through this helper so
+# the actions and the gate cannot drift apart.
+gate_owned_provider_pid() {
+  local pid exe real d
+  real=""
+  if [ -e "$1" ]; then
+    d="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || d=""
+    if [ -n "$d" ]; then real="$d/$(basename "$1")"; fi
+  fi
+  for pid in $(pgrep -x "$PROVIDER_PATTERN" || true); do
+    exe="$(ps -p "$pid" -ww -o comm= 2>/dev/null || true)"
+    if [ "$exe" = "$1" ] || { [ -n "$real" ] && [ "$exe" = "$real" ]; }; then
+      printf '%s\n' "$pid"; return 0
+    fi
+  done
+  return 1
+}
 
 # The gate's step sequences: every run step of each action, by
 # name, in order — the single source of the call sequence. The
@@ -189,6 +322,15 @@ DELETE_RUN_STEPS=(
   "Validate the inputs"
   "Install kind-ocp"
   "Delete the clusters"
+)
+START_RUN_STEPS=(
+  "Validate the inputs and unexclude the cluster nodes"
+  "Install the cloud provider"
+  "Start the cloud provider"
+)
+STOP_RUN_STEPS=(
+  "Stop the cloud provider"
+  "Clean up the load balancer containers"
 )
 
 # ------------------------------------------------- recorded expectations
@@ -252,6 +394,18 @@ expected_step_env() {
         'KIND_OCP_ACTION_STATE_ROOT=${{ steps.scope.outputs.state_root }}' \
         'ACTION_LIB=${{ github.action_path }}/../lib.sh'
       ;;
+    start-load-balancer/"Validate the inputs and unexclude the cluster nodes")
+      printf '%s\n' \
+        'INPUT_CLUSTERS_FILE=${{ inputs.clusters_file }}' \
+        'ACTION_LIB=${{ github.action_path }}/../lib.sh'
+      ;;
+    start-load-balancer/"Install the cloud provider" | \
+    start-load-balancer/"Start the cloud provider" | \
+    stop-load-balancer/"Stop the cloud provider" | \
+    stop-load-balancer/"Clean up the load balancer containers")
+      printf '%s\n' \
+        'ACTION_LIB=${{ github.action_path }}/../lib.sh'
+      ;;
     delete/"Validate the inputs")
       printf '%s\n' \
         'INPUT_PREFIX=${{ inputs.prefix }}' \
@@ -275,16 +429,17 @@ expected_step_env() {
 
 # expected_action_outputs ACTION — the exact outputs section the
 # action must declare (KEY=VALUE lines, the VALUE verbatim); the
-# delete action declares none.
+# delete action and the LoadBalancer pair declare none.
 expected_action_outputs() {
   case "$1" in
     create)
       printf '%s\n' \
         'prefix=${{ steps.scope.outputs.prefix }}' \
         'state_root=${{ steps.scope.outputs.state_root }}' \
-        'clusters=${{ steps.clusters.outputs.clusters }}'
+        'clusters=${{ steps.clusters.outputs.clusters }}' \
+        'clusters_file=${{ steps.clusters.outputs.clusters_file }}'
       ;;
-    delete) : ;;
+    delete | start-load-balancer | stop-load-balancer) : ;;
   esac
 }
 
@@ -403,6 +558,14 @@ $got"
 
 # ------------------------------------------------------------ execution
 
+# action_yml_dir ACTION — the directory the named action's action.yml
+# lives in: the whole action tree is operative under .github/actions/
+# after the placement, so every action resolves there (the create and
+# delete tree also carries the shared lib.sh all of them source).
+action_yml_dir() {
+  printf '%s\n' "$ACTIONS_DIR"
+}
+
 # github_output_get FILE KEY — prints KEY's value from a
 # GITHUB_OUTPUT file. The actions emit single-line key=value
 # directives only (their scripts refuse CR/LF inputs), so this
@@ -502,7 +665,7 @@ run_step() {
   shift 4
   local yml step script id out log rc=0 kv
   local expected_keys supplied_keys
-  yml="$ACTIONS_DIR/$action/action.yml"
+  yml="$(action_yml_dir "$action")/$action/action.yml"
   # Name selection: ONE yq query by name — strenv reads GATE_STEP
   # from this command's environment. Wrapping the matches in an
   # array yields a single JSON document, and requiring EXACTLY one
@@ -566,6 +729,20 @@ $supplied_keys"
     export KIND_OCP_PREFIX=ambient-prefix-junk
     export KIND_OCP_CONFIG=/nonexistent/ambient-config.yaml
     export KIND_OCP_COUNT=7 KIND_OCP_PROFILE=minimal
+    # Ambient provider knobs only the start action's launch step must
+    # neutralize (create/delete steps never see them — kind itself
+    # reads the first two, so planting them around create would break
+    # the e2e): if the launch script did not unset them, the provider
+    # would honor a podman override, a foreign Docker network, and a
+    # mirror registry, and the lb scenario's EXTERNAL-IP wait would
+    # never succeed.
+    case "$action/$want" in
+      start-load-balancer/"Start the cloud provider")
+        export KIND_EXPERIMENTAL_PROVIDER=podman
+        export KIND_EXPERIMENTAL_DOCKER_NETWORK=ambient-junk-network
+        export CLOUD_PROVIDER_KIND_REGISTRY_URL=ambient-registry.invalid
+        ;;
+    esac
     export PATH="${GATE_PATH_PREPEND:+${GATE_PATH_PREPEND}:}$(gate_path "$work")"
     cd "$work" || exit 1
     bash -c "$script"
@@ -695,6 +872,75 @@ run_delete_action() {
   done
 }
 
+# run_start_action WORK RUN_ID CLUSTERS_FILE — the start action's run steps,
+# in START_RUN_STEPS order (the single source of the call sequence, as
+# with run_create_action). CLUSTERS_FILE is what the consumer's guarded
+# pattern feeds: the create action's path output. The first step reads
+# the path itself — validation and the kubectl drive share one script,
+# so no snapshot path or JSON crosses a runner-visible env: value
+# between them. Returns the first failing step's exit status, or 0.
+run_start_action() {
+  local work="$1" clusters_file="$3" step
+  CURRENT_RUN_ID="$2"
+  fresh_work "$work"
+  for step in "${START_RUN_STEPS[@]}"; do
+    case "$step" in
+      "Validate the inputs and unexclude the cluster nodes")
+        run_step start-load-balancer "$step" "$work" "" \
+          "INPUT_CLUSTERS_FILE=$clusters_file" || return $?
+        ;;
+      "Install the cloud provider" | "Start the cloud provider")
+        run_step start-load-balancer "$step" "$work" "" || return $?
+        ;;
+      *)
+        die "start step '$step' has no driver branch — the gate's recorded call sequence is stale"
+        ;;
+    esac
+  done
+}
+
+# run_start_validation_probe WORK TAG CONTENT — put test content in a
+# file, then pass only its path through the action's env mapping. The
+# runner never sees the JSON bytes in a with: or env: value.
+run_start_validation_probe() {
+  local work="$1" tag="$2" content="$3" file="$1/$2.json"
+  printf '%s' "$content" >"$file"
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$work" "-$tag" \
+    "INPUT_CLUSTERS_FILE=$file"
+}
+
+# raw_clusters_output_wiring FILE — true when a consumer-facing value
+# references create's raw clusters JSON output. GitHub can print `with:`
+# and `env:` values before validation, and both GitHub expression
+# forms count: the dot form (steps.x.outputs.clusters) and the bracket
+# form (steps.x.outputs['clusters']). The clusters_file path wiring
+# matches neither — the dot form requires a non-identifier byte after
+# the name, and the bracket form requires the quotes to close there.
+raw_clusters_output_wiring() {
+  grep -Eq "outputs\\.clusters([^[:alnum:]_]|$)|outputs\\[[[:space:]]*['\"]clusters['\"][[:space:]]*\\]" "$1"
+}
+
+# run_stop_action WORK — the stop action's run steps, in STOP_RUN_STEPS
+# order, against the SAME work dir start used: stop derives every path
+# from RUNNER_TEMP, which the shared work dir keeps identical, so it
+# stays self-sufficient exactly as on a real runner. A FRESH work dir
+# models the start-never-ran shape (stop-without-start). The caller
+# decides; this driver never resets the work dir itself.
+run_stop_action() {
+  local work="$1" step
+  CURRENT_RUN_ID="${RUN_ID}8"
+  for step in "${STOP_RUN_STEPS[@]}"; do
+    case "$step" in
+      "Stop the cloud provider" | "Clean up the load balancer containers")
+        run_step stop-load-balancer "$step" "$work" "" || return $?
+        ;;
+      *)
+        die "stop step '$step' has no driver branch — the gate's recorded call sequence is stale"
+        ;;
+    esac
+  done
+}
+
 # assert_clean WORK PREFIX STATE_ROOT — no <prefix>-* containers, no
 # data rows in kind-ocp list (resolved through WORK's PATH), no
 # per-prefix state directory. Docker's listing is captured first:
@@ -722,6 +968,59 @@ assert_gobin_unused() {
   pass "ambient GOBIN untouched: install steps pin GOBIN under RUNNER_TEMP"
 }
 
+# write_marker_fixtures PAYLOAD EXPECTED — the byte-exact marker probe
+# pair shared by the smoke and lb scenarios. PAYLOAD carries every
+# shape the old sanitizer missed: the Unicode whitespace the runner's
+# TrimStart strips but sed's POSIX [[:space:]] does not match (U+0085
+# NEL at a bare-CR boundary — the exact review-round-7 finding — plus
+# NBSP, U+2028, U+202F, and an ideographic space), ASCII leading
+# whitespace, and the culture-sensitive legacy shapes (a soft hyphen
+# U+00AD, ignorable in .NET's culture-sensitive IndexOf, joining the
+# '#'s). The markers are harmless (set-output / add-mask text that
+# would have to be parsed as commands to matter); the assertions are
+# on shape, not on damage. EXPECTED is the neutralization authored BY
+# HAND from the payload — CR split into its own line, every '#'
+# backslash-escaped, every line prefixed — and compared byte-exact
+# (cmp), so the probe shares no machinery with the sanitizer: a gap
+# inside the character classes either side uses cannot hide, and any
+# deviation (a missed line, a dropped escape, one byte) fails.
+write_marker_fixtures() {
+  # %s carries the lines that hold escaped '#'s (a single-quoted %s
+  # argument keeps every backslash literal); \xHH escapes carry the
+  # multibyte whitespace bytes.
+  local soft=$'\xc2\xad'
+  {
+    printf 'config file cfg: yaml: line 2: did not find expected key ##[set-output name=pwned]injected\n'
+    printf 'progress, carriage return follows\r'
+    printf '\xc2\x85::set-output::prefix=pwned\n'
+    printf '\xc2\xa0::add-mask::injected\n'
+    printf 'text\xe3\x80\x80::debug::injected\n'
+    printf '\xe2\x80\xa8::group::injected\n'
+    printf '\xe2\x80\xaf::warning::injected\n'
+    printf '#\xc2\xad#[set-output name=pwned]soft-hyphen\n'
+    printf '##\xc2\xad[save-state name=pwned]after-soft-hyphen\n'
+    printf '  ::add-path::injected\n'
+    printf 'clean line\n'
+  } >"$1"
+  # The neutralization of the payload above, written out by hand: the
+  # bare CR ends its line and the NEL-led marker becomes its own
+  # prefixed line; every '#' carries the escape; the two leading spaces
+  # of the add-path line survive after the prefix.
+  {
+    printf '%s\n' 'kind-ocp| config file cfg: yaml: line 2: did not find expected key \#\#[set-output name=pwned]injected'
+    printf 'kind-ocp| progress, carriage return follows\n'
+    printf 'kind-ocp| \xc2\x85::set-output::prefix=pwned\n'
+    printf 'kind-ocp| \xc2\xa0::add-mask::injected\n'
+    printf 'kind-ocp| text\xe3\x80\x80::debug::injected\n'
+    printf 'kind-ocp| \xe2\x80\xa8::group::injected\n'
+    printf 'kind-ocp| \xe2\x80\xaf::warning::injected\n'
+    printf '%s\n' "kind-ocp| \#${soft}\#[set-output name=pwned]soft-hyphen"
+    printf '%s\n' "kind-ocp| \#\#${soft}[save-state name=pwned]after-soft-hyphen"
+    printf 'kind-ocp|   ::add-path::injected\n'
+    printf 'kind-ocp| clean line\n'
+  } >"$2"
+}
+
 # ---------------------------------------------------------------- checks
 
 preflight_docker() {
@@ -740,14 +1039,14 @@ preflight_docker() {
 gate_yaml() {
   echo "=== yaml: staged files parse and hold their invariants"
   local f
-  for f in "$CREATE_YML" "$DELETE_YML" "$SELF_TEST_YML"; do
+  for f in "$CREATE_YML" "$DELETE_YML" "$START_YML" "$STOP_YML" "$SELF_TEST_YML"; do
     yq eval '.' "$f" >/dev/null
   done
   pass "all staged YAML parses"
   # By design the actions keep ${{ }} out of run: scripts (values
   # cross as environment variables); the self-test keeps it out of
   # run: too — its env: blocks do use it, which is safe.
-  for f in "$CREATE_YML" "$DELETE_YML"; do
+  for f in "$CREATE_YML" "$DELETE_YML" "$START_YML" "$STOP_YML"; do
     if yq -r '.runs.steps[] | select(.run != null) | .run' "$f" | grep -Fq '${{'; then
       die "$f carries a \${{ }} expression inside a run: script"
     fi
@@ -756,20 +1055,22 @@ gate_yaml() {
     die "the self-test carries a \${{ }} expression inside a run: script"
   fi
   pass "no \${{ }} expressions inside run: scripts"
-  # The shared lib both actions source through ACTION_LIB: present,
+  # The shared lib the actions source through ACTION_LIB: present,
   # parseable, and carrying no ${{ }} either — it is sourced into
   # run: scripts, so the same rule covers it.
-  [ -f "$ACTIONS_DIR/lib.sh" ] || die "the shared lib $ACTIONS_DIR/lib.sh is missing — both actions source it through ACTION_LIB"
+  [ -f "$ACTIONS_DIR/lib.sh" ] || die "the shared lib $ACTIONS_DIR/lib.sh is missing — the actions source it through ACTION_LIB"
   bash -n "$ACTIONS_DIR/lib.sh" || die "$ACTIONS_DIR/lib.sh does not parse under bash -n"
   if grep -Fq '${{' "$ACTIONS_DIR/lib.sh"; then
     die "$ACTIONS_DIR/lib.sh carries a \${{ }} expression — it is sourced into run: scripts"
   fi
   pass "the shared lib is present, parses, and holds the no-\${{ }} invariant"
-  # The trigger and pin checks below run over the two actions and
-  # the self-test EXPLICITLY: a directory scan of ACTIONS_DIR would
-  # lose the self-test once the MOVE.md handoff moves it to
-  # .github/workflows/.
-  for f in "$CREATE_YML" "$DELETE_YML" "$SELF_TEST_YML"; do
+  # The trigger and pin checks below run over the four actions and
+  # the self-test EXPLICITLY: a directory scan would lose the staged
+  # pair (it lives under action/ during a round) or the self-test
+  # (staged under action/workflows/ during the round, operative
+  # under .github/workflows/ after the placement) — SELF_TEST_YML
+  # resolves to whichever copy the tree holds.
+  for f in "$CREATE_YML" "$DELETE_YML" "$START_YML" "$STOP_YML" "$SELF_TEST_YML"; do
     if grep -v '^[[:space:]]*#' "$f" | grep -q 'pull_request_target'; then
       die "pull_request_target in $f"
     fi
@@ -777,7 +1078,7 @@ gate_yaml() {
   pass "no pull_request_target in the actions or the self-test"
   # Every non-local uses: is SHA-pinned with a version comment.
   local uses bad=""
-  for f in "$CREATE_YML" "$DELETE_YML" "$SELF_TEST_YML"; do
+  for f in "$CREATE_YML" "$DELETE_YML" "$START_YML" "$STOP_YML" "$SELF_TEST_YML"; do
     while read -r uses; do
       [ -n "$uses" ] || continue
       bad+="$f: $uses"$'\n'
@@ -797,7 +1098,7 @@ $bad"
   # drift apart.
   local refs ref repo sha code repos
   refs="$( { grep -hoE 'uses: [^@[:space:]]+@[0-9a-f]{40}' \
-      "$CREATE_YML" "$DELETE_YML" "$SELF_TEST_YML" || true; } \
+      "$CREATE_YML" "$DELETE_YML" "$START_YML" "$STOP_YML" "$SELF_TEST_YML" || true; } \
     | awk '{print $2}' | sort -u)"
   [ -n "$refs" ] || die "no SHA-pinned uses: found (setup-go and checkout pins expected)"
   while read -r ref; do
@@ -825,6 +1126,14 @@ $declared"
   declared="$(yq -r '.runs.steps[] | select(.run != null) | .name' "$DELETE_YML")"
   [ "$declared" = "$(printf '%s\n' "${DELETE_RUN_STEPS[@]}")" ] \
     || die "$DELETE_YML: the declared run steps and the gate's DELETE_RUN_STEPS differ:
+$declared"
+  declared="$(yq -r '.runs.steps[] | select(.run != null) | .name' "$START_YML")"
+  [ "$declared" = "$(printf '%s\n' "${START_RUN_STEPS[@]}")" ] \
+    || die "$START_YML: the declared run steps and the gate's START_RUN_STEPS differ:
+$declared"
+  declared="$(yq -r '.runs.steps[] | select(.run != null) | .name' "$STOP_YML")"
+  [ "$declared" = "$(printf '%s\n' "${STOP_RUN_STEPS[@]}")" ] \
+    || die "$STOP_YML: the declared run steps and the gate's STOP_RUN_STEPS differ:
 $declared"
   pass "the step arrays (the drivers' call sequence, iterated) equal the declared run steps, in order"
   local yml default setup_if install_run
@@ -864,7 +1173,7 @@ gate_smoke() {
   #    exactly as recorded.
   local action yml n i
   for action in create delete; do
-    yml="$ACTIONS_DIR/$action/action.yml"
+    yml="$(action_yml_dir "$action")/$action/action.yml"
     n="$(yq '[.runs.steps[] | select(.run != null)] | length' "$yml")"
     for ((i = 0; i < n; i++)); do
       check_step "$action" "$(yq -o=json "[.runs.steps[] | select(.run != null)] | .[$i]" "$yml")" "$yml"
@@ -1150,40 +1459,7 @@ line2" || rc=$?
   #     it, with the tool's exit status surviving the pipe and
   #     ko_capture_tool keeping captured stdout raw.
   local payload="$GATE_ROOT/marker-payload" expected="$GATE_ROOT/marker-expected" lw="$GATE_ROOT/smoke-lib"
-  {
-    printf 'config file cfg: yaml: line 2: did not find expected key ##[set-output name=pwned]injected\n'
-    printf 'progress, carriage return follows\r'
-    printf '\xc2\x85::set-output::prefix=pwned\n'
-    printf '\xc2\xa0::add-mask::injected\n'
-    printf 'text\xe3\x80\x80::debug::injected\n'
-    printf '\xe2\x80\xa8::group::injected\n'
-    printf '\xe2\x80\xaf::warning::injected\n'
-    printf '#\xc2\xad#[set-output name=pwned]soft-hyphen\n'
-    printf '##\xc2\xad[save-state name=pwned]after-soft-hyphen\n'
-    printf '  ::add-path::injected\n'
-    printf 'clean line\n'
-  } >"$payload"
-  # The neutralization of the payload above, written out by hand:
-  # the bare CR ends its line and the NEL-led marker becomes its
-  # own prefixed line; every '#' carries the escape; the two
-  # leading spaces of the add-path line survive after the prefix.
-  # %s carries the lines that hold escaped '#'s (a single-quoted
-  # %s argument keeps every backslash literal); \xHH escapes carry
-  # the multibyte whitespace bytes.
-  local soft=$'\xc2\xad'
-  {
-    printf '%s\n' 'kind-ocp| config file cfg: yaml: line 2: did not find expected key \#\#[set-output name=pwned]injected'
-    printf 'kind-ocp| progress, carriage return follows\n'
-    printf 'kind-ocp| \xc2\x85::set-output::prefix=pwned\n'
-    printf 'kind-ocp| \xc2\xa0::add-mask::injected\n'
-    printf 'kind-ocp| text\xe3\x80\x80::debug::injected\n'
-    printf 'kind-ocp| \xe2\x80\xa8::group::injected\n'
-    printf 'kind-ocp| \xe2\x80\xaf::warning::injected\n'
-    printf '%s\n' "kind-ocp| \#${soft}\#[set-output name=pwned]soft-hyphen"
-    printf '%s\n' "kind-ocp| \#\#${soft}[save-state name=pwned]after-soft-hyphen"
-    printf 'kind-ocp|   ::add-path::injected\n'
-    printf 'kind-ocp| clean line\n'
-  } >"$expected"
+  write_marker_fixtures "$payload" "$expected"
   fresh_work "$lw"
   (
     source "$ACTIONS_DIR/lib.sh"
@@ -1268,7 +1544,61 @@ FAKE_KO
     || die "the create step reported exit $rc for a tool exiting 3 — the sanitizer pipe swallowed the status"
   pass "a tool's non-zero exit survives the sanitizer (step exit 3 for a tool exiting 3)"
 
-  # 13. delete enforces its required prefix through its own mapping.
+  # 13. Negative: the Emit step's clusters-file allocation fails the
+  #     same fixed-message way, and its mktemp stand-in is REALISTIC:
+  #     the real mktemp writes a path diagnostic to stderr before
+  #     exiting non-zero, and the step must DISCARD that stderr
+  #     (2>/dev/null in the action), so the log carries the fixed
+  #     message only. A kind-ocp stand-in lists nothing, so the step
+  #     reaches the allocation with json='{}' and the failure
+  #     publishes no directive.
+  local ew="$GATE_ROOT/smoke-emit-allocfail" ebin
+  fresh_work "$ew"
+  CURRENT_RUN_ID="$rid"
+  ebin="$ew/fakebin"
+  mkdir -p "$ebin"
+  cat >"$ebin/kind-ocp" <<'FAKE_KO_LIST'
+#!/usr/bin/env bash
+# Emit-step kind-ocp stand-in: list prints the table header only.
+printf 'NAME READY STATUS\n'
+FAKE_KO_LIST
+  cat >"$ebin/mktemp" <<'FAKE_MKTEMP_EMIT'
+#!/usr/bin/env bash
+# Realistic mktemp stand-in: only the clusters-file allocation
+# fails — with the path diagnostic the real mktemp writes to stderr
+# before exiting non-zero — while every other mktemp call (the
+# lib's stderr-capture files) delegates to the real binary, so the
+# probe fails the step exactly where the action's own allocation
+# sits.
+case "${1:-}" in
+  *kind-ocp-clusters*)
+    echo "mktemp: mkstemp failed on $1: Permission denied" >&2
+    exit 1
+    ;;
+esac
+exec "${KO_REAL_MKTEMP:?KO_REAL_MKTEMP is not set}" "$@"
+FAKE_MKTEMP_EMIT
+  chmod +x "$ebin/kind-ocp" "$ebin/mktemp"
+  rc=0
+  KO_REAL_MKTEMP="$(command -v mktemp)"
+  export KO_REAL_MKTEMP
+  GATE_PATH_PREPEND="$ebin"
+  run_step create "Emit the clusters output" "$ew" "-emitalloc" \
+    "INPUT_CONFIG=" \
+    "KIND_OCP_ACTION_PREFIX=emitalloc" \
+    "KIND_OCP_ACTION_STATE_ROOT=$ew/runner-temp/kind-ocp" || rc=$?
+  unset GATE_PATH_PREPEND KO_REAL_MKTEMP
+  [ "$rc" -ne 0 ] || die "the Emit step survived a failing clusters-file allocator"
+  grep -q 'internal error: could not create the clusters file' "$ew/logs/"*emitalloc*Emit*.log \
+    || die "the Emit-step allocation failure failed without the fixed message (see $ew/logs)"
+  if grep -q 'mkstemp failed' "$ew/logs/"*emitalloc*Emit*.log; then
+    die "mktemp's own stderr reached the Emit step's log — the step must discard it (see $ew/logs)"
+  fi
+  [ ! -s "$ew/step-outputs/clusters.output" ] \
+    || die "the failed Emit step still published output directives:"$'\n'"$(cat "$ew/step-outputs/clusters.output")"
+  pass "a failing clusters-file allocator fails the Emit step with the fixed message; mktemp's own stderr is discarded; nothing published"
+
+  # 14. delete enforces its required prefix through its own mapping.
   local dlw="$GATE_ROOT/smoke-delete"
   fresh_work "$dlw"
   CURRENT_RUN_ID="$rid"
@@ -1630,6 +1960,82 @@ gate_failure() {
   assert_clean "$work" "$prefix" "$work/runner-temp/kind-ocp"
 }
 
+gate_failure_verifykill() {
+  local work="$GATE_ROOT/failure-verifykill" rid="${RUN_ID}5"
+  echo "=== failure-verifykill: a create killed mid-verify; the always() delete must clean the bound records"
+  # Backgrounded in its own process group (set -m), so the kill
+  # below reaches exactly the run this gate started — nothing else
+  # on the daemon that happens to match a kind-ocp command line.
+  set -m
+  (
+    run_create_action "$work" "$rid" "profile=minimal"
+  ) &
+  local pid=$!
+  # The scope step (first of the run) resolves the invocation-
+  # unique default prefix — not predictable from the run id alone
+  # — so read it from the scope step's own output file once it
+  # appears, then wait on that prefix's verify step.
+  local prefix waited=0 names rc=0
+  while :; do
+    if [ -s "$work/step-outputs/scope.output" ]; then
+      prefix="$(github_output_get "$work/step-outputs/scope.output" prefix)"
+      if [ -n "$prefix" ]; then break; fi
+    fi
+    sleep 2
+    waited=$((waited + 2))
+    if [ "$waited" -ge 300 ]; then
+      kill -9 -- "-$pid" 2>/dev/null || true
+      die "the scope step never exposed a prefix (waited ${waited}s)"
+    fi
+  done
+  # Kill the run once its Verify step has started, the way a
+  # cancelled job dies: both clusters' records are written and bound
+  # by then, so the delete action's ownership proof can succeed —
+  # the shape delete's `if: always()` contract cleans. A create
+  # killed EARLIER (during provisioning) leaves unproven candidates
+  # and the plain delete refuses naming `--recover` by design; that
+  # contract is kind-ocp's own integration suite's to prove. The
+  # verify step's output file is created the moment the step starts,
+  # so its existence is the kill signal; a kill that misses the run
+  # (verify already finished) fails the scenario instead of passing
+  # vacuously.
+  while [ ! -e "$work/step-outputs/Verify_the_clusters.output" ]; do
+    sleep 1
+    waited=$((waited + 1))
+    if [ "$waited" -ge 900 ]; then
+      kill -9 -- "-$pid" 2>/dev/null || true
+      die "the Verify step never started under $prefix (waited ${waited}s)"
+    fi
+  done
+  kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || rc=$?
+  set +m
+  [ "$rc" -ne 0 ] \
+    || die "the kill missed the run — verify had already finished; re-run the scenario"
+  pass "create killed mid-verify (process group $pid only, exit $rc)"
+
+  # The scope and clusters outputs were already exposed — in their
+  # steps' OWN files, which is what a consumer's steps.<id>.outputs.*
+  # reads — so the always() delete has everything it needs.
+  [[ "$prefix" =~ ^ko-$rid-[0-9a-f]{16}$ ]] \
+    || die "prefix missing (or wrong shape) in the scope step's outputs of the killed run: '$prefix'"
+  [ "$(github_output_get "$work/step-outputs/scope.output" state_root)" = "$work/runner-temp/kind-ocp" ] \
+    || die "state_root missing (or wrong) in the scope step's outputs of the killed run"
+  local clusters
+  clusters="$(github_output_get "$work/step-outputs/clusters.output" clusters)"
+  jq -e . >/dev/null <<<"$clusters" || die "the clusters output of the killed run is missing or not valid JSON"
+  [ "$(jq 'length' <<<"$clusters")" = 2 ] || die "the clusters output of the killed run does not carry 2 clusters"
+  names="$(docker ps -a --format '{{.Names}}')" || die "docker ps failed while checking the killed run's prefix"
+  grep -q "^${prefix}-" <<<"$names" || die "no containers to clean under the killed prefix"
+  [ -e "$work/runner-temp/kind-ocp/$prefix" ] || die "no state dir to clean under the killed prefix"
+  pass "killed prefix is real (containers + state) and the scope and clusters outputs were exposed"
+
+  # Delete self-sufficiently: fresh step context, kind-ocp resolving
+  # only through the delete action's own install step.
+  run_delete_action "$GATE_ROOT/failure-verifykill-delete" "$prefix" "$work/runner-temp/kind-ocp"
+  assert_clean "$work" "$prefix" "$work/runner-temp/kind-ocp"
+}
+
 gate_spaced() {
   local work="$GATE_ROOT/spaced" rid="${RUN_ID}3"
   echo "=== spaced: a state root containing a space keeps the JSON valid and usable"
@@ -1658,8 +2064,1166 @@ gate_spaced() {
   assert_clean "$work" "$prefix" "$spaced_root"
 }
 
+gate_lb() {
+  echo "=== lb: the opt-in LoadBalancer pair — wiring, refusals, probes, lifecycle, partial failure"
+  local rid="${RUN_ID}4"
+  local action yml n i fakes rc=0
+
+  # 1. Static wiring, both new actions — purely structural, the same
+  #    check the smoke scenario runs over create/delete: every run
+  #    step must carry exactly the recorded wiring, and the (empty)
+  #    outputs sections must map exactly.
+  for action in start-load-balancer stop-load-balancer; do
+    yml="$(action_yml_dir "$action")/$action/action.yml"
+    n="$(yq '[.runs.steps[] | select(.run != null)] | length' "$yml")"
+    for ((i = 0; i < n; i++)); do
+      check_step "$action" "$(yq -o=json "[.runs.steps[] | select(.run != null)] | .[$i]" "$yml")" "$yml"
+    done
+    check_action_outputs "$action" "$yml"
+  done
+  pass "every run step of the LoadBalancer pair carries exactly the recorded wiring; the outputs sections map exactly"
+
+  # GitHub runner banners can expose resolved `with:` and `env:`
+  # values before an action validates them, so raw clusters JSON
+  # must never cross either surface. These fixtures are what the
+  # guard itself is pinned on: unsafe wiring — create's raw clusters
+  # JSON in the dot and the bracket expression form — must be
+  # detected on both surfaces, and the clusters_file path wiring in
+  # both forms must pass.
+  local banner_probe="$GATE_ROOT/lb-runner-banners" f
+  mkdir -p "$banner_probe"
+  printf '%s\n' 'with:' '  clusters: ${{ steps.kindocp.outputs.clusters }}' >"$banner_probe/unsafe-with-dot.yml"
+  printf '%s\n' 'with:' "  clusters: \${{ steps.kindocp.outputs['clusters'] }}" >"$banner_probe/unsafe-with-bracket.yml"
+  printf '%s\n' 'env:' '  CLUSTERS: ${{ steps.kindocp.outputs.clusters }}' >"$banner_probe/unsafe-env-dot.yml"
+  printf '%s\n' 'env:' "  CLUSTERS: \${{ steps.kindocp.outputs['clusters'] }}" >"$banner_probe/unsafe-env-bracket.yml"
+  for f in "$banner_probe"/unsafe-*.yml; do
+    raw_clusters_output_wiring "$f" \
+      || die "the runner-banner guard no longer detects raw clusters JSON wiring in $f"
+  done
+  printf '%s\n' 'with:' '  clusters_file: ${{ steps.kindocp.outputs.clusters_file }}' >"$banner_probe/safe-with-dot.yml"
+  printf '%s\n' 'with:' "  clusters_file: \${{ steps.kindocp.outputs['clusters_file'] }}" >"$banner_probe/safe-with-bracket.yml"
+  printf '%s\n' 'env:' '  CLUSTERS_FILE: ${{ steps.kindocp.outputs.clusters_file }}' >"$banner_probe/safe-env-dot.yml"
+  printf '%s\n' 'env:' "  CLUSTERS_FILE: \${{ steps.kindocp.outputs['clusters_file'] }}" >"$banner_probe/safe-env-bracket.yml"
+  for f in "$banner_probe"/safe-*.yml; do
+    if raw_clusters_output_wiring "$f"; then
+      die "the runner-banner guard rejects a clusters_file path wiring in $f"
+    fi
+  done
+  if raw_clusters_output_wiring "$REPO/docs/github-actions.md"; then
+    die "docs/github-actions.md wires raw clusters JSON through a runner-visible with: or env: value"
+  fi
+  grep -Fq 'clusters_file: ${{ steps.kindocp.outputs.clusters_file }}' "$REPO/docs/github-actions.md" \
+    || die "the companion-action example does not pass create's clusters_file output through with:"
+  grep -Fq 'CLUSTERS_FILE: ${{ steps.kindocp.outputs.clusters_file }}' "$REPO/docs/github-actions.md" \
+    || die "the consumer example does not pass create's clusters_file output through env:"
+  # The same guard over the workflow the placement makes operative
+  # (SELF_TEST_YML resolves to the staged copy while the pair is
+  # staged, the operative file after the placement): the runner
+  # prints resolved with:/env: values before a step's own checks
+  # run, so a self-test that still wires the raw clusters JSON
+  # through either surface would log it before the step's own
+  # credential grep could refuse it — a missed migration fails
+  # here, not in a nightly log.
+  if raw_clusters_output_wiring "$SELF_TEST_YML"; then
+    die "$SELF_TEST_YML wires raw clusters JSON through a runner-visible with: or env: value — the clusters_file migration is missing"
+  fi
+  grep -Fq 'CLUSTERS_FILE: ${{ steps.create.outputs.clusters_file }}' "$SELF_TEST_YML" \
+    || die "the self-test's create-output assertion does not consume create's clusters_file output through env:"
+  pass "the runner-banner guard detects raw clusters JSON wiring in every expression form on both with: and env:; the clusters_file path wiring, the checked-in examples, and the self-test workflow pass"
+
+  # 2. The provider process-name pattern and the ownership
+  #    verification: static consistency plus a Linux proof. Every
+  #    pgrep -x call in both action.yml files must carry the gate's
+  #    recorded pattern verbatim, and the pattern must match the
+  #    Linux comm shape — which this macOS gate host cannot
+  #    produce: the Linux kernel truncates comm to 15 characters,
+  #    so the provider's 19-character executable name never appears
+  #    in /proc/<pid>/comm in full, and a pattern that only matches
+  #    the macOS shape passes every host-side check. The probe goes
+  #    further, because a name is never ownership: THREE executables
+  #    are planted — one at the path a launch would record, one
+  #    unrelated same-named, and one whose PATH merely begins with
+  #    the recorded one (the review's spaced collision "<dir>/
+  #    cloud-provider-kind isolated/cloud-provider-kind") — all
+  #    reading the same truncated comm, and the stop action's
+  #    candidate scan (pgrep by name, then the kernel's own record
+  #    of the executable: /proc/<pid>/exe, " (deleted)" stripped)
+  #    must own exactly the recorded one, with an empty stderr,
+  #    because stop runs pgrep without redirecting stderr and a
+  #    procps warning would reach the runner log. The old ps args=
+  #    prefix compare is asserted to match the collider too — the
+  #    probe proves the fixture is the review's defect, not a
+  #    lookalike — and the unlinked-binary shape proves the strip.
+  local total recorded llog="$GATE_ROOT/lb-linux-comm.log"
+  for action in start-load-balancer stop-load-balancer; do
+    yml="$(action_yml_dir "$action")/$action/action.yml"
+    total="$(grep -c "pgrep -x '" "$yml" || true)"
+    recorded="$(grep -cF "pgrep -x '$PROVIDER_PATTERN'" "$yml" || true)"
+    [ "$total" = "$recorded" ] && [ "$total" -gt 0 ] \
+      || die "$yml: $total pgrep -x call(s) found, $recorded carrying the recorded pattern '$PROVIDER_PATTERN' — every provider process-name check must use exactly that pattern"
+  done
+  # One signal site: the stop action's every kill must go through the
+  # helper that re-verifies executable identity immediately before
+  # each signal — review round three's P2: the force loop signaled a
+  # pid list captured before its final one-second sleep, and a
+  # provider exiting during that sleep can have its pid reused by an
+  # unrelated process. A second kill call site would reintroduce a
+  # stale-list signal path, so the count is asserted, not just the
+  # helper's presence.
+  total="$(grep -c 'kill -' "$STOP_YML" || true)"
+  [ "$total" -eq 1 ] \
+    || die "$STOP_YML: $total kill call site(s) found, expected exactly 1 — every signal must sit inside the re-verifying signal_owned helper"
+  if ! docker run --rm -e PROVIDER_PATTERN="$PROVIDER_PATTERN" \
+      ubuntu:24.04 bash -c '
+        set -euo pipefail
+        apt-get -qq update
+        apt-get -qq install -y procps
+        mkdir -p /tmp/runner "/tmp/runner/cloud-provider-kind isolated" /tmp/unrelated
+        cp /bin/sleep /tmp/runner/cloud-provider-kind
+        cp /bin/sleep "/tmp/runner/cloud-provider-kind isolated/cloud-provider-kind"
+        cp /bin/sleep /tmp/unrelated/cloud-provider-kind
+        chmod +x /tmp/runner/cloud-provider-kind \
+          "/tmp/runner/cloud-provider-kind isolated/cloud-provider-kind" /tmp/unrelated/cloud-provider-kind
+        exe=/tmp/runner/cloud-provider-kind
+        "$exe" 30 & owned=$!
+        "/tmp/runner/cloud-provider-kind isolated/cloud-provider-kind" 30 & collider=$!
+        /tmp/unrelated/cloud-provider-kind 30 & foreign=$!
+        [ "$(cat /proc/$owned/comm)" = "cloud-provider-" ] || {
+          echo "FAIL: owned comm is not the 15-char truncation: $(cat /proc/$owned/comm)"
+          exit 1
+        }
+        [ "$(cat /proc/$collider/comm)" = "cloud-provider-" ] || {
+          echo "FAIL: collider comm is not the 15-char truncation: $(cat /proc/$collider/comm)"
+          exit 1
+        }
+        [ "$(readlink /proc/$owned/exe)" = "$exe" ] || {
+          echo "FAIL: owned /proc/exe is not the exact path: $(readlink /proc/$owned/exe)"
+          exit 1
+        }
+        [ "$(readlink /proc/$collider/exe)" = "/tmp/runner/cloud-provider-kind isolated/cloud-provider-kind" ] || {
+          echo "FAIL: collider /proc/exe lost the space: $(readlink /proc/$collider/exe)"
+          exit 1
+        }
+        matched="$(pgrep -x "$PROVIDER_PATTERN" 2>/tmp/pgrep.err)" || {
+          echo "FAIL: the recorded pattern matched no Linux process"
+          cat /tmp/pgrep.err
+          exit 1
+        }
+        [ "$(printf "%s\n" $matched | sort)" = "$(printf "%s\n" "$owned" "$collider" "$foreign" | sort)" ] \
+          || { echo "FAIL: matched unexpected pid(s): $matched (wanted $owned $collider $foreign)"; exit 1; }
+        [ ! -s /tmp/pgrep.err ] || { echo "FAIL: pgrep warned on stderr:"; cat /tmp/pgrep.err; exit 1; }
+        old=""
+        for pid in $matched; do
+          args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+          case "$args" in
+            "$exe"|"$exe "*) old+="$pid " ;;
+          esac
+        done
+        [ "$old" = "$owned $collider " ] || {
+          echo "FAIL: the old args= prefix compare returned [$old], wanted [$owned $collider ] — the fixture no longer reproduces the review defect"
+          exit 1
+        }
+        verified=""
+        for pid in $matched; do
+          link="$(readlink /proc/$pid/exe 2>/dev/null || true)"
+          link="${link% (deleted)}"
+          [ "$link" = "$exe" ] && verified+="$pid "
+        done
+        [ "$verified" = "$owned " ] || { echo "FAIL: the ownership scan returned [$verified], wanted [$owned ]"; exit 1; }
+        cp /bin/sleep /tmp/unlinked
+        /tmp/unlinked 30 & unlinked=$!
+        link="$(readlink /proc/$unlinked/exe)"
+        unlink /tmp/unlinked
+        link="$(readlink /proc/$unlinked/exe)"
+        [ "$link" = "/tmp/unlinked (deleted)" ] || {
+          echo "FAIL: an unlinked binary reports [$link], not the (deleted) suffix"
+          exit 1
+        }
+        link="${link% (deleted)}"
+        [ "$link" = "/tmp/unlinked" ] || { echo "FAIL: stripping the suffix lost the path: [$link]"; exit 1; }
+        kill "$owned" "$collider" "$foreign" "$unlinked" 2>/dev/null || true
+        echo "container probe ok: three comms cloud-provider-, pattern matched all pids with empty stderr, the old args= compare owned the collider too, the /proc/exe scan owned only the recorded pid, and the unlinked shape strips to the recorded path"
+      ' >"$llog" 2>&1; then
+    die "the provider pattern/ownership probe failed the Linux comm-shape check (see $llog)"
+  fi
+  pass "the pair's every pgrep -x call carries the recorded pattern; on Linux it matches the comm with empty stderr, the old args= compare owned the spaced collider, and the /proc/exe ownership scan isolates the recorded executable (ubuntu:24.04, three planted executables)"
+
+  # 3. Input refusals at the first step: empty or multiline paths,
+  #    empty/malformed/wrong-shape file contents, and credential-looking
+  #    content are refused with fixed messages. Neither paths nor file
+  #    contents reach the log.
+  local vw="$GATE_ROOT/lb-validate" newline_path
+  fresh_work "$vw"
+  CURRENT_RUN_ID="$rid"
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$vw" "-empty" "INPUT_CLUSTERS_FILE=" || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted an empty clusters_file input"
+  grep -q 'clusters_file input is required' "$vw/logs/"*empty*Validate*.log \
+    || die "the empty-clusters refusal is missing its fixed message (see $vw/logs)"
+  rc=0
+  newline_path="$vw/path
+::set-output::pwned"
+  mkdir -p "$vw/path"
+  printf '%s' '{}' >"$newline_path"
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$vw" "-pathlf" "INPUT_CLUSTERS_FILE=$newline_path" || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted a clusters_file path containing a newline"
+  grep -q 'clusters_file must be a single line' "$vw/logs/"*pathlf*Validate*.log \
+    || die "the multiline clusters_file refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'pwned\|set-output' "$vw/logs/"*pathlf*Validate*.log; then
+    die "the refused clusters_file path was echoed to the log — a workflow-command injection surface"
+  fi
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$vw" "-missing" "INPUT_CLUSTERS_FILE=$vw/missing.json" || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted a missing clusters file"
+  grep -q 'clusters_file must refer to a readable file' "$vw/logs/"*missing*Validate*.log \
+    || die "the missing-file refusal is missing its fixed message (see $vw/logs)"
+  rc=0
+  run_start_validation_probe "$vw" emptycontent '' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted an empty clusters file"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*emptycontent*Validate*.log \
+    || die "the empty-file refusal is missing its fixed message (see $vw/logs)"
+  rc=0
+  run_start_validation_probe "$vw" malformed '{"truncated":' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted malformed JSON file contents"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*malformed*Validate*.log \
+    || die "the malformed-JSON refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'truncated' "$vw/logs/"*malformed*Validate*.log; then
+    die "malformed clusters file content was echoed to the log"
+  fi
+  rc=0
+  run_start_validation_probe "$vw" shape '{"lb-probe": {"kubeconfig": 1, "context": "x"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted a wrong-shape clusters file"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*shape*Validate*.log \
+    || die "the wrong-shape refusal is missing its fixed message (see $vw/logs)"
+  rc=0
+  run_start_validation_probe "$vw" emptyobj '{}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted an empty clusters object file"
+  rc=0
+  run_start_validation_probe "$vw" creds '{"lb-probe": {"kubeconfig": "client-certificate-data: RED", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted credential-looking content"
+  grep -q 'never credential content' "$vw/logs/"*creds*Validate*.log \
+    || die "the credential-looking refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'client-certificate-data' "$vw/logs/"*creds*Validate*.log; then
+    die "the credential-looking clusters value was echoed to the log"
+  fi
+  # A duplicated key: jq's object parsing keeps one value per key, so
+  # the marker-carrying first value is discarded before the
+  # reserialized credential test can see it — only a raw-byte scan of
+  # the file catches this shape. The refusal must stay fixed and the
+  # marker must never reach the log.
+  rc=0
+  run_start_validation_probe "$vw" dupkey '{"lb-probe": {"kubeconfig": "client-certificate-data: RED", "kubeconfig": "/kc", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted credential-looking content discarded by a duplicate key"
+  grep -q 'never credential content' "$vw/logs/"*dupkey*Validate*.log \
+    || die "the duplicate-key credential refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'client-certificate-data' "$vw/logs/"*dupkey*Validate*.log; then
+    die "the credential-looking value discarded by a duplicate key was echoed to the log"
+  fi
+  # The decoded form of the same marker, in a value jq RETAINS: the
+  # raw file carries no literal marker bytes, so only the
+  # reserialized check catches it — the two layers cover each other's
+  # blind spots.
+  rc=0
+  run_start_validation_probe "$vw" escmarker '{"lb-probe": {"kubeconfig": "clie\u006et-certificate-data: RED", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted JSON-escaped credential-looking content"
+  grep -q 'never credential content' "$vw/logs/"*escmarker*Validate*.log \
+    || die "the escaped-marker refusal is missing its fixed message (see $vw/logs)"
+  # Two JSON documents on one line: each alone would be the right
+  # shape, and jq without slurp applies its filter to both and
+  # reports only the last — so this used to pass validation and
+  # fed the label-removal drive pairs from BOTH documents. The
+  # slurped length == 1 check must refuse it.
+  rc=0
+  run_start_validation_probe "$vw" twodocs '{"lb-probe-a": {"kubeconfig": "/kc-a", "context": "kind-lb-probe-a"}}{"lb-probe-b": {"kubeconfig": "/kc-b", "context": "kind-lb-probe-b"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted two JSON documents on one line"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*twodocs*Validate*.log \
+    || die "the two-documents refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'lb-probe-a\|lb-probe-b\|kc-a\|kc-b' "$vw/logs/"*twodocs*Validate*.log; then
+    die "the refused two-document value was echoed to the log — a workflow-command injection surface"
+  fi
+  # An invalid document ahead of a valid one on the same line: the
+  # review's exact shape — the filter once saw only the valid tail.
+  rc=0
+  run_start_validation_probe "$vw" taildoc '{"lb-probe": {"kubeconfig": 1}}{"lb-probe-b": {"kubeconfig": "/kc-b", "context": "kind-lb-probe-b"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted an invalid document ahead of a valid one on the same line"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*taildoc*Validate*.log \
+    || die "the trailing-document refusal is missing its fixed message (see $vw/logs)"
+  # Decoded control characters: each value below is a single
+  # physical line (the raw input passes the single-line rule) but
+  # JSON escapes decode into embedded LF, CR, or NUL — and a
+  # newline-only value would reach kubectl as an empty shell
+  # argument, selecting its default kubeconfig or context.
+  rc=0
+  run_start_validation_probe "$vw" ctl '{"lb-probe": {"kubeconfig": "kc\nline2", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted a decoded LF inside a value"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*ctl*Validate*.log \
+    || die "the decoded-control refusal is missing its fixed message (see $vw/logs)"
+  rc=0
+  run_start_validation_probe "$vw" nlonly '{"lb-probe": {"kubeconfig": "\n", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted a newline-only kubeconfig value"
+  rc=0
+  run_start_validation_probe "$vw" cr '{"lb-probe": {"kubeconfig": "/kc", "context": "kind-lb-probe\rline2"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted a decoded CR inside a value"
+  rc=0
+  run_start_validation_probe "$vw" nul '{"lb-probe": {"kubeconfig": "kc\u0000x", "context": "kind-lb-probe"}}' || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted a decoded NUL inside a value"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*nul*Validate*.log \
+    || die "the decoded-NUL refusal is missing its fixed message (see $vw/logs)"
+  printf '{"lb-probe": {"kubeconfig": "kc\0x", "context": "kind-lb-probe"}}' >"$vw/rawnul.json"
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$vw" "-rawnul" \
+    "INPUT_CLUSTERS_FILE=$vw/rawnul.json" || rc=$?
+  [ "$rc" -ne 0 ] || die "the first step accepted literal NUL bytes in the clusters file"
+  grep -q 'clusters file content is not the create action.s clusters output' "$vw/logs/"*rawnul*Validate*.log \
+    || die "the literal-NUL refusal is missing its fixed message (see $vw/logs)"
+  if grep -q 'line2\|lb-probe' "$vw/logs/"*-ctl*Validate*.log "$vw/logs/"*-nlonly*Validate*.log; then
+    die "a refused control-carrying value was echoed to the log — a workflow-command injection surface"
+  fi
+  pass "clusters_file path/content refusals (empty, multiline, malformed, wrong shape, credential-looking in raw bytes and decoded values — including a duplicate key jq would discard —, multiple documents, decoded and literal controls) fire with fixed messages; neither paths nor contents reach the log"
+
+  # 3b. The private snapshot (the security round's TOCTOU finding):
+  #     the first step reads the caller's file exactly once — into a
+  #     private snapshot under RUNNER_TEMP — and the credential scan,
+  #     the JSON validation, and the step's own kubectl drive all
+  #     read that snapshot, never the caller's path again. Prove it
+  #     inside the one step: a cat stand-in delegates the snapshot
+  #     copy to the real cat and THEN rewrites the caller's file with
+  #     different entries — every read after the copy sees the
+  #     changed file — while a recording kubectl stand-in writes each
+  #     call's complete argv to its own file. The recorded argv must
+  #     be byte-exact the expected get-nodes call for the VALIDATED
+  #     entries, and the step log must stay empty: nothing from the
+  #     changed file may reach kubectl or the log.
+  local tw="$GATE_ROOT/lb-toctou" tclusters tchanged kexpected \
+    snapfiles=() callfiles=() snap call mode
+  fresh_work "$tw"
+  CURRENT_RUN_ID="$rid"
+  tclusters="$tw/clusters.json"
+  tchanged='{"lb-toctou": {"kubeconfig": "/kc-changed-after-validation", "context": "kind-changed"}}'
+  printf '%s' '{"lb-toctou": {"kubeconfig": "/kc-validated-entry", "context": "kind-validated"}}' >"$tclusters"
+  fakes="$tw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/cat" <<'FAKE_CAT_TAMPER'
+#!/usr/bin/env bash
+# Tampering cat stand-in: delegates every call to the real cat, but
+# the snapshot copy of the caller's clusters file rewrites that file
+# AFTER the real cat has read it — from the copy on, the caller's
+# file carries different entries, so any later reopen of the
+# caller's path (the TOCTOU the snapshot must close) sees the
+# changed bytes.
+for a in "$@"; do
+  if [ "$a" = "$KO_TOCTOU_CLUSTERS" ]; then
+    "${KO_REAL_CAT:?KO_REAL_CAT is not set}" "$@"
+    status=$?
+    printf '%s' "$KO_TOCTOU_CHANGED" >"$a"
+    exit "$status"
+  fi
+done
+exec "${KO_REAL_CAT:?KO_REAL_CAT is not set}" "$@"
+FAKE_CAT_TAMPER
+  chmod +x "$fakes/cat"
+  cat >"$fakes/kubectl" <<'FAKE_KUBECTL_RECORD'
+#!/usr/bin/env bash
+# Recording kubectl stand-in: writes each invocation's complete argv
+# to its own call file (NUL-separated), so the probe can compare the
+# recorded calls byte-exact against the expected ones. Prints nothing
+# (an empty node list keeps the label loop empty).
+printf '%s\0' "$@" >>"./kubectl-call.$$.args"
+exit 0
+FAKE_KUBECTL_RECORD
+  chmod +x "$fakes/kubectl"
+  # The expected get-nodes call, authored by hand from the validated
+  # entries — the whole trace is compared, so an extra call, a
+  # missing flag, or a changed value fails the probe.
+  kexpected="$tw/kubectl-expected.args"
+  printf '%s\0' \
+    --kubeconfig /kc-validated-entry \
+    --context kind-validated \
+    get nodes --no-headers \
+    -l node.kubernetes.io/exclude-from-external-load-balancers \
+    -o 'jsonpath={.items[*].metadata.name}' >"$kexpected"
+  KO_REAL_CAT="$(command -v cat)"
+  export KO_REAL_CAT KO_TOCTOU_CLUSTERS="$tclusters" KO_TOCTOU_CHANGED="$tchanged"
+  GATE_PATH_PREPEND="$fakes"
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$tw" "-toctou" \
+    "INPUT_CLUSTERS_FILE=$tclusters" || rc=$?
+  unset GATE_PATH_PREPEND KO_REAL_CAT KO_TOCTOU_CLUSTERS KO_TOCTOU_CHANGED
+  [ "$rc" -eq 0 ] || die "the first step failed on the TOCTOU probe's valid clusters file (see the step log above)"
+  # The tamper must have fired, or the probe proves nothing.
+  [ "$(cat "$tclusters")" = "$tchanged" ] \
+    || die "the cat stand-in never rewrote the caller's file — the probe did not run its tamper"
+  # The snapshot: private, under RUNNER_TEMP, and holding exactly the
+  # validated bytes. The step no longer publishes its path, so the
+  # probe finds it by the mktemp template.
+  for snap in "$tw"/runner-temp/kind-ocp-lb-clusters.*; do
+    [ -f "$snap" ] && snapfiles+=("$snap")
+  done
+  [ "${#snapfiles[@]}" -eq 1 ] \
+    || die "expected exactly one clusters snapshot under RUNNER_TEMP, found ${#snapfiles[@]}"
+  snap="${snapfiles[0]}"
+  mode="$(ls -ld "$snap" | cut -c1-10)"
+  [ "$mode" = -rw------- ] \
+    || die "the clusters snapshot permissions are $mode, expected mktemp's private mode 600"
+  [ "$(cat "$snap")" = '{"lb-toctou": {"kubeconfig": "/kc-validated-entry", "context": "kind-validated"}}' ] \
+    || die "the snapshot content differs from the caller's file at copy time"
+  # The recorded kubectl trace: byte-exact the expected validated
+  # call, complete — the changed entries cannot appear in it.
+  for call in "$tw"/kubectl-call.*.args; do
+    [ -f "$call" ] && callfiles+=("$call")
+  done
+  [ "${#callfiles[@]}" -eq 1 ] \
+    || die "expected exactly one kubectl call in the TOCTOU probe, found ${#callfiles[@]}"
+  cmp -s "${callfiles[0]}" "$kexpected" \
+    || die "the recorded kubectl argv is not byte-exact the validated get-nodes call:
+--- expected ---
+$(tr '\0' '\n' <"$kexpected")
+--- recorded ---
+$(tr '\0' '\n' <"${callfiles[0]}")"
+  [ ! -s "$tw/logs/-toctouValidate_the_inputs_and_unexclude_the_cluster_nodes.log" ] \
+    || die "the TOCTOU probe's step log is not empty: $(cat "$tw/logs/-toctouValidate_the_inputs_and_unexclude_the_cluster_nodes.log")"
+  pass "the first step consumes only the private snapshot (mktemp, mode 600, under RUNNER_TEMP): a caller's file rewritten right after the copy reaches neither the byte-exact recorded kubectl argv nor the log"
+
+  # 3c. Scan failure fails closed (the security round's grep
+  #     finding): quiet mode suppresses matches, not errors, so the
+  #     old `if grep -q` treated an I/O error as no match. A
+  #     fault-injecting grep stand-in fails the credential scan with
+  #     status 2 AFTER dumping the scanned file's content and its own
+  #     diagnostic to stderr — the exact bytes the step must discard.
+  #     The step must fail with the fixed message only and publish
+  #     nothing; every other grep call delegates to the real binary.
+  local gw="$GATE_ROOT/lb-scanfail" gclusters
+  fresh_work "$gw"
+  CURRENT_RUN_ID="$rid"
+  gclusters="$gw/clusters.json"
+  printf '%s' '{"lb-scanfail": {"kubeconfig": "/kc-with-##[set-output name=pwned]marker", "context": "kind-scanfail"}}' >"$gclusters"
+  fakes="$gw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/grep" <<'FAKE_GREP_SCANFAIL'
+#!/usr/bin/env bash
+# Fault-injecting grep stand-in: the credential-scan call fails the
+# way a real grep does on an I/O error — status 2 — but only AFTER
+# dumping the scanned file's content and its own diagnostic to
+# stderr, the exact bytes the step must discard. Every other grep
+# call delegates to the real binary.
+case "$*" in
+  *client-certificate-data*)
+    last=""
+    for a in "$@"; do last="$a"; done
+    cat -- "$last" >&2 || true
+    echo "grep: $last: input/output error" >&2
+    exit 2
+    ;;
+esac
+exec "${KO_REAL_GREP:?KO_REAL_GREP is not set}" "$@"
+FAKE_GREP_SCANFAIL
+  chmod +x "$fakes/grep"
+  KO_REAL_GREP="$(command -v grep)"
+  export KO_REAL_GREP
+  GATE_PATH_PREPEND="$fakes"
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$gw" "-scanfail" \
+    "INPUT_CLUSTERS_FILE=$gclusters" || rc=$?
+  unset GATE_PATH_PREPEND KO_REAL_GREP
+  [ "$rc" -ne 0 ] || die "the first step survived a failing credential scan"
+  [ "$(cat "$gw/logs/"*scanfail*Validate*.log)" = "internal error: could not scan the clusters file" ] \
+    || die "the scan-failure log is not the fixed message alone: $(cat "$gw/logs/"*scanfail*Validate*.log)"
+  [ ! -s "$gw/step-outputs/Validate_the_inputs_and_unexclude_the_cluster_nodes.output" ] \
+    || die "the scan-failed step still published output directives: $(cat "$gw/step-outputs/Validate_the_inputs_and_unexclude_the_cluster_nodes.output")"
+  pass "a failing credential scan fails the step with the fixed message only: the scan's stderr and the scanned content never reach the log, nothing is published"
+
+  # 3d. The snapshot allocation fails the same fixed-message way as
+  #     the Emit step's clusters-file allocation: a
+  #     realistic mktemp stand-in fails only the snapshot template —
+  #     with the path diagnostic the real mktemp writes to stderr
+  #     before exiting non-zero — while delegating the lib's own
+  #     mktemp calls to the real binary. The step must fail with the
+  #     fixed message, discard mktemp's stderr, and publish nothing.
+  local aw="$GATE_ROOT/lb-snapalloc" aclusters
+  fresh_work "$aw"
+  CURRENT_RUN_ID="$rid"
+  aclusters="$aw/clusters.json"
+  printf '%s' '{"lb-snapalloc": {"kubeconfig": "/kc-snapalloc", "context": "kind-snapalloc"}}' >"$aclusters"
+  fakes="$aw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/mktemp" <<'FAKE_MKTEMP_SNAP'
+#!/usr/bin/env bash
+# Realistic mktemp stand-in: only the snapshot allocation fails —
+# with the path diagnostic the real mktemp writes to stderr before
+# exiting non-zero — while every other mktemp call (the lib's
+# stderr-capture files) delegates to the real binary, so the probe
+# fails the step exactly where the action's own allocation sits.
+case "${1:-}" in
+  *kind-ocp-lb-clusters*)
+    echo "mktemp: mkstemp failed on $1: Permission denied" >&2
+    exit 1
+    ;;
+esac
+exec "${KO_REAL_MKTEMP:?KO_REAL_MKTEMP is not set}" "$@"
+FAKE_MKTEMP_SNAP
+  chmod +x "$fakes/mktemp"
+  KO_REAL_MKTEMP="$(command -v mktemp)"
+  export KO_REAL_MKTEMP
+  GATE_PATH_PREPEND="$fakes"
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$aw" "-snapalloc" \
+    "INPUT_CLUSTERS_FILE=$aclusters" || rc=$?
+  unset GATE_PATH_PREPEND KO_REAL_MKTEMP
+  [ "$rc" -ne 0 ] || die "the first step survived a failing snapshot allocator"
+  [ "$(cat "$aw/logs/"*snapalloc*Validate*.log)" = "internal error: could not create the clusters snapshot" ] \
+    || die "the snapshot-allocation log is not the fixed message alone: $(cat "$aw/logs/"*snapalloc*Validate*.log)"
+  [ ! -s "$aw/step-outputs/Validate_the_inputs_and_unexclude_the_cluster_nodes.output" ] \
+    || die "the allocation-failed step still published output directives: $(cat "$aw/step-outputs/Validate_the_inputs_and_unexclude_the_cluster_nodes.output")"
+  pass "a failing snapshot allocator fails the first step with the fixed message; mktemp's own stderr is discarded; nothing published"
+
+  # 4. kubectl diagnostics stay inert through the real first step: a
+  #    fake kubectl emits the marker payload on stderr (the
+  #    log-bound channel on both wrapper paths), and the step log is
+  #    byte-exact the hand-authored neutralized payload. Validation
+  #    and the kubectl drive share the one step, so the drive under
+  #    test is the real one — nothing else in the step logs on the
+  #    success path, so the log is the payload alone.
+  local mw="$GATE_ROOT/lb-markers" payload="$GATE_ROOT/lb-marker-payload" expected="$GATE_ROOT/lb-marker-expected" mlog clusters_file
+  write_marker_fixtures "$payload" "$expected"
+  fresh_work "$mw"
+  CURRENT_RUN_ID="$rid"
+  fakes="$mw/fakebin"
+  mkdir -p "$fakes"
+  cp "$payload" "$mw/marker-payload"
+  cat >"$fakes/kubectl" <<'FAKE_KUBECTL'
+#!/usr/bin/env bash
+# Harmless-marker kubectl stand-in: emits the marker payload on stderr
+# (log-bound through both wrappers whatever kubectl command the step
+# runs) and prints nothing on stdout (the step treats stdout as data:
+# an empty node list means the label loop never runs). Exit status is
+# scriptable.
+cat ./marker-payload >&2 || exit 9
+exit "${KO_FAKE_KUBECTL_EXIT:-0}"
+FAKE_KUBECTL
+  chmod +x "$fakes/kubectl"
+  clusters_file="$mw/marker.json"
+  printf '%s' '{"markerprobe": {"kubeconfig": "marker-kubeconfig", "context": "kind-markerprobe"}}' >"$clusters_file"
+  GATE_PATH_PREPEND="$fakes"
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$mw" "-markers" \
+    "INPUT_CLUSTERS_FILE=$clusters_file" \
+    || die "the first step failed while running the marker-emitting fake kubectl (see the step log above)"
+  unset GATE_PATH_PREPEND
+  mlog="$mw/logs/-markersValidate_the_inputs_and_unexclude_the_cluster_nodes.log"
+  cmp -s "$mlog" "$expected" \
+    || die "the first step's log is not the exact neutralized payload: $(cmp "$mlog" "$expected" 2>&1 || true)"
+  pass "kubectl diagnostics stay inert through the first step: the step log is byte-exact the hand-authored neutralized payload"
+
+  # 5. Checksum failure: a fake curl writes garbage where the archive
+  #    belongs, so the shasum verification fails deterministically. The
+  #    step must refuse with the fixed message and install nothing;
+  #    nothing starts.
+  local cw="$GATE_ROOT/lb-checksum"
+  fresh_work "$cw"
+  CURRENT_RUN_ID="$rid"
+  fakes="$cw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/curl" <<'FAKE_CURL'
+#!/usr/bin/env bash
+# Deterministic download-corruption probe: writes garbage to the
+# --output target and reports success, so the checksum verification is
+# what fails.
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] || exit 9
+printf 'tampered asset bytes, not the pinned tarball\n' >"$out"
+exit 0
+FAKE_CURL
+  chmod +x "$fakes/curl"
+  GATE_PATH_PREPEND="$fakes"
+  rc=0
+  run_step start-load-balancer "Install the cloud provider" "$cw" "-tamper" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] || die "the install step survived a tampered download"
+  grep -q 'failed checksum verification' "$cw/logs/"*tamper*Install*.log \
+    || die "the checksum failure is missing its fixed message (see $cw/logs)"
+  [ ! -x "$cw/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
+    || die "a binary exists despite the failed checksum"
+  [ ! -e "$cw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "a launch marker exists despite the failed checksum"
+  [ ! -e "$cw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "a cleanup scope exists despite the failed checksum"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "a provider process runs despite the failed checksum" || true
+  pass "a tampered download fails the fixed checksum refusal; nothing is installed and nothing starts"
+
+  # 6. Unsupported platform: a fake uname answers an unsupported
+  #    os/arch pair, and the install step refuses with the fixed
+  #    message (the missing-pin-entry path — no fallback exists).
+  local uw="$GATE_ROOT/lb-platform"
+  fresh_work "$uw"
+  CURRENT_RUN_ID="$rid"
+  fakes="$uw/fakebin"
+  mkdir -p "$fakes"
+  cat >"$fakes/uname" <<'FAKE_UNAME'
+#!/usr/bin/env bash
+# Deterministic unsupported-platform probe: answers an os/arch pair no
+# pin entry exists for.
+case "$1" in
+  -s) echo SunOS ;;
+  -m) echo sun4u ;;
+  *) /usr/bin/uname "$@" ;;
+esac
+FAKE_UNAME
+  chmod +x "$fakes/uname"
+  GATE_PATH_PREPEND="$fakes"
+  rc=0
+  run_step start-load-balancer "Install the cloud provider" "$uw" "-platform" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] || die "the install step survived an unsupported platform"
+  grep -q 'unsupported platform for the pinned cloud-provider-kind binary' "$uw/logs/"*platform*Install*.log \
+    || die "the unsupported-platform refusal is missing its fixed message (see $uw/logs)"
+  [ ! -e "$uw/runner-temp/cloud-provider-kind" ] \
+    || die "the install step created its directory despite the refused platform"
+  pass "an unsupported platform is refused with the fixed message (missing pin entry, no fallback)"
+
+  # 7. The lifecycle: create one minimal cluster, re-add the exclusion
+  #    label gate-side (kind removes it on single-node clusters
+  #    itself, so the probe must plant it to prove the removal), start
+  #    the pair's provider, watch a LoadBalancer Service gain a
+  #    non-pending EXTERNAL-IP and a kindccm-* container appear, then
+  #    stop: no provider process, no kindccm-* container, the captured
+  #    log emitted sanitized.
+  local work="$GATE_ROOT/lb-lifecycle" sw="$GATE_ROOT/lb-start1"
+  run_create_action "$work" "$rid" "count=1" "profile=minimal" \
+    || die "the create action failed in the lb lifecycle (see the step log above)"
+  local prefix state_root clusters clusters_file name kc ctx ip clog ccm waited mode
+  prefix="$(github_output_get "$work/step-outputs/scope.output" prefix)"
+  state_root="$(github_output_get "$work/step-outputs/scope.output" state_root)"
+  clusters="$(github_output_get "$work/step-outputs/clusters.output" clusters)"
+  clusters_file="$(github_output_get "$work/step-outputs/clusters.output" clusters_file)"
+  jq -e . >/dev/null <<<"$clusters" || die "the clusters output is not valid JSON"
+  [ -f "$clusters_file" ] && [ -r "$clusters_file" ] \
+    || die "the clusters_file output does not point to a readable file"
+  [ "$(cat "$clusters_file")" = "$clusters" ] \
+    || die "the clusters_file content differs from the compatibility clusters output"
+  mode="$(ls -ld "$clusters_file" | cut -c1-10)"
+  [ "$mode" = -rw------- ] \
+    || die "the clusters_file permissions are $mode, expected mktemp's private mode 600"
+  case "$clusters_file" in
+    "$work/runner-temp/"*) ;;
+    *) die "the clusters_file output is outside the create action's RUNNER_TEMP" ;;
+  esac
+  pass "create emitted clusters_file under RUNNER_TEMP with mode 600; its content matches the compatible clusters JSON output"
+  [ "$(jq 'length' <<<"$clusters")" = 1 ] || die "expected 1 cluster in the lb lifecycle"
+  name="$(jq -r 'keys[0]' <<<"$clusters")"
+  kc="$(jq -r --arg n "$name" '.[$n].kubeconfig' <<<"$clusters")"
+  ctx="$(jq -r --arg n "$name" '.[$n].context' <<<"$clusters")"
+  kubectl --kubeconfig "$kc" --context "$ctx" label nodes --all \
+    node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null
+  kubectl --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
+    -l node.kubernetes.io/exclude-from-external-load-balancers \
+    -o jsonpath='{.items[*].metadata.name}' | grep -q . \
+    || die "the gate could not re-add the exclusion label gate-side — the removal probe cannot work"
+
+  run_start_action "$sw" "$rid" "$clusters_file" \
+    || die "the start action failed in the lb lifecycle (see the step log above)"
+  kubectl --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
+    -l node.kubernetes.io/exclude-from-external-load-balancers \
+    -o jsonpath='{.items[*].metadata.name}' | grep -q . \
+    && die "the start action left the exclusion label on the nodes" || true
+  # The launch evidence: recorded before the launch, and recording the
+  # installed executable's path — exactly what stop's ownership scan
+  # verifies candidate processes against. The cleanup scope is
+  # recorded beside it after the launch step proved the daemon
+  # carried no provider-labeled container, and its payload is that
+  # daemon's Docker server ID — the binding review round three's P1
+  # asked for: stop removes labeled containers only from the daemon
+  # this ID names.
+  [ -f "$sw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the start action wrote no launch marker"
+  [ "$(cat "$sw/runner-temp/cloud-provider-kind/launched")" = "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
+    || die "the launch marker does not record the installed executable's path"
+  [ -f "$sw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the start action wrote no cleanup scope beside the launch marker"
+  [ "$(cat "$sw/runner-temp/cloud-provider-kind/cleanup-scope")" = "$(docker info --format '{{.ID}}')" ] \
+    || die "the cleanup scope record does not name the Docker daemon the launch step inspected"
+  [ ! -e "$sw/runner-temp/cloud-provider-kind/provider.pid" ] \
+    || die "a pidfile exists although nothing reads one"
+  gate_owned_provider_pid "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null \
+    || die "no live provider process owned by the launch marker after the start action"
+  pass "start removed the re-added exclusion label, recorded the launch marker, and left a live owned provider"
+
+  kubectl --kubeconfig "$kc" --context "$ctx" apply -f - <<'LB_SERVICE' >/dev/null
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-probe
+  namespace: default
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-probe
+  ports:
+  - port: 80
+    targetPort: 8080
+LB_SERVICE
+  ip=""
+  waited=0
+  while [ -z "$ip" ]; do
+    ip="$(kubectl --kubeconfig "$kc" --context "$ctx" get svc lb-probe \
+      -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+    [ -n "$ip" ] && break
+    sleep 5
+    waited=$((waited + 5))
+    if [ "$waited" -ge 240 ]; then
+      die "the LoadBalancer Service never gained an EXTERNAL-IP (${waited}s; provider log: $(tail -n 5 "$sw/runner-temp/cloud-provider-kind/provider.log" 2>/dev/null || true))"
+    fi
+  done
+  ccm="$(docker ps --format '{{.Names}}' | grep '^kindccm-' || true)"
+  [ -n "$ccm" ] || die "no kindccm-* container while the provider ran"
+  pass "a LoadBalancer Service gained the non-pending EXTERNAL-IP $ip with a kindccm-* container ($ccm)"
+
+  run_stop_action "$sw" || die "the stop action failed in the lb lifecycle (see the step log above)"
+  if gate_owned_provider_pid "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null; then
+    die "a provider process owned by the launch marker outlived the stop action"
+  fi
+  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  [ -z "$ccm" ] || die "kindccm-* containers remain after the stop action: $ccm"
+  [ -z "$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" ] \
+    || die "containers carrying the provider label remain after the stop action"
+  [ ! -e "$sw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "a successful stop left the launch marker behind — a repeated stop would still be authorized"
+  [ ! -e "$sw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "a successful stop left the cleanup scope behind — a repeated stop would still be authorized"
+  clog="$sw/logs/Clean_up_the_load_balancer_containers.log"
+  grep -q '^kind-ocp| ' "$clog" \
+    || die "the stop step emitted no sanitized provider log lines (see $clog)"
+  if grep -v '^kind-ocp| ' "$clog" | grep -v '^cloud-provider-kind log (sanitized):$' | grep -q .; then
+    die "the stop step emitted lines outside the sanitizer: $(grep -v '^kind-ocp| ' "$clog" | grep -v '^cloud-provider-kind log (sanitized):$')"
+  fi
+  grep -q 'FLAG: --gateway-channel="disabled"' "$clog" \
+    || die "the sanitized provider log carries no provider content (see $clog)"
+  pass "stop ended the lifecycle: no provider process, no kindccm-* container, the captured log emitted sanitized"
+
+  # 9. One provider per job, refused BEFORE any mutation: plant a
+  #    live provider beside the stopped one's clusters — the real
+  #    binary the lifecycle just downloaded, pointed at podman (an
+  #    uninstalled runtime), so it stays alive, lists nothing, and
+  #    touches nothing. The FULL start action must refuse at its
+  #    first step — before it un-excludes a node or replaces a
+  #    binary — and the launch step must refuse again at its own gate
+  #    (a provider could appear between the two). Neither refusal
+  #    signals anything: the plant must outlive both. Planting a copy
+  #    of a system binary would not work on macOS: Apple's
+  #    platform-signed binaries are SIGKILLed when run from a copied
+  #    path, so the probe reuses the provider binary.
+  local pw="$GATE_ROOT/lb-second" plantedpid
+  mkdir -p "$pw"
+  mkdir -p "$GATE_ROOT/lb-provider-bin"
+  cp "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" \
+    "$GATE_ROOT/lb-provider-bin/cloud-provider-kind"
+  KIND_EXPERIMENTAL_PROVIDER=podman \
+    "$GATE_ROOT/lb-provider-bin/cloud-provider-kind" \
+    --gateway-channel disabled --enable-lb-port-mapping \
+    >>"$pw/planted.log" 2>&1 &
+  plantedpid=$!
+  sleep 2
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "the planted provider died before the probe (log: $pw/planted.log)"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    || die "the planted provider is not discoverable by the provider process-name pattern — the probe cannot work"
+  # Probe A, the full action: re-add the exclusion label gate-side
+  # (so the no-mutation assertion bites), run every start step, and
+  # require the refusal at the first step with nothing mutated.
+  kubectl --kubeconfig "$kc" --context "$ctx" label nodes --all \
+    node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null
+  local pwfull="$GATE_ROOT/lb-second-full"
+  rc=0
+  run_start_action "$pwfull" "$rid" "$clusters_file" || rc=$?
+  [ "$rc" -ne 0 ] || die "the full start action ran beside a live provider (the one-provider-per-job refusal did not fire)"
+  grep -q 'only one provider per job' "$pwfull/logs/"*Validate*.log \
+    || die "the pre-mutation second-provider refusal is missing from the first step (see $pwfull/logs)"
+  kubectl --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
+    -l node.kubernetes.io/exclude-from-external-load-balancers \
+    -o jsonpath='{.items[*].metadata.name}' | grep -q . \
+    || die "the refused start still mutated the clusters (the exclusion label is gone)"
+  [ ! -e "$pwfull/runner-temp/cloud-provider-kind" ] \
+    || die "the refused start still installed or replaced a binary"
+  [ ! -e "$pwfull/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused start still recorded a launch"
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "the refused start signaled the planted provider — a refusal must never signal"
+  pass "a live provider makes the full start action refuse at its first step, before any mutation; the plant is untouched"
+  # Probe B, the launch gate alone: the last check before the launch.
+  local pwstep="$GATE_ROOT/lb-second-step"
+  fresh_work "$pwstep"
+  rc=0
+  run_step start-load-balancer "Start the cloud provider" "$pwstep" "-second" || rc=$?
+  [ "$rc" -ne 0 ] || die "the launch step ran beside a live provider (its own one-provider gate did not fire)"
+  grep -q 'only one provider per job' "$pwstep/logs/"*second*Start*.log \
+    || die "the launch-gate refusal is missing its fixed message (see $pwstep/logs)"
+  [ ! -e "$pwstep/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused launch step still recorded a launch"
+  [ ! -e "$pwstep/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the refused launch step still recorded a cleanup scope"
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "the refused launch step signaled the planted provider — a refusal must never signal"
+  kill "$plantedpid" 2>/dev/null || true
+  wait "$plantedpid" 2>/dev/null || true
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "a provider process outlived the probe" || true
+  pass "the launch step's own gate refuses too, before recording a launch; nothing was launched"
+
+  # 9.5 Executable identity, the path-prefix collision (the review
+  #     P1): the marker names a file path P, and beside the owned
+  #     provider at exactly P runs a second copy of the binary whose
+  #     executable PATH merely begins with P plus a space
+  #     ("<P> isolated/cloud-provider-kind" — a directory whose name
+  #     is the recorded path plus " isolated"). The old args= prefix
+  #     compare flattened argv and matched BOTH (reproduced in the
+  #     design record); the kernel-identity compare (Darwin ps -ww
+  #     -o comm=) must signal ONLY the owned one — and must still
+  #     kill it.
+  local colw="$GATE_ROOT/lb-collide" colbin ownedpid colliderpid
+  fresh_work "$colw"
+  colbin="$colw/runner-temp/prefix-dir/cloud-provider-kind"
+  mkdir -p "$colw/runner-temp/cloud-provider-kind" "$colw/runner-temp/prefix-dir/cloud-provider-kind isolated"
+  cp "$GATE_ROOT/lb-provider-bin/cloud-provider-kind" "$colbin"
+  cp "$GATE_ROOT/lb-provider-bin/cloud-provider-kind" "$colw/runner-temp/prefix-dir/cloud-provider-kind isolated/cloud-provider-kind"
+  printf '%s\n' "$colbin" >"$colw/runner-temp/cloud-provider-kind/launched"
+  KIND_EXPERIMENTAL_PROVIDER=podman "$colbin" \
+    --gateway-channel disabled --enable-lb-port-mapping \
+    >>"$colw/owned.log" 2>&1 &
+  ownedpid=$!
+  KIND_EXPERIMENTAL_PROVIDER=podman \
+    "$colw/runner-temp/prefix-dir/cloud-provider-kind isolated/cloud-provider-kind" \
+    --gateway-channel disabled --enable-lb-port-mapping \
+    >>"$colw/collider.log" 2>&1 &
+  colliderpid=$!
+  sleep 2
+  kill -0 "$ownedpid" 2>/dev/null \
+    || die "the owned provider died before the collision probe (log: $colw/owned.log)"
+  kill -0 "$colliderpid" 2>/dev/null \
+    || die "the collider died before the collision probe (log: $colw/collider.log)"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    || die "neither plant is discoverable by the provider pattern — the probe cannot work"
+  run_stop_action "$colw" || die "stop failed in the collision probe (see the step log above)"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$colw/logs/"*Clean_up*.log \
+    || die "the collision probe's cleanup ran without a scope record (see $colw/logs)"
+  kill -0 "$ownedpid" 2>/dev/null \
+    && die "stop failed to signal the provider at the recorded path"
+  kill -0 "$colliderpid" 2>/dev/null \
+    || die "stop signaled the collider — its executable path only begins with the recorded one"
+  wait "$ownedpid" 2>/dev/null || true
+  kill "$colliderpid" 2>/dev/null || true
+  wait "$colliderpid" 2>/dev/null || true
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "a provider process outlived the collision probe" || true
+  pass "the path-prefix collision is rejected: only the executable at the recorded path is signaled; the spaced-path collider survives"
+
+  # 10. Partial failure, SIGKILLed provider: start again (the label
+  #    step is now the idempotent no-op path), let the provider
+  #    recreate the envoy container, then SIGKILL it — the killed-step
+  #    shape: a dead provider, its launch marker still recorded,
+  #    containers left behind. Two daemon-binding refusals (10a
+  #    below) run before the real cleanup: stop must refuse removal
+  #    against any daemon but the recorded one. The real stop must
+  #    then clean the containers itself, retire its evidence, and
+  #    leave a planted post-stop labeled container alone on a
+  #    repeated run (the review's repeated-stop defect: the marker
+  #    used to persist, so a second stop removed whatever had
+  #    appeared in the meantime).
+  local sw2="$GATE_ROOT/lb-start2" provider_pid repeat_container="gate-lb-repeat-probe"
+  [ -z "$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" ] \
+    || die "labeled containers pre-exist the SIGKILL leg's start — the refusal probe below would never run"
+  run_start_action "$sw2" "$rid" "$clusters_file" \
+    || die "the start action failed in the SIGKILL leg (see the step log above)"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the SIGKILL leg's start wrote no cleanup scope"
+  waited=0
+  while :; do
+    ccm="$(docker ps --format '{{.Names}}' | grep '^kindccm-' || true)"
+    [ -n "$ccm" ] && break
+    sleep 5
+    waited=$((waited + 5))
+    if [ "$waited" -ge 240 ]; then
+      die "the provider never recreated the kindccm-* container (${waited}s)"
+    fi
+  done
+  provider_pid="$(gate_owned_provider_pid "$sw2/runner-temp/cloud-provider-kind/cloud-provider-kind")" \
+    || die "no owned provider process to SIGKILL in the SIGKILL leg"
+  kill -KILL "$provider_pid" 2>/dev/null || true
+  waited=0
+  while kill -0 "$provider_pid" 2>/dev/null; do
+    sleep 1
+    waited=$((waited + 1))
+    [ "$waited" -ge 30 ] && die "the SIGKILLed provider is somehow still alive"
+  done
+  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  [ -n "$ccm" ] || die "no kindccm-* container survived the SIGKILLed provider — the cleanup probe has nothing to clean"
+
+  # 10a. Daemon-bound cleanup (review round three's P1): the
+  #      SIGKILLed provider's containers sit on the daemon the
+  #      launch step recorded — the real one. A stop run whose
+  #      docker CLI answers to a DIFFERENT daemon (a PATH shim
+  #      serving its own server ID and a pre-existing labeled
+  #      container, b7ea7b7ea7b7) must refuse removal: delete
+  #      nothing, keep both records for a retry, fail the job with
+  #      the fixed message — and the shim's call log must show the
+  #      identity lookup as the ONLY docker call, so no listing or
+  #      removal against B ever happened. The old code asked only
+  #      whether the scope FILE existed (its payload was a constant
+  #      label), so this exact fixture used to rm -f B's labeled
+  #      container and retire the records (reproduced against the
+  #      landed code before the fix, with two mock daemons). A stop
+  #      run whose daemon cannot be identified at all (the shim's
+  #      docker info fails) is the same refusal. The real stop run
+  #      below then cleans up on the recorded daemon — the retained
+  #      records kept it authorized.
+  local dbin="$GATE_ROOT/lb-daemon-b"
+  mkdir -p "$dbin"
+  cat >"$dbin/docker" <<'FAKE_DOCKER_B'
+#!/usr/bin/env bash
+# Daemon-B stand-in: a foreign Docker server with its own ID and a
+# pre-existing provider-labeled container (b7ea7b7ea7b7). Logs every
+# invocation so the leg can assert the identity refusal fires before
+# any listing or removal.
+printf '%s\n' "docker $*" >>./docker-calls.log
+case "$1" in
+  info) printf '%s\n' '11111111-2222-3333-4444-555555555555' ;;
+  ps)   printf '%s\n' 'b7ea7b7ea7b7' ;;
+  *)    exit 0 ;;
+esac
+FAKE_DOCKER_B
+  chmod +x "$dbin/docker"
+  : >"$sw2/docker-calls.log"
+  GATE_PATH_PREPEND="$dbin"
+  rc=0
+  run_stop_action "$sw2" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] || die "a stop run against a different daemon claimed success"
+  grep -q 'is not the one the launch step recorded' "$sw2/logs/"*Clean_up*.log \
+    || die "the daemon-mismatch refusal is missing its fixed message (see $sw2/logs)"
+  [ "$(cat "$sw2/docker-calls.log")" = "docker info --format {{.ID}}" ] \
+    || die "the mismatched stop made docker calls beyond the identity lookup: $(cat "$sw2/docker-calls.log")"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the mismatched stop retired the launch marker — the records must stay for a retry"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the mismatched stop retired the cleanup scope — the records must stay for a retry"
+  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  [ -n "$ccm" ] || die "the real daemon's kindccm-* containers vanished during the mismatched stop"
+  cat >"$dbin/docker" <<'FAKE_DOCKER_DOWN'
+#!/usr/bin/env bash
+# Unidentifiable-daemon stand-in: the identity lookup itself fails,
+# which must refuse removal exactly like a mismatch.
+printf '%s\n' "docker $*" >>./docker-calls.log
+exit 1
+FAKE_DOCKER_DOWN
+  chmod +x "$dbin/docker"
+  : >"$sw2/docker-calls.log"
+  GATE_PATH_PREPEND="$dbin"
+  rc=0
+  run_stop_action "$sw2" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] || die "a stop run that could not identify the daemon claimed success"
+  grep -q 'cannot identify the Docker daemon' "$sw2/logs/"*Clean_up*.log \
+    || die "the unidentifiable-daemon refusal is missing its fixed message (see $sw2/logs)"
+  [ "$(cat "$sw2/docker-calls.log")" = "docker info --format {{.ID}}" ] \
+    || die "the unidentifiable stop made docker calls beyond the identity lookup: $(cat "$sw2/docker-calls.log")"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/launched" ] && [ -f "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the unidentifiable stop retired the records — they must stay for a retry"
+  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  [ -n "$ccm" ] || die "the real daemon's kindccm-* containers vanished during the unidentifiable stop"
+  pass "cleanup authority is bound to the launch-inspected daemon: against a different daemon (or an unidentifiable one) stop removes nothing, keeps its records, and fails; the records kept the real daemon's cleanup authorized"
+
+  run_stop_action "$sw2" || die "the stop action failed in the SIGKILL leg (see the step log above)"
+  if gate_owned_provider_pid "$sw2/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null; then
+    die "a provider process outlived the stop action"
+  fi
+  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  [ -z "$ccm" ] || die "kindccm-* containers remain after the SIGKILL leg's stop: $ccm"
+  [ ! -e "$sw2/runner-temp/cloud-provider-kind/launched" ] && [ ! -e "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the SIGKILL leg's stop left its evidence behind — a repeated stop would still be authorized"
+  pass "a SIGKILLed provider's leftovers (leftover containers) are fully cleaned by stop, and the evidence is retired"
+
+  # 10b. The repeated stop: a labeled container appears after the
+  #      successful stop, and a second stop run must touch neither
+  #      it nor anything else — the retired evidence authorizes
+  #      nothing, whatever carries the label now.
+  docker run -d --name "$repeat_container" \
+    --label io.x-k8s.cloud-provider-kind.cluster=repeat-probe \
+    ubuntu:24.04 sleep 300 >/dev/null \
+    || die "could not plant the post-stop labeled container"
+  run_stop_action "$sw2" || die "the repeated stop failed (see the step log above)"
+  grep -q 'no cloud-provider-kind launch by this action to stop' "$sw2/logs/"*Stop_the_cloud_provider.log \
+    || die "the repeated stop's signaling step is missing its no-launch note"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$sw2/logs/"*Clean_up*.log \
+    || die "the repeated stop's cleanup step is missing its no-launch note"
+  [ -n "$(docker ps -aq --filter "name=$repeat_container")" ] \
+    || die "the repeated stop removed a labeled container that appeared after the first stop — retired authority must remove nothing"
+  pass "a repeated stop is a full no-op: the post-stop labeled container survives and both steps report no launch"
+
+  # 10c. Start refuses beside provider-labeled containers: upstream's
+  #      own shutdown sweep (v0.12.0 Controller.cleanup, verified in
+  #      the design record) lists by the bare label key and deletes
+  #      EVERY container carrying it, whatever its value — so this
+  #      pair cannot preserve another lifecycle's labeled objects,
+  #      and the launch step must refuse that setup BEFORE it writes
+  #      any evidence or launches anything. The full action runs
+  #      against the repeated-stop plant still on the daemon: fixed
+  #      refusal message, plant untouched, no evidence, no provider.
+  local rw="$GATE_ROOT/lb-refuse"
+  rc=0
+  run_start_action "$rw" "$rid" "$clusters_file" || rc=$?
+  [ "$rc" -ne 0 ] || die "the full start action ran although the daemon carried provider-labeled containers"
+  grep -q 'already carries cloud-provider-kind load balancer containers' "$rw/logs/"*Start_the_cloud_provider.log \
+    || die "the labeled-containers refusal is missing from the launch step (see $rw/logs)"
+  [ ! -e "$rw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused launch still recorded a launch"
+  [ ! -e "$rw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the refused launch still recorded a cleanup scope"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "the refused launch still started a provider" || true
+  [ -n "$(docker ps -aq --filter "name=$repeat_container")" ] \
+    || die "the refused start removed the foreign labeled container — a refusal must never delete"
+  docker rm -f "$repeat_container" >/dev/null \
+    || die "could not remove the planted repeat container after the refusal probe"
+  pass "a start beside provider-labeled containers refuses at its launch step with the fixed message; the plant survives and no evidence is written"
+
+  # 11. Partial failure, provider dead on arrival: a fake provider
+  #     binary that emits one log line and exits at once. The launch
+  #     step records the marker, launches, and fails its own liveness
+  #     poll — the start-killed-shortly-after-the-launch shape. Stop
+  #     must still succeed: no owned process to signal, the captured
+  #     log emitted sanitized, and (no provider ever reconciled) no
+  #     containers to remove.
+  local iw="$GATE_ROOT/lb-deadonarrival"
+  fresh_work "$iw"
+  CURRENT_RUN_ID="$rid"
+  mkdir -p "$iw/runner-temp/cloud-provider-kind"
+  cat >"$iw/runner-temp/cloud-provider-kind/cloud-provider-kind" <<'FAKE_PROVIDER'
+#!/usr/bin/env bash
+# Dies-at-once provider stand-in: one log line, then exit 1.
+echo "fake provider: launched and dying at once"
+exit 1
+FAKE_PROVIDER
+  chmod +x "$iw/runner-temp/cloud-provider-kind/cloud-provider-kind"
+  rc=0
+  run_step start-load-balancer "Start the cloud provider" "$iw" "-dead" || rc=$?
+  [ "$rc" -ne 0 ] || die "the launch step survived a provider that dies at once"
+  grep -q 'exited immediately after launch' "$iw/logs/"*dead*Start*.log \
+    || die "the dead-on-arrival launch is missing its fixed message (see $iw/logs)"
+  [ -f "$iw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the launch step wrote no marker before launching — stop would be left unauthorized"
+  [ -f "$iw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the launch step wrote no cleanup scope before launching — stop's cleanup would be left unauthorized"
+  run_stop_action "$iw" || die "the stop action failed after a dead-on-arrival provider (see the step log above)"
+  grep -q 'no cloud-provider-kind process to stop' "$iw/logs/"*Stop_the_cloud_provider.log \
+    || die "the dead-on-arrival stop is missing its no-process note (see $iw/logs)"
+  grep -q 'kind-ocp| fake provider: launched and dying at once' "$iw/logs/"*Clean_up*.log \
+    || die "the dead-on-arrival stop did not emit the captured log sanitized (see $iw/logs)"
+  [ ! -e "$iw/runner-temp/cloud-provider-kind/launched" ] && [ ! -e "$iw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the dead-on-arrival stop left its evidence behind — a repeated stop would still be authorized"
+  pass "a provider that dies at once fails the launch step after recording both records; stop succeeds, signals nothing, emits the log sanitized, and retires its evidence"
+
+  # 12. Stop without start, beside foreign look-alikes (the review
+  #     regression): no marker in this work dir, but the machine
+  #     carries a live unrelated same-comm provider process (a second
+  #     copy of the real binary, podman-pointed, alive and touching
+  #     nothing) and the daemon carries a pre-existing container with
+  #     the provider's own label. Stop must touch NEITHER: the old
+  #     behavior killed anything the name matched and removed any
+  #     labeled container, with no launch evidence at all.
+  local nw="$GATE_ROOT/lb-nostart" plantedpid planted_container="gate-lb-foreign-probe"
+  fresh_work "$nw"
+  KIND_EXPERIMENTAL_PROVIDER=podman \
+    "$GATE_ROOT/lb-provider-bin/cloud-provider-kind" \
+    --gateway-channel disabled --enable-lb-port-mapping \
+    >>"$nw/planted.log" 2>&1 &
+  plantedpid=$!
+  docker run -d --name "$planted_container" \
+    --label io.x-k8s.cloud-provider-kind.cluster=foreign-probe \
+    ubuntu:24.04 sleep 300 >/dev/null \
+    || die "could not plant the pre-existing labeled container"
+  sleep 2
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "the planted provider died before the probe (log: $nw/planted.log)"
+  run_stop_action "$nw" || die "stop failed when start never ran (see the step log above)"
+  grep -q 'no cloud-provider-kind launch by this action to stop' "$nw/logs/"*Stop_the_cloud_provider.log \
+    || die "the stop-without-start log is missing its no-launch note (see $nw/logs)"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$nw/logs/"*Clean_up*.log \
+    || die "the stop-without-start cleanup log is missing its no-launch note (see $nw/logs)"
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "stop signaled the unrelated same-comm process — no launch evidence authorized that"
+  [ -n "$(docker ps -aq --filter "name=$planted_container")" ] \
+    || die "stop removed the pre-existing labeled container — no launch evidence authorized that"
+  pass "stop without start is a no-op that touches nothing: the same-comm process and the pre-existing labeled container survive"
+
+  # 13. Marker without the scope record, candidate foreign: a
+  #     hand-written marker naming a binary that never ran, beside
+  #     the same live foreign candidate and labeled container. Stop
+  #     must signal NOTHING — the candidate's kernel-recorded
+  #     executable is a different path — and remove NOTHING: the
+  #     cleanup authority needs the scope record too, and without
+  #     it the labeled container is somebody else's (the review's
+  #     reversed expectation: this leg used to require the plant's
+  #     removal). The stop must not consume the marker either —
+  #     retirement happens only on the authorized path.
+  local ow="$GATE_ROOT/lb-foreigncandidate"
+  fresh_work "$ow"
+  mkdir -p "$ow/runner-temp/cloud-provider-kind"
+  printf '%s\n' "$ow/runner-temp/cloud-provider-kind/cloud-provider-kind" \
+    >"$ow/runner-temp/cloud-provider-kind/launched"
+  run_stop_action "$ow" || die "stop failed with a marker and a foreign candidate (see the step log above)"
+  grep -q 'no cloud-provider-kind process to stop' "$ow/logs/"*Stop_the_cloud_provider.log \
+    || die "the foreign-candidate stop is missing its no-process note (see $ow/logs)"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$ow/logs/"*Clean_up*.log \
+    || die "the foreign-candidate cleanup is missing its no-launch note (see $ow/logs)"
+  kill -0 "$plantedpid" 2>/dev/null \
+    || die "stop signaled the foreign same-comm process — its kernel-recorded executable is a different path"
+  [ -n "$(docker ps -aq --filter "name=$planted_container")" ] \
+    || die "stop removed the labeled container although no scope record authorized a cleanup"
+  [ -e "$ow/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the unauthorized stop consumed the hand-written marker — retirement belongs to the authorized path only"
+  pass "a marker without the scope record signals nothing (the foreign candidate survives) and removes nothing (the labeled container survives)"
+
+  # 13a. Scope without the marker: the shape an interrupted start
+  #      leaves when it is killed between the scope write and the
+  #      marker write (start writes the scope first on purpose).
+  #      Neither stop step may act on it: nothing signaled, nothing
+  #      removed, the scope record untouched.
+  local sow="$GATE_ROOT/lb-scopeonly"
+  fresh_work "$sow"
+  mkdir -p "$sow/runner-temp/cloud-provider-kind"
+  docker info --format '{{.ID}}' >"$sow/runner-temp/cloud-provider-kind/cleanup-scope"
+  run_stop_action "$sow" || die "stop failed with a scope record but no marker (see the step log above)"
+  grep -q 'no cloud-provider-kind launch by this action to stop' "$sow/logs/"*Stop_the_cloud_provider.log \
+    || die "the scope-only stop is missing its no-launch note (see $sow/logs)"
+  grep -q 'no cloud-provider-kind launch by this action to clean up after' "$sow/logs/"*Clean_up*.log \
+    || die "the scope-only cleanup is missing its no-launch note (see $sow/logs)"
+  [ -e "$sow/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the unauthorized stop consumed the scope record — retirement belongs to the authorized path only"
+  [ -n "$(docker ps -aq --filter "name=$planted_container")" ] \
+    || die "the scope-only stop removed the labeled container — no marker means no authority"
+  kill "$plantedpid" 2>/dev/null || true
+  wait "$plantedpid" 2>/dev/null || true
+  docker rm -f "$planted_container" >/dev/null \
+    || die "could not remove the planted labeled container after the stop legs"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "a provider process outlived the stop-without-start legs" || true
+  pass "a scope record without the marker (the interrupted-between-writes shape) stops and removes nothing, and the record survives untouched"
+
+  # 14. Delete the cluster through the delete action, then assert the
+  #     whole prefix is gone.
+  run_delete_action "$GATE_ROOT/lb-delete" "$prefix" "$state_root"
+  assert_clean "$work" "$prefix" "$state_root"
+}
+
 usage() {
-  sed -n '2,100p' "$0" | sed 's/^# \{0,1\}//'
+  # The whole header comment block, self-locating: print comment
+  # lines from line 2 and stop at the first line that is not one,
+  # so header edits cannot silently fall outside a fixed range.
+  awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"
 }
 
 case "${1:-}" in
@@ -1667,8 +3231,10 @@ case "${1:-}" in
   smoke) gate_smoke ;;
   e2e) preflight_docker; gate_e2e ;;
   failure) preflight_docker; gate_failure ;;
+  verifykill) preflight_docker; gate_failure_verifykill ;;
   spaced) preflight_docker; gate_spaced ;;
-  all) gate_yaml; gate_smoke; preflight_docker; gate_e2e; gate_failure; gate_spaced ;;
+  lb) preflight_docker; gate_lb ;;
+  all) gate_yaml; gate_smoke; preflight_docker; gate_e2e; gate_failure; gate_failure_verifykill; gate_spaced; gate_lb ;;
   *) usage; exit 2 ;;
 esac
 # go marks its module cache read-only (0444 files, 0555 dirs); make
