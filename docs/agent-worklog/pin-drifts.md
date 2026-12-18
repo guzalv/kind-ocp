@@ -8,6 +8,40 @@ pins", from the 2026-12-10 record) holds the full observation log. This file
 records the change event. The per-layer emergency repins of machine-config and
 service-ca belong to those layers' own topics and are not covered here.
 
+## 2026-12-18 — round close: the Strimzi re-check holds the block; gate P2/P3 doc fixes (PR #36, run_00mxsqe8lf_5ed3194fc1af)
+
+**Status:** Landed on the round branch  **Commits:** this change's commit
+
+### What
+Increment 3's documented procedure re-run at the round's close: the
+operatorhubio bundle tag listing still has no plain v1.4.0 — v1.4.0-0
+and its timestamped re-publish only, both sha256:f68d79e2…, across all
+154 active tags. The increment stays externally blocked; no pin moved,
+no policy change. Folded in the gates' non-blocking findings: the
+manifests README's content row re-pointed at the live digest (its bump
+procedure now names the table), this file's and PLAN's round records
+re-attributed the 0.4.8 → 0.4.9 tag move to the fact image (collector
+5.0.1 → 5.0.2) and reworded the pre-GA policy note to the recorded
+recommendation with its open owner question, and the example README's
+pins prose now calls the chart SHA-256 the drift reference the code
+implements (mismatch warns, run proceeds).
+
+### Why
+The router's pass brief: run the unblock re-check, fold the gate P2s.
+
+### How
+Docs-only. The fact/collector attribution verified against the
+500.0.1 and 500.0.2 secured-chart tarballs (50-images.yaml,
+templates/collector.yaml); the drift-reference wording against
+examples/stackrox/charts.go.
+
+### Testing / verification
+- `make check-pins` exit 0 — 19 current, 1 drifted (the blocked Strimzi
+  advisory), 9 excluded; no new drift (docs-only change).
+
+### Follow-ups
+- Strimzi unblock path unchanged; PLAN increment 3 holds it.
+
 ## 2026-12-18 — the round: StackRox charts 500.0.2 + CO content-dev re-pin (run_00mxsqe8lf_5ed3194fc1af, draft PR #36, branch fix/advisory-pin-bumps)
 
 **Status:** increments 1-2 implemented and verified; draft PR #36 open for this round's gates; Strimzi externally blocked (see below)
@@ -36,7 +70,8 @@ bump text is the authority for each move.
 ### How
 - Chart diff reviewed like vendored content over every values key the
   example and the proof generate: version labels, default image tags
-  (collector 0.4.8 → 0.4.9 — the example runs `NO_COLLECTION`), and one
+  (fact 0.4.8 → 0.4.9 behind `collector.famEnabled`, collector
+  5.0.1 → 5.0.2 — the example renders neither), and one
   template change **reported, not silently bumped**: the scanner-v4 DB
   env rename `POSTGRES_PASSWORD_FILE` → `POSTGRES_PASS_FILE`
   (ROX-39749), unreachable for the example (`scannerV4.disable: true`
@@ -54,9 +89,10 @@ bump text is the authority for each move.
   is a dead end from both sides: check-pins's `parseReleaseVersion`
   refuses a non-plain-X.Y.Z OperatorVersion (cincinnati.go), semver
   1.4.0-0 < 1.4.0 keeps the drift, and pin-strimzi-catalog refuses a
-  bundle whose CSV version disagrees with OperatorVersion. The proposed
-  policy change (accept pre-GA channel heads) was rejected — outside
-  the documented procedure. Unblock: watch the bundle tag listing for
+  bundle whose CSV version disagrees with OperatorVersion. Accepting
+  pre-GA channel heads was recommended as a policy change but not
+  made — outside the documented procedure; the owner question stays
+  open. Unblock: watch the bundle tag listing for
   plain v1.4.0, then the bundle entry's procedure (Kafka 4.4.0 rides
   the 1.4.0-0 CSV's image map).
 - No check-pins policy change, no master-build override change, no
@@ -81,7 +117,8 @@ bump text is the authority for each move.
   its own ocp4-cis results).
 
 ### Follow-ups
-- Strimzi 1.4.0: re-check the operatorhubio bundle tag listing; PLAN
+- Strimzi 1.4.0: re-checked at the round's close (2026-12-18) — all 154
+  active tags, still only v1.4.0-0 and its timestamped re-publish; PLAN
   increment 3 holds the full unblock procedure.
 - The master-build family override removal stays the owner call until a
   released chart's appVersion carries ROX-7596.

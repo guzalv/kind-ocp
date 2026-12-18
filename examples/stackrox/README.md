@@ -160,8 +160,9 @@ must be pullable from every cluster.
 ## Pins and determinism
 
 The two chart tarballs are the pinned unit, fetched once per run from
-StackRox's public chart repository and verified against reviewed SHA-256
-digests recorded in `chartpins/pins.go`:
+StackRox's public chart repository; the version is the pin, and the
+reviewed SHA-256 digests recorded in `chartpins/pins.go` are drift
+references — a mismatch logs a warning and the run proceeds:
 
 | Chart | Version | SHA-256 (prefix) |
 |---|---|---|
@@ -172,8 +173,8 @@ The images the charts reference are the released public tags of the
 appVersion (`quay.io/stackrox-io/main:5.0.2`, `central-db:5.0.2`, …). They
 float by tag within the release the chart pins — that is what "released
 public images" means here, and it is the documented trade-off: the chart
-tarball is byte-verified, the images it names are the vendor's released
-tags. Bumping the example to a new StackRox release means picking the new
+version is the pin (a re-published tarball logs a drift warning and the
+run proceeds), the images it names are the vendor's released tags. Bumping the example to a new StackRox release means picking the new
 version in the repository's `index.yaml`, recording its digest beside it in
 `chartpins/pins.go`, and running once; the two charts are released together per
 StackRox version and should stay on the same appVersion. The pins above are
