@@ -161,19 +161,24 @@ func readYAML(path string, out any) error {
 // readVersionFile reads the repository-root VERSION file — the
 // single source of the kind-ocp release the consumer actions
 // install, the value an empty kind_ocp_version input resolves at
-// run time. A missing, unreadable, blank, multiline, or non-token
-// file is a structural failure naming the file and the run-from-root
-// remedy: the report's kind-ocp release line could not be read
-// honestly.
+// run time. The accepted shape is one release-tag token with at
+// most one terminal LF — the same bytes lib.sh's ko_resolve_version
+// accepts, so the report line and the runtime default cannot
+// disagree. Anything else — a missing, unreadable, blank,
+// multiline, CR-carrying, NUL-carrying, or non-token file — is a
+// structural failure naming the file and the run-from-root remedy:
+// the report's kind-ocp release line could not be read honestly.
 func readVersionFile(path string) (string, error) {
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("reading %s (run from the repository root, or via make check-pins): %w", path, err)
 	}
-	// One trailing newline is the file's, not a second line: trim
-	// all trailing LFs the way the action's command substitution
-	// does, so the report and the runtime read the same value.
-	v := strings.TrimRight(string(body), "\n")
+	// One terminal LF is the file's, not a second line; a second
+	// one stays and fails the one-line check below.
+	v := string(body)
+	if strings.HasSuffix(v, "\n") {
+		v = v[:len(v)-1]
+	}
 	if v == "" || strings.ContainsAny(v, "\n\r") || !isReleaseTagToken(v) {
 		return "", fmt.Errorf("%s: the VERSION file must carry exactly one release-tag token (letters, digits, and . _ ~ ^ + < > / = -, one URL path, one line; run from the repository root, or via make check-pins)", path)
 	}

@@ -9,15 +9,12 @@ import (
 )
 
 // realRepoFiles points run at the repository's real pin sources,
-// resolved from the package directory: the staged create/delete
-// replacements while they wait under tools/ci/action-staging for
-// the authorized placement, the operative files after it (the
-// placement flips these paths).
+// resolved from the package directory.
 func realRepoFiles() repoFiles {
 	return repoFiles{
 		gomod:    "../../go.mod",
-		create:   "../../tools/ci/action-staging/create/action.yml",
-		delete:   "../../tools/ci/action-staging/delete/action.yml",
+		create:   "../../.github/actions/create/action.yml",
+		delete:   "../../.github/actions/delete/action.yml",
 		selfTest: "../../.github/workflows/action-self-test.yaml",
 		version:  "../../VERSION",
 	}
@@ -180,7 +177,7 @@ func TestRunFailsOnAnUnreadableInventory(t *testing.T) {
 			files: repoFiles{
 				gomod:    "../../go.mod",
 				create:   "testdata/no-such.action.yml",
-				delete:   "../../tools/ci/action-staging/delete/action.yml",
+				delete:   "../../.github/actions/delete/action.yml",
 				selfTest: "../../.github/workflows/action-self-test.yaml",
 				version:  "../../VERSION",
 			},
@@ -189,8 +186,8 @@ func TestRunFailsOnAnUnreadableInventory(t *testing.T) {
 			name: "missing VERSION file",
 			files: repoFiles{
 				gomod:    "../../go.mod",
-				create:   "../../tools/ci/action-staging/create/action.yml",
-				delete:   "../../tools/ci/action-staging/delete/action.yml",
+				create:   "../../.github/actions/create/action.yml",
+				delete:   "../../.github/actions/delete/action.yml",
 				selfTest: "../../.github/workflows/action-self-test.yaml",
 				version:  "testdata/no-such-VERSION",
 			},

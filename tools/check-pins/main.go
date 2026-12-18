@@ -57,13 +57,8 @@ func main() {
 	defer cancel()
 	if err := run(ctx, os.Stdout, os.Args[1:], repoFiles{
 		gomod:    "go.mod",
-		// create and delete resolve to the staged replacements while
-		// they wait under tools/ci/action-staging for the authorized
-		// placement (.github is owner-session-only; STAGING.md there
-		// is the map); the placement removes the directory and flips
-		// these to the operative .github paths.
-		create:   "tools/ci/action-staging/create/action.yml",
-		delete:   "tools/ci/action-staging/delete/action.yml",
+		create:   ".github/actions/create/action.yml",
+		delete:   ".github/actions/delete/action.yml",
 		selfTest: ".github/workflows/action-self-test.yaml",
 		version:  "VERSION",
 	}, http.DefaultTransport); err != nil {

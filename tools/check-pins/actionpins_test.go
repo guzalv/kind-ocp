@@ -64,12 +64,10 @@ func TestReadConsumerActionPins(t *testing.T) {
 	}
 }
 
-// TestReadVersionFile pins the VERSION-file read: the value is the
-// file's single token, one trailing newline allowed (all of them
-// trimmed the way the action's command substitution trims), and a
-// missing, unreadable, blank, multiline, CR-carrying, non-token, or
-// traversal-shaped file is a structural failure naming the file and
-// the run-from-root remedy.
+// TestReadVersionFile pins the VERSION-file read: one release-tag
+// token with at most one terminal LF is accepted, and anything
+// else is a structural failure naming the file and the run-from-root
+// remedy — the same shape ko_resolve_version enforces at run time.
 func TestReadVersionFile(t *testing.T) {
 	if got, err := readVersionFile("testdata/VERSION"); err != nil {
 		t.Errorf("readVersionFile(fixture): %v", err)
@@ -87,6 +85,9 @@ func TestReadVersionFile(t *testing.T) {
 		{name: "newline-only", content: "\n", mode: 0o600},
 		{name: "multiline", content: "v9.9.9\nv9.8.7\n", mode: 0o600},
 		{name: "multiline without trailing newline", content: "v9.9.9\nv9.8.7", mode: 0o600},
+		{name: "extra blank line", content: "v9.9.9\n\n", mode: 0o600},
+		{name: "nul byte", content: "v9.9.9\x00\n", mode: 0o600},
+		{name: "nul byte without newline", content: "v9.9.9\x00", mode: 0o600},
 		{name: "carriage return", content: "v9.9.9\r\n", mode: 0o600},
 		{name: "embedded carriage return", content: "v9.9.9\rtag\n", mode: 0o600},
 		{name: "whitespace inside", content: "v9 9.9\n", mode: 0o600},
@@ -118,12 +119,9 @@ func TestReadVersionFile(t *testing.T) {
 		t.Errorf("the missing-file refusal does not name the run-from-root remedy: %v", err)
 	}
 
-	// One trailing newline is the file's, not a second line — and
-	// so are several, matching the action's command substitution.
 	for name, content := range map[string]string{
-		"no trailing newline": "v9.9.9",
+		"no trailing newline":  "v9.9.9",
 		"one trailing newline": "v9.9.9\n",
-		"blank lines after":   "v9.9.9\n\n",
 	} {
 		path := filepath.Join(dir, "ok-"+strings.ReplaceAll(name, " ", "-"))
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -154,8 +152,7 @@ func TestReadConsumerActionPinsRefusesAMissingInput(t *testing.T) {
 
 // TestReadConsumerActionPinsRefusesADefault: a kind_ocp_version
 // default sneaking back into the action YAML is a structural
-// failure — the repository-root VERSION file is the single source,
-// and a YAML default would shadow it for unset inputs.
+// failure (the single-source rule's shadow guard).
 func TestReadConsumerActionPinsRefusesADefault(t *testing.T) {
 	dir := t.TempDir()
 	broken := filepath.Join(dir, "broken.action.yml")
@@ -171,9 +168,8 @@ func TestReadConsumerActionPinsRefusesADefault(t *testing.T) {
 	}
 }
 
-// TestReadConsumerActionPinsRefusesAMalformedVERSION: a VERSION file
-// that is not one release-tag token is a structural failure — the
-// pin source cannot be read.
+// TestReadConsumerActionPinsRefusesAMalformedVERSION pins the
+// malformed-VERSION side of the structural failure.
 func TestReadConsumerActionPinsRefusesAMalformedVERSION(t *testing.T) {
 	dir := t.TempDir()
 	broken := filepath.Join(dir, "VERSION")
@@ -208,19 +204,16 @@ func TestReadConsumerActionPinsRefusesAnUnreadableFile(t *testing.T) {
 }
 
 // TestReadConsumerActionPinsReadsTheRealActions checks the reader
-// against the repository's real consumer actions — the staged
-// replacements while they wait for the authorized placement, the
-// operative files after it (the placement flips these paths):
-// the kind_ocp_version input must be present with no default (the
-// VERSION file is the single source; a default would shadow it for
-// unset inputs), and the go_version defaults must hold their
-// values. The values themselves are the files' to hold, not
-// duplicates here.
+// against the repository's real consumer actions: the
+// kind_ocp_version input must be present with no default, the
+// go_version defaults must hold their values, and the remote action
+// references must be SHA-shaped. The values themselves are the
+// files' to hold, not duplicates here.
 func TestReadConsumerActionPinsReadsTheRealActions(t *testing.T) {
 	pins, err := readConsumerActionPins(
 		"../../VERSION",
-		"../../tools/ci/action-staging/create/action.yml",
-		"../../tools/ci/action-staging/delete/action.yml",
+		"../../.github/actions/create/action.yml",
+		"../../.github/actions/delete/action.yml",
 		"../../.github/workflows/action-self-test.yaml",
 	)
 	if err != nil {
