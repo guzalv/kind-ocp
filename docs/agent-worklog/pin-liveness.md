@@ -8,10 +8,10 @@ topic closes both halves: create refuses fast (before provisioning),
 and check-pins reports the latest release tag's pin set (scoped
 latest-only 2026-12-17, owner decision — see the dated entry).
 
-## 2026-12-18 — Latest-only scope: the coverage scans the newest tag alone (round run_00mxs7sotf_063ecd49a87b, branch fix/check-pins-latest-only)
+## 2026-12-18 — Latest-only scope: the coverage scans the newest tag alone (round run_00mxs7sotf_063ecd49a87b, draft PR #34, branch fix/check-pins-latest-only)
 
-**Status:** implemented; draft PR open for this round's gates and CI
-**Commits:** see the branch
+**Status:** implemented; draft PR #34 open for this round's gates and CI
+**Commits:** see the branch; draft PR: https://github.com/stackrox/kind-ocp/pull/34
 
 ### What
 - Owner decision 2026-12-17: check-pins' release-tag coverage scans
@@ -78,8 +78,9 @@ the ones the nightly must verify loudly.
   /tmp/opencode/pinslatest-latestonly-checkpins.log (VM, kept).
 
 ### Follow-ups
-- Round protocol: draft PR, this round's gates as the review,
-  squash-merge on green; PR number announced in the chait room.
+- Round protocol: this round's gates are the review; squash-merge
+  PR #34 on green and announce the merge (PR + sha) in the chait
+  room.
 
 ## 2026-12-17 — Security rework on PR #30: fail-loud stderr details sanitized (round run_00mxrn7osr_be3db47604d2)
 
