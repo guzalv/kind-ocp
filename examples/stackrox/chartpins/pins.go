@@ -17,16 +17,16 @@ const (
 
 	// CentralChartVersion and CentralChartSHA256 pin the
 	// stackrox-central-services chart: the version is the pin, the
-	// SHA-256 is a recorded drift reference. 500.0.1 (appVersion
-	// 5.0.1); under the version pin a re-publish logs a drift
+	// SHA-256 is a recorded drift reference. 500.0.2 (appVersion
+	// 5.0.2); under the version pin a re-publish logs a drift
 	// warning and proceeds instead of failing the run.
-	CentralChartVersion = "500.0.1"
-	CentralChartSHA256  = "00d6bda75d69291a1cb86b0a787f2990a79dd157548dd2227ca12b65c102e9b3"
+	CentralChartVersion = "500.0.2"
+	CentralChartSHA256  = "d0a5db4a1e775293185532a6f40d7722539109a92b60d6f18ebe00c6f3b46b9c"
 
 	// SecuredChartVersion and SecuredChartSHA256 pin the
 	// stackrox-secured-cluster-services chart the same way (version
 	// pin, drift-reference digest), bumped with the central chart's
-	// 500.0.1 (one appVersion).
-	SecuredChartVersion = "500.0.1"
-	SecuredChartSHA256  = "59258cc6f34dfb4543cfa7285e42770fff05f88fe418ef1b2d2614f700f479b5"
+	// 500.0.2 (one appVersion).
+	SecuredChartVersion = "500.0.2"
+	SecuredChartSHA256  = "4169fc8847ae798e0a4de374f53dc9640269d2021288d527fde5032a5cf2d732"
 )

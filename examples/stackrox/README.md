@@ -165,11 +165,11 @@ digests recorded in `chartpins/pins.go`:
 
 | Chart | Version | SHA-256 (prefix) |
 |---|---|---|
-| `stackrox-central-services` | 500.0.1 | `f8f833ae…b18440` |
-| `stackrox-secured-cluster-services` | 500.0.1 | `b6fe4a97…f0ff92` |
+| `stackrox-central-services` | 500.0.2 | `d0a5db4a…b46b9c` |
+| `stackrox-secured-cluster-services` | 500.0.2 | `4169fc88…f2d732` |
 
 The images the charts reference are the released public tags of the
-appVersion (`quay.io/stackrox-io/main:5.0.1`, `central-db:5.0.1`, …). They
+appVersion (`quay.io/stackrox-io/main:5.0.2`, `central-db:5.0.2`, …). They
 float by tag within the release the chart pins — that is what "released
 public images" means here, and it is the documented trade-off: the chart
 tarball is byte-verified, the images it names are the vendor's released
@@ -177,9 +177,9 @@ tags. Bumping the example to a new StackRox release means picking the new
 version in the repository's `index.yaml`, recording its digest beside it in
 `chartpins/pins.go`, and running once; the two charts are released together per
 StackRox version and should stay on the same appVersion. The pins above are
-the index's current 500.0.1 entries (appVersion 5.0.1), recorded 2026-12-10;
-they supersede 500.0.0, whose tarballs had been re-published under the same
-tag 2026-12-08.
+the index's current 500.0.2 entries (appVersion 5.0.2), recorded 2026-12-18;
+they supersede 500.0.1, whose tarballs had been re-published under the same
+tag.
 
 ## Secrets handling
 
