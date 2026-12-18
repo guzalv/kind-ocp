@@ -23,7 +23,7 @@ package stackrox
 // marches on; the pin records one commit's bytes, deliberately).
 // Remove the override entirely — and this pin table with it — once a
 // released chart's appVersion carries the discovery feature; until
-// then the example's own chart pin stays the released 500.0.1 and
+// then the example's own chart pin stays the released 500.0.2 and
 // only this proof overrides the images.
 const (
 	// MainImage is the digest-pinned main image the proof's values

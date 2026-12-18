@@ -38,7 +38,7 @@ metadata:
             "scans": [
               {
                 "content": "ssg-rhcos4-ds.xml",
-                "contentImage": "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:95705837d6a46e8bc9f2016373b70d47ed751bba6efe3a3c448d5b181ef0e1b2",
+                "contentImage": "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:7755596ab1125f6d7034b75957f1d5a9eec3bb03f6a12b2584b245300710683d",
                 "name": "workers-scan",
                 "nodeSelector": {
                   "node-role.kubernetes.io/worker": ""
@@ -47,7 +47,7 @@ metadata:
               },
               {
                 "content": "ssg-ocp4-ds.xml",
-                "contentImage": "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:95705837d6a46e8bc9f2016373b70d47ed751bba6efe3a3c448d5b181ef0e1b2",
+                "contentImage": "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:7755596ab1125f6d7034b75957f1d5a9eec3bb03f6a12b2584b245300710683d",
                 "name": "platform-scan",
                 "profile": "xccdf_org.ssgproject.content_profile_moderate",
                 "scanType": "Platform"
@@ -64,7 +64,7 @@ metadata:
           },
           "spec": {
             "contentFile": "ssg-ocp4-ds.xml",
-            "contentImage": "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:95705837d6a46e8bc9f2016373b70d47ed751bba6efe3a3c448d5b181ef0e1b2"
+            "contentImage": "quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:7755596ab1125f6d7034b75957f1d5a9eec3bb03f6a12b2584b245300710683d"
           }
         },
         {
@@ -1422,7 +1422,7 @@ spec:
                 - name: RELATED_IMAGE_OPERATOR
                   value: quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-dev@sha256:4a0c057e6477b5bba97e553037cebaf92cc2993735087e8e539ab7022cba7f5e
                 - name: RELATED_IMAGE_PROFILE
-                  value: quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:95705837d6a46e8bc9f2016373b70d47ed751bba6efe3a3c448d5b181ef0e1b2
+                  value: quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:7755596ab1125f6d7034b75957f1d5a9eec3bb03f6a12b2584b245300710683d
                 image: quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-dev@sha256:4a0c057e6477b5bba97e553037cebaf92cc2993735087e8e539ab7022cba7f5e
                 imagePullPolicy: IfNotPresent
                 name: compliance-operator
@@ -1806,7 +1806,7 @@ spec:
     name: openscap
   - image: quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-dev@sha256:4a0c057e6477b5bba97e553037cebaf92cc2993735087e8e539ab7022cba7f5e
     name: operator
-  - image: quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:95705837d6a46e8bc9f2016373b70d47ed751bba6efe3a3c448d5b181ef0e1b2
+  - image: quay.io/redhat-user-workloads/ocp-isc-tenant/compliance-operator-content-dev@sha256:7755596ab1125f6d7034b75957f1d5a9eec3bb03f6a12b2584b245300710683d
     name: profile
   replaces: compliance-operator.v1.10.0
   version: 1.11.0-dev
