@@ -5,7 +5,123 @@ through `kind_ocp_version`, but a dead pinned digest surfaced as a
 15-20m rollout timeout with no early warning — v0.4.2's machine-config
 digest died while the v0.4.3-defaults self-test stayed green. This
 topic closes both halves: create refuses fast (before provisioning),
-and check-pins reports every supported release tag's pin set.
+and check-pins reports the latest published release's pin set (scoped
+latest-only 2026-12-17, owner decision; selected from GitHub's
+published releases — see the dated entries).
+
+## 2026-12-18 — Review rework on PR #34: the latest tag is selected in one walk; the consumer design record carries the scope's why (round run_00mxs7sotf_063ecd49a87b, draft PR #34)
+
+- Review's simplicity gate: discovery built a tag slice plus dedup
+  map, then `latestReleaseTag` walked it — all to serve one caller
+  that wants one tag. `discoverLatestReleaseTag` merges the two:
+  the bounded published-release walk tracks the best canonical tag
+  and returns it after the final page; the strict greater-than
+  makes a duplicate tag inert, so the dedup map is gone. GitHub
+  response type, pointer-flag validation, pagination, the
+  at-the-bound error, and the numeric-semver rule (no int-triple
+  selector; kind.go's own left alone) unchanged.
+- Review's P1: docs/design/consumer-github-actions.md stated the
+  latest-only scope without the why. Both spots — the failure-mode
+  paragraph and the closed v0.4.2 open item — now state it: an old
+  tag's dead digest has no remedy but retiring the release, which
+  breaks pipelines still working through digest-only overrides,
+  while the latest release is the upgrade path the nightly must
+  protect; maintenance.md "Defaults and pins" linked for detail.
+- Tests: TestDiscoverReleaseTags + TestLatestReleaseTag merged
+  into TestDiscoverLatestReleaseTag (the walk: pagination, the
+  draft/prerelease/shape traps under the winner v0.10.0 on page
+  two) and TestDiscoverLatestReleaseTagComparison (the numeric
+  table through the fake listing, plus the duplicate-tag row).
+  Mutation-checked: a reversed comparison fails both tests;
+  dropping semver.IsValid fails the zero-padded row.
+- Verification 2026-12-18: `go test -count=1 ./...` 47 packages
+  ok; `make lint` 0 issues; go vet and `vet -tags integration`
+  clean; gofmt clean; TestCIContractHolds green (unit tests only,
+  no SHARD_N_TESTS or ci_contract obligation). Live `make
+  check-pins` exits 0 in 28.8s — 29 entries (17 current, 3
+  drifted, 0 missing, 0 not-anonymously-pullable, 0 unknown, 9
+  excluded), exactly one released-tag entry, v0.4.4 selected from
+  the published releases, all 25 pins resolving. Evidence:
+  /tmp/opencode/pinslatest-rev2-checkpins.log (VM, kept).
+
+## 2026-12-18 — Security rework on PR #34: the latest release is selected from GitHub's published releases (round run_00mxs7sotf_063ecd49a87b, draft PR #34)
+
+- Security gate's medium finding on 654b085: discovery read the Git
+  tags listing, but a tag exists the moment it is pushed while its
+  release is published only after build and validation
+  (maintenance.md "Release binaries") — a higher tag awaiting
+  publication, or a draft left by a failed release, would silently
+  replace the only monitored tag, and the nightly could exit green
+  over a dead digest in the latest published release.
+- Fix: `discoverReleaseTags` walks the releases API listing — the
+  house pattern the kind/olm/crane/strimzi checks share
+  (`githubRelease` with pointer flags, so an omitted flag is refused
+  rather than read as false; pages of 100; an at-the-bound error,
+  because a truncated listing cannot prove the latest) — and skips
+  draft and prerelease entries. Selection stays numeric semver over
+  the published `tag_name`s, never `/releases/latest` (whose order
+  proves nothing). Single-tarball scan, advisory unknowns, fail-loud,
+  create-time preflight, and the override contract unchanged.
+- Tests: TestRunFailsWhenAnUnpublishedTagCannotDisplaceThePublishedRelease
+  (a draft and a canonical-named prerelease above published v9.8.7
+  neither displace it nor have a tarball read, and the published
+  release's dead digest fails run()); verified red on a sabotaged
+  flag filter — the run-level fixtures exit nil, the exact
+  green-over-a-dead-digest failure mode. The discovery test pins
+  draft/prerelease exclusion and pagination; the selection-traps test
+  asserts the winning tarball was requested and splits the count
+  assertion from the state assertion (review P2); the canned listing's
+  decoys carry canonical names above the winner, so a broken filter
+  fails every run-level fixture.
+- Docs: maintenance.md, the consumer design record, and PLAN
+  increment-4 state the published-releases source; the 2026-12-17
+  Increment 3 entry's standing-red wording marked superseded
+  (review P3).
+- Verification 2026-12-18: `go test -count=1 ./...` 47 packages ok;
+  `make lint` 0 issues; go vet and `vet -tags integration` clean;
+  gofmt clean; TestCIContractHolds green (no new or renamed
+  integration test, no SHARD_N_TESTS change; no new Makefile target,
+  no ci_contract pin). Live `make check-pins` exits 0 in 14.4s — 29
+  entries (17 current, 3 drifted, 0 missing, 0 not-anonymously-
+  pullable, 0 unknown, 9 excluded), exactly one released-tag entry,
+  v0.4.4 selected from the published releases, all 25 pins
+  resolving, all five known-dead digests absent. Evidence:
+  /tmp/opencode/pinslatest-secrework-checkpins.log (VM, kept).
+
+## 2026-12-18 — Latest-only scope: the coverage scans the newest tag alone (round run_00mxs7sotf_063ecd49a87b, draft PR #34, branch fix/check-pins-latest-only)
+
+- Scope (owner decision 2026-12-17): the release-tag coverage scans
+  the LATEST released tag only — the highest canonical
+  MAJOR.MINOR.PATCH, selected with golang.org/x/mod/semver (numeric
+  per component, no int-range loss; zero-padded names like v00.4.4
+  pass the listing regex but are skipped as non-canonical; a tie is
+  impossible — canonical semver spells each version one way, names
+  are unique, pages dedup). Discovery, per-tag scan mechanics,
+  main.go's fail-loud pass, and the advisory unknowns unchanged;
+  create-time preflight, the digest-only override contract, main-tree
+  drift semantics, and every other inventory entry untouched.
+- Rationale: for an old tag the only reaction to a dead digest is
+  retiring the release, which breaks pipelines that may still work —
+  consumers keep old tags alive by overriding dead pins with live
+  digests. The five known-dead v0.3.0–v0.4.2 digests (6 tag
+  locations) are recorded knowledge, not job failures:
+  docs/maintenance.md "Defaults and pins" names them with the remedy
+  pointers (upgrade, or digest-only override).
+- Standing every-tag claims corrected where they still stood:
+  maintenance.md, docs/design/consumer-github-actions.md, PLAN.md
+  (increment-2 superseded, increment-4 record), this file's header
+  and two entries below (marked superseded).
+- Tests: TestCheckReleaseTagPinsScansOnlyTheLatestTag (only the
+  newest scanned, the older tarball never requested);
+  TestCheckReleaseTagPinsSelectsCanonicalLatest (the zero-padded and
+  past-int-range selection traps through the scan; no canonical tag
+  discovered → advisory unknown); TestLatestReleaseTag;
+  TestDiscoverReleaseTags' lexicographic trap. Unit-only — no
+  SHARD_N_TESTS or ci_contract obligation; TestCIContractHolds green.
+- Live 2026-12-18 (after the semver rework): `make check-pins`
+  exits 0 — 29 entries, exactly one released-tag entry (v0.4.4, all
+  pins resolving), no dead digest in the report. Evidence:
+  /tmp/opencode/pinslatest-rework-checkpins.log (VM, kept).
 
 ## 2026-12-17 — Security rework on PR #30: fail-loud stderr details sanitized (round run_00mxrn7osr_be3db47604d2)
 
@@ -112,8 +228,10 @@ The review gate's findings on 4089b92, plus its P2s:
 - The standing-red records corrected everywhere they claimed a new
   release clears the nightly (maintenance.md, PLAN's increment-2
   record, the report's bump line, this file's earlier entries): a new
-  release lets consumers migrate; the scan keeps reading every tag,
-  so the red clears only by an owner tag-retirement decision.
+  release lets consumers migrate; the scan reads every tag, so the
+  red clears only by an owner tag-retirement decision (superseded
+  2026-12-17: the scan reads the latest tag only — the dated entry
+  above).
 - Simplicity: the phase fetches, resolves, and reports each tag in
   one loop (the taggedPins intermediate is gone), and digestcheck
   matches the concrete `*StatusError` once per classification site —
@@ -187,7 +305,8 @@ The review gate's findings on 4089b92, plus its P2s:
   checked-out tree's, the standing-red consequence (the nightly
   stays red until the owner acts; a new release lets consumers
   migrate, and the red clears only by a tag-retirement decision,
-  never an edit to a tag), and the advisory unknown rule for
+  never an edit to a tag — superseded 2026-12-17 by the latest-only
+  scope, the dated entry above), and the advisory unknown rule for
   uncheckable tags.
 - docs/design/consumer-github-actions.md: the failure-mode paragraph
   gains the preflight (a fast refusal naming layer, reference, and
@@ -261,13 +380,15 @@ The review gate's findings on 4089b92, plus its P2s:
   `origin-machine-config-operator@fb094b35…` and
   `origin-service-ca-operator@75533f05…` (v0.4.0); `@f4a234d9…` and
   `@75533f05…` (v0.4.1); `@7e136f52…` (v0.4.2). The nightly
-  pins-stale job now exits non-zero every night while any covered
-  tag carries a dead digest — that standing red is the gap-(a)
-  signal working as designed, not a new incident; it clears only by
+  pins-stale job then exited non-zero every night while any covered
+  tag carried a dead digest — that standing red was the gap-(a)
+  signal working as designed, not a new incident; it cleared only by
   an owner decision on tag retirement (a new kind-ocp release lets
-  consumers migrate; the scan keeps reading every tag).
-  PR-required checks are unaffected: check-pins runs only in the
-  nightly job.
+  consumers migrate; the scan kept reading every tag). Superseded
+  2026-12-17 by the latest-only scope (the dated entry above): these
+  digests are recorded knowledge in maintenance.md and no longer
+  fail the job. PR-required checks are unaffected: check-pins runs
+  only in the nightly job.
 
 ### Follow-ups
 - Increment 3 (this round): maintenance.md and the consumer design
