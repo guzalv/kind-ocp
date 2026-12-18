@@ -97,17 +97,12 @@ runs:
         ko_require_single_line prefix "${INPUT_PREFIX:-}"
         ko_require_single_line state_root "${INPUT_STATE_ROOT:-}"
         ko_require_version_token go_version "${INPUT_GO_VERSION:?go_version input is empty}"
-        # kind_ocp_version has no YAML default: composite-action
-        # input defaults are parse-time and cannot read the
-        # repository's VERSION file, so an input the consumer left
-        # unset arrives empty and the file decides — the same
-        # single source the create action reads. The resolved value
-        # passes the same guards as an explicit input.
+        # kind_ocp_version declares no YAML default: parse-time
+        # defaults cannot read a file, so an input the consumer left
+        # unset arrives empty and the file decides — the same single
+        # source the create action reads (ko_resolve_version in
+        # lib.sh holds the contract).
         kind_ocp_version="$(ko_resolve_version kind_ocp_version "${INPUT_KIND_OCP_VERSION:-}" "${ACTION_VERSION_FILE:?ACTION_VERSION_FILE is not set}")"
-        ko_require_version_token kind_ocp_version "$kind_ocp_version"
-        # Same URL-path rule as the create action: the opt-in path
-        # interpolates the tag into install.sh's download URL.
-        ko_require_release_tag kind_ocp_version "$kind_ocp_version"
         ko_require_boolean use_release_binary "${INPUT_USE_RELEASE_BINARY:-false}"
 
     - name: Set up Go
@@ -135,9 +130,7 @@ runs:
         # a verification failure is a hard gate with no source-install
         # fallback; go install remains the default.
         install_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-bin"
-        # Same resolution as the validate step: an empty
-        # kind_ocp_version input resolves the bundled VERSION file,
-        # an explicit value wins.
+        # Same resolution as the validate step.
         kind_ocp_version="$(ko_resolve_version kind_ocp_version "${INPUT_KIND_OCP_VERSION:-}" "${ACTION_VERSION_FILE:?ACTION_VERSION_FILE is not set}")"
         if [ "${INPUT_USE_RELEASE_BINARY:-false}" = true ]; then
           unset KIND_OCP_INSTALL_BASE
