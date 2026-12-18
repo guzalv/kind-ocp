@@ -298,12 +298,46 @@ gate_owned_provider_pid() {
     if [ -n "$d" ]; then real="$d/$(basename "$1")"; fi
   fi
   for pid in $(pgrep -x "$PROVIDER_PATTERN" || true); do
-    exe="$(ps -p "$pid" -ww -o comm= 2>/dev/null || true)"
+    # Identity by the kernel's own record, the stop action's contract:
+    # Linux comm truncates at 15 chars (never the full path), so
+    # /proc/<pid>/exe is the only reliable compare there; ps -ww -o
+    # comm= reports the exec'd path on macOS.
+    exe=""
+    if [ -r "/proc/$pid/exe" ]; then
+      exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+      exe="${exe% (deleted)}"
+    else
+      exe="$(ps -p "$pid" -ww -o comm= 2>/dev/null || true)"
+    fi
     if [ "$exe" = "$1" ] || { [ -n "$real" ] && [ "$exe" = "$real" ]; }; then
       printf '%s\n' "$pid"; return 0
     fi
   done
   return 1
+}
+
+# wait_plant PID LOG LABEL — bounded condition wait for a planted
+# provider: poll until the pid is alive AND the provider pattern
+# discovers THAT PID, dying as soon as the plant dies or at the
+# deadline with the plant's log. The pid itself must match: the
+# collision leg plants two same-comm processes, and a pattern-only
+# check returns on the first one — stop could then run before the
+# collider is discoverable and pass without exercising the
+# isolation. Replaces the fixed sleep-2 fixture waits: the probe
+# starts the moment the plant is discoverable, and a plant that
+# never execs its real comm fails fast instead of passing a
+# one-shot check that ran before the exec.
+wait_plant() {
+  local pid="$1" log="$2" label="$3" waited=0
+  while :; do
+    kill -0 "$pid" 2>/dev/null \
+      || die "$label died before the probe (log: $log)"
+    pgrep -x "$PROVIDER_PATTERN" | grep -qx -- "$pid" && return 0
+    sleep 1
+    waited=$((waited + 1))
+    [ "$waited" -ge 30 ] \
+      && die "$label never became discoverable by the provider pattern — the probe cannot work (log: $log)"
+  done
 }
 
 # The gate's step sequences: every run step of each action, by
@@ -2696,7 +2730,8 @@ FAKE_UNAME
   local work="$GATE_ROOT/lb-lifecycle" sw="$GATE_ROOT/lb-start1"
   run_create_action "$work" "$rid" "count=1" "profile=minimal" \
     || die "the create action failed in the lb lifecycle (see the step log above)"
-  local prefix state_root clusters clusters_file name kc ctx ip clog ccm waited mode
+  local prefix state_root clusters clusters_file name kc ctx ip clog ccm waited mode \
+    labeled names daemon_a
   prefix="$(github_output_get "$work/step-outputs/scope.output" prefix)"
   state_root="$(github_output_get "$work/step-outputs/scope.output" state_root)"
   clusters="$(github_output_get "$work/step-outputs/clusters.output" clusters)"
@@ -2718,19 +2753,26 @@ FAKE_UNAME
   name="$(jq -r 'keys[0]' <<<"$clusters")"
   kc="$(jq -r --arg n "$name" '.[$n].kubeconfig' <<<"$clusters")"
   ctx="$(jq -r --arg n "$name" '.[$n].context' <<<"$clusters")"
-  kubectl --kubeconfig "$kc" --context "$ctx" label nodes --all \
-    node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null
-  kubectl --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
+  kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" label nodes --all \
+    node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null \
+    || die "the gate could not re-add the exclusion label gate-side"
+  labeled="$(kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
     -l node.kubernetes.io/exclude-from-external-load-balancers \
-    -o jsonpath='{.items[*].metadata.name}' | grep -q . \
+    -o jsonpath='{.items[*].metadata.name}')" \
+    || die "kubectl failed while checking the re-added exclusion label"
+  grep -q . <<<"$labeled" \
     || die "the gate could not re-add the exclusion label gate-side — the removal probe cannot work"
 
   run_start_action "$sw" "$rid" "$clusters_file" \
     || die "the start action failed in the lb lifecycle (see the step log above)"
-  kubectl --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
+  # Tool status before content: a failed kubectl listing reads as an
+  # empty answer, and an empty answer is the PASS here — so the
+  # status is captured first and the content asserted after.
+  labeled="$(kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
     -l node.kubernetes.io/exclude-from-external-load-balancers \
-    -o jsonpath='{.items[*].metadata.name}' | grep -q . \
-    && die "the start action left the exclusion label on the nodes" || true
+    -o jsonpath='{.items[*].metadata.name}')" \
+    || die "kubectl failed while checking the exclusion label after the start action"
+  [ -z "$labeled" ] || die "the start action left the exclusion label on the nodes: $labeled"
   # The launch evidence: recorded before the launch, and recording the
   # installed executable's path — exactly what stop's ownership scan
   # verifies candidate processes against. The cleanup scope is
@@ -2753,7 +2795,7 @@ FAKE_UNAME
     || die "no live provider process owned by the launch marker after the start action"
   pass "start removed the re-added exclusion label, recorded the launch marker, and left a live owned provider"
 
-  kubectl --kubeconfig "$kc" --context "$ctx" apply -f - <<'LB_SERVICE' >/dev/null
+  kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" apply -f - <<'LB_SERVICE' >/dev/null
 apiVersion: v1
 kind: Service
 metadata:
@@ -2770,7 +2812,7 @@ LB_SERVICE
   ip=""
   waited=0
   while [ -z "$ip" ]; do
-    ip="$(kubectl --kubeconfig "$kc" --context "$ctx" get svc lb-probe \
+    ip="$(kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" get svc lb-probe \
       -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
     [ -n "$ip" ] && break
     sleep 5
@@ -2787,10 +2829,15 @@ LB_SERVICE
   if gate_owned_provider_pid "$sw/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null; then
     die "a provider process owned by the launch marker outlived the stop action"
   fi
-  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  # Leftover checks capture the listing's status first: a failed
+  # empty docker ps must read as the failure it is, never as clean.
+  names="$(docker ps -a --format '{{.Names}}')" \
+    || die "docker ps failed while checking kindccm leftovers after the stop action"
+  ccm="$(grep '^kindccm-' <<<"$names" || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the stop action: $ccm"
-  [ -z "$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" ] \
-    || die "containers carrying the provider label remain after the stop action"
+  labeled="$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" \
+    || die "docker ps failed while checking provider-labeled leftovers after the stop action"
+  [ -z "$labeled" ] || die "containers carrying the provider label remain after the stop action"
   [ ! -e "$sw/runner-temp/cloud-provider-kind/launched" ] \
     || die "a successful stop left the launch marker behind — a repeated stop would still be authorized"
   [ ! -e "$sw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
@@ -2827,25 +2874,24 @@ LB_SERVICE
     --gateway-channel disabled --enable-lb-port-mapping \
     >>"$pw/planted.log" 2>&1 &
   plantedpid=$!
-  sleep 2
-  kill -0 "$plantedpid" 2>/dev/null \
-    || die "the planted provider died before the probe (log: $pw/planted.log)"
-  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
-    || die "the planted provider is not discoverable by the provider process-name pattern — the probe cannot work"
+  wait_plant "$plantedpid" "$pw/planted.log" "the planted provider"
   # Probe A, the full action: re-add the exclusion label gate-side
   # (so the no-mutation assertion bites), run every start step, and
   # require the refusal at the first step with nothing mutated.
-  kubectl --kubeconfig "$kc" --context "$ctx" label nodes --all \
-    node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null
+  kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" label nodes --all \
+    node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null \
+    || die "the gate could not re-add the exclusion label for the second-provider probe"
   local pwfull="$GATE_ROOT/lb-second-full"
   rc=0
   run_start_action "$pwfull" "$rid" "$clusters_file" || rc=$?
   [ "$rc" -ne 0 ] || die "the full start action ran beside a live provider (the one-provider-per-job refusal did not fire)"
   grep -q 'only one provider per job' "$pwfull/logs/"*Validate*.log \
     || die "the pre-mutation second-provider refusal is missing from the first step (see $pwfull/logs)"
-  kubectl --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
+  labeled="$(kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
     -l node.kubernetes.io/exclude-from-external-load-balancers \
-    -o jsonpath='{.items[*].metadata.name}' | grep -q . \
+    -o jsonpath='{.items[*].metadata.name}')" \
+    || die "kubectl failed while checking the exclusion label after the refused start"
+  grep -q . <<<"$labeled" \
     || die "the refused start still mutated the clusters (the exclusion label is gone)"
   [ ! -e "$pwfull/runner-temp/cloud-provider-kind" ] \
     || die "the refused start still installed or replaced a binary"
@@ -2900,13 +2946,8 @@ LB_SERVICE
     --gateway-channel disabled --enable-lb-port-mapping \
     >>"$colw/collider.log" 2>&1 &
   colliderpid=$!
-  sleep 2
-  kill -0 "$ownedpid" 2>/dev/null \
-    || die "the owned provider died before the collision probe (log: $colw/owned.log)"
-  kill -0 "$colliderpid" 2>/dev/null \
-    || die "the collider died before the collision probe (log: $colw/collider.log)"
-  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
-    || die "neither plant is discoverable by the provider pattern — the probe cannot work"
+  wait_plant "$ownedpid" "$colw/owned.log" "the owned provider"
+  wait_plant "$colliderpid" "$colw/collider.log" "the collider"
   run_stop_action "$colw" || die "stop failed in the collision probe (see the step log above)"
   grep -q 'no cloud-provider-kind launch by this action to clean up after' "$colw/logs/"*Clean_up*.log \
     || die "the collision probe's cleanup ran without a scope record (see $colw/logs)"
@@ -2934,7 +2975,9 @@ LB_SERVICE
   #    used to persist, so a second stop removed whatever had
   #    appeared in the meantime).
   local sw2="$GATE_ROOT/lb-start2" provider_pid repeat_container="gate-lb-repeat-probe"
-  [ -z "$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" ] \
+  labeled="$(docker ps -aq --filter label=io.x-k8s.cloud-provider-kind.cluster)" \
+    || die "docker ps failed while checking for pre-existing labeled containers"
+  [ -z "$labeled" ] \
     || die "labeled containers pre-exist the SIGKILL leg's start — the refusal probe below would never run"
   run_start_action "$sw2" "$rid" "$clusters_file" \
     || die "the start action failed in the SIGKILL leg (see the step log above)"
@@ -3036,11 +3079,157 @@ FAKE_DOCKER_DOWN
   [ -n "$ccm" ] || die "the real daemon's kindccm-* containers vanished during the unidentifiable stop"
   pass "cleanup authority is bound to the launch-inspected daemon: against a different daemon (or an unidentifiable one) stop removes nothing, keeps its records, and fails; the records kept the real daemon's cleanup authorized"
 
+  # 10a1. The outstanding-launch guard, the start side of the same
+  #       crashed lifecycle: the killed provider's records are still
+  #       in place — marker and scope naming THIS daemon, its
+  #       kindccm containers still on it — and a retry start whose
+  #       docker now answers to the clean daemon B must refuse at
+  #       its FIRST step while the marker remains. The old code
+  #       passed every check, overwrote the cleanup scope at the
+  #       launch (rebinding stop's removal authority to B), and
+  #       stranded A's containers. The refusal names the daemon the
+  #       scope record carries and the stop remedy, and mutates
+  #       nothing — the surviving records keep the real stop below
+  #       authorized. The launch step alone gets the same probe:
+  #       planted records, B clean, and the guard must fire before
+  #       the scope write it guards.
+  daemon_a="$(docker info --format '{{.ID}}')" \
+    || die "docker info failed while reading the real daemon's ID for the retry probe"
+  kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" label nodes --all \
+    node.kubernetes.io/exclude-from-external-load-balancers= >/dev/null \
+    || die "the gate could not re-add the exclusion label for the retry probe"
+  cat >"$dbin/docker" <<'FAKE_DOCKER_B_RETRY'
+#!/usr/bin/env bash
+# Daemon-B stand-in for the retry probe: a clean foreign daemon —
+# its own server ID, no provider-labeled containers — so the old
+# code's labeled-container check passed and the scope overwrite
+# happened; the guard under test must refuse before that write.
+printf '%s\n' "docker $*" >>./docker-calls.log
+case "$1" in
+  info) printf '%s\n' '99999999-8888-7777-6666-555555555555' ;;
+  *)    exit 0 ;;
+esac
+FAKE_DOCKER_B_RETRY
+  chmod +x "$dbin/docker"
+  CURRENT_RUN_ID="$rid"
+  GATE_PATH_PREPEND="$dbin"
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$sw2" "-retry" \
+    "INPUT_CLUSTERS_FILE=$clusters_file" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] \
+    || die "a start ran although a prior launch's marker was outstanding — the outstanding-launch refusal did not fire"
+  grep -q 'still outstanding' "$sw2/logs/"*-retry*Validate*.log \
+    || die "the outstanding-launch refusal is missing its fixed message (see $sw2/logs)"
+  grep -qF "$daemon_a" "$sw2/logs/"*-retry*Validate*.log \
+    || die "the outstanding-launch refusal does not name the daemon the scope record carries"
+  [ "$(cat "$sw2/runner-temp/cloud-provider-kind/cleanup-scope")" = "$daemon_a" ] \
+    || die "the refused retry rebound the cleanup scope to another daemon"
+  [ -f "$sw2/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused retry retired the outstanding launch marker"
+  labeled="$(kubectl --request-timeout=30s --kubeconfig "$kc" --context "$ctx" get nodes --no-headers \
+    -l node.kubernetes.io/exclude-from-external-load-balancers \
+    -o jsonpath='{.items[*].metadata.name}')" \
+    || die "kubectl failed while checking the exclusion label after the refused retry"
+  grep -q . <<<"$labeled" \
+    || die "the refused retry still mutated the clusters (the exclusion label is gone)"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "the refused retry started a provider" || true
+  names="$(docker ps -a --format '{{.Names}}')" \
+    || die "docker ps failed while checking the SIGKILL leg's containers during the retry probe"
+  ccm="$(grep '^kindccm-' <<<"$names" || true)"
+  [ -n "$ccm" ] \
+    || die "the real daemon's kindccm-* containers vanished during the retry probe"
+  local rstep="$GATE_ROOT/lb-retry-step"
+  fresh_work "$rstep"
+  mkdir -p "$rstep/runner-temp/cloud-provider-kind"
+  printf '%s\n' "$rstep/runner-temp/cloud-provider-kind/cloud-provider-kind" \
+    >"$rstep/runner-temp/cloud-provider-kind/launched"
+  printf '%s\n' "$daemon_a" >"$rstep/runner-temp/cloud-provider-kind/cleanup-scope"
+  CURRENT_RUN_ID="$rid"
+  GATE_PATH_PREPEND="$dbin"
+  rc=0
+  run_step start-load-balancer "Start the cloud provider" "$rstep" "-retry" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] \
+    || die "the launch step ran although an earlier launch's marker was outstanding"
+  grep -q 'still outstanding' "$rstep/logs/"*-retry*Start*.log \
+    || die "the launch step's outstanding-launch refusal is missing its fixed message (see $rstep/logs)"
+  grep -qF "$daemon_a" "$rstep/logs/"*-retry*Start*.log \
+    || die "the launch step's refusal does not name the daemon the scope record carries"
+  [ "$(cat "$rstep/runner-temp/cloud-provider-kind/cleanup-scope")" = "$daemon_a" ] \
+    || die "the refused launch overwrote the cleanup scope — a retry must never rebind cleanup authority"
+  [ "$(cat "$rstep/runner-temp/cloud-provider-kind/launched")" = "$rstep/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
+    || die "the refused launch modified the outstanding marker"
+  pgrep -x "$PROVIDER_PATTERN" >/dev/null 2>&1 \
+    && die "the refused launch started a provider" || true
+  pass "an outstanding launch refuses the retry at both of the start action's own gates — the first step ahead of every mutation, the launch step ahead of the scope write — naming the recorded daemon, mutating nothing, and keeping every record intact"
+
+  # 10a2. The refusals' log safety: the scope record's content is
+  #       untrusted bytes, and the runner parses workflow commands
+  #       anywhere on a log line — a crafted record must never reach
+  #       the log as its own bytes, only as the fixed refusal that
+  #       names no ID. Both gates get the probe, because the display
+  #       rule is duplicated in both steps.
+  local cscope='99999999-8888-7777-6666-555555555555##[add-mask::forged] ::stop-commands::forged'
+  local cw="$GATE_ROOT/lb-crafted-scope"
+  fresh_work "$cw"
+  mkdir -p "$cw/runner-temp/cloud-provider-kind"
+  printf '%s\n' "$cw/runner-temp/cloud-provider-kind/cloud-provider-kind" \
+    >"$cw/runner-temp/cloud-provider-kind/launched"
+  printf '%s\n' "$cscope" >"$cw/runner-temp/cloud-provider-kind/cleanup-scope"
+  CURRENT_RUN_ID="$rid"
+  rc=0
+  run_step start-load-balancer "Validate the inputs and unexclude the cluster nodes" "$cw" "-crafted" \
+    "INPUT_CLUSTERS_FILE=$clusters_file" || rc=$?
+  [ "$rc" -ne 0 ] \
+    || die "a start ran although the outstanding scope record was crafted — the refusal did not fire"
+  grep -q 'still outstanding' "$cw/logs/"*-crafted*Validate*.log \
+    || die "the crafted-scope refusal is missing its fixed message (see $cw/logs)"
+  grep -q 'not a displayable daemon ID' "$cw/logs/"*-crafted*Validate*.log \
+    || die "the crafted scope record was not refused as non-displayable (see $cw/logs)"
+  grep -qF '##[add-mask' "$cw/logs/"*-crafted*Validate*.log \
+    && die "the refusal echoed the crafted record — the runner parses workflow commands from the log" || true
+  grep -qF '::stop-commands' "$cw/logs/"*-crafted*Validate*.log \
+    && die "the refusal echoed the crafted record — the runner parses workflow commands from the log" || true
+  [ "$(cat "$cw/runner-temp/cloud-provider-kind/cleanup-scope")" = "$cscope" ] \
+    || die "the refused start overwrote the crafted scope record"
+  [ -f "$cw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the refused start retired the outstanding launch marker"
+  local cwstep="$GATE_ROOT/lb-crafted-scope-step"
+  fresh_work "$cwstep"
+  mkdir -p "$cwstep/runner-temp/cloud-provider-kind"
+  printf '%s\n' "$cwstep/runner-temp/cloud-provider-kind/cloud-provider-kind" \
+    >"$cwstep/runner-temp/cloud-provider-kind/launched"
+  printf '%s\n' "$cscope" >"$cwstep/runner-temp/cloud-provider-kind/cleanup-scope"
+  CURRENT_RUN_ID="$rid"
+  GATE_PATH_PREPEND="$dbin"
+  rc=0
+  run_step start-load-balancer "Start the cloud provider" "$cwstep" "-crafted" || rc=$?
+  unset GATE_PATH_PREPEND
+  [ "$rc" -ne 0 ] \
+    || die "the launch step ran although the outstanding scope record was crafted — its refusal did not fire"
+  grep -q 'still outstanding' "$cwstep/logs/"*-crafted*Start*.log \
+    || die "the launch step's crafted-scope refusal is missing its fixed message (see $cwstep/logs)"
+  grep -q 'not a displayable daemon ID' "$cwstep/logs/"*-crafted*Start*.log \
+    || die "the launch step did not refuse the crafted record as non-displayable (see $cwstep/logs)"
+  grep -qF '##[add-mask' "$cwstep/logs/"*-crafted*Start*.log \
+    && die "the launch step's refusal echoed the crafted record — the runner parses workflow commands from the log" || true
+  grep -qF '::stop-commands' "$cwstep/logs/"*-crafted*Start*.log \
+    && die "the launch step's refusal echoed the crafted record — the runner parses workflow commands from the log" || true
+  [ "$(cat "$cwstep/runner-temp/cloud-provider-kind/cleanup-scope")" = "$cscope" ] \
+    || die "the refused launch overwrote the crafted scope record — a crafted record must never rebind cleanup authority"
+  [ "$(cat "$cwstep/runner-temp/cloud-provider-kind/launched")" = "$cwstep/runner-temp/cloud-provider-kind/cloud-provider-kind" ] \
+    || die "the refused launch modified the outstanding marker"
+  pass "a crafted cleanup-scope record is refused at both of the start action's gates as non-displayable, its bytes never reaching the log, and every record survives"
+
   run_stop_action "$sw2" || die "the stop action failed in the SIGKILL leg (see the step log above)"
   if gate_owned_provider_pid "$sw2/runner-temp/cloud-provider-kind/cloud-provider-kind" >/dev/null; then
     die "a provider process outlived the stop action"
   fi
-  ccm="$(docker ps -a --format '{{.Names}}' | grep '^kindccm-' || true)"
+  names="$(docker ps -a --format '{{.Names}}')" \
+    || die "docker ps failed while checking kindccm leftovers after the SIGKILL leg's stop"
+  ccm="$(grep '^kindccm-' <<<"$names" || true)"
   [ -z "$ccm" ] || die "kindccm-* containers remain after the SIGKILL leg's stop: $ccm"
   [ ! -e "$sw2/runner-temp/cloud-provider-kind/launched" ] && [ ! -e "$sw2/runner-temp/cloud-provider-kind/cleanup-scope" ] \
     || die "the SIGKILL leg's stop left its evidence behind — a repeated stop would still be authorized"
@@ -3126,6 +3315,49 @@ FAKE_PROVIDER
     || die "the dead-on-arrival stop left its evidence behind — a repeated stop would still be authorized"
   pass "a provider that dies at once fails the launch step after recording both records; stop succeeds, signals nothing, emits the log sanitized, and retires its evidence"
 
+  # 11a. Partial failure, delayed exit: a stand-in alive through
+  #      every in-loop probe (each runs before its sleep) that dies
+  #      inside the last sleep — the exact shape the loop alone
+  #      reported as success. The final probe after the last sleep
+  #      must fail the launch with the same fixed diagnostic; the
+  #      records are already written, so stop stays authorized, and
+  #      the stop after it succeeds and retires them (mirrors the
+  #      dead-on-arrival leg). Deterministic: the stand-in dies at
+  #      4.5s — after the fifth in-loop probe (~4s), before the
+  #      final probe (five sleeps run at least five seconds).
+  local dw="$GATE_ROOT/lb-delayedexit"
+  fresh_work "$dw"
+  CURRENT_RUN_ID="$rid"
+  mkdir -p "$dw/runner-temp/cloud-provider-kind"
+  cat >"$dw/runner-temp/cloud-provider-kind/cloud-provider-kind" <<'FAKE_PROVIDER_DELAYED'
+#!/usr/bin/env bash
+# Delayed-exit provider stand-in: alive through every in-loop probe
+# (each runs before its sleep), then dies inside the last one —
+# only the final probe after the last sleep can catch it.
+echo "fake provider: alive through the poll, dying at 4.5s"
+sleep 4.5
+exit 1
+FAKE_PROVIDER_DELAYED
+  chmod +x "$dw/runner-temp/cloud-provider-kind/cloud-provider-kind"
+  rc=0
+  run_step start-load-balancer "Start the cloud provider" "$dw" "-delayed" || rc=$?
+  [ "$rc" -ne 0 ] \
+    || die "the launch step survived a provider that dies during the last poll sleep — the final liveness probe is missing"
+  grep -q 'exited immediately after launch' "$dw/logs/"*delayed*Start*.log \
+    || die "the delayed-exit launch is missing its fixed message (see $dw/logs)"
+  [ -f "$dw/runner-temp/cloud-provider-kind/launched" ] \
+    || die "the delayed-exit launch step wrote no marker before launching — stop would be left unauthorized"
+  [ -f "$dw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the delayed-exit launch step wrote no cleanup scope before launching — stop's cleanup would be left unauthorized"
+  run_stop_action "$dw" || die "the stop action failed after a delayed-exit provider (see the step log above)"
+  grep -q 'no cloud-provider-kind process to stop' "$dw/logs/"*Stop_the_cloud_provider.log \
+    || die "the delayed-exit stop is missing its no-process note (see $dw/logs)"
+  grep -q 'kind-ocp| fake provider: alive through the poll, dying at 4.5s' "$dw/logs/"*Clean_up*.log \
+    || die "the delayed-exit stop did not emit the captured log sanitized (see $dw/logs)"
+  [ ! -e "$dw/runner-temp/cloud-provider-kind/launched" ] && [ ! -e "$dw/runner-temp/cloud-provider-kind/cleanup-scope" ] \
+    || die "the delayed-exit stop left its evidence behind — a repeated stop would still be authorized"
+  pass "a provider that outlives every in-loop probe but dies during the last sleep still fails the launch step; stop succeeds and retires its evidence"
+
   # 12. Stop without start, beside foreign look-alikes (the review
   #     regression): no marker in this work dir, but the machine
   #     carries a live unrelated same-comm provider process (a second
@@ -3145,9 +3377,7 @@ FAKE_PROVIDER
     --label io.x-k8s.cloud-provider-kind.cluster=foreign-probe \
     ubuntu:24.04 sleep 300 >/dev/null \
     || die "could not plant the pre-existing labeled container"
-  sleep 2
-  kill -0 "$plantedpid" 2>/dev/null \
-    || die "the planted provider died before the probe (log: $nw/planted.log)"
+  wait_plant "$plantedpid" "$nw/planted.log" "the planted provider"
   run_stop_action "$nw" || die "stop failed when start never ran (see the step log above)"
   grep -q 'no cloud-provider-kind launch by this action to stop' "$nw/logs/"*Stop_the_cloud_provider.log \
     || die "the stop-without-start log is missing its no-launch note (see $nw/logs)"

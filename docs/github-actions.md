@@ -229,7 +229,21 @@ the provider.
   created under `RUNNER_TEMP`; the action needs no kind-ocp install.
   It reads the file once, into a private snapshot under `RUNNER_TEMP`
   (mode 600), and validates and consumes only the snapshot: the file
-  changing after validation cannot reach kubectl. It removes the
+  changing after validation cannot reach kubectl. Before parsing, the
+  snapshot is raw-scanned for credential markers:
+  `client-certificate-data`, `client-key-data`, and `token:` are
+  reserved substrings, and any occurrence anywhere in the file —
+  including inside a kubeconfig path — is refused as credential
+  content (a second test re-checks the retained values of a valid
+  document, so markers that reach a value only through JSON escape
+  decoding are caught too). The kubeconfig paths are the ones create
+  emitted, fully resolved
+  (`<state_root>/<prefix>/clusters/<name>/kubeconfig`), so a custom
+  `state_root` whose resolved path carries a reserved substring is
+  refused with the credential message — a component resolution
+  removes (a `..` segment) is never scanned. The default state_root
+  (`$RUNNER_TEMP/kind-ocp` on hosted runners) never carries them. It
+  removes the
   `node.kubernetes.io/exclude-from-external-load-balancers` label
   from every node of the passed clusters (kubeadm puts it on
   control-plane nodes and the provider honors it — an excluded node
