@@ -6,7 +6,7 @@ Standing rationale, contract decisions, and the local-gate design live in the de
 
 ## 2026-12-18 — Hosted self-test LB traffic legs: runner→LB and cross-cluster pod→LB (item 3, round run_00mxsqf79l_626b4fea78c4)
 
-**Status:** Landed on branch `lb-traffic-legs`  **Commits:** this round's commits on `lb-traffic-legs` (branch base 00690e9; the VM defaults-fix head and the v0.5.1 tag/release belong to a parallel workstream the orchestrator integrates after this round)
+**Status:** Landed on branch `lb-traffic-legs`, draft PR https://github.com/stackrox/kind-ocp/pull/37  **Commits:** this round's commits on `lb-traffic-legs` (branch base 00690e9; the VM defaults-fix head and the v0.5.1 tag/release belong to a parallel workstream the orchestrator integrates after this round)
 
 ### What
 The placed `.github/workflows/action-self-test.yaml` gained five steps between the create-output assert and the sabotage leg, exercising the opt-in start/stop LoadBalancer pair against the same green-path clusters:
@@ -43,8 +43,18 @@ The `.github/` placement was made by the orchestrator in a normal session (this 
 - Contract suite green against the placed file in the real tree: `go test -run 'TestSelfTest|TestCIContractHolds|TestPlacedWorkflow' ./test/integration/` — TestSelfTestContractHolds pins the five new steps order-exact; TestSelfTestContractMutations runs 32 cases including seven new ones (stop's `always()` dropped; the stop block relocated after delete — built at runtime from the baseline's block boundaries so it cannot rot; the start step's with-block wired to the raw clusters JSON; the clusters_file input dropped; `${{ }}` inside a leg script; a bash syntax error in a leg script; the client image drifted from the machine-config pin); TestSelfTestLoadBalancerLegs executes the three leg scripts against state-driven stub kubectl/curl binaries across ten cases (ready-endpoint gate, malformed endpoint refusals, pending-then-assigned wait, wrong-evidence refusals that never publish the wrong answer, unreachable-balancer refusal, failed-pod refusal) — every refusal is a fixed string, free-form stub content never reaches the step log.
 - `^TestSelfTestLoadBalancerLegs$$` joined SHARD_1_TESTS in the Makefile in the same commit.
 
+### Testing / verification (hosted)
+- `workflow_dispatch` run 50267079322 (https://github.com/stackrox/kind-ocp/actions/runs/50267079322) from `lb-traffic-legs` at `af826c4`, conclusion **success** in 7m26s (09:32:02Z–09:39:28Z) — under the 8m03s the leg-less tree recorded, so no `timeout-minutes` retune (30m stays).
+- The tested-together pair this run proves: the branch's checkout action code plus the checksum-verified `v0.4.4` release binary through `use_release_binary: 'true'` (the branch base's default — the defaults-fix head that moves it to v0.5.1 is the parallel workstream), logged sanitized as `kind-ocp| Downloading …/v0.4.4/kind-ocp-linux-amd64`.
+- Leg 1, hosted shape exactly as designed: `the probe service gained the assigned address 172.18.0.4` then `reached the load balancer at 172.18.0.4:443 from the runner; the apiserver answered /healthz` — the runner reached the envoy container's kind-network address directly (default mode), ~5s after the step started.
+- Leg 2: `a pod in ko-50267079322-6e57683271617476-2 reached the load balancer at 172.18.0.4:443; the apiserver answered /healthz` — the cross-cluster client finished in ~6s, zero pulls (the machine-config layer's image, `imagePullPolicy: Never`).
+- Stop emitted `cloud-provider-kind log (sanitized):` (the provider log through the sanitizer, the only surface it reaches).
+- Failure leg untouched and green beside the legs: the sabotage dropped the master label from `ko-…-1-control-plane`, the verify step recorded its failed outcome (`##[error] Process completed with exit code 1.` — the annotation is GitHub's record under `continue-on-error`), the diagnostics assert printed `failure diagnostics hold: one FAIL row binds cluster ko-…-1, the layer:node-labels check, and the missing master label; the capture stays on the runner`, and the false-green refusal step stayed skipped.
+- Teardown asserts passed (`Assert the deletion` green): no `ko-…-*` containers, zero list rows, state directory gone.
+- Round gates on the branch: `make test` green (contract suite included), `make lint` green (one staticcheck QF1001 fixed before commit), `tools/local-gate.sh all` ALL PASS on an idle Docker Desktop daemon (the lb scenario re-proved the pair's lifecycle, the runner-banner guard over the placed workflow, the one-kill-call-site and pgrep-pattern asserts, and stop-without-start against the placed tree).
+
 ### Follow-ups
-- Hosted dispatch evidence (run URL, both traffic-leg asserts, failure-leg records, stop's sanitized log, clean teardown) recorded below once the dispatch lands; the design record's and PLAN.md's named followup and maintenance.md's now-false "the self-test does not exercise the pair yet" are checked off in the same commit as that evidence.
+- None for this round. The design record's and PLAN.md's named followup (hosted LB-traffic proof) is checked off with this evidence; docs/maintenance.md's "the self-test does not exercise the pair yet" is updated — the self-test now exercises the pair end to end nightly. Open items that stay open: wishlist item 1's pin-liveness monitor and the provider-checksum monitor (out of scope, unchanged).
 
 ## 2026-12-17 — Copyable multi-cluster example, tested-together pair, ownership (draft PR #27)
 

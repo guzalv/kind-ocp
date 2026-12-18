@@ -186,9 +186,12 @@ a staggered move leaves one layer's live gate red.
   digest for that asset (they must match the release's own
   `checksums.txt`), update the provenance comment's date, then run
   [tools/local-gate.sh](../tools/local-gate.sh) `lb` (the real
-  download and the full lifecycle) and `all`. The self-test does
-  not exercise the pair yet (hosted proof is wishlist item 3), so
-  the local gate is the pair's only automated regression.
+  download and the full lifecycle) and `all`. The self-test
+  exercises the pair end to end nightly (since 2026-12-18: the
+  runner and cross-cluster traffic legs, draft PR #37), so a
+  provider bump must also require a green hosted dispatch of the
+  [self-test workflow](../.github/workflows/action-self-test.yaml)
+  before it lands.
 
 ## The self-build fallback (emergency path)
 
