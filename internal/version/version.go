@@ -14,7 +14,12 @@
 // none and print unknownVersion; a replacement by another module
 // reports that module's path@version. A version that was not
 // recorded carries no comparable metadata, so nothing downstream
-// may treat the two as a meaningful comparison.
+// may treat the two as a meaningful comparison. The repository-root
+// VERSION file is not a source here: it names the release the
+// consumer GitHub Actions install and the docs spell, while the tag
+// is the build identity — a binary built at any commit reports
+// what its build recorded, and the file would only restate or
+// stale-shadow it. The file feeds the actions and the docs only.
 package version
 
 import (

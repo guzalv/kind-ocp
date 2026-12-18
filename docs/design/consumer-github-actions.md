@@ -242,11 +242,31 @@ step's exit status, which no hosted run reaches.
   against api.github.com, so a typo'd or drifted pin fails gating
   locally. `setup-go` runs with `cache: false`: the caller need
   not be a Go project.
-- `kind_ocp_version` names a released kind-ocp tag. Both install paths
-  use the input pin, not the action ref's tag, to select the kind-ocp
-  version that runs. Keep
-  `kind_ocp_version` and `go_version` aligned between create and
-  delete. Failure mode: a release's own embedded image pins can be
+- `kind_ocp_version` names a released kind-ocp tag, and declares no
+  YAML default: composite-action input defaults are parse-time YAML
+  and cannot read a file, so the default resolves at run time from
+  the repository-root VERSION file bundled with the action (the
+  ACTION_VERSION_FILE mapping, `${{ github.action_path }}`/../../../VERSION —
+  the same non-input mapping discipline as ACTION_LIB). Unset and
+  empty are indistinguishable on a runner, so both resolve the
+  file; an explicit non-empty input overrides it verbatim. The file
+  must carry exactly one release tag — a missing, unreadable,
+  blank, or multiline file is a fixed refusal in the validate step,
+  before any tool or third-party action runs — and there is no
+  fallback to the newest published release (install.sh already
+  refuses an empty `--version` for exactly that reason). The
+  resolved value passes the same version-token and release-tag
+  guards as an explicit input. Both install paths use the resolved
+  value to select the kind-ocp version that runs; check-pins reads
+  the same file and holds it to the same token rule, so the report
+  line and the runtime default cannot drift apart. Leave the input
+  unset in both actions and the pair stays aligned. A tagged
+  tree's VERSION names its own tag, so `uses: …@vX.Y.Z` resolves
+  its own binary; main HEAD's VERSION always names a published
+  release — the release publishes before the bump lands on main
+  (docs/maintenance.md, "Cutting a release") — so the nightly's
+  default-resolved self-test never reaches for an unpublished tag.
+  Failure mode: a release's own embedded image pins can be
   garbage-collected upstream, and every fresh create through the
   actions then fails at the layer that pins them. kind-ocp builds
   carrying the create-time digest preflight refuse fast instead —
@@ -262,7 +282,7 @@ step's exit status, which no hosted run reaches.
   remedy points at, the one the nightly must protect (detail:
   [maintenance.md](../maintenance.md), "Defaults and pins"). The
   action pair itself is healthy in that failure; the remedy is a new
-  kind-ocp release plus a default bump, never an action change.
+  kind-ocp release plus the VERSION bump, never an action change.
 
 ## Decisions — the LoadBalancer pair
 
@@ -587,21 +607,22 @@ step's exit status, which no hosted run reaches.
 
 ## Procedures
 
-- Bumping the pair: edit both `action.yml` files (defaults
-  aligned), run `tools/local-gate.sh all`, then dispatch the
+- Bumping the pair: edit the repository-root VERSION file (the
+  single source the actions resolve; move `go_version`'s default in
+  both `action.yml` files only when the pinned release's go.mod
+  minimum moved), run `tools/local-gate.sh all`, then dispatch the
   self-test remotely and require green — local gating cannot prove
-  Linux-runner behavior. Details in docs/maintenance.md
-  ("consumer actions").
+  Linux-runner behavior. The release-round ordering that keeps main
+  HEAD's VERSION naming a published release is in docs/maintenance.md
+  ("Cutting a release").
 - Bumping the LoadBalancer pair's provider: re-record the version
   and all four per-asset SHA256s in the start action's install
   step. Details in docs/maintenance.md ("consumer actions").
 
 ## Open items
 
-- The v0.4.2 default's machine-config pin died upstream. Closed
-  2026-12-17: the default is v0.4.4 now, the nightly pins-stale run
-- The v0.4.2 default's machine-config pin died upstream. Closed
-  2026-12-17: the default is v0.4.4 now, the nightly pins-stale run
+- The v0.4.2 release's machine-config pin died upstream. Closed
+  2026-12-17: the nightly pins-stale run
   verifies the latest published release's pin set (the release-tag
   coverage, which reported v0.4.2's dead digest the day it landed;
   scoped latest-only the same day — an old tag's dead digest has no
