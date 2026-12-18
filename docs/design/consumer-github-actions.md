@@ -630,11 +630,17 @@ step's exit status, which no hosted run reaches.
   kind-ocp builds carrying the create-time preflight refuse fast on
   a dead pinned digest. A released tag's dead pin is repaired only
   by a new kind-ocp release; history: docs/agent-worklog/pin-liveness.md.
-- The hosted LoadBalancer proof (LB traffic from the runner,
-  cross-cluster traffic, forced-verification-failure cleanup) is
-  wishlist item 3: the local gate proves the darwin rootless
-  lifecycle only, and the self-test does not exercise the pair
-  yet.
+- The hosted LoadBalancer proof (LB traffic from the runner, cross-cluster traffic) was
+  wishlist item 3's remaining half: the local gate proved the darwin rootless
+  lifecycle only, and the self-test did not exercise the pair. Closed
+  2026-12-18 (round run_00mxsqf79l, draft PR #37): the placed self-test
+  exercises the pair nightly — runner→LB and cross-cluster pod→LB traffic
+  legs with hard asserts, hosted run 50267079322 green
+  (docs/agent-worklog/consumer-github-actions.md, 2026-12-18 entry). The
+  darwin divergence is recorded there too: the runner leg asserts the
+  hosted default-mode shape (the assigned address directly), while the
+  darwin port-mapping mode publishes the port and the macOS host cannot
+  reach the assigned address.
 - The provider's binary-checksum pin is not covered by
   `make check-pins` (which tracks image digests). A
   pin-resolvability monitor for release-binary checksums is a
