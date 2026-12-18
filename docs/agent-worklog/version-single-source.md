@@ -1,5 +1,30 @@
 # Single-source the repository version (VERSION file)
 
+## 2026-12-18 — Lint fix: two staticcheck findings in check-pins (draft PR #39)
+
+**Status:** Landed on the round branch — the PR's ci lint-unit red is resolved; PR #39 stays draft.  **Commits:** this fix commit on `version-single-source`. Draft PR: https://github.com/stackrox/kind-ocp/pull/39
+
+### What
+- `readVersionFile`'s one-terminal-LF trim is `strings.TrimSuffix(v, "\n")` (staticcheck S1017 flagged the manual `HasSuffix`/slice form), and `isReleaseTagToken`'s charset check is in De Morgan form (QF1001 flagged the negated disjunction). Both transforms are behavior-identical; the accepted-shape contracts and the comments above them are unchanged.
+
+### Why
+The PR's ci lint-unit (golangci-lint v2.15.0, the committed config) ran red on every push of this round — runs 50302330030 (head `f383871`) and 50306635945 (head `459802c`); the three wrapper contexts echo it by aggregation. The two findings sit on lines this round added (`4c0f976`, `397da93`). No round gate ran golangci-lint — the batteries held go vet, gofmt, go test, `make check-pins`, and `local-gate` only — so the regression surfaced only in the hosted battery.
+
+### How
+Exactly the two flagged expressions in `tools/check-pins/actionpins.go` change; nothing else. Full-repo `make lint` with the same pinned v2.15.0 is the pre-push proxy for the CI Lint step, and `make build test` for the job's other step.
+
+### Decisions & trade-offs
+- Fix-forward in place over rework: style findings on otherwise-verified code, and the transforms are provably behavior-identical, so no test, gate, or contract changes with them.
+
+### Testing / verification
+- `golangci-lint run ./tools/check-pins/` and full-repo `make lint`: 0 issues on v2.15.0 (CI's pinned version, committed config).
+- `make build test` ok; `go test -count=1 ./tools/check-pins/` ok (`TestReadVersionFile` included); `go test -count=1 ./test/integration/ -run TestSelfTest` ok.
+- `tools/local-gate.sh yaml` ALL PASS; `tools/local-gate.sh smoke` ALL PASS — the byte-wise VERSION refusal probes over the operative action tree are unaffected.
+
+### Follow-ups
+- PR #39 stays draft; this round never marks it ready, merges, or tags.
+- A round gate that runs `make lint` would have caught both findings pre-push; adding one is a workflow choice, not a code defect.
+
 ## 2026-12-18 — Placement executed and verified end-to-end (draft PR #39, run 50302319427)
 
 **Status:** Landed on the round branch — the placement and its verification are complete; PR #39 stays draft for review.  **Commits:** `e558753` (merge `origin/lb-traffic-legs` @ `1ee4eee`), `3fde2b1` (placement), `f383871` (merge `origin/main`). Draft PR: https://github.com/stackrox/kind-ocp/pull/39

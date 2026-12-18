@@ -176,9 +176,7 @@ func readVersionFile(path string) (string, error) {
 	// One terminal LF is the file's, not a second line; a second
 	// one stays and fails the one-line check below.
 	v := string(body)
-	if strings.HasSuffix(v, "\n") {
-		v = v[:len(v)-1]
-	}
+	v = strings.TrimSuffix(v, "\n")
 	if v == "" || strings.ContainsAny(v, "\n\r") || !isReleaseTagToken(v) {
 		return "", fmt.Errorf("%s: the VERSION file must carry exactly one release-tag token (letters, digits, and . _ ~ ^ + < > / = -, one URL path, one line; run from the repository root, or via make check-pins)", path)
 	}
@@ -193,8 +191,8 @@ func readVersionFile(path string) (string, error) {
 // weaker.
 func isReleaseTagToken(v string) bool {
 	for _, r := range v {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
-			strings.ContainsRune("._~^+<>/=-", r)) {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') &&
+			!strings.ContainsRune("._~^+<>/=-", r) {
 			return false
 		}
 	}
