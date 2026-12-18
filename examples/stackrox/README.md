@@ -157,6 +157,59 @@ state directory, both rewritten by the run); see the root repo docs for
 the full refusal policy. Nothing in the file is ever logged. Your images
 must be pullable from every cluster.
 
+## Enabling Scanner V4
+
+The recipe ships Scanner V4 disabled (`scannerV4.disable: true`).
+Enabling it is a values-sizing problem, not a structural one: the
+pinned chart's defaults (indexer 3 replicas × 1000m/1500Mi, matcher
+2 × 1000m/4Gi, DB 200m/2Gi plus a 50Gi PVC) total about 5.2 CPU and
+14 Gi of memory requests, which a single kind node cannot schedule.
+`--central-values` overlays the sizing; every key below is live-tested
+against the pinned chart (measured on a 14-core, 7.65 GiB single-node
+kind run, 2026-12-17):
+
+```sh
+umask 077
+cat > scanner-v4.yaml <<'EOF'
+scannerV4:
+  disable: false
+  indexer:
+    replicas: 1
+    autoscaling: { disable: true }
+    resources:
+      requests: { cpu: 500m, memory: 512Mi }
+      limits: { cpu: "2", memory: 2Gi }
+  matcher:
+    replicas: 1
+    autoscaling: { disable: true }
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+  db:
+    resources:
+      requests: { cpu: 250m, memory: 1Gi }
+    persistence:
+      persistentVolumeClaim: { createClaim: true, size: 10Gi }
+EOF
+go run -buildvcs=true ./examples/stackrox --central-values scanner-v4.yaml
+```
+
+No other setting is needed. In OpenShift mode the indexer and matcher
+run as the image's own non-root user (`runAsNonRoot: true`, no explicit
+UID) and request no SCC (the `required-scc` annotation applies only to
+`env.openshift` numeric 4, not the recipe's `true`), so the
+scc-admission layer's watched namespaces do not matter. The DB's PVC
+binds against the default StorageClass.
+
+Two behaviors to expect once the run is green. The matcher needs about
+30 minutes to import the vulnerability definitions from Central before
+its store is ready; images Sensor reports during that window fail their
+automatic scan and the failure is not retried — they keep
+`MISSING_SCAN_DATA` until re-scanned, e.g. `POST /v1/images/scan` with
+`{"image_name": "<image>", "force": true}`, which returns the full
+result (`scannerVersion: "indexer=…&matcher=…"`, `dataSource:
+"Scanner V4"`). And Central's cluster health does not cover Scanner V4:
+readiness shows in the scan results, not the clusters API.
+
 ## Pins and determinism
 
 The two chart tarballs are the pinned unit, fetched once per run from
