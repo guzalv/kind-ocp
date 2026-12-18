@@ -211,11 +211,15 @@ step's exit status, which no hosted run reaches.
   carrying the create-time digest preflight refuse fast instead —
   the probe names the layer, the reference, and the remedy before
   anything is provisioned — and the nightly pins-stale run names
-  the latest published release's dead digest the day it dies (the
-  release-tag coverage, scoped to the latest published release only,
-  owner decision 2026-12-17), so the failure is known before a
-  consumer
-  hits it. The
+  the latest published release's dead digest the day it dies, so
+  the failure is known before a consumer hits it. That coverage is
+  scoped to the latest published release only (owner decision
+  2026-12-17): an older tag's dead digest has no remedy but
+  retiring the release, which breaks pipelines still working —
+  consumers keep old tags alive by overriding dead pins with live
+  digests — while the latest release is the upgrade path every
+  remedy points at, the one the nightly must protect (detail:
+  [maintenance.md](../maintenance.md), "Defaults and pins"). The
   action pair itself is healthy in that failure; the remedy is a new
   kind-ocp release plus a default bump, never an action change.
 
@@ -241,8 +245,11 @@ step's exit status, which no hosted run reaches.
   2026-12-17: the default is v0.4.4 now, the nightly pins-stale run
   verifies the latest published release's pin set (the release-tag
   coverage, which reported v0.4.2's dead digest the day it landed;
-  scoped latest-only the same day — older tags' known-dead digests
-  are recorded in docs/maintenance.md), and kind-ocp builds
-  carrying the create-time preflight refuse fast on a dead pinned
-  digest. A released tag's dead pin is repaired only by a new
-  kind-ocp release; history: docs/agent-worklog/pin-liveness.md.
+  scoped latest-only the same day — an old tag's dead digest has no
+  remedy but retiring the release, which breaks pipelines still
+  working through digest-only overrides, while the latest release
+  is the upgrade path the nightly must protect; older tags'
+  known-dead digests are recorded in docs/maintenance.md), and
+  kind-ocp builds carrying the create-time preflight refuse fast on
+  a dead pinned digest. A released tag's dead pin is repaired only
+  by a new kind-ocp release; history: docs/agent-worklog/pin-liveness.md.

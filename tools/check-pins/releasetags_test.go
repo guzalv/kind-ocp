@@ -158,20 +158,19 @@ func TestExtractPinnedRefs(t *testing.T) {
 	}
 }
 
-// TestDiscoverReleaseTags pins the listing walk: only v-prefixed
-// plain-semver names of PUBLISHED releases become release tags — a
+// TestDiscoverLatestReleaseTag pins the listing walk: only
+// v-prefixed plain-semver names of PUBLISHED releases can win — a
 // draft or a prerelease sits out by its flag alone — a full page
-// requests the next, and a short page ends the walk. The discovered
-// set feeds the latest-only selection.
-func TestDiscoverReleaseTags(t *testing.T) {
+// requests the next, and a short page ends the walk. The winner
+// v0.10.0 sits on page two above the lexicographic trap v0.9.0, so
+// the walk must reach it and compare numerically; the draft v0.99.0
+// and the prerelease v1.3.0-rc1 above it never displace it, and the
+// published weekly-drift tag name can never win by shape.
+func TestDiscoverLatestReleaseTag(t *testing.T) {
 	// Page one carries a full page of 100 published releases (99
 	// numbered plus v0.1.0 — the API never returns more than
 	// per_page), so the walk requests page two; the short page ends
-	// it. v0.10.0 and v0.9.0 are the lexicographic trap: string order
-	// ranks v0.9.0 higher. The draft v0.99.0 and the prerelease
-	// v1.3.0-rc1 sit above the winner; only their flags keep them
-	// out, and the published weekly-drift tag name stays out by
-	// shape.
+	// it.
 	full := make([]githubRelease, 0, releasesPerPage)
 	for i := 0; i < releasesPerPage-1; i++ {
 		full = append(full, stableRelease(fmt.Sprintf("v0.0.%d", i)))
@@ -189,56 +188,61 @@ func TestDiscoverReleaseTags(t *testing.T) {
 		releasesListingURL(kindOCPReleasesAPI, 2): {status: 200, body: releaseListingJSON(short...)},
 	}
 	tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: files}
-	tags, err := discoverReleaseTags(context.Background(), releaseTagTestClient(tr))
+	got, err := discoverLatestReleaseTag(context.Background(), releaseTagTestClient(tr))
 	if err != nil {
-		t.Fatalf("discoverReleaseTags: %v", err)
+		t.Fatalf("discoverLatestReleaseTag: %v", err)
 	}
-	if len(tags) != releasesPerPage+2 {
-		t.Fatalf("discovered %d tags, want %d (the full page, plus v0.9.0 and v0.10.0; the rc, the draft, and the branch-shaped name stay out)", len(tags), releasesPerPage+2)
+	if got != "v0.10.0" {
+		t.Errorf("the latest tag is %q, want v0.10.0 — the walk must reach page two, compare numerically (v0.10.0 outranks v0.9.0), and keep the unpublished v0.99.0 and the rc out", got)
 	}
-	for _, name := range tags {
-		if !releaseTagName.MatchString(name) {
-			t.Errorf("the non-release name %q survived the filter", name)
-		}
-		if name == "v0.99.0" || name == "v1.3.0-rc1" {
-			t.Errorf("the unpublished release %s survived the draft/prerelease filter", name)
-		}
+	if !tr.requested(releasesListingURL(kindOCPReleasesAPI, 2)) {
+		t.Error("a full page did not continue the walk to page two")
 	}
 	if tr.requested(releasesListingURL(kindOCPReleasesAPI, 3)) {
 		t.Error("a short page did not end the walk; page 3 was requested")
 	}
-	if latest, ok := latestReleaseTag(tags); !ok || latest != "v0.10.0" {
-		t.Errorf("the latest tag is %q (ok=%v), want v0.10.0 — the selection must compare numerically, not lexicographically", latest, ok)
-	}
 }
 
-// TestLatestReleaseTag pins the numeric selection rule on all three
-// components: past-single-digit minors, patches, and majors — each a
-// case lexicographic order gets wrong — plus the two traps an
-// int-triple selector falls into: a zero-padded name passes the
-// listing regex but is not canonical semver, and a component past
-// int's range must still win. No tie case exists: canonical semver
-// spells each version exactly one way, names are unique, and pages
-// deduplicate.
-func TestLatestReleaseTag(t *testing.T) {
+// TestDiscoverLatestReleaseTagComparison pins the numeric selection
+// rule on all three components through the walk: past-single-digit
+// minors, patches, and majors — each a case lexicographic order gets
+// wrong — plus the traps an int-triple selector falls into: a
+// zero-padded name passes the listing regex but is not canonical
+// semver, and a component past int's range must still win.
+// Duplicates are inert (a strict greater-than never displaces an
+// equal version); no tie case exists, because canonical semver
+// spells each version exactly one way. The empty result means the
+// published releases carried no canonical-semver tag.
+func TestDiscoverLatestReleaseTagComparison(t *testing.T) {
 	for _, tc := range []struct {
-		tags []string
-		want string
-		ok   bool
+		listed []string
+		want   string
 	}{
-		{[]string{"v0.10.0", "v0.9.0"}, "v0.10.0", true},
-		{[]string{"v1.2.9", "v1.2.10", "v1.2.2"}, "v1.2.10", true},
-		{[]string{"v9.0.0", "v10.0.0"}, "v10.0.0", true},
-		{[]string{"v2.0.0", "v2.0.1", "v1.99.99"}, "v2.0.1", true},
-		{[]string{"v00.4.4", "v0.4.4"}, "v0.4.4", true},
-		{[]string{"v0.4.4", "v00.4.4"}, "v0.4.4", true},
-		{[]string{"v00.4.4"}, "", false},
-		{[]string{"v18446744073709551616.0.0", "v0.4.4"}, "v18446744073709551616.0.0", true},
-		{[]string{"v0.4.4", "v18446744073709551616.0.0"}, "v18446744073709551616.0.0", true},
+		{[]string{"v0.10.0", "v0.9.0"}, "v0.10.0"},
+		{[]string{"v1.2.9", "v1.2.10", "v1.2.2"}, "v1.2.10"},
+		{[]string{"v9.0.0", "v10.0.0"}, "v10.0.0"},
+		{[]string{"v2.0.0", "v2.0.1", "v1.99.99"}, "v2.0.1"},
+		{[]string{"v00.4.4", "v0.4.4"}, "v0.4.4"},
+		{[]string{"v0.4.4", "v00.4.4"}, "v0.4.4"},
+		{[]string{"v0.4.4", "v0.4.4", "v0.4.3"}, "v0.4.4"},
+		{[]string{"v18446744073709551616.0.0", "v0.4.4"}, "v18446744073709551616.0.0"},
+		{[]string{"v0.4.4", "v18446744073709551616.0.0"}, "v18446744073709551616.0.0"},
+		{[]string{"v00.4.4"}, ""},
+		{[]string{}, ""},
 	} {
-		got, ok := latestReleaseTag(tc.tags)
-		if got != tc.want || ok != tc.ok {
-			t.Errorf("latestReleaseTag(%v) = %q, %v, want %q, %v", tc.tags, got, ok, tc.want, tc.ok)
+		published := make([]githubRelease, 0, len(tc.listed))
+		for _, name := range tc.listed {
+			published = append(published, stableRelease(name))
+		}
+		tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: map[string]fakeResponse{
+			releasesListingURL(kindOCPReleasesAPI, 1): {status: 200, body: releaseListingJSON(published...)},
+		}}
+		got, err := discoverLatestReleaseTag(context.Background(), releaseTagTestClient(tr))
+		if err != nil {
+			t.Fatalf("listed %v: %v", tc.listed, err)
+		}
+		if got != tc.want {
+			t.Errorf("listed %v: the latest tag is %q, want %q", tc.listed, got, tc.want)
 		}
 	}
 }

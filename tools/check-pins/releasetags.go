@@ -138,12 +138,11 @@ type pinnedRefLocation struct {
 // missing and not-anonymously-pullable details.
 func checkReleaseTagPins(ctx context.Context, transport http.RoundTripper) []entry {
 	c := newBoundedClient(transport, releaseTagHosts...)
-	tags, err := discoverReleaseTags(ctx, c)
+	tag, err := discoverLatestReleaseTag(ctx, c)
 	if err != nil {
 		return []entry{releaseTagUncheckable("the published releases could not be listed from the GitHub API: " + err.Error())}
 	}
-	tag, ok := latestReleaseTag(tags)
-	if !ok {
+	if tag == "" {
 		return []entry{releaseTagUncheckable("no canonical-semver release tag was discovered among the published releases, so no tag's pin set is covered")}
 	}
 	pins, err := extractTagPins(ctx, c, tag)
@@ -259,26 +258,39 @@ func releaseTagUncheckable(reason string) entry {
 	}
 }
 
-// discoverReleaseTags lists the tags of the repository's PUBLISHED
-// releases from the GitHub API, in listing order — the walk assumes
-// nothing about that order; the latest is selected by version at the
-// call site. Drafts and prereleases stay out: the release procedure
-// pushes a tag before its release is built, validated, and published
-// (docs/maintenance.md, "Release binaries"), so a tag awaiting
-// publication must not displace the release a consumer can pin
-// through kind_ocp_version — the published listing, never the Git
-// tags and never the latest-release endpoint (whose order proves
-// nothing about the semantic maximum), is the record. Any upstream
-// trouble is an error the caller turns into the uncheckable entry;
-// a listing still full at the page bound is an error too, because a
-// truncated listing cannot prove the latest.
-func discoverReleaseTags(ctx context.Context, c *boundedClient) ([]string, error) {
-	var tags []string
-	seen := make(map[string]bool)
+// discoverLatestReleaseTag returns the tag of the repository's LATEST
+// PUBLISHED release from the GitHub API, or "" when the published
+// releases carry no canonical-semver tag. The walk assumes nothing
+// about the listing's order: the best tag is tracked by version and
+// returned after the final page. Drafts and prereleases stay out: the
+// release procedure pushes a tag before its release is built,
+// validated, and published (docs/maintenance.md, "Release binaries"),
+// so a tag awaiting publication must not displace the release a
+// consumer can pin through kind_ocp_version — the published listing,
+// never the Git tags and never the latest-release endpoint (whose
+// order proves nothing about the semantic maximum), is the record.
+//
+// The best tag is the highest candidate compared with golang.org/x/
+// mod/semver — numeric per component, never lexicographic (v0.10.0
+// outranks v0.9.0) and never through int (a component past int's
+// range still compares; an Atoi-based triple would silently drop
+// v18446744073709551616.0.0 behind v0.4.4). A candidate needs the
+// plain tag shape and canonical semver both: the listing regex admits
+// zero-padded names like v00.4.4, which semver.IsValid skips, so the
+// same version cannot win by spelling. Duplicates are inert — the
+// strict greater-than never displaces an equal version — and a tie
+// between distinct names cannot occur: canonical semver spells each
+// version exactly one way.
+//
+// Any upstream trouble is an error the caller turns into the
+// uncheckable entry; a listing still full at the page bound is an
+// error too, because a truncated listing cannot prove the latest.
+func discoverLatestReleaseTag(ctx context.Context, c *boundedClient) (string, error) {
+	latest := ""
 	for page := 1; page <= maxListingPages; page++ {
 		body, err := c.get(ctx, releasesListingURL(kindOCPReleasesAPI, page))
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		// A listing page is the reviewed API's shape only as a JSON
 		// array of release objects; the JSON literal null decodes
@@ -288,50 +300,27 @@ func discoverReleaseTags(ctx context.Context, c *boundedClient) ([]string, error
 		// omission as false would fabricate a published release.
 		var listed []githubRelease
 		if err := json.Unmarshal(body, &listed); err != nil || listed == nil {
-			return nil, fmt.Errorf("the release listing page is not a JSON array")
+			return "", fmt.Errorf("the release listing page is not a JSON array")
 		}
 		for _, release := range listed {
 			if release.TagName == "" || release.Draft == nil || release.Prerelease == nil {
-				return nil, fmt.Errorf("the release listing carries an entry without the fields the latest-release selection reads (tag_name, draft, prerelease)")
+				return "", fmt.Errorf("the release listing carries an entry without the fields the latest-release selection reads (tag_name, draft, prerelease)")
 			}
 			if *release.Draft || *release.Prerelease {
 				continue
 			}
-			if releaseTagName.MatchString(release.TagName) && !seen[release.TagName] {
-				seen[release.TagName] = true
-				tags = append(tags, release.TagName)
+			if !releaseTagName.MatchString(release.TagName) || !semver.IsValid(release.TagName) {
+				continue
+			}
+			if latest == "" || semver.Compare(release.TagName, latest) > 0 {
+				latest = release.TagName
 			}
 		}
 		if len(listed) < releasesPerPage {
-			return tags, nil
+			return latest, nil
 		}
 	}
-	return nil, fmt.Errorf("the release listing is longer than %d pages of %d releases: a truncated listing cannot prove the latest", maxListingPages, releasesPerPage)
-}
-
-// latestReleaseTag returns the highest-versioned valid-semver tag in
-// tags, or ok=false when none is. Comparison is golang.org/x/mod/
-// semver's — numeric per component, never lexicographic (v0.10.0
-// outranks v0.9.0) and never through int (a component past int's
-// range still compares; an Atoi-based triple would silently drop
-// v18446744073709551616.0.0 behind v0.4.4). The listing regex admits
-// zero-padded names like v00.4.4, which are not canonical semver;
-// semver.IsValid skips them, so the same version cannot win by
-// listing order. A tie cannot occur after deduplication: canonical
-// semver spells each version exactly one way (no leading zeros, and
-// the regex already excludes suffixes and shorthand), so two
-// distinct valid names never compare equal.
-func latestReleaseTag(tags []string) (string, bool) {
-	latest := ""
-	for _, tag := range tags {
-		if !semver.IsValid(tag) {
-			continue
-		}
-		if latest == "" || semver.Compare(tag, latest) > 0 {
-			latest = tag
-		}
-	}
-	return latest, latest != ""
+	return "", fmt.Errorf("the release listing is longer than %d pages of %d releases: a truncated listing cannot prove the latest", maxListingPages, releasesPerPage)
 }
 
 // extractTagPins downloads one tag's tarball and extracts its pin

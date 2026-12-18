@@ -9,6 +9,41 @@ and check-pins reports the latest published release's pin set (scoped
 latest-only 2026-12-17, owner decision; selected from GitHub's
 published releases — see the dated entries).
 
+## 2026-12-18 — Review rework on PR #34: the latest tag is selected in one walk; the consumer design record carries the scope's why (round run_00mxs7sotf_063ecd49a87b, draft PR #34)
+
+- Review's simplicity gate: discovery built a tag slice plus dedup
+  map, then `latestReleaseTag` walked it — all to serve one caller
+  that wants one tag. `discoverLatestReleaseTag` merges the two:
+  the bounded published-release walk tracks the best canonical tag
+  and returns it after the final page; the strict greater-than
+  makes a duplicate tag inert, so the dedup map is gone. GitHub
+  response type, pointer-flag validation, pagination, the
+  at-the-bound error, and the numeric-semver rule (no int-triple
+  selector; kind.go's own left alone) unchanged.
+- Review's P1: docs/design/consumer-github-actions.md stated the
+  latest-only scope without the why. Both spots — the failure-mode
+  paragraph and the closed v0.4.2 open item — now state it: an old
+  tag's dead digest has no remedy but retiring the release, which
+  breaks pipelines still working through digest-only overrides,
+  while the latest release is the upgrade path the nightly must
+  protect; maintenance.md "Defaults and pins" linked for detail.
+- Tests: TestDiscoverReleaseTags + TestLatestReleaseTag merged
+  into TestDiscoverLatestReleaseTag (the walk: pagination, the
+  draft/prerelease/shape traps under the winner v0.10.0 on page
+  two) and TestDiscoverLatestReleaseTagComparison (the numeric
+  table through the fake listing, plus the duplicate-tag row).
+  Mutation-checked: a reversed comparison fails both tests;
+  dropping semver.IsValid fails the zero-padded row.
+- Verification 2026-12-18: `go test -count=1 ./...` 47 packages
+  ok; `make lint` 0 issues; go vet and `vet -tags integration`
+  clean; gofmt clean; TestCIContractHolds green (unit tests only,
+  no SHARD_N_TESTS or ci_contract obligation). Live `make
+  check-pins` exits 0 in 28.8s — 29 entries (17 current, 3
+  drifted, 0 missing, 0 not-anonymously-pullable, 0 unknown, 9
+  excluded), exactly one released-tag entry, v0.4.4 selected from
+  the published releases, all 25 pins resolving. Evidence:
+  /tmp/opencode/pinslatest-rev2-checkpins.log (VM, kept).
+
 ## 2026-12-18 — Security rework on PR #34: the latest release is selected from GitHub's published releases (round run_00mxs7sotf_063ecd49a87b, draft PR #34)
 
 - Security gate's medium finding on 654b085: discovery read the Git
