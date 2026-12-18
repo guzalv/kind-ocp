@@ -298,7 +298,17 @@ gate_owned_provider_pid() {
     if [ -n "$d" ]; then real="$d/$(basename "$1")"; fi
   fi
   for pid in $(pgrep -x "$PROVIDER_PATTERN" || true); do
-    exe="$(ps -p "$pid" -ww -o comm= 2>/dev/null || true)"
+    # Identity by the kernel's own record, the stop action's contract:
+    # Linux comm truncates at 15 chars (never the full path), so
+    # /proc/<pid>/exe is the only reliable compare there; ps -ww -o
+    # comm= reports the exec'd path on macOS.
+    exe=""
+    if [ -r "/proc/$pid/exe" ]; then
+      exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+      exe="${exe% (deleted)}"
+    else
+      exe="$(ps -p "$pid" -ww -o comm= 2>/dev/null || true)"
+    fi
     if [ "$exe" = "$1" ] || { [ -n "$real" ] && [ "$exe" = "$real" ]; }; then
       printf '%s\n' "$pid"; return 0
     fi
