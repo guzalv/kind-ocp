@@ -480,7 +480,7 @@ expected_action_outputs() {
 #     empty on a real runner while still passing a literal compare.
 check_step() {
   local action="$1" step_json="$2" yml="$3"
-  local name shell id expected got env_keys ref val iname sid lib
+  local name shell id expected got env_keys ref val iname sid
   local declared_inputs declared_ids
   name="$(jq -r '.name // "(unnamed)"' <<<"$step_json")"
   shell="$(jq -r '.shell // ""' <<<"$step_json")"
@@ -531,9 +531,8 @@ $got"
       "$P_ACTION_PATH"*)
         case "$val" in
           "$P_ACTION_PATH/../lib.sh")
-            lib="$(action_lib_path "$action")"
-            [ -f "$lib" ] \
-              || die "$yml: ACTION_LIB points at the shared lib, but $lib does not exist"
+            [ -f "$OPERATIVE_ACTIONS/lib.sh" ] \
+              || die "$yml: ACTION_LIB points at the shared lib, but $OPERATIVE_ACTIONS/lib.sh does not exist"
             ;;
           "$P_ACTION_PATH/../../../VERSION")
             # The repository's root VERSION file, three levels up
@@ -579,21 +578,6 @@ $got"
 }
 
 # ------------------------------------------------------------ execution
-
-# action_yml_dir ACTION — the directory the named action's action.yml
-# lives in: the operative tree, where GitHub runs it.
-action_yml_dir() {
-  case "$1" in
-    create | delete | start-load-balancer | stop-load-balancer) printf '%s\n' "$OPERATIVE_ACTIONS" ;;
-    *) die "unknown action '$1' — the gate's action resolution is stale" ;;
-  esac
-}
-
-# action_lib_path ACTION — the shared lib the named action's steps
-# source through ACTION_LIB.
-action_lib_path() {
-  printf '%s\n' "$OPERATIVE_ACTIONS/lib.sh"
-}
 
 # github_output_get FILE KEY — prints KEY's value from a
 # GITHUB_OUTPUT file. The actions emit single-line key=value
@@ -694,7 +678,7 @@ run_step() {
   shift 4
   local yml step script id out log rc=0 kv
   local expected_keys supplied_keys
-  yml="$(action_yml_dir "$action")/$action/action.yml"
+  yml="$OPERATIVE_ACTIONS/$action/action.yml"
   # Name selection: ONE yq query by name — strenv reads GATE_STEP
   # from this command's environment. Wrapping the matches in an
   # array yields a single JSON document, and requiring EXACTLY one
@@ -740,7 +724,7 @@ $supplied_keys"
     # set -u here exactly as it would on a real runner — an
     # unconditional export would mask that bug.
     case "$(expected_step_env "$action" "$want")" in
-      *ACTION_LIB=*) export ACTION_LIB="$(action_lib_path "$action")" ;;
+      *ACTION_LIB=*) export ACTION_LIB="$OPERATIVE_ACTIONS/lib.sh" ;;
     esac
     case "$(expected_step_env "$action" "$want")" in
       *ACTION_VERSION_FILE=*) export ACTION_VERSION_FILE="${GATE_ACTION_VERSION_FILE:-$REPO/VERSION}" ;;
@@ -1165,7 +1149,7 @@ $declared"
   pass "the step arrays (the drivers' call sequence, iterated) equal the declared run steps, in order"
   local yml default setup_if install_run
   for action in create delete; do
-    yml="$(action_yml_dir "$action")/$action/action.yml"
+    yml="$OPERATIVE_ACTIONS/$action/action.yml"
     default="$(yq -r '.inputs.use_release_binary.default // ""' "$yml")"
     [ "$default" = false ] \
       || die "$yml: use_release_binary must default to false, got '$default'"
@@ -1209,7 +1193,7 @@ gate_smoke() {
   #    exactly as recorded.
   local action yml n i
   for action in create delete; do
-    yml="$(action_yml_dir "$action")/$action/action.yml"
+    yml="$OPERATIVE_ACTIONS/$action/action.yml"
     n="$(yq '[.runs.steps[] | select(.run != null)] | length' "$yml")"
     for ((i = 0; i < n; i++)); do
       check_step "$action" "$(yq -o=json "[.runs.steps[] | select(.run != null)] | .[$i]" "$yml")" "$yml"
@@ -2268,7 +2252,7 @@ gate_lb() {
   #    step must carry exactly the recorded wiring, and the (empty)
   #    outputs sections must map exactly.
   for action in start-load-balancer stop-load-balancer; do
-    yml="$(action_yml_dir "$action")/$action/action.yml"
+    yml="$OPERATIVE_ACTIONS/$action/action.yml"
     n="$(yq '[.runs.steps[] | select(.run != null)] | length' "$yml")"
     for ((i = 0; i < n; i++)); do
       check_step "$action" "$(yq -o=json "[.runs.steps[] | select(.run != null)] | .[$i]" "$yml")" "$yml"
@@ -2350,7 +2334,7 @@ gate_lb() {
   #    lookalike — and the unlinked-binary shape proves the strip.
   local total recorded llog="$GATE_ROOT/lb-linux-comm.log"
   for action in start-load-balancer stop-load-balancer; do
-    yml="$(action_yml_dir "$action")/$action/action.yml"
+    yml="$OPERATIVE_ACTIONS/$action/action.yml"
     total="$(grep -c "pgrep -x '" "$yml" || true)"
     recorded="$(grep -cF "pgrep -x '$PROVIDER_PATTERN'" "$yml" || true)"
     [ "$total" = "$recorded" ] && [ "$total" -gt 0 ] \

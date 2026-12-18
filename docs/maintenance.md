@@ -279,9 +279,10 @@ Cutting a release:
    git push origin vX.Y.Z`. The tagged tree's VERSION names its own
    release, so a consumer's `uses: …@vX.Y.Z` resolves the `vX.Y.Z`
    binary through the bundled file. The bump does not land on main
-   until the release is published (step 6): between a landed bump
-   and a published release, every default-resolved self-test on
-   main would ask the download for an unpublished tag and fail.
+   (step 6) until the release is published (step 5): between a
+   landed bump and a published release, every default-resolved
+   self-test on main would ask the download for an unpublished tag
+   and fail.
 3. Watch the `release-binaries` run for the tag (Actions tab).
 4. Validate the draft before publishing: download the five assets;
    verify the manifest (`sha256sum -c SHA256SUMS` on linux, `shasum

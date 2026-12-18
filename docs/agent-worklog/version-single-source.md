@@ -1,5 +1,37 @@
 # Single-source the repository version (VERSION file)
 
+## 2026-12-18 — Review rework: published-ref examples, direct operative paths (draft PR #39)
+
+**Status:** Landed on the round branch — review's P1 and simplicity orders applied; docs and gate plumbing only, no action, lib.sh, VERSION, or check-pins change.  **Commits:** this commit on `version-single-source`. Draft PR: https://github.com/stackrox/kind-ocp/pull/39
+
+### What
+- docs/github-actions.md: the four copyable `uses:` refs (create, delete, start-load-balancer, stop-load-balancer) move from the unpublished `v0.6.0` to the published `v0.5.1`; `kind_ocp_version` stays omitted. The inline comment, the tested-pair paragraph, and the pre-file caveat state both resolution mechanisms: the pinned v0.5.1 ref decides through its manifest's static `kind_ocp_version` default (`v0.5.1`), a published ref whose tree bundles the VERSION file resolves its own file, and the explicit input overrides either. The caveat's parenthetical becomes "every release tag through v0.5.1" (was "before v0.6.0").
+- docs/maintenance.md: step 2's citation places each pointer next to what it names — "does not land on main (step 6) until the release is published (step 5)" (review's non-blocking item; the conciseness gate's suggested phrasing).
+- tools/local-gate.sh: `action_yml_dir` and `action_lib_path` are gone. Their seven call sites use `$OPERATIVE_ACTIONS/$action/action.yml` and `$OPERATIVE_ACTIONS/lib.sh` directly — every resolved path, refusal, and pass string is unchanged. check_step's `lib` local goes with its one use. The shared runtime resolver, the Go reader, and the test-only VERSION path override stay, as review ordered.
+
+### Why
+Review P1: `@v0.6.0` returned 404 — the tag does not exist — so the example was not runnable, and its inline warning said so instead of fixing it. The published v0.5.1 create and delete manifests carry `kind_ocp_version` `default: 'v0.5.1'` (verified from the tag this session), so the omitted input resolves through that static default — disproving the "permanent refusal" claim this file's runtime-default entry recorded: that claim assumed the new resolver runs on the old tree, but a tree predating the VERSION file never reaches it. The simplicity order: both helpers returned the same value for every argument, and the dispatch's unknown-action die branch was dead code — every caller passes a fixed literal.
+
+### How
+Refs and prose only in the docs; advancing the refs to a VERSION-bundling tag belongs to the release round. In local-gate.sh the two functions and their comments are deleted and the call sites inline the constants.
+
+### Decisions & trade-offs
+- A runnable example on the newest published tag beats a forward-looking one on an unpublished tag; the release round advances all four refs together.
+- The disproven claim is corrected here, not rewritten in place — entries are the dated record of what each change set held.
+- The unknown-action die branch is dropped rather than kept inline: a wrong name now fails at the yq read of the nonexistent action.yml, same effect.
+
+### Testing / verification
+- `tools/local-gate.sh yaml`: ALL PASS, 10 PASS lines. One run hit the documented GitHub API 403 quota transient (repeated live check-pins and yaml runs spent the unauthenticated hourly budget; `api.github.com/rate_limit` core remaining 0); it passed unchanged after the window reset.
+- `tools/local-gate.sh smoke`: ALL PASS — run_step's inlined ACTION_LIB/ACTION_VERSION_FILE exports resolve the operative lib.sh; the empty-`kind_ocp_version` install probes resolve the fixture VERSION file through both branches.
+- `make lint`: 0 issues (golangci-lint v2.15.0, the CI pin — the two staticcheck fixes hold). `make build test`: ok, 47 packages.
+- `go test -count=1 ./tools/check-pins/`: ok. Live `make check-pins`: exit 0 — "pinned: VERSION v0.5.1", 29 entries, 0 missing, 0 not-anonymously-pullable, all 25 pinned digests current.
+- No `.github` path written; the actions, lib.sh, VERSION, and check-pins are untouched — their diffs vs bce379a stay zero.
+
+### Follow-ups
+- The release round advances the four example refs to the tag that bundles the VERSION file and re-checks the caveat's parenthetical if that tag is not v0.6.0.
+- PR #39 stays draft; this round never marks it ready, merges, or tags.
+- The .github placement handoff from the conciseness cuts stands (lib.sh history clause, delete action.yml double pointer).
+
 ## 2026-12-18 — Conciseness cuts: one standing home per fact (draft PR #39)
 
 **Status:** Landed on the round branch — docs and gate comments only; no behavior, gate scenario, or action change.  **Commits:** this commit on `version-single-source`. Draft PR: https://github.com/stackrox/kind-ocp/pull/39

@@ -30,13 +30,12 @@ jobs:
     steps:
       - name: Create the kind-ocp clusters
         id: kindocp
-        # v0.6.0 is the first kind-ocp release tag that bundles the
-        # VERSION file: from it on, the ref's own tree decides which
-        # kind-ocp runs (one version spelling — this one), and the
-        # tag must be published for the ref to resolve. Refs before
-        # it keep their static default (v0.5.1's tree defaults to
-        # v0.5.1; older tags lagged), overridden by kind_ocp_version.
-        uses: stackrox/kind-ocp/.github/actions/create@v0.6.0
+        # The pinned v0.5.1 tree predates the VERSION file, so the
+        # manifest's static kind_ocp_version default (v0.5.1)
+        # decides which kind-ocp runs. A published ref whose tree
+        # bundles the VERSION file resolves its own file.
+        # kind_ocp_version overrides either mechanism.
+        uses: stackrox/kind-ocp/.github/actions/create@v0.5.1
         with:
           count: '2'
           profile: full
@@ -114,7 +113,7 @@ jobs:
           done <<<"$entries"
       - name: Delete the clusters
         if: always() && steps.kindocp.outputs.prefix != ''
-        uses: stackrox/kind-ocp/.github/actions/delete@v0.6.0
+        uses: stackrox/kind-ocp/.github/actions/delete@v0.5.1
         with:
           prefix: ${{ steps.kindocp.outputs.prefix }}
           state_root: ${{ steps.kindocp.outputs.state_root }}
@@ -135,12 +134,13 @@ installs the checksum-verified binary that file names instead of
 building it from source. The tested-together pair is therefore:
 the action code at the checkout commit, plus the release binary
 its VERSION file names through the release-binary install path.
-The example above matches that install mode — each
-resolves its own tree's VERSION file — but pins a released ref
-rather than a checkout, so its action code and its VERSION file
-name the same release; the self-test never exercises the example's
-fixed ref, its remote `uses:` invocation, or its consume and
-diagnostics scripts. Main HEAD's VERSION always names a published
+The example above matches that install mode but pins a released
+ref rather than a checkout: v0.5.1's tree predates the VERSION
+file, so its static default names the same release the pinned ref
+installs. A published ref that bundles the VERSION file resolves
+its own file under the same omitted input. The self-test never
+exercises the example's fixed ref, its remote `uses:` invocation,
+or its consume and diagnostics scripts. Main HEAD's VERSION always names a published
 release — the ordering lives in [docs/maintenance.md](maintenance.md),
 "Cutting a release" — so the nightly's default-resolved pair never
 reaches for an unpublished tag. That install mode also keeps
@@ -160,9 +160,9 @@ action code with a source-built `v0.4.4` CLI (run 50039723929,
   file bundled with the action's repository root and build that tag
   from source with `go install`. Set `kind_ocp_version` to override
   the file. Refs whose trees predate the file (every release tag
-  before v0.6.0) keep their static default instead — v0.5.1's tree
-  defaults to v0.5.1, the last static default; older tags lagged —
-  with the same override. Set
+  through v0.5.1) keep their static default instead — v0.5.1's tree
+  defaults to v0.5.1, the last static default, and older tags
+  lagged — with the same override. Set
   `use_release_binary: 'true'` in both
   create and delete to use the binary attached to that exact release
   instead. The optional path reuses the repository's `install.sh`:
@@ -224,14 +224,14 @@ the provider.
         if: steps.kindocp.outputs.clusters_file != ''
         # the same release tag as the create/delete steps above;
         # v0.4.4 predates these actions
-        uses: stackrox/kind-ocp/.github/actions/start-load-balancer@v0.6.0
+        uses: stackrox/kind-ocp/.github/actions/start-load-balancer@v0.5.1
         with:
           clusters_file: ${{ steps.kindocp.outputs.clusters_file }}
       # ... consumer steps that create or exercise LoadBalancer
       # Services ...
       - name: Stop the load balancer provider
         if: always()
-        uses: stackrox/kind-ocp/.github/actions/stop-load-balancer@v0.6.0
+        uses: stackrox/kind-ocp/.github/actions/stop-load-balancer@v0.5.1
       # the delete step from the example above, also under
       # if: always(), comes AFTER the stop step
 ```
@@ -320,7 +320,7 @@ Caveats:
   cluster the provider watches.
 - The `start-load-balancer` and `stop-load-balancer` actions exist
   from the v0.5.0 release tag on; the example above pins the same
-  v0.6.0 ref as the create/delete example.
+  v0.5.1 ref as the create/delete example.
 
 ## Ownership and support
 
