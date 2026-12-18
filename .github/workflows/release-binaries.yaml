@@ -234,9 +234,11 @@ jobs:
           # resolving the tag's prefix instead. The peeled ref (^{})
           # is the commit an annotated tag marks; a lightweight tag
           # has no peeled ref: its own ref names the commit. The
-          # request carries the job token through git's environment
-          # config because anonymous git from a runner is
-          # rate-limited. Release tags must not be moved.
+          # one request carries the job token through git's
+          # environment config — the same Authorization extraheader
+          # checkout uses, scoped to github.com, in no config file
+          # and no process arguments — because anonymous git from a
+          # runner is rate-limited. Release tags must not be moved.
           rc=0
           lsout="$(GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \

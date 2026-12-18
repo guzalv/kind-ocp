@@ -272,8 +272,11 @@ func (c *boundedClient) wait(ctx context.Context, rawURL string, resp *http.Resp
 	return nil
 }
 
-// Parses one URL and enforces the destination rule on it; redirect
-// targets pass the same rule inside checkRedirect instead.
+// Parses one URL and enforces the destination rule on it. Only
+// reviewed URLs may reach this parse: the refusal paths log the
+// URL verbatim, so an upstream-derived URL would leak there even
+// when the destination rule rejects it. Redirect targets pass the
+// same rule inside checkRedirect instead.
 func parseAllowedURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {

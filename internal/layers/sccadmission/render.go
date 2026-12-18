@@ -118,7 +118,8 @@ func namespaceObject(name string) *unstructured.Unstructured {
 }
 
 // deployment renders the webhook Deployment. imagePullPolicy Never
-// fails loudly (ErrImageNeverPull) if the load did not happen. The
+// fails loudly (ErrImageNeverPull) if the load did not happen,
+// instead of pulling whatever a registry serves under the name. The
 // webhook runs unprivileged and without a ServiceAccount token: it
 // never calls the Kubernetes API, so the default token would be a
 // live cluster credential nothing uses.

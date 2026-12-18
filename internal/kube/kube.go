@@ -172,7 +172,9 @@ var probeTimeout = 10 * time.Second
 // executed, or sent (the user entry's exec credential plugin and
 // auth-provider fields are inert bytes the probe never runs — receipt
 // of response headers is the verdict, so an authenticated read is
-// never needed; the embedded client-certificate pair is connection
+// never needed, and an external helper could otherwise run before
+// the transport returned a verdict, outside the request's deadline;
+// the embedded client-certificate pair is connection
 // material offered to the TLS handshake exactly as the embedded CA
 // is, never an application-layer credential); and no file the
 // kubeconfig names is read (a certificate-authority path is ignored,

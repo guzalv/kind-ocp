@@ -198,7 +198,8 @@ func domainRoleBindingObject() *unstructured.Unstructured {
 }
 
 // deployment renders the controller Deployment. imagePullPolicy Never
-// fails loudly (ErrImageNeverPull) if the load did not happen. Unlike
+// fails loudly (ErrImageNeverPull) if the load did not happen,
+// instead of pulling whatever a registry serves under the name. Unlike
 // the scc-admission webhook, the pod mounts its ServiceAccount token:
 // the controller's whole job is talking to the apiserver. It still
 // runs unprivileged, read-only, with every capability dropped.
