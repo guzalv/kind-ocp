@@ -202,27 +202,92 @@ func TestDiscoverReleaseTags(t *testing.T) {
 	if tr.requested(fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 3)) {
 		t.Error("a short page did not end the walk; page 3 was requested")
 	}
-	if latest := latestReleaseTag(tags); latest != "v0.10.0" {
-		t.Errorf("the latest tag is %q, want v0.10.0 — the selection must compare numerically, not lexicographically", latest)
+	if latest, ok := latestReleaseTag(tags); !ok || latest != "v0.10.0" {
+		t.Errorf("the latest tag is %q (ok=%v), want v0.10.0 — the selection must compare numerically, not lexicographically", latest, ok)
 	}
 }
 
 // TestLatestReleaseTag pins the numeric selection rule on all three
 // components: past-single-digit minors, patches, and majors — each a
-// case lexicographic order gets wrong. No tie case exists: the tag
-// regex admits one shape, names are unique, and pages deduplicate.
+// case lexicographic order gets wrong — plus the two traps an
+// int-triple selector falls into: a zero-padded name passes the
+// listing regex but is not canonical semver, and a component past
+// int's range must still win. No tie case exists: canonical semver
+// spells each version exactly one way, names are unique, and pages
+// deduplicate.
 func TestLatestReleaseTag(t *testing.T) {
 	for _, tc := range []struct {
 		tags []string
 		want string
+		ok   bool
 	}{
-		{[]string{"v0.10.0", "v0.9.0"}, "v0.10.0"},
-		{[]string{"v1.2.9", "v1.2.10", "v1.2.2"}, "v1.2.10"},
-		{[]string{"v9.0.0", "v10.0.0"}, "v10.0.0"},
-		{[]string{"v2.0.0", "v2.0.1", "v1.99.99"}, "v2.0.1"},
+		{[]string{"v0.10.0", "v0.9.0"}, "v0.10.0", true},
+		{[]string{"v1.2.9", "v1.2.10", "v1.2.2"}, "v1.2.10", true},
+		{[]string{"v9.0.0", "v10.0.0"}, "v10.0.0", true},
+		{[]string{"v2.0.0", "v2.0.1", "v1.99.99"}, "v2.0.1", true},
+		{[]string{"v00.4.4", "v0.4.4"}, "v0.4.4", true},
+		{[]string{"v0.4.4", "v00.4.4"}, "v0.4.4", true},
+		{[]string{"v00.4.4"}, "", false},
+		{[]string{"v18446744073709551616.0.0", "v0.4.4"}, "v18446744073709551616.0.0", true},
+		{[]string{"v0.4.4", "v18446744073709551616.0.0"}, "v18446744073709551616.0.0", true},
 	} {
-		if got := latestReleaseTag(tc.tags); got != tc.want {
-			t.Errorf("latestReleaseTag(%v) = %q, want %q", tc.tags, got, tc.want)
+		got, ok := latestReleaseTag(tc.tags)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("latestReleaseTag(%v) = %q, %v, want %q, %v", tc.tags, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// TestCheckReleaseTagPinsSelectsCanonicalLatest pins the two
+// selection traps through the scan: a zero-padded v00.4.4 passes the
+// listing regex but is not canonical semver, so v0.4.4 is scanned
+// whichever order the API lists them in, and a valid tag whose
+// major component passes int's range must still win over v0.4.4 — an
+// int-triple selector drops it in both orders. When no discovered
+// name is canonical semver — a lone zero-padded tag, or an empty
+// listing — the coverage reports the advisory unknown entry and
+// reads no tarball.
+func TestCheckReleaseTagPinsSelectsCanonicalLatest(t *testing.T) {
+	tagsURL := fmt.Sprintf(kindOCPTagsURL, releaseTagPerPage, 1)
+	for _, tc := range []struct {
+		listed []string
+		scan   string // the tag whose tarball the scan must read alone
+	}{
+		{[]string{"v00.4.4", "v0.4.4"}, "v0.4.4"},
+		{[]string{"v0.4.4", "v00.4.4"}, "v0.4.4"},
+		{[]string{"v18446744073709551616.0.0", "v0.4.4"}, "v18446744073709551616.0.0"},
+	} {
+		files := map[string]fakeResponse{
+			tagsURL:                     {status: 200, body: tagsPage(tc.listed...)},
+			kindOCPTarballURL + tc.scan: {status: 200, body: tagTarball(tc.scan, nil)},
+		}
+		tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: files}
+		entries := checkReleaseTagPins(context.Background(), tr)
+		if len(entries) != 1 {
+			t.Fatalf("listed %v: the phase returned %d entries, want one", tc.listed, len(entries))
+		}
+		if want := "pinned image digest existence (released tag " + tc.scan + ")"; entries[0].name != want {
+			t.Errorf("listed %v: the entry is %q, want the scan of %s alone", tc.listed, entries[0].name, tc.scan)
+		}
+		for _, tag := range tc.listed {
+			if tag != tc.scan && tr.requested(kindOCPTarballURL+tag) {
+				t.Errorf("listed %v: the skipped tag %s had its tarball requested", tc.listed, tag)
+			}
+		}
+	}
+	for _, listed := range [][]string{{"v00.4.4"}, nil} {
+		tr := &fakeTransport{queues: map[string][]fakeResponse{}, files: map[string]fakeResponse{
+			tagsURL: {status: 200, body: tagsPage(listed...)},
+		}}
+		entries := checkReleaseTagPins(context.Background(), tr)
+		if len(entries) != 1 || entries[0].outcome.state != stateUnknown {
+			t.Fatalf("listed %v: got %d entries, the first %v, want the single advisory unknown", listed, len(entries), entries[0].outcome.state)
+		}
+		if !strings.Contains(entries[0].outcome.reason, "no canonical-semver release tag") {
+			t.Errorf("listed %v: the unknown reason does not name the selection failure: %s", listed, entries[0].outcome.reason)
+		}
+		if got := tr.requestCount(); got != 1 {
+			t.Errorf("listed %v: the phase made %d requests, want the listing alone", listed, got)
 		}
 	}
 }

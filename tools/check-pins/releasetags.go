@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/mod/semver"
+
 	"github.com/stackrox/kind-ocp/internal/digestcheck"
 	"github.com/stackrox/kind-ocp/internal/layers/olm"
 )
@@ -138,10 +140,10 @@ func checkReleaseTagPins(ctx context.Context, transport http.RoundTripper) []ent
 	if err != nil {
 		return []entry{releaseTagUncheckable("the release tags could not be listed from the GitHub API: " + err.Error())}
 	}
-	if len(tags) == 0 {
-		return []entry{releaseTagUncheckable("the GitHub API names no release tags, so no tag's pin set is covered")}
+	tag, ok := latestReleaseTag(tags)
+	if !ok {
+		return []entry{releaseTagUncheckable("no canonical-semver release tag was discovered from the GitHub API, so no tag's pin set is covered")}
 	}
-	tag := latestReleaseTag(tags)
 	pins, err := extractTagPins(ctx, c, tag)
 	// One resolution per unique reference within the tag, keyed by
 	// the canonical spelling so a riding tag cannot double-read.
@@ -287,28 +289,34 @@ func discoverReleaseTags(ctx context.Context, c *boundedClient) ([]string, error
 	return tags, nil
 }
 
-// latestReleaseTag returns the highest-versioned tag in tags,
-// comparing MAJOR, MINOR, and PATCH numerically through the
-// Cincinnati checker's own version triple and newerRelease — never
-// lexicographically, which would rank v0.10.0 below v0.9.0. A tie
-// cannot occur: releaseTagName admits only vMAJOR.MINOR.PATCH, tag
-// names are unique, and discoverReleaseTags deduplicates pages, so
-// every tag parses and the newest is well defined.
-func latestReleaseTag(tags []string) string {
-	latest := tags[0]
-	latestV, _ := releaseTagVersion(latest)
-	for _, tag := range tags[1:] {
-		if v, ok := releaseTagVersion(tag); ok && newerRelease(v, latestV) {
-			latest, latestV = tag, v
+// latestReleaseTag returns the highest-versioned valid-semver tag in
+// tags, or ok=false when none is. Comparison is golang.org/x/mod/
+// semver's — numeric per component, never lexicographic (v0.10.0
+// outranks v0.9.0) and never through int (a component past int's
+// range still compares; an Atoi-based triple would silently drop
+// v18446744073709551616.0.0 behind v0.4.4). The listing regex admits
+// zero-padded names like v00.4.4, which are not canonical semver;
+// semver.IsValid skips them, so the same version cannot win by
+// listing order. A tie cannot occur after deduplication: canonical
+// semver spells each version exactly one way (no leading zeros, and
+// the regex already excludes suffixes and shorthand), so two
+// distinct valid names never compare equal.
+func latestReleaseTag(tags []string) (string, bool) {
+	latest := ""
+	for _, tag := range tags {
+		if !semver.IsValid(tag) {
+			continue
+		}
+		if latest == "" || semver.Compare(tag, latest) > 0 {
+			latest = tag
 		}
 	}
-	return latest
+	return latest, latest != ""
 }
 
 // extractTagPins downloads one tag's tarball and extracts its pin
 // set. A download or tarball failure is an error the caller turns
-// into that tag's unknown reason; the tag's own coverage then stays
-// advisory while every other tag reports.
+// into the tag's unknown reason; the coverage then stays advisory.
 func extractTagPins(ctx context.Context, c *boundedClient, tag string) ([]pinnedRefLocation, error) {
 	body, err := c.get(ctx, kindOCPTarballURL+tag)
 	if err != nil {

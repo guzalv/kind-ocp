@@ -10,77 +10,38 @@ latest-only 2026-12-17, owner decision — see the dated entry).
 
 ## 2026-12-18 — Latest-only scope: the coverage scans the newest tag alone (round run_00mxs7sotf_063ecd49a87b, draft PR #34, branch fix/check-pins-latest-only)
 
-**Status:** implemented; draft PR #34 open for this round's gates and CI
-**Commits:** see the branch; draft PR: https://github.com/stackrox/kind-ocp/pull/34
-
-### What
-- Owner decision 2026-12-17: check-pins' release-tag coverage scans
-  the LATEST released tag only — highest MAJOR.MINOR.PATCH compared
-  numerically per component through the package's own
-  `releaseTagVersion`/`newerRelease` (never lexicographically:
-  v0.10.0 outranks v0.9.0; a tie is impossible — the tag regex
-  admits one shape, names are unique, pages dedup). Discovery
-  (endpoints, pagination, filter, dedup), the per-tag scan
-  mechanics, main.go's fail-loud pass, and the advisory unknowns are
-  unchanged; one tarball is fetched, one entry reported.
-- The five known-dead digests across v0.3.0–v0.4.2 (6 tag locations)
-  move from job-failing signal to recorded knowledge:
-  docs/maintenance.md "Defaults and pins" names them (tag + full
-  digest) with the remedy pointers — upgrade, or override the dead
-  pin with a live digest (reference.md "Configuration"; the image
-  overrides are digest-only). They no longer fail the job.
-- Standing claims that said every-tag scope corrected where they
-  still stood: maintenance.md, docs/design/consumer-github-actions.md
-  (failure-mode paragraph and the closed v0.4.2 item), PLAN's
-  increment-2 record plus a new increment-4 record, this file's
-  header and the two entries below (marked superseded).
-- Untouched: the create-time digest preflight, the digest-only
-  override contract, main-tree drift semantics, every other
-  inventory entry, pins-stale.yaml, the Makefile (no new go-test
-  target, so no ci_contract pin; no new or renamed integration test,
-  so no SHARD_N_TESTS change).
-
-### Why
-For an older tag the only realistic reaction to a dead digest is
-retiring the release — and retirement breaks CI pipelines that may
-have kept working, because consumers can and do override dead pins
-with live digests (digest-only images: overrides, reference.md
-"Configuration"). A standing red for old tags pushes toward that
-destructive action while adding no user value: the remedies for old
-tags are upgrade or override, both consumer-driven. The latest
-release is the escape hatch every remedy points at, so its pins are
-the ones the nightly must verify loudly.
-
-### Decisions & trade-offs
-- Selection reuses the Cincinnati checker's version triple instead
-  of new parsing code; the older tag's canned tarball stays in the
-  run-level fixtures as the trap that fails the request counts should
-  the scan ever widen again.
-- An allowlist of live old tags or per-tag severities was rejected:
-  anything finer than latest-only re-introduces the standing red the
-  owner removed.
-
-### Testing / verification
-- Unit: `go test -count=1 ./...` green; `make lint` 0 issues;
-  vet/gofmt clean; `go vet -tags integration` clean;
-  TestCIContractHolds green. New regressions: TestLatestReleaseTag
-  (numeric selection on minor, patch, and major digit counts),
-  TestDiscoverReleaseTags' lexicographic trap (v0.10.0 vs v0.9.0),
-  and the renamed TestCheckReleaseTagPinsScansOnlyTheLatestTag (two
-  tags discovered, only the newest scanned, the older tarball never
-  requested, within-tag dedup pinned by request count).
-- Live (2026-12-18): `make check-pins` exits 0 in 33.5 s — 29
-  entries, exactly one released-tag entry (v0.4.4, all 25 pins
-  resolving), and none of the five dead digests anywhere in the
-  report. The nightly turns green the night this lands — intended;
-  PR-required checks are unaffected (check-pins runs only in the
-  nightly job). Evidence:
-  /tmp/opencode/pinslatest-latestonly-checkpins.log (VM, kept).
-
-### Follow-ups
-- Round protocol: this round's gates are the review; squash-merge
-  PR #34 on green and announce the merge (PR + sha) in the chait
-  room.
+- Scope (owner decision 2026-12-17): the release-tag coverage scans
+  the LATEST released tag only — the highest canonical
+  MAJOR.MINOR.PATCH, selected with golang.org/x/mod/semver (numeric
+  per component, no int-range loss; zero-padded names like v00.4.4
+  pass the listing regex but are skipped as non-canonical; a tie is
+  impossible — canonical semver spells each version one way, names
+  are unique, pages dedup). Discovery, per-tag scan mechanics,
+  main.go's fail-loud pass, and the advisory unknowns unchanged;
+  create-time preflight, the digest-only override contract, main-tree
+  drift semantics, and every other inventory entry untouched.
+- Rationale: for an old tag the only reaction to a dead digest is
+  retiring the release, which breaks pipelines that may still work —
+  consumers keep old tags alive by overriding dead pins with live
+  digests. The five known-dead v0.3.0–v0.4.2 digests (6 tag
+  locations) are recorded knowledge, not job failures:
+  docs/maintenance.md "Defaults and pins" names them with the remedy
+  pointers (upgrade, or digest-only override).
+- Standing every-tag claims corrected where they still stood:
+  maintenance.md, docs/design/consumer-github-actions.md, PLAN.md
+  (increment-2 superseded, increment-4 record), this file's header
+  and two entries below (marked superseded).
+- Tests: TestCheckReleaseTagPinsScansOnlyTheLatestTag (only the
+  newest scanned, the older tarball never requested);
+  TestCheckReleaseTagPinsSelectsCanonicalLatest (the zero-padded and
+  past-int-range selection traps through the scan; no canonical tag
+  discovered → advisory unknown); TestLatestReleaseTag;
+  TestDiscoverReleaseTags' lexicographic trap. Unit-only — no
+  SHARD_N_TESTS or ci_contract obligation; TestCIContractHolds green.
+- Live 2026-12-18 (after the semver rework): `make check-pins`
+  exits 0 — 29 entries, exactly one released-tag entry (v0.4.4, all
+  pins resolving), no dead digest in the report. Evidence:
+  /tmp/opencode/pinslatest-rework-checkpins.log (VM, kept).
 
 ## 2026-12-17 — Security rework on PR #30: fail-loud stderr details sanitized (round run_00mxrn7osr_be3db47604d2)
 
