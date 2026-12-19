@@ -4,6 +4,28 @@ Retroactive backfill (2026-12-15): reconstructed from git history, design record
 
 Standing rationale, contract decisions, and the local-gate design live in the design record: [docs/design/consumer-github-actions.md](../design/consumer-github-actions.md) (§8). This file records the change events.
 
+## 2026-12-19 — local-gate split: a dispatcher plus per-scenario files (no behavior change)
+
+**Status:** Draft PR #43, branch `local-gate-split`; full gate green on it. **Commits:** `9ca4817` (the split), plus the worklog commit.
+
+### What
+- `tools/local-gate.sh` (3475 lines) becomes a 126-line entry point sourcing `tools/local-gate/lib.sh` (startup checks, recorded step wiring, step runner, action drivers, shared fixtures — scenario-free by construction) and one file per scenario under `tools/local-gate/` (`yaml`, `smoke`, `e2e`, `failure`, `verifykill`, `spaced`, `lb`), each carrying its full prose record in its own header. `gate_lb` alone was 1351 lines of the old file.
+- Invocation (`tools/local-gate.sh <scenario> | all`), the usage text (the dispatcher header keeps condensed scenario gists; the full records live in the scenario files), and every scenario's behavior are unchanged.
+
+### Why
+- Single-file reviewability: three quarters of the gate sat in two scenario functions (smoke 589, lb 1351 lines); a per-scenario split makes each independently reviewable without touching the fail-closed design (§8).
+
+### How
+- Pure code movement: every region extracted from the old file with `sed` and verified byte-identical against the parent commit (`cmp` over each moved range) before anything ran. Only the dispatcher's condensed gists, the lib/scenario file headers, and the `source` lines are new text. No reformatting, no renames — deliberately, so the diff reads as movement only. Built twice: first against `00690e9`, then redone against `35c85e1` after main moved (#41 changed 300 lines of the gate), because a rebase could not apply a file restructuring over those changes.
+
+### Testing / verification
+- `bash -n` over all nine files; `tools/local-gate.sh all` ALL PASS on Docker Desktop (darwin/arm64) on an idle daemon — 68 PASS lines against `00690e9`, 70 against `35c85e1` (the delta is #41's three new legs, all exercised through the split). Two environmental interruptions during verification, both unrelated to the split: (a) a first run died in e2e on kind-ocp's route-shim verify probe — its garbage-collector wait for the probe Service timed out on a daemon carrying a parallel round's clusters (cleaned up via the logged `kind-ocp delete`, then green on a re-run; the standing idle-daemon practice); (b) the `yaml` pin check's unauthenticated api.github.com calls hit the 60-requests/hour limit after repeated runs — a second run within an hour fails with HTTP 403 until the limit resets.
+
+### Follow-ups
+- An independent architecture review (GPT-6.2 Sol, 2026-12-18; all claims verified against code) recommends keeping bash for the action drivers; remaining next steps: ShellCheck for the gate files, and extracting the offline YAML wiring checks into Go beside `test/integration/selftest_contract_test.go` (hosted LB coverage and the lb assertion hardening it ranked have since landed in #37/#41). Two fidelity gaps it verified still stand: the lb scenario's ubuntu:24.04 probe re-implements the `/proc/<pid>/exe` ownership scan rather than running the stop action's Linux branch, and `run_step` asserts wiring per invocation, so steps a scenario never reaches are not statically checked.
+- The yaml pin check could honor a `GITHUB_TOKEN` to escape the unauthenticated rate limit.
+
+
 ## 2026-12-18 — LoadBalancer pair lifecycle fixes: final launch probe, outstanding-launch guard, lb-gate hardening, reserved-substring docs (CodeRabbit #32 merge-risk findings 1–4; round run_00mxsz6k3z_f11063492791, continuing run_00mxsr5cjy_5943bc1a0559 and run_00mxsxlyad_83457c09fd2b)
 
 **Status:** Landed on branch `fix/lb-lifecycle`. A hung round split the planned one-commit close: `5dd74c8` carries the finished round-WIP (increment 2's docs, this entry's first shape, the low fix, the gate scaffold, the PLAN flips), and the close commit adds the medium fix and this correction. Draft PR, never ready — the number lives in the round room record, not here (writing it back would need a second records commit). **Commits:** `f67a559` (increment 1), `4d4dea4` (merge of origin/main 1f6b1e9), `7c15de0` (gate portability), `5dd74c8` (round WIP), plus the close commit
