@@ -61,12 +61,14 @@ const (
 
 	// serviceCAOperatorOverride is the 5.2-stream
 	// openshift/origin-service-ca-operator linux/amd64 platform
-	// manifest (list digest sha256:f51d584a…). Stability: an origin-CI
+	// manifest (list digest sha256:49feb09f…; re-picked 2026-12-18
+	// after quay GC'd the previous build's platform manifest,
+	// af43e397…). Stability: an origin-CI
 	// digest — GC-prone. Classified red by the parent brief on
 	// version-coherence grounds, but observed live it rolls out GREEN
 	// here — the 5.2 operator is compatible with the synthetic
 	// payload — so it is the green-side proof's fixture.
-	serviceCAOperatorOverride = "quay.io/openshift/origin-service-ca-operator@sha256:af43e397147b6800011cb765d52d6713926a25f7bb31178ce383eec19d843e76"
+	serviceCAOperatorOverride = "quay.io/openshift/origin-service-ca-operator@sha256:889819090896b80ef2f7154ed3aec5c3d900a4bd606973ea5095e35a0fb067f1"
 )
 
 // Fixture lifetime and the re-pick rule. A dead digest fails loudly:
