@@ -348,6 +348,7 @@ func TestInventoryNamesExactEnforcingFiles(t *testing.T) {
 		{"scc-admission builder image", "internal/layers/sccadmission/render.go"},
 		{"route-shim builder image", "internal/layers/routeshim/render.go"},
 		{"monitoring builder image", "internal/layers/monitoring/monitoringpins/pins.go"},
+		{"kind-ocp release (consumer actions)", "VERSION"},
 		{"kind-ocp release (consumer actions)", ".github/actions/create/action.yml"},
 		{"consumer-action toolchain pins (setup-go, checkout, go_version)", ".github/workflows/action-self-test.yaml"},
 	}
@@ -514,8 +515,7 @@ func TestInventoryReadsEnforcingCode(t *testing.T) {
 
 	// The consumer-action pins come from the fixture files, whose
 	// values differ from the checked-in ones.
-	assertContains("kind-ocp release (consumer actions)", "kind_ocp_version default v9.9.9-fixture (testdata/create.action.yml)")
-	assertContains("kind-ocp release (consumer actions)", "kind_ocp_version default v9.9.9-fixture (testdata/delete.action.yml)")
+	assertContains("kind-ocp release (consumer actions)", "VERSION v9.9.9-fixture")
 	assertContains("consumer-action toolchain pins (setup-go, checkout, go_version)", "go_version default 1.99.0 (testdata/delete.action.yml)")
 	assertContains("consumer-action toolchain pins (setup-go, checkout, go_version)",
 		"actions/setup-go@ffffffffffffffffffffffffffffffffffffffff (testdata/create.action.yml, testdata/delete.action.yml)")

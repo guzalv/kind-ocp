@@ -48,12 +48,16 @@ inputs:
     description: >-
       Released kind-ocp version installed from source by default, or
       from its verified release asset when use_release_binary is true.
-      Keep aligned with the create action's input (the defaults
-      are). Must be a single token of letters, digits, and
-      . _ ~ ^ + < > / = - that is also one URL path: no '.', '..',
-      or empty path segments (CR/LF and every workflow-command byte
-      refused).
-    default: 'v0.5.1'
+      Empty resolves the VERSION file bundled with this action's
+      repository root — the same single source the create action
+      resolves, so a pair that leaves the input unset in both stays
+      aligned; unset and empty are indistinguishable on a runner, so
+      both resolve the file (a missing, blank, or multiline file is
+      a refusal, never a fallback to the newest release). An
+      explicit value overrides the file and must be a single token
+      of letters, digits, and . _ ~ ^ + < > / = - that is also one
+      URL path: no '.', '..', or empty path segments (CR/LF and
+      every workflow-command byte refused).
   go_version:
     description: >-
       Go toolchain for the default source install; must satisfy the pinned release's
@@ -80,6 +84,7 @@ runs:
         INPUT_GO_VERSION: ${{ inputs.go_version }}
         INPUT_USE_RELEASE_BINARY: ${{ inputs.use_release_binary }}
         ACTION_LIB: ${{ github.action_path }}/../lib.sh
+        ACTION_VERSION_FILE: ${{ github.action_path }}/../../../VERSION
       shell: bash
       run: |
         set -euo pipefail
@@ -92,10 +97,12 @@ runs:
         ko_require_single_line prefix "${INPUT_PREFIX:-}"
         ko_require_single_line state_root "${INPUT_STATE_ROOT:-}"
         ko_require_version_token go_version "${INPUT_GO_VERSION:?go_version input is empty}"
-        ko_require_version_token kind_ocp_version "${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
-        # Same URL-path rule as the create action: the opt-in path
-        # interpolates the tag into install.sh's download URL.
-        ko_require_release_tag kind_ocp_version "${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
+        # kind_ocp_version declares no YAML default: parse-time
+        # defaults cannot read a file, so an input the consumer left
+        # unset arrives empty and the file decides — the same single
+        # source the create action reads (ko_resolve_version in
+        # lib.sh holds the contract).
+        kind_ocp_version="$(ko_resolve_version kind_ocp_version "${INPUT_KIND_OCP_VERSION:-}" "${ACTION_VERSION_FILE:?ACTION_VERSION_FILE is not set}")"
         ko_require_boolean use_release_binary "${INPUT_USE_RELEASE_BINARY:-false}"
 
     - name: Set up Go
@@ -112,6 +119,7 @@ runs:
         INPUT_KIND_OCP_VERSION: ${{ inputs.kind_ocp_version }}
         INPUT_USE_RELEASE_BINARY: ${{ inputs.use_release_binary }}
         ACTION_LIB: ${{ github.action_path }}/../lib.sh
+        ACTION_VERSION_FILE: ${{ github.action_path }}/../../../VERSION
         ACTION_INSTALLER: ${{ github.action_path }}/../../../install.sh
       shell: bash
       run: |
@@ -122,14 +130,16 @@ runs:
         # a verification failure is a hard gate with no source-install
         # fallback; go install remains the default.
         install_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-bin"
+        # Same resolution as the validate step.
+        kind_ocp_version="$(ko_resolve_version kind_ocp_version "${INPUT_KIND_OCP_VERSION:-}" "${ACTION_VERSION_FILE:?ACTION_VERSION_FILE is not set}")"
         if [ "${INPUT_USE_RELEASE_BINARY:-false}" = true ]; then
           unset KIND_OCP_INSTALL_BASE
           ko_run_tool sh "${ACTION_INSTALLER:?ACTION_INSTALLER is not set}" \
-            --version "${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}" \
+            --version "$kind_ocp_version" \
             --bin-dir "$install_dir"
         else
           mkdir -p "$install_dir"
-          ko_run_tool env GOBIN="$install_dir" go install "github.com/stackrox/kind-ocp/cmd/kind-ocp@${INPUT_KIND_OCP_VERSION:?kind_ocp_version input is empty}"
+          ko_run_tool env GOBIN="$install_dir" go install "github.com/stackrox/kind-ocp/cmd/kind-ocp@$kind_ocp_version"
         fi
         printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
 

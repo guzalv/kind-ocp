@@ -12,9 +12,7 @@ local gate:
 - `.github/actions/create/action.yml` — validate the inputs →
   resolve the scope → set up Go → `go install` the pinned release
   → `kind-ocp create` → emit the clusters output →
-  `kind-ocp verify`. (This round stages its replacement under
-  `action/create/` — the `clusters_file` path output — until the
-  placement copies it over.)
+  `kind-ocp verify`.
 - `.github/actions/delete/action.yml` — self-sufficient (its own
   setup and install steps), idempotent `kind-ocp delete --config
   '' --prefix <p> --state-root <r>`. The `prefix` input is
@@ -29,10 +27,8 @@ local gate:
   `if: always()`, assert cleanup). The local gate runs on macOS +
   Docker Desktop, so only this workflow proves hosted-Linux
   behavior. Dispatch + nightly only, never `pull_request` or
-  `pull_request_target`. (This round stages its migration under
-  `action/workflows/` — the create-output assertion reads the JSON
-  from the `clusters_file` path — until the placement copies it
-  over.)
+  `pull_request_target`; the create-output assertion reads the JSON
+  from the `clusters_file` path.
 - `tools/local-gate.sh` — the local gate. It runs the actions'
   own `run:` scripts with test values supplied explicitly; it
   never resolves a `${{ }}` expression (not a runner emulator).
@@ -45,9 +41,9 @@ local gate:
   the single source of the call sequence, so a declared step
   cannot silently never run. Scenarios: `yaml`, `smoke`, `e2e`,
   `failure`, `spaced`, `lb`. Not used by CI.
-- `action/{start,stop}-load-balancer/` (staged; `.github/actions/`
-  after placement) — the opt-in LoadBalancer pair, one companion
-  to create/delete per §7's roadmap entry:
+- `.github/actions/{start,stop}-load-balancer/` — the opt-in
+  LoadBalancer pair, one companion to create/delete per §7's
+  roadmap entry:
   - `start-load-balancer` — validate the `clusters_file` input (a
     path to exactly one JSON document of the create output's
     shape, values free of
@@ -242,11 +238,29 @@ step's exit status, which no hosted run reaches.
   against api.github.com, so a typo'd or drifted pin fails gating
   locally. `setup-go` runs with `cache: false`: the caller need
   not be a Go project.
-- `kind_ocp_version` names a released kind-ocp tag. Both install paths
-  use the input pin, not the action ref's tag, to select the kind-ocp
-  version that runs. Keep
-  `kind_ocp_version` and `go_version` aligned between create and
-  delete. Failure mode: a release's own embedded image pins can be
+- `kind_ocp_version` names a released kind-ocp tag, and declares no
+  YAML default: composite-action input defaults are parse-time YAML
+  and cannot read a file, so the default resolves at run time from
+  the repository-root VERSION file bundled with the action (the
+  ACTION_VERSION_FILE mapping, `${{ github.action_path }}`/../../../VERSION —
+  the same non-input mapping discipline as ACTION_LIB). An unset
+  or empty input resolves the file; an explicit non-empty input
+  overrides it verbatim. A malformed file is a fixed refusal in
+  the validate step, before any tool or third-party action runs —
+  never a fallback to the newest published release (install.sh
+  already refuses an empty `--version` for exactly that reason).
+  The accepted shape, the guards, and the byte-wise checks live in
+  the shared resolver, `ko_resolve_version` in
+  [.github/actions/lib.sh](../../.github/actions/lib.sh), which
+  the validate and the install steps both call, so each step
+  checks what it consumes. check-pins reads the same file under
+  the same contract (`readVersionFile` in
+  [tools/check-pins/actionpins.go](../../tools/check-pins/actionpins.go)),
+  so the report line and the runtime default cannot drift apart.
+  The release ordering — a tagged tree's VERSION names its own
+  tag, main HEAD's names a published release — is
+  [maintenance.md](../maintenance.md), "Cutting a release".
+  Failure mode: a release's own embedded image pins can be
   garbage-collected upstream, and every fresh create through the
   actions then fails at the layer that pins them. kind-ocp builds
   carrying the create-time digest preflight refuse fast instead —
@@ -262,7 +276,7 @@ step's exit status, which no hosted run reaches.
   remedy points at, the one the nightly must protect (detail:
   [maintenance.md](../maintenance.md), "Defaults and pins"). The
   action pair itself is healthy in that failure; the remedy is a new
-  kind-ocp release plus a default bump, never an action change.
+  kind-ocp release plus the VERSION bump, never an action change.
 
 ## Decisions — the LoadBalancer pair
 
@@ -312,10 +326,9 @@ step's exit status, which no hosted run reaches.
   matches, not errors. The consumer-side loop in
   docs/github-actions.md asserts the same one-document shape. The
   hosted self-test consumes the path the same way: its
-  create-output assertion reads the file from disk (staged under
-  `action/workflows/` until the placement), so the raw JSON never
-  appears in its `env:` mapping, and the gate's runner-banner guard
-  holds the resolved workflow to that.
+  create-output assertion reads the file from disk, so the raw
+  JSON never appears in its `env:` mapping, and the gate's
+  runner-banner guard holds the resolved workflow to that.
 - Stop signals and deletes only what start's own pre-launch
   records authorize, and start refuses to establish either record
   when it cannot do so safely. Start writes TWO records in its
@@ -470,20 +483,12 @@ step's exit status, which no hosted run reaches.
   which only stop reads, and only through `ko_neutralize_log`.
   Start polls the launched provider's liveness for five seconds
   and fails the step if it died (the log stays for stop to emit).
-- The pair is staged under `action/` with a placement map
-  (`action/STAGING.md`), location-independent by construction. The
-  round's owner decision staged two more pieces beside it: the
-  create action replacement (`action/create/`) and the self-test
-  workflow migration (`action/workflows/`) — staged replacements
-  for operative files, placed by a copy plus staging removal rather
-  than a move. The gate resolves all three from the pair's location
-  (staged first, operative after placement, both at once refused):
-  while the pair is staged, the invariants — the runner-banner
-  guard included — hold the staged copies, and after the placement
-  they hold the operative files, so a leftover staging copy dies
-  naming both paths instead of silently shadowing the operative
-  tree, and a placement that misses the workflow migration fails
-  the banner guard.
+- The pair is location-independent by construction — nothing in it
+  names its own location — so the authorized placement was a pure
+  copy with no content edit. The gate holds the invariants — the
+  runner-banner guard included — over the operative files and dies
+  on any entry at a staging path naming both paths, so a staging
+  copy can never silently shadow the operative tree.
 
 ## Empirical findings — cloud-provider-kind v0.12.0 (2026-12-17)
 
@@ -587,21 +592,22 @@ step's exit status, which no hosted run reaches.
 
 ## Procedures
 
-- Bumping the pair: edit both `action.yml` files (defaults
-  aligned), run `tools/local-gate.sh all`, then dispatch the
+- Bumping the pair: edit the repository-root VERSION file (the
+  single source the actions resolve; move `go_version`'s default in
+  both `action.yml` files only when the pinned release's go.mod
+  minimum moved), run `tools/local-gate.sh all`, then dispatch the
   self-test remotely and require green — local gating cannot prove
-  Linux-runner behavior. Details in docs/maintenance.md
-  ("consumer actions").
+  Linux-runner behavior. The release-round ordering that keeps main
+  HEAD's VERSION naming a published release is in docs/maintenance.md
+  ("Cutting a release").
 - Bumping the LoadBalancer pair's provider: re-record the version
   and all four per-asset SHA256s in the start action's install
   step. Details in docs/maintenance.md ("consumer actions").
 
 ## Open items
 
-- The v0.4.2 default's machine-config pin died upstream. Closed
-  2026-12-17: the default is v0.4.4 now, the nightly pins-stale run
-- The v0.4.2 default's machine-config pin died upstream. Closed
-  2026-12-17: the default is v0.4.4 now, the nightly pins-stale run
+- The v0.4.2 release's machine-config pin died upstream. Closed
+  2026-12-17: the nightly pins-stale run
   verifies the latest published release's pin set (the release-tag
   coverage, which reported v0.4.2's dead digest the day it landed;
   scoped latest-only the same day — an old tag's dead digest has no

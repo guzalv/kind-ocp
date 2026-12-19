@@ -8,11 +8,12 @@ import (
 )
 
 // fixturePins reads the testdata fixtures — deliberately different
-// values from the checked-in action files, so any test that sees them
+// values from the checked-in files, so any test that sees them
 // proves the reading is real, not a hardcoded pin.
 func fixturePins(t *testing.T) consumerActionPins {
 	t.Helper()
 	pins, err := readConsumerActionPins(
+		"testdata/VERSION",
 		"testdata/create.action.yml",
 		"testdata/delete.action.yml",
 		"testdata/self-test.yaml",
@@ -23,22 +24,17 @@ func fixturePins(t *testing.T) consumerActionPins {
 	return pins
 }
 
-// TestReadConsumerActionPins pins the fixture read: both input
-// defaults per composite action, in file order, and every remote
+// TestReadConsumerActionPins pins the fixture read: the kind-ocp
+// release from the fixture VERSION file, both go_version input
+// defaults per composite action in file order, and every remote
 // action reference with the files that pin it. The local uses: paths
 // of the self-test fixture must not appear (AC-1.2: the values come
 // from the files, and they differ from the checked-in ones).
 func TestReadConsumerActionPins(t *testing.T) {
 	pins := fixturePins(t)
 
-	wantRelease := []inputDefault{
-		{value: "v9.9.9-fixture", file: "testdata/create.action.yml"},
-		{value: "v9.9.9-fixture", file: "testdata/delete.action.yml"},
-	}
-	if got := pins.kindOCPRelease; len(got) != len(wantRelease) {
-		t.Fatalf("kindOCPRelease = %v, want %v", got, wantRelease)
-	} else if got[0] != wantRelease[0] || got[1] != wantRelease[1] {
-		t.Errorf("kindOCPRelease = %v, want %v", got, wantRelease)
+	if pins.kindOCPVersion != "v9.9.9-fixture" {
+		t.Errorf("kindOCPVersion = %q, want the fixture VERSION file's v9.9.9-fixture", pins.kindOCPVersion)
 	}
 
 	wantGo := []inputDefault{
@@ -68,17 +64,120 @@ func TestReadConsumerActionPins(t *testing.T) {
 	}
 }
 
-// TestReadConsumerActionPinsRefusesAMissingPin: an action without the
-// pinned input default is a structural failure — the enforcing
-// location of a reported pin is gone.
-func TestReadConsumerActionPinsRefusesAMissingPin(t *testing.T) {
+// TestReadVersionFile pins the VERSION-file read: one release-tag
+// token with at most one terminal LF is accepted, and anything
+// else is a structural failure naming the file and the run-from-root
+// remedy — the same shape ko_resolve_version enforces at run time.
+func TestReadVersionFile(t *testing.T) {
+	if got, err := readVersionFile("testdata/VERSION"); err != nil {
+		t.Errorf("readVersionFile(fixture): %v", err)
+	} else if got != "v9.9.9-fixture" {
+		t.Errorf("readVersionFile(fixture) = %q, want v9.9.9-fixture", got)
+	}
+
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		content string
+		mode    os.FileMode
+	}{
+		{name: "blank", content: "", mode: 0o600},
+		{name: "newline-only", content: "\n", mode: 0o600},
+		{name: "multiline", content: "v9.9.9\nv9.8.7\n", mode: 0o600},
+		{name: "multiline without trailing newline", content: "v9.9.9\nv9.8.7", mode: 0o600},
+		{name: "extra blank line", content: "v9.9.9\n\n", mode: 0o600},
+		{name: "nul byte", content: "v9.9.9\x00\n", mode: 0o600},
+		{name: "nul byte without newline", content: "v9.9.9\x00", mode: 0o600},
+		{name: "carriage return", content: "v9.9.9\r\n", mode: 0o600},
+		{name: "embedded carriage return", content: "v9.9.9\rtag\n", mode: 0o600},
+		{name: "whitespace inside", content: "v9 9.9\n", mode: 0o600},
+		{name: "workflow-command byte", content: "v9.9.9::set-output::x\n", mode: 0o600},
+		{name: "empty path segment", content: "v9.9.9//evil\n", mode: 0o600},
+		{name: "dot segment", content: "v9.9.9/./evil\n", mode: 0o600},
+		{name: "dotdot segment", content: "v9.9.9/../evil\n", mode: 0o600},
+		{name: "unreadable", content: "v9.9.9\n", mode: 0o000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == 0o000 && os.Geteuid() == 0 {
+				t.Skip("running as root: the mode bit cannot make the file unreadable")
+			}
+			path := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(path, []byte(tc.content), tc.mode); err != nil {
+				t.Fatalf("writing the fixture: %v", err)
+			}
+			if _, err := readVersionFile(path); err == nil {
+				t.Fatalf("readVersionFile succeeded against %s, want a structural failure", tc.name)
+			} else if !strings.Contains(err.Error(), "run from the repository root") {
+				t.Errorf("the refusal does not name the run-from-root remedy: %v", err)
+			}
+		})
+	}
+	if _, err := readVersionFile(filepath.Join(dir, "no-such-VERSION")); err == nil {
+		t.Error("readVersionFile succeeded against a missing file, want a structural failure")
+	} else if !strings.Contains(err.Error(), "run from the repository root") {
+		t.Errorf("the missing-file refusal does not name the run-from-root remedy: %v", err)
+	}
+
+	for name, content := range map[string]string{
+		"no trailing newline":  "v9.9.9",
+		"one trailing newline": "v9.9.9\n",
+	} {
+		path := filepath.Join(dir, "ok-"+strings.ReplaceAll(name, " ", "-"))
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("writing %s: %v", name, err)
+		}
+		if got, err := readVersionFile(path); err != nil {
+			t.Errorf("readVersionFile(%s): %v", name, err)
+		} else if got != "v9.9.9" {
+			t.Errorf("readVersionFile(%s) = %q, want v9.9.9", name, got)
+		}
+	}
+}
+
+// TestReadConsumerActionPinsRefusesAMissingInput: an action without
+// the kind_ocp_version input is a structural failure — the explicit
+// override is the action's contract, so its enforcing location is
+// gone.
+func TestReadConsumerActionPinsRefusesAMissingInput(t *testing.T) {
 	dir := t.TempDir()
 	broken := filepath.Join(dir, "broken.action.yml")
 	if err := os.WriteFile(broken, []byte("name: broken\ninputs:\n  go_version:\n    default: '1.99.0'\n"), 0o600); err != nil {
 		t.Fatalf("writing the fixture: %v", err)
 	}
-	if _, err := readConsumerActionPins(broken, "testdata/delete.action.yml", "testdata/self-test.yaml"); err == nil {
-		t.Fatal("readConsumerActionPins succeeded without a kind_ocp_version default, want a structural failure")
+	if _, err := readConsumerActionPins("testdata/VERSION", broken, "testdata/delete.action.yml", "testdata/self-test.yaml"); err == nil {
+		t.Fatal("readConsumerActionPins succeeded without a kind_ocp_version input, want a structural failure")
+	}
+}
+
+// TestReadConsumerActionPinsRefusesADefault: a kind_ocp_version
+// default sneaking back into the action YAML is a structural
+// failure (the single-source rule's shadow guard).
+func TestReadConsumerActionPinsRefusesADefault(t *testing.T) {
+	dir := t.TempDir()
+	broken := filepath.Join(dir, "broken.action.yml")
+	if err := os.WriteFile(broken, []byte("name: broken\ninputs:\n  kind_ocp_version:\n    default: 'v9.9.9'\n  go_version:\n    default: '1.99.0'\n"), 0o600); err != nil {
+		t.Fatalf("writing the fixture: %v", err)
+	}
+	_, err := readConsumerActionPins("testdata/VERSION", broken, "testdata/delete.action.yml", "testdata/self-test.yaml")
+	if err == nil {
+		t.Fatal("readConsumerActionPins succeeded with a kind_ocp_version default, want a structural failure")
+	}
+	if !strings.Contains(err.Error(), "single source") {
+		t.Errorf("the refusal does not name the single-source rule: %v", err)
+	}
+}
+
+// TestReadConsumerActionPinsRefusesAMalformedVERSION pins the
+// malformed-VERSION side of the structural failure.
+func TestReadConsumerActionPinsRefusesAMalformedVERSION(t *testing.T) {
+	dir := t.TempDir()
+	broken := filepath.Join(dir, "VERSION")
+	if err := os.WriteFile(broken, []byte("v9.9.9\nnot-one-token\n"), 0o600); err != nil {
+		t.Fatalf("writing the fixture: %v", err)
+	}
+	if _, err := readConsumerActionPins(broken, "testdata/create.action.yml", "testdata/delete.action.yml", "testdata/self-test.yaml"); err == nil {
+		t.Fatal("readConsumerActionPins succeeded against a multiline VERSION file, want a structural failure")
 	}
 }
 
@@ -91,7 +190,7 @@ func TestReadConsumerActionPinsRefusesMalformedYAML(t *testing.T) {
 	if err := os.WriteFile(broken, []byte("name: broken\nruns: [unclosed\n"), 0o600); err != nil {
 		t.Fatalf("writing the fixture: %v", err)
 	}
-	if _, err := readConsumerActionPins(broken, "testdata/delete.action.yml", "testdata/self-test.yaml"); err == nil {
+	if _, err := readConsumerActionPins("testdata/VERSION", broken, "testdata/delete.action.yml", "testdata/self-test.yaml"); err == nil {
 		t.Fatal("readConsumerActionPins succeeded against malformed YAML, want a structural failure")
 	}
 }
@@ -99,19 +198,20 @@ func TestReadConsumerActionPinsRefusesMalformedYAML(t *testing.T) {
 // TestReadConsumerActionPinsRefusesAnUnreadableFile pins the
 // missing-file side of the structural failure.
 func TestReadConsumerActionPinsRefusesAnUnreadableFile(t *testing.T) {
-	if _, err := readConsumerActionPins("testdata/no-such.action.yml", "testdata/delete.action.yml", "testdata/self-test.yaml"); err == nil {
+	if _, err := readConsumerActionPins("testdata/VERSION", "testdata/no-such.action.yml", "testdata/delete.action.yml", "testdata/self-test.yaml"); err == nil {
 		t.Fatal("readConsumerActionPins succeeded against a missing file, want a structural failure")
 	}
 }
 
 // TestReadConsumerActionPinsReadsTheRealActions checks the reader
-// against the repository's real consumer actions: the pins must be
-// present, and the two kind_ocp_version defaults must agree — the
-// delete action documents the alignment, and a divergence would make
-// the two actions install different releases. The values themselves
-// are the files' to hold, not duplicates here.
+// against the repository's real consumer actions: the
+// kind_ocp_version input must be present with no default, the
+// go_version defaults must hold their values, and the remote action
+// references must be SHA-shaped. The values themselves are the
+// files' to hold, not duplicates here.
 func TestReadConsumerActionPinsReadsTheRealActions(t *testing.T) {
 	pins, err := readConsumerActionPins(
+		"../../VERSION",
 		"../../.github/actions/create/action.yml",
 		"../../.github/actions/delete/action.yml",
 		"../../.github/workflows/action-self-test.yaml",
@@ -119,13 +219,8 @@ func TestReadConsumerActionPinsReadsTheRealActions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readConsumerActionPins(real actions): %v", err)
 	}
-	if len(pins.kindOCPRelease) != 2 || pins.kindOCPRelease[0].value == "" || pins.kindOCPRelease[1].value == "" {
-		t.Fatalf("kindOCPRelease = %+v, want one default per action", pins.kindOCPRelease)
-	}
-	if pins.kindOCPRelease[0].value != pins.kindOCPRelease[1].value {
-		t.Errorf("the kind_ocp_version defaults diverge: %s pins %s, %s pins %s — keep them aligned",
-			pins.kindOCPRelease[0].file, pins.kindOCPRelease[0].value,
-			pins.kindOCPRelease[1].file, pins.kindOCPRelease[1].value)
+	if pins.kindOCPVersion == "" {
+		t.Fatal("kindOCPVersion is empty; the real VERSION file did not read")
 	}
 	for _, d := range pins.goVersion {
 		if d.value == "" {

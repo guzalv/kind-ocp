@@ -30,15 +30,15 @@ jobs:
     steps:
       - name: Create the kind-ocp clusters
         id: kindocp
-        # The first kind-ocp release tag that carries the
-        # clusters_file output, the release-binary input, and the
-        # current kind_ocp_version default together (the v0.4.4 tag
-        # predates all three).
+        # The pinned v0.5.1 tree predates the VERSION file, so the
+        # manifest's static kind_ocp_version default (v0.5.1)
+        # decides which kind-ocp runs. A published ref whose tree
+        # bundles the VERSION file resolves its own file.
+        # kind_ocp_version overrides either mechanism.
         uses: stackrox/kind-ocp/.github/actions/create@v0.5.1
         with:
           count: '2'
           profile: full
-          kind_ocp_version: v0.5.1
           use_release_binary: 'true'
       - name: Consume the clusters
         env:
@@ -117,7 +117,6 @@ jobs:
         with:
           prefix: ${{ steps.kindocp.outputs.prefix }}
           state_root: ${{ steps.kindocp.outputs.state_root }}
-          kind_ocp_version: v0.5.1
           use_release_binary: 'true'
 ```
 
@@ -129,17 +128,23 @@ It invokes the actions from its own checkout
 (`uses: ./.github/actions/create`), never a released action ref:
 the nightly schedule runs the default branch's HEAD, a dispatch
 runs the selected ref. Both the create and the delete step set
-`use_release_binary: 'true'` and keep the `kind_ocp_version`
-default, so each action installs the checksum-verified binary
-attached to that default — `v0.5.1` in both actions at the time of
-writing — instead of building it from source. The tested-together
-pair is therefore: the action code at the checkout commit, plus
-the `v0.5.1` release binary through the release-binary install
-path. The example above matches that install mode — the same
-checksum-verified `v0.5.1` binary — and pins the action code to
-the `v0.5.1` release tag; the self-test never exercises the
-example's fixed ref, its remote `uses:` invocation, or its consume
-and diagnostics scripts. That install mode also keeps setup-go — and its
+`use_release_binary: 'true'` and leave `kind_ocp_version` unset,
+so each action resolves the checkout's bundled VERSION file and
+installs the checksum-verified binary that file names instead of
+building it from source. The tested-together pair is therefore:
+the action code at the checkout commit, plus the release binary
+its VERSION file names through the release-binary install path.
+The example above matches that install mode but pins a released
+ref rather than a checkout: v0.5.1's tree predates the VERSION
+file, so its static default names the same release the pinned ref
+installs. A published ref that bundles the VERSION file resolves
+its own file under the same omitted input. The self-test never
+exercises the example's fixed ref, its remote `uses:` invocation,
+or its consume and diagnostics scripts. Main HEAD's VERSION always names a published
+release — the ordering lives in [docs/maintenance.md](maintenance.md),
+"Cutting a release" — so the nightly's default-resolved pair never
+reaches for an unpublished tag. That install mode also keeps
+setup-go — and its
 job-wide Go problem matcher — out of both actions; a matcher's
 regexp would match even the sanitized `diag| `-prefixed lines,
 letting cluster-influenced probe errors forge annotations. The
@@ -150,8 +155,15 @@ action code with a source-built `v0.4.4` CLI (run 50039723929,
 
 ## Caveats
 
-- By default, the actions build the `kind_ocp_version` tag from
-  source with `go install`. Set `use_release_binary: 'true'` in both
+- By default — `kind_ocp_version` unset or empty, which are
+  indistinguishable on a runner — the actions resolve the VERSION
+  file bundled with the action's repository root and build that tag
+  from source with `go install`. Set `kind_ocp_version` to override
+  the file. Refs whose trees predate the file (every release tag
+  through v0.5.1) keep their static default instead — v0.5.1's tree
+  defaults to v0.5.1, the last static default, and older tags
+  lagged — with the same override. Set
+  `use_release_binary: 'true'` in both
   create and delete to use the binary attached to that exact release
   instead. The optional path reuses the repository's `install.sh`:
   it selects the runner's OS and architecture, verifies the binary
@@ -166,9 +178,10 @@ action code with a source-built `v0.4.4` CLI (run 50039723929,
   ref — the v0.4.x action manifests predate the
   input: `uses: …@v0.4.4` does not support it, the runner logs an
   `Unexpected input(s)` warning and continues, and the action
-  still builds from source. In both modes the
-  `kind_ocp_version` input, not the action ref's tag, decides which
-  kind-ocp runs.
+  still builds from source. In both modes the resolved kind-ocp
+  version — the input when set, else the ref's bundled VERSION
+  file, else the ref's static default — decides which kind-ocp
+  runs.
 - `count` and `profile` are passed as flags only when non-empty.
   `count` defaults to `2` in the action, so a config file governs it
   only when the caller sets the input empty. `profile` defaults
@@ -183,7 +196,9 @@ action code with a source-built `v0.4.4` CLI (run 50039723929,
 - Create, the consumers, and delete must run in one job: hosted
   jobs do not share the runner's Docker daemon or local kubeconfig
   files.
-- Keep `kind_ocp_version` aligned between create and delete. On
+- Leave `kind_ocp_version` unset in both create and delete and the
+  pair stays aligned — both resolve the same bundled VERSION file;
+  when you set it, set it in both. On
   the release-binary path `go_version` is unused (setup-go is
   gated out) but still token-validated, defaulting to `1.27.4`.
 - Ephemeral GitHub-hosted runners only. A name prefix is not
@@ -317,19 +332,20 @@ Caveats:
   invocation: the feature this pair serves is LoadBalancer Services,
   and the default channel would install Gateway API CRDs into every
   cluster the provider watches.
-- These actions exist from the v0.5.0 release tag on; the example
-  above references v0.5.1, the current release at the time of
-  writing.
+- The `start-load-balancer` and `stop-load-balancer` actions exist
+  from the v0.5.0 release tag on; the example above pins the same
+  v0.5.1 ref as the create/delete example.
 
 ## Ownership and support
 
 The actions ship in this repository — there is no separate
 action-release pipeline. A consumer pins the action code with a
-repo ref in `uses:` and the CLI with the `kind_ocp_version` input.
-The repo maintainers cut kind-ocp releases per
+repo ref in `uses:`; the CLI version is the ref's bundled VERSION
+file unless the `kind_ocp_version` input overrides it. The repo
+maintainers cut kind-ocp releases per
 [docs/maintenance.md](maintenance.md), which also fixes the
-consumer-actions bump procedure: defaults kept aligned between
-create and delete, the local gate, and a green dispatched
+consumer-actions bump procedure: the single VERSION edit, the
+local gate, and a green dispatched
 self-test. Ordinary consumer issues go to this repository's
 GitHub issues; no doc names a triage owner or SLA for them — the
 repository's [CODEOWNERS](../CODEOWNERS) (`@guzalv`, maintainer

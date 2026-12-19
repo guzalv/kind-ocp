@@ -76,9 +76,9 @@ overrides are digest-only
 ([reference.md, Configuration](reference.md#configuration)).
 
 The defaults live in [config/defaults.go](../config/defaults.go)
-(the globals), the layers' own constants, and the consumer actions'
-[create](../.github/actions/create/action.yml) and
-[delete](../.github/actions/delete/action.yml) metadata. A released
+(the globals), the layers' own constants, and the repository-root
+[VERSION](../VERSION) file — the kind-ocp release the consumer
+actions install. A released
 binary carries its tag's defaults, which can lag this checkout's.
 The example recipes' pins are documented where they live:
 [Strimzi](../examples/strimzi#pins-and-determinism) and
@@ -165,14 +165,20 @@ a staggered move leaves one layer's live gate red.
   appVersion carries the discovery feature — then the example runs
   released images and the entry leaves the inventory with the pin
   table.
-- **consumer actions**: the `kind_ocp_version` input default is kept
-  identical in
+- **consumer actions**: the repository-root
+  [VERSION](../VERSION) file is the single source of the release
+  the actions install: the `kind_ocp_version` input declares no
+  default and resolves the file at run time (unset and empty are
+  indistinguishable on a runner; an explicit input overrides), so
+  a bump is the one VERSION edit — never an action.yml edit.
+  `go_version` must satisfy the pinned release's go.mod minimum;
+  edit its default in both
   [create](../.github/actions/create/action.yml) and
-  [delete](../.github/actions/delete/action.yml); `go_version` must
-  satisfy the pinned release's go.mod minimum; the referenced
-  actions are SHA-pinned with a version comment, the same discipline
-  as [ci.yaml](../.github/workflows/ci.yaml). A bump is: edit the
-  files, run [tools/local-gate.sh](../tools/local-gate.sh) `all`
+  [delete](../.github/actions/delete/action.yml) only when that
+  minimum moved. The referenced actions are SHA-pinned with a
+  version comment, the same discipline as
+  [ci.yaml](../.github/workflows/ci.yaml). After the edit, run
+  [tools/local-gate.sh](../tools/local-gate.sh) `all`
   (the script's header lists its prerequisites), and dispatch the
   [self-test workflow](../.github/workflows/action-self-test.yaml)
   remotely and require green.
@@ -262,9 +268,21 @@ new tag.
 
 Cutting a release:
 
-1. Land everything the release carries; the default branch's CI is
-   green.
-2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+1. Land everything the release carries except the VERSION bump;
+   the default branch's CI is green. Main's
+   [VERSION](../VERSION) still names the current published release,
+   so the nightly self-test stays green (step 2 holds that
+   ordering).
+2. Bump VERSION to `vX.Y.Z` on a branch, not on main, and tag that
+   commit: `git checkout -b release/vX.Y.Z main && echo vX.Y.Z >
+   VERSION && git commit -am "VERSION vX.Y.Z" && git tag vX.Y.Z &&
+   git push origin vX.Y.Z`. The tagged tree's VERSION names its own
+   release, so a consumer's `uses: …@vX.Y.Z` resolves the `vX.Y.Z`
+   binary through the bundled file. The bump does not land on main
+   (step 6) until the release is published (step 5): between a
+   landed bump and a published release, every default-resolved
+   self-test on main would ask the download for an unpublished tag
+   and fail.
 3. Watch the `release-binaries` run for the tag (Actions tab).
 4. Validate the draft before publishing: download the five assets;
    verify the manifest (`sha256sum -c SHA256SUMS` on linux, `shasum
@@ -284,6 +302,12 @@ Cutting a release:
    must carry exactly the five files.
 5. Publish: `gh release edit vX.Y.Z --draft=false`, or the release
    page's publish button.
+6. Land the VERSION bump on main (merge or cherry-pick the tagged
+   bump commit), then dispatch the
+   [self-test workflow](../.github/workflows/action-self-test.yaml)
+   remotely on the tagged ref and require green. The release
+   published first (step 5), so both the nightly on main and the
+   tagged-ref dispatch resolve a published release.
 
 A run that failed after the create leaves a draft behind, and the
 next run refuses it — delete that draft before re-running: open the

@@ -24,15 +24,19 @@ type actionUse struct {
 	files []string
 }
 
-// consumerActionPins are the pin values read from the consumer
-// GitHub Actions' YAML — the enforcing locations of the two excluded
-// inventory entries' pins. Read, never duplicated, so a bump in the
-// YAML reaches the report without a tool change.
+// consumerActionPins are the pin values the two excluded inventory
+// entries report: the kind-ocp release from the repository-root
+// VERSION file (the single source the actions resolve an empty
+// kind_ocp_version input from at run time), and the toolchain pins
+// from the consumer GitHub Actions' YAML. Read, never duplicated,
+// so a bump in the enforcing files reaches the report without a
+// tool change.
 type consumerActionPins struct {
-	// kindOCPRelease and goVersion carry one entry per composite
-	// action, in the order the files were read.
-	kindOCPRelease []inputDefault
-	goVersion      []inputDefault
+	// kindOCPVersion is the release tag the VERSION file carries.
+	kindOCPVersion string
+	// goVersion carries one entry per composite action, in the
+	// order the files were read.
+	goVersion []inputDefault
 	// actionUses carries one entry per distinct remote reference, in
 	// first-seen order, with every file that pins it.
 	actionUses []actionUse
@@ -62,27 +66,39 @@ type workflowYAML struct {
 	} `yaml:"jobs"`
 }
 
-// readConsumerActionPins reads the two composite actions' input
-// defaults and the remote action references of all three files. A
-// missing file, an unparseable YAML document, or an action without
-// the pinned input defaults is a structural failure: the report
-// cannot be produced honestly.
-func readConsumerActionPins(create, delete, selfTest string) (consumerActionPins, error) {
+// readConsumerActionPins reads the repository-root VERSION file, the
+// two composite actions' input defaults, and the remote action
+// references of all three YAML files. A missing or unreadable file,
+// an unparseable YAML document, a VERSION file that is not exactly
+// one release-tag token, an action without the kind_ocp_version
+// input, an action whose kind_ocp_version input carries a default
+// (the VERSION file is the single source; a YAML default would
+// shadow it for unset inputs), or an action without the pinned
+// go_version default is a structural failure: the report cannot be
+// produced honestly.
+func readConsumerActionPins(version, create, delete, selfTest string) (consumerActionPins, error) {
 	var pins consumerActionPins
+	resolved, err := readVersionFile(version)
+	if err != nil {
+		return pins, err
+	}
+	pins.kindOCPVersion = resolved
 	for _, file := range []string{create, delete} {
 		var a actionYAML
 		if err := readYAML(file, &a); err != nil {
 			return pins, err
 		}
 		kindOCP, ok := a.Inputs["kind_ocp_version"]
-		if !ok || kindOCP.Default == "" {
-			return pins, fmt.Errorf("%s: the kind_ocp_version input has no default; the kind-ocp release pin moved (run from the repository root, or via make check-pins)", file)
+		if !ok {
+			return pins, fmt.Errorf("%s: the kind_ocp_version input is missing; the explicit override is the action's contract (run from the repository root, or via make check-pins)", file)
+		}
+		if kindOCP.Default != "" {
+			return pins, fmt.Errorf("%s: the kind_ocp_version input must declare no default (got %q) — the repository-root VERSION file is the single source, and a YAML default would shadow it for unset inputs", file, kindOCP.Default)
 		}
 		goVersion, ok := a.Inputs["go_version"]
 		if !ok || goVersion.Default == "" {
 			return pins, fmt.Errorf("%s: the go_version input has no default; the Go toolchain pin moved (run from the repository root, or via make check-pins)", file)
 		}
-		pins.kindOCPRelease = append(pins.kindOCPRelease, inputDefault{value: kindOCP.Default, file: file})
 		pins.goVersion = append(pins.goVersion, inputDefault{value: goVersion.Default, file: file})
 		pins.collectUses(file, a.Runs.Steps)
 	}
@@ -140,4 +156,48 @@ func readYAML(path string, out any) error {
 		return fmt.Errorf("parsing %s: %w", path, err)
 	}
 	return nil
+}
+
+// readVersionFile reads the repository-root VERSION file — the
+// single source of the kind-ocp release the consumer actions
+// install, the value an empty kind_ocp_version input resolves at
+// run time. The accepted shape is one release-tag token with at
+// most one terminal LF — the same bytes lib.sh's ko_resolve_version
+// accepts, so the report line and the runtime default cannot
+// disagree. Anything else — a missing, unreadable, blank,
+// multiline, CR-carrying, NUL-carrying, or non-token file — is a
+// structural failure naming the file and the run-from-root remedy:
+// the report's kind-ocp release line could not be read honestly.
+func readVersionFile(path string) (string, error) {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading %s (run from the repository root, or via make check-pins): %w", path, err)
+	}
+	// One terminal LF is the file's, not a second line; a second
+	// one stays and fails the one-line check below.
+	v := string(body)
+	v = strings.TrimSuffix(v, "\n")
+	if v == "" || strings.ContainsAny(v, "\n\r") || !isReleaseTagToken(v) {
+		return "", fmt.Errorf("%s: the VERSION file must carry exactly one release-tag token (letters, digits, and . _ ~ ^ + < > / = -, one URL path, one line; run from the repository root, or via make check-pins)", path)
+	}
+	return v, nil
+}
+
+// isReleaseTagToken mirrors the guards the actions hold the resolved
+// VERSION value to (lib.sh's ko_require_version_token and
+// ko_require_release_tag): one token of the version charset that is
+// also one URL path. The same rule at report time and at run time —
+// no stricter, so no legitimate tag shape false-fails, and no
+// weaker.
+func isReleaseTagToken(v string) bool {
+	for _, r := range v {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') &&
+			!strings.ContainsRune("._~^+<>/=-", r) {
+			return false
+		}
+	}
+	slashed := "/" + v + "/"
+	return !strings.Contains(slashed, "/./") &&
+		!strings.Contains(slashed, "/../") &&
+		!strings.Contains(slashed, "//")
 }
