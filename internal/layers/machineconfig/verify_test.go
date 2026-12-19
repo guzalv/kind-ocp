@@ -520,7 +520,7 @@ func (a *fakeAPIServer) managedAtImages(t *testing.T, operator, sidecar string) 
 	}
 	a.seed("/apis/config.openshift.io/v1/clusteroperators/"+ClusterOperatorName, map[string]any{
 		"apiVersion": "config.openshift.io/v1", "kind": "ClusterOperator",
-		"metadata":   map[string]any{"name": ClusterOperatorName},
+		"metadata": map[string]any{"name": ClusterOperatorName},
 		"status": map[string]any{"conditions": []any{
 			map[string]any{"type": "Available", "status": "True", "reason": "AsExpected"},
 			map[string]any{"type": "Degraded", "status": "True", "reason": "MachineConfigDaemonFailed"},
@@ -529,7 +529,7 @@ func (a *fakeAPIServer) managedAtImages(t *testing.T, operator, sidecar string) 
 	})
 	a.seed("/api/v1/namespaces/kube-system", map[string]any{
 		"apiVersion": "v1", "kind": "Namespace",
-		"metadata":   map[string]any{"name": "kube-system", "uid": "the-live-instance"},
+		"metadata": map[string]any{"name": "kube-system", "uid": "the-live-instance"},
 	})
 }
 
@@ -1013,8 +1013,8 @@ func TestVerifyFailsWhenABuiltInPoolIsNotManaged(t *testing.T) {
 	api.managed(t)
 	api.seed(mcpBase+"/"+MasterPool, map[string]any{
 		"apiVersion": "machineconfiguration.openshift.io/v1", "kind": "MachineConfigPool",
-		"metadata":   map[string]any{"name": MasterPool},
-		"spec":       map[string]any{},
+		"metadata": map[string]any{"name": MasterPool},
+		"spec":     map[string]any{},
 	})
 	err := (Layer{}).Verify(context.Background(), api.envFor(t))
 	if err == nil || !strings.Contains(err.Error(), MasterPool) {

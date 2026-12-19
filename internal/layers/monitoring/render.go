@@ -54,7 +54,7 @@ const (
 	// prometheusName and prometheusServiceAccountName take the name the
 	// StackRox charts bind their workload-namespace scrape Role to:
 	// prometheus-k8s from openshift-monitoring.
-	prometheusName = "prometheus-k8s"
+	prometheusName               = "prometheus-k8s"
 	prometheusServiceAccountName = "prometheus-k8s"
 	prometheusOperatedService    = "prometheus-operated"
 	prometheusOperatedPortName   = "web"
