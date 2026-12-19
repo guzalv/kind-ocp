@@ -97,8 +97,8 @@ func TestDecodeSettings(t *testing.T) {
 		}
 	})
 
-	// An overridden version has no compiled review: without digests
-	// for both manifests the fetch would apply unverified bytes with
+	// An overridden version has no compiled review: without digests for
+	// both manifests the fetch would apply unverified bytes with
 	// cluster-admin credentials, so the settings are refused.
 	t.Run("version override without digests is an error", func(t *testing.T) {
 		_, err := decodeSettings(envWithSettings(t, "olm:\n  version: v0.47.0\n"))
@@ -173,8 +173,8 @@ func TestDecodeSettings(t *testing.T) {
 	})
 }
 
-// Apply validates its settings before it touches a cluster or the
-// network: a bad version fails the create step with the configuration
+// Apply and Verify validate their settings before any work: a bad
+// version or a digest-less override fails with the configuration
 // mistake, not a fetch error.
 func TestApplyRejectsBadSettingsBeforeAnyWork(t *testing.T) {
 	l := Layer{}
@@ -189,9 +189,6 @@ func TestApplyRejectsBadSettingsBeforeAnyWork(t *testing.T) {
 		!strings.Contains(err.Error(), "invalid OLM version") {
 		t.Fatalf("Verify(bad version) = %v, want the version rejection", err)
 	}
-	// The digest refusal holds at the layer boundary too: plan-time
-	// validation catches it first in the create path, but a direct
-	// Apply or Verify caller gets the same refusal before any work.
 	err = l.Apply(context.Background(), envWithSettings(t, "olm:\n  version: v0.47.0\n"))
 	if err == nil || !strings.Contains(err.Error(), "crdManifestsDigest") {
 		t.Fatalf("Apply(override, no digests) = %v, want the digest refusal", err)
@@ -374,10 +371,10 @@ func decodeExcerpt(t *testing.T) []*unstructured.Unstructured {
 	return objs
 }
 
-// The release objects ship two floating image references by default:
-// the operatorhubio-catalog CatalogSource at :latest, and the
-// catalog-operator's --configmapServerImage at :latest.
-// pinReleaseImages must close both, and only those.
+// The release ships two floating image references: the
+// operatorhubio-catalog CatalogSource at :latest and the
+// catalog-operator's --configmapServerImage at :latest. pinReleaseImages
+// must close both, and only those.
 func TestPinReleaseImages(t *testing.T) {
 	t.Run("pins the configmap registry image and drops the public catalog", func(t *testing.T) {
 		objs, err := pinReleaseImages(decodeExcerpt(t), DefaultConfigmapRegistryImage)
@@ -427,9 +424,9 @@ func TestPinReleaseImages(t *testing.T) {
 			}
 		}
 		// The resulting registry reference must carry a digest: the
-		// equality check above compares the production constant
-		// against itself, so it would pass even if the constant
-		// drifted to another floating tag.
+		// equality check above compares the production constant against
+		// itself, so it would pass even if the constant drifted to
+		// another floating tag.
 		for _, a := range after {
 			if strings.HasPrefix(a, configmapServerImageArg) && !strings.Contains(a, "@sha256:") {
 				t.Errorf("arg %q is not digest-pinned", a)
@@ -500,13 +497,10 @@ const availableDeployment = `{"kind":"Deployment","apiVersion":"apps/v1",` +
 	`"conditions":[{"type":"Available","status":"True"}]}}`
 
 // Verify's discovery read must be bounded: under the caller's
-// unbounded context, an apiserver that wedged /api and /apis would
-// hang `kind-ocp verify` indefinitely (the CLI hands Verify
-// context.Background). The fake apiserver answers the operator
-// Deployment reads immediately and stalls both discovery endpoints
-// far beyond the read budget; the reads must fail within the bound.
-// The budget is exercised through the internal verify helper with a
-// short budget.
+// unbounded context, an apiserver that wedged /api and /apis would hang
+// `kind-ocp verify` indefinitely. The fake answers the operator
+// Deployment reads immediately and stalls both discovery endpoints far
+// beyond the read budget; the reads must fail within the bound.
 func TestVerifyDiscoveryReadIsBounded(t *testing.T) {
 	const readBudget = 200 * time.Millisecond
 	const stall = 3 * time.Second
@@ -518,8 +512,8 @@ func TestVerifyDiscoveryReadIsBounded(t *testing.T) {
 		switch r.URL.Path {
 		case "/api", "/apis":
 			// Hold the response far beyond the read budget, and stop
-			// holding once the client cancels: a bounded read cancels
-			// at its deadline, an unbounded one waits the stall out.
+			// holding once the client cancels: a bounded read cancels at
+			// its deadline, an unbounded one waits the stall out.
 			select {
 			case <-time.After(stall):
 				if r.URL.Path == "/api" {
@@ -567,9 +561,9 @@ users:
 	err := Layer{}.verify(context.Background(), env, readBudget)
 	elapsed := time.Since(start)
 
-	// The Deployment reads must have been served: they prove Verify
-	// got past settings decoding and client building, so the failure
-	// comes from the discovery read, not from test wiring.
+	// The Deployment reads must have been served: they prove Verify got
+	// past settings decoding and client building, so the failure comes
+	// from the discovery read, not from test wiring.
 	mu.Lock()
 	for _, name := range []string{olmOperatorDeployment, catalogDeployment} {
 		if served["/apis/apps/v1/namespaces/olm/deployments/"+name] == 0 {
@@ -612,14 +606,12 @@ func (t *fileTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // The version pin does not bind the bytes — GitHub release assets are
 // mutable under a tag — and the manifest bytes are applied with
 // cluster-admin credentials. fetchRelease must verify every release's
-// files against the effective digest table (the compiled reviewed
-// digests for the default, the settings' digests for an override)
-// before decoding anything.
+// files against the effective digest table before decoding anything.
 func TestFetchRelease(t *testing.T) {
 	t.Run("default release bytes are verified before decoding", func(t *testing.T) {
-		// Garbage bodies: even undecodable bytes must produce the
-		// digest error, proving verification runs first, and the
-		// fetch must stop at the first mismatching file.
+		// Garbage bodies: even undecodable bytes must produce the digest
+		// error, proving verification runs first, and the fetch must stop
+		// at the first mismatching file.
 		tr := &fileTransport{bodies: map[string]string{
 			crdsManifest: "not the reviewed crds.yaml",
 			olmManifest:  "not the reviewed olm.yaml",
@@ -636,9 +628,6 @@ func TestFetchRelease(t *testing.T) {
 		}
 	})
 
-	// An overridden version is verified against the digests its
-	// settings carry: matching bytes decode, mismatching bytes fail
-	// closed at the first file.
 	t.Run("overridden version is verified against its digest settings", func(t *testing.T) {
 		crdBody := "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n"
 		olmBody := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
@@ -683,10 +672,10 @@ func TestFetchRelease(t *testing.T) {
 	})
 
 	t.Run("a transient delivery is retried within the window", func(t *testing.T) {
-		// The observed create failure, replayed: a GitHub CDN
-		// 618 jwt:expired — a delivered status, not a dial failure —
-		// twice, then the manifest. The override's digests match the
-		// canned bodies, so the successful delivery verifies.
+		// The observed create failure, replayed: a GitHub CDN 618
+		// jwt:expired — a delivered status, not a dial failure — twice,
+		// then the manifest. The override's digests match the canned
+		// bodies, so the successful delivery verifies.
 		crdBody := "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: clusterserviceversions.operators.coreos.com\n"
 		olmBody := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
 		tr := &flakyTransport{answers: map[string][]cannedAnswer{
@@ -728,9 +717,8 @@ func TestFetchRelease(t *testing.T) {
 }
 
 // overrideSettings builds decoded settings for an overridden version
-// with its two reviewed digests — the shape validateDigests accepts —
-// for the fetch-level tests that must not re-run the decode. The
-// version is the test suite's stand-in override, v0.47.0.
+// with its two reviewed digests, for the fetch-level tests that must
+// not re-run the decode.
 func overrideSettings(crdDigest, olmDigest string) settings {
 	return settings{
 		Version:                "v0.47.0",
@@ -741,17 +729,16 @@ func overrideSettings(crdDigest, olmDigest string) settings {
 }
 
 // testRetryWindow and testRetryInterval shorten the fetch retry's
-// budgets for the unit suite: what the tests pin is the loop's shape
-// — which failures retry, which fail once, what bounds the whole
-// sequence — not the production minutes.
+// budgets for the unit suite: what the tests pin is the loop's shape,
+// not the production minutes.
 const (
 	testRetryWindow   = 2 * time.Second
 	testRetryInterval = 20 * time.Millisecond
 )
 
-// cannedAnswer is one scripted transport answer: a status with a
-// body, a transport error, or a hang — an attempt that connects but
-// never answers, held until the caller cancels the request.
+// cannedAnswer is one scripted transport answer: a status with a body,
+// a transport error, or a hang — an attempt that connects but never
+// answers, held until the caller cancels the request.
 type cannedAnswer struct {
 	status int
 	body   string
@@ -759,17 +746,16 @@ type cannedAnswer struct {
 	hang   bool
 }
 
-// hangFailSafe bounds a hanging answer whose request is never
-// canceled: longer than every test window, short of the suite's
-// patience, so a regression that lets an attempt outlive its bound
-// fails the test on the elapsed assertion instead of hanging it.
+// hangFailSafe bounds a hanging answer whose request is never canceled:
+// longer than every test window, short of the suite's patience, so a
+// regression that lets an attempt outlive its bound fails the test on
+// the elapsed assertion instead of hanging it.
 const hangFailSafe = 5 * time.Second
 
-// flakyTransport serves a scripted sequence of answers per file
-// (keyed by the URL's last path element; the sequence's last answer
-// repeats when exhausted, and a file with no sequence answers 404),
-// recording every request — the transient deliveries the bounded
-// retry must recover from and the permanent ones it must not retry.
+// flakyTransport serves a scripted sequence of answers per file (keyed
+// by the URL's last path element; the sequence's last answer repeats
+// when exhausted, and a file with no sequence answers 404), recording
+// every request.
 type flakyTransport struct {
 	answers  map[string][]cannedAnswer
 	requests []string
@@ -786,9 +772,9 @@ func (t *flakyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	if answer.hang {
-		// The attempt blocks until the caller cancels the request —
-		// the retry window's deadline must be what cuts it, and the
-		// error the cancellation produces is what the caller sees.
+		// The attempt blocks until the caller cancels the request — the
+		// retry window's deadline must be what cuts it, and the error the
+		// cancellation produces is what the caller sees.
 		select {
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
@@ -820,8 +806,8 @@ func countRequestsFor(requests []string, name string) int {
 }
 
 // A transient delivery that never clears still fails, naming the
-// status — and the window bounds the whole sequence: the attempts
-// and the waits between them cannot outlive it.
+// status — and the window bounds the whole sequence: the attempts and
+// the waits between them cannot outlive it.
 func TestFetchManifestWithRetryGivesUpAtItsBoundedWindow(t *testing.T) {
 	tr := &flakyTransport{answers: map[string][]cannedAnswer{
 		crdsManifest: {{status: 618, body: "jwt:expired"}},
@@ -840,15 +826,12 @@ func TestFetchManifestWithRetryGivesUpAtItsBoundedWindow(t *testing.T) {
 	}
 }
 
-// The window bounds every attempt, not just the waits: an attempt
-// that starts just before the deadline — a delivery that connects
-// but never answers — is cut at the deadline instead of spending a
-// whole request timeout beyond it. The hanging attempt blocks on its
-// request context, so the window's deadline must be the thing that
-// cancels it: the error the fetch returns is the deadline itself, and
-// an attempt handed an unbounded context instead rides the transport's
-// fail-safe and fails this test on both the error and the elapsed
-// time.
+// The window bounds every attempt, not just the waits: an attempt that
+// starts just before the deadline — a delivery that connects but never
+// answers — is cut at the deadline instead of spending a whole request
+// timeout beyond it. The hanging attempt blocks on its request context,
+// so the window's deadline must be what cancels it, and the error the
+// fetch returns is the deadline itself.
 func TestFetchManifestWithRetryDoesNotOutliveItsWindow(t *testing.T) {
 	tr := &flakyTransport{answers: map[string][]cannedAnswer{
 		crdsManifest: {
@@ -870,9 +853,9 @@ func TestFetchManifestWithRetryDoesNotOutliveItsWindow(t *testing.T) {
 	}
 }
 
-// The retry set itself: dial failures and the transient statuses
-// retry; every other delivered answer, and every non-status failure,
-// fails exactly once.
+// The retry set itself: dial failures and the transient statuses retry;
+// every other delivered answer, and every non-status failure, fails
+// exactly once.
 func TestRetryableFetchError(t *testing.T) {
 	statusErr := func(code int) error {
 		return fmt.Errorf("fetching manifest: %w", &kube.StatusError{URL: "https://example.test/x", Code: code, Status: fmt.Sprintf("%d", code)})
@@ -912,8 +895,8 @@ func TestVerifyReviewedDigest(t *testing.T) {
 
 	// The production pins bind the real release bytes, which the unit
 	// suite does not embed; the comparison is tested against
-	// caller-built tables, and the production table stays fixed
-	// package data that no test touches.
+	// caller-built tables, and the production table stays fixed package
+	// data that no test touches.
 	otherBody := []byte("some other manifest bytes\n")
 
 	t.Run("matching digest passes", func(t *testing.T) {
@@ -935,9 +918,6 @@ func TestVerifyReviewedDigest(t *testing.T) {
 	})
 
 	t.Run("a non-default version verifies against the table it is given", func(t *testing.T) {
-		// The old behavior skipped verification for an overridden
-		// version; the settings' digests now make every fetched
-		// manifest verifiable, whatever version it names.
 		pins := map[string]string{crdsManifest: sha256Hex(otherBody)}
 		if err := verifyReviewedDigest(pins, "v0.47.0", crdsManifest, otherBody); err != nil {
 			t.Fatalf("verifyReviewedDigest(override, match) = %v, want nil", err)
@@ -957,8 +937,8 @@ func TestVerifyReviewedDigest(t *testing.T) {
 	})
 
 	t.Run("reviewed digests are sha256 hex", func(t *testing.T) {
-		// A mistyped constant must fail here, not at the first real
-		// fetch on some cluster.
+		// A mistyped constant must fail here, not at the first real fetch
+		// on some cluster.
 		for file, digest := range ReviewedReleaseDigests() {
 			raw, err := hex.DecodeString(digest)
 			if err != nil || len(raw) != sha256.Size {
@@ -968,8 +948,8 @@ func TestVerifyReviewedDigest(t *testing.T) {
 	})
 
 	t.Run("the digest table is not writable through the accessor", func(t *testing.T) {
-		// tools/check-pins reads the table; a mutation through that
-		// read would change what the layer verifies against.
+		// tools/check-pins reads the table; a mutation through that read
+		// would change what the layer verifies against.
 		digests := ReviewedReleaseDigests()
 		digests[crdsManifest] = "mutated"
 		if ReviewedReleaseDigests()[crdsManifest] == "mutated" {
@@ -981,11 +961,9 @@ func TestVerifyReviewedDigest(t *testing.T) {
 // namespaceBody is a minimal decodable manifest body.
 const namespaceBody = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: olm\n"
 
-// preflightFailureTransport serves one canned response per test case:
-// a non-200 body carrying a synthetic marker (the body excerpt the
-// shared downloader's StatusError would quote), or a redirect whose
-// Location carries one (the signed-query shape a GitHub asset URL
-// has). The preflight's advisory log must classify the failure —
+// preflightFailureTransport serves one canned response per test case: a
+// non-200 body carrying a synthetic marker, or a redirect whose Location
+// carries one. The preflight's advisory log must classify the failure —
 // fixed class, numeric status — and never relay either marker.
 type preflightFailureTransport struct {
 	status   int
@@ -1009,12 +987,12 @@ func (t *preflightFailureTransport) RoundTrip(req *http.Request) (*http.Response
 	}, nil
 }
 
-// The preflight logs a release-manifest fetch failure as a fixed
-// failure class plus the numeric status, never the raw error: the
-// shared downloader's failures quote upstream bytes (a non-200 body
-// excerpt, a refused redirect's Location with its signed query), and
-// the preflight logs even on runs that never reach Apply. The
-// synthetic markers prove neither reaches the log.
+// The preflight logs a release-manifest fetch failure as a fixed failure
+// class plus the numeric status, never the raw error: the shared
+// downloader's failures quote upstream bytes (a non-200 body excerpt, a
+// refused redirect's Location with its signed query), and the preflight
+// logs even on runs that never reach Apply. The synthetic markers prove
+// neither reaches the log.
 func TestPreflightFetchFailureLogsFixedClassesOnly(t *testing.T) {
 	const marker = "MARKER-signed-value-42"
 	cases := []struct {

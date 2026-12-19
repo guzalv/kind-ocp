@@ -63,13 +63,12 @@ type fakeAPIServer struct {
 	pendingDelayedCommits map[string]*unstructured.Unstructured
 	// conflictCreatesWithDecoy, when > 0, plants a decoy under the
 	// next that many creates' attempted name — probe-shaped, but
-	// carrying another attempt's ownership token — and lets the held
-	// name answer the create with AlreadyExists.
+	// carrying another attempt's ownership token.
 	conflictCreatesWithDecoy int
 	// foreignSwapCreates, when > 0, answers that many pod creates
 	// with a 502 while planting a foreign, probe-shaped pod under
-	// the attempted name; the first read of that name answers with
-	// the foreign holder and then swaps in the create's own pod.
+	// the attempted name; the first read answers with the foreign
+	// holder, then swaps in the create's own pod.
 	foreignSwapCreates int
 	foreignSwaps       map[string]*unstructured.Unstructured
 	// retryAfterCreates, when > 0, answers that many pod creates
@@ -99,10 +98,9 @@ type fakeAPIServer struct {
 	onDeploymentGet func()
 	// mwcForeignConditions, when set, is the matchConditions list a
 	// foreign field manager owns on the stored registration; the
-	// fake's PATCH handler re-attaches it to the registration's one
-	// webhook, modeling the one server-side-apply behavior the drift
-	// regression needs (the real-cluster integration test exercises
-	// the actual semantics).
+	// fake's PATCH handler re-attaches it, modeling the one
+	// server-side-apply behavior the drift regression needs (the
+	// real-cluster integration test exercises the actual semantics).
 	mwcForeignConditions []any
 }
 
@@ -162,9 +160,8 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 }
 
 // redirectTargetPath is where redirectPodCreates points a followed
-// POST. It serves the create the way the pods endpoint would —
-// mutated, UID stamped, stored, 201 — which is what makes following
-// the redirect dangerous.
+// POST. It serves the create the way the pods endpoint would — which
+// is what makes following the redirect dangerous.
 const redirectTargetPath = "/redirected-pod-create"
 
 // handleRedirectTarget completes a create whose POST followed the 307;
@@ -265,10 +262,9 @@ func (a *fakeAPIServer) handleObject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if strings.HasSuffix(key, "/pods") {
-			// The simulated admission path: the create response is
-			// the object after admission, carrying the injected UID;
-			// admitPodCreate models the apiserver's delay in loading
-			// a fresh configuration.
+			// The simulated admission path: the create response is the
+			// object after admission; admitPodCreate models the
+			// apiserver's delay in loading a fresh configuration.
 			a.podCreates++
 			a.admitPodCreate(key, obj)
 			if a.persistThenFailCreates > 0 {

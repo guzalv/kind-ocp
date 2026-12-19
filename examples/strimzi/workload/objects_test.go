@@ -325,15 +325,7 @@ func TestNoExternalExposureAnywhere(t *testing.T) {
 
 // TestRefusedSpecPathsCarryThePolicies is the gate's single
 // path-policy table, in memory: every field the table refuses is
-// refused on an object, with the reason its group carries — an image
-// override names the CSV's pinned images as the only ones the
-// workloads run, an optional operand names the example as deploying
-// none, a pod template names the volumes the operator copies into the
-// generated pods, and the entity-operator entry carries §10's policy
-// note: the pinned CSV pins STRIMZI_DEFAULT_TOPIC_OPERATOR_IMAGE at a
-// literal digest today, but that env is not a contract — a future
-// bundle could drop it, and the topic operator would then run
-// Strimzi's floating quay.io/strimzi/operator:latest fallback. The
+// refused on an object, with the reason its group carries. The
 // adoption gate is the table's one production face, so the paths and
 // reasons are proven here once through the same checker it reads
 // with; the gate's HTTP framing is proven by the cases in

@@ -35,8 +35,8 @@ type tlsMaterial struct {
 }
 
 // generateTLS builds a fresh CA and a serving certificate for the
-// webhook's service DNS names, signed by that CA — the PoC's openssl
-// pipeline as plain Go, with no host openssl and no files to clean up.
+// webhook's service DNS names, signed by that CA — plain Go, no host
+// openssl and no files to clean up.
 func generateTLS(now time.Time) (tlsMaterial, error) {
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

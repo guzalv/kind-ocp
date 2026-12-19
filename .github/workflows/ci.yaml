@@ -70,13 +70,10 @@ jobs:
     # One shard of the every-PR core suite (the union of the four
     # shards is every Docker-gated test except the two product
     # proofs, each exactly once — the contract test enforces the
-    # partition against the package's real tests). Each leg is a
-    # plain `make integration-core-N` on its own ephemeral runner and
-    # Docker daemon; the leg's check name carries its shard number, so
-    # no leg can collide with a required context. This job executes
-    # the PR's own code against a real Docker daemon: no secrets, no
-    # write token, ephemeral runner. fail-fast stays false so a red
-    # battery reports every failing shard, not just the first.
+    # partition). Each leg runs the PR's own code against a real
+    # Docker daemon: no secrets, no write token, ephemeral runner.
+    # fail-fast stays false so a red battery reports every failing
+    # shard, not just the first.
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -101,23 +98,21 @@ jobs:
       # pass.
       # The runner image ships a stored Docker Hub auth that is stale:
       # every docker.io pull fails with "authentication required"
-      # (actions/runner-images#15549, 2026-12-16). Dropping it restores
-      # anonymous pulls, which hosted runners are entitled to. Remove
-      # this pre-step when the runner image is fixed — see
-      # future-work/kind-ocp-remove-docker-logout-workaround.md.
+      # (actions/runner-images#15549). Dropping it restores anonymous
+      # pulls. Remove this pre-step when the runner image is fixed —
+      # see future-work/kind-ocp-remove-docker-logout-workaround.md.
       - name: Drop the runner image's stale Docker Hub credentials
         run: docker logout
       - name: Run the integration core shard
         run: make integration-core-${{ matrix.shard }}
 
   integration-proofs:
-    # The two product proofs — the Compliance Operator fitness proof
-    # and the StackRox consumer proof — in their own binary and
-    # budget, split from the core so the core reports first and cheap
-    # while the proofs' image pulls proceed in parallel. The union of
-    # the four shards plus this job is every test in the package
-    # (the contract test enforces the partition), so the nightly,
-    # running every job, still covers the full suite.
+    # The two product proofs in their own binary and budget, split
+    # from the core so the core reports first and cheap while the
+    # proofs' image pulls proceed in parallel. The union of the four
+    # shards plus this job is every test in the package (the contract
+    # test enforces the partition), so the nightly still covers the
+    # full suite.
     runs-on: ubuntu-latest
     timeout-minutes: 155
     steps:
@@ -147,7 +142,7 @@ jobs:
     # aggregate the battery workers, and this lane reports alongside
     # them so a provider TLS regression reddens every PR without
     # entering that aggregation. The contract test pins it like any
-    # worker (budget, steps, triggers).
+    # other worker.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -172,7 +167,7 @@ jobs:
     # accepts conditionally skipped required jobs and that
     # false-greens. Hence `if: always()` at both the job and the step;
     # the step succeeds only when every worker's aggregate result is
-    # exactly success. No checkout, no actions, no secrets.
+    # exactly success.
     needs: [lint-unit, core-shard, integration-proofs]
     if: always()
     runs-on: ubuntu-latest

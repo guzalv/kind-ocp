@@ -18,33 +18,24 @@ import (
 // to another repository would refuse structurally instead of
 // silently comparing against the wrong upstream.
 const (
-	// craneModuleSuffix is the pinned module's shape: the crane
-	// command's module inside the go-containerregistry repository. A
-	// CraneModule that does not carry it is a source-policy change,
-	// not a bump.
+	// A CraneModule that does not carry the crane command's module
+	// suffix is a source-policy change, not a bump.
 	craneModuleSuffix = "/cmd/crane"
 
-	// craneModuleHost prefixes the module path of every module whose
-	// repository the listing walk can consult: the walk reads
-	// GitHub's releases API, so a module on any other host has no
-	// listing to walk.
+	// The walk reads GitHub's releases API, so a module on any other
+	// host has no listing to walk.
 	craneModuleHost = "github.com/"
 
-	// craneReleasesAPIBase prefixes the listing walk's URL, derived
-	// from the pinned module's repository path.
 	craneReleasesAPIBase = "https://api.github.com/repos/"
 )
 
-// craneHosts lists exactly the hosts the crane check consults:
-// GitHub's releases API.
 var craneHosts = []string{"api.github.com"}
 
-// craneReleasesAPI renders the go-containerregistry releases-listing
-// base from the pinned module path — the checker's and the tests' one
-// spelling of it, so a fixture can never drift from the derivation.
-// An error is a broken repo-side pin: the module must be the crane
-// command's module on github.com, and its repository path an
-// owner/name pair.
+// Renders the go-containerregistry releases-listing base from the
+// pinned module path — the checker's and the tests' one spelling of it,
+// so a fixture can never drift from the derivation. An error is a
+// broken repo-side pin: the module must be the crane command's module
+// on github.com, and its repository path an owner/name pair.
 func craneReleasesAPI(module string) (string, error) {
 	hosted, ok := strings.CutSuffix(module, craneModuleSuffix)
 	if !ok || hosted == "" {
@@ -57,17 +48,14 @@ func craneReleasesAPI(module string) (string, error) {
 	return craneReleasesAPIBase + ownerRepo + "/releases", nil
 }
 
-// checkCrane runs the crane source check over the pins the enforcing
-// code records. It returns an error only for broken repo-side pins,
-// which fail the run before any request is issued; every upstream
-// problem is an unknown result.
+// Error return means broken repo-side pins; every upstream problem is
+// an unknown result.
 func checkCrane(ctx context.Context, c *boundedClient) (result, error) {
 	return checkCraneAgainst(ctx, c, compliance.CraneModule, compliance.CraneVersion)
 }
 
-// checkCraneAgainst is checkCrane with the module and version as
-// parameters, so the tests pin the structural refusals against broken
-// values.
+// checkCrane with the module and version as parameters, so the tests
+// pin the structural refusals against broken values.
 func checkCraneAgainst(ctx context.Context, c *boundedClient, module, version string) (result, error) {
 	apiBase, err := craneReleasesAPI(module)
 	if err != nil {

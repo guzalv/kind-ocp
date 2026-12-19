@@ -20,130 +20,73 @@ import (
 	"github.com/stackrox/kind-ocp/internal/payload"
 )
 
-// The Cincinnati update graph is the source of several checks, over
-// two release streams. The openshift/api check resolves the OCP
-// stream's stable-<minor> channel (api.openshift.com) to the newest
-// payload, then to the openshift/api commit it ships, and compares
-// the consumed CRD manifests' content between the pinned module and
-// that commit. Bare commit movement is noise: only a manifest whose
-// bytes differ is drift. The tracked-payload checks resolve the OKD
-// stream's channel (updates.okd.io) against the identity
-// internal/payload records: the provenance entry proves the tracked
-// payload is the channel's newest (the bump signal a newer node
-// carries), and the binding entry proves the operator layers'
-// deployed image digests are the tracked payload's components
-// (binding.go) — the source the operator layers' re-pins derive
-// from.
-//
-// Channel discipline: only a stable-<minor> channel is ever consulted —
-// candidate and fast channels preview unreleased content, EUS channels
-// reorder the same payloads, and release-X.Y branch heads move with
-// every merge. The URL builder refuses any channel that is not
-// stable-<minor>, so the discipline holds even if a constant is
-// edited carelessly.
+// Two streams feed the Cincinnati checks. OCP (api.openshift.com): the
+// newest stable payload's openshift/api commit is compared against the
+// pinned module — bare commit movement is noise, only a changed CRD
+// manifest is drift. OKD (updates.okd.io): the channel's newest payload
+// is compared against internal/payload's tracked identity (the bump
+// signal) and its components against the operator layers' binding.
+// Only stable-<minor> channels are consulted: candidate/fast preview
+// unreleased content, EUS channels reorder the same payloads. The URL
+// builder enforces this so a carelessly edited constant still holds.
 const (
-	// cincinnatiGraphURL is the OCP stream's Cincinnati update graph
-	// endpoint.
 	cincinnatiGraphURL = "https://api.openshift.com/api/upgrades_info/v1/graph"
 
-	// okdGraphURL is the OKD stream's graph endpoint: a different
-	// path, not just a host swap (the OCP-style path 404s there,
-	// probed live 2026-12-15).
+	// Different path, not just a host swap: the OCP-style path 404s here.
 	okdGraphURL = "https://updates.okd.io/api/updates/graph"
 
-	// trackedStableChannel is the stable channel the openshift/api pin
-	// is compared against. When a bump moves the module to a newer
-	// cycle, move this constant with it — the report names the channel
-	// it consulted, so a stale constant is visible in every weekly run.
+	// Move this with the module's cycle on a bump; the report names the
+	// channel it consulted, so a stale constant is visible every week.
 	trackedStableChannel = "stable-5.0"
 
-	// payloadRefPrefix validates what the OCP graph hands back: the
-	// payload must be the public OCP release image by digest.
-	payloadRefPrefix = "quay.io/openshift-release-dev/ocp-release@"
-
-	// payloadRegistry is the public registry API the OCP payload image
-	// is read through (blob requests redirect to CDN hosts under
-	// *.quay.io, which the allowlist below covers).
-	payloadRegistry = "https://quay.io/v2/openshift-release-dev/ocp-release"
-
-	// okdPayloadRefPrefix validates what the OKD graph hands back: the
-	// payload must be the OKD release image by digest.
+	payloadRefPrefix    = "quay.io/openshift-release-dev/ocp-release@"
 	okdPayloadRefPrefix = "quay.io/okd/scos-release@"
+	payloadRegistry     = "https://quay.io/v2/openshift-release-dev/ocp-release"
+	okdPayloadRegistry  = "https://quay.io/v2/okd/scos-release"
 
-	// okdPayloadRegistry is the public registry API the OKD payload
-	// image is read through (blob requests redirect to CDN hosts under
-	// *.quay.io, which the allowlist below covers).
-	okdPayloadRegistry = "https://quay.io/v2/okd/scos-release"
-
-	// manifestAccept names the manifest schemas the checker parses, so
-	// the registry cannot pick a schema on the caller's behalf. The
-	// digest resolution's own list (internal/digestcheck), aliased so
-	// every registry read in this tool sends the same Accept.
+	// Aliased from internal/digestcheck so every registry read sends
+	// the same Accept and the registry cannot pick a schema.
 	manifestAccept = digestcheck.ManifestAccept
 
-	// imageReferencesPath is the payload image file carrying the
-	// component source commits.
 	imageReferencesPath = "release-manifests/image-references"
 
-	// openShiftAPISourceLocation is the source-location annotation
-	// identifying the openshift/api component: the tag is looked up by
-	// what it builds, not by its name.
+	// The component tag is looked up by what it builds, not by name.
 	openShiftAPISourceLocation = "https://github.com/openshift/api"
 
-	// commitIDAnnotation and sourceLocationAnnotation are the
-	// image-references annotations the component lookup reads.
 	commitIDAnnotation       = "io.openshift.build.commit.id"
 	sourceLocationAnnotation = "io.openshift.build.source-location"
 
-	// maxImageReferencesBytes caps the image-references read out of a
-	// payload layer (~150 KB today; generous headroom, still bounded).
-	// maxLayerDecodedBytes bounds the decoded content scanned while
-	// walking one payload layer's archive: the response is already
-	// size-capped, but a gzip stream can expand far past its
-	// compressed size, so the decoded scan gets its own bound.
+	// The decoded scan gets its own bound: the response is size-capped,
+	// but a gzip stream can expand far past its compressed size.
 	maxImageReferencesBytes = 8 << 20
 	maxLayerDecodedBytes    = 64 << 20
 )
 
-// fullHex matches a full 40-hex commit SHA — the only upstream
-// identifiers the checker interpolates into URLs and report text.
+// The only upstream identifiers the checker interpolates into URLs and
+// report text.
 var fullHex = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// digestHex matches a full 64-hex-character digest value.
 var digestHex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// stableChannel matches a stable-X.Y channel name and nothing else —
-// the discipline the URL builder enforces.
 var stableChannel = regexp.MustCompile(`^stable-[0-9]+\.[0-9]+$`)
 
-// releaseVersion matches a stable-channel GA release version:
-// plain X.Y.Z, no pre-release or build suffix (those live in candidate
-// channels).
+// Plain X.Y.Z only: pre-release and build suffixes live in candidate
+// channels.
 var releaseVersion = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)$`)
 
-// okdStableVersion matches a stable OKD release version:
-// X.Y.Z-okd-scos.N, the only shape the OKD stream's stable-<minor>
-// channels carry (early-candidate `.ec.` shapes and everything else
-// are skipped). The suffix N orders numerically: both .9 and .10
-// exist in the live stable-5.0 graph, and string order would rank
-// .9 newer.
+// X.Y.Z-okd-scos.N is the only shape OKD stable channels carry. The
+// suffix orders numerically: string order would rank .9 above .10.
 var okdStableVersion = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)-okd-scos\.([0-9]+)$`)
 
-// openshiftAPIHosts lists exactly the hosts the openshift/api check
-// consults: the Cincinnati graph, the payload registry (whose blob
-// requests redirect to CDN hosts under *.quay.io), and GitHub's
-// raw-content host for the CRD comparison.
+// Blob requests redirect to CDN hosts under *.quay.io.
 var openshiftAPIHosts = []string{
 	"api.openshift.com",
 	"quay.io", "*.quay.io",
 	"raw.githubusercontent.com",
 }
 
-// checkOpenShiftAPI runs the openshift/api source check. It returns
-// an error only for a broken tool constant (the channel discipline);
-// every upstream problem is an unknown result. Current results carry
-// a reason naming the channel and version consulted, so a stale
-// trackedStableChannel is visible in every weekly run.
+// Error return means a broken tool constant; every upstream problem is
+// an unknown result.
 func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 	graphURL, err := stableChannelGraphURL(cincinnatiGraphURL, trackedStableChannel)
 	if err != nil {
@@ -190,59 +133,45 @@ func checkOpenShiftAPI(ctx context.Context, c *boundedClient) (result, error) {
 	}, nil
 }
 
-// payloadHosts lists exactly the hosts the tracked-payload checks
-// consult: the OKD stream's Cincinnati graph and the scos-release
-// registry read (whose blob requests redirect to CDN hosts under
-// *.quay.io).
+// Blob requests redirect to CDN hosts under *.quay.io.
 var payloadHosts = []string{
 	"updates.okd.io",
 	"quay.io", "*.quay.io",
 }
 
-// The payload components the operator layers' re-pins derive from,
-// as named constants shared by the image-references walk and the
-// binding entry's lookups: the binding reads each component by its
-// literal source-location string, never by table position, and the
-// shared constant keeps the table and the lookups from drifting
-// apart. kube-rbac-proxy is among them because the machine-config
-// layer's sidecar pin must be re-decided against what the payload's
-// MCO renders, and the payload's own kube-rbac-proxy component is
-// that decision's alternative.
+// Shared by the image-references walk and the binding entry's lookups:
+// the binding reads each component by its literal source-location
+// string, never by table position, so the shared constant keeps the
+// table and the lookups from drifting apart. kube-rbac-proxy is here
+// because the machine-config layer's sidecar pin is re-decided against
+// what the payload's MCO renders, and the payload's own kube-rbac-proxy
+// component is that decision's alternative.
 const (
 	serviceCASourceLocation     = "https://github.com/openshift/service-ca-operator"
 	machineConfigSourceLocation = "https://github.com/openshift/machine-config-operator"
 	kubeRbacProxySourceLocation = "https://github.com/openshift/kube-rbac-proxy"
 )
 
-// trackedPayloadSourceLocations lists them in the order the
-// provenance entry's report names the components.
+// In the order the provenance entry's report names the components.
 var trackedPayloadSourceLocations = []string{
 	serviceCASourceLocation,
 	machineConfigSourceLocation,
 	kubeRbacProxySourceLocation,
 }
 
-// payloadComponent is one component of a payload's image-references:
-// the tag name it ships under, the commit its source location built
-// from, and the digest of the image the payload carries for it.
+// digest is bare hex, without the sha256: prefix.
 type payloadComponent struct {
 	name   string
 	commit string
-	digest string // bare hex, without the sha256: prefix
+	digest string
 }
 
-// checkTrackedPayload runs the tracked-payload provenance check
-// (production: internal/payload's tracked identity). It returns an
-// error only for a broken tool constant — a tracked channel that is
-// not a stable-<minor> name, or a tracked version outside the OKD
-// stable grammar; every upstream problem is an unknown result.
 func checkTrackedPayload(ctx context.Context, c *boundedClient) (result, error) {
 	return checkTrackedPayloadAgainst(ctx, c, payload.TrackedChannel, payload.TrackedVersion, payload.TrackedPayload)
 }
 
-// checkTrackedPayloadAgainst is checkTrackedPayload with the tracked
-// identity as parameters, so the tests run the walk against
-// fixture identities — the production digest addresses bytes the
+// checkTrackedPayload with the tracked identity as parameters, so tests
+// can run fixture identities — the production digest addresses bytes the
 // unit suite cannot embed.
 func checkTrackedPayloadAgainst(ctx context.Context, c *boundedClient, channel, trackedVersion, trackedPayload string) (result, error) {
 	tracked, err := parseTrackedOKDVersion(trackedVersion)
@@ -289,19 +218,16 @@ func checkTrackedPayloadAgainst(ctx context.Context, c *boundedClient, channel, 
 	}, nil
 }
 
-// okdVersion is one parsed X.Y.Z-okd-scos.N release version. The
-// release triple orders across releases; the suffix orders inside
-// one release, numerically.
+// One parsed X.Y.Z-okd-scos.N version: the release triple orders across
+// releases, the numeric suffix inside one release.
 type okdVersion struct {
 	release [3]int
 	suffix  int
 }
 
-// parseTrackedOKDVersion parses the tracked version constant and
-// returns the broken-tool-constant error outside the check's
-// unknown-result discipline: a tracked version the selector cannot
-// filter or order by fails the run before any request exists to
-// issue.
+// A tracked version the selector cannot filter or order by breaks the run
+// before any request exists to issue — the one error outside the
+// unknown-result discipline.
 func parseTrackedOKDVersion(v string) (okdVersion, error) {
 	parsed, ok := parseOKDStableVersion(v)
 	if !ok {
@@ -332,9 +258,8 @@ func parseOKDStableVersion(v string) (okdVersion, bool) {
 	return out, true
 }
 
-// newerOKDVersion reports whether a is strictly newer than b: the
-// release triple first, then the numeric suffix (.10 is newer than
-// .9; string order would say otherwise).
+// Release triple first, then numeric suffix (.10 is newer than .9;
+// string order would say otherwise).
 func newerOKDVersion(a, b okdVersion) bool {
 	for i := 0; i < 3; i++ {
 		if a.release[i] != b.release[i] {
@@ -344,10 +269,9 @@ func newerOKDVersion(a, b okdVersion) bool {
 	return a.suffix > b.suffix
 }
 
-// payloadDigestTail abbreviates one payload reference's digest for a
-// report line: the repository's last path segment plus the digest's
-// first bytes — abbrev alone would truncate the whole reference at
-// its eighth byte ("quay.io/…"), which names nothing.
+// abbrev alone would truncate the whole reference at its eighth byte
+// ("quay.io/…"), which names nothing, so keep the repository's last
+// path segment.
 func payloadDigestTail(ref string) string {
 	name, digest, _ := strings.Cut(ref, "@sha256:")
 	if i := strings.LastIndex(name, "/"); i >= 0 {
@@ -356,14 +280,9 @@ func payloadDigestTail(ref string) string {
 	return name + "@sha256:" + abbrev(digest)
 }
 
-// payloadComponents resolves one payload reference to the components
-// its image-references map to the given source locations: the shared
-// image-references read, plus a per-location exactly-one-match
-// lookup. Zero or several tags claiming a location, a commit that is
-// not a full 40-hex SHA, or a from reference that is not
-// digest-addressed, is an unknown result — the same ambiguity
-// discipline the openshift/api lookup holds: the checker never
-// guesses which tag is the component.
+// Zero or several tags claiming a location, a non-40-hex commit, or a
+// non-digest-addressed from reference is an unknown result — the
+// checker never guesses which tag is the component.
 func payloadComponents(ctx context.Context, c *boundedClient, payloadRef, refPrefix, registryAPI string, locations []string) (map[string]payloadComponent, error) {
 	refsBody, err := payloadImageReferences(ctx, c, payloadRef, refPrefix, registryAPI)
 	if err != nil {
@@ -403,10 +322,7 @@ func payloadComponents(ctx context.Context, c *boundedClient, payloadRef, refPre
 	return out, nil
 }
 
-// stableChannelGraphURL builds one stream's graph URL for one
-// channel, enforcing the channel discipline before any request
-// exists to issue. Both streams' endpoints take the same
-// ?channel=<name> parameter.
+// Enforces the channel discipline before any request exists to issue.
 func stableChannelGraphURL(graphEndpoint, channel string) (string, error) {
 	if !stableChannel.MatchString(channel) {
 		return "", fmt.Errorf("channel %q is not a stable-<minor> Cincinnati channel: the source policy consults stable channels only (never candidate or fast channels, never release-X.Y branch heads)", channel)
@@ -423,11 +339,9 @@ type cincinnatiGraph struct {
 	} `json:"nodes"`
 }
 
-// newestStablePayload reduces the OCP stream's channel graph to its
-// newest release: the node with the highest X.Y.Z version. Nodes with
-// other version shapes are skipped; a graph with no GA node, or a
-// newest node whose payload is not the public OCP release image by
-// digest, is an unknown result.
+// Newest node with the highest plain X.Y.Z version; other shapes are
+// skipped. A graph with no GA node, or a newest node whose payload is
+// not the public OCP release image by digest, is an unknown result.
 func newestStablePayload(graphBody []byte) (version, payloadRef string, err error) {
 	var graph cincinnatiGraph
 	if err := json.Unmarshal(graphBody, &graph); err != nil {
@@ -457,8 +371,6 @@ func newestStablePayload(graphBody []byte) (version, payloadRef string, err erro
 	return version, payloadRef, nil
 }
 
-// parseReleaseVersion parses a plain X.Y.Z version into a comparable
-// triple.
 func parseReleaseVersion(v string) ([3]int, bool) {
 	m := releaseVersion.FindStringSubmatch(v)
 	if m == nil {
@@ -485,17 +397,10 @@ func newerRelease(a, b [3]int) bool {
 	return false
 }
 
-// newestOKDStablePayload reduces one OKD channel's graph to its newest
-// release inside the tracked minor: only X.Y.Z-okd-scos.N nodes whose
-// major.minor equals the tracked version's are admitted — the live
-// stable-5.0 graph mixes a 4.22.0-okd-scos.10 node into the channel
-// (probed 2026-12-15), and a newest-across-all-minors rule would
-// select it. Early-candidate (`.ec.`) and every other shape are
-// skipped. The suffix orders numerically. One version string carrying
-// two different payloads is an error, not a choice: the checker never
-// guesses which node is the release. A newest node whose payload is
-// not the OKD release image by digest is an error for the same
-// reason.
+// Newest node inside the tracked minor only: the live stable-5.0 graph
+// mixes a 4.22.0-okd-scos.10 node into the channel, and a
+// newest-across-all-minors rule would select it. One version string
+// carrying two different payloads is an error, not a choice.
 func newestOKDStablePayload(graphBody []byte, channel string, tracked okdVersion) (version, payloadRef string, err error) {
 	var graph cincinnatiGraph
 	if err := json.Unmarshal(graphBody, &graph); err != nil {
@@ -537,11 +442,9 @@ func newestOKDStablePayload(graphBody []byte, channel string, tracked okdVersion
 	return version, payloadRef, nil
 }
 
-// registryManifest is the subset of an OCI or docker image manifest
-// the payload read uses: the layer list. A manifest index (a non-empty
-// manifests list) is refused — the amd64 graph's payload digests
-// resolve to single-arch manifests, and anything else is a shape the
-// checker does not guess at.
+// A manifest index (a non-empty manifests list) is refused: the amd64
+// graph's payload digests resolve to single-arch manifests, and
+// anything else is a shape the checker does not guess at.
 type registryManifest struct {
 	MediaType string `json:"mediaType"`
 	Manifests []struct {
@@ -553,9 +456,7 @@ type registryManifest struct {
 	} `json:"layers"`
 }
 
-// imageReferences is the subset of a payload's image-references file
-// the component lookup reads: the tags with their build annotations
-// and their digest-addressed from references.
+// The subset of a payload's image-references the component lookup reads.
 type imageReferences struct {
 	Spec struct {
 		Tags []struct {
@@ -568,18 +469,9 @@ type imageReferences struct {
 	} `json:"spec"`
 }
 
-// payloadImageReferences resolves one payload reference to its
-// release-manifests/image-references body: fetch the payload manifest
-// and its last layer (both verified against the digests that
-// addressed them), and extract the image-references file out of the
-// layer. refPrefix and registryAPI are the stream's pair: the prefix
-// the graph's payload references carry, and the registry API that
-// serves the payload image (blob requests redirect to CDN hosts the
-// allowlist covers). The layer is exactly the one the current
-// upstream build produces — oversized, not last, not
-// hash-consistent, or missing the file are all unknown results: the
-// checker reads the one layout there is, never a guess at a
-// restructured one.
+// The layer read is exactly the one the current upstream build produces:
+// oversized, not last, not hash-consistent, or missing the file are all
+// unknown results — never a guess at a restructured layout.
 func payloadImageReferences(ctx context.Context, c *boundedClient, payloadRef, refPrefix, registryAPI string) ([]byte, error) {
 	digest, ok := strings.CutPrefix(payloadRef, refPrefix)
 	if !ok {
@@ -627,9 +519,6 @@ func payloadImageReferences(ctx context.Context, c *boundedClient, payloadRef, r
 	return refsBody, nil
 }
 
-// payloadOpenShiftAPICommit resolves one payload reference to the
-// openshift/api commit it ships: the shared image-references read,
-// plus the openshift/api component's exactly-one-match lookup.
 func payloadOpenShiftAPICommit(ctx context.Context, c *boundedClient, payloadRef string) (string, error) {
 	refsBody, err := payloadImageReferences(ctx, c, payloadRef, payloadRefPrefix, payloadRegistry)
 	if err != nil {
@@ -638,10 +527,9 @@ func payloadOpenShiftAPICommit(ctx context.Context, c *boundedClient, payloadRef
 	return openShiftAPICommitFromReferences(refsBody)
 }
 
-// verifyDigest proves that body is the content its digest addresses:
-// content-addressed storage serves exactly this guarantee, so a
-// manifest or blob that does not hash to the digest it was requested
-// by is an integrity failure, never a payload to interpret.
+// Content-addressed storage serves exactly this guarantee: content that
+// does not hash to the digest it was requested by is an integrity
+// failure, never a payload to interpret.
 func verifyDigest(body []byte, digest string) error {
 	sum := sha256.Sum256(body)
 	if got := "sha256:" + hex.EncodeToString(sum[:]); got != digest {
@@ -650,9 +538,8 @@ func verifyDigest(body []byte, digest string) error {
 	return nil
 }
 
-// imageReferencesFromLayer extracts the image-references file from one
-// gzipped image layer. found is false when the layer does not carry
-// it; a layer that is not valid gzip is also not the manifests layer.
+// found is false when the layer does not carry the file; a layer that is
+// not valid gzip is also not the manifests layer.
 func imageReferencesFromLayer(blob []byte) (body []byte, found bool, err error) {
 	gz, err := gzip.NewReader(bytes.NewReader(blob))
 	if err != nil {
@@ -684,12 +571,9 @@ func imageReferencesFromLayer(blob []byte) (body []byte, found bool, err error) 
 	}
 }
 
-// scanBound re-attributes one archive-scan failure to the decoded-scan
-// bound when that bound ended the scan. io.LimitedReader reports the
-// excess as io.EOF, which tar surfaces as a truncation error or, cut
-// exactly at a block boundary, as the scan loop's clean end — so the
-// reader's remaining count, not the returned error, tells a bounded
-// scan from a broken one.
+// The bound, not the returned error, tells a bounded scan from a broken
+// one: io.LimitedReader reports the excess as io.EOF, which tar
+// surfaces as a truncation error or as the loop's clean end.
 func scanBound(err error, lr *io.LimitedReader) error {
 	if lr.N <= 0 {
 		return fmt.Errorf("the decoded content exceeds %d bytes", maxLayerDecodedBytes)
@@ -697,12 +581,9 @@ func scanBound(err error, lr *io.LimitedReader) error {
 	return err
 }
 
-// openShiftAPICommitFromReferences reads the openshift/api component's
-// commit out of one image-references body: exactly one tag must carry
-// the openshift/api source location, and its commit must be a full
-// 40-hex SHA. The match is counted before any commit is read, so one
-// component missing its commit annotation plus a second valid one is
-// still the ambiguity it is.
+// The match is counted before any commit is read, so one component
+// missing its commit annotation plus a second valid one is still the
+// ambiguity it is.
 func openShiftAPICommitFromReferences(refsBody []byte) (string, error) {
 	var refs imageReferences
 	if err := json.Unmarshal(refsBody, &refs); err != nil {
@@ -728,16 +609,11 @@ func openShiftAPICommitFromReferences(refsBody []byte) (string, error) {
 	return commit, nil
 }
 
-// changedCRDs compares the consumed CRD manifests between the pinned
-// module and the given openshift/api commit, returning the names of
-// those whose bytes differ. The pinned side is ModuleDigests — also
-// what the layer verifies every runtime fetch against — so the pin is
-// read from its enforcing location, not re-fetched. A manifest the
-// payload's commit no longer serves (404) counts as changed, but only
-// once another manifest from the same commit was served, because an
-// all-404 batch is indistinguishable from an unreadable commit and is
-// conservatively unknown. Any other fetch failure is an error: an
-// incomplete comparison must not classify as current or drifted.
+// A manifest the payload's commit no longer serves (404) counts as
+// changed, but only once another manifest from the same commit was
+// served: an all-404 batch is indistinguishable from an unreadable
+// commit and is conservatively unknown. The pinned side is read from
+// ModuleDigests — the enforcing location — not re-fetched.
 func changedCRDs(ctx context.Context, c *boundedClient, commit string) ([]string, error) {
 	changed := make([]string, 0, len(openshiftapicrds.CRDSources))
 	served := 0
@@ -771,7 +647,6 @@ func changedCRDs(ctx context.Context, c *boundedClient, commit string) ([]string
 	return changed, nil
 }
 
-// unknownResult builds one unknown result with a formatted reason.
 func unknownResult(format string, args ...any) result {
 	return result{state: stateUnknown, reason: fmt.Sprintf(format, args...)}
 }

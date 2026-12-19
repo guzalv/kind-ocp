@@ -12,12 +12,10 @@ import (
 	"github.com/stackrox/kind-ocp/layers"
 )
 
-// PinnedImages feeds create's digest preflight: the operator image
-// the release's Deployments actually pull — the compiled mirror for
-// the default release. The configmap-registry image never enters the
-// probe set: no built-in target creates a ConfigMap-based
-// CatalogSource, so a create never pulls it (the staleness gate still
-// resolves the pin).
+// PinnedImages feeds create's digest preflight: the operator image the
+// release's Deployments actually pull. The configmap-registry image is
+// never a probe target: no built-in target creates a ConfigMap-based
+// CatalogSource, so a create never pulls it.
 func TestPinnedImagesCarryTheDeployedOperatorImage(t *testing.T) {
 	images, err := Layer{}.PinnedImages(context.Background(), envWithSettings(t, ""))
 	if err != nil {
@@ -27,8 +25,6 @@ func TestPinnedImagesCarryTheDeployedOperatorImage(t *testing.T) {
 		t.Errorf("PinnedImages = %v, want the compiled operator pin %q", images, DefaultOperatorImage)
 	}
 
-	// A configmap-registry override is not a probe target: the probe
-	// set stays the operator image alone.
 	const mirror = "quay.io/example/mirror-configmap-registry@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	images, err = Layer{}.PinnedImages(context.Background(), envWithSettings(t, "olm:\n  configmapRegistryImage: "+mirror+"\n"))
 	if err != nil {
@@ -41,14 +37,11 @@ func TestPinnedImagesCarryTheDeployedOperatorImage(t *testing.T) {
 
 // An overridden release's probe set is its own verified bytes: the
 // release's olm.yaml is fetched, verified against the settings'
-// reviewed digest, and its Deployment images read out — so a dead
-// operator digest in the selected release is refused before rollout,
-// not 15 minutes into it. The fixture mirrors the release layout:
-// three Deployments sharing one image (deduplicated), an
-// initContainer image, a floating tag (skipped — not a pin), the
-// catalog-operator's --configmapServerImage arg (never an image
-// field; Apply pins it from the setting), and the CatalogSource Apply
-// drops (not a Deployment).
+// reviewed digest, and its Deployment images read out. The fixture
+// mirrors the release layout: three Deployments sharing one image
+// (deduplicated), an initContainer image, a floating tag (skipped — not
+// a pin), the catalog-operator's --configmapServerImage arg (never an
+// image field), and the CatalogSource Apply drops.
 func TestPinnedImagesCarryAnOverriddenReleaseDeploymentImages(t *testing.T) {
 	sharedImage := "quay.io/operator-framework/olm:v0.47.0@sha256:" + strings.Repeat("a", 64)
 	initImage := "quay.io/operator-framework/olm-init@sha256:" + strings.Repeat("b", 64)
@@ -129,8 +122,7 @@ func TestPinnedImagesCarryAnOverriddenReleaseDeploymentImages(t *testing.T) {
 }
 
 // A preflight that cannot read the selected release holds no verdict:
-// the fetch failure is advisory (no probe targets, no refusal — Apply
-// refetches with its own bounds), while a digest mismatch of fetched
+// the fetch failure is advisory, while a digest mismatch of fetched
 // bytes is a deterministic settings mistake and refuses.
 func TestOverrideReleaseImagesFetchFailureIsAdvisoryAndMismatchRefuses(t *testing.T) {
 	// A permanent 404 from the release host: one attempt, then skip.
@@ -155,10 +147,9 @@ func TestOverrideReleaseImagesFetchFailureIsAdvisoryAndMismatchRefuses(t *testin
 }
 
 // The preflight's release fetch honors the caller's context: a
-// cancelled create aborts the in-flight request instead of waiting
-// out the preflight window, and the abort is advisory like any other
-// fetch failure — no probe targets, no refusal. This pins the context
-// plumbing; a regression here puts an uncancellable fetch back on the
+// cancelled create aborts the in-flight request instead of waiting out
+// the preflight window, and the abort is advisory like any other fetch
+// failure. A regression here puts an uncancellable fetch back on the
 // preflight's path.
 func TestOverrideReleaseImagesHonorsCancellation(t *testing.T) {
 	tr := &hangingTransport{started: make(chan struct{})}
@@ -191,8 +182,7 @@ func TestOverrideReleaseImagesHonorsCancellation(t *testing.T) {
 }
 
 // hangingTransport never answers a request: it holds it until the
-// request's context is cancelled — the shape of a stalled release
-// host.
+// request's context is cancelled — the shape of a stalled release host.
 type hangingTransport struct {
 	started chan struct{}
 }

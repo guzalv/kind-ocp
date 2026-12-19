@@ -221,11 +221,11 @@ func TestVerifyServingSecretRefusesExtraSANs(t *testing.T) {
 	}
 }
 
-// TestVerifyServingSecretRefusesNonDNSSANs pins the security round's
-// tightening: the issuer writes DNS names only, so only DNS names are
-// constrained — a leaf carrying IP, email, or URI SANs alongside the
-// right DNS names is refused rather than trusted on the names the
-// check does constrain.
+// TestVerifyServingSecretRefusesNonDNSSANs pins the tightened rule: the
+// issuer writes DNS names only, so only DNS names are constrained — a
+// leaf carrying IP, email, or URI SANs alongside the right DNS names
+// is refused rather than trusted on the names the check does
+// constrain.
 func TestVerifyServingSecretRefusesNonDNSSANs(t *testing.T) {
 	caPEM, leafPEM, leafKey := mintTestCABundle(t, expectedSANs(fixtureService, fixtureNamespace),
 		[]net.IP{net.ParseIP("10.0.0.1")}, nil, nil, false)
@@ -245,11 +245,10 @@ func TestVerifyServingSecretRefusesNonDNSSANs(t *testing.T) {
 	}
 }
 
-// TestVerifyServingSecretRefusesCACertificateAsLeaf pins the security
-// round's tightening: a CA certificate — which would chain to the
-// bundle that signed it, with the right DNS names and its own key —
-// offered as the serving leaf is refused by name, not trusted because
-// it verifies.
+// TestVerifyServingSecretRefusesCACertificateAsLeaf pins the tightened
+// rule: a CA certificate — which would chain to the bundle that signed
+// it, with the right DNS names and its own key — offered as the
+// serving leaf is refused by name, not trusted because it verifies.
 func TestVerifyServingSecretRefusesCACertificateAsLeaf(t *testing.T) {
 	caPEM, caLeafPEM, caLeafKey := mintTestCABundle(t, expectedSANs(fixtureService, fixtureNamespace), nil, nil, nil, true)
 	if err := verifyServingSecret(caLeafPEM, caLeafKey, caPEM, fixtureService, fixtureNamespace); err == nil {
@@ -275,13 +274,12 @@ func TestVerifyServingSecretRefusesCertificateAsKey(t *testing.T) {
 	}
 }
 
-// TestVerifyRefusesLeafAsItsOwnCA is the regression test for the
-// review-round false positive: the serving leaf itself, with its real
-// key and no appended chain, used as the bundle. Go's x509
-// verification accepts a one-certificate path when the leaf sits in
-// the trust pool, so before the distinct-CA requirement both checks
-// accepted this fixture. A CA bundle must anchor the serving
-// certificate, not be it.
+// TestVerifyRefusesLeafAsItsOwnCA is the regression for the false
+// positive: the serving leaf itself, with its real key and no appended
+// chain, used as the bundle. Go's x509 verification accepts a
+// one-certificate path when the leaf sits in the trust pool, so before
+// the distinct-CA requirement both checks accepted this fixture. A CA
+// bundle must anchor the serving certificate, not be it.
 func TestVerifyServingSecretRefusesLeafAsItsOwnCA(t *testing.T) {
 	ca := mintTestCA(t, expectedSANs(fixtureService, fixtureNamespace))
 	if err := verifyServingSecret(ca.leafOnlyPEM, ca.leafKey, ca.leafOnlyPEM, fixtureService, fixtureNamespace); err == nil {

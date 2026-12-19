@@ -3,28 +3,21 @@
 // path on a plain kind cluster — one NodePort Service per Route, owned
 // by the Route through an ownerReference so the apiserver's garbage
 // collector removes it with the Route, and status.ingress populated
-// the way the real router shapes it (host, routerName "default",
-// wildcardPolicy, the Admitted condition) through the status
-// subresource. The image is built at create time from embedded source
-// (digest-pinned builder, content-hashed tag, imagePullPolicy Never),
-// the scc-admission precedent.
+// the way the real router shapes it. The image is built at create time
+// from embedded source (digest-pinned builder, content-hashed tag,
+// imagePullPolicy Never), the scc-admission precedent.
 //
-// It is a shim, not openshift/router, and the layer records that
-// honestly: no host-network router pods, no multiplexing by host —
-// every Route gets its own NodePort, and a client reaches the backend
-// at nodeIP:nodePort with any Host header, not through the DNS name in
-// status.ingress. NodePort reachability is not OpenShift router
-// admission and enforces no host or TLS rules: the controller refuses
+// It is a shim, not openshift/router: every Route gets its own
+// NodePort, reached at nodeIP:nodePort with any Host header. NodePort
+// reachability enforces no host or TLS rules: the controller refuses
 // what it cannot carry (edge termination, selectorless backends, a
-// hostless Route with no domain source) instead of silently
-// forwarding a broken contract. The domain for hostless Routes comes
-// from the IngressController default the platform-objects layer
-// applies — this layer's one dependency on it, read live at reconcile
-// time, so a custom profile running route-shim without
-// platform-objects gets a defined refusal (Admitted=False naming the
-// missing source), never an invented domain. The controller never
-// reads or logs Route TLS key material (it decodes only
-// tls.termination), never touches Secrets, and never modifies a
+// hostless Route with no domain source) instead of silently forwarding
+// a broken contract. The domain for hostless Routes comes from the
+// IngressController default the platform-objects layer applies — read
+// live at reconcile time, so a custom profile without platform-objects
+// gets a defined refusal (Admitted=False naming the missing source),
+// never an invented domain. The controller never reads or logs Route
+// TLS key material, never touches Secrets, and never modifies a
 // Service it does not own.
 //
 // Apply and Verify end in a live self-test probe: a throwaway Route
@@ -32,18 +25,15 @@
 // NodePort, and everything cleaned up — including waiting for the
 // garbage collector to remove the owned Service with the deleted
 // Route, the ownership design's live proof. Verify also reads the
-// stored RBAC back and fails on drift from the rendered shape:
-// server-side apply preserves another field manager's fields, and a
+// stored RBAC back and fails on drift from the rendered shape: a
 // broadened Role is a security-relevant drift a passing probe says
 // nothing about.
 //
 // Settings (`layers.route-shim`, all optional): watchedNamespaces
-// (default [default], the consumer-neutral Kubernetes namespace,
-// created if absent — the scope of both the controller's poll and
-// its RBAC). The controller image's builder is
+// (default [default], created if absent — the scope of both the
+// controller's poll and its RBAC). The controller image's builder is
 // not a setting: it is the layer's own digest pin (DefaultBuilderImage
-// in render.go), bumped with go.mod's Go version, and the image tag
-// derives from the rendered build context, so a bump rolls the image.
+// in render.go), bumped with go.mod's Go version.
 package routeshim
 
 import (
@@ -128,7 +118,7 @@ func (Layer) BuildsImages() {}
 // create's digest preflight — pulled by the host's `docker build`,
 // whose credential store may authenticate where the probe's anonymous
 // read cannot. The builder is the layer's own digest pin, not a
-// setting, so the probe always reads the compiled constant.
+// setting.
 func (Layer) PinnedImages(context.Context, layers.Env) ([]layers.PinnedImage, error) {
 	return []layers.PinnedImage{{Ref: DefaultBuilderImage, HostPulled: true}}, nil
 }
@@ -309,16 +299,12 @@ func findContainer(containers []corev1.Container) *corev1.Container {
 }
 
 // Verify checks the layer's postconditions: the Deployment Available
-// with exactly the locally built image (the reference this binary's
-// embedded source and builder pin derive — the probe launches pods on
-// it with pull policy Never, so a drifted reference is refused, not
-// probed) and pull policy Never, both read from the container named
-// controller — never from whichever container happens to be first —
-// the stored RBAC exactly the layer's
-// shape, and — the live proof — the self-test probe's Route served
-// through its NodePort in each watched namespace. The probe is
-// Verify's one transient mutation; with a cluster instance binding,
-// the check refuses to run it against any other instance.
+// with exactly the locally built image and pull policy Never, both
+// read from the container named controller — never from whichever
+// container happens to be first; the stored RBAC exactly the layer's
+// shape; and — the live proof — the self-test probe's Route served
+// through its NodePort in each watched namespace. With a cluster
+// instance binding, the check refuses to probe any other instance.
 func (l Layer) Verify(ctx context.Context, env layers.Env) error {
 	return l.verify(ctx, env, probeTimeout)
 }
@@ -338,10 +324,9 @@ func (l Layer) verify(ctx context.Context, env layers.Env, budget time.Duration)
 	readCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
-	// The mutating part of this check is bound to the cluster instance
-	// the embedding validated, exactly as in scc-admission: a kubeconfig
-	// replaced after that check would turn the probe into a mutation of
-	// an unverified cluster.
+	// The mutating probe is bound to the cluster instance the
+	// embedding validated: a kubeconfig replaced after that check
+	// would turn the probe into a mutation of an unverified cluster.
 	if env.ClusterInstanceID != "" {
 		live, err := kube.ClusterInstanceID(readCtx, client.Clientset)
 		if err != nil {

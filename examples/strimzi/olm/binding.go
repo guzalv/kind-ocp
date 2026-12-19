@@ -22,26 +22,21 @@ const catalogIdentityEnv = "KIND_OCP_CATALOG_SHA256"
 
 // refuseRetainedCatalogSourceImage is the install's first pre-apply
 // gate: a live CatalogSource carrying a spec.image the rendered
-// CatalogSource does not. The example serves committed bytes through
-// its own pod and points spec.address at it, rendering no image — and
-// a server-side apply owns exactly the fields its render carries, so
-// an image another manager left survives every re-apply. The pinned
-// OLM v0.46.0 selects its image reconciler for a nonempty spec.image,
-// and that reconciler runs its own registry pod from the image —
-// never pinned or verified by this repo — while deleting catalog pods
-// by the olm.catalogSource label the example's serving pod carries:
-// the retained field makes OLM delete the delivery's server and run
-// unpinned content. OLM still honors the explicit address, so this is
-// not a claim that resolution follows the foreign registry — the harm
-// is the unpinned pod execution and the label-selected removal. Only
-// a nonempty value is refused: the empty string selects the address
-// reconciler and changes nothing. The gate runs before the delivery
-// gates because the wreckage OLM leaves behind would otherwise be
-// reported by them as the finding, naming the symptom instead of the
-// field that caused it. The refusal reports the object and the field,
-// never the image value, which is another manager's content. The
-// remedy is the config gate's: whoever manages the field removes it
-// in place and re-runs, or the demo starts from a clean cluster.
+// CatalogSource does not. The example renders no image, and a
+// server-side apply owns exactly the fields its render carries, so an
+// image another manager left survives every re-apply. The pinned OLM
+// selects its image reconciler for a nonempty spec.image, and that
+// reconciler runs its own registry pod from the image — never pinned
+// or verified by this repo — while deleting catalog pods by the
+// olm.catalogSource label the example's serving pod carries: the
+// retained field makes OLM delete the delivery's server and run
+// unpinned content. Only a nonempty value is refused: the empty
+// string selects the address reconciler and changes nothing. The gate
+// runs before the delivery gates because the wreckage OLM leaves
+// behind would otherwise be reported by them as the finding, naming
+// the symptom instead of the field that caused it. The refusal
+// reports the object and the field, never the image value, which is
+// another manager's content.
 func refuseRetainedCatalogSourceImage(ctx context.Context, dyn dynamic.Interface) error {
 	source, err := dyn.Resource(catalogSourceGVR).Namespace(catalogNamespace).Get(ctx, catalogSourceName, metav1.GetOptions{})
 	if err != nil {

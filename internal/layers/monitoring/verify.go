@@ -23,13 +23,13 @@ import (
 )
 
 // rbacDriftProblems reports every way the stored scrape RBAC drifts
-// from the shape the layer renders, as failure detail lines. The
-// Role and RoleBinding in the workload namespace are the Prometheus
-// pods' reach — the security boundary — so an extra verb or rule is
-// drift even though the proof still passes, and a re-bound Role
-// hands that reach to another identity. Rule order carries no meaning
-// in the API and is compared order-insensitively; rule content,
-// subjects, and roleRef are compared exactly.
+// from the shape the layer renders, as failure detail lines. The Role
+// and RoleBinding in the workload namespace are the Prometheus pods'
+// reach — the security boundary — so an extra verb or rule is drift
+// even though the proof still passes, and a re-bound Role hands that
+// reach to another identity. Rule order carries no meaning in the API
+// and is compared order-insensitively; rule content, subjects, and
+// roleRef are compared exactly.
 func rbacDriftProblems(ctx context.Context, cs kubernetes.Interface) []string {
 	var problems []string
 	wantRole := proofRole()
@@ -61,10 +61,9 @@ func rbacDriftProblems(ctx context.Context, cs kubernetes.Interface) []string {
 }
 
 // exporterContainerImage returns the exporter Deployment's exporter
-// container image — the one the layer renders under
-// exporterContainer — or "" when the Deployment carries none.
-// Matching by name, not position: a sidecar in front of the exporter
-// is not the exporter.
+// container image, matched by name, not position (a sidecar in front of
+// the exporter is not the exporter), or "" when the Deployment carries
+// none.
 func exporterContainerImage(deployment *appsv1.Deployment) string {
 	for i := range deployment.Spec.Template.Spec.Containers {
 		if deployment.Spec.Template.Spec.Containers[i].Name == exporterContainer {
@@ -75,25 +74,19 @@ func exporterContainerImage(deployment *appsv1.Deployment) string {
 }
 
 // prometheusScopeProblems reports every way the live Prometheus
-// instance's input surface drifts from the shape the layer renders, as
-// failure detail lines. The instance is the monitoring stack's input
-// surface: whoever can write a ServiceMonitor or PrometheusRule inside
-// its scope controls what it scrapes and which rules it evaluates, and
-// the scrape credentials and HTTP destinations a ServiceMonitor names
-// are the Prometheus pod's own reach, not something its RBAC bounds —
-// RBAC governs Kubernetes discovery, never what a scrape configuration
-// uses or where it connects. The rendered shape is therefore part of
-// the layer's security contract, and drift is a finding even though
-// the proof still passes: a namespace selector drifted from the
-// render changes which namespaces' objects become the instance's
-// inputs (an empty one selects every namespace, past the boundary the
-// operator's watch was scoped to), and a missing or false
-// arbitraryFSAccessThroughSMs.deny reopens the file-backed scrape
-// credentials the denial makes the operator refuse (a bearerTokenFile,
-// a TLS config naming files — the channel to the files the Prometheus
-// pod can read, its mounted ServiceAccount token among them). The
-// node-role pin is checked beside them: it is the read path, not a
-// placement preference, so a drifted pin is drift even while the
+// instance's input surface drifts from the rendered shape, as failure
+// detail lines. The instance is the monitoring stack's input surface:
+// whoever can write a ServiceMonitor or PrometheusRule inside its scope
+// controls what it scrapes and evaluates, and the scrape credentials
+// and HTTP destinations a ServiceMonitor names are the Prometheus pod's
+// own reach, not something its RBAC bounds. Drift is a finding even
+// though the proof still passes: an empty namespace selector selects
+// every namespace (past the boundary the operator's watch was scoped
+// to), a missing or false arbitraryFSAccessThroughSMs.deny reopens the
+// file-backed scrape credentials the denial makes the operator refuse
+// (bearerTokenFile, TLS config naming files — the channel to the files
+// the Prometheus pod can read, its mounted ServiceAccount token among
+// them), and a drifted node pin breaks the read path even while the
 // instance still answers.
 func prometheusScopeProblems(prom *unstructured.Unstructured) []string {
 	var problems []string
@@ -104,15 +97,9 @@ func prometheusScopeProblems(prom *unstructured.Unstructured) []string {
 	case !found || !deny:
 		problems = append(problems, fmt.Sprintf("the %s Prometheus's arbitraryFSAccessThroughSMs.deny is %s, want true — the protection that makes the operator refuse a selected ServiceMonitor carrying file-backed scrape credentials (a bearerTokenFile, a TLS config naming files); without it, whoever can write a ServiceMonitor inside the instance's scope can point the instance's scrapes at files the Prometheus pod can read, its mounted ServiceAccount token among them", prometheusName, boolWord(found, deny)))
 	}
-	// The control-plane pin: not a placement preference but the read
-	// path. The ingress boundary survives only the node's own root
-	// processes (per node), and the apiserver's service proxy — the
-	// verifier's read path — connects as the control-plane node's
-	// root, so an instance the scheduler moves to a worker node
-	// keeps its listener closed to exactly the reads the proof makes.
-	// The key's presence is checked explicitly: a map read collapses
-	// a missing key into the empty value, so a singleton selector
-	// with the wrong key and an empty value would otherwise pass.
+	// The control-plane pin is the read path (see prometheusInstance);
+	// the key's presence is checked explicitly because a map read
+	// collapses a missing key into the empty value.
 	nodeSelector, found, err := unstructured.NestedStringMap(prom.Object, "spec", "nodeSelector")
 	if err != nil {
 		problems = append(problems, fmt.Sprintf("reading the %s Prometheus's spec.nodeSelector: %v", prometheusName, err))
@@ -140,23 +127,17 @@ func boolWord(found bool, value bool) string {
 	return fmt.Sprintf("%t", value)
 }
 
-// ingressBoundaryProblems reports every way the stored ingress
-// boundary drifts from the shape the layer renders, as failure detail
-// lines. The boundary is the compensating control for the pinned
-// operand's CVE-2026-42154 exposure: the Prometheus web listener
-// serves its APIs unauthenticated, and without the policy every pod
-// in the cluster reaches it through the governing Service. A PASS
-// must therefore certify the policy as rendered — selecting the
-// governing Service's own pods (the whole selector, labels and
-// expressions: either half can broaden the selected pod set and
-// leave the listener open behind it), policing Ingress (an
-// egress-only policy is not a boundary), and allowing no ingress
-// rule at all: the rendered boundary is a default-deny, any rule is
-// an allowance, and a rule with no from matches every source. What
-// the check cannot see is recorded in PLAN §11: another policy
-// selecting the same pods can re-open what this one closed, and the
-// trust boundary for that is the namespace — whoever can write a
-// NetworkPolicy in openshift-monitoring is inside it.
+// ingressBoundaryProblems reports every way the stored ingress boundary
+// drifts from the rendered shape, as failure detail lines. The boundary
+// is the compensating control for the pinned operand's CVE-2026-42154
+// exposure, and a PASS must certify it exactly as rendered: the whole
+// selector (labels and expressions — either half can broaden the
+// selected pod set and leave the listener open behind it), Ingress among
+// the policy types, and no ingress rule at all (the rendered boundary
+// is a default-deny; any rule is an allowance, and a rule with no from
+// matches every source). What the check cannot see is recorded in
+// PLAN §11: another policy selecting the same pods can re-open what
+// this one closed, and the trust boundary for that is the namespace.
 func ingressBoundaryProblems(ctx context.Context, cs kubernetes.Interface) []string {
 	var problems []string
 	policy, err := cs.NetworkingV1().NetworkPolicies(proofNamespace).Get(ctx, ingressBoundaryName, metav1.GetOptions{})
@@ -182,28 +163,15 @@ func ingressBoundaryProblems(ctx context.Context, cs kubernetes.Interface) []str
 // catalogDeliveryProblems is Verify's catalog check: the delivery a
 // PASS certifies is a live server, reachable at the address the
 // install resolves against, and bound to the bytes this binary
-// assembles. The pre-apply gate reads absence permissively — it is
-// about to stage what is missing, so it accepts a missing pod beside
-// a matching ConfigMap — but Verify stages nothing, so the
-// requirements are absolute: the pod itself (a surviving ConfigMap
-// certifies nothing about what serves the catalog bytes), not
-// terminating and Ready (a pod under deletion has no replacement
-// path — a bare pod is never rescheduled — and the readiness probe
-// is the gRPC health check, so only a Ready pod is serving), its
-// content identity and its container (the render's named one,
-// running the pinned opm image — the apply path gets both from the
-// pod spec's immutability, a foreign pod failing the apply, while a
-// read-only check must read them), the ConfigMap present, immutable,
-// and carrying exactly the assembled bytes, the Service the
-// CatalogSource's address resolves to (present, routing the catalog
-// port to the numeric targetPort the render pins under the
-// ClusterIP type, and selecting the server pod — the expected
-// wiring behind the address, not an end-to-end probe of it), and
-// the CatalogSource itself
-// present and addressing the layer's server. The identity, ConfigMap,
-// gone-ConfigMap, and retained-image findings are the shared leaves
-// the pre-apply gate refuses; read failures are problems naming the
-// read, the way Verify's other blocks report them.
+// assembles. Unlike the pre-apply gate (which stages what is missing
+// and reads absence permissively), Verify stages nothing, so the
+// requirements are absolute: the pod itself — not terminating and
+// Ready, its identity and named pinned container, the ConfigMap
+// present, immutable, and matching, the Service routing the catalog
+// port and selecting the server pod, and the CatalogSource present,
+// addressing the layer's server, no retained image. The identity,
+// ConfigMap, gone-ConfigMap, and retained-image findings are the shared
+// leaves the pre-apply gate refuses.
 func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled *catalog.Assembled) []string {
 	var problems []string
 	pod, podErr := client.Clientset.CoreV1().Pods(catalogNamespace).Get(ctx, catalogServerName, metav1.GetOptions{})
@@ -270,21 +238,15 @@ func catalogDeliveryProblems(ctx context.Context, client *kube.Client, assembled
 	return problems
 }
 
-// serviceRoutesPort reports whether the Service's routing fields
-// carry the shape the layer renders: the ClusterIP type, the
-// expected port over TCP, and the numeric targetPort the render
-// pins to the same number — the pod listens there. The type and
-// protocol sit in the same predicate because ExternalName keeps
-// the port and selector in its spec while the name it answers
+// serviceRoutesPort reports whether the Service's routing fields carry
+// the rendered shape: ClusterIP type, the expected TCP port, and the
+// numeric targetPort the render pins to the same number. ExternalName
+// keeps the port and selector in its spec while the name it answers
 // diverts the address's DNS elsewhere, and a port that is not TCP
-// carries no gRPC: routing fields that match certify nothing about
-// where the connections go. A targetPort naming a string resolves
-// against a container port of that name, and the render pins the
-// numeric form — a name the pod does not carry routes nowhere.
-// This is the expected wiring behind the address, not an
-// end-to-end probe: it proves the Service routes to the port the
-// server listens on, the same claim serviceSelectsPod makes about
-// the pod.
+// carries no gRPC; a targetPort naming a string resolves against a
+// container port of that name, and the render pins the numeric form.
+// This is the expected wiring behind the address, not an end-to-end
+// probe of it.
 func serviceRoutesPort(service *corev1.Service, port int32) bool {
 	if service.Spec.Type != corev1.ServiceTypeClusterIP {
 		return false
@@ -299,12 +261,10 @@ func serviceRoutesPort(service *corev1.Service, port int32) bool {
 	return false
 }
 
-// serviceSelectsPod reports whether the Service's selector matches
-// the pod's labels — the wiring that routes the Service's connections
-// to that pod. An empty selector selects nothing, and a selector key
-// the pod's labels do not carry is not a match even at the empty
-// value: an equality-based selector requires the key to exist, so
-// that selector selects nothing either.
+// serviceSelectsPod reports whether the Service's selector matches the
+// pod's labels. An empty selector selects nothing, and a selector key
+// the pod's labels do not carry is not a match even at the empty value:
+// an equality-based selector requires the key to exist.
 func serviceSelectsPod(service *corev1.Service, pod *corev1.Pod) bool {
 	if len(service.Spec.Selector) == 0 {
 		return false
@@ -318,10 +278,9 @@ func serviceSelectsPod(service *corev1.Service, pod *corev1.Pod) bool {
 	return true
 }
 
-// catalogContainerImage returns the image of the catalog server
-// pod's catalog container — the one the render names — and whether
-// such a container exists. Matching by name, not position: a sidecar
-// in front of the server is not the server.
+// catalogContainerImage returns the image of the catalog server pod's
+// catalog container, matched by name, not position, and whether such a
+// container exists.
 func catalogContainerImage(pod *corev1.Pod) (string, bool) {
 	for i := range pod.Spec.Containers {
 		if pod.Spec.Containers[i].Name == catalogContainerName {
@@ -331,8 +290,7 @@ func catalogContainerImage(pod *corev1.Pod) (string, bool) {
 	return "", false
 }
 
-// sameRules compares two rule sets order-insensitively, field by
-// field.
+// sameRules compares two rule sets order-insensitively, field by field.
 func sameRules(a, b []rbacv1.PolicyRule) bool {
 	if len(a) != len(b) {
 		return false

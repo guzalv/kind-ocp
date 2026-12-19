@@ -154,11 +154,8 @@ func ensureClusters(ctx context.Context, cfg *config.Config, log *slog.Logger) (
 // directory, entered through the same walk the state store uses
 // (fscheck.WalkDirNames) with alias following disabled, so a symlink
 // at the workspace base or leaf is refused outright. That closes the
-// case-insensitive hole a spelling check cannot: on macOS volumes
-// `State` and `state` are one directory while remaining two strings,
-// so an alias at the workspace base naming the state root in the
-// other case pointed the credentials into the tree `kind-ocp delete`
-// removes.
+// case-insensitivity hole a spelling check cannot: on macOS volumes
+// `State` and `state` are one directory while remaining two strings.
 func openWorkDir(cfg *config.Config) (string, error) {
 	stateBase, err := fscheck.ResolveDir(cfg.StateRoot)
 	if err != nil {

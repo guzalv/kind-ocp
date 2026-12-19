@@ -1,9 +1,8 @@
 package serviceca
 
 // The committed manifests: the upstream sources the render assembles
-// and the rendered operator asset. Embedded and read through the
-// loader in serviceca.go; the render test pins every committed byte
-// against the pin tables.
+// and the rendered operator asset. The render test pins every
+// committed byte against the pin tables.
 
 import (
 	"embed"
@@ -21,9 +20,8 @@ var operatorAsset string
 const assetPath = "manifests/operator.yaml"
 
 // sourceManifests reads every committed source manifest into a map
-// keyed by its file name. The render test (and a future regeneration
-// tool) read the sources through this one loader, so the pin table,
-// the render, and the checks all see the same bytes.
+// keyed by its file name — the one loader the render test and the
+// checks all read through, so all see the same bytes.
 func sourceManifests() (map[string][]byte, error) {
 	entries, err := fs.ReadDir(sourceFS, "manifests/sources")
 	if err != nil {

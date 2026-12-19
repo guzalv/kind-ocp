@@ -8,11 +8,10 @@
 // examples' and the CO proof's tooling pins. Every pin is read from
 // the code that enforces it — never duplicated here, so the report
 // cannot drift from the pins it reports on. Entries with no reviewed
-// source policy appear as excluded with the recorded reason; nothing
-// is silently absent. After the inventory's own entries, the
-// release-tag coverage (releasetags.go) appends one entry for the
-// latest released tag: the pin set a consumer pins through
-// kind_ocp_version, read from that tag's own source tree.
+// source policy appear as excluded with the recorded reason. After
+// the inventory's own entries, the release-tag coverage
+// (releasetags.go) appends one entry for the latest released tag: the
+// pin set a consumer pins through kind_ocp_version.
 //
 // Every checkable source reports exactly one of current, drifted, or
 // unknown. An outage is unknown with the reason, never drift, and
@@ -22,16 +21,14 @@
 // Exit status: 0 whenever the tool produced a complete report whose
 // pinned image digests all resolve — drift persists until a human
 // merges a bump anyway, so drift stays advisory. Non-zero on
-// structural failure — an unexpected argument, an unreadable
-// inventory, a report that cannot be produced, or a broken tool
-// constant — and on a pinned image digest that no longer resolves at
-// its registry: missing (the registry garbage-collected it) or not
-// anonymously pullable (kind nodes pull anonymously). That failure is
-// the point of the existence gate (review P1-1): a pin whose bytes
-// are gone fails every create at rollout, and the daily job must say
-// so loudly, not report it as drift. The tool performs no writes
-// outside its own output; the recorded future policy for issue writes
-// is a design record in docs/PLAN.md, not code.
+// structural failure, and on a pinned image digest that no longer
+// resolves at its registry: missing or not anonymously pullable (kind
+// nodes pull anonymously). That failure is the point of the existence
+// gate: a pin whose bytes are gone fails every create at rollout, and
+// the daily job must say so loudly, not report it as drift. The tool
+// performs no writes outside its own output; the recorded future
+// policy for issue writes is a design record in docs/PLAN.md, not
+// code.
 package main
 
 import (
@@ -45,9 +42,7 @@ import (
 )
 
 // runBudget bounds the whole run: each request is individually bounded
-// and the count is fixed by the inventory plus the release-tag
-// coverage's one scanned tag (one tarball read, resolutions
-// deduplicated within the tag), but a pathologically slow
+// and the count is fixed by the inventory, but a pathologically slow
 // source could still stretch the sum; the cutoff is reported as
 // unknown results so the report still completes.
 const runBudget = 15 * time.Minute
@@ -67,19 +62,17 @@ func main() {
 	}
 }
 
-// repoFiles names the files the inventory reads its pins from, in
-// addition to the imported constants. Paths resolve from the working
-// directory — run from the repository root, or via make check-pins.
+// The files the inventory reads its pins from, in addition to the
+// imported constants. Paths resolve from the working directory — run
+// from the repository root, or via make check-pins.
 type repoFiles struct {
 	gomod, create, delete, selfTest, version string
 }
 
-// run produces one complete report on w. It fails on any argument
-// (check-pins defines none) before anything is read or rendered, and
-// takes the HTTP transport the source checks run over (tests replay
-// canned responses through a fake). Otherwise it fails on structural
-// problems and on pinned image digests that no longer resolve — see
-// the package doc for the exit semantics.
+// Produces one complete report on w. Fails on any argument before
+// anything is read or rendered, and takes the HTTP transport the
+// source checks run over (tests replay canned responses through a
+// fake). See the package doc for the exit semantics.
 func run(ctx context.Context, w io.Writer, args []string, files repoFiles, transport http.RoundTripper) error {
 	if len(args) > 0 {
 		return fmt.Errorf("unexpected argument %q: check-pins takes no arguments or flags", args[0])
@@ -108,23 +101,20 @@ func run(ctx context.Context, w io.Writer, args []string, files repoFiles, trans
 		}
 		entries[i].outcome = res
 	}
-	// The release-tag coverage (wishlist item 1, gap a): one entry
-	// for the latest discovered tag, appended after the checked-out
-	// tree's entries. The phase never fails the run by itself — its
-	// upstream trouble classifies unknown — and its dead digests
-	// flow into the fail-loud pass below like any other entry's.
+	// One entry for the latest discovered tag, appended after the
+	// checked-out tree's entries. The phase never fails the run by
+	// itself, and its dead digests flow into the fail-loud pass below
+	// like any other entry's.
 	entries = append(entries, checkReleaseTagPins(ctx, transport)...)
 	if err := render(w, time.Now().UTC(), entries); err != nil {
 		return err
 	}
-	// The report is complete; fail loudly over any pinned image
-	// digest that no longer resolves. The report itself stays
-	// advisory about drift and unknowns — this pass reads only the
-	// existence gate's two failing states. The details carry
-	// upstream-derived text (a released tag's source-file path) and
-	// land on stderr, outside render's escaping, so each is
-	// sanitized the same way; the newlines the join and the template
-	// add below are the formatter's own and stay literal.
+	// The report is complete; fail loudly over any pinned image digest
+	// that no longer resolves. The details carry upstream-derived text
+	// (a released tag's source-file path) and land on stderr, outside
+	// render's escaping, so each is sanitized the same way; the
+	// newlines the join and the template add below are the
+	// formatter's own and stay literal.
 	var unresolvable []string
 	for _, e := range entries {
 		switch e.outcome.state {

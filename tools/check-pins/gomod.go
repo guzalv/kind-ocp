@@ -8,17 +8,12 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-// kindLibraryVersion reads the sigs.k8s.io/kind requirement from the
-// module's go.mod — the enforcing location of the kind library pin.
-// The file is parsed with golang.org/x/mod/modfile, the syntax-level
-// parser behind the go command's own go.mod tooling, so directive
-// syntax and version canonicalization come from the parser, not from
-// local scanning. Only require directives are consulted — f.Require
-// holds requirements alone, so exclude and replace lines naming the
-// module cannot fabricate a pin — and the requirements must agree:
-// conflicting versions leave the pin ambiguous, and an ambiguous
-// inventory is a structural failure. A version listed more than once
-// is not ambiguous.
+// Reads the sigs.k8s.io/kind requirement from go.mod — the enforcing
+// location of the kind library pin. Parsed with golang.org/x/mod/modfile,
+// the parser behind the go command's own go.mod tooling. Only require
+// directives are consulted — exclude and replace lines naming the
+// module cannot fabricate a pin — and the requirements must agree: an
+// ambiguous pin is a structural failure. A version listed twice is not.
 func kindLibraryVersion(gomod string) (string, error) {
 	const module = "sigs.k8s.io/kind"
 	f, err := modfile.Parse("go.mod", []byte(gomod), nil)

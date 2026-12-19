@@ -3,23 +3,13 @@
 ## Recovery paths
 
 `delete` removes every cluster named `<prefix>-<i>` **that kind-ocp can
-prove it owns**, and the prefix's state directory. A live cluster is
-deleted only when its state record exists and matches the live cluster
-two ways: the control-plane container the runtime reports for it must
-be the one create recorded, and the instance UID its exported
-kubeconfig serves must match the record — both read through the
-candidate on the selected daemon, so a
-same-named cluster on another daemon is never mistaken for the
-recorded one. Every matching cluster is proven
-before anything is deleted, so one unproven cluster aborts the run
-with nothing deleted. When the selected daemon lists no matching
-cluster at all, a cached kubeconfig that still answers — recorded or
-not — refuses the run too: the endpoint it names is live, so the
-selected daemon or context may be the wrong one, and the state tree
-stays in place; `--recover` would erase that tree — an answering cache
-included — without removing any cluster from the
-selected daemon, so the remedy is the `DOCKER_HOST` or docker context
-the refusal names, never `--recover`. `delete --recover`
+prove it owns**, and the prefix's state directory. Every matching
+cluster is proven before anything is deleted, so one unproven cluster
+aborts the run with nothing deleted. When the selected daemon lists
+no matching cluster at all, a cached kubeconfig that still answers —
+recorded or not — refuses the run too: the remedy is the
+`DOCKER_HOST` or docker context the refusal names, never `--recover`
+(see 4). `delete --recover`
 removes every `<prefix>-<i>`
 cluster without the ownership proof — the path for a candidate the
 refusal named: kind-ocp's own leftover from an interrupted create (a
@@ -69,64 +59,42 @@ with the same scoped command.
    accepted their removal ("refusing to report cluster … deleted …
    still lists its node containers"), or as unacknowledged by the
    removal ("… did not acknowledge removing its node containers"),
-   is the same stop: a zero exit from `docker rm` is the daemon
-   accepting the removal, not completing it — the rm prints each
-   container it removes, a forced removal of containers the daemon
-   does not know exits zero and prints nothing (containers removed
-   out of band mid-run, or a removal that has not reached them),
-   and an unacknowledged ID is unconfirmed, not proven gone — so
-   delete confirms the removal on the rm's own output plus one
-   fresh selection, both against one Docker connection resolved once
-   up front and pinned onto every call (the active context's name
-   through `--context`, resolved as the CLI itself resolves it and
-   keeping the context's own TLS material) so a `docker context
-   use` mid-run cannot reroute any
-   of them, before reporting the cluster deleted, and keeps the
-   records while the removal is unconfirmed. A delete that cannot
-   resolve that connection ("refusing to delete … cannot resolve the
-   Docker connection …") is the same stop before anything runs. Re-run
-   delete, and if the containers remain after the re-run, inspect
-   the daemon (`docker ps -a`) — a removal that never completes is
-   a daemon problem, not a proof problem.
+   is the same stop: delete confirms every removal — on the rm's own
+   output plus one fresh selection, both against one Docker
+   connection resolved once up front — before reporting the cluster
+   deleted, and keeps the records while the removal is unconfirmed
+   (why: PLAN §3.4). A delete that cannot resolve that connection
+   ("refusing to delete … cannot resolve the Docker connection …")
+   is the same stop before anything runs. Re-run delete, and if the
+   containers remain after the re-run, inspect the daemon
+   (`docker ps -a`) — a removal that never completes is a daemon
+   problem, not a proof problem.
 4. **`delete` refused to prove ownership** — a matching cluster has
    no record, an unbound record, or an identity that does not match
    its record (a different Docker context, a foreign cluster, or an
    interrupted create). Identity is checked two ways: the cluster's
    control-plane container must be the one create recorded, and the
-   instance UID its export serves must match the record — the export's
-   endpoint and CA come from the candidate's own container, so a
-   matching UID alone is data the candidate can serve, while the
-   container ID was assigned by the runtime at create. A record whose
-   create predates the container binding refuses too; the refusal says
-   so — create does not establish the binding on reuse (a matching
-   instance ID is data the live cluster served, not proof of the
-   container behind the name), so select the `DOCKER_HOST` or docker
-   context it was created in if the selected one is wrong, or remove
-   the cluster with `--recover` and re-create. Nothing was deleted.
-   Read the
-   refusal's
-   remedy before reaching for `--recover`. When it names the
-   `DOCKER_HOST` or docker context — for a kubeconfig in the state
-   tree that "still answers" (recorded or not; any answer counts: a
-   response the credential cannot read from — an unauthorized or
-   forbidden one, a redirect, a body that dies mid-transfer, a payload
-   nothing could decode — still proves the endpoint live), or a live
-   cluster
-   that is "a different instance" than its record or whose
-   "control-plane container does not match" it, or for a removal that
-   reports the verified container "is not among the containers the
-   removal selected" (the run proved the cluster and then its
-   selection found nothing: the cluster was removed mid-run, or the
-   active Docker context changed between the proof and the removal
-   with every docker call resolving it on its own, so an empty
-   selection is never evidence the cluster is gone) — the selected
-   daemon may be the wrong one: an answer does not prove which daemon
-   owns the cluster, or that its identity matches the record. Select
-   the `DOCKER_HOST` or docker context that cluster was created in
-   and re-run the delete there. `--recover` erases the records while
-   the cluster stays live on the other daemon, so it is the wrong
-   tool for those refusals unless losing the records is the goal.
-   When the refusal says the kubeconfig cached for a cluster is not
+   instance UID its export serves must match the record — both read
+   through the candidate on the selected daemon, so a same-named
+   cluster on another daemon is never mistaken for the recorded one
+   (design: PLAN §3.4). A record whose create predates the container
+   binding refuses too; create does not establish the binding on
+   reuse, so select the `DOCKER_HOST` or docker context it was
+   created in if the selected one is wrong, or remove the cluster
+   with `--recover` and re-create. Nothing was deleted. Read the
+   refusal's remedy before reaching for `--recover`. When it names
+   the `DOCKER_HOST` or docker context — for a kubeconfig in the
+   state tree that "still answers" (any response counts, even one
+   the credential cannot read from), or a live cluster that is "a
+   different instance" than its record or whose "control-plane
+   container does not match" it, or for a removal that reports the
+   verified container "is not among the containers the removal
+   selected" — the selected daemon may be the wrong one: select the
+   `DOCKER_HOST` or docker context that cluster was created in and
+   re-run the delete there. `--recover` erases the records while the
+   cluster stays live on the other daemon, so it is the wrong tool
+   for those refusals unless losing the records is the goal. When
+   the refusal says the kubeconfig cached for a cluster is not
    a private, caller-owned file, fix what it names (permissions,
    ownership) or remove that file — `--recover` hits the same
    refusal. A cache whose *content* is damaged no longer blocks the

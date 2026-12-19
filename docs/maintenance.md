@@ -31,38 +31,32 @@ The same report covers the LATEST published release a consumer can
 pin through `kind_ocp_version` (the release-tag coverage): the
 published releases are discovered from the GitHub API at run time —
 the job's own checkout is shallow and tagless. Drafts and prereleases
-are excluded: a tag is pushed before its release is published, and an
-unpublished tag must not displace the release consumers can pin. Only
-the highest `v<major>.<minor>.<patch>`, compared numerically per
-component, is scanned (owner decision 2026-12-17). Older tags stay out
-because the only
-reaction their dead digests leave is retiring the release, and
+are excluded: an unpublished tag must not displace the release
+consumers can pin. Only the highest `v<major>.<minor>.<patch>`,
+compared numerically per component, is scanned. Older tags stay out
+because their only dead-digest remedy is retiring the release, and
 retirement breaks pipelines that may still work: consumers keep old
 tags alive by overriding dead pins with live digests
-([reference.md, Configuration](reference.md#configuration)), and
-every old-tag remedy (upgrade, override) is consumer-driven. The
+([reference.md, Configuration](reference.md#configuration)). The
 latest release is the escape hatch every remedy points at, so its
 pins are the ones the nightly verifies loudly. The scanned tag's own
 non-test Go source is read for digest-pinned image references
 (complete `host/repo@sha256:<64hex>` literals; the pin tables'
-Floating/Digest pairs in either spelling — the oldest tags' catalog
-tool spelled them lowercase — rendered the way the tag's own DigestRef
-deploys them; and the OLM release's reviewed `olm.yaml` digest, mapped
-to the operator image those verified bytes deploy because the tag's
-source never names that image as a literal), reported as one entry
-naming tag, source file, and digest, resolved through the same shared
-resolution and deduplicated within the tag. The fail-loud rule is
-identical there: a dead digest in the scanned tag fails the nightly
+Floating/Digest pairs rendered the way the tag's own DigestRef
+deploys them; and the OLM release's reviewed `olm.yaml` digest,
+mapped to the operator image those verified bytes deploy), reported
+as one entry naming tag, source file, and digest, deduplicated
+within the tag. The fail-loud rule is identical there: a dead
+digest in the scanned tag fails the nightly
 run, and the remedy is a new kind-ocp release (released tags never
 move, ruleset 29674398). An uncheckable tag is advisory unknown with
 the reason — a rate-limited GitHub API, a tarball that will not
 serve, a registry outside the reviewed three — and never a failed
 run by itself.
 
-Known-dead digests in tags older than the latest (found 2026-12-17 by
-the every-tag scan this coverage shipped with; recorded here
-2026-12-18 when the scan was scoped latest-only, so they no longer
-fail the job). Six tag locations, five unique digests:
+Known-dead digests in tags older than the latest — outside the
+nightly's scope since the scan was limited to the latest tag.
+Six tag locations, five unique digests:
 
 - v0.3.0 — `quay.io/openshift/origin-service-ca-operator@sha256:9606cda7369488ccf9508de002ce90534546102b064e1cd6ad4e066d611dbf03` (`internal/layers/serviceca/pins.go`)
 - v0.4.0 — `quay.io/openshift/origin-machine-config-operator@sha256:fb094b35ff52822c28325ed90a4be33ae4b5f5fd55a85f3c98b3d600bffee42c` (`internal/layers/machineconfig/pins.go`)
@@ -87,19 +81,10 @@ The example recipes' pins are documented where they live:
 ## Bump steps the report does not cover
 
 Both operator layers (service-ca, machine-config) pin the OKD/SCOS
-stable stream: `internal/payload`'s `TrackedChannel`/`TrackedVersion`/
-`TrackedPayload` name the tracked release (updates.okd.io
-stable-5.0's `5.0.0-okd-scos.10` today), and each layer's
-`OperatorCommit` and `OperatorImage` are that payload's component —
-the source commit and the `quay.io/okd/scos-content` image digest its
-image-references name. A bump therefore never starts from a registry
-tag: it starts from the newer-payload detector's drift report (the
-check-pins provenance entry names the newer payload and its
-components), and every derived value is re-derived from the NEW
-payload's image-references. Both layers move in ONE coupled bump:
-`payload.Version`, the FeatureGate status entry, and every
-version-matched surface ride one constant shared by both layers, and
-a staggered move leaves one layer's live gate red.
+stable stream. The tracked payload, the never-from-a-tag rule, and
+the ONE-coupled-bump contract are
+[design §17](design/released-payload-pins.md) ("The coupled two-layer
+bump"); the bullets below are that procedure's per-layer detail.
 
 - **service-ca operator (layer)**: with `internal/payload`'s
   `TrackedVersion`/`TrackedPayload`/`Version` moved together
@@ -109,18 +94,10 @@ a staggered move leaves one layer's live gate red.
   commit (keeping the servicecas CRD excluded — the
   openshift-api-crds layer owns it), re-record `SourceDigests`, and
   re-render the operator asset (the render test pins it
-  byte-for-byte). Re-derive the FeatureGate status entry: read the
-  new commit's starter and config-observation code for the feature
-  gates it queries and make the layer's entry register exactly those
-  (library-go's `Enabled` panics on an unregistered name) — the entry
-  is shared with the machine-config layer, so register the union both
-  operators query. Scan the new image's executable — `crane export`
-  the pinned digest, `go version` and `go version -m` on
-  `usr/bin/service-ca-operator` for the toolchain and module
-  versions, `govulncheck -mode binary` for the findings with their
-  reachability reasoned — and record the result in the PLAN §17
-  re-pin record. Then `make test` and the integration suite (the
-  live layer proof).
+  byte-for-byte). Re-derive the FeatureGate status entry and scan the
+  new image's executable per the design §17 procedure, recording the
+  triage in the re-pin record. Then `make test` and the integration
+  suite (the live layer proof).
 - **machine-config operator (layer)**: same start and same payload
   move (both layers bump together). Re-derive `OperatorCommit` and
   `OperatorImage` from the new payload's image-references, re-fetch
@@ -132,14 +109,12 @@ a staggered move leaves one layer's live gate red.
   the new commit's source for the feature gates it queries (the
   shared FeatureGate entry). The kube-rbac-proxy sidecar is
   re-decided against the new payload's kube-rbac-proxy component on
-  evidence, never moved by default: scan both executables per the
-  executable-scan procedure and keep the brancz pin unless the
-  payload's component clears the per-advisory triage (the standing
-  decision keeps brancz v0.23.1 because the SCOS component vendors
-  the reachable x/net set; the reason lives in
-  `internal/layers/machineconfig/pins.go` and PLAN §17). Scan all
+  evidence, never moved by default: scan both executables and keep
+  the brancz pin unless the payload's component clears the
+  per-advisory triage (the standing decision's reason lives in
+  `internal/layers/machineconfig/pins.go` and design §17). Scan all
   four deployed binaries (operator, controller, daemon, server) and
-  record the triage in the PLAN §17 re-pin record. Then `make test`
+  record the triage in the design §17 re-pin record. Then `make test`
   and the integration suite.
 - **monitoring catalog (layer)**: a bundle whose operator Deployment
   changes shape needs the splice and the validator revisited
@@ -249,22 +224,21 @@ the exact payload commits with every input pulled anonymously.
    (the existence gate, unchanged), the image's commit label equals
    the payload's component commit, and the layer's pins.go matches
    both. Zero or several matches is unknown, never a guess.
-6. Scan the executables per the executable-scan procedure above
-   before any re-pin lands, and record the triage in the PLAN §17
-   record.
+6. Scan the executables per the executable-scan procedure
+   ([design §17](design/released-payload-pins.md)) before any re-pin
+   lands, and record the triage in the design §17 re-pin record.
 
 ## Release binaries
 
 Every `v*` tag push runs the
-[release-binaries workflow](../.github/workflows/release-binaries.yaml).
-It builds the four platform binaries
-(`kind-ocp-{linux,darwin}-{amd64,arm64}`), smokes each on its
-platform, assembles
-`SHA256SUMS`, and creates a DRAFT release of the tag carrying the
-five files. It never publishes and never updates: it refuses a tag
-that already has a release and a tag that no longer names the commit
-the run built. Release tags must never be moved; fix forward with a
-new tag.
+[release-binaries workflow](../.github/workflows/release-binaries.yaml):
+it builds and smokes the four platform binaries
+(`kind-ocp-{linux,darwin}-{amd64,arm64}`), assembles `SHA256SUMS`,
+and creates a DRAFT release of the tag carrying the five files —
+never publishing, never updating, refusing a tag that already has a
+release or no longer names the commit the run built
+([design](design/release-binaries.md)). Release tags must never be
+moved; fix forward with a new tag.
 
 Cutting a release:
 

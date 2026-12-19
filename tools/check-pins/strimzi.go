@@ -14,51 +14,37 @@ import (
 //   - the operator release: the GitHub release listing for
 //     strimzi/strimzi-kafka-operator — the same listing walk the kind,
 //     OLM, and crane checkers run, except the tag spelling: Strimzi
-//     tags its releases with a plain X.Y.Z, no v prefix. The signal is
-//     newer release only; the listing is the record, never a
-//     latest-release pointer.
+//     tags its releases with a plain X.Y.Z, no v prefix. Newer release
+//     only; never a latest-release pointer;
 //   - the catalog server image: the quay.io registry API, read through
 //     the same registry-manifest machinery the OLM and Quay :master
-//     checkers already use — the quay.io-only URL builder, the
-//     descriptor validation before any digest comparison, the same
-//     Accept set, and the anonymous token handshake when the direct
-//     read is refused. The signal is same-tag digest change only: the
-//     opm image's tags are per-release version tags, and a newer
-//     release of the OLM release's go.mod chain is the OLM entry's
-//     signal, not this one's.
+//     checkers use. Same-tag digest change only: the opm image's tags
+//     are per-release version tags, and a newer release of the OLM
+//     release's go.mod chain is the OLM entry's signal, not this
+//     one's;
 //   - the example's crane pin: the go-containerregistry listing walk
-//     verbatim (checkCraneAgainst), over the example's own copy of the
-//     pin — the two copies bump independently, so each carries its own
-//     entry over the same walk.
+//     verbatim (checkCraneAgainst), over the example's own copy.
 //
 // The example's remaining pins — the OperatorHub bundle digest, the
 // Kafka version and its CSV image-map digest — are digest-only
 // references with no tag to compare, derived from sources the
-// regeneration tool reads (the operatorhub.io catalog's channel head
-// and the pinned bundle's CSV); they are recorded exclusions in the
-// inventory, not checkers.
+// regeneration tool reads; they are recorded exclusions, not checkers.
 const (
-	// strimziReleasesAPI is the GitHub releases listing for the
-	// Strimzi operator. The repository's releases are tagged with the
-	// CSV version the example pins.
+	// The repository's releases are tagged with the CSV version the
+	// example pins.
 	strimziReleasesAPI = "https://api.github.com/repos/strimzi/strimzi-kafka-operator/releases"
 )
 
-// strimziHosts lists exactly the hosts the Strimzi release check
-// consults: GitHub's releases API.
 var strimziHosts = []string{"api.github.com"}
 
-// checkStrimzi runs the Strimzi release source check over the pins
-// the enforcing code records. It returns an error only for broken
-// repo-side pins, which fail the run before any request is issued;
-// every upstream problem is an unknown result.
+// Error return means broken repo-side pins; every upstream problem is
+// an unknown result.
 func checkStrimzi(ctx context.Context, c *boundedClient) (result, error) {
 	return checkStrimziAgainst(ctx, c, strimizipins.OperatorVersion)
 }
 
-// checkStrimziAgainst is checkStrimzi with the version as a
-// parameter, so the tests pin the structural refusals against broken
-// values.
+// checkStrimzi with the version as a parameter, so the tests pin the
+// structural refusals against broken values.
 func checkStrimziAgainst(ctx context.Context, c *boundedClient, version string) (result, error) {
 	pinned, ok := parseReleaseVersion(version)
 	if !ok {
@@ -84,15 +70,12 @@ func checkStrimziAgainst(ctx context.Context, c *boundedClient, version string) 
 	}, nil
 }
 
-// checkStrimziOPM runs the Strimzi catalog-server image source check
-// over the pin the enforcing code records: the quay.io same-tag rule.
 func checkStrimziOPM(ctx context.Context, c *boundedClient) (result, error) {
 	return checkStrimziOPMAgainst(ctx, c, strimizipins.CatalogServerImage)
 }
 
-// checkStrimziOPMAgainst is checkStrimziOPM with the pinned reference
-// as a parameter, so the tests pin the structural refusals against
-// broken values.
+// checkStrimziOPM with the pinned reference as a parameter, so the
+// tests pin the structural refusals against broken values.
 func checkStrimziOPMAgainst(ctx context.Context, c *boundedClient, pin string) (result, error) {
 	name, tag, digest, err := splitPinnedImage(pin)
 	if err != nil {
@@ -102,9 +85,8 @@ func checkStrimziOPMAgainst(ctx context.Context, c *boundedClient, pin string) (
 	if err != nil {
 		return result{}, err
 	}
-	// registryManifestURL has already refused any host but quay.io,
-	// so cutting here yields the repository path the token scope
-	// names.
+	// registryManifestURL already refused any host but quay.io, so
+	// cutting here yields the repository path the token scope names.
 	repository := strings.TrimPrefix(name, "quay.io/")
 
 	manifest, err := fetchQuayManifest(ctx, c, manifestURL, repository)

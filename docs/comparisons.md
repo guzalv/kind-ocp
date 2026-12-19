@@ -67,19 +67,18 @@ HCP](https://docs.redhat.com/en/documentation/red_hat_openshift_service_on_aws/4
 [Marketplace
 billing](https://docs.aws.amazon.com/rosa/latest/userguide/integration-marketplace.html);
 kind — [kind.sigs.k8s.io](https://kind.sigs.k8s.io/). The stackrox
-Prow and GitHub-Actions measurements are stackrox CI's own: the Prow
-cluster
-shape comes from the [public job
+Prow and GitHub-Actions measurements are stackrox CI's own, from the
+public [job
 configuration](https://github.com/openshift/release/blob/main/ci-operator/jobs/stackrox/stackrox/stackrox-stackrox-master-presubmits.yaml)
 and [stackrox's public CI
 setup](https://raw.githubusercontent.com/stackrox/stackrox/master/.openshift-ci/begin.sh)
-(the worker count and node type; the control-plane defaults live in a
-Red Hat-internal repo that cannot be linked), the GCP rate from [GCP
+(control-plane defaults live in a Red Hat-internal repo that cannot
+be linked), [GCP
 pricing](https://cloud.google.com/products/compute/pricing/general-purpose),
-and the ~$0 runner claim from [GitHub
+and [GitHub
 billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
 (standard runners are free for public repositories). The per-run Prow
-figure is derived from list price and corroborated against nine
-real run durations; it is not a cloud bill. The kind-ocp CI timing is
+figure is derived from list price, corroborated against nine real
+run durations; it is not a cloud bill. The kind-ocp CI timing is
 from this public stackrox Actions
 [run](https://github.com/stackrox/stackrox/actions/runs/47795869438).

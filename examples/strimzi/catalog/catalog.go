@@ -236,20 +236,15 @@ func ValidateManifests(manifests map[string][]byte) (*Validated, error) {
 	}, nil
 }
 
-// containerEnvs carried one deployment's declared container group into
-// the validated deployment spec.
 // deploymentImages collects every image reference the CSV's install
-// deployments carry — the images of the containers and the init
-// containers, and the references inside the image-carrying env values
-// — the STRIMZI_KAFKA_IMAGES version map among them. A recognized
+// deployments carry — the container and init-container images, and the
+// references inside the image-carrying env values. A recognized
 // image env must hold its references as a nonempty literal: a value
-// resolved indirectly through valueFrom, or an empty value, changes
-// what the cluster runs without any pin vouching for it. Map envs are
-// then split on the Strimzi operator's own delimiters and every record
-// validated independently; single-image envs are validated as whole
-// references, never cut at `=` — the operands read those values whole,
-// so map syntax in one of them runs a reference the digest rule never
-// saw.
+// resolved through valueFrom, or an empty value, changes what the
+// cluster runs without any pin vouching for it. Map envs are split on
+// the Strimzi operator's own delimiters and every record validated
+// independently; single-image envs are validated as whole references,
+// never cut at `=` — the operands read those values whole.
 func deploymentImages(parsed csv) (images []string, kafkaImages map[string]string, err error) {
 	kafkaImages = map[string]string{}
 	for _, d := range parsed.Spec.Install.Spec.Deployments {
@@ -328,12 +323,10 @@ type Assembled struct {
 // embeds every manifest inline and carries no image: inline objects
 // are what OLM installs, so nothing is pulled for the resolution. The
 // output is deterministic, and the shared validator has already bound
-// the CSV's version and image references to the pins package — a
-// regenerated manifest set that ships a floating reference fails
-// here, before anything is applied to a cluster. The returned
-// identity (the stream's SHA-256) is derived from the same bytes, so
-// a cluster's delivery can be bound to exactly what this run
-// assembled.
+// the CSV's version and image references to the pins package. The
+// returned identity (the stream's SHA-256) is derived from the same
+// bytes, so a cluster's delivery can be bound to exactly what this
+// run assembled.
 func Assemble() (*Assembled, error) {
 	names, raw, err := committedManifests()
 	if err != nil {

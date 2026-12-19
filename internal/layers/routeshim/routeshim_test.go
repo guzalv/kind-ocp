@@ -774,9 +774,7 @@ func TestVerifyRefusesToProbeAReplacedCluster(t *testing.T) {
 // The probe's image is bound to the local build inputs, not to the
 // prefix the reference happens to carry: a Deployment drifted to
 // another image under the same localhost/kind-ocp/route-shim:sha256-
-// prefix is a failure, and the probe launches no pod for it — pull
-// policy Never means whatever the node already carries under a drifted
-// reference would run.
+// prefix is a failure, and the probe launches no pod for it.
 func TestVerifyRefusesToProbeADriftedControllerImage(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.store["/api/v1/namespaces/kube-system"] = mustUnstructured(&corev1.Namespace{
@@ -938,8 +936,8 @@ func TestApplyRefusesWithoutImageServices(t *testing.T) {
 // fetch client pod, the Service, and the Route, all carrying the probe
 // label under the given token — the shape one probe run leaves in its
 // namespace while it executes. The token must be one probeToken could
-// mint (validProbeToken), or the sweep's name gate alone spares the
-// planted run and the test pins nothing about age.
+// mint, or the sweep's name gate alone spares the planted run and the
+// test pins nothing about age.
 func plantProbeRun(t *testing.T, api *fakeAPIServer, token string, created time.Time) {
 	t.Helper()
 	name := probeName(token)
@@ -989,9 +987,7 @@ func probeRunObjects(t *testing.T, api *fakeAPIServer, token string) (pod, clien
 // The sweep must not touch a concurrent run's fresh objects: two
 // probes overlap on one cluster whenever Verify starts while Apply's
 // probe still runs (observed live: B's sweep deleted A's Route
-// mid-run and A timed out on a NotFound). Objects younger than one
-// run's whole possible lifetime are not stale, whatever label they
-// carry.
+// mid-run and A timed out on a NotFound).
 func TestConvergeLeavesAConcurrentProbesObjectsAlone(t *testing.T) {
 	api := newFakeAPIServer(t)
 	// Another run's objects, half a minute old — past the refused
@@ -1028,13 +1024,12 @@ func TestConvergeSweepsStaleProbeLeftovers(t *testing.T) {
 	}
 }
 
-// The label is not ownership: any workload may carry it, and the
-// sweep's reach is the reserved names a well-formed label token
-// derives for each kind. Aged, labeled objects anywhere else — an
-// arbitrary name, a probe-shaped name under a value no run can mint, a
-// probe-shaped name under a different run's token, or another kind's
-// reserved name — survive alongside the genuine leftovers the sweep
-// removes.
+// The label is not ownership: the sweep's reach is the reserved names
+// a well-formed label token derives for each kind. Aged, labeled
+// objects anywhere else — an arbitrary name, a probe-shaped name under
+// a value no run can mint, under a different run's token, or another
+// kind's reserved name — survive alongside the genuine leftovers the
+// sweep removes.
 func TestTheSweepSparesLabeledNonProbeObjects(t *testing.T) {
 	api := newFakeAPIServer(t)
 	aged := time.Now().Add(-(probeTimeout + gcTimeout + time.Hour))
@@ -1136,11 +1131,10 @@ func TestValidProbeTokenAcceptsEveryMintedToken(t *testing.T) {
 
 // The cleanup's only authority is the UID each create returned. Under
 // no create-returned UID — the collision case: the names are held by
-// objects carrying this run's own token — nothing is deleted and no
-// delete is even attempted; under the create-returned UIDs the objects
-// go; and a create-returned UID that no longer matches the stored
-// object (the name was reused after the create) is rejected by the
-// apiserver's precondition, never applied.
+// objects carrying this run's own token — nothing is deleted; under
+// the create-returned UIDs the objects go; and a UID that no longer
+// matches the stored object is rejected by the apiserver's
+// precondition, never applied.
 func TestCleanupDeletesOnlyUnderItsCreatesUIDs(t *testing.T) {
 	api := newFakeAPIServer(t)
 	kubeconfig := writeKubeconfig(t, api.server.URL)
@@ -1262,11 +1256,9 @@ func TestProbeLeavesAForeignObjectUnderItsNamesAlone(t *testing.T) {
 
 // The reviewer's collision, not a foreign label: two runs mint the
 // same token, so the second run's names and labels are the first
-// run's exactly. The second run's serving-pod create fails the way an
-// AlreadyExists fails, and its cleanup must leave every object alone —
-// including the names it never attempted to create — because the
-// token cannot tell the two runs apart. The first run's objects carry
-// fresh timestamps, so the age-gated sweep leaves them too.
+// run's exactly. The second run's cleanup must leave every object
+// alone — including the names it never attempted to create — because
+// the token cannot tell the two runs apart.
 func TestProbeLeavesAnotherRunAtTheSameTokenAlone(t *testing.T) {
 	api := newFakeAPIServer(t)
 	old := newProbeToken
@@ -1330,12 +1322,11 @@ func TestTheStaleSweepStopsWhenCancelled(t *testing.T) {
 
 	// The parked delete stays unanswered until the sweep has returned
 	// or the test gives up: the only way the sweep can return is the
-	// client aborting the request on the probe's cancellation, never
-	// the server answering it — an already-submitted Kubernetes delete
-	// is not rolled back by the client giving up. The deferred close
-	// above releases the parked handler afterwards, so it completes
-	// (its delete lands then); the assertions below read only objects
-	// the parked delete never touches.
+	// client aborting the request on the probe's cancellation — an
+	// already-submitted Kubernetes delete is not rolled back by the
+	// client giving up. The deferred close above releases the parked
+	// handler afterwards, so it completes; the assertions below read
+	// only objects the parked delete never touches.
 	var sweepErr error
 	select {
 	case sweepErr = <-errCh:

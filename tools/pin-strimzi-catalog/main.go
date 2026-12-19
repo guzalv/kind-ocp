@@ -59,8 +59,7 @@ func main() {
 }
 
 // run is one whole regeneration: it owns the pinned crane's private
-// workspace for the run — created first, removed by a deferred cleanup,
-// so every path out of the run removes it.
+// workspace for the run — created first, removed by a deferred cleanup.
 func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()
@@ -126,14 +125,12 @@ func run() error {
 	return nil
 }
 
-// exportBundleManifests returns the bundle image's /manifests files.
 // The OperatorHub bundle feed publishes single-platform images, so
-// unlike the CO proof's bundle there is no cross-platform comparison
-// to make: the manifest is hash-bound to the pin, its media type must
-// be one of the concrete image-manifest types (never a nested index
-// or a schema-1 shape), and the image is pulled by the exact pinned
-// digest — the bundle is a content source, and its YAML manifests are
-// platform-independent bytes.
+// unlike the CO proof's bundle there is no cross-platform comparison to
+// make: the manifest is hash-bound to the pin, its media type must be
+// one of the concrete image-manifest types, and the image is pulled by
+// the exact pinned digest — the bundle is a content source, and its
+// YAML manifests are platform-independent bytes.
 func exportBundleManifests(ctx context.Context, runner crane.Runner, image string) (map[string][]byte, error) {
 	if err := crane.VerifyImageManifest(ctx, runner, image); err != nil {
 		return nil, err

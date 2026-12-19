@@ -1,29 +1,25 @@
 // Command regenerate rewrites the platform-objects layer's upstream-derived
 // asset content (assets/platform-objects) from pinned upstream commits:
 // sccs.yaml is the standard set of real SecurityContextConstraints
-// OpenShift itself installs (every scc-* manifest the pinned commit's
-// bootkube bindata ships), verbatim, behind a hand-authored header;
+// OpenShift itself installs, verbatim, behind a hand-authored header;
 // objects.yaml is first-party except its two managed argument fields,
 // spliced in place between "# BEGIN/END UPSTREAM" markers. Pins are
 // full 40-hex commit SHAs held in internal/layers/platformobjects —
-// never a branch: both upstream repos' default branch is "main", and
-// "master" only resolves through GitHub's post-rename redirect. Run
-// via `make regenerate`; the result is committed, so builds and tests
-// need no network.
+// never a branch: "master" only resolves through GitHub's post-rename
+// redirect. Run via `make regenerate`; the result is committed, so
+// builds and tests need no network.
 //
 // Every fetch goes through internal/kube's manifest fetcher: https-only,
 // redirects included, so a redirect can never downgrade the transport
 // that carries bytes a maintainer is about to commit. Both assets are
-// built and validated in full before anything is written, so a fetch or
-// validation failure leaves the working tree untouched. The decoded
+// built and validated in full before anything is written. The decoded
 // before/after comparison is what catches a YAML alias: a sibling key
 // aliasing the anchored config.yaml decodes from the spliced block, so
 // its data would change with the splice even though its own bytes never
 // moved. Inside the managed blobs only the managed argument map is
 // interpreted; every other JSON key is hand-maintained, compared as raw
 // bytes — a number no float64 can represent is valid JSON and none of
-// this tool's business. The splice's pairing and layout rules are
-// documented at markerPairs and configYAMLDestinations.
+// this tool's business.
 package main
 
 import (
@@ -80,16 +76,15 @@ func main() {
 	}
 }
 
-// write is one file regeneration has validated and may write.
+// One file regeneration has validated and may write.
 type write struct {
 	path    string
 	content []byte
 }
 
-// run regenerates both assets under root's assets/platform-objects,
-// recording the fetched bytes as the offline fixtures the no-op test
-// replays (transport is a parameter so tests can replay canned
-// responses). Nothing is written until both assets have been built and
+// Regenerates both assets under root's assets/platform-objects and
+// records the fetched bytes as the offline fixtures the no-op test
+// replays. Nothing is written until both assets have been built and
 // validated in full.
 func run(ctx context.Context, transport http.RoundTripper, root string) error {
 	assetsDir := filepath.Join(root, "assets", "platform-objects")
@@ -108,9 +103,9 @@ func run(ctx context.Context, transport http.RoundTripper, root string) error {
 		return err
 	}
 
-	// The fetched bytes are the ground truth the assets were built from;
-	// recording them keeps the offline no-op test meaningful across pin
-	// bumps — one command refreshes assets and fixtures together.
+	// Recording the fetched bytes keeps the offline no-op test
+	// meaningful across pin bumps — one command refreshes assets and
+	// fixtures together.
 	fixtures := fixtureNames()
 	writes := make([]write, 0, len(fixtures)+2)
 	for _, name := range fixtures {
@@ -136,8 +131,6 @@ func run(ctx context.Context, transport http.RoundTripper, root string) error {
 	return nil
 }
 
-// fixtureNames are the fetched upstream files, as recorded under
-// tools/regenerate/testdata.
 func fixtureNames() []string {
 	names := []string{"kas-defaultconfig.yaml", "kcm-defaultconfig.yaml"}
 	for _, scc := range platformobjects.UpstreamSCCNames {
@@ -146,8 +139,6 @@ func fixtureNames() []string {
 	return names
 }
 
-// fetchUpstream fetches every upstream file the pins address, keyed by
-// its fixture name.
 func fetchUpstream(ctx context.Context, transport http.RoundTripper) (map[string][]byte, error) {
 	fetch := func(repo, commit, path string) ([]byte, error) {
 		return kube.FetchManifest(ctx, transport, fetchTimeout, rawURL(repo, commit, path))
@@ -174,9 +165,8 @@ func fetchUpstream(ctx context.Context, transport http.RoundTripper) (map[string
 	return fetched, nil
 }
 
-// assembleSCCs builds the full sccs.yaml content through
-// platformobjects.AssembleSCCsAsset — the one validated assembly, shared
-// with tools/check-pins. Nothing is written here.
+// Builds sccs.yaml through platformobjects.AssembleSCCsAsset — the one
+// validated assembly, shared with tools/check-pins.
 func assembleSCCs(fetched map[string][]byte) ([]byte, error) {
 	manifests := make(map[string][]byte, len(platformobjects.UpstreamSCCNames))
 	for _, scc := range platformobjects.UpstreamSCCNames {
@@ -190,8 +180,8 @@ type cmRef struct {
 	namespace, name string
 }
 
-// String renders the ref the way error messages name objects:
-// "namespace/name", or "name" for a nameless namespace.
+// Renders the ref as error messages name objects: "namespace/name", or
+// "name" for a nameless namespace.
 func (r cmRef) String() string {
 	if r.namespace == "" {
 		return r.name
@@ -199,10 +189,8 @@ func (r cmRef) String() string {
 	return r.namespace + "/" + r.name
 }
 
-// spliceSpec is one upstream field to splice into objects.yaml: where the
-// value comes from, where it goes (dest — the ConfigMap whose
-// data.config.yaml carries the field), and the value itself. The
-// destination is defined here and nowhere else.
+// One upstream field to splice into objects.yaml. The destination is
+// defined here and nowhere else.
 type spliceSpec struct {
 	repo       string
 	commit     string
@@ -212,10 +200,8 @@ type spliceSpec struct {
 	args       map[string][]string // the field's new value
 }
 
-// updateObjects builds the new objects.yaml content: the two upstream
-// fields spliced between their markers, then validated (see
-// validateSplicedObjects). The current file is read from assetsDir;
-// nothing is written here.
+// Builds the new objects.yaml: the two upstream fields spliced between
+// their markers, then validated. Nothing is written here.
 func updateObjects(fetched map[string][]byte, assetsDir string) ([]byte, error) {
 	kasArgs, err := platformobjects.UpstreamArguments(fetched["kas-defaultconfig.yaml"], kasRepo, kasCommit, defaultConfigPath, "apiServerArguments")
 	if err != nil {
@@ -265,13 +251,13 @@ const (
 	endMarker         = "# END UPSTREAM"
 )
 
-// spliceObjects replaces the upstream fields in the objects.yaml
-// content, between their marker comments. The payload line is parsed and
-// the key's value span located by decoder offsets, not string search:
-// the markers cannot live inside the blob (a literal block scalar parsed
-// downstream as JSON), and a plain-text splice would need hand-balanced
-// braces. Strict pairing (see markerPairs) makes the pairs disjoint and
-// ascending, so the output is built in one pass.
+// Replaces the upstream fields between their marker comments. The
+// payload line is parsed and the key's value span located by decoder
+// offsets, not string search: the markers cannot live inside the blob
+// (a literal block scalar parsed downstream as JSON), and a plain-text
+// splice would need hand-balanced braces. Strict pairing (see
+// markerPairs) makes the pairs disjoint and ascending, so the output is
+// built in one pass.
 func spliceObjects(content []byte, specs []spliceSpec) ([]byte, error) {
 	spans := scanLines(content)
 	pairs, err := markerPairs(content, spans, specs)
@@ -311,11 +297,11 @@ func spliceObjects(content []byte, specs []spliceSpec) ([]byte, error) {
 	return append(out, content[prev:]...), nil
 }
 
-// bindToDestination proves that a marker pair bounds its splice's
-// destination and returns the payload line index it owns. Both markers
-// must sit immediately outside the named ConfigMap's config.yaml block,
-// at the header key's own indentation — a marker indented deeper is
-// content of some other block scalar, not a comment.
+// Proves that a marker pair bounds its splice's destination and returns
+// the payload line index it owns. Both markers must sit immediately
+// outside the named ConfigMap's config.yaml block, at the header key's
+// own indentation — a marker indented deeper is content of some other
+// block scalar, not a comment.
 func bindToDestination(content []byte, spans []lineSpan, pair markerPair, dests map[cmRef]destLocation, spec spliceSpec) (int, error) {
 	loc, ok := dests[spec.dest]
 	if !ok {
@@ -344,21 +330,19 @@ func bindToDestination(content []byte, spans []lineSpan, pair markerPair, dests 
 	return loc.payload - 1, nil
 }
 
-// destLocation is where one ConfigMap's data.config.yaml block sits in
-// the raw file: the 1-based lines of its header ("config.yaml: |") and
-// its single payload line.
+// Where one ConfigMap's data.config.yaml block sits in the raw file: the
+// 1-based lines of its header ("config.yaml: |") and payload line.
 type destLocation struct {
 	header, payload int
 }
 
-// configYAMLDestinations maps each splice destination to the raw-file
-// location of its data.config.yaml. The exact layout is imposed on the
-// destinations the splice rewrites, not on every ConfigMap in the file —
-// a hand-maintained config.yaml in another shape is none of the splice's
-// business. Identity is still every ConfigMap's business: a destination
-// name carried by two ConfigMaps is ambiguous whether or not the second
-// copy holds a config.yaml, because the layer applies both definitions
-// in order under one field manager. The supported layout is exactly one:
+// Maps each splice destination to the raw-file location of its
+// data.config.yaml. The exact layout is imposed on the destinations the
+// splice rewrites, not on every ConfigMap in the file. Identity is still
+// every ConfigMap's business: a destination name carried by two
+// ConfigMaps is ambiguous whether or not the second copy holds a
+// config.yaml, because the layer applies both definitions in order
+// under one field manager. The supported layout is exactly one:
 //
 //	data:
 //	  # BEGIN UPSTREAM: repo@commit path (field)
@@ -446,10 +430,10 @@ func configYAMLDestinations(content []byte, spans []lineSpan, specs []spliceSpec
 	return locs, nil
 }
 
-// literalBlockLocation binds one config.yaml scalar to its raw lines.
-// Anything that does not match the one supported layout is an error
-// naming the ConfigMap — a destination the splice cannot see
-// byte-exactly is refused rather than guessed.
+// Binds one config.yaml scalar to its raw lines. Anything that does not
+// match the one supported layout is an error naming the ConfigMap —
+// a destination the splice cannot see byte-exactly is refused rather
+// than guessed.
 func literalBlockLocation(content []byte, spans []lineSpan, scalar *yaml.Node, ref cmRef) (destLocation, error) {
 	if scalar.Kind != yaml.ScalarNode || scalar.Style != yaml.LiteralStyle {
 		return destLocation{}, fmt.Errorf("the config.yaml data of the %s ConfigMap is not a literal block scalar; the splice supports exactly one JSON line in a literal block", ref)
@@ -471,9 +455,8 @@ func literalBlockLocation(content []byte, spans []lineSpan, scalar *yaml.Node, r
 	return destLocation{header: header, payload: payload}, nil
 }
 
-// mapValueUnique is like mapValue, but a mapping that carries the key
-// twice is an error — the walk could not tell which of the two the
-// splice manages. A nil mapping or a missing key is still no result.
+// Like mapValue, but a mapping that carries the key twice is an error —
+// the walk could not tell which of the two the splice manages.
 func mapValueUnique(mapping *yaml.Node, key string) (*yaml.Node, error) {
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
 		return nil, nil
@@ -491,7 +474,6 @@ func mapValueUnique(mapping *yaml.Node, key string) (*yaml.Node, error) {
 	return found, nil
 }
 
-// nodeString returns a scalar node's value, or "" for anything else.
 func nodeString(n *yaml.Node) string {
 	if n != nil && n.Kind == yaml.ScalarNode {
 		return n.Value
@@ -499,14 +481,13 @@ func nodeString(n *yaml.Node) string {
 	return ""
 }
 
-// lineSpan is one physical line of a file: the byte range [start, end),
-// excluding its line terminator.
+// One physical line of a file: the byte range [start, end), excluding
+// its line terminator.
 type lineSpan struct {
 	start, end int
 }
 
-// scanLines splits content into line spans. A trailing newline does not
-// produce a final empty line.
+// A trailing newline does not produce a final empty line.
 func scanLines(content []byte) []lineSpan {
 	var spans []lineSpan
 	start := 0
@@ -522,35 +503,33 @@ func scanLines(content []byte) []lineSpan {
 	return spans
 }
 
-// lineText returns one line's text without its terminator.
 func lineText(content []byte, span lineSpan) string {
 	return string(content[span.start:span.end])
 }
 
-// markerPair is one BEGIN/END UPSTREAM marker pair: the splice it
-// serves and the line indexes of its two marker lines.
+// One BEGIN/END UPSTREAM marker pair: the splice it serves and the line
+// indexes of its two marker lines.
 type markerPair struct {
 	spec       spliceSpec
 	begin, end int
 }
 
-// markerKey is the identity a marker pair is keyed by: the repo and the
-// field it bounds. The commit and path are deliberately not part of it —
-// a pin bump rewrites them.
+// The identity a marker pair is keyed by: the repo and the field it
+// bounds. The commit and path are deliberately not part of it — a pin
+// bump rewrites them.
 func markerKey(repo, field string) string {
 	return repo + " (" + field + ")"
 }
 
-// markerPairs parses the file's UPSTREAM markers under strict pairing
-// rules, returning the pairs in file order, each carrying the splice it
-// serves:
+// Parses the file's UPSTREAM markers under strict pairing rules,
+// returning the pairs in file order:
 //
 //   - a BEGIN marker must be closed by the very next marker line, its
 //     own END — no other marker may sit inside a pair, so a pair can
 //     never borrow another field's END, nest, or overlap;
-//   - a field with two pairs, a pair no splice manages, or a splice with
-//     no pair are all drift between the file and the tool, refused
-//     rather than spliced around;
+//   - a field with two pairs, a pair no splice manages, or a splice
+//     with no pair are all drift between the file and the tool,
+//     refused rather than spliced around;
 //   - a marker-shaped line that does not parse is an error, never a
 //     comment to skip.
 //
@@ -613,8 +592,7 @@ func markerPairs(content []byte, spans []lineSpan, specs []spliceSpec) ([]marker
 	return pairs, nil
 }
 
-// parseBeginMarker parses one BEGIN UPSTREAM marker line —
-// "# BEGIN UPSTREAM: repo@commit path (field)" — into its repo and
+// Parses "# BEGIN UPSTREAM: repo@commit path (field)" into its repo and
 // field. The commit and path are validated for presence but not
 // matched: a pin bump rewrites them, so a pair is identified by its
 // repo and field alone.
@@ -642,15 +620,14 @@ func parseBeginMarker(text string, line int) (repo, field string, err error) {
 	return repo, field, nil
 }
 
-// replaceTopLevelField replaces the value of one top-level key in a
-// single-line JSON object with args, leaving every other byte of the
-// line exactly as it was. The span is located with decoder input
-// offsets, not string search: the field's name or value could appear
-// inside other keys' values. The managed key must occur exactly once:
-// decoding into a map keeps the last of two same-named keys, so a
-// duplicated managed key would let the splice rewrite the occurrence
-// every reader ignores. When the key's decoded value already equals
-// args, the original bytes are retained.
+// Replaces one top-level key's value in a single-line JSON object with
+// args, leaving every other byte exactly as it was. The span is located
+// with decoder input offsets, not string search: the field's name or
+// value could appear inside other keys' values. The managed key must
+// occur exactly once: decoding into a map keeps the last of two
+// same-named keys, so a duplicated managed key would let the splice
+// rewrite the occurrence every reader ignores. When the key's decoded
+// value already equals args, the original bytes are retained.
 func replaceTopLevelField(line, field string, args map[string][]string) (string, error) {
 	dec := json.NewDecoder(strings.NewReader(line))
 	dec.UseNumber()
@@ -713,13 +690,12 @@ func replaceTopLevelField(line, field string, args map[string][]string) (string,
 	return line[:valueStart] + string(rendered) + line[valueEnd:], nil
 }
 
-// validateSplicedObjects is the shape validation no candidate passes
-// without: the spliced file decodes to exactly the same object set as
-// before the splice, every object's decoded content unchanged but the
-// managed argument maps. The decoded comparison is what catches a YAML
-// alias — the byte-range edit cannot see that a sibling key aliased to
-// the managed config.yaml changes with the splice; the before/after
-// decode can.
+// The shape validation no candidate passes without: the spliced file
+// decodes to exactly the same object set as before the splice, every
+// object's decoded content unchanged but the managed argument maps. The
+// decoded comparison is what catches a YAML alias — the byte-range edit
+// cannot see that a sibling key aliased to the managed config.yaml
+// changes with the splice.
 func validateSplicedObjects(before, after []byte, specs []spliceSpec) error {
 	beforeObjs, err := kube.DecodeManifests(bytes.NewReader(before))
 	if err != nil {
@@ -789,13 +765,13 @@ func validateSplicedObjects(before, after []byte, specs []spliceSpec) error {
 	return nil
 }
 
-// compareDestination enforces the one decoded change a splice may make
-// to its destination: the named argument map inside data.config.yaml.
-// Every other key in that JSON is compared as raw bytes, never decoded
-// into Go values — the blob's other fields are hand-maintained and may
-// carry numbers no Go float64 can represent. Everywhere else in the
-// object the whole decoded value must be unchanged, which is what
-// catches a sibling key aliased to the managed config.yaml.
+// Enforces the one decoded change a splice may make to its destination:
+// the named argument map inside data.config.yaml. Every other key in
+// that JSON is compared as raw bytes, never decoded into Go values —
+// the blob's other fields are hand-maintained and may carry numbers no
+// Go float64 can represent. Everywhere else the whole decoded value
+// must be unchanged, which is what catches a sibling key aliased to
+// the managed config.yaml.
 func compareDestination(before, after *unstructured.Unstructured, spec spliceSpec) error {
 	bBlob, bFound, err := unstructured.NestedString(before.Object, "data", "config.yaml")
 	if err != nil || !bFound || bBlob == "" {
@@ -863,9 +839,9 @@ func compareDestination(before, after *unstructured.Unstructured, spec spliceSpe
 	return nil
 }
 
-// blobKeys decodes one config.yaml blob into its top-level keys, each
-// value kept as raw JSON bytes: a hand-maintained number no Go float64
-// can represent must survive the comparison untouched.
+// Decodes one config.yaml blob into its top-level keys, each value kept
+// as raw JSON bytes: a hand-maintained number no Go float64 can
+// represent must survive the comparison untouched.
 func blobKeys(blob string) (map[string]json.RawMessage, error) {
 	var keys map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(blob), &keys); err != nil {
@@ -874,9 +850,8 @@ func blobKeys(blob string) (map[string]json.RawMessage, error) {
 	return keys, nil
 }
 
-// siblingDataDifference reports the object-level difference the
-// standard-equality check in compareDestination found, naming the data
-// key that differs — no recursive path walker needed.
+// Reports the object-level difference the standard-equality check in
+// compareDestination found, naming the data key that differs.
 func siblingDataDifference(bData, aData map[string]any, spec spliceSpec) error {
 	for _, k := range slices.Sorted(maps.Keys(bData)) {
 		afterValue, present := aData[k]
@@ -896,8 +871,6 @@ func siblingDataDifference(bData, aData map[string]any, spec spliceSpec) error {
 	return fmt.Errorf("the splice changed the decoded %s ConfigMap beyond its managed %q field outside its data", spec.dest, spec.field)
 }
 
-// objectRef renders an object reference for error messages:
-// "namespace/name" for namespaced objects, "name" otherwise.
 func objectRef(obj *unstructured.Unstructured) string {
 	if ns := obj.GetNamespace(); ns != "" {
 		return ns + "/" + obj.GetName()
@@ -905,8 +878,8 @@ func objectRef(obj *unstructured.Unstructured) string {
 	return obj.GetName()
 }
 
-// moduleRoot returns this module's root directory, wherever inside the
-// module the tool runs from, via `go env GOMOD`.
+// This module's root directory, wherever inside the module the tool runs
+// from, via `go env GOMOD`.
 func moduleRoot() (string, error) {
 	gomod, err := goOutput("env", "GOMOD")
 	if err != nil {
@@ -918,7 +891,6 @@ func moduleRoot() (string, error) {
 	return filepath.Dir(gomod), nil
 }
 
-// goOutput runs the go command and returns its trimmed stdout.
 func goOutput(args ...string) (string, error) {
 	cmd := exec.Command("go", args...)
 	var stdout, stderr bytes.Buffer
@@ -930,7 +902,6 @@ func goOutput(args ...string) (string, error) {
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-// excerpt renders a short, single-line excerpt of b for error messages.
 func excerpt(b []byte) string {
 	s := strings.Join(strings.Fields(string(b)), " ")
 	if len(s) > 200 {
@@ -939,8 +910,8 @@ func excerpt(b []byte) string {
 	return s
 }
 
-// writeFileIfChanged writes content to path only when it differs from
-// what is there, so regenerating in-sync content is a no-op.
+// Writes content to path only when it differs, so regenerating in-sync
+// content is a no-op.
 func writeFileIfChanged(path string, content []byte) (changed bool, err error) {
 	if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, content) {
 		return false, nil
@@ -951,7 +922,6 @@ func writeFileIfChanged(path string, content []byte) (changed bool, err error) {
 	return true, nil
 }
 
-// rawURL builds the raw-content URL for one file at one pinned commit.
 func rawURL(repo, commit, path string) string {
 	return "https://raw.githubusercontent.com/openshift/" + repo + "/" + commit + "/" + path
 }

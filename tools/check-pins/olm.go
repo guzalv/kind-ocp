@@ -18,82 +18,58 @@ import (
 
 // The OLM source: the pinned release's own published artifacts, read
 // the same way the olm layer reads them. GitHub release assets are
-// mutable — an asset can be replaced without touching its tag — so
-// the version pin alone binds nothing; the checker re-fetches the
-// pinned release's two manifest assets and hashes them against the
-// reviewed digest table (the same table the layer verifies every
-// cluster create against), reporting a same-tag digest change per
-// changed asset.
-//
-// A changed digest is drift only once the body proves it is the
-// release's manifest at all: on a mismatch the bytes are decoded
-// through the same manifest decoder the olm layer applies the assets
-// with, and a body that does not decode is an unknown result —
-// GitHub's asset CDN can answer 200 with an HTML maintenance page,
-// and hashing that would report a same-tag digest change that is
-// really an outage-shaped unknown.
+// mutable — an asset can be replaced without touching its tag — so the
+// version pin alone binds nothing; the checker re-fetches the release's
+// two manifest assets and hashes them against the reviewed digest table
+// (the same table the layer verifies every cluster create against). A
+// changed digest is drift only once the body decodes through the same
+// manifest decoder the olm layer applies: GitHub's asset CDN can answer
+// 200 with an HTML maintenance page, and hashing that would report a
+// same-tag digest change that is really an outage-shaped unknown.
 //
 // The configmap registry image is tracked with its release by two
-// signals. The version signal is the release's go.mod at the tag: it
-// names the operator-registry version the release builds against,
-// which is the tag the pinned image must carry — quay.io's tag
-// listings are never consulted (they answer "what is the newest tag",
-// which is not the question), and a go.mod naming anything but a
-// plain vX.Y.Z release tag is a shape change, never a mismatch. The
-// digest signal is the same-tag rule: the pinned tag's manifest on
-// the registry must still hash to the pinned digest — and must first
-// prove it is a manifest or manifest index at all, because a
-// registry error page behind a 200 is not the tag's record.
-//
-// The newest OLM release comes from the GitHub release listing —
-// the same determination the kind checker makes, so a date-ordered
-// or maintainer-designated "latest" pointer can never decide the
-// comparison. A version mismatch between the release's go.mod and
-// the pinned image's tag is its own drift kind, distinct from a
-// newer release: the pin being untied from its release says nothing
-// about which one moved.
+// signals. Version: the release's go.mod at the tag names the
+// operator-registry version, which is the tag the pinned image must
+// carry — quay.io's tag listings are never consulted ("what is the
+// newest tag" is not the question), and a go.mod naming anything but a
+// plain vX.Y.Z tag is a shape change, never a mismatch. Digest: the
+// pinned tag's manifest must still hash to the pinned digest, and must
+// first prove it is a manifest at all (a registry error page behind a
+// 200 is not the tag's record). A version mismatch between go.mod and
+// the image tag is its own drift kind, distinct from a newer release:
+// it says nothing about which one moved. The newest-release
+// determination is the kind checker's listing walk, never a
+// maintainer-designated "latest" pointer.
 const (
-	// olmReleasesAPI is the GitHub releases API base for OLM.
 	olmReleasesAPI = "https://api.github.com/repos/operator-framework/operator-lifecycle-manager/releases"
 
-	// olmAssetBase is the GitHub release-asset prefix the pinned
-	// release's manifest assets are fetched from — the same URLs the
-	// olm layer fetches. The download redirects to GitHub's
-	// release-asset CDN with signed query values, which the client's
-	// redirect policy handles.
+	// The download redirects to GitHub's release-asset CDN with signed
+	// query values, which the client's redirect policy handles.
 	olmAssetBase = "https://github.com/operator-framework/operator-lifecycle-manager/releases/download"
 
-	// olmRawBase serves the release's go.mod at the tag — the
-	// configmap registry image's version signal.
+	// Serves the release's go.mod at the tag — the configmap registry
+	// image's version signal.
 	olmRawBase = "https://raw.githubusercontent.com/operator-framework/operator-lifecycle-manager"
 
-	// olmOperatorRegistryModule is the module whose version in the
-	// release's go.mod names the configmap registry image's tag.
+	// The module whose version in the release's go.mod names the
+	// configmap registry image's tag.
 	olmOperatorRegistryModule = "github.com/operator-framework/operator-registry"
 
-	// olmCrdsFile and olmOlmFile are the pinned release's two
-	// manifest assets — the fixed file list the olm layer fetches and
-	// the reviewed digest table is keyed by.
+	// The fixed file list the olm layer fetches and the reviewed
+	// digest table is keyed by.
 	olmCrdsFile = "crds.yaml"
 	olmOlmFile  = "olm.yaml"
 
-	// configmapRegistryHost is the one registry the configmap
-	// registry image's tag is read from. The URL builder refuses a
-	// pin naming any other host structurally.
+	// The URL builder refuses a pin naming any other host structurally.
 	configmapRegistryHost = "quay.io"
 )
 
-// olmReleaseFiles is the pinned release's manifest asset list, in the
-// olm layer's own fetch order.
 var olmReleaseFiles = []string{olmCrdsFile, olmOlmFile}
 
-// olmHosts lists exactly the hosts the OLM check consults: GitHub's
-// release-asset download endpoint and its release-asset CDN (the
-// redirect target — a redirect to any other host is a visible
-// unknown, never a silent fetch), the releases API, raw content for
-// the release's go.mod, and the quay.io registry API for the
-// configmap registry image's tag (manifest reads do not redirect to
-// the blob CDN, so no *.quay.io entries are needed).
+// The release-asset CDN is the redirect target — a redirect to any
+// other host is a visible unknown, never a silent fetch. Manifest
+// reads do not redirect to the blob CDN, so no *.quay.io entries are
+// needed.
 var olmHosts = []string{
 	"github.com",
 	"release-assets.githubusercontent.com",
@@ -102,17 +78,14 @@ var olmHosts = []string{
 	"quay.io",
 }
 
-// checkOLM runs the OLM source check over the production reviewed
-// digest table. It returns an error only for broken repo-side pins,
-// which fail the run before any request is issued; every upstream
-// problem is an unknown result.
+// Error return means broken repo-side pins, which fail the run before
+// any request is issued; every upstream problem is an unknown result.
 func checkOLM(ctx context.Context, c *boundedClient) (result, error) {
 	return checkOLMAgainst(ctx, c, olm.ReviewedReleaseDigests())
 }
 
-// checkOLMAgainst is checkOLM with the reviewed-digest table as a
-// parameter, so the tests compare against caller-built tables the way
-// the olm package's own tests do — the production table binds the
+// checkOLM with the reviewed-digest table as a parameter, so the tests
+// compare against caller-built tables — the production table binds the
 // real release bytes, which the unit suite does not embed.
 func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]string) (result, error) {
 	pinnedVersion, ok := releaseTagVersion(olm.DefaultVersion)
@@ -129,8 +102,7 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 	}
 
 	var details []driftDetail
-	// A table missing one of the release's files is a broken constant;
-	// the refusal must fail the run before a request is issued — the
+	// A missing file fails the run before a request is issued — the
 	// olm layer's own fetch fails the same way.
 	for _, file := range olmReleaseFiles {
 		if _, ok := digests[file]; !ok {
@@ -143,10 +115,9 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 			return unknownResult("fetching OLM %s's %s: %v", olm.DefaultVersion, file, err), nil
 		}
 		if got := sha256HexOf(body); got != digests[file] {
-			// Prove the body is the release's manifest at all before
-			// reading a mismatch as drift — the asset CDN can answer
-			// 200 with an HTML maintenance page, and hashing that
-			// would report a digest change that is really an unknown.
+			// Prove the body decodes as a manifest before reading the
+			// mismatch as drift — the asset CDN can answer 200 with an
+			// HTML maintenance page.
 			if _, err := kube.DecodeManifests(bytes.NewReader(body)); err != nil {
 				return unknownResult("OLM %s's %s does not match its reviewed digest, and the response does not decode as the release's manifest — whatever the asset endpoint served is not the release's bytes, so the digest comparison is not a completed comparison", olm.DefaultVersion, file), nil
 			}
@@ -207,14 +178,11 @@ func checkOLMAgainst(ctx context.Context, c *boundedClient, digests map[string]s
 	return result{state: stateDrifted, details: details}, nil
 }
 
-// operatorRegistryVersion reads the operator-registry version out of
-// one OLM release's go.mod — the configmap registry image's version
-// signal. Only require directives are consulted (f.Require holds
-// requirements alone, so exclude and replace lines naming the module
-// cannot fabricate a signal), the requirements must agree, and the
-// named version must be a plain vX.Y.Z release tag — anything else
-// (a pre-release, a pseudo-version, a v2+ module path change) is a
-// shape change the checker reports as an unknown result, never drift.
+// Reads the operator-registry version out of one OLM release's go.mod.
+// Only require directives are consulted (exclude and replace lines
+// naming the module cannot fabricate a signal), the requirements must
+// agree, and the named version must be a plain vX.Y.Z release tag —
+// anything else is a shape change reported as unknown, never drift.
 func operatorRegistryVersion(gomod []byte) (string, error) {
 	f, err := modfile.Parse("go.mod", gomod, nil)
 	if err != nil {
@@ -240,11 +208,10 @@ func operatorRegistryVersion(gomod []byte) (string, error) {
 	return named, nil
 }
 
-// validateRegistryManifest and validDescriptorDigest are the registry
-// shape validation the digest resolution owns (internal/digestcheck),
-// aliased so the same-tag checks read the same rules — a 200 body
-// that is not a manifest or manifest index is unknown, never drift,
-// and the digest form is the one the enforcing pins carry.
+// Aliases of internal/digestcheck's registry shape validation, so the
+// same-tag checks read the same rules — a 200 body that is not a
+// manifest or manifest index is unknown, never drift, and the digest
+// form is the one the enforcing pins carry.
 func validateRegistryManifest(body []byte) error {
 	return digestcheck.ValidateManifest(body)
 }
@@ -253,11 +220,9 @@ func validDescriptorDigest(digest string) bool {
 	return digestcheck.ValidDescriptorDigest(digest)
 }
 
-// registryManifestURL builds the registry API URL that reads the
-// pinned configmap registry image's tag on quay.io — the one registry
-// the reviewed source policy consults. A pin naming any other host is
-// a broken pin the caller fails the run on, and a name whose path
-// carries empty, ".", or ".." segments is refused the same way.
+// A pin naming any other host is a broken pin the caller fails the run
+// on; a name whose path carries empty, ".", or ".." segments is refused
+// the same way.
 func registryManifestURL(name, tag string) (string, error) {
 	host, path, ok := strings.Cut(name, "/")
 	if !ok || host != configmapRegistryHost {
@@ -271,7 +236,6 @@ func registryManifestURL(name, tag string) (string, error) {
 	return "https://" + configmapRegistryHost + "/v2/" + path + "/manifests/" + tag, nil
 }
 
-// sha256HexOf returns the hex-encoded SHA-256 of b.
 func sha256HexOf(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])

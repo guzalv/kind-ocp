@@ -10,30 +10,24 @@
 // A reused cluster passes three pre-apply gates before anything is
 // applied. The first reads the live CatalogSource and refuses a
 // retained spec.image: the example's CatalogSource renders no image
-// (it serves committed bytes through its own pod and points
-// spec.address at it), and a server-side apply keeps whatever image
-// another manager left — one the pinned OLM would run its own
-// registry pod from, unpinned by this repo, while deleting catalog
-// pods by the label the example's serving pod carries. The second is
-// the binding gate: the catalog ConfigMap is immutable and the server
-// pod's immutable spec carries the stream's SHA-256, so a delivery
-// this run cannot verifiably bind to the bytes it assembled — a pin
-// bump, a same-version respin that keeps every name, a delivery
-// staged by an older shape, or a surviving install whose catalog is
-// gone — is refused with the delete-and-recreate remedy instead of
-// reported as converged. The third refuses a live Subscription
-// carrying a spec.config the rendered Subscription does not: OLM
-// injects a Subscription config into the operator Deployment —
-// replacing the CSV's env values by name (the Strimzi image maps are
-// such values) and injecting envFrom sources, volumes, and volume
-// mounts beside them — so the retained field is the one bypass of
-// every pin the waits check. The rollout wait then
-// proves the operator Deployment's effective runtime inputs — every
-// container's image, env, envFrom, and volume mounts, and the pod
-// spec's volumes — against the committed CSV's declaration, so a
-// Deployment still carrying an injection whose spec.config was
-// removed — OLM re-renders it away on its next CSV reconcile — cannot
-// pass as a converged rollout.
+// (it serves committed bytes through its own pod), and a server-side
+// apply keeps whatever image another manager left — one the pinned
+// OLM would run its own unpinned registry pod from, while deleting
+// catalog pods by the label the example's serving pod carries. The
+// second is the binding gate: the catalog ConfigMap is immutable and
+// the server pod's immutable spec carries the stream's SHA-256, so a
+// delivery this run cannot verifiably bind to the bytes it assembled
+// is refused with the delete-and-recreate remedy instead of reported
+// as converged. The third refuses a live Subscription carrying a
+// spec.config the rendered Subscription does not: OLM injects a
+// Subscription config into the operator Deployment — replacing the
+// CSV's env values by name and injecting envFrom sources, volumes,
+// and volume mounts beside them — so the retained field is the one
+// bypass of every pin the waits check. The rollout wait then proves
+// the operator Deployment's effective runtime inputs against the
+// committed CSV's declaration, so a Deployment still carrying an
+// injection whose spec.config was removed cannot pass as a converged
+// rollout.
 //
 // The catalog server carries the CO proof's gotchas whole
 // (internal/verify/compliance, PLAN §10): the ConfigMap subPath-mounted
@@ -44,10 +38,8 @@
 // health probe as the readiness the install waits on. The example's
 // catalog is self-assembled — its single channel entry names exactly
 // the CSV it embeds — so the resolution wait is tied to that CSV's
-// name, with none of the CO proof's channel-head fallback: a
-// currentCSV naming any other CSV (a leftover install from another
-// bundle on a reused cluster, or an assembly defect) fails the wait
-// naming both names, never installing something adjacent.
+// name: a currentCSV naming any other CSV (a leftover install, or an
+// assembly defect) fails the wait naming both names.
 //
 // Every wait is bounded by a fixed budget; a failure names the phase it
 // died in and leaves the cluster exactly as it is (kind-ocp delete
@@ -213,10 +205,9 @@ func install(ctx context.Context, opts Options, b budgets) error {
 	// The binding gate, before anything is applied: a reused catalog
 	// delivery must be verifiably bound to the bytes this run
 	// assembled, and a delivery that is gone entirely must have no
-	// install surviving beside it. The catalog ConfigMap's
-	// immutability means no apply can ever relabel an old snapshot as
-	// the current catalog — the two properties together make the waits
-	// below a proof rather than an observation of names.
+	// install surviving beside it. The ConfigMap's immutability plus
+	// the pod's immutable identity make the waits below a proof, not
+	// an observation of names.
 	bindingCtx, cancel := context.WithTimeout(ctx, b.preflight)
 	bindingErr := verifyCatalogBinding(bindingCtx, client, assembled)
 	cancel()

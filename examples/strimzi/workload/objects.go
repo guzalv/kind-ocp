@@ -176,18 +176,16 @@ func nodePool(cluster string) *unstructured.Unstructured {
 // live on its own target cluster (single replication: one broker) and
 // whose source is the source cluster's cross-cluster bootstrap
 // endpoint. The version rides the operator's own pinned
-// STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES map — the CSV maps the pins
-// package's Kafka version to the same digest the brokers run — so the
-// image is exactly the image the committed CSV pins. The source
-// connector's topic refresh is short because the readiness proof's
-// run-unique topic is created after the workload is Ready: the
-// operator's default (600 s) would make the proof wait ten minutes
-// for a topic the connector can discover in seconds. The offset-syncs
-// topic is pinned to the target: Kafka's default writes it on the
-// source cluster named for the target alias, so at N>2 every target's
-// connector would share one mapping topic on cluster 1 even though
-// their target offsets are independent; on its own target each
-// connector keeps its own.
+// STRIMZI_KAFKA_MIRROR_MAKER_2_IMAGES map, so the image is exactly
+// the image the committed CSV pins. The source connector's topic
+// refresh is short because the readiness proof's run-unique topic is
+// created after the workload is Ready: the operator's default (600 s)
+// would make the proof wait ten minutes for a topic the connector can
+// discover in seconds. The offset-syncs topic is pinned to the
+// target: Kafka's default writes it on the source cluster named for
+// the target alias, so at N>2 every target's connector would share
+// one mapping topic on cluster 1 even though their target offsets are
+// independent.
 func mirrorMaker2(sourceBootstrap string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": strimziAPIVersion,

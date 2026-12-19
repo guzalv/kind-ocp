@@ -11,19 +11,17 @@
 #   - Inputs are validated once, in the first run step, before any
 #     tool or third-party action runs: the prefix and state root
 #     are refused unless single-line (kind-ocp prints the state
-#     root unquoted — `state cleared under <root>` — and os errors
-#     carry paths verbatim), and go_version / kind_ocp_version are
-#     held to the version-token charset (setup-go logs the spec
-#     verbatim in its own step; go renders the module@version
-#     operand unquoted). Fixed messages, never the raw value.
+#     root unquoted, and os errors carry paths verbatim), and
+#     go_version / kind_ocp_version are held to the version-token
+#     charset (setup-go logs the spec verbatim in its own step; go
+#     renders the module@version operand unquoted). Fixed messages,
+#     never the raw value.
 #   - Tool diagnostics are inert in the runner's log whatever they
-#     quote: the runner parses workflow commands in two formats
-#     (modern `::name::` at a trimmed line start, legacy `##[name]`
-#     anywhere on a line — neither comparison is byte-wise), so
-#     every kind-ocp and go byte bound for the log passes lib.sh's
-#     ko_neutralize_log (every `#` backslash-escaped, every line
-#     given a fixed visible prefix), with tool exit statuses
-#     preserved.
+#     quote: the runner parses workflow commands as `::name::` at a
+#     trimmed line start and `##[name]` anywhere on a line, and
+#     neither comparison is byte-wise, so every byte bound for the
+#     log passes ko_neutralize_log (`#` escaped, fixed line
+#     prefix), with exit statuses preserved.
 #
 name: 'kind-ocp delete'
 description: >-
@@ -89,11 +87,10 @@ runs:
       run: |
         set -euo pipefail
         source "${ACTION_LIB:?ACTION_LIB is not set}"
-        # The single validation point (review round 6): what the
-        # delete step used to check inline is refused here, ahead
-        # of every tool and third-party action. The state-root
-        # check covers the caller's input; the default derived
-        # below is runner-controlled and safe by construction.
+        # The single validation point, ahead of every tool and
+        # third-party action; the later steps trust the inputs. The
+        # state-root check covers the caller's input; the default
+        # derived below is runner-controlled and safe by construction.
         ko_require_single_line prefix "${INPUT_PREFIX:-}"
         ko_require_single_line state_root "${INPUT_STATE_ROOT:-}"
         ko_require_version_token go_version "${INPUT_GO_VERSION:?go_version input is empty}"
@@ -110,8 +107,8 @@ runs:
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: ${{ inputs.go_version }}
-        # See the create action: caching against the caller's go.sum is
-        # pointless here, and the caller need not be a Go project.
+        # See the create action: caching against the caller's go.sum
+        # is pointless, and the caller need not be a Go project.
         cache: false
 
     - name: Install kind-ocp
@@ -126,9 +123,8 @@ runs:
         set -euo pipefail
         source "${ACTION_LIB:?ACTION_LIB is not set}"
         # Match the create action: the opt-in path reuses the
-        # repository's root install.sh pinned to the exact tag, and
-        # a verification failure is a hard gate with no source-install
-        # fallback; go install remains the default.
+        # repository's root install.sh pinned to the exact tag, with
+        # no source-install fallback; go install remains the default.
         install_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp-bin"
         # Same resolution as the validate step.
         kind_ocp_version="$(ko_resolve_version kind_ocp_version "${INPUT_KIND_OCP_VERSION:-}" "${ACTION_VERSION_FILE:?ACTION_VERSION_FILE is not set}")"
@@ -160,8 +156,7 @@ runs:
         state_root="${INPUT_STATE_ROOT:-${RUNNER_TEMP:?RUNNER_TEMP is not set}/kind-ocp}"
         # --config '' pins the lookup off: cleanup must not depend on
         # whatever KIND_OCP_CONFIG the calling workflow carries.
-        # kind-ocp's diagnostics (the raw state root, paths in os
-        # errors) reach the log only through the sanitizer; its exit
-        # status is preserved (absent clusters and state are not
-        # errors — kind-ocp's own idempotency).
+        # kind-ocp's diagnostics reach the log only through the
+        # sanitizer; absent clusters and state are not errors —
+        # kind-ocp's own idempotency.
         ko_run_tool kind-ocp delete --config '' --prefix "${INPUT_PREFIX:?prefix input is required}" --state-root "$state_root"

@@ -16,56 +16,36 @@ import (
 	"github.com/stackrox/kind-ocp/internal/verify/stackrox"
 )
 
-// The digest-existence gate (review P1-1): every registry image
-// digest pinned under internal/ must resolve, by digest, against its
-// registry in the same run — a pin whose bytes are gone is not a
-// staleness signal but breakage: every workload that must pull it
-// fails, exactly the way the origin CI tag garbage-collections of
-// 2026-12 killed creates between daily runs. The states and the
-// classification are internal/digestcheck's — the same resolution
-// create's preflight runs, so the gate and the probe cannot disagree
-// — and this file holds the gate's boundary: which refs the table
-// carries, and what each state means for the report.
+// The digest-existence gate: every registry image digest pinned under
+// internal/ must resolve, by digest, against its registry in the same
+// run — a pin whose bytes are gone is breakage, not staleness: every
+// workload that must pull it fails, exactly the way the origin CI tag
+// garbage-collections of 2026-12 killed creates between daily runs.
+// The states and classification are internal/digestcheck's — the same
+// resolution create's preflight runs, so the gate and the probe cannot
+// disagree. Resolvable requires a proven manifest or manifest index
+// (a registry can answer 200 with an error document, and that is
+// unknown, not existence); not-anonymously-pullable fails every create
+// because kind nodes pull anonymously. Missing and
+// not-anonymously-pullable fail the run (main.go's fail-loud pass);
+// drift and unknown stay advisory.
 //
-//   - resolvable: the registry serves a manifest for the digest (200,
-//     proven a manifest or manifest index — a registry can answer 200
-//     with an error document, and that is unknown, not existence);
-//   - missing: the registry answers 404 / manifest unknown;
-//   - not-anonymously-pullable: 401/403 even after the anonymous
-//     token handshake — the token grants no pull action, and kind
-//     nodes pull anonymously, so the pin fails every create anyway;
-//   - unknown: the registry could not be consulted (network, 5xx,
-//     429) — advisory, like every other unknown.
-//
-// Missing and not-anonymously-pullable fail the run (main.go's
-// fail-loud pass); drift and unknown stay advisory.
-//
-// Boundary: the gate covers the digest references internal/ deploys
-// or derives provenance from. The tag-provenance manifest-list
-// digest that remains (the kube-rbac-proxy sidecar's
-// KubeRbacProxyImageListDigest) stays on the advisory same-tag
-// check's path — it records where a tag's content came from, nothing
-// pulls it, and its death is already reported as drift when the tag
-// is re-published.
-//
+// Boundary: the gate covers the digest references internal/ deploys or
+// derives provenance from. The one tag-provenance manifest-list digest
+// that remains (kube-rbac-proxy's KubeRbacProxyImageListDigest) stays
+// on the advisory same-tag check's path — nothing pulls it, and its
+// death is already reported as drift when the tag is re-published.
 // Every ref is validated before any request is issued: a malformed
 // pin, or a pin on a registry outside the three the resolution reads,
-// is a broken repo-side pin and fails the run before the network is
-// touched — the same refusal discipline the other registry reads
-// hold.
+// fails the run before the network is touched.
 
-// pinnedImage is one digest-pinned image reference the gate resolves:
-// where the pin lives (for the failure message) and the reference
-// itself.
 type pinnedImage struct {
 	what string // the layer and constant that hold the pin
 	ref  string // the digest-pinned image reference
 }
 
-// existenceTargets is every digest-pinned registry image under
-// internal/, read from the code that enforces each pin — the single
-// source, so a new pin lands here only by editing the enforcing
-// constant's package into this table.
+// Every digest-pinned registry image under internal/, read from the
+// code that enforces each pin — the single source.
 func existenceTargets() []pinnedImage {
 	targets := []pinnedImage{
 		{what: "internal/payload (TrackedPayload)", ref: payload.TrackedPayload},
@@ -94,31 +74,24 @@ func existenceTargets() []pinnedImage {
 	return targets
 }
 
-// existenceHosts lists exactly the hosts the existence gate consults:
-// the three registries' API hosts and docker.io's separate token
-// endpoint. quay.io and ghcr.io serve their own tokens.
+// The three registries' API hosts and docker.io's separate token
+// endpoint; quay.io and ghcr.io serve their own tokens.
 var existenceHosts = []string{"quay.io", "ghcr.io", "registry-1.docker.io", "auth.docker.io"}
 
-// checkImageDigests runs the existence gate over the production pin
-// table. It returns an error only for broken repo-side pins; every
-// upstream problem classifies the target (unknown is a classification,
-// not a failure of the run).
+// Error return means broken repo-side pins; every upstream problem
+// classifies the target (unknown is a classification, not a failure).
 func checkImageDigests(ctx context.Context, c *boundedClient) (result, error) {
 	return checkImageDigestsAgainst(ctx, c, existenceTargets())
 }
 
-// checkImageDigestsAgainst is checkImageDigests with the target table
-// as a parameter, so the tests run the states against small fixture
-// tables — the production refs address registry bytes the unit suite
-// cannot embed.
+// checkImageDigests with the target table as a parameter, so the tests
+// run the states against small fixture tables.
 func checkImageDigestsAgainst(ctx context.Context, c *boundedClient, targets []pinnedImage) (result, error) {
 	if len(targets) == 0 {
 		return result{}, fmt.Errorf("the existence gate's target table carries no pins — every registry image digest under internal/ would go unchecked")
 	}
-	// Every ref is parsed and its registry checked before any fetch:
-	// a malformed pin, or a pin on a registry the resolution holds no
-	// handshake constants for, fails the run before a request exists
-	// to issue.
+	// A malformed pin, or a pin on a registry the resolution holds no
+	// handshake constants for, fails the run before a request exists.
 	for _, target := range targets {
 		_, _, auth, err := digestcheck.PinnedDigestURL(target.ref)
 		if err != nil {

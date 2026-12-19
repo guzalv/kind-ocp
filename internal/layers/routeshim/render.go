@@ -27,9 +27,7 @@ import (
 // lives in openshift-ingress-operator because that is where the
 // platform-objects layer applies the IngressController the domain is
 // read from; the namespace is created if absent so the binding has a
-// home even in a custom profile that runs this layer without
-// platform-objects (the hostless-Route refusal that follows is the
-// defined behavior, not a broken one).
+// home even in a custom profile without platform-objects.
 const (
 	controllerNamespace = "route-shim"
 	controllerName      = "route-shim-controller"
@@ -39,22 +37,18 @@ const (
 	controllerContainerName = "controller"
 	domainReadNamespace     = "openshift-ingress-operator"
 
-	// domainRoleName is the domain-read Role's and RoleBinding's
-	// name, distinct from the watched-namespace pair's: watched
-	// namespaces may legitimately include the domain-read namespace
-	// itself, and the two Roles then coexist there instead of
-	// colliding on one name (one object cannot carry two rule sets,
-	// and the drift check would fail both readings of it).
+	// domainRoleName is the domain-read Role's and RoleBinding's name,
+	// distinct from the watched-namespace pair's: a watched namespace
+	// may legitimately include the domain-read namespace, and the two
+	// Roles then coexist there instead of colliding on one name.
 	domainRoleName = controllerName + "-domain"
 
 	// envWatchedNamespaces is the Deployment wiring the controller
 	// reads its scope from; the assets package pins the same name.
 	envWatchedNamespaces = "ROUTE_SHIM_WATCHED_NAMESPACES"
 
-	// healthPort is the controller's readiness endpoint.
-	healthPort = int32(8081)
-	// servePort is the self-test workload's port (serve mode).
-	servePort = int32(8080)
+	healthPort = int32(8081) // the controller's readiness endpoint
+	servePort  = int32(8080) // the self-test workload's port (serve mode)
 )
 
 // defaultWatchedNamespace is the Kubernetes default namespace: the
@@ -69,8 +63,7 @@ const defaultWatchedNamespace = "default"
 // builds with, so the controller compiles with the toolchain that
 // tests it. It is this layer's own pin, independent of scc-admission's
 // (same value today, bumpable alone). Bump it together with go.mod's
-// Go version; the image tag derives from the rendered Dockerfile, so a
-// bump rolls the image.
+// Go version; a bump rolls the image.
 const DefaultBuilderImage = "docker.io/library/golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280"
 
 // probeResponseBody is what the controller's serve mode answers with;
@@ -205,11 +198,11 @@ func domainRoleBindingObject() *unstructured.Unstructured {
 }
 
 // deployment renders the controller Deployment. imagePullPolicy Never
-// fails loudly (ErrImageNeverPull) if the load did not happen, instead
-// of pulling whatever a registry serves under the name. Unlike the
-// scc-admission webhook, the pod mounts its ServiceAccount token: the
-// controller's whole job is talking to the apiserver. It still runs
-// unprivileged, read-only, with every capability dropped.
+// fails loudly (ErrImageNeverPull) if the load did not happen,
+// instead of pulling whatever a registry serves under the name. Unlike
+// the scc-admission webhook, the pod mounts its ServiceAccount token:
+// the controller's whole job is talking to the apiserver. It still
+// runs unprivileged, read-only, with every capability dropped.
 func deployment(s settings, imageRef string) *unstructured.Unstructured {
 	labels := map[string]string{"app": controllerName}
 	runAsNonRoot := true

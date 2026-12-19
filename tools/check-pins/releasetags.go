@@ -22,99 +22,62 @@ import (
 	"github.com/stackrox/kind-ocp/internal/layers/olm"
 )
 
-// The release-tag digest coverage (wishlist item 1, gap a): consumers
-// pin released versions through the action's kind_ocp_version input,
-// but the existence gate above reads only the checked-out tree —
-// v0.4.2's dead machine-config digest was invisible while the
-// v0.4.3-defaults self-test stayed green, and consumers pinned to the
-// dead tag got hard create failures with no warning. This phase
-// discovers the PUBLISHED releases from the GitHub API at run time
-// (the daily job's checkout is shallow and tagless) and scans ONLY
-// the latest — the highest MAJOR.MINOR.PATCH among the published
-// releases' tags, drafts and prereleases excluded (a tag is pushed
-// before its release is built, validated, and published,
-// docs/maintenance.md "Release binaries", so a tag awaiting
-// publication must not displace the release a consumer can pin),
-// compared numerically per component (owner decision 2026-12-17):
-// for an older tag the only
-// reaction to a dead digest is retiring the release, and retirement
-// breaks pipelines that may still work — consumers keep old tags
-// alive by overriding dead pins with live digests (docs/reference.md,
-// "Configuration"), and every old-tag remedy (upgrade, override) is
-// consumer-driven. The latest release is the escape hatch every
-// remedy points at, so its pins are the ones the nightly verifies
-// loudly. The scan extracts the tag's digest-pinned image references
-// from its own non-test Go source, resolves them through the shared
-// internal/digestcheck resolution deduplicated within the tag, and
-// reports one entry naming tag, source file, and digest.
+// The release-tag digest coverage: consumers pin released versions
+// through the action's kind_ocp_version input, but the existence gate
+// reads only the checked-out tree, so a dead digest in a published tag
+// would surface as consumer create failures with no warning. This
+// phase discovers the PUBLISHED releases from the GitHub API at run
+// time (the daily job's checkout is shallow and tagless) and scans
+// ONLY the latest — the highest MAJOR.MINOR.PATCH among published
+// tags, drafts and prereleases excluded (a tag is pushed before its
+// release is published, docs/maintenance.md "Release binaries").
+// Latest-only is an owner decision: an old tag's only reaction to a
+// dead digest is retiring the release, which breaks pipelines that may
+// still work; every old-tag remedy (upgrade, override a dead pin with
+// a live digest) points at the latest release, so its pins are the
+// ones the nightly verifies loudly.
 //
 // The scan is a string-literal scan — the same boundary the main-tree
 // gate holds: go/scanner yields string literals and skips comments,
-// and the pattern requires a registry host, so bare names (the kind
-// node image, which kind itself fails fast on), bare provenance
-// digests, and references in comments or test files stay out. Three
-// shapes are read: the complete host/repo@sha256:<64hex> literal; the
-// pin tables' floating/digest pair (monitoring's and compliance's
-// ImagePin, capitalized or the lowercase spelling the oldest tags'
-// catalog tool used), whose floating tag and digest split across two
-// literals the literal pattern cannot see — the pair is rendered
+// and the pattern requires a registry host, so bare names, bare
+// provenance digests, and references in comments or test files stay
+// out. Three shapes are read: the complete host/repo@sha256:<64hex>
+// literal; the pin tables' floating/digest pair, whose tag and digest
+// split across two literals the literal pattern cannot see, rendered
 // exactly the way the pin table's own DigestRef renders it; and the
-// OLM release's reviewed olm.yaml digest, which the tag's source
-// freezes without ever naming the image its bytes deploy — mapped to
-// that image as olmManifestImagePins records it. Nothing else is
-// evaluated, and both module eras are covered uniformly: the scan
-// reads literals, never the module path.
+// reviewed olm.yaml digest, which the tag's source freezes without
+// naming the image its bytes deploy — mapped to that image as
+// olmManifestImagePins records it.
 //
-// Missing and not-anonymously-pullable in the scanned tag fail the
-// run (main.go's fail-loud pass), exactly like the checked-out tree's
-// pins. Everything uncheckable is advisory: a tag whose tarball or
-// registry could not be read reports unknown with the reason, and a
-// rate-limited GitHub API reads unknown too — the coverage is a
-// check, never a refusal, and the tool edits nothing. A malformed
-// reference inside a released tag is historical fact, not a broken
-// tool constant: it reports unknown as well, never a structural
-// failure.
-//
-// Endpoints: api.github.com lists the published releases (one request
-// per page of 100; the repository's releases fit one) and
-// codeload.github.com serves the scanned tag's tarball outside the
-// API's per-IP request budget. Both address the canonical
-// stackrox/kind-ocp home, never a remote, so a renamed or redirected
-// origin cannot move the coverage.
+// Missing and not-anonymously-pullable in the scanned tag fail the run
+// (main.go's fail-loud pass), exactly like the checked-out tree's
+// pins. Everything uncheckable is advisory: an unreadable tag or
+// registry, a rate-limited GitHub API, or a malformed reference inside
+// a released tag (historical fact, not a broken tool constant) all
+// report unknown — the coverage is a check, never a refusal. Both
+// GitHub endpoints address the canonical stackrox/kind-ocp home, so a
+// renamed origin cannot move the coverage.
 
 const (
-	// kindOCPReleasesAPI is the GitHub releases API base for
-	// stackrox/kind-ocp: the listing names the PUBLISHED releases
-	// whose tags the coverage selects the latest from — never the
-	// Git tags, which exist before their release is published.
+	// The listing names the PUBLISHED releases, never the Git tags,
+	// which exist before their release is published.
 	kindOCPReleasesAPI = "https://api.github.com/repos/stackrox/kind-ocp/releases"
-	// kindOCPTarballURL serves one tag's source tarball (the tag is
-	// appended).
-	kindOCPTarballURL = "https://codeload.github.com/stackrox/kind-ocp/tar.gz/refs/tags/"
+	kindOCPTarballURL  = "https://codeload.github.com/stackrox/kind-ocp/tar.gz/refs/tags/"
 )
 
 // releaseTagName matches one published release's tag: v-prefixed
-// plain semver, the shape of all eleven releases today and the form
-// the repository's VERSION file carries. The listing walk has
-// already excluded drafts and prereleases by flag; a pre-release or
-// build-suffixed tag_name would stay out besides, and covering one is
-// an owner decision for the day it appears.
+// plain semver, the form the repository's VERSION file carries.
+// Drafts and prereleases are already excluded by flag; a pre-release or
+// build-suffixed tag_name stays out besides.
 var releaseTagName = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
-// pinnedRefLiteral matches one full digest-pinned image reference
-// inside a Go string literal: a registry host carrying a dot (an
-// optional port), at least one repository path segment, an optional
-// riding tag in the pullers' grammar, and a bare sha256 digest in the
-// lowercase hex the resolution itself accepts. The host's dot is what
-// keeps bare names and library images out; the digest's shape keeps
-// provenance digests and shorter hashes out.
+// The host's dot keeps bare names and library images out; the digest's
+// shape keeps provenance digests and shorter hashes out.
 var pinnedRefLiteral = regexp.MustCompile(`[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9.-]+(?::[0-9]+)?(?:/[a-zA-Z0-9._-]+)+(?::[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127})?@sha256:[0-9a-f]{64}`)
 
-// releaseTagHosts lists exactly the hosts the coverage consults: the
-// two GitHub endpoints and the three registries' API and token hosts
-// (quay.io and ghcr.io serve their own tokens). One allowlist for the
-// whole phase — the phase builds its own client, so it widens no
-// other entry's allowlist.
+// One allowlist for the whole phase — it builds its own client, so it
+// widens no other entry's allowlist (quay.io and ghcr.io serve their
+// own tokens).
 var releaseTagHosts = []string{"api.github.com", "codeload.github.com", "quay.io", "ghcr.io", "registry-1.docker.io", "auth.docker.io"}
 
 // releaseTagEnforcing and releaseTagBump are the report lines the
@@ -124,18 +87,14 @@ const releaseTagEnforcing = "the latest published release's own source tree — 
 
 const releaseTagBump = "remedy: a new kind-ocp release, which re-pins what died and moves the scan to it (released tags never move, ruleset 29674398) — this entry covers the latest tag only, the one every remedy points at; an older tag's dead digests are recorded knowledge (docs/maintenance.md), and a consumer pinned to one upgrades or overrides the dead pin with a live digest (docs/reference.md, 'Configuration'); the checked-out tree's own pins stay under the internal/ existence entry"
 
-// pinnedRefLocation is one extracted pin: the repository-relative
-// file whose source holds it, and the reference as written.
 type pinnedRefLocation struct {
 	file string
 	ref  string
 }
 
-// checkReleaseTagPins runs the release-tag coverage and returns the
-// single report entry for the latest released tag. It never fails
-// the run by itself: discovery, tarball, and upstream trouble all
-// classify unknown, and only the fail-loud pass in main.go reads the
-// missing and not-anonymously-pullable details.
+// Never fails the run by itself: discovery, tarball, and upstream
+// trouble all classify unknown; only the fail-loud pass in main.go
+// reads the missing and not-anonymously-pullable details.
 func checkReleaseTagPins(ctx context.Context, transport http.RoundTripper) []entry {
 	c := newBoundedClient(transport, releaseTagHosts...)
 	tag, err := discoverLatestReleaseTag(ctx, c)
@@ -146,22 +105,18 @@ func checkReleaseTagPins(ctx context.Context, transport http.RoundTripper) []ent
 		return []entry{releaseTagUncheckable("no canonical-semver release tag was discovered among the published releases, so no tag's pin set is covered")}
 	}
 	pins, err := extractTagPins(ctx, c, tag)
-	// One resolution per unique reference within the tag, keyed by
-	// the canonical spelling so a riding tag cannot double-read.
+	// One resolution per unique reference within the tag.
 	verdicts := make(map[string]refVerdict)
 	return []entry{releaseTagEntry(ctx, c, tag, pins, err, verdicts)}
 }
 
-// refVerdict is one reference's resolution, shared by every file
-// that names it in the scanned tag.
 type refVerdict struct {
 	resolution digestcheck.Resolution
 	reason     string // unknown: why
 	err        error  // a malformed reference: no request was issued
 }
 
-// resolveRef resolves ref once per scanned tag, memoized in verdicts
-// by the reference's canonical spelling.
+// Resolves ref once per scanned tag, memoized by canonical spelling.
 func resolveRef(ctx context.Context, c *boundedClient, ref string, verdicts map[string]refVerdict) refVerdict {
 	key := ref
 	if canon, err := digestcheck.CanonicalRef(ref); err == nil {
@@ -176,7 +131,6 @@ func resolveRef(ctx context.Context, c *boundedClient, ref string, verdicts map[
 	return v
 }
 
-// releaseTagEntry aggregates one tag's pin set into its report entry.
 func releaseTagEntry(ctx context.Context, c *boundedClient, tag string, pins []pinnedRefLocation, readErr error, verdicts map[string]refVerdict) entry {
 	e := entry{
 		name:      "pinned image digest existence (released tag " + tag + ")",
@@ -202,10 +156,9 @@ func releaseTagEntry(ctx context.Context, c *boundedClient, tag string, pins []p
 		v := resolveRef(ctx, c, loc.ref, verdicts)
 		switch {
 		case v.err != nil:
-			// A malformed reference in a released tag: historical
-			// fact, reported as unknown — never a structural
-			// failure the way a malformed pin in the checked-out
-			// tree is.
+			// Historical fact in a released tag, reported as unknown —
+			// never a structural failure the way a malformed pin in the
+			// checked-out tree is.
 			unknowns = append(unknowns, driftDetail{kind: driftUnreachableDigest, text: fmt.Sprintf("%s: %s could not be classified: %v", what, loc.ref, v.err)})
 		case v.resolution == digestcheck.Missing:
 			missing = append(missing, driftDetail{kind: driftMissingDigest, text: fmt.Sprintf("%s: %s no longer resolves — the registry answers that the manifest is unknown (404): every workload that must pull it fails, and a create pinned to %s via kind_ocp_version that deploys this pin pulls it", what, loc.ref, tag)})
@@ -233,8 +186,7 @@ func releaseTagEntry(ctx context.Context, c *boundedClient, tag string, pins []p
 	return e
 }
 
-// releaseTagFailureState picks the failing state and its reason line:
-// missing outranks not-anonymously-pullable, matching the existence
+// Missing outranks not-anonymously-pullable, matching the existence
 // gate's aggregation.
 func releaseTagFailureState(missing, unpullable, unknowns []driftDetail, resolved, total int) (state, string) {
 	state := stateUnpullable
@@ -245,9 +197,8 @@ func releaseTagFailureState(missing, unpullable, unknowns []driftDetail, resolve
 		resolved, total, len(missing), len(unpullable), len(unknowns))
 }
 
-// releaseTagUncheckable is the single entry the report carries when
-// no tag could be covered at all — discovery itself failed. Advisory:
-// the run fails only through its own dead digests, never here.
+// The single entry when no tag could be covered at all: advisory — the
+// run fails only through its own dead digests, never here.
 func releaseTagUncheckable(reason string) entry {
 	return entry{
 		name:      "pinned image digest existence (latest released tag)",
@@ -258,33 +209,21 @@ func releaseTagUncheckable(reason string) entry {
 	}
 }
 
-// discoverLatestReleaseTag returns the tag of the repository's LATEST
-// PUBLISHED release from the GitHub API, or "" when the published
-// releases carry no canonical-semver tag. The walk assumes nothing
-// about the listing's order: the best tag is tracked by version and
-// returned after the final page. Drafts and prereleases stay out: the
-// release procedure pushes a tag before its release is built,
-// validated, and published (docs/maintenance.md, "Release binaries"),
-// so a tag awaiting publication must not displace the release a
-// consumer can pin through kind_ocp_version — the published listing,
-// never the Git tags and never the latest-release endpoint (whose
-// order proves nothing about the semantic maximum), is the record.
+// The tag of the repository's LATEST PUBLISHED release, or "" when
+// the published releases carry no canonical-semver tag. The walk
+// assumes nothing about the listing's order: the best tag is tracked
+// by version and returned after the final page. The published listing
+// — never the Git tags and never the latest-release endpoint, whose
+// order proves nothing about the semantic maximum — is the record,
+// because a tag is pushed before its release is published.
 //
-// The best tag is the highest candidate compared with golang.org/x/
-// mod/semver — numeric per component, never lexicographic (v0.10.0
-// outranks v0.9.0) and never through int (a component past int's
-// range still compares; an Atoi-based triple would silently drop
-// v18446744073709551616.0.0 behind v0.4.4). A candidate needs the
+// Comparison is golang.org/x/mod/semver: numeric per component, never
+// lexicographic (v0.10.0 outranks v0.9.0) and never through int (a
+// component past int's range still compares). A candidate needs the
 // plain tag shape and canonical semver both: the listing regex admits
 // zero-padded names like v00.4.4, which semver.IsValid skips, so the
-// same version cannot win by spelling. Duplicates are inert — the
-// strict greater-than never displaces an equal version — and a tie
-// between distinct names cannot occur: canonical semver spells each
-// version exactly one way.
-//
-// Any upstream trouble is an error the caller turns into the
-// uncheckable entry; a listing still full at the page bound is an
-// error too, because a truncated listing cannot prove the latest.
+// same version cannot win by spelling. A listing still full at the
+// page bound is an error: a truncated listing cannot prove the latest.
 func discoverLatestReleaseTag(ctx context.Context, c *boundedClient) (string, error) {
 	latest := ""
 	for page := 1; page <= maxListingPages; page++ {
@@ -292,12 +231,11 @@ func discoverLatestReleaseTag(ctx context.Context, c *boundedClient) (string, er
 		if err != nil {
 			return "", err
 		}
-		// A listing page is the reviewed API's shape only as a JSON
-		// array of release objects; the JSON literal null decodes
-		// into a nil slice without an error and would end the walk
-		// early, so a nil slice is refused too. An entry omitting a
-		// flag is not the reviewed shape either — reading the
-		// omission as false would fabricate a published release.
+		// The JSON literal null decodes into a nil slice without an
+		// error and would end the walk early, so a nil slice is refused
+		// too; an entry omitting a flag is not the reviewed shape
+		// either — reading the omission as false would fabricate a
+		// published release.
 		var listed []githubRelease
 		if err := json.Unmarshal(body, &listed); err != nil || listed == nil {
 			return "", fmt.Errorf("the release listing page is not a JSON array")
@@ -323,9 +261,8 @@ func discoverLatestReleaseTag(ctx context.Context, c *boundedClient) (string, er
 	return "", fmt.Errorf("the release listing is longer than %d pages of %d releases: a truncated listing cannot prove the latest", maxListingPages, releasesPerPage)
 }
 
-// extractTagPins downloads one tag's tarball and extracts its pin
-// set. A download or tarball failure is an error the caller turns
-// into the tag's unknown reason; the coverage then stays advisory.
+// A download or tarball failure is an error the caller turns into the
+// tag's unknown reason.
 func extractTagPins(ctx context.Context, c *boundedClient, tag string) ([]pinnedRefLocation, error) {
 	body, err := c.get(ctx, kindOCPTarballURL+tag)
 	if err != nil {
@@ -334,18 +271,14 @@ func extractTagPins(ctx context.Context, c *boundedClient, tag string) ([]pinned
 	return extractPinnedRefs(ctx, body)
 }
 
-// releaseTagDecompressLimit bounds the decompressed bytes one
-// tarball may expand to: the HTTP cap bounds only the compressed
-// body, so a gzip stream that expands past this limit is refused as
-// unreadable and the tag reports unknown.
+// The HTTP cap bounds only the compressed body, so the decompressed
+// stream gets its own hard limit; past it, the tag reports unknown.
 const releaseTagDecompressLimit = 256 << 20
 
-// extractPinnedRefs scans one gzipped source tarball for full
-// digest-pinned image references in its non-test Go source. The
-// result is sorted by file, then reference, and deduplicated per
-// (file, reference) — the same reference in two files is two report
-// lines; the same reference twice in one file is one. The walk
-// honors ctx between entries.
+// Scans one gzipped source tarball for digest-pinned references in its
+// non-test Go source. Sorted by file then reference, deduplicated per
+// (file, reference): the same reference in two files is two report
+// lines, twice in one file is one.
 func extractPinnedRefs(ctx context.Context, tarball []byte) ([]pinnedRefLocation, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(tarball))
 	if err != nil {
@@ -381,8 +314,7 @@ func extractPinnedRefs(ctx context.Context, tarball []byte) ([]pinnedRefLocation
 			return nil, fmt.Errorf("reading %s from the tarball: %w", hdr.Name, err)
 		}
 		// The tarball's entries carry the "<repo>-<version>/" prefix;
-		// the report names the repository-relative path, and the tag
-		// already names the tree.
+		// the report names the repository-relative path.
 		file := hdr.Name
 		if i := strings.IndexByte(file, '/'); i >= 0 {
 			file = file[i+1:]
@@ -404,20 +336,14 @@ func extractPinnedRefs(ctx context.Context, tarball []byte) ([]pinnedRefLocation
 	return out, nil
 }
 
-// pairDigestValue matches the Digest field's value in the pin
-// tables' Floating/Digest pair: a bare full sha256 digest.
 var pairDigestValue = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// olmManifestImagePins maps the reviewed olm.yaml digest a released
-// tag's olm layer freezes to the operator image those verified bytes
-// deploy. The tag's Go source pins the release by manifest digests
-// alone — the image its Deployments run never appears as a literal —
-// so the literal scan cannot see it. The current tree mirrors that
-// image as olm.DefaultOperatorImage, and the OLM source check
-// verifies the manifest still hashes to the reviewed digest in the
-// same run: a tag freezing the same digest deploys the same image.
-// Nothing is fetched from the tag's bytes beyond its tarball, and no
-// historical code runs.
+// Maps the reviewed olm.yaml digest a released tag's olm layer freezes
+// to the operator image those verified bytes deploy: the tag's source
+// pins the release by manifest digest alone — the image its
+// Deployments run never appears as a literal — and the OLM source
+// check verifies the manifest still hashes to that digest in the same
+// run, so a tag freezing the same digest deploys the same image.
 //
 // shortcut: only the default release's olm.yaml digest is mapped; when
 // DefaultVersion moves, carry the superseded digest→image pair here so
@@ -426,31 +352,26 @@ var olmManifestImagePins = map[string]string{
 	olm.ReviewedReleaseDigests()[olmOlmFile]: olm.DefaultOperatorImage,
 }
 
-// pinnedRefsInSource extracts every full digest-pinned image
-// reference from one Go source file. Three shapes: the complete
-// host/repo@sha256:<64hex> string literal; the pin tables'
-// Floating/Digest pair (monitoring's and compliance's ImagePin, or
-// the lowercase spelling the oldest tags' catalog tool used), whose
-// floating tag and digest split across two literals the literal
-// pattern cannot see; and the reviewed OLM manifest digest mapped to
-// its verified operator image. go/scanner yields string literals as
-// tokens and skips comments (mode 0), so a reference in a comment can
-// never reach the pattern, and a released tag's source tokenizes —
-// the scan is extraction, not compilation, and the scanner recovers
-// past lexical errors on its own.
+// Extracts every digest-pinned image reference from one Go source
+// file: full host/repo@sha256:<64hex> literals, pin-table
+// Floating/Digest pairs, and the OLM manifest digests mapped above.
+// go/scanner yields string literals as tokens and skips comments
+// (mode 0), so a reference in a comment can never reach the pattern,
+// and the scanner recovers past lexical errors on its own — the scan
+// is extraction, not compilation.
 func pinnedRefsInSource(src []byte) []string {
 	fset := token.NewFileSet()
 	file := fset.AddFile("", -1, len(src))
 	var s scanner.Scanner
 	s.Init(file, src, nil, 0)
 	var refs []string
-	// expectField is the pin-table field key whose value the next
-	// string literal holds; any token but the key-value colon clears
-	// it, so only a floating or digest field key can open a slot.
+	// The pin-table field key whose value the next string literal
+	// holds; only a field key followed by its key-value colon opens a
+	// slot.
 	var expectField string
-	// floating is the pending Floating value of an unterminated pair,
-	// cleared at every composite literal's opening brace so a pair can
-	// only form inside the single literal that holds both fields.
+	// The pending Floating value of an unterminated pair, cleared at
+	// every composite literal's opening brace so a pair can only form
+	// inside the single literal that holds both fields.
 	var floating string
 	for {
 		_, tok, lit := s.Scan()
@@ -460,9 +381,9 @@ func pinnedRefsInSource(src []byte) []string {
 		switch tok {
 		case token.IDENT:
 			expectField = ""
-			// Both spellings of the pair fields open the same slot: the
-			// tables are capitalized today, the oldest tags' catalog
-			// tool spelled them lowercase.
+			// Both spellings open the same slot: the tables are
+			// capitalized today, the oldest tags' catalog tool spelled
+			// them lowercase.
 			switch lit {
 			case "Floating", "floating":
 				expectField = "Floating"
@@ -483,8 +404,8 @@ func pinnedRefsInSource(src []byte) []string {
 				continue
 			}
 			// A complete literal is scanned whatever field key
-			// precedes it: a full reference under a floating or
-			// digest key is still a pin.
+			// precedes it: a full reference under a floating or digest
+			// key is still a pin.
 			refs = append(refs, pinnedRefLiteral.FindAllString(value, -1)...)
 			if image, ok := olmManifestImagePins[value]; ok {
 				refs = append(refs, image)
@@ -504,13 +425,11 @@ func pinnedRefsInSource(src []byte) []string {
 	}
 }
 
-// pairRef renders one pin-table pair as the immutable reference the
-// released tag's own DigestRef deploys: the floating tag cut, the
-// digest appended. ok is false when no Floating value is pending, the
-// digest is not a full sha256, or the rendered reference is not the
-// full host/repo@sha256:<64hex> shape the literal scan itself
-// requires — so a stray pair-shaped struct or a malformed historical
-// pin cannot steer a probe.
+// Renders one pin-table pair as the immutable reference the released
+// tag's own DigestRef deploys. ok is false when the rendered reference
+// is not the full host/repo@sha256:<64hex> shape the literal scan
+// itself requires — so a stray pair-shaped struct or a malformed
+// historical pin cannot steer a probe.
 func pairRef(floating, digest string) (string, bool) {
 	if floating == "" || !pairDigestValue.MatchString(digest) {
 		return "", false

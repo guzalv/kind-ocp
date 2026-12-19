@@ -30,10 +30,10 @@ import (
 // b64 PEM-encodes the way Secret data carries it.
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
-// TestClusterOperatorHealth pins the health criterion the review
-// round asked for: Available=True is not enough — Degraded must be
-// explicitly False. An absent or Unknown Degraded is not health, and
-// neither is silence about availability.
+// TestClusterOperatorHealth pins the health criterion: Available=True
+// is not enough — Degraded must be explicitly False. An absent or
+// Unknown Degraded is not health, and neither is silence about
+// availability.
 func TestClusterOperatorHealth(t *testing.T) {
 	cond := func(name, status string) map[string]any {
 		return map[string]any{"type": name, "status": status, "reason": "Because", "message": "why"}
@@ -534,10 +534,9 @@ func TestVerifyFollowsTheImageOverride(t *testing.T) {
 	}
 }
 
-// The review round's P2, as a Verify-level regression: a ClusterOperator
-// whose Degraded condition is absent or Unknown FAILs the check, and
-// the probe never runs against a cluster whose health was not
-// verified.
+// A ClusterOperator whose Degraded condition is absent or Unknown
+// FAILs the check, and the probe never runs against a cluster whose
+// health was not verified.
 func TestVerifyFailsWhenDegradedIsAbsentOrUnknown(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -700,15 +699,12 @@ func TestVerifyRefusesToProbeAReplacedCluster(t *testing.T) {
 	}
 }
 
-// The security round's cleanup finding, as a Verify-level regression:
-// a caller that cancels after the fixture namespace's create has
+// A caller that cancels after the fixture namespace's create has
 // succeeded must not strand the namespace. The cancellation lands
 // while the fixture Service's create is being served — the namespace
 // create has fully returned by then — so the contract proof fails on
 // the canceled context, and the cleanup must still delete the
-// namespace under its own detached, bounded context. Under the old
-// inherited-cancellation cleanup this test fails twice over: the
-// error names the cleanup failure, and the namespace stays.
+// namespace under its own detached, bounded context.
 func TestVerifyCleansUpWhenTheCallerCancelsAfterTheCreate(t *testing.T) {
 	api := newFakeAPIServer(t)
 	api.healthy(t)

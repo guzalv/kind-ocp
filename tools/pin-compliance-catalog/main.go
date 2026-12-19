@@ -55,8 +55,7 @@ func main() {
 }
 
 // run is one whole regeneration: it owns the pinned crane's private
-// workspace for the run — created first, removed by a deferred cleanup,
-// so every path out of the run removes it.
+// workspace for the run — created first, removed by a deferred cleanup.
 func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()

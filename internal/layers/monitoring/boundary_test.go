@@ -10,9 +10,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// The boundary probe's retryability: the open-boundary exit code is
-// the one refusal the convergence loop re-probes; every other exit —
-// a held boundary's 0 included — is final.
+// Only the open-boundary exit code is re-probed by the convergence
+// loop; every other exit — a held boundary's 0 included — is final.
 func TestVerdictRetryabilitySeparatesTheOpenBoundary(t *testing.T) {
 	cases := []struct {
 		exitCode int32
@@ -31,10 +30,10 @@ func TestVerdictRetryabilitySeparatesTheOpenBoundary(t *testing.T) {
 	}
 }
 
-// The convergence loop: an open boundary is re-probed until it
-// holds, a broken instrument fails on its first refusal, and the
-// budget ends the re-probes carrying the last open-boundary verdict
-// — never a bare context error, which certifies nothing.
+// The convergence loop: an open boundary is re-probed until it holds, a
+// broken instrument fails on its first refusal, and the ended budget
+// returns the last open-boundary verdict — never a bare context error,
+// which certifies nothing.
 func TestBoundaryConvergenceLoop(t *testing.T) {
 	oldProbe, oldPause := probeOnce, boundaryReprobePause
 	t.Cleanup(func() { probeOnce, boundaryReprobePause = oldProbe, oldPause })

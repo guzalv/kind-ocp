@@ -6,23 +6,16 @@ import "github.com/stackrox/kind-ocp/internal/payload"
 // operator is the real openshift service-ca-operator at a full
 // 40-hex commit, and its image is the OKD/SCOS payload's
 // service-ca-operator component digest: both derive from the tracked
-// release payload's image-references (docs/PLAN.md §17's branch (d),
-// the 2026-12-15 decision), which map the component to its source
-// commit and its quay.io/okd/scos-content image. The pairing is
-// cryptographically bound by the check-pins deployed-image binding
-// entry: the graph names the tracked version's node, the node's
-// payload digest resolves, its image-references name this commit and
-// this image digest, and the deployed pin must equal the component —
-// current means bound, not merely resolvable. Released payload
-// digests are immutable by construction, so the same-tag
-// garbage-collection hazard of the origin CI era cannot recur; the
-// digest-existence gate still watches resolvability daily. To bump,
-// follow the newer-payload detector's drift report: re-derive the
-// commit and digest from the new payload's image-references,
-// re-fetch the sources at the new commit, re-render the operator
-// asset, re-scan the new image's executable
-// (docs/maintenance.md's service-ca procedure), and review the
-// resulting diff like any vendored content.
+// release payload's image-references (docs/PLAN.md §17 branch (d)),
+// and the pairing is bound by the check-pins deployed-image binding
+// entry. Released payload digests are immutable by construction, so
+// the same-tag garbage-collection hazard of the origin CI era cannot
+// recur; the digest-existence gate still watches resolvability daily.
+// To bump, follow the newer-payload detector's drift report: re-derive
+// the commit and digest from the new payload's image-references,
+// re-fetch the sources, re-render the asset, re-scan the new image's
+// executable (docs/maintenance.md), and review the diff like any
+// vendored content.
 const (
 	// OperatorRepo is the repository behind the rendered manifests:
 	// openshift's own service-ca-operator (renamed from
@@ -30,66 +23,47 @@ const (
 	OperatorRepo = "github.com/openshift/service-ca-operator"
 
 	// OperatorCommit pins OperatorRepo at the OKD payload's
-	// service-ca-operator component commit (the image-references
-	// io.openshift.build.commit.id of the 5.0.0-okd-scos.10
-	// scos-release payload, probed 2026-12-15). Every source under
+	// service-ca-operator component commit. Every source under
 	// manifests/sources is this commit's bytes, and every digest in
 	// SourceDigests was computed from them.
 	OperatorCommit = "ed872ba14b615ca5726ae90e987268877a0b0b20"
 
 	// OperatorImage is the digest-pinned image both the operator and
 	// its operand run: the operand is the same image's `controller`
-	// subcommand (the CONTROLLER_IMAGE env the operator's render
-	// substitutes), so one digest pins both. It is the tracked
-	// payload's service-ca-operator component — a single-arch
-	// linux/amd64 manifest in quay.io/okd/scos-content, anonymously
-	// pullable (verified live 2026-12-15: a 200 manifest read with
-	// the anonymous token; the OCP 5.0.4 payload's own components
-	// deny anonymous reads, which is why branch (d) exists). A
-	// single-manifest digest pulls on any node: natively on amd64
-	// (this machine and the CI runners), under binfmt emulation on
-	// arm64, where the rollout waits must show the pods Ready or
-	// fail naming.
-	//
-	// The executable's toolchain and module findings are recorded in
-	// PLAN §17's re-pin record; every repin re-scans it
-	// (docs/maintenance.md).
+	// subcommand, so one digest pins both. It is the tracked payload's
+	// service-ca-operator component — a single-arch linux/amd64
+	// manifest in quay.io/okd/scos-content, anonymously pullable
+	// (verified 2026-12-15; the OCP payload's own components deny
+	// anonymous reads, which is why branch (d) exists). A
+	// single-manifest digest pulls on any node: natively on amd64,
+	// under binfmt emulation on arm64. The executable's toolchain and
+	// module findings are recorded in PLAN §17's re-pin record; every
+	// repin re-scans it.
 	OperatorImage = "quay.io/okd/scos-content@sha256:e830d67b8e4aaf7192384552afda182f0d427ff124aa956903929146edb2e0e8"
 
-	// UpstreamFloatingImage is the image reference the pinned
-	// commit's Deployment carries in both places it appears — the
-	// container image and the CONTROLLER_IMAGE env. The render pins
-	// exactly these two occurrences to OperatorImage and refuses any
-	// other count, so an upstream change to the ref's shape fails
-	// the build instead of silently floating.
+	// UpstreamFloatingImage is the image reference the pinned commit's
+	// Deployment carries in both places it appears — the container
+	// image and the CONTROLLER_IMAGE env. The render pins exactly
+	// these two occurrences and refuses any other count.
 	UpstreamFloatingImage = "quay.io/openshift/origin-service-ca-operator:v4.0"
 
 	// PayloadVersion is the version the layer's ClusterVersion status
-	// and FeatureGate status entry carry. The operator's startup
-	// blocks on library-go's FeatureGateAccess until a FeatureGate/
-	// cluster status entry matches the version the ClusterVersion
-	// status reports — both are written under this one constant so
-	// they cannot drift apart. One source with the machine-config
-	// layer's pin — internal/payload's Version — because both layers
-	// write the same version-keyed FeatureGate entry, and the
-	// deployed operators carry the tracked payload's own version
-	// string.
+	// and FeatureGate status entry carry — both written under this one
+	// constant so they cannot drift apart, and the same source as the
+	// machine-config layer's pin (internal/payload's Version), because
+	// both layers write the same version-keyed FeatureGate entry.
 	PayloadVersion = payload.Version
 
 	// ServiceCASCRDName is the servicecas CRD the operator's
-	// pre-required ServiceCA CR needs. The openshift-api-crds layer
-	// owns the CRD (its CRDSources table, digest-pinned against the
-	// same openshift/api commit go.mod pins); the layer's preflight
-	// reads it by this name and refuses to run before it is
-	// Established, so a missing platform layer fails in seconds with
-	// the reason, not at the asset apply.
+	// pre-required ServiceCA CR needs; the openshift-api-crds layer
+	// owns it, and the layer's preflight refuses to run before it is
+	// Established.
 	ServiceCASCRDName = "servicecas.operator.openshift.io"
 )
 
 // SourceDigests is the SHA-256 of every committed source manifest,
 // keyed by its file name under manifests/sources. The render test
-// pins the committed bytes against this table — a hand-edit or a
-// bad re-fetch fails the build, not a create run — and the weekly
+// pins the committed bytes against this table, and the weekly
 // staleness check re-reads the pinned commit's bytes against it, so
 // a pin bumped without re-fetching the sources is reported, not
 // silently honored. A bump of OperatorCommit re-fetches the sources

@@ -2,10 +2,9 @@ package serviceca
 
 // The contract checks: everything the layer asserts about the bytes
 // the service-ca mints, verified cryptographically — a certificate
-// that chains to the published CA, SANs that are exactly the two
-// service DNS names, a key that pairs with the certificate, and an
-// injected CA bundle that is the published CA. Existence checks alone
-// would prove nothing about who signed what.
+// chaining to the published CA, exact SANs, a key that pairs with the
+// certificate, an injected bundle that is the published CA. Existence
+// checks alone would prove nothing about who signed what.
 
 import (
 	"crypto/tls"
@@ -18,8 +17,7 @@ import (
 )
 
 // servingCertSecretAnnotation and cabundleInjectionAnnotation are the
-// two halves of the annotation contract, named here for the checks
-// that read them.
+// two halves of the annotation contract.
 const (
 	servingCertSecretAnnotation = "service.beta.openshift.io/serving-cert-secret-name"
 	cabundleInjectionAnnotation = "service.beta.openshift.io/inject-cabundle"
@@ -27,8 +25,7 @@ const (
 
 // expectedSANs returns the DNS names the operand's issuer puts on a
 // ClusterIP service's certificate: the two service DNS names, short
-// and cluster-local (the operand's certSubjectsForService with the
-// dnsSuffix it is started with, "cluster.local"). A headless service
+// and cluster-local (dnsSuffix "cluster.local"). A headless service
 // would add the pod wildcards; the check's Service is ClusterIP.
 func expectedSANs(service, namespace string) []string {
 	return []string{
@@ -40,16 +37,12 @@ func expectedSANs(service, namespace string) []string {
 // verifyServingSecret checks one minted serving secret against the
 // published CA: the certificate parses as a chain whose first cert is
 // the serving certificate and whose remaining certs are the published
-// CA (the issuer writes the leaf followed by its issuing CA, so
-// clients with a stale bundle still trust it), the leaf's SAN set is
-// exactly the two expected service DNS names and nothing else (no IP,
-// email, or URI SANs, and not a CA certificate itself — a CA offered
-// as the serving leaf is refused, not trusted because it verifies),
-// it is inside its validity window and usable for server auth, it
-// chains to the published CA (a verified x509 path to a CA in the
-// bundle that is distinct from the leaf — not mere byte existence,
-// and not the leaf anchoring itself), and the private key pairs with
-// the leaf's public key.
+// CA (the issuer writes the leaf followed by its issuing CA), the
+// leaf's SAN set is exactly the two service DNS names and nothing
+// else (and not a CA certificate itself), it is in-window and usable
+// for server auth, it chains to the published CA through a verified
+// x509 path to a CA distinct from the leaf — and the private key
+// pairs with the leaf's public key.
 func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace string) error {
 	chain, err := parseCerts(crtPEM, "tls.crt")
 	if err != nil {
@@ -80,8 +73,7 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace 
 	if err := verifyServingPath(leaf, published, now, expectedSANs(service, namespace)[0]); err != nil {
 		return fmt.Errorf("the certificate does not chain to the published CA: %w", err)
 	}
-	// tls.X509KeyPair pairs tls.key with tls.crt's first certificate
-	// (the leaf), in every key form the operand writes, without this
+	// tls.X509KeyPair pairs tls.key with tls.crt's leaf without this
 	// package owning key parsing.
 	if _, err := tls.X509KeyPair(crtPEM, keyPEM); err != nil {
 		return fmt.Errorf("tls.key does not pair with the certificate: %w", err)
@@ -90,10 +82,10 @@ func verifyServingSecret(crtPEM, keyPEM, caBundlePEM []byte, service, namespace 
 }
 
 // verifyInjectedBundle checks the bundle the injector wrote into the
-// annotated ConfigMap: it parses as a certificate bundle, it is the
-// published CA (the same certificate set, compared by DER), and it
-// anchors the serving certificate through a verified x509 path to a
-// CA distinct from the leaf — the two halves of the contract meeting.
+// annotated ConfigMap: it is the published CA (the same certificate
+// set, compared by DER) and it anchors the serving certificate
+// through a verified x509 path — the two halves of the contract
+// meeting.
 func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte, service, namespace string) error {
 	injected, err := parseCerts(injectedPEM, "the injected service-ca.crt bundle")
 	if err != nil {
@@ -119,12 +111,8 @@ func verifyInjectedBundle(injectedPEM, publishedPEM, crtPEM []byte, service, nam
 // VerifyKeypairChain checks a TLS keypair against the CA bundle its
 // signer published — the chain-only form of the path policy below,
 // for consumers that hold a minted secret and its signer's bundle but
-// verify no service name: tls.X509KeyPair pairs tls.key with tls.crt's
-// leaf (in every key form the operand writes, without the caller
-// owning key parsing), and the leaf must chain through a verified x509
-// path to a CA in the bundle distinct from it. The compliance proof is
-// the consumer; the layer's own contract check verifies the service
-// name too and uses verifyServingSecret.
+// verify no service name. The compliance proof is the consumer; the
+// layer's own contract check verifies the service name too.
 func VerifyKeypairChain(crtPEM, keyPEM, caBundlePEM []byte) error {
 	pair, err := tls.X509KeyPair(crtPEM, keyPEM)
 	if err != nil {
@@ -139,15 +127,12 @@ func VerifyKeypairChain(crtPEM, keyPEM, caBundlePEM []byte) error {
 
 // verifyServingPath runs the x509 path verification of the serving
 // leaf against a bundle and requires the verified path to end at a CA
-// in the bundle that is distinct from the leaf. A non-empty dnsName is
-// verified against the leaf's SANs as part of the path verification;
-// an empty one is chain-only. The distinct-CA requirement is
-// load-bearing: Go accepts a one-certificate path when the leaf itself
-// sits in the trust pool — no signature check, the pool cert is the
-// anchor — so a bundle whose certificate is the serving leaf would
-// otherwise anchor itself. The signer the operand mints is a real CA
-// (IsCA, BasicConstraintsValid — library-go's CA template), so
-// requiring a CA root costs the genuine bundle nothing.
+// in the bundle that is distinct from the leaf. The distinct-CA
+// requirement is load-bearing: Go accepts a one-certificate path when
+// the leaf itself sits in the trust pool — no signature check — so a
+// bundle whose certificate is the serving leaf would otherwise anchor
+// itself. The signer the operand mints is a real CA, so requiring a
+// CA root costs the genuine bundle nothing.
 func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now time.Time, dnsName string) error {
 	for _, cert := range bundle {
 		if cert.Equal(leaf) {
@@ -175,8 +160,8 @@ func verifyServingPath(leaf *x509.Certificate, bundle []*x509.Certificate, now t
 }
 
 // parseCerts parses every PEM certificate in body, in order. What
-// names the body in errors; a body carrying PEM blocks that are not
-// certificates, or certificates that do not parse, is refused.
+// names the body in errors; non-certificate PEM blocks and
+// unparseable certificates are refused.
 func parseCerts(body []byte, what string) ([]*x509.Certificate, error) {
 	var certs []*x509.Certificate
 	rest := body

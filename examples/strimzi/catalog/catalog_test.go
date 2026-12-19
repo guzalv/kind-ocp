@@ -244,8 +244,7 @@ func TestValidateManifestsCarriesTheDeclaredDeployments(t *testing.T) {
 // refusal across every field the validator reads: a floating
 // reference in a relatedImage, the deployment image, an init
 // container image, or an image-map env value fails the validation —
-// including the reference whose digest was stripped entirely, the
-// shape the punctuation-guessing extraction used to drop silently.
+// including the reference whose digest was stripped entirely.
 func TestValidateManifestsRefusesAFloatingReference(t *testing.T) {
 	kafka := strimizipins.KafkaVersion + "=" + strimizipins.KafkaImage
 	for _, tc := range []struct {

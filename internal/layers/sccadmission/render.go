@@ -53,30 +53,26 @@ const (
 	webhookBinary    = "/scc-admission-webhook"
 	secretCAKey      = "ca.crt"
 	envRunAsUserName = "SCC_RUN_AS_USER" // the env the webhook reads its UID from
-)
 
-// webhookMutatePath and webhookPort are the admission route the
-// registration and the Service must agree on; one pair of constants
-// feeds both renders and the drift check.
-const (
+	// webhookMutatePath and webhookPort are the admission route the
+	// registration and the Service must agree on; one pair of constants
+	// feeds both renders and the drift check.
 	webhookMutatePath = "/mutate"
 	webhookPort       = int32(443)
 )
 
 // The layer's default settings. The default watched namespace is
-// deliberately generic: it exists so the default configuration still
-// carries a namespace the live probe can mutate — proving admission
-// end to end out of the box — without naming any consumer's
-// namespace. The service-ca layer's operand namespace is not part of
-// the default: decodeSettings appends it when the applied
-// composition includes the service-ca layer, so an override that
-// drops it cannot wedge the operand's rollout.
+// deliberately generic: the default configuration still carries a
+// namespace the live probe can mutate — proving admission end to end
+// out of the box — without naming any consumer's namespace. The
+// service-ca layer's operand namespace is not part of the default:
+// decodeSettings appends it when the composition includes the
+// service-ca layer.
 const (
 	defaultWatchedNamespace = "scc-probe"
 	defaultRunAsUser        = int64(1001)
 )
 
-// defaultWatchedNamespaces is the default watchedNamespaces list.
 var defaultWatchedNamespaces = []string{defaultWatchedNamespace}
 
 // DefaultBuilderImage is the pinned builder stage of the webhook
@@ -100,10 +96,9 @@ func serviceDNSNames() []string {
 }
 
 // namespaceObjects renders the namespaces the layer owns: the webhook's
-// own plus every watched namespace, created if absent. A namespace that
-// leaves the configured list is left in place, merely unwatched — the
-// layer never deletes a namespace, which may hold a consumer's
-// workloads.
+// own plus every watched namespace. A namespace that leaves the
+// configured list is left in place, merely unwatched — the layer never
+// deletes a namespace, which may hold a consumer's workloads.
 func namespaceObjects(s settings) []*unstructured.Unstructured {
 	objs := []*unstructured.Unstructured{namespaceObject(webhookNamespace)}
 	for _, ns := range s.WatchedNamespaces {
@@ -123,12 +118,11 @@ func namespaceObject(name string) *unstructured.Unstructured {
 }
 
 // deployment renders the webhook Deployment. imagePullPolicy Never
-// fails loudly (ErrImageNeverPull) if the load did not happen, instead
-// of pulling whatever a registry serves under the name. The pod
-// template carries tlsFingerprint, the roll trigger for a changed
-// secret. The webhook runs unprivileged and without a ServiceAccount
-// token: it never calls the Kubernetes API, so the default token would
-// be a live cluster credential nothing uses.
+// fails loudly (ErrImageNeverPull) if the load did not happen,
+// instead of pulling whatever a registry serves under the name. The
+// webhook runs unprivileged and without a ServiceAccount token: it
+// never calls the Kubernetes API, so the default token would be a
+// live cluster credential nothing uses.
 func deployment(s settings, imageRef, tlsFingerprint string) *unstructured.Unstructured {
 	labels := map[string]string{"app": webhookDeployment}
 	runAsNonRoot := true
@@ -308,8 +302,7 @@ func registrationDriftProblems(mwc *admissionregv1.MutatingWebhookConfiguration,
 		problems = append(problems, fmt.Sprintf("the %s webhook's rules are %+v, want exactly pod CREATE in the core group (namespaced pods): a drifted rule mutates operations or resources the layer never asked for", webhookName, wh.Rules))
 	}
 
-	// The entry must route to the layer's own service: a re-routed
-	// registration sends the admission calls somewhere else.
+	// The entry must route to the layer's own service.
 	if svc := wh.ClientConfig.Service; svc == nil || svc.Name != webhookService || svc.Namespace != webhookNamespace ||
 		svc.Path == nil || *svc.Path != webhookMutatePath || svc.Port == nil || *svc.Port != webhookPort {
 		problems = append(problems, fmt.Sprintf("the %s webhook does not route to the layer's service %s/%s at %s, want it to: a re-routed registration sends the admission calls somewhere else", webhookName, webhookNamespace, webhookService, webhookMutatePath))
@@ -532,11 +525,11 @@ const probeRetryInterval = time.Second
 
 // createProbePod sends one probe pod create as exactly one wire POST.
 // client-go retries 5xx/429-with-Retry-After automatically, and Go's
-// http.Client follows a 307/308 by re-sending the original POST;
-// either replay can commit after the deletion-confirming read,
-// leaving a pod behind a passing probe. The create therefore borrows
-// the layer's no-redirect clientset with retries disabled; reads and
-// deletes keep the typed methods.
+// http.Client follows a 307/308 by re-sending the original POST; either
+// replay can commit after the deletion-confirming read, leaving a pod
+// behind a passing probe. The create therefore borrows the layer's
+// no-redirect clientset with retries disabled; reads and deletes keep
+// the typed methods.
 func createProbePod(ctx context.Context, cs kubernetes.Interface, namespace string, pod *corev1.Pod) (*corev1.Pod, error) {
 	var created corev1.Pod
 	err := cs.CoreV1().RESTClient().Post().
@@ -556,26 +549,21 @@ func createProbePod(ctx context.Context, cs kubernetes.Interface, namespace stri
 // with a UID injected. Every attempt sends its create as exactly one
 // wire POST under a name retained beforehand, stamped with a fresh
 // ownership token; a create whose outcome is unknown is resolved by
-// that name and token before any next attempt — a pod carrying this
-// attempt's token is adopted, every other answer settles nothing (a
-// create still in flight can commit after the read), so the probe
+// that name and token before any next attempt — only a pod carrying
+// this attempt's token settles it, every other answer settles nothing
+// (a create still in flight can commit after the read), so the probe
 // fails naming the pod instead of retrying under a fresh name.
 // AlreadyExists is the one self-settling failure: a refused create
 // never commits. Nothing is deleted without ownership confirmed by
 // the token, and every deletion is preconditioned on the observed
 // UID. The budget counts as ended by the clock as well as the
-// context: the cancellation can lag the deadline while client-go's
-// rate limiter already refuses a past-deadline request as an ordinary
-// error, and that artifact must not displace the observation already
-// recorded.
+// context: client-go's rate limiter refuses a past-deadline request
+// as an ordinary error, and that artifact must not displace the
+// observation already recorded.
 func awaitMutation(ctx context.Context, cs kubernetes.Interface, imageRef, namespace string) (pod *corev1.Pod, attempts int, err error) {
 	deadline, hasDeadline := ctx.Deadline()
 	started := time.Now()
 	var lastProblem string
-	// budgetGone reports whether the probe's budget is over. The clock
-	// decides too: the context's cancellation can lag its deadline,
-	// while client-go's rate limiter already refuses a past-deadline
-	// request as an ordinary error.
 	budgetGone := func() bool {
 		return ctx.Err() != nil || (hasDeadline && !time.Now().Before(deadline))
 	}
@@ -591,10 +579,10 @@ func awaitMutation(ctx context.Context, cs kubernetes.Interface, imageRef, names
 				lastProblem = fmt.Sprintf("creating the probe pod: %v", createErr)
 			}
 			if !apierrors.IsAlreadyExists(createErr) {
-				// A failed create is not proof nothing was created:
-				// the request can have persisted or still commit
-				// after the failure. Resolve by name and token before
-				// any next attempt.
+				// A failed create is not proof nothing was created: the
+				// request can have persisted or still commit after the
+				// failure. Resolve by name and token before any next
+				// attempt.
 				created, err = resolveCreate(ctx, cs, namespace, name, token)
 				if err != nil {
 					if !budgetGone() {
@@ -615,11 +603,10 @@ func awaitMutation(ctx context.Context, cs kubernetes.Interface, imageRef, names
 					return nil, attempts, fmt.Errorf("giving up on the admission probe after %d attempts: %w; the last attempt could not be resolved: %w (last observation: %s)", attempts, cause, err, lastProblem)
 				}
 			}
-			// AlreadyExists settles itself: the API refused the create onto
-			// a held name, a refused create never commits, and the next
-			// attempt goes under a fresh name — decided on the POST's own
-			// response, never a later read, which cannot prove what a
-			// pending create will do.
+			// AlreadyExists settles itself: a refused create never
+			// commits, and the next attempt goes under a fresh name —
+			// decided on the POST's own response, never a later read,
+			// which cannot prove what a pending create will do.
 		}
 		if created != nil {
 			if created.Spec.SecurityContext != nil && created.Spec.SecurityContext.RunAsUser != nil {
@@ -664,12 +651,12 @@ const probeResolveTimeout = 5 * time.Second
 // name the attempt retained. Exactly one outcome settles it: the name
 // held by a pod carrying this attempt's token, returned for the caller
 // to treat exactly as a create's response. Every other outcome is an
-// error naming the pod, because none proves the create did not commit:
-// a free name can be landed on by a create still in flight after the
-// read, and a foreign holder can go away and let it land — or be this
-// attempt's own pod with its token stripped by admission, so it is
-// never deleted. The caller fails the probe rather than retrying
-// under a fresh name.
+// error naming the pod, because none proves the create did not
+// commit: a free name can be landed on by a create still in flight
+// after the read, and a foreign holder can go away and let it land —
+// or be this attempt's own pod with its token stripped by admission,
+// so it is never deleted. The caller fails the probe rather than
+// retrying under a fresh name.
 func resolveCreate(parent context.Context, cs kubernetes.Interface, namespace, name, attemptToken string) (*corev1.Pod, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), probeResolveTimeout)
 	defer cancel()

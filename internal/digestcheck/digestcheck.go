@@ -12,13 +12,11 @@
 //     with an error document, and that is unknown, not existence);
 //   - Missing: the registry answers 404 / manifest unknown;
 //   - Unpullable: 401/403 even after the anonymous token handshake —
-//     the token grants no pull action, and kind nodes pull
-//     anonymously, so the pin fails every create anyway;
+//     kind nodes pull anonymously, so the pin fails every create;
 //   - Unknown: the registry could not be consulted (network, 5xx) or
 //     rate-limited the read (a 429, or a 403 carrying a rate-limit
 //     signal — ThrottleSignal) — advisory everywhere: unknown never
-//     refuses a create and never fails a staleness run, and a
-//     throttle is not a verdict on the digest.
+//     refuses a create and never fails a staleness run.
 //
 // The three registries the repo's pins carry (quay.io, ghcr.io,
 // docker.io — the last also pinned by its API host spelling,
@@ -31,32 +29,23 @@
 // probe holds no handshake constants for it and a refusal would fail
 // a create whose images pull fine.
 //
-// References are normalized the way the image pullers read them,
-// before the request URL and before any deduplication: a name with no
-// host means docker.io, a docker.io repository with a single path
-// segment is an official image under library/, and the pullers' host
-// rule (docker's splitDockerDomain) decides what is a host — a first
-// segment carrying a dot, a port, localhost, or any uppercase
-// character — so Registry/app pulls from the host Registry, never
-// from Docker Hub. docker.io's legacy alias index.docker.io is one
-// registry with docker.io; a pin spelled with the API host
-// registry-1.docker.io keeps its spelling and its path untouched
-// (registry-1.docker.io/golang is a different repository from
-// docker.io/library/golang, whatever the shared API endpoint
-// answers). Before any request URL is built, the split name is
-// validated against the pullers' reference grammar (hostPattern,
-// pathComponentPattern, tagPattern): a name that could steer the
-// request's path or query — a "?", a "#", an uppercase repository, a
-// malformed port, an empty tag — is a broken repo-side pin or a
-// settings mistake and comes back as an error, never a
-// classification, exactly like a missing digest.
+// References are normalized the way the image pullers read them
+// before any request URL: a name with no host means docker.io, a
+// docker.io repository with a single path segment is an official
+// image under library/, and the pullers' host rule (docker's
+// splitDockerDomain) decides what is a host — so Registry/app pulls
+// from the host Registry, never from Docker Hub. docker.io's legacy
+// alias index.docker.io is one registry with docker.io; a pin spelled
+// registry-1.docker.io keeps its spelling and path untouched. The
+// split name is validated against the pullers' reference grammar: a
+// name that could steer the request's path or query is a broken
+// repo-side pin or a settings mistake and comes back as an error,
+// never a classification, exactly like a missing digest.
 //
 // Reads go through the Fetcher interface: check-pins passes its
 // bounded client, create passes this package's own bounded fetcher
-// (fetcher.go). A malformed reference — no sha256:<64 hex> digest, or
-// a name the reference grammar refuses — comes back as an error,
-// never a classification: the caller fails the run or the create on
-// it.
+// (fetcher.go). A malformed reference comes back as an error, never
+// a classification: the caller fails the run or the create on it.
 package digestcheck
 
 import (
